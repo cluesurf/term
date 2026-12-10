@@ -131,6 +131,10 @@ load @term/base/file/watch
   find close, name close-watch
   find watcher
 
+load @term/base/channel
+  find channel
+  find make-channel
+
 load @term/base/clock/timer
   find set-timer
   find cancel-timer
@@ -810,12 +814,14 @@ task write-sheets-manifest
   write-asset-file(path-join(out-dir, 'sheets.json'), stringify-indented(root, 2))
 
 # Recompile every discovered look stylesheet (`style/*.term` and `*.look.term`)
-# into `build/style/*.css` with automatic JIT class purging and module scoping.
-# Returns structured sheet outputs and validation errors for the dev SSE server.
-task build-styles-detailed
+# into `build/style/*.css` with automatic JIT class purging and module scoping,
+# without mutating printer state (safe to run from background watch tasks).
+task compile-styles-quiet
   take app-dir, like text
 
   like style-build-result
+
+  mark private
 
   save discovered, discover-look-sheets(app-dir)
   save scanned, scan-project-look-names(app-dir)
@@ -846,17 +852,13 @@ task build-styles-detailed
           fork test, is-above(diagnostics.length, 0)
             hold
               save all-ok, false
-              save problems, make list
               walk diagnostics
                 take diag, like diagnostic
-                problems.push
-                  make(problem-entry, bind(diagnostic, diag), bind text, make some, source-text)
                 errors.push
                   make style-build-error
                     bind file, entry.file
                     bind diagnostic, diag
                     bind source, source-text
-              report-problems(problems, app-dir)
             miss
               save compiled
                 compile-look-css-scoped
@@ -884,6 +886,25 @@ task build-styles-detailed
       bind errors, errors
       bind used-names, scanned.names
       bind purged, restricted
+
+# Recompile every discovered look stylesheet (`style/*.term` and `*.look.term`)
+# into `build/style/*.css` with automatic JIT class purging and module scoping.
+# Returns structured sheet outputs and validation errors for the dev SSE server.
+task build-styles-detailed
+  take app-dir, like text
+
+  like style-build-result
+
+  save result, compile-styles-quiet(app-dir)
+  fork test, is-above(result.errors.length, 0)
+    hold
+      save problems, make list
+      walk result.errors
+        take err, like style-build-error
+        problems.push
+          make(problem-entry, bind(diagnostic, err.diagnostic), bind text, make some, err.source)
+      report-problems(problems, app-dir)
+  back result
 
 # recompile every look stylesheet (`code/style/*.term`, `view/style/*.term`,
 # `site/style/*.term`, and `*.look.term`) to `build/style/*.css` with automatic
@@ -918,12 +939,9 @@ task restyle
   mark private
 
   save state.timer, make none
-  save result, build-styles-detailed(app-dir)
+  save result, compile-styles-quiet(app-dir)
   write-build-id(app-dir)
   on-rebuilt(result)
-
-  report-typed
-    make-typed-item(make(item-input, bind(glyph, 'info'), bind(kind, 'lifecycle'), bind(verb, 'reload'), bind(subject, 'styles'), bind fields, no-item-fields()))
 
 # the debounce timer cleared, when one is set
 task clear-restyle
@@ -941,6 +959,38 @@ task clear-restyle
     case none
       save nothing, 0
 
+task send-style-stop
+  take stop-ch, like channel, like boolean
+
+  like void
+
+  mark async
+  mark private
+
+  fork
+    mark unsafe
+    stop-ch.send(true)
+  halt take
+    take problem
+    save ignored, problem
+
+task close-style-on-stop
+  take stop-ch, like channel, like boolean
+  take eye, like watcher
+
+  like void
+
+  mark async
+  mark private
+
+  fork
+    mark unsafe
+    save signal, stop-ch.receive()
+    close-watch(eye)
+  halt take
+    take problem
+    save ignored, problem
+
 # each look-sheet edit under `app-dir` puts the rebuild off 60 ms past it, until
 # the stop closes the watcher and next answers the empty event. A watch the host
 # refuses ends the loop and nothing more: the dev loop goes on without hot styles.
@@ -948,7 +998,7 @@ task style-watch-loop
   take app-dir, like text
   take watch-root, like text
   take filter-look-only, like boolean
-  take state, like style-watch
+  take stop-ch, like channel, like boolean
   take on-rebuilt
     like task
       take result, like style-build-result
@@ -959,14 +1009,17 @@ task style-watch-loop
   mark async
   mark private
 
+  save state
+    make style-watch
+      bind watcher, make none
+      bind timer, make none
+      bind stopped, false
+
   fork
     mark unsafe
     save eye, watch-path(watch-root, true)
     save state.watcher, make some, eye
-    # a stop that came before the watcher opened closes it at once
-    fork test, state.stopped
-      hold
-        close-watch(eye)
+    tick close-style-on-stop(stop-ch, eye)
     save going, true
     walk test
       hook test, going
@@ -999,29 +1052,10 @@ task style-watch-loop
                       save ignored, problem
                 save pending, set-timer(60, rebuild)
                 save state.timer, make some, pending
+    clear-restyle(state)
   halt take
     take problem
-    save ignored, problem
-
-# the watcher closed, when the loop opened one, and the timer cleared: what the stop
-# function does
-task stop-styles
-  take state, like style-watch
-
-  like void
-
-  mark private
-
-  save state.stopped, true
-  clear-restyle(state)
-  save held, state.watcher
-
-  sift held
-    case some
-      link eye
-      tick close-watch(eye)
-    case none
-      save nothing, 0
+    clear-restyle(state)
 
 # dev hot-reload for all project look sheets (`style/*.term` and `*.look.term`),
 # notifying `on-rebuilt` after every debounced style rebuild so the dev SSE hub
@@ -1047,18 +1081,15 @@ task watch-styles-with
           like void
 
           save nothing, 0
-  save state
-    make style-watch
-      bind watcher, make none
-      bind timer, make none
-      bind stopped, false
-  tick style-watch-loop(app-dir, app-dir, true, state, on-rebuilt)
+  save stop-ch, like channel, like boolean
+    make-channel()
+  tick style-watch-loop(app-dir, app-dir, true, stop-ch, on-rebuilt)
 
   back
     task
       like void
 
-      stop-styles(state)
+      tick send-style-stop(stop-ch)
 
 # dev hot-reload for styles: watches all look stylesheets in `app-dir`, recompiles
 # them on edit, and bumps the reload id, debounced 60 ms.
