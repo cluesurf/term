@@ -76,8 +76,12 @@ load @term/compiler/compile/loading
   find scan-parsed
 
 load @term/compiler/compile/loading-parses
+  find parse-memo
   find fresh-parse-memo
   find parse-remembered
+
+load @term/compiler/term/hash
+  find hash-key
 
 load @term/compiler/fixing
   find units-of
@@ -123,6 +127,23 @@ form file-stamp
   link mtime, like number
   link size, like number
 
+# the version of a file that was last indexed into the reverse-import graph:
+# open buffers track a content hash, closed files track disk `(mtime, size)`
+form kept-import-stamp
+  link from-open, like boolean
+  link text-hash, like text
+  link mtime, like number
+  link size, like number
+
+# observability counters for incremental reverse-import indexing
+form workspace-index-stats
+  mark shared
+  link reverse-index-hits, like number
+  link reverse-index-builds, like number
+  link last-workspace-scans, like number
+  link last-candidate-count, like number
+  link last-dirty-refreshes, like number
+
 # what a workspace keeps between questions
 form workspace
   mark shared
@@ -146,6 +167,48 @@ form workspace
     like hash
       like text
       like list, like text
+  # persistent incremental reverse-import index: canonical target file -> set of
+  # canonical importer files that load it (`O(1)` lookup in `importers-of`)
+  link importers-by-target
+    like hash
+      like text
+      like hash
+        like text
+        like boolean
+  # forward import targets per canonical file so edits and removals update
+  # `importers-by-target` in `O(deg)` without rescanning the workspace
+  link targets-by-file
+    like hash
+      like text
+      like list, like text
+  # stamp of each file currently indexed into `importers-by-target`
+  link import-stamps
+    like hash
+      like text
+      like kept-import-stamp
+  # canonical package roots whose files have already been initially indexed
+  link indexed-roots
+    like hash
+      like text
+      like boolean
+  # package root owning each indexed canonical file
+  link file-roots
+    like hash
+      like text
+      like text
+  # files invalidated by edits/saves awaiting incremental reverse-index refresh
+  link dirty-import-files
+    like hash
+      like text
+      like boolean
+  # files currently indexed from open editor buffers (checked cheaply for unsaved edits)
+  link open-tracked
+    like hash
+      like text
+      like boolean
+  # persistent parse memo reused across incremental reverse-import updates
+  link import-parse, like parse-memo
+  link stats, like workspace-index-stats
 
 form file-index
   link file, like text
@@ -573,6 +636,64 @@ task make-workspace
       bind lists, make hash
       bind defs, make hash
       bind expanded, make hash
+      bind importers-by-target, make hash
+      bind targets-by-file, make hash
+      bind import-stamps, make hash
+      bind indexed-roots, make hash
+      bind file-roots, make hash
+      bind dirty-import-files, make hash
+      bind open-tracked, make hash
+      bind import-parse, fresh-parse-memo(512)
+      bind stats
+        make workspace-index-stats
+          bind reverse-index-hits, 0
+          bind reverse-index-builds, 0
+          bind last-workspace-scans, 0
+          bind last-candidate-count, 0
+          bind last-dirty-refreshes, 0
+
+task read-workspace-index-stats
+  take space, like workspace
+
+  like workspace-index-stats
+
+  back space/stats
+
+# remove a single file's reverse-import edges in O(deg) without rescanning
+task remove-file-imports
+  take space, like workspace
+  take file, like text
+
+  like void
+
+  save real, canonical(file)
+
+  fork test, space/targets-by-file/has(real)
+    hold
+      walk space/targets-by-file/get(real)
+        take target
+        fork test, space/importers-by-target/has(target)
+          hold
+            save bucket, space/importers-by-target/get(target)
+            bucket/remove(real)
+            fork test, is-equal(bucket/size, 0)
+              hold
+                space/importers-by-target/remove(target)
+      space/targets-by-file/remove(real)
+  space/import-stamps/remove(real)
+  space/file-roots/remove(real)
+  space/open-tracked/remove(real)
+  space/dirty-import-files/remove(real)
+
+# mark one file dirty for O(1) incremental reverse-import refresh on next query
+task mark-imports-dirty
+  take space, like workspace
+  take file, like text
+
+  like void
+
+  save real, canonical(file)
+  save space/dirty-import-files/{real}, true
 
 # forget what is cached for a package (a file created, deleted or renamed), or for
 # all of them
@@ -587,9 +708,30 @@ task forget
 
   fork test, is-unequal(root, '')
     hold
+      save canon-root, canonical(root)
       space/lists/remove(root)
+      space/lists/remove(canon-root)
+      space/indexed-roots/remove(root)
+      space/indexed-roots/remove(canon-root)
+      save stale-files, make list
+      walk space/file-roots/keys()
+        take one-file
+        save owner, space/file-roots/get(one-file)
+        fork test, or(is-equal(owner, root), is-equal(owner, canon-root))
+          hold
+            push(stale-files, one-file)
+      walk stale-files
+        take one-file
+        remove-file-imports(space, one-file)
     miss
       space/lists/clear()
+      space/importers-by-target/clear()
+      space/targets-by-file/clear()
+      space/import-stamps/clear()
+      space/indexed-roots/clear()
+      space/file-roots/clear()
+      space/dirty-import-files/clear()
+      space/open-tracked/clear()
 
 # forget the file list of every package holding this file, and no other: a file
 # created or deleted in one package
@@ -600,11 +742,15 @@ task forget-file
 
   like void
 
+  save real, canonical(file)
   clear-canonical-cache()
   space/expanded/clear()
   save roots, make list
 
   walk space/lists/keys()
+    take one
+    push(roots, one)
+  walk space/indexed-roots/keys()
     take one
     push(roots, one)
   walk roots
@@ -613,20 +759,26 @@ task forget-file
     fork test, is-equal(ends-with(root, '/'), false)
       hold
         save prefix, '{root}/'
-    fork test, starts-with(file, prefix)
+    fork test, or(starts-with(file, prefix), starts-with(real, prefix))
       hold
         space/lists/remove(root)
+        space/indexed-roots/remove(root)
   space/defs/remove(file)
+  space/defs/remove(real)
+  remove-file-imports(space, real)
 
-# invalidate only a modified file's cached declaration metadata (no directory list
-# rescan needed)
+# invalidate only a modified file's cached declaration metadata and mark its
+# reverse-import edges for O(1) incremental refresh (no directory list rescan)
 task forget-defs
   take space, like workspace
   take file, like text
 
   like void
 
+  save real, canonical(file)
   space/defs/remove(file)
+  space/defs/remove(real)
+  mark-imports-dirty(space, real)
 
 # the build's own list, which never enters scratch, caches or installed dependencies
 # (findTreeFiles)
@@ -1380,11 +1532,313 @@ task find-symbols
             back out
   back out
 
+# ---- incremental reverse-import index ----
+task path-under-root
+  take file, like text
+  take root, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(root, '')
+    hold
+      back false
+  save prefix, root
+  fork test, is-equal(ends-with(root, '/'), false)
+    hold
+      save prefix, '{root}/'
+  back starts-with(file, prefix)
+
+task owner-root-for-file
+  take space, like workspace
+  take file, like text
+  take all-roots, like list, like text
+
+  like text
+
+  mark private
+
+  fork test, space/file-roots/has(file)
+    hold
+      back space/file-roots/get(file)
+  walk all-roots
+    take root
+    fork test, path-under-root(file, root)
+      hold
+        back root
+  fork test, is-above(all-roots/length, 0)
+    hold
+      back get(all-roots, 0)
+  back ''
+
+# extract deduplicated canonical import targets for one file from its `load ... / find` entries
+task extract-import-targets
+  take space, like workspace
+  take real, like text
+  take body, like text
+  take root, like text
+  take all-roots, like list, like text
+
+  like list, like text
+
+  mark private
+
+  save targets, make list
+
+  fork test, mentions(body, 'load')
+    miss
+      back targets
+  save resolve, host-resolver-of(space/host, root)
+  save seen, make hash
+  save scanned
+    scan-parsed
+      parse-remembered(space/import-parse, make(module-source, bind(file, real), bind text, body))
+  walk scanned/finds
+    take entry
+    save resolved, ''
+    fork
+      mark unsafe
+      save resolved, resolve-file(resolve, entry/path, real)
+    halt take
+      take problem
+      save resolved, ''
+    fork test, is-equal(resolved, '')
+      hold
+        save resolved, resolve-workspace-import(all-roots, entry/path)
+    fork test, is-equal(resolved, '')
+      hold
+        turn next
+    save target, canonical(resolved)
+    fork test, or(is-equal(target, real), seen/has(target))
+      hold
+        turn next
+    save seen/{target}, true
+    push(targets, target)
+  back targets
+
+# update one file's forward and reverse import edges in O(deg)
+task update-file-imports
+  take space, like workspace
+  take file, like text
+  take root, like text
+  take all-roots, like list, like text
+  take body, like text
+  take stamp, like kept-import-stamp
+
+  like void
+
+  save real, canonical(file)
+  save next-targets, extract-import-targets(space, real, body, root, all-roots)
+  save next-set, make hash
+
+  walk next-targets
+    take target
+    save next-set/{target}, true
+  fork test, space/targets-by-file/has(real)
+    hold
+      walk space/targets-by-file/get(real)
+        take old-target
+        fork test, next-set/has(old-target)
+          miss
+            fork test, space/importers-by-target/has(old-target)
+              hold
+                save bucket, space/importers-by-target/get(old-target)
+                bucket/remove(real)
+                fork test, is-equal(bucket/size, 0)
+                  hold
+                    space/importers-by-target/remove(old-target)
+  walk next-targets
+    take target
+    fork test, space/importers-by-target/has(target)
+      miss
+        save fresh-bucket
+          like hash
+            like text
+            like boolean
+          make hash
+        save space/importers-by-target/{target}, fresh-bucket
+    save bucket, space/importers-by-target/get(target)
+    save bucket/{real}, true
+  save space/targets-by-file/{real}, next-targets
+  save space/import-stamps/{real}, stamp
+  save space/file-roots/{real}, root
+  fork test, stamp/from-open
+    hold
+      save space/open-tracked/{real}, true
+    miss
+      space/open-tracked/remove(real)
+  space/dirty-import-files/remove(real)
+
+# refresh one file in the reverse-import index only if its open text hash or disk
+# `(mtime, size)` changed; returns true when edges were updated or removed
+task refresh-file-imports
+  take space, like workspace
+  take file, like text
+  take root, like text
+  take all-roots, like list, like text
+
+  like boolean
+
+  mark private
+
+  save real, canonical(file)
+  save open, host-text-of(space/host, real)
+
+  fork test, and(is-equal(is-defined(open), false), is-unequal(file, real))
+    hold
+      save open, host-text-of(space/host, file)
+  fork test, is-defined(open)
+    hold
+      save digest, hash-key(open)
+      fork test, space/import-stamps/has(real)
+        hold
+          save prev, space/import-stamps/get(real)
+          fork test, and(prev/from-open, is-equal(prev/text-hash, digest))
+            hold
+              space/dirty-import-files/remove(real)
+              save space/file-roots/{real}, root
+              save space/open-tracked/{real}, true
+              back false
+      update-file-imports space
+        real
+        root
+        all-roots
+        open
+        make kept-import-stamp
+          bind from-open, true
+          bind text-hash, digest
+          bind mtime, 0
+          bind size, 0
+      back true
+  sift file-stamp-of(real)
+    case some
+      link stamp
+      fork test, space/import-stamps/has(real)
+        hold
+          save prev, space/import-stamps/get(real)
+          fork test
+            and not(prev/from-open)
+              and(is-equal(prev/mtime, stamp/mtime), is-equal(prev/size, stamp/size))
+            hold
+              space/dirty-import-files/remove(real)
+              save space/file-roots/{real}, root
+              space/open-tracked/remove(real)
+              back false
+      save body, ''
+      save ok, false
+      fork
+        mark unsafe
+        save body, node-fs/readFileSync real, 'utf8'
+        save ok, true
+      halt take
+        take problem
+        save ok, false
+      fork test, ok
+        miss
+          remove-file-imports(space, real)
+          back true
+      update-file-imports space
+        real
+        root
+        all-roots
+        body
+        make kept-import-stamp
+          bind from-open, false
+          bind text-hash, ''
+          bind mtime, stamp/mtime
+          bind size, stamp/size
+      back true
+    case none
+      remove-file-imports(space, real)
+      back true
+
+# ensure every root in `all-roots` has been initially indexed into `importers-by-target`,
+# then incrementally refresh only dirty or currently-open files
+task ensure-reverse-index
+  take space, like workspace
+  take all-roots, like list, like text
+
+  like void
+
+  mark private
+
+  save space/stats/last-workspace-scans, 0
+  save space/stats/last-dirty-refreshes, 0
+
+  walk all-roots
+    take root
+    fork test, space/indexed-roots/has(root)
+      hold
+        turn next
+    save space/stats/reverse-index-builds
+      add(space/stats/reverse-index-builds, 1)
+    save live-in-root, make hash
+    save scanned-in-root, 0
+    walk files-of(space, root)
+      take file
+      fork test, is-minimum(scanned-in-root, workspace-file-cap())
+        hold
+          halt
+      save scanned-in-root, add(scanned-in-root, 1)
+      save space/stats/last-workspace-scans
+        add(space/stats/last-workspace-scans, 1)
+      save real, canonical(file)
+      save live-in-root/{real}, true
+      refresh-file-imports(space, real, root, all-roots)
+    # prune files previously owned by `root` that were deleted on disk
+    save removed, make list
+    walk space/file-roots/keys()
+      take indexed-file
+      fork test
+        and
+          is-equal(space/file-roots/get(indexed-file), root)
+          is-equal(live-in-root/has(indexed-file), false)
+        hold
+          push(removed, indexed-file)
+    walk removed
+      take gone
+      remove-file-imports(space, gone)
+    save space/indexed-roots/{root}, true
+
+  # incrementally refresh only files invalidated since the last query plus tracked
+  # open editor buffers (skips unchanged open buffers via content hash)
+  save pending, make list
+  save seen-pending, make hash
+
+  walk space/dirty-import-files/keys()
+    take file
+    fork test, seen-pending/has(file)
+      miss
+        save seen-pending/{file}, true
+        push(pending, file)
+  walk space/open-tracked/keys()
+    take file
+    fork test, seen-pending/has(file)
+      miss
+        save seen-pending/{file}, true
+        push(pending, file)
+  space/dirty-import-files/clear()
+
+  walk pending
+    take file
+    save owner, owner-root-for-file(space, file, all-roots)
+    fork test, is-equal(owner, '')
+      hold
+        turn next
+    fork test, refresh-file-imports(space, file, owner, all-roots)
+      hold
+        save space/stats/last-dirty-refreshes
+          add(space/stats/last-dirty-refreshes, 1)
+
 # The files that import `name` from `definer`, and where. `finds` are the `find
 # <name>` tokens (a rename edits
 # these), `spans` the name's other occurrences in that file (a rename edits these
 # too, unless the import is aliased
 # with `find x, name y`, when the file's own uses are of `y`).
+#
+# Uses the persistent incremental reverse-import index (`importers-by-target`) for
+# O(1) candidate lookup instead of linearly scanning and re-parsing the workspace.
 task importers-of
   take space, like workspace
   take roots, like list, like text
@@ -1395,108 +1849,134 @@ task importers-of
 
   save target, canonical(definer)
   save out, make list
-  save parsed, fresh-parse-memo(256)
-  save seen, make hash
-  save scanned-count, 0
   save heads, make list
   push(heads, 'find')
   save all-roots, expand-roots(space, roots)
+  ensure-reverse-index(space, all-roots)
 
+  save allowed-roots, make hash
   walk all-roots
     take root
-    save resolve, host-resolver-of(space/host, root)
-    walk files-of(space, root)
-      take file
-      fork test, is-minimum(scanned-count, workspace-file-cap())
-        hold
-          back out
-      save scanned-count, add(scanned-count, 1)
-      save real, canonical(file)
-      fork test, or(is-equal(real, target), seen/has(real))
+    save allowed-roots/{root}, true
+  save candidates, make list
+  fork test, space/importers-by-target/has(target)
+    hold
+      save bucket, space/importers-by-target/get(target)
+      walk bucket/keys()
+        take cand
+        fork test, is-equal(cand, target)
+          hold
+            turn next
+        save in-scope, false
+        fork test, space/file-roots/has(cand)
+          hold
+            save cand-root, space/file-roots/get(cand)
+            save in-scope, allowed-roots/has(cand-root)
+        fork test, not(in-scope)
+          hold
+            walk all-roots
+              take root
+              fork test, path-under-root(cand, root)
+                hold
+                  save in-scope, true
+                  halt
+        fork test, in-scope
+          hold
+            push(candidates, cand)
+  fork test, is-equal(space/stats/last-workspace-scans, 0)
+    hold
+      save space/stats/reverse-index-hits
+        add(space/stats/reverse-index-hits, 1)
+  save space/stats/last-candidate-count, candidates/length
+
+  walk candidates
+    take real
+    save owner, owner-root-for-file(space, real, all-roots)
+    fork test, is-equal(owner, '')
+      hold
+        turn next
+    save resolve, host-resolver-of(space/host, owner)
+    save read-answer, read-text(space, real)
+    save body, ''
+    sift read-answer
+      case some
+        link given
+        save body, given
+      case none
+        turn next
+    fork test, mentions(body, name)
+      miss
+        turn next
+    save finds, make list
+    save lines, split(body, '\n')
+    save aliased, false
+    save scanned
+      scan-parsed
+        parse-remembered(space/import-parse, make(module-source, bind(file, real), bind text, body))
+    walk scanned/finds
+      take entry
+      save i, name-position(entry/names, name)
+      fork test, is-below(i, 0)
         hold
           turn next
-      save seen/{real}, true
-      save read-answer, read-text(space, file)
-      save body, ''
-      sift read-answer
-        case some
-          link given
-          save body, given
-        case none
+      save resolved, ''
+      fork
+        mark unsafe
+        save resolved, resolve-file(resolve, entry/path, real)
+      halt take
+        take problem
+        save resolved, ''
+      fork test, is-equal(resolved, '')
+        hold
+          save resolved, resolve-workspace-import(all-roots, entry/path)
+      fork test
+        or(is-equal(resolved, ''), is-unequal(canonical(resolved), target))
+        hold
           turn next
-      fork test, mentions(body, name)
+      fork test, is-below(i, entry/spans/length)
         miss
           turn next
-      save finds, make list
-      save lines, split(body, '\n')
-      save aliased, false
-      save scanned
-        scan-parsed
-          parse-remembered(parsed, make(module-source, bind(file, real), bind text, body))
-      walk scanned/finds
-        take entry
-        save i, name-position(entry/names, name)
-        fork test, is-below(i, 0)
-          hold
-            turn next
-        save resolved, ''
-        fork
-          mark unsafe
-          save resolved, resolve-file(resolve, entry/path, real)
-        halt take
-          take problem
-          save resolved, ''
-        fork test, is-equal(resolved, '')
-          hold
-            save resolved, resolve-workspace-import(all-roots, entry/path)
-        fork test
-          or(is-equal(resolved, ''), is-unequal(canonical(resolved), target))
-          hold
-            turn next
-        fork test, is-below(i, entry/spans/length)
-          miss
-            turn next
-        save line, get(entry/spans, i)
-        save token, find-name(lines, line, name, heads)
-        sift token
-          case some
-            link found-span
-            push(finds, found-span)
-          case none
-            save skipped, true
-        fork test, is-below(i, entry/aliases/length)
-          hold
-            sift get(entry/aliases, i)
-              case some
-                save aliased, true
-              case none
-                save skipped, true
-      fork test, is-equal(finds/length, 0)
-        hold
-          turn next
-      save indexed, index-file(space, real, body)
-      save spans, make list
-      sift indexed
+      save line, get(entry/spans, i)
+      save token, find-name(lines, line, name, heads)
+      sift token
         case some
-          link found-index
-          fork test, found-index/index/definitions/has(name)
-            miss
-              walk
-                occurrences-of found-index/index
-                  make(named-symbol, bind name, name)
-                take one
-                push(spans, outer-span(found-index/map, one))
+          link found-span
+          push(finds, found-span)
         case none
           save skipped, true
-      # the mill binds an alias's every use to the imported name, so the index
-      # already lists them under `name`,
-      # written as the alias (symbol-index.tree reads the `find` lines for where)
-      save own-spans, spans
-      save other-spans, make list
-      fork test, aliased
+      fork test, is-below(i, entry/aliases/length)
         hold
-          save own-spans, make list
-          save other-spans, spans
-      push out
-        make(importer, bind(file, real), bind(finds, finds), bind(spans, own-spans), bind(alias-spans, other-spans), bind(aliased, aliased), bind index, indexed)
+          sift get(entry/aliases, i)
+            case some
+              save aliased, true
+            case none
+              save skipped, true
+    fork test, is-equal(finds/length, 0)
+      hold
+        turn next
+    save indexed, index-file(space, real, body)
+    save spans, make list
+    sift indexed
+      case some
+        link found-index
+        fork test, found-index/index/definitions/has(name)
+          miss
+            walk
+              occurrences-of found-index/index
+                make(named-symbol, bind name, name)
+              take one
+              push(spans, outer-span(found-index/map, one))
+      case none
+        save skipped, true
+    # the mill binds an alias's every use to the imported name, so the index
+    # already lists them under `name`,
+    # written as the alias (symbol-index.tree reads the `find` lines for where)
+    save own-spans, spans
+    save other-spans, make list
+    fork test, aliased
+      hold
+        save own-spans, make list
+        save other-spans, spans
+    push out
+      make(importer, bind(file, real), bind(finds, finds), bind(spans, own-spans), bind(alias-spans, other-spans), bind(aliased, aliased), bind index, indexed)
   back out

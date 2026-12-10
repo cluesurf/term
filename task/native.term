@@ -23,6 +23,9 @@ load @term/base/process/run
 load @term/base/process/run-wait
   find run-wait
 
+load @term/base/process/current
+  find read, name read-process
+
 load @term/base/machine
   find read-platform
   find read-architecture
@@ -49,6 +52,7 @@ load @term/base/file/blocking
   find list, name list-dir
   find resolve-real
   find write-path
+  find rename-path
   find entry-kind
 
 load @term/base/file/create
@@ -56,6 +60,9 @@ load @term/base/file/create
 
 load @term/base/file/copy
   find copy-path
+
+load @term/base/file/remove
+  find remove-all
 
 load @term/base/file/permission
   find write, name write-permission
@@ -140,6 +147,99 @@ task fail-native
 
   error 'make:native: {message}'
   exit 1
+
+# Write `body` to `path` only when `path` is absent or its UTF-8 content differs,
+# preserving mtime for Cargo incremental caches. Fails via `fail-native` only when
+# an actual write error occurs.
+task write-text-if-changed-or-fail
+  take path, like text
+  take body, like text
+
+  like void
+
+  fork test, path-exists path
+    hold
+      save same, false
+      fork
+        mark unsafe
+        save same, is-equal(read-file(path), body)
+      halt take
+        take _err
+        save same, false
+      fork test, same
+        hold
+          back
+  save ok, write-path(path, body)
+
+  fork test, not ok
+    hold
+      fail-native 'could not write {path}'
+
+task copy-text-if-changed-or-fail
+  take from, like text
+  take dest, like text
+
+  like void
+
+  write-text-if-changed-or-fail dest, read-file(from)
+
+task sign-binary-darwin
+  take binary, like text
+
+  like void
+
+  fork test, is-unequal read-platform(), 'darwin'
+    hold
+      back
+  save args, make list
+  args/push '-s'
+  args/push '-'
+  args/push '--force'
+  args/push binary
+
+  fork
+    mark unsafe
+    run-wait 'codesign', args, '', ''
+  halt take
+    take _err
+
+# Atomically install a compiled executable via sibling temp + rename (fresh inode
+# prevents macOS AMFI vnode CS_VALID invalidation / `Killed: 9`), plus best-effort
+# ad-hoc codesign on darwin targets.
+task install-binary-atomic
+  take from, like text
+  take dest, like text
+  take sign-darwin, like boolean
+  take is-windows, like boolean
+
+  like void
+
+  make-folder path-directory(dest)
+  save temp, '{dest}.tmp.{read-process()/id}'
+  copy-path from, temp
+
+  fork test
+    and not(is-windows), is-unequal(read-platform(), 'win32')
+    hold
+      write-permission temp, 493
+  fork test, sign-darwin
+    hold
+      sign-binary-darwin temp
+  fork test, not rename-path(temp, dest)
+    hold
+      copy-path from, dest
+      fork
+        mark unsafe
+        remove-all temp
+      halt take
+        take _err
+      fork test
+        and not(is-windows), is-unequal(read-platform(), 'win32')
+        hold
+          write-permission dest, 493
+      fork test, sign-darwin
+        hold
+          sign-binary-darwin dest
 
 task at-top-dir
   take up, like text
@@ -940,11 +1040,7 @@ task write-cargo-config
   lines/push 'SOURCE_DATE_EPOCH = \{ value = "{epoch-toml}", force = false \}'
   lines/push 'ZERO_AR_DATE = \{ value = "1", force = false \}'
   lines/push ''
-  save ok, write-path(path-join(config-dir, 'config.toml'), list-join(lines, '\n'))
-
-  fork test, not ok
-    hold
-      fail-native 'could not write {path-join(config-dir, 'config.toml')}'
+  write-text-if-changed-or-fail path-join(config-dir, 'config.toml'), list-join(lines, '\n')
 
 task json-string-list
   take value, like dynamic
@@ -981,6 +1077,7 @@ task clean-parent-term-vars
 
   remove-variable 'TERM_LINE_NAME'
   remove-variable 'TERM_DEPTH'
+  remove-variable 'TERM_RUST_PROFILE'
 
 task make-node-heap-env
   take emit-only, like boolean
@@ -1197,19 +1294,19 @@ task emit-crate-only
     hold
       fail-native 'console_call still forwards {arms/forwarded/length} tasks ({list-join(arms/forwarded, ', ')})'
   make-folder path-join(out-dir, 'src')
-  copy-path path-join(staged, 'Cargo.toml'), path-join(out-dir, 'Cargo.toml')
-  copy-path path-join(staged, 'src/main.rs'), path-join(out-dir, 'src/main.rs')
+  copy-text-if-changed-or-fail path-join(staged, 'Cargo.toml'), path-join(out-dir, 'Cargo.toml')
+  copy-text-if-changed-or-fail path-join(staged, 'src/main.rs'), path-join(out-dir, 'src/main.rs')
   save staged-lock, path-join(staged, 'Cargo.lock')
 
   fork test, not path-exists(staged-lock)
     hold
       fail-native 'expected Cargo.lock in emitted crate {staged}'
-  copy-path staged-lock, path-join(out-dir, 'Cargo.lock')
+  copy-text-if-changed-or-fail staged-lock, path-join(out-dir, 'Cargo.lock')
   save staged-toolchain, path-join(staged, 'rust-toolchain.toml')
 
   fork test, path-exists staged-toolchain
     hold
-      copy-path staged-toolchain, path-join(out-dir, 'rust-toolchain.toml')
+      copy-text-if-changed-or-fail staged-toolchain, path-join(out-dir, 'rust-toolchain.toml')
   write-cargo-config out-dir
   save meta-args, make list
   meta-args/push 'metadata'
@@ -1240,11 +1337,9 @@ task emit-crate-only
   save rec, set-field(rec, 'forwardedTasks', to-json-string-array(arms/forwarded))
   save rec, set-field(rec, 'forwarded', to-json-string-array(fwd/routes))
 
-  save wrote
-    write-path(path-join(out-dir, 'emit.json'), '{stringify-indented(rec, 2)}\n')
-  fork test, not wrote
-    hold
-      fail-native 'could not write {path-join(out-dir, 'emit.json')}'
+  write-text-if-changed-or-fail
+    path-join(out-dir, 'emit.json')
+    '{stringify-indented(rec, 2)}\n'
   log 'make:native: emitted pinned crate at {out-dir} in {elapsed-seconds(started)} s'
   log 'make:native: {arms/native/length} native verbs, {fwd/routes/length} forwarded routes'
 
@@ -1305,13 +1400,11 @@ task build-from-crate
       not(list-contains(arch-info/arches, expected-arch))
     hold
       fail-native 'cargo built {built-bin} for {list-join(arch-info/arches, ', ')}, expected {expected-arch} for target {triple}'
-  make-folder path-directory(out-bin)
-  copy-path built-bin, out-bin
-
-  fork test
-    and not(is-windows-target(triple)), is-unequal(read-platform(), 'win32')
-    hold
-      write-permission out-bin, 493
+  install-binary-atomic
+    built-bin
+    out-bin
+    is-equal(expected-platform-for-target(triple), 'darwin')
+    is-windows-target(triple)
   save version, ''
 
   fork test, can-run-target-on-host triple
@@ -1335,10 +1428,7 @@ task build-from-crate
       save rec, set-field(rec, 'version', from-text(version))
       save rec, set-field(rec, 'target', from-text(triple))
       make-folder path-directory(record-path)
-      save wrote, write-path(record-path, '{stringify-indented(rec, 2)}\n')
-      fork test, not wrote
-        hold
-          fail-native 'could not write {record-path}'
+      write-text-if-changed-or-fail record-path, '{stringify-indented(rec, 2)}\n'
   log 'make:native: {out-bin} ({triple}, {list-join(arch-info/arches, ', ')}), {bytes} bytes, in {elapsed-seconds(started)} s'
 
   fork test, is-unequal version, ''
@@ -1407,6 +1497,11 @@ task build-local-default
         fork test, is-file-path cand
           hold
             binaries/push cand
+          miss
+            save local-cand, path-join(build-dir, '{stem}{exe-suffix}')
+            fork test, is-file-path local-cand
+              hold
+                binaries/push local-cand
   fork test, is-unequal binaries/length, 1
     hold
       fail-native 'expected one release binary under {build-dir}, found {binaries/length}'
@@ -1440,12 +1535,11 @@ task build-local-default
   fork test, not arms/ok
     hold
       fail-native 'the console-call match does not read'
-  make-folder host-dir
-  copy-path built-bin, binary
-
-  fork test, is-unequal host-plat, 'win32'
-    hold
-      write-permission binary, 493
+  install-binary-atomic
+    built-bin
+    binary
+    is-equal(host-plat, 'darwin')
+    is-equal(host-plat, 'win32')
   save version, probe-binary-version(binary, work-dir, false)
   save st, path-stat-of(binary)
   save bytes, st/size
@@ -1456,11 +1550,7 @@ task build-local-default
   save rec, set-field(rec, 'nativeTasks', to-json-string-array(arms/native))
   save rec, set-field(rec, 'forwardedTasks', to-json-string-array(arms/forwarded))
   save rec, set-field(rec, 'version', from-text(version))
-  save wrote, write-path(record-file, '{stringify-indented(rec, 2)}\n')
-
-  fork test, not wrote
-    hold
-      fail-native 'could not write {record-file}'
+  write-text-if-changed-or-fail record-file, '{stringify-indented(rec, 2)}\n'
   log 'make:native: host/native/term, {bytes} bytes, in {elapsed-seconds(started)} s'
   log 'make:native: {arms/native/length} native verbs and --help, --version; {fwd/routes/length} forwarded routes'
   log 'make:native: --version prints {version}'

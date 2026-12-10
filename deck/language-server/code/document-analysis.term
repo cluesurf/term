@@ -162,6 +162,7 @@ load ./symbol-index
 
 load ./package-index
   find has-test-line
+  find mark-imports-dirty
 
 load ./language-server
   find language-server
@@ -692,6 +693,190 @@ bind built-result, take built, like dynamic
   like dynamic
   case node
     text '(\{ ok: true, program: $built.program, typescript: "", warnings: $built.warnings \})'
+
+bind built-closure-key, take built, like dynamic
+  like text
+  case node
+    text 'String(($built)?.closureKey ?? "")'
+
+bind cached-built-result, take program, like dynamic
+  take warnings, like dynamic
+  like dynamic
+  case node
+    text '(\{ ok: true, program: $program, typescript: "", warnings: $warnings ?? [] \})'
+
+# read an already-parsed tree from build-graph's parse memo when text matches
+# identically, avoiding a second parse on lint-suppression lookup
+bind graph-cached-tree, take graph, like dynamic
+  take file, like text
+  take body, like text
+  like dynamic
+  case node
+    text '((g_, f_, t_) => \{ const kept = g_?.session?.parsed?.kept; const hit = kept instanceof Map ? kept.get(f_) : kept?.[f_]; return hit && hit.text === t_ && hit.result?.tree ? hit.result.tree : undefined \})($graph, $file, $body)'
+
+# observability counters for single-parse and per-URI program handle preservation
+form analysis-stats
+  mark shared
+  link analyses, like number
+  link early-parses, like number
+  link graph-hits, like number
+  link program-cache-hits, like number
+  link whole-fallbacks, like number
+
+form cached-program-entry
+  link closure-key, like text
+  link inner-hash, like text
+  link program, like list, like statement
+  link surface, like dynamic
+
+form uri-program-cache
+  mark shared
+  link by-closure
+    like hash
+      like text
+      like cached-program-entry
+  link by-text
+    like hash
+      like text
+      like cached-program-entry
+  link last-entry, like maybe, like cached-program-entry
+
+host last-analysis-stats
+  like analysis-stats
+  make analysis-stats
+    bind analyses, 0
+    bind early-parses, 0
+    bind graph-hits, 0
+    bind program-cache-hits, 0
+    bind whole-fallbacks, 0
+
+host cached-programs
+  like hash
+    like text
+    like uri-program-cache
+  make hash
+
+task read-last-analysis-stats
+  like analysis-stats
+
+  back last-analysis-stats
+
+task reset-analysis-stats
+  like void
+
+  save last-analysis-stats/analyses, 0
+  save last-analysis-stats/early-parses, 0
+  save last-analysis-stats/graph-hits, 0
+  save last-analysis-stats/program-cache-hits, 0
+  save last-analysis-stats/whole-fallbacks, 0
+
+task drop-uri-text-cache
+  take uri, like text
+
+  like void
+
+  mark private
+
+  fork test, cached-programs/has(uri)
+    hold
+      save bucket, cached-programs/get(uri)
+      bucket/by-text/clear()
+
+task remember-uri-program
+  take uri, like text
+  take closure-key, like text
+  take inner-hash, like text
+  take program, like list, like statement
+  take surface, like dynamic
+
+  like void
+
+  mark private
+
+  fork test, is-equal(uri, '')
+    hold
+      send back
+  fork test, cached-programs/has(uri)
+    miss
+      fork test, is-minimum(cached-programs/size, 256)
+        hold
+          save uris, cached-programs/keys()
+          fork test, is-above(uris/length, 0)
+            hold
+              cached-programs/remove(get(uris, 0))
+      save fresh
+        make uri-program-cache
+          bind by-closure, make hash
+          bind by-text, make hash
+          bind last-entry, make none
+      save cached-programs/{uri}, fresh
+  save bucket, cached-programs/get(uri)
+  save entry
+    make cached-program-entry
+      bind closure-key, closure-key
+      bind inner-hash, inner-hash
+      bind program, program
+      bind surface, surface
+  fork test, is-unequal(closure-key, '')
+    hold
+      fork test, and(not(bucket/by-closure/has(closure-key)), is-minimum(bucket/by-closure/size, 16))
+        hold
+          save keys, bucket/by-closure/keys()
+          fork test, is-above(keys/length, 0)
+            hold
+              bucket/by-closure/remove(get(keys, 0))
+      save bucket/by-closure/{closure-key}, entry
+  fork test, is-unequal(inner-hash, '')
+    hold
+      fork test, and(not(bucket/by-text/has(inner-hash)), is-minimum(bucket/by-text/size, 16))
+        hold
+          save keys, bucket/by-text/keys()
+          fork test, is-above(keys/length, 0)
+            hold
+              bucket/by-text/remove(get(keys, 0))
+      save bucket/by-text/{inner-hash}, entry
+  save bucket/last-entry, make some, entry
+
+task lookup-uri-program
+  take uri, like text
+  take closure-key, like text
+  take inner-hash, like text
+  take stale, like boolean
+  take doc, like document
+  take inner, like text
+
+  like maybe, like cached-program-entry
+
+  mark private
+
+  fork test, cached-programs/has(uri)
+    hold
+      save bucket, cached-programs/get(uri)
+      fork test, and(is-unequal(closure-key, ''), bucket/by-closure/has(closure-key))
+        hold
+          back make some, bucket/by-closure/get(closure-key)
+      fork test, and(not(stale), and(is-unequal(inner-hash, ''), bucket/by-text/has(inner-hash)))
+        hold
+          back make some, bucket/by-text/get(inner-hash)
+  fork test, not(stale)
+    hold
+      sift doc/view
+        case some
+          link earlier
+          fork test
+            and earlier/typed
+              and(is-equal(earlier/inner, inner), is-above(earlier/program/length, 0))
+            hold
+              back
+                make some
+                  make cached-program-entry
+                    bind closure-key, closure-key
+                    bind inner-hash, inner-hash
+                    bind program, earlier/program
+                    bind surface, doc/last-surface
+        case none
+          back make none
+  back make none
 
 bind reader-options, take role, like dynamic
   take lean, like boolean
@@ -1388,6 +1573,77 @@ task is-manifest-tree
           miss save skipped, true
   back has-manifest
 
+# Fast column-0 head extractor avoiding a full parse on regular code files.
+task column-zero-head
+  take line, like text
+
+  like text
+
+  mark private
+
+  save units, units-of(line)
+  fork test, is-equal(units/length, 0)
+    hold
+      back ''
+  save first, get(units, 0)
+  # indented, comment, or blank line
+  fork test
+    or(or(is-equal(first, 32), is-equal(first, 9)), or(is-equal(first, 35), is-equal(first, 13)))
+    hold
+      back ''
+  save end-at, 0
+  walk test
+    hook test, is-below(end-at, units/length)
+    hook hold
+      save ch, get(units, end-at)
+      fork test
+        or
+          or(is-equal(ch, 32), is-equal(ch, 9))
+          or
+            or(is-equal(ch, 44), is-equal(ch, 40))
+            or(is-equal(ch, 47), is-equal(ch, 13))
+        hold
+          halt
+      save end-at, add(end-at, 1)
+  back substring(line, 0, end-at)
+
+# Cheap O(lines) pre-filter returning true ONLY when a file could possibly be a
+# manifest (`deck`/`role`/`lock`/...) or `look` stylesheet, so regular code files
+# skip the redundant upfront `parse-tolerant` before `build-graph`.
+task might-be-non-code-file
+  take file, like text
+  take body, like text
+
+  like boolean
+
+  mark private
+
+  save has-code, false
+  save has-manifest, false
+  save has-look
+    or
+      or(ends-with(file, '/look.term'), is-equal(file, 'look.term'))
+      or(ends-with(file, '/look.tree'), is-equal(file, 'look.tree'))
+  walk split(body, '\n')
+    take line
+    save head, column-zero-head(line)
+    fork test, is-equal(head, '')
+      hold
+        turn next
+    fork test, is-strict-code-head(head)
+      hold
+        back false
+    fork test, is-code-head(head)
+      hold
+        save has-code, true
+    fork test, is-manifest-head(head)
+      hold
+        save has-manifest, true
+    fork test, is-look-head(head)
+      hold
+        save has-look, true
+  back or(and(has-manifest, not(has-code)), has-look)
+
 # Per-rule lint severity overrides from the server's config: quiet noisy
 # line/layout/whitespace rules by default.
 task lint-severities
@@ -1551,25 +1807,31 @@ task analyze-now
 
   like void
 
+  save last-analysis-stats/analyses, add(last-analysis-stats/analyses, 1)
   save split-info, split-preamble(doc/text)
 
   save keep-preamble
     and
       and(is-unequal(doc/last-preamble-hash, ''), is-equal(doc/last-preamble-hash, split-info/preamble-hash))
       and(not(split-info/has-body-imports), not(doc/stale))
+  fork test, not(keep-preamble)
+    hold
+      mark-imports-dirty(server/workspace, doc/file)
   save readers, readers-for(server, doc/file)
   save role, role-answer(readers/role-of, doc/file)
   save lean, lean-answer(readers/lean-of, doc/file)
   save role-text, role-or-empty(role)
 
   # Classify manifest/config `.tree` files by content when no explicit `role.tree`
-  # override applies: emit only
-  # parse syntax diagnostics and skip compiler/code-lint passes, keeping document
-  # links and textual definitions live.
+  # override applies: use the cheap column-0 head pre-filter so regular code files
+  # skip the redundant upfront `parse-tolerant` and parse only once inside
+  # `build-graph`.
   save early-tree, like maybe, like root-node
     make none
-  fork test, is-equal(role-text, '')
+  fork test, and(is-equal(role-text, ''), might-be-non-code-file(doc/file, doc/text))
     hold
+      save last-analysis-stats/early-parses
+        add(last-analysis-stats/early-parses, 1)
       save parsed
         parse-tolerant
           make(token-source, bind(file, doc/file), bind text, doc/text)
@@ -1643,6 +1905,11 @@ task analyze-now
   # the closure's typed surface, from units, which the summary is made of (a merged
   # compile's program holds it)
   save surface, no-value()
+  save graph-closure-key, ''
+  save inner-hash, hash-key(inner)
+  fork test, doc/stale
+    hold
+      drop-uri-text-cache(doc/uri)
   save fault, no-value()
   save faulted, false
 
@@ -1665,18 +1932,43 @@ task analyze-now
           hold
             fork test, built/ok
               hold
+                save graph-closure-key, built-closure-key(built)
                 fork test, is-truthy(built/program)
                   hold
                     save result, built-result(built)
                     save surface, built/surface
+                    remember-uri-program(doc/uri, graph-closure-key, inner-hash, built/program, built/surface)
+                  miss
+                    # build-graph cache hit (undo, no-op, or previously built text):
+                    # reuse the preserved per-URI program handle keyed by exact
+                    # closureKey / unchanged inner hash so we never fall back to
+                    # uncached whole-program `doc-compile-whole`.
+                    save last-analysis-stats/graph-hits
+                      add(last-analysis-stats/graph-hits, 1)
+                    sift lookup-uri-program(doc/uri, graph-closure-key, inner-hash, doc/stale, doc, inner)
+                      case some
+                        link hit
+                        save result, cached-built-result(hit/program, built/warnings)
+                        fork test, is-truthy(built/surface)
+                          hold
+                            save surface, built/surface
+                          miss
+                            save surface, hit/surface
+                        save last-analysis-stats/program-cache-hits
+                          add(last-analysis-stats/program-cache-hits, 1)
+                      case none
+                        fork test, is-truthy(built/surface)
+                          hold
+                            save surface, built/surface
               miss
                 save result, failed-result(built)
-    # NAVIGATION ONLY: a document answered whole from memory (its text back to one
-    # the graph built) has no checked
-    # program in hand, and navigation needs one. Compiled whole over the graph's
-    # store as a document request sees it
+    # Cold fallback only when no preserved program handle exists yet (e.g., first
+    # open of a unit already warm on disk, whole-only file, or empty buffer).
+    # Populates `cached-programs` on clean compile so subsequent cache hits stay fast.
     fork test, is-given-value(result)
       miss
+        save last-analysis-stats/whole-fallbacks
+          add(last-analysis-stats/whole-fallbacks, 1)
         save result
           doc-compile-whole doc/file
             inner
@@ -1685,6 +1977,19 @@ task analyze-now
             readers/role-of
             readers/lean-of
             graph-module/graphDeckOf(entry/graph)
+        fork test
+          and(is-truthy(result), and(is-truthy(result/ok), is-unequal(inner, '')))
+          hold
+            save kept-surface, surface
+            fork test, not(is-truthy(kept-surface))
+              hold
+                save kept-surface, imported-statements(result/program, doc/file)
+            remember-uri-program
+              doc/uri
+              graph-closure-key
+              inner-hash
+              own-statements(result/program, doc/file)
+              kept-surface
   halt take
     take problem
     save fault, problem
@@ -1747,10 +2052,15 @@ task analyze-now
                     link seen-tree
                     save suppress, suppressions(seen-tree)
                   case none
-                    save reparsed
-                      parse-tolerant
-                        make(token-source, bind(file, doc/file), bind text, doc/text)
-                    save suppress, suppressions(reparsed/tree)
+                    save cached-tree, graph-cached-tree(entry/graph, doc/file, doc/text)
+                    fork test, is-truthy(cached-tree)
+                      hold
+                        save suppress, suppressions(cached-tree)
+                      miss
+                        save reparsed
+                          parse-tolerant
+                            make(token-source, bind(file, doc/file), bind text, doc/text)
+                        save suppress, suppressions(reparsed/tree)
             save sevs, lint-severities(server/config)
             save setting
               make lint-setting

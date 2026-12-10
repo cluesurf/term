@@ -27,6 +27,17 @@
 load @term/base/maybe
   find maybe
 
+load @term/base/environment
+  find has-variable
+  find variable
+
+load @term/base/process/current
+  find read, name read-current
+
+load @term/base/float
+  find to-decimal
+  find to-number
+
 load @term/base/path
   find join, name path-join
   find relative-path
@@ -34,14 +45,31 @@ load @term/base/path
 load @term/base/file/blocking
   find read, name read-text
   find exists, name path-exists
+  find write-path
+  find rename-path
+
+load @term/base/file/create
+  find make-folder
 
 load @term/base/json
   find parse, name parse-json
+  find stringify, name json-stringify
   find get-field
+  find set-field
+  find make-object
+  find make-array
+  find push-item
+  find from-text
+  find from-number
+  find from-boolean
   find is-object
   find is-array
   find is-text, name json-is-text
+  find is-boolean, name json-is-boolean
   find as-text, name json-as-text
+  find as-number, name json-as-number
+  find as-boolean, name json-as-boolean
+  find json-kind
   find array-size
   find array-item
   find object-keys
@@ -68,6 +96,7 @@ load @term/cli/work/build/role-reading
   find role-reader
   find make-role-reader
   find role-of, name role-of-file
+  find lean-of, name lean-of-file
 
 load @term/cli/work/build/build-input
   find build-input
@@ -81,6 +110,10 @@ load @term/cli/work/preprocess/test-rewriting
 # term-self-host-001-2049)
 load @term/cli/work/build/project-compiling
   find build-request
+  find memo-hands
+
+load @term/cli/work/small/home-folder
+  find project-home
 
 load @term/compiler/parser/diagnostic
   find diagnostic
@@ -88,7 +121,20 @@ load @term/compiler/parser/diagnostic
 load @term/compiler/compile/node
   find statement
 
+load @term/compiler/compile/loading
+  find source, name module-source
+  find collect-modules
+  find scan-parsed
+  find import-scan
+  find walked-module
+
+load @term/compiler/compile/loading-parses
+  find parse-memo
+  find fresh-parse-memo
+  find parse-remembered
+
 load @term/compiler/compile/program-entry
+  find caller-hands
   find compile-result
   find compile-text
 
@@ -98,12 +144,26 @@ load @term/compiler/compile/program-proofs
 load @term/compiler/check/hold-reach
   find failed-obligation
 
+load @term/compiler/check/checker-switches
+  find switches-from-env
+  find switch-key
+
 load @term/cli/work/cache/compile-store
   find project-cache
+  find compiler-version
 
 load @term/cli/work/cache/node-compile-cache
   find compile-cache-state
   find compile-cache-clean
+
+load @term/test/obligation-key
+  find obligation-key, name proof-obligation-key
+
+load @term/test/obligation-store
+  find obligation-cache
+  find hold-verdict
+  find memory-obligation-cache
+  find disk-obligation-cache
 
 # which tasks are pure: check/purity.tree, where check/facts.ts was docked until
 # term-self-host-001-0959
@@ -302,10 +362,339 @@ task framed-problem
       bind diagnostic, diagnostic
       bind text, void
 
+# cache hit/miss stats for the most recent `hold-project` invocation
+form hold-cache-stats
+  mark shared
+  link checked, like number
+  link cached, like number
+  link store-size, like number
+
+host last-hold-stats
+  make hold-cache-stats
+    bind checked, 0
+    bind cached, 0
+    bind store-size, 0
+
+task read-last-hold-stats
+  like hold-cache-stats
+
+  back last-hold-stats
+
+# cached per-file proof summary stored beside `obligation-store` verdicts so a
+# verified hit replays exact tier-0, kernel, and trust-ledger counts without
+# re-checking the file
+form cached-file-proof
+  link total, like number
+  link proven, like number
+  link uncertified, like number
+  link kernel-proven, like number
+  link kernel-commands, like number
+  link kernel-declined, like number
+  link kinds, like list, like text
+  link lowering, like list, like text
+  link native, like list, like text
+  link axioms, like list, like text
+  link unending, like list, like text
+  link roaming, like list, like text
+
+task env-flag-enabled
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  fork test, not(has-variable(name))
+    hold
+      back false
+  save raw, variable(name)
+  back and(is-unequal(raw, ''), and(is-unequal(raw, '0'), is-unequal(raw, 'false')))
+
+task hold-cache-disabled
+  like boolean
+
+  mark private
+
+  fork test, env-flag-enabled('TERM_NO_PROVE_CACHE')
+    hold
+      back true
+  save args, read-current()/arguments
+
+  walk args
+    take arg
+    fork test, is-equal(arg, '--no-cache')
+      hold
+        back true
+  back false
+
+task hold-force-fresh
+  like boolean
+
+  mark private
+
+  fork test, env-flag-enabled('TERM_PROVE_FRESH')
+    hold
+      back true
+  save args, read-current()/arguments
+
+  walk args
+    take arg
+    fork test
+      or(is-equal(arg, '--force'), or(is-equal(arg, '-f'), is-equal(arg, '--fresh')))
+      hold
+        back true
+  back false
+
+task hold-prover-fingerprint
+  take rel, like text
+  take role, like text
+  take lean, like boolean
+
+  like text
+
+  mark private
+
+  save switches, switch-key(switches-from-env())
+  save budget, ''
+
+  fork test, has-variable('TERM_PROOF_BUDGET')
+    hold
+      save budget, variable('TERM_PROOF_BUDGET')
+  back 'hold-project:v1:{compiler-version()}:{switches}:{budget}:{role}:{lean}:{rel}'
+
+# compute the obligation-store key for one file from its buildable text, the text
+# and reader settings of every module in its transitive import closure, and the
+# prover fingerprint. Returns empty text if dependency resolution fails so the
+# file is always freshly checked
+task hold-file-key
+  take file, like text
+  take rel, like text
+  take text, like text
+  take reader, like role-reader
+  take hands, like caller-hands
+  take memo, like parse-memo
+  take walked
+    like hash
+      like text
+      like walked-module
+
+  like text
+
+  mark private
+
+  save scan
+    task
+      take given, like module-source
+
+      like import-scan
+
+      back scan-parsed(parse-remembered(memo, given))
+  save key, ''
+
+  fork
+    mark unsafe
+    save collected
+      collect-modules
+        make(module-source, bind(file, file), bind text, text)
+        hands/resolve
+        scan
+        walked
+        false
+    fork test, is-equal(collected/diagnostics/length, 0)
+      hold
+        save deps, make list
+        walk collected/sources
+          take found
+          fork test, is-unequal(found/file, file)
+            hold
+              save dep-role, role-text(reader, found/file)
+              save dep-lean, lean-of-file(reader, found/file)
+              deps/push('{found/file}\n{dep-role}\n{dep-lean}\n{found/text}')
+        save own-role, role-text(reader, file)
+        save own-lean, lean-of-file(reader, file)
+        save version, hold-prover-fingerprint(rel, own-role, own-lean)
+        save key, proof-obligation-key(text, deps, version)
+  halt take
+    take problem
+    save key, ''
+  back key
+
+task proof-texts-json
+  take items, like list, like text
+
+  like dynamic
+
+  mark private
+
+  save arr, make-array()
+
+  walk items
+    take one
+    save arr, push-item(arr, from-text(one))
+  back arr
+
+task proof-texts-from-json
+  take value, like dynamic
+
+  like list, like text
+
+  mark private
+
+  save out, make list
+
+  fork test, not(is-array(value))
+    hold
+      back out
+  save size, array-size(value)
+  save at, 0
+
+  walk test
+    hook test, is-below(at, size)
+    hook hold
+      save one, array-item(value, at)
+      fork test, json-is-text(one)
+        hold
+          out/push(json-as-text(one))
+      save at, add(at, 1)
+  back out
+
+task proof-number-from-json
+  take obj, like dynamic
+  take field-name, like text
+
+  like number
+
+  mark private
+
+  save val, get-field(obj, field-name)
+
+  fork test, is-equal(json-kind(val), 'number')
+    hold
+      back to-number(json-as-number(val))
+  back 0
+
+task cached-proof-to-json
+  take entry, like cached-file-proof
+
+  like dynamic
+
+  mark private
+
+  save obj, make-object()
+  save obj, set-field(obj, 'total', from-number(to-decimal(entry/total)))
+  save obj, set-field(obj, 'proven', from-number(to-decimal(entry/proven)))
+  save obj
+    set-field(obj, 'uncertified', from-number(to-decimal(entry/uncertified)))
+  save obj
+    set-field(obj, 'kernelProven', from-number(to-decimal(entry/kernel-proven)))
+  save obj
+    set-field(obj, 'kernelCommands', from-number(to-decimal(entry/kernel-commands)))
+  save obj
+    set-field(obj, 'kernelDeclined', from-number(to-decimal(entry/kernel-declined)))
+  save obj, set-field(obj, 'kinds', proof-texts-json(entry/kinds))
+  save obj, set-field(obj, 'lowering', proof-texts-json(entry/lowering))
+  save obj, set-field(obj, 'native', proof-texts-json(entry/native))
+  save obj, set-field(obj, 'axioms', proof-texts-json(entry/axioms))
+  save obj, set-field(obj, 'unending', proof-texts-json(entry/unending))
+  save obj, set-field(obj, 'roaming', proof-texts-json(entry/roaming))
+  back obj
+
+task cached-proof-from-json
+  take obj, like dynamic
+
+  like maybe, like cached-file-proof
+
+  mark private
+
+  fork test, not(is-object(obj))
+    hold
+      back make none
+  back
+    make some
+      make cached-file-proof
+        bind total, proof-number-from-json(obj, 'total')
+        bind proven, proof-number-from-json(obj, 'proven')
+        bind uncertified, proof-number-from-json(obj, 'uncertified')
+        bind kernel-proven, proof-number-from-json(obj, 'kernelProven')
+        bind kernel-commands, proof-number-from-json(obj, 'kernelCommands')
+        bind kernel-declined, proof-number-from-json(obj, 'kernelDeclined')
+        bind kinds, proof-texts-from-json(get-field(obj, 'kinds'))
+        bind lowering, proof-texts-from-json(get-field(obj, 'lowering'))
+        bind native, proof-texts-from-json(get-field(obj, 'native'))
+        bind axioms, proof-texts-from-json(get-field(obj, 'axioms'))
+        bind unending, proof-texts-from-json(get-field(obj, 'unending'))
+        bind roaming, proof-texts-from-json(get-field(obj, 'roaming'))
+
+task load-proof-summaries
+  take folder, like text
+
+  like hash
+    like text
+    like cached-file-proof
+
+  mark private
+
+  save table
+    like hash
+      like text
+      like cached-file-proof
+    make hash
+  save file, path-join(folder, 'project-proofs.json')
+
+  fork test, not(path-exists(file))
+    hold
+      back table
+  fork
+    mark unsafe
+    save parsed, parse-json(read-text(file))
+    fork test, is-object(parsed)
+      hold
+        walk object-keys(parsed)
+          take key
+          sift cached-proof-from-json(get-field(parsed, key))
+            case some
+              link entry
+              save table/{key}, entry
+            case none
+              save skipped, 0
+  halt take
+    take problem
+    save table, make hash
+  back table
+
+task save-proof-summaries
+  take folder, like text
+  take table
+    like hash
+      like text
+      like cached-file-proof
+
+  like void
+
+  mark private
+
+  fork
+    mark unsafe
+    make-folder(folder)
+    save obj, make-object()
+    walk table/keys()
+      take key
+      save obj, set-field(obj, key, cached-proof-to-json(table/get(key)))
+    save file, path-join(folder, 'project-proofs.json')
+    save temp, '{file}.{read-current()/id}.tmp'
+    fork test, write-path(temp, json-stringify(obj))
+      hold
+        rename-path(temp, file)
+  halt take
+    take problem
+    save dropped, 0
+
 task hold-project
   take root, like text
   take files, like list, like text
   take found, like hold-found
+  take use-cache, like boolean, fall true
+  take force-fresh, like boolean, fall false
 
   like hold-summary
 
@@ -317,6 +706,31 @@ task hold-project
   save cache-clean, compile-cache-clean(cache)
   save finder, make-deck-finder()
   save reader, make-role-reader(root)
+  save cache-enabled, and(use-cache, not(hold-cache-disabled()))
+  save fresh-run, or(force-fresh, hold-force-fresh())
+  save hold-parts, make list
+  hold-parts/push('hold')
+  save hold-dir, project-home(root, hold-parts)
+  save store, memory-obligation-cache()
+  save summaries
+    like hash
+      like text
+      like cached-file-proof
+    make hash
+  fork test, cache-enabled
+    hold
+      save store, disk-obligation-cache(hold-dir)
+      save summaries, load-proof-summaries(hold-dir)
+  save summaries-dirty, false
+  save parse-memo, fresh-parse-memo(2048)
+  save walk-hands, memo-hands(resolver, parse-memo)
+  save walked
+    like hash
+      like text
+      like walked-module
+    make hash
+  save checked-files, 0
+  save cached-files, 0
   save failed, make list
   save open, make list
   save failures, make list
@@ -349,7 +763,53 @@ task hold-project
       case readable
         link readable-text
         save text, readable-text
-    # no env and no parse memo of its own, as hold.ts asked compile.ts
+    save key
+      hold-file-key(file, rel, text, reader, walk-hands, parse-memo, walked)
+    # replay verified proof verdicts from obligation-store when body, transitive
+    # dependencies, reader settings, and prover fingerprint are all unchanged
+    fork test
+      and cache-enabled
+        and(not(fresh-run), is-unequal(key, ''))
+      hold
+        save getter, store/get
+        sift getter(key)
+          case some
+            link verdict
+            fork test, and(verdict/ok, summaries/has(key))
+              hold
+                save kept, summaries/get(key)
+                save total, add(total, kept/total)
+                save proven, add(proven, kept/proven)
+                save uncertified, add(uncertified, kept/uncertified)
+                save kernel-proven-count
+                  add(kernel-proven-count, kept/kernel-proven)
+                save kernel-commands-count
+                  add(kernel-commands-count, kept/kernel-commands)
+                save kernel-declined-count
+                  add(kernel-declined-count, kept/kernel-declined)
+                walk kept/kinds
+                  take one-kind
+                  kinds/push(one-kind)
+                walk kept/lowering
+                  take one-lower
+                  lowering/push(one-lower)
+                walk kept/native
+                  take one-native
+                  native/push(one-native)
+                walk kept/axioms
+                  take one-axiom
+                  axioms/push(one-axiom)
+                walk kept/unending
+                  take one-unending
+                  unending/push(one-unending)
+                walk kept/roaming
+                  take one-roaming
+                  roaming/push(one-roaming)
+                save cached-files, add(cached-files, 1)
+                turn next
+          case none
+            save miss, 0
+    save checked-files, add(checked-files, 1)
     save request
       build-request file
         text
@@ -359,7 +819,7 @@ task hold-project
         finder
         cache-state
         cache-clean
-        make none
+        make some, parse-memo
     save result, compile-text(request)
     fork test, not(result/ok)
       hold
@@ -368,41 +828,62 @@ task hold-project
           take diagnostic
           found/compile/push framed-problem(input, diagnostic, file)
         turn next
+    save file-open-count, 0
     walk result/open-claims
       take claim
+      save file-open-count, add(file-open-count, 1)
       fork test, not(open/contains(claim))
         hold
           open/push claim
+    save file-uncertified, 0
     sift result/uncertified
       case some
         link count
+        save file-uncertified, count
         save uncertified, add(uncertified, count)
       case none
         save nothing, 0
+    save file-kernel-proven, 0
+    save file-kernel-commands, 0
+    save file-kernel-declined, 0
+    save file-kinds, make list
+    save file-lowering, make list
     sift result/kernel
       case some
         link kernel
+        save file-kernel-proven, kernel/proven
+        save file-kernel-commands, kernel/commands
         save kernel-proven-count, add(kernel-proven-count, kernel/proven)
         save kernel-commands-count, add(kernel-commands-count, kernel/commands)
         save declined, kernel/declined
+        save file-kernel-declined, declined/length
         save kernel-declined-count, add(kernel-declined-count, declined/length)
         walk declined
           take one
-          kinds/push reason-kind(one/reason)
+          save kind-name, reason-kind(one/reason)
+          kinds/push(kind-name)
+          file-kinds/push(kind-name)
         walk kernel/statementwise
           take one
-          lowering/push one/reason
+          lowering/push(one/reason)
+          file-lowering/push(one/reason)
       case none
         save nothing, 0
+    save file-total, 0
+    save file-proven, 0
+    save file-failed-obligations, 0
     save raw-tally, result/obligations
     sift raw-tally
       case proofs-obligations
+        save file-total, raw-tally/total
+        save file-proven, raw-tally/proven
         save total, add(total, raw-tally/total)
         save proven, add(proven, raw-tally/proven)
         walk raw-tally/failed
           take failure
+          save file-failed-obligations, add(file-failed-obligations, 1)
           save diagnostic, failure/diagnostic
-          save key
+          save ob-key
             obligation-key rel
               failure/task
               to-text(failure/origin)
@@ -411,12 +892,16 @@ task hold-project
           save placed, as-placed(place-problem(input, diagnostic))
           save drawn, render-diagnostic(placed/diagnostic, placed/text)
           failures/push
-            make(hold-failure, bind(key, key), bind(message, message), bind render, drawn)
-          save found/obligations/{key}, framed-problem(input, diagnostic, file)
+            make(hold-failure, bind(key, ob-key), bind(message, message), bind render, drawn)
+          save found/obligations/{ob-key}, framed-problem(input, diagnostic, file)
       miss save nothing, 0
     # the trust ledger, from what this file owns (every compile that builds keeps
     # its program, empty for a file that
     # is not one)
+    save file-native, make list
+    save file-axioms, make list
+    save file-unending, make list
+    save file-roaming, make list
     save program, result/program
     save pure, purity(program)/pure
     walk program
@@ -449,16 +934,19 @@ task hold-project
           fork test, roam
             hold
               roaming/push ledger-entry
+              file-roaming/push ledger-entry
           # a `mark roam` task is counted once, as roaming: the prover reads it as
           # no function (it may never
           # return), and it reaches no native code
           fork test, axiom
             hold
               axioms/push ledger-entry
+              file-axioms/push ledger-entry
             miss
               fork test, and(not(roam), not(pure/contains(name)))
                 hold
                   native/push ledger-entry
+                  file-native/push ledger-entry
         miss turn next
     walk result/warnings
       take warning
@@ -466,7 +954,47 @@ task hold-project
         and is-equal(warning/name, 'non-terminating')
           or(is-equal(warning/file, file), is-equal(warning/file, ''))
         hold
-          unending/push '{rel}:{add(warning/span/start/line, 1)}'
+          save unending-entry, '{rel}:{add(warning/span/start/line, 1)}'
+          unending/push(unending-entry)
+          file-unending/push(unending-entry)
+    # persist verified clean files (zero compile errors, zero failed obligations,
+    # zero open claims) into obligation-store + companion summary table
+    fork test
+      and is-equal(file-failed-obligations, 0)
+        and(is-equal(file-open-count, 0), is-unequal(key, ''))
+      hold
+        save setter, store/set
+        setter key
+          make hold-verdict
+            bind ok, true
+            bind label, rel
+            bind backends, make list
+        save summaries/{key}
+          make cached-file-proof
+            bind total, file-total
+            bind proven, file-proven
+            bind uncertified, file-uncertified
+            bind kernel-proven, file-kernel-proven
+            bind kernel-commands, file-kernel-commands
+            bind kernel-declined, file-kernel-declined
+            bind kinds, file-kinds
+            bind lowering, file-lowering
+            bind native, file-native
+            bind axioms, file-axioms
+            bind unending, file-unending
+            bind roaming, file-roaming
+        save summaries-dirty, true
+  fork test, cache-enabled
+    hold
+      save saver, store/save
+      saver()
+      fork test, summaries-dirty
+        hold
+          save-proof-summaries(hold-dir, summaries)
+  save sizer, store/size
+  save last-hold-stats/checked, checked-files
+  save last-hold-stats/cached, cached-files
+  save last-hold-stats/store-size, sizer()
   save keys, make list
 
   walk failures

@@ -72,12 +72,14 @@ load @term/base/machine
 
 load @term/base/path
   find join, name path-join
+  find directory, name path-directory
 
 load @term/base/file/blocking
   find exists, name path-exists
   find read, name read-file
   find stat, name path-stat
   find write-path
+  find rename-path
   find resolve-real
   find list, name list-dir
   find path-entry
@@ -87,6 +89,12 @@ load @term/base/file/create
 
 load @term/base/file/copy
   find copy-path
+
+load @term/base/file/remove
+  find remove-all
+
+load @term/base/file/permission
+  find write, name write-permission
 
 load @term/base/process/run-wait
   find run-wait
@@ -101,6 +109,13 @@ load @term/compiler/compile/main-entry
   find entry-of
   find native-main
   find crates-named
+
+load @term/compiler/compile/target-source
+  find file-text
+  find unit-files
+  find rust-workspace-files
+  find rust-workspace-from-source
+  find rust-workspace-from-units
 
 # Kotlin's import hoist, where compile/kotlin.ts was docked until
 # term-self-host-001-0957
@@ -177,6 +192,11 @@ form native-build-ask
   link folder, like text
   link name, like text
   link entry, like text, fall ''
+  link profile, like text, fall ''
+  link target-dir, like text, fall ''
+  link unit-files, like list, like list, like text
+    fall make list
+  link unit-main, like text, fall ''
 
 form rust-build-ask
   link source, like text
@@ -187,6 +207,7 @@ form rust-build-ask
   link entry, like text, fall ''
   link wasm-target, like text, fall ''
   link wasm-mode, like text, fall ''
+  link profile, like text, fall ''
 
 # resolved WebAssembly target choice for `--emit wasm`
 form wasm-selection
@@ -221,6 +242,67 @@ task refused-build
       bind ok, false
       bind reason, reason
 
+# Write `body` to `file` only when `file` is absent or its UTF-8 bytes differ,
+# preserving mtime (and Cargo/rustc incremental caches) when emitted content is
+# identical. Answers true when written, false when skipped.
+task write-text-if-changed
+  take file, like text
+  take body, like text
+
+  like boolean
+
+  fork test, path-exists(file)
+    hold
+      save same, false
+      fork
+        mark unsafe
+        save same, is-equal(read-file(file), body)
+      halt take
+        take problem
+        save same, false
+      fork test, same
+        hold
+          back false
+  fork test, not(write-path(file, body))
+    hold
+      halt 'could not write {file}'
+  back true
+
+# Atomic write-if-changed via sibling temp + rename, safe for shared cache
+# directories read/written concurrently across processes.
+task write-text-if-changed-atomic
+  take file, like text
+  take body, like text
+
+  like boolean
+
+  fork test, path-exists(file)
+    hold
+      save same, false
+      fork
+        mark unsafe
+        save same, is-equal(read-file(file), body)
+      halt take
+        take problem
+        save same, false
+      fork test, same
+        hold
+          back false
+  save temp, '{file}.tmp.{read-process()/id}'
+
+  fork test, not(write-path(temp, body))
+    hold
+      halt 'could not write {temp}'
+  fork test, not(rename-path(temp, file))
+    hold
+      fork
+        mark unsafe
+        remove-all(temp)
+      halt take
+        take problem
+      halt 'could not rename {temp} to {file}'
+  back true
+
 task write-text
   take file, like text
   take body, like text
@@ -229,9 +311,123 @@ task write-text
 
   mark private
 
-  fork test, not(write-path(file, body))
+  write-text-if-changed(file, body)
+
+# Best-effort ad-hoc codesign on macOS so freshly linked or installed Mach-O
+# binaries always carry a valid signature and never trigger AMFI `Killed: 9`.
+task sign-binary-darwin
+  take binary, like text
+
+  like void
+
+  fork test, is-unequal(read-platform(), 'darwin')
     hold
-      halt 'could not write {file}'
+      back
+  save args, make list
+  args/push('-s')
+  args/push('-')
+  args/push('--force')
+  args/push(binary)
+
+  fork
+    mark unsafe
+    run-wait('codesign', args, '', '')
+  halt take
+    take problem
+
+# Quietly remove a temporary file on error paths.
+task remove-quietly
+  take path, like text
+
+  like void
+
+  mark private
+
+  fork
+    mark unsafe
+    remove-all(path)
+  halt take
+    take problem
+
+# Atomically install a compiled executable to `dest` via sibling temp + rename
+# (creating a fresh inode so macOS kernel vnode CS_VALID cache is never
+# invalidated in place) plus best-effort ad-hoc codesign on darwin.
+task install-binary-atomic
+  take from, like text
+  take dest, like text
+  take is-windows, like boolean
+    fall false
+
+  like void
+
+  make-folder(path-directory(dest))
+  save temp, '{dest}.tmp.{read-process()/id}'
+  copy-path(from, temp)
+
+  fork test, and(not(is-windows), is-unequal(read-platform(), 'win32'))
+    hold
+      fork
+        mark unsafe
+        write-permission(temp, 493)
+      halt take
+        take problem
+  fork test, not(is-windows)
+    hold
+      sign-binary-darwin(temp)
+  fork test, not(rename-path(temp, dest))
+    hold
+      copy-path(from, dest)
+      remove-quietly(temp)
+      fork test, not(is-windows)
+        hold
+          sign-binary-darwin(dest)
+
+# Resolve the Rust build profile (`dev` vs `release`): explicit ask takes
+# precedence over `TERM_RUST_PROFILE`, defaulting to `release` for shipping builds.
+task resolve-rust-profile
+  take requested, like text
+    fall ''
+
+  like text
+
+  save req, trim(requested)
+
+  fork test, or(is-equal(req, 'dev'), is-equal(req, 'debug'))
+    hold
+      back 'dev'
+  fork test, is-equal(req, 'release')
+    hold
+      back 'release'
+  save env-profile, trim(variable-or('TERM_RUST_PROFILE', ''))
+
+  fork test, or(is-equal(env-profile, 'dev'), is-equal(env-profile, 'debug'))
+    hold
+      back 'dev'
+  fork test, is-equal(env-profile, 'release')
+    hold
+      back 'release'
+  back 'release'
+
+# Valid Rust crate identifier derived from a program name so `--crate-name` stays
+# stable across atomic `.tmp.<pid>` output paths and `-C incremental` sessions.
+task rust-crate-ident
+  take name, like text
+
+  like text
+
+  mark private
+
+  save raw, replace-all(binary-of(name), '-', '_')
+
+  fork test, is-equal(char-count(raw), 0)
+    hold
+      back 'term_app'
+  save first, char-code-at(raw, 0)
+
+  fork test, and(is-minimum(first, 97), is-maximum(first, 122))
+    hold
+      back raw
+  back 'term_{raw}'
 
 # the node executable that runs a built node or wasm bundle: process.execPath under
 # node, `node` under native targets
@@ -454,14 +650,14 @@ task cargo-target-triple
   back trim(variable-or('TERM_CARGO_TARGET', ''))
 
 # Cargo.toml manifest for a generated Rust project. Release builds optimize for
-# binary size (`opt-level = "s"`,
-# `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`) now
-# that jobs and defects propagate
-# cooperatively via typed `Result` without `catch_unwind`. Callers may still pass
-# `panic-mode = "unwind"` explicitly,
-# LLVM IR emission passes `lto-mode = "false"` so `cargo rustc -- --emit=llvm-ir`
-# writes one module `.ll` instead of
-# thin-LTO `.rcgu.ll` fragments, and bare `wasm32-unknown-unknown` builds pass
+# binary size (`opt-level = "s"`, `lto = "thin"`, `codegen-units = 1`,
+# `panic = "abort"`, `strip = "symbols"`) now that jobs and defects propagate
+# cooperatively via typed `Result` without `catch_unwind`. Dev builds optimize for
+# fast incremental compilation (`opt-level = 0`, `lto = false`,
+# `incremental = true`, `codegen-units = 16`, `debug = 0`). Callers may still pass
+# `panic-mode = "unwind"` explicitly, LLVM IR emission passes `lto-mode = "false"`
+# so `cargo rustc -- --emit=llvm-ir` writes one module `.ll` instead of thin-LTO
+# `.rcgu.ll` fragments, and bare `wasm32-unknown-unknown` builds pass
 # `crate-kind = "cdylib"`.
 task cargo-manifest-text
   take binary, like text
@@ -472,6 +668,10 @@ task cargo-manifest-text
     fall 'thin'
   take crate-kind, like text
     fall 'bin'
+  take profile, like text
+    fall 'release'
+  take workspace-section, like text
+    fall ''
 
   like text
 
@@ -485,7 +685,10 @@ task cargo-manifest-text
   fork test, is-equal(crate-kind, 'cdylib')
     hold
       save lib-section, '\n[lib]\ncrate-type = ["cdylib"]\n'
-  back '[package]\nname = "{binary}"\nversion = "0.1.0"\nedition = "2021"\n{lib-section}\n[dependencies]\n{listed}\n\n[profile.release]\nopt-level = "s"\nlto = {lto-value}\ncodegen-units = 1\npanic = "{panic-mode}"\nstrip = "symbols"\n'
+  fork test, or(is-equal(profile, 'dev'), is-equal(profile, 'debug'))
+    hold
+      back '{workspace-section}[package]\nname = "{binary}"\nversion = "0.1.0"\nedition = "2021"\n{lib-section}\n[dependencies]\n{listed}\n\n[profile.dev]\nopt-level = 0\nlto = false\nincremental = true\ncodegen-units = 16\ndebug = 0\npanic = "{panic-mode}"\n'
+  back '{workspace-section}[package]\nname = "{binary}"\nversion = "0.1.0"\nedition = "2021"\n{lib-section}\n[dependencies]\n{listed}\n\n[profile.release]\nopt-level = "s"\nlto = {lto-value}\ncodegen-units = 1\npanic = "{panic-mode}"\nstrip = "symbols"\n'
 
 # select the Rust WebAssembly target triple for `--emit wasm`:
 # - explicit bare mode (`wasm-mode = "bare"` or `requested =
@@ -831,12 +1034,28 @@ task cargo-config-text
         '\n[target.\'cfg(target_os = "linux")\']\nrustflags = [{remaps}, "-C", "link-arg=-fuse-ld=lld"]\n'
   back '[build]\nrustflags = [{remaps}]\n\n[target.\'cfg(target_os = "macos")\']\nrustflags = [{remaps}, "-C", "link-arg=-Wl,-oso_prefix,{real-toml}/"]\n{linux-section}\n[env]\nSOURCE_DATE_EPOCH = \{ value = "{epoch-toml}", force = false \}\nZERO_AR_DATE = \{ value = "1", force = false \}\n'
 
+# `.cargo/config.toml` for fast incremental `dev` builds: omits per-project
+# `--remap-path-prefix` and `-oso_prefix` flags so every dev project and native
+# test slot shares identical `RUSTFLAGS` and reuses 100% of `CARGO_TARGET_DIR`
+# dependency and `term_runtime` artifacts.
+task cargo-dev-config-text
+  take fast-linker, like text
+    fall ''
+
+  like text
+
+  fork test, is-equal(fast-linker, 'mold')
+    hold
+      back '[target.\'cfg(target_os = "linux")\']\nlinker = "clang"\nrustflags = ["-C", "link-arg=-fuse-ld=mold"]\n'
+  fork test, is-equal(fast-linker, 'lld')
+    hold
+      back '[target.\'cfg(target_os = "linux")\']\nrustflags = ["-C", "link-arg=-fuse-ld=lld"]\n'
+  back '# dev build: omit per-project rustflags so shared CARGO_TARGET_DIR caches hit\n'
+
 # shared target directory for Cargo crate builds: respects `CARGO_TARGET_DIR` when
 # set, else a shared temp cache dir
 task shared-cargo-target-dir
   like text
-
-  mark private
 
   save env-dir, trim(variable-or('CARGO_TARGET_DIR', ''))
 
@@ -939,37 +1158,37 @@ task find-emitted-llvm-ir
 #                        reads them
 task pin-cargo-project
   take project, like text
+  take profile, like text
+    fall 'release'
+  take force-lock, like boolean
+    fall false
 
   like void
 
   mark private
 
-  sift running-stdlib-base()
-    case some
-      link stdlib
-      fork test, is-unequal(stdlib, '')
-        hold
-          save lock, path-join(stdlib, 'code/native/rust/Cargo.lock')
-          fork test, path-exists(lock)
+  save dest-lock, path-join(project, 'Cargo.lock')
+
+  fork test, or(force-lock, not(path-exists(dest-lock)))
+    hold
+      sift running-stdlib-base()
+        case some
+          link stdlib
+          fork test, is-unequal(stdlib, '')
             hold
-              copy-path(lock, path-join(project, 'Cargo.lock'))
-    case none
-      save skipped, 0
+              save lock, path-join(stdlib, 'code/native/rust/Cargo.lock')
+              fork test, path-exists(lock)
+                hold
+                  write-text-if-changed(dest-lock, read-file(lock))
+        case none
+          save skipped, 0
   save channel, variable-or('TERM_RUST_TOOLCHAIN', '')
 
   fork test, not(is-equal(channel, ''))
     hold
       save channel-toml, toml-basic(channel)
-      write-text path-join(project, 'rust-toolchain.toml')
+      write-text-if-changed path-join(project, 'rust-toolchain.toml')
         '[toolchain]\nchannel = "{channel-toml}"\n'
-  save real, resolve-real(project)
-  save home, known-directory('home')
-  save cargo-home, variable-or('CARGO_HOME', path-join(home, '.cargo'))
-  save epoch, variable-or('SOURCE_DATE_EPOCH', '315532800')
-  save real-toml, toml-path(real)
-  save home-toml, toml-path(home)
-  save cargo-home-toml, toml-path(cargo-home)
-  save epoch-toml, toml-basic(epoch)
   save fast-linker, ''
 
   fork test, is-unequal(trim(variable-or('TERM_CARGO_LINKER', '')), 'default')
@@ -978,6 +1197,20 @@ task pin-cargo-project
   save config, path-join(project, '.cargo')
   make-folder(config)
 
+  fork test, or(is-equal(profile, 'dev'), is-equal(profile, 'debug'))
+    hold
+      write-text-if-changed path-join(config, 'config.toml')
+        cargo-dev-config-text(fast-linker)
+      back
+  save real, resolve-real(project)
+  save home, known-directory('home')
+  save cargo-home, variable-or('CARGO_HOME', path-join(home, '.cargo'))
+  save epoch, variable-or('SOURCE_DATE_EPOCH', '315532800')
+  save real-toml, toml-path(real)
+  save home-toml, toml-path(home)
+  save cargo-home-toml, toml-path(cargo-home)
+  save epoch-toml, toml-basic(epoch)
+
   # macOS ld64 hashes N_OSO object paths into LC_UUID for C/asm crates
   # (ring/aws-lc-sys) unless -oso_prefix strips
   # the build directory prefix and ZERO_AR_DATE=1 zeroes ar timestamps
@@ -985,8 +1218,74 @@ task pin-cargo-project
   # detected fast Linux linker). Paths are normalized to forward slashes in TOML
   # basic strings so Windows backslashes
   # and POSIX apostrophes both parse cleanly.
-  write-text path-join(config, 'config.toml')
+  write-text-if-changed path-join(config, 'config.toml')
     cargo-config-text(home-toml, cargo-home-toml, real-toml, epoch-toml, fast-linker)
+
+# Materialize the stable `term_runtime` workspace library crate via
+# write-if-changed (atomically when placed in a shared target directory).
+task write-rust-runtime-crate
+  take runtime-dir, like text
+  take manifest, like text
+  take lib-source, like text
+  take atomic, like boolean
+
+  like void
+
+  mark private
+
+  save src-dir, path-join(runtime-dir, 'src')
+  make-folder(src-dir)
+
+  fork test, atomic
+    hold
+      write-text-if-changed-atomic(path-join(runtime-dir, 'Cargo.toml'), manifest)
+      write-text-if-changed-atomic(path-join(src-dir, 'lib.rs'), lib-source)
+    miss
+      write-text-if-changed(path-join(runtime-dir, 'Cargo.toml'), manifest)
+      write-text-if-changed(path-join(src-dir, 'lib.rs'), lib-source)
+
+# Concatenate all emitted unit files into one text for entry detection, main
+# generation, and external crate scanning when `--units` is combined with
+# `--compile` / `--run`.
+task join-unit-sources
+  take pairs, like list, like list, like text
+
+  like text
+
+  mark private
+
+  save bodies, make list
+
+  walk pairs
+    take one, like list, like text
+    fork test, is-above(one/length, 1)
+      hold
+        bodies/push(get(one, 1))
+  back join(bodies, '\n\n')
+
+# Convert `[name, text]` pairs from `units-emitted` into `target-source`'s
+# typed `unit-files`.
+task unit-files-from-pairs
+  take main-name, like text
+  take pairs, like list, like list, like text
+
+  like unit-files
+
+  mark private
+
+  save files, like list, like file-text
+    make list
+
+  walk pairs
+    take one, like list, like text
+    fork test, is-above(one/length, 1)
+      hold
+        files/push
+          make(file-text, bind(name, get(one, 0)), bind text, get(one, 1))
+  back
+    make unit-files
+      bind main, main-name
+      bind files, files
 
 # avoid linking macOS Security/SystemConfiguration/CoreServices/CoreFoundation
 # frameworks at startup (07-the-binary.md):
@@ -1028,6 +1327,8 @@ task build-native
       bind folder, field-text(input, 'folder', '')
       bind name, field-text(input, 'name', '')
       bind entry, field-text(input, 'entry', '')
+      bind profile, field-text(input, 'profile', '')
+      bind target-dir, field-text(input, 'target-dir', '')
   back build-native-typed(asked)
 
 task build-native-typed
@@ -1037,7 +1338,12 @@ task build-native-typed
 
   save target, input/target
   save source, input/source
+  save has-units, is-above(input/unit-files/length, 0)
+  save combined-source, source
 
+  fork test, has-units
+    hold
+      save combined-source, join-unit-sources(input/unit-files)
   save emit-only
     and(is-equal(target, 'rust'), cargo-flag-enabled('TERM_CARGO_EMIT_ONLY'))
   fork test, not(emit-only)
@@ -1059,7 +1365,7 @@ task build-native-typed
             refused-build '{names} {verb} not installed, which a {target} build needs'
   save entry, ''
 
-  sift entry-of(target, source, named-entry(input/entry))
+  sift entry-of(target, combined-source, named-entry(input/entry))
     case none
       fork test, is-unequal(input/entry, '')
         hold
@@ -1077,7 +1383,7 @@ task build-native-typed
     hold
       save file, '{stem}.ts'
       save main, native-main('node', source, entry, true)
-      write-text(file, '{source}\n{main}\n')
+      write-text-if-changed(file, '{source}\n{main}\n')
       save artifact, '{stem}.mjs'
       save points, make list
       points/push(file)
@@ -1107,9 +1413,12 @@ task build-native-typed
       back built-ok(command, artifact)
   fork test, is-equal(target, 'rust')
     hold
-      save main, native-main('rust', source, entry, true)
+      save profile, resolve-rust-profile(input/profile)
+      save is-dev, is-equal(profile, 'dev')
+      save main, native-main('rust', combined-source, entry, true)
       save full, '{source}\n{main}\n'
-      save crates, crates-named(full, cargo-toml-text())
+      save crate-scan, '{combined-source}\n{main}\n'
+      save crates, crates-named(crate-scan, cargo-toml-text())
       # a program that names a crate (or emit-only mode) is a cargo project with
       # those crates alone
       fork test, or(is-above(crates/length, 0), emit-only)
@@ -1123,16 +1432,88 @@ task build-native-typed
           save binary, binary-of(input/name)
           save source-dir, path-join(project, 'src')
           make-folder(source-dir)
-          save listed, join(lean-crates(crates), '\n')
+          save locked-mode, cargo-flag-enabled('TERM_CARGO_LOCKED')
+          save use-workspace-runtime, and(not(emit-only), not(locked-mode))
+          save project-target-dir, path-join(project, 'target')
+          save effective-target-dir, project-target-dir
+          save asked-target-dir, trim(input/target-dir)
+          fork test, is-unequal(asked-target-dir, '')
+            hold
+              save effective-target-dir, asked-target-dir
+            miss
+              save env-target-dir, trim(variable-or('CARGO_TARGET_DIR', ''))
+              fork test, is-unequal(env-target-dir, '')
+                hold
+                  save effective-target-dir, env-target-dir
+                miss
+                  fork test, and(is-dev, not(emit-only))
+                    hold
+                      save effective-target-dir, shared-cargo-target-dir()
+          save dep-lines, lean-crates(crates)
+          save workspace-section, ''
+          fork test, use-workspace-runtime
+            hold
+              save ws, rust-workspace-from-source(full)
+              fork test, has-units
+                hold
+                  save umain, input/unit-main
+                  fork test, is-equal(umain, '')
+                    hold
+                      save umain, 'main.rs'
+                  save ws
+                    rust-workspace-from-units
+                      unit-files-from-pairs(umain, input/unit-files)
+                      main
+              fork test, ws/uses-runtime-crate
+                hold
+                  fork test, is-dev
+                    hold
+                      save runtime-dir, path-join(effective-target-dir, 'term-runtime')
+                      write-rust-runtime-crate
+                        runtime-dir
+                        ws/runtime-manifest
+                        ws/runtime-lib
+                        true
+                      dep-lines/push 'term_runtime = \{ path = "{toml-path(runtime-dir)}" \}'
+                      save workspace-section, '[workspace]\n\n'
+                    miss
+                      save runtime-dir, path-join(project, 'term_runtime')
+                      write-rust-runtime-crate
+                        runtime-dir
+                        ws/runtime-manifest
+                        ws/runtime-lib
+                        false
+                      dep-lines/push 'term_runtime = \{ path = "term_runtime" \}'
+                      save workspace-section, '[workspace]\nmembers = ["term_runtime"]\n\n'
+              walk ws/src-files
+                take src-file, like file-text
+                write-text-if-changed(path-join(source-dir, src-file/name), src-file/text)
+            miss
+              fork test, has-units
+                hold
+                  save umain, input/unit-main
+                  fork test, is-equal(umain, '')
+                    hold
+                      save umain, 'main.rs'
+                  walk input/unit-files
+                    take one, like list, like text
+                    save uname, get(one, 0)
+                    save utext, get(one, 1)
+                    fork test, is-equal(uname, umain)
+                      hold
+                        write-text-if-changed(path-join(source-dir, 'main.rs'), '{utext}\n{main}\n')
+                      miss
+                        write-text-if-changed(path-join(source-dir, uname), utext)
+                miss
+                  write-text-if-changed(path-join(source-dir, 'main.rs'), full)
+          save listed, join(dep-lines, '\n')
           # panic = "abort" drops unwinding tables across the binary: jobs and
-          # defects propagate cooperatively via
-          # typed `Result` without `catch_unwind`. `opt-level = "s"`, `lto =
-          # "thin"`, `codegen-units = 1`, and
-          # `strip = "symbols"` keep release binaries compact.
-          write-text path-join(project, 'Cargo.toml')
-            cargo-manifest-text(binary, listed, 'abort')
-          write-text(path-join(source-dir, 'main.rs'), full)
-          pin-cargo-project(project)
+          # defects propagate cooperatively via typed `Result` without
+          # `catch_unwind`. Release builds optimize for size; dev builds optimize
+          # for fast incremental compilation.
+          write-text-if-changed path-join(project, 'Cargo.toml')
+            cargo-manifest-text(binary, listed, 'abort', 'thin', 'bin', profile, workspace-section)
+          pin-cargo-project(project, profile, emit-only)
           fork test, emit-only
             hold
               save none-to-run, make list
@@ -1140,8 +1521,14 @@ task build-native-typed
           save triple, cargo-target-triple()
           save cargo-args, make list
           cargo-args/push('build')
-          cargo-args/push('--release')
-          fork test, cargo-flag-enabled('TERM_CARGO_LOCKED')
+          fork test, not(is-dev)
+            hold
+              cargo-args/push('--release')
+          fork test, is-unequal(effective-target-dir, project-target-dir)
+            hold
+              cargo-args/push('--target-dir')
+              cargo-args/push(effective-target-dir)
+          fork test, locked-mode
             hold
               cargo-args/push('--locked')
           fork test, is-unequal(triple, '')
@@ -1153,32 +1540,80 @@ task build-native-typed
           fork test, is-unequal(failed, '')
             hold
               back refused-build(failed)
-          save env-target-dir, trim(variable-or('CARGO_TARGET_DIR', ''))
-          save target-dir, path-join(project, 'target')
-          fork test, is-unequal(env-target-dir, '')
-            hold
-              save target-dir, env-target-dir
+          save target-dir, effective-target-dir
           fork test, is-unequal(triple, '')
             hold
               save target-dir, path-join(target-dir, triple)
+          save is-win, or(text-holds(triple, '-windows-'), is-equal(read-platform(), 'win32'))
           save artifact-name, binary
           fork test, text-holds(triple, '-windows-')
             hold
               save artifact-name, '{binary}.exe'
-          save artifact, path-join(path-join(target-dir, 'release'), artifact-name)
+          save profile-dir, 'release'
+          fork test, is-dev
+            hold
+              save profile-dir, 'debug'
+          save artifact, path-join(path-join(target-dir, profile-dir), artifact-name)
           fork test, and(not(path-exists(artifact)), path-exists('{artifact}.exe'))
             hold
               save artifact, '{artifact}.exe'
+          fork test, is-unequal(effective-target-dir, project-target-dir)
+            hold
+              save local-artifact, stem
+              fork test, ends-with(artifact, '.exe')
+                hold
+                  save local-artifact, '{stem}.exe'
+              install-binary-atomic(artifact, local-artifact, is-win)
+              save artifact, local-artifact
+            miss
+              fork test, not(is-win)
+                hold
+                  sign-binary-darwin(artifact)
           save command, make list
           command/push(artifact)
           back built-ok(command, artifact)
-      save file, '{stem}.rs'
-      write-text(file, full)
+      save rust-entry-file, '{stem}.rs'
+      fork test, has-units
+        hold
+          save units-dir, '{stem}-units'
+          make-folder(units-dir)
+          save umain, input/unit-main
+          fork test, is-equal(umain, '')
+            hold
+              save umain, 'main.rs'
+          walk input/unit-files
+            take one, like list, like text
+            save uname, get(one, 0)
+            save utext, get(one, 1)
+            fork test, is-equal(uname, umain)
+              hold
+                write-text-if-changed(path-join(units-dir, 'main.rs'), '{utext}\n{main}\n')
+              miss
+                write-text-if-changed(path-join(units-dir, uname), utext)
+          save rust-entry-file, path-join(units-dir, 'main.rs')
+        miss
+          write-text-if-changed(rust-entry-file, full)
+      save inc-dir, '{stem}-rustc-inc'
+      make-folder(inc-dir)
       save triple, cargo-target-triple()
+      save tmp-bin, '{stem}.tmp.{read-process()/id}'
       save args, make list
       args/push('--edition')
       args/push('2021')
-      args/push('-O')
+      args/push('--crate-name')
+      args/push(rust-crate-ident(input/name))
+      fork test, is-dev
+        hold
+          args/push('-C')
+          args/push('opt-level=0')
+          args/push('-C')
+          args/push('codegen-units=16')
+          args/push('-C')
+          args/push('incremental={inc-dir}')
+        miss
+          args/push('-O')
+          args/push('-C')
+          args/push('incremental={inc-dir}')
       args/push('-C')
       args/push('panic=abort')
       args/push('-A')
@@ -1188,47 +1623,100 @@ task build-native-typed
           args/push('--target')
           args/push(triple)
       args/push('-o')
-      args/push(stem)
-      args/push(file)
+      args/push(tmp-bin)
+      args/push(rust-entry-file)
       save failed, run-tool('rustc', args, '')
       fork test, is-unequal(failed, '')
         hold
+          remove-quietly(tmp-bin)
           back refused-build(failed)
+      fork test, or(is-equal(triple, ''), text-holds(triple, '-apple-darwin'))
+        hold
+          sign-binary-darwin(tmp-bin)
+      fork test, not(rename-path(tmp-bin, stem))
+        hold
+          copy-path(tmp-bin, stem)
+          remove-quietly(tmp-bin)
+          fork test, or(is-equal(triple, ''), text-holds(triple, '-apple-darwin'))
+            hold
+              sign-binary-darwin(stem)
       save command, make list
       command/push(stem)
       back built-ok(command, stem)
   fork test, is-equal(target, 'swift')
     hold
-      save file, '{stem}.swift'
-      save main, native-main('swift', source, entry, true)
-      write-text(file, 'import Foundation\n{source}\n{main}\n')
+      save main, native-main('swift', combined-source, entry, true)
       # a program importing swift-nio or Hummingbird is a SwiftPM package (item
-      # 1218): the flags give swiftc their
-      # modules, which is enough to typecheck, not their libraries, and the link
-      # failed
+      # 1218): the flags give swiftc their modules, which is enough to typecheck,
+      # not their libraries, and the link failed
       fork test
-        or text-holds(source, 'import NIO')
-          text-holds(source, 'import Hummingbird')
+        or text-holds(combined-source, 'import NIO')
+          text-holds(combined-source, 'import Hummingbird')
         hold
-          back swift-package-build(stem, 'import Foundation\n{source}\n{main}\n')
+          back swift-package-build(stem, 'import Foundation\n{combined-source}\n{main}\n')
+      save swift-files, make list
+      fork test, has-units
+        hold
+          save units-dir, '{stem}-units'
+          make-folder(units-dir)
+          save main-swift, path-join(units-dir, 'main.swift')
+          write-text-if-changed(main-swift, 'import Foundation\n{main}\n')
+          swift-files/push(main-swift)
+          walk input/unit-files
+            take one, like list, like text
+            save out-swift, path-join(units-dir, get(one, 0))
+            write-text-if-changed(out-swift, get(one, 1))
+            swift-files/push(out-swift)
+        miss
+          save file, '{stem}.swift'
+          write-text-if-changed(file, 'import Foundation\n{source}\n{main}\n')
+          swift-files/push(file)
+      save tmp-bin, '{stem}.tmp.{read-process()/id}'
       save args, make list
       walk swift-flags()
         take flag, like text
         args/push(flag)
       args/push('-O')
       args/push('-o')
-      args/push(stem)
-      args/push(file)
+      args/push(tmp-bin)
+      walk swift-files
+        take sf, like text
+        args/push(sf)
       save failed, run-tool('swiftc', args, '')
       fork test, is-unequal(failed, '')
         hold
+          remove-quietly(tmp-bin)
           back refused-build(failed)
+      sign-binary-darwin(tmp-bin)
+      fork test, not(rename-path(tmp-bin, stem))
+        hold
+          copy-path(tmp-bin, stem)
+          remove-quietly(tmp-bin)
+          sign-binary-darwin(stem)
       save command, make list
       command/push(stem)
       back built-ok(command, stem)
-  save file, '{stem}.kt'
-  save main, native-main('kotlin', source, entry, true)
-  write-text(file, hoist-kotlin-imports('{source}\n{main}\n'))
+  save main, native-main('kotlin', combined-source, entry, true)
+  save kt-files, make list
+  save kt-main-stem, input/name
+
+  fork test, has-units
+    hold
+      save units-dir, '{stem}-units'
+      make-folder(units-dir)
+      save main-kt, path-join(units-dir, 'Main.kt')
+      write-text-if-changed(main-kt, '{main}\n')
+      kt-files/push(main-kt)
+      walk input/unit-files
+        take one, like list, like text
+        save out-kt, path-join(units-dir, get(one, 0))
+        write-text-if-changed(out-kt, get(one, 1))
+        kt-files/push(out-kt)
+      save kt-main-stem, 'Main'
+    miss
+      save file, '{stem}.kt'
+      write-text-if-changed(file, hoist-kotlin-imports('{source}\n{main}\n'))
+      kt-files/push(file)
   save artifact, '{stem}.jar'
   save classpath, kotlin-classpath()
 
@@ -1237,15 +1725,17 @@ task build-native-typed
   # script's last line
   fork test
     and is-equal(classpath, '')
-      or(text-holds(source, 'import io.ktor'), text-holds(source, 'import kotlinx.'))
+      or(text-holds(combined-source, 'import io.ktor'), text-holds(combined-source, 'import kotlinx.'))
     hold
       save resolved, last-line(stack-flags('kotlin.sh'))
       fork test, is-unequal(resolved, '')
         hold
           save classpath, resolved
   save args, make list
-  args/push(file)
 
+  walk kt-files
+    take kf, like text
+    args/push(kf)
   fork test, is-unequal(classpath, '')
     hold
       args/push('-classpath')
@@ -1264,7 +1754,7 @@ task build-native-typed
   # jar handed out and run with a plain `java -jar` prints no restricted-method
   # warning either. An older JDK ignores it
   save manifest, '{stem}-manifest.txt'
-  write-text(manifest, 'Enable-Native-Access: ALL-UNNAMED\n')
+  write-text-if-changed(manifest, 'Enable-Native-Access: ALL-UNNAMED\n')
   save jar-args, make list
   jar-args/push('--update')
   jar-args/push('--file')
@@ -1290,7 +1780,7 @@ task build-native-typed
     hold
       command/push('-cp')
       command/push('{artifact}:{classpath}')
-      command/push(kotlin-main-class(input/name))
+      command/push(kotlin-main-class(kt-main-stem))
     miss
       command/push('-jar')
       command/push(artifact)
@@ -1385,7 +1875,7 @@ task swift-package-build
   fork test, is-unequal(failed, '')
     hold
       back refused-build(failed)
-  copy-path(path-join(path-join(scratch, 'release'), product), stem)
+  install-binary-atomic(path-join(path-join(scratch, 'release'), product), stem, false)
   save command, make list
   command/push(stem)
   back built-ok(command, stem)
@@ -1624,6 +2114,7 @@ task build-through-rust
       bind entry, field-text(input, 'entry', '')
       bind wasm-target, field-text(input, 'wasm-target', '')
       bind wasm-mode, field-text(input, 'wasm-mode', '')
+      bind profile, field-text(input, 'profile', '')
   back build-through-rust-typed(asked)
 
 task build-through-rust-typed
@@ -1637,6 +2128,13 @@ task build-through-rust-typed
         refused-build 'rustc is not installed, which both llvm and wasm are built through'
   save target, input/target
   save is-wasm, is-wasm-target-name(target)
+  save profile, resolve-rust-profile(input/profile)
+  save is-dev, is-equal(profile, 'dev')
+  save profile-dir, 'release'
+
+  fork test, is-dev
+    hold
+      save profile-dir, 'debug'
   save given, input/source
   save entry, ''
 
@@ -1701,20 +2199,22 @@ task build-through-rust-typed
       fork test, is-equal(target, 'llvm')
         hold
           save lto-mode, 'false'
-      write-text path-join(project, 'Cargo.toml')
-        cargo-manifest-text(binary, listed, panic-mode, lto-mode, crate-kind)
+      write-text-if-changed path-join(project, 'Cargo.toml')
+        cargo-manifest-text(binary, listed, panic-mode, lto-mode, crate-kind, profile)
       fork test, wasm-bare
         hold
-          write-text(path-join(source-dir, 'lib.rs'), source)
+          write-text-if-changed(path-join(source-dir, 'lib.rs'), source)
         miss
-          write-text(path-join(source-dir, 'main.rs'), source)
-      pin-cargo-project(project)
+          write-text-if-changed(path-join(source-dir, 'main.rs'), source)
+      pin-cargo-project(project, profile, false)
       save target-dir, shared-cargo-target-dir()
       fork test, is-wasm
         hold
           save wasm-args, make list
           wasm-args/push('build')
-          wasm-args/push('--release')
+          fork test, not(is-dev)
+            hold
+              wasm-args/push('--release')
           wasm-args/push('--target')
           wasm-args/push(wasm-target)
           wasm-args/push('--target-dir')
@@ -1732,7 +2232,7 @@ task build-through-rust-typed
             hold
               save wasm-stem, replace-all(binary, '-', '_')
           save built-wasm
-            path-join path-join(path-join(target-dir, wasm-target), 'release')
+            path-join path-join(path-join(target-dir, wasm-target), profile-dir)
               '{wasm-stem}.wasm'
           fork test, not(path-exists(built-wasm))
             hold
@@ -1740,11 +2240,13 @@ task build-through-rust-typed
           save module, '{stem}.wasm'
           copy-path(built-wasm, module)
           back finish-wasm-build(stem, name, module, wasm-target, wasmtime-bin)
-      # llvm with crates: emit LLVM IR and link through `cargo rustc --release -- -A
-      # warnings --emit=llvm-ir,link`
+      # llvm with crates: emit LLVM IR and link through `cargo rustc [--release] --
+      # -A warnings --emit=llvm-ir,link`
       save llvm-args, make list
       llvm-args/push('rustc')
-      llvm-args/push('--release')
+      fork test, not(is-dev)
+        hold
+          llvm-args/push('--release')
       llvm-args/push('--target-dir')
       llvm-args/push(target-dir)
       fork test, cargo-flag-enabled('TERM_CARGO_LOCKED')
@@ -1759,19 +2261,19 @@ task build-through-rust-typed
       fork test, is-unequal(emitted, '')
         hold
           back refused-build(emitted)
-      save release-dir, path-join(target-dir, 'release')
-      save emitted-ir, find-emitted-llvm-ir(release-dir, binary)
+      save out-profile-dir, path-join(target-dir, profile-dir)
+      save emitted-ir, find-emitted-llvm-ir(out-profile-dir, binary)
       fork test, is-equal(emitted-ir, '')
         hold
           back
-            refused-build 'cargo did not emit LLVM IR for {binary} in {release-dir}'
+            refused-build 'cargo did not emit LLVM IR for {binary} in {out-profile-dir}'
       save ir, '{stem}.ll'
       copy-path(emitted-ir, ir)
       fork test, not(input/build)
         hold
           save none-to-run, make list
           back built-ok(none-to-run, ir)
-      save built-bin, path-join(path-join(target-dir, 'release'), binary)
+      save built-bin, path-join(out-profile-dir, binary)
       save out-bin, stem
       fork test, and(not(path-exists(built-bin)), path-exists('{built-bin}.exe'))
         hold
@@ -1780,12 +2282,12 @@ task build-through-rust-typed
       fork test, not(path-exists(built-bin))
         hold
           back refused-build('cargo did not produce {built-bin}')
-      copy-path(built-bin, out-bin)
+      install-binary-atomic(built-bin, out-bin, ends-with(out-bin, '.exe'))
       save command, make list
       command/push(out-bin)
       back built-ok(command, out-bin)
   save rust-file, '{stem}.rs'
-  write-text(rust-file, source)
+  write-text-if-changed(rust-file, source)
 
   fork test, is-wasm
     hold
@@ -1793,7 +2295,18 @@ task build-through-rust-typed
       save args, make list
       args/push('--edition')
       args/push('2021')
-      args/push('-O')
+      fork test, is-dev
+        hold
+          save inc-dir, '{stem}-wasm-rustc-inc'
+          make-folder(inc-dir)
+          args/push('--crate-name')
+          args/push(rust-crate-ident(name))
+          args/push('-C')
+          args/push('opt-level=0')
+          args/push('-C')
+          args/push('incremental={inc-dir}')
+        miss
+          args/push('-O')
       args/push('-C')
       args/push('panic=abort')
       args/push('-A')
@@ -1817,7 +2330,12 @@ task build-through-rust-typed
   save ir-args, make list
   ir-args/push('--edition')
   ir-args/push('2021')
-  ir-args/push('-O')
+  fork test, is-dev
+    hold
+      ir-args/push('-C')
+      ir-args/push('opt-level=0')
+    miss
+      ir-args/push('-O')
   ir-args/push('-A')
   ir-args/push('warnings')
   ir-args/push('--emit=llvm-ir')
@@ -1872,10 +2390,11 @@ task build-through-rust-typed
   fork test, not(found)
     hold
       back refused-build('rustc\'s dynamic std is not in {libdir}')
+  save tmp-bin, '{stem}.tmp.{read-process()/id}'
   save cc-args, make list
   cc-args/push(object)
   cc-args/push('-o')
-  cc-args/push(stem)
+  cc-args/push(tmp-bin)
   cc-args/push('-L{libdir}')
   cc-args/push('-l{library-of(std)}')
   cc-args/push('-Wl,-rpath,{libdir}')
@@ -1883,7 +2402,14 @@ task build-through-rust-typed
 
   fork test, is-unequal(linked, '')
     hold
+      remove-quietly(tmp-bin)
       back refused-build(linked)
+  sign-binary-darwin(tmp-bin)
+  fork test, not(rename-path(tmp-bin, stem))
+    hold
+      copy-path(tmp-bin, stem)
+      remove-quietly(tmp-bin)
+      sign-binary-darwin(stem)
   save command, make list
   command/push(stem)
   back built-ok(command, stem)

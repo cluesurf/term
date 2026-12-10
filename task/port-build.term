@@ -4146,26 +4146,27 @@ bind units-lacking, take compiler, like dynamic
 # THE STORE IS NO INPUT: its entries are keyed by content the trace already holds,
 # and its own reads and writes (a
 # write open marks a trace untrackable) are kept out of every observation. `hush`
-# runs a function untraced
+# runs a function untraced. Positive immutable disk hits are also memoized in memory
+# per long-lived worker process so repeated lookups never re-read disk JSON
 bind untraced-store, take store, like dynamic
   take hush, like dynamic
   like dynamic
   case node
     role typescript
-      (() => { const store = $store; const hush = $hush; return new Proxy(store, { get(target, key) { const value = Reflect.get(target, key); return typeof value === "function" ? (...args) => hush(() => value.apply(target, args)) : value } }) })()
+      (() => { const store = $store; const hush = $hush; const memo = new Map(); const cap = 32768; const isMutableKey = (kind, key) => kind === "unit" && typeof key === "string" && key.startsWith("trace:"); return new Proxy(store, { get(target, prop) { if (prop === "load") { return (kind, key) => { const mk = `${kind}\0${key}`; if (!isMutableKey(kind, key)) { const hit = memo.get(mk); if (hit !== undefined) return hit } const got = hush(() => target.load(kind, key)); if (got !== undefined && !isMutableKey(kind, key)) { if (memo.size >= cap) memo.clear(); memo.set(mk, got) } return got } } if (prop === "save") { return (kind, key, value) => { const mk = `${kind}\0${key}`; if (value !== undefined && !isMutableKey(kind, key)) { if (memo.size >= cap) memo.clear(); memo.set(mk, value) } return hush(() => target.save(kind, key, value)) } } const value = Reflect.get(target, prop); return typeof value === "function" ? (...args) => hush(() => value.apply(target, args)) : value } }) })()
 
 bind new-compile-cache, take compiler, like dynamic
   take store, like dynamic
   like dynamic
   case node
     role typescript
-      (() => { const Cache = $compiler.CompileCache; return new Cache($store) })()
+      (() => { const Cache = $compiler.CompileCache; return new Cache($store, undefined, 16384, 64, 16384) })()
 
 # what the run keeps across the entries it compiles: the compiler, the store, the
 # unit answers of the run, the readers
-# per deck, every port entry (whose own compile alone writes its unit), and the
-# interface hashes found so far in the
-# unit memo
+# per deck (each with a shared walk memo), every port entry (whose own compile
+# alone writes its unit), the interface hashes found so far in the unit memo,
+# and persistent per-worker caches for slugs, preludes, hashes, and verified writes
 bind make-unit-work, take compiler, like dynamic
   take store, like text
   take cache, like dynamic
@@ -4173,7 +4174,14 @@ bind make-unit-work, take compiler, like dynamic
   like dynamic
   case node
     role typescript
-      ({ c: $compiler, store: $store, cache: $cache, memo: new Map(), deckOf: $compiler.projectDeckOf(), readers: new Map(), ports: $ports, faces: new Map(), indexed: new Set() })
+      ({ c: $compiler, store: $store, cache: $cache, memo: new Map(), deckOf: $compiler.projectDeckOf(), readers: new Map(), ports: $ports, faces: new Map(), indexed: new Set(), slugs: new Map(), preludeMemo: new Map(), writtenUnits: new Map(), checkedUnits: new Map(), importsMemo: new Map() })
+
+# clear mutable per-worker caches when a source moves mid-compile
+bind clear-work-caches, take work, like dynamic
+  like void
+  case node
+    role typescript
+      (() => { $work.readers.clear(); $work.preludeMemo.clear(); $work.writtenUnits.clear(); $work.checkedUnits.clear(); $work.importsMemo.clear() })()
 
 # what one process keeps across the entries it compiles (make-unit-work) for a
 # compiler (stage0, or stage1 in
@@ -4219,7 +4227,15 @@ bind readers-of, take compiler, like dynamic
   like dynamic
   case node
     role typescript
-      ({ resolve: $compiler.projectResolver($root), leanOf: $compiler.projectLeanOf($root), roleOf: $compiler.projectRoleOf($root) })
+      ({ resolve: $compiler.projectResolver($root), leanOf: $compiler.projectLeanOf($root), roleOf: $compiler.projectRoleOf($root), walked: new Map() })
+
+# scan hook backed by CompileCache.scanned so collect-modules reuses disk/memory
+# import scans instead of re-parsing every module across entries
+bind scan-of-work, take work, like dynamic
+  like dynamic
+  case node
+    role typescript
+      ((unit, compute) => $work.cache.scanned(unit.file, unit.text, compute))
 
 # a console's run entry reads its routes off the entry's docks and the stubs'
 # parameter names (`program`). Reuses the
@@ -4235,6 +4251,20 @@ bind separate-options, take readers, like dynamic
   case node
     role typescript
       ({ resolve: $readers.resolve, cache: $work.cache, modules: $modules, roleOf: $readers.roleOf, leanOf: $readers.leanOf, deckOf: $work.deckOf, parsed: $parsed, units: $work.memo, walked: $walked, keepProgram: $program })
+
+# options for a pre-warm compile of a shared non-port foundation unit into the
+# shared disk store (also populating import and under-proof keys where needed)
+bind prewarm-options, take readers, like dynamic
+  take work, like dynamic
+  take modules, like dynamic
+  take parsed, like dynamic
+  take walked, like dynamic
+  take importable, like boolean
+  take proved, like boolean
+  like dynamic
+  case node
+    role typescript
+      ({ resolve: $readers.resolve, cache: $work.cache, modules: $modules, roleOf: $readers.roleOf, leanOf: $readers.leanOf, deckOf: $work.deckOf, parsed: $parsed, units: $work.memo, walked: $walked, keepProgram: false, answerAsImport: $importable, answerUnderProof: $proved })
 
 bind copied-map, take value, like dynamic
   like dynamic
@@ -4272,7 +4302,7 @@ bind flat-unit-slug-of, take named, like text
       $named.replace(/\.(?:term|tree)$/, "").replace(/[^A-Za-z0-9._-]/g, "_")
 
 # a module's bootstrap port unit name under host/unit/: its deck's name and its path
-# in the deck, flattened
+# in the deck, flattened (memoized per worker in work/slugs)
 task unit-slug
   take work, like dynamic
   take term, like text
@@ -4280,6 +4310,12 @@ task unit-slug
 
   like text
 
+  save cached, call work/slugs/get, read module
+
+  fork test
+    hook test, call is-something, read cached
+    hook hold
+      send back, read cached
   save deck, call apply-one, read(work/deck-of), read module
   save path, call node-path/relative, read(term), read module
 
@@ -4288,7 +4324,9 @@ task unit-slug
     hook hold
       save inside, call node-path/relative, read(deck/root), read module
       save path, text '{deck/name}/{inside}'
-  send back, call flat-unit-slug-of, read path
+  save slug, call flat-unit-slug-of, read path
+  call work/slugs/set, read(module), read slug
+  send back, read slug
 
 # THE INTERFACE OF AN EMITTED MODULE. The engine hands back no unit's interface
 # hash, but every unit answer of the
@@ -4377,7 +4415,8 @@ task write-changed
 # and `edges`, the load graph of the entry's closure (the walk the compile shares),
 # each module's direct loads: what a
 # unit depends on, which its emitted imports do not say (a bind's text is inlined, a
-# type import is erased)
+# type import is erased). Shares `readers/walked` per deck root and `work/cache`
+# scan cache across entries in the same process, isolating keeper-extended entries
 task compile-entry
   take work, like dynamic
   take term, like text
@@ -4397,14 +4436,15 @@ task compile-entry
       save readers, call readers-of, read(compiler), read root
   call work/readers/set, read(root), read readers
   save parsed, call run-parse-memo, read compiler
-  save walked, call new-map
+  save walked, read readers/walked
+  save scanner, call scan-of-work, read work
 
   save collected
     call compiler/collect-modules
       call compile-source, read(file), read source
       read readers/resolve
       read parsed
-      call build-nothing
+      read scanner
       read walked
   save tail, text '/{printer-file()}'
   save printer, call build-nothing
@@ -4425,11 +4465,15 @@ task compile-entry
         call is-unequal, read(name), call printer-input-file
   save whole
     call keeper-source, read(keep), read(readers/lean-of), read(file), read source
-  # reuse `walked` from `collect-modules`: when the printer keeper extended `file`,
-  # only `file`'s own walk entry moved
+  # reuse `readers/walked` across entries: when the printer keeper extends `file`,
+  # stash `file`'s clean walk entry before compile-separate and restore it after so
+  # keeper-appended text never leaks into another entry's walk
+  save saved-walk, call build-nothing
+
   fork test
     hook test, read keep
     hook hold
+      save saved-walk, call walked/get, read file
       call walked/delete, read file
   save result
     call compiler/compile-separate, call compile-source, read(file), read whole
@@ -4447,6 +4491,15 @@ task compile-entry
         call is-equal
           call node-path/basename, read root
           text 'cli'
+  fork test
+    hook test, read keep
+    hook hold
+      fork test
+        hook test, call is-something, read saved-walk
+        hook hold
+          call walked/set, read(file), read saved-walk
+        hook miss
+          call walked/delete, read file
   save edges, call copied-map, read collected/edges
 
   fork test
@@ -4460,6 +4513,87 @@ task compile-entry
           call node-path/dirname, read printer
           call node-path/basename, call printer-input-file
   send back, call two-of, read(result), read edges
+
+bind make-prewarm-answer, take ok, like boolean
+  take built, like dynamic
+  take reused, like number
+  take rows, like dynamic
+  take untrackable, like boolean
+  like dynamic
+  case node
+    role typescript
+      ({ prewarm: true, ok: $ok, built: $built, reused: $reused, rows: $rows, untrackable: $untrackable })
+
+# pre-warm one shared non-port foundation unit into the disk store before dependent
+# entries run, without writing host/unit/ or host/port/ files. Traced so every
+# observation enters the coordinator's run-table
+task prewarm-unit
+  take work, like dynamic
+  take term, like text
+  take root, like text
+  take file, like text
+  take as-import, like boolean
+  take under-proof, like boolean
+
+  like dynamic
+
+  save compiler, read work/c
+  call begin-module
+  call set-recording, true
+  save source, call traced-text, read file
+  save ok, false
+  save built, call new-array
+  save reused, code 0
+
+  fork test
+    hook test
+      call and
+        call is-something, read source
+        call not, call is-shelved, read source
+    hook hold
+      save readers, call work/readers/get, read root
+      fork test
+        hook test, call is-nothing, read readers
+        hook hold
+          save readers, call readers-of, read(compiler), read root
+          call work/readers/set, read(root), read readers
+      save parsed, call run-parse-memo, read compiler
+      save walked, read readers/walked
+      save result
+        call compiler/compile-separate
+          call compile-source, read(file), read source
+          call prewarm-options
+            read readers
+            read work
+            task
+              take module, like text
+
+              like text
+
+              save slug, call unit-slug, read(work), read(term), read module
+              send back, text './{slug}'
+            read parsed
+            read walked
+            read as-import
+            read under-proof
+      fork test
+        hook test, call truthy, read result/ok
+        hook hold
+          save ok, true
+          save built, read result/built
+          save reused, read result/reused/length
+  call set-recording, false
+  save keys, call end-module
+  save sighted, call sightings, read keys
+  save untrackable-seen, call keys/includes, call untrackable
+
+  send back
+    call make-prewarm-answer
+      read ok
+      read built
+      read reused
+      read sighted/rows
+      read untrackable-seen
 
 # a unit's text: delegates to task/port-prelude.tree with the trace's quiet stat
 task unit-text
@@ -4483,6 +4617,122 @@ task unit-text
       read module
       read code
       read own
+
+bind has-declared-const, take code, like text
+  like boolean
+  case node
+    role typescript
+      $code.includes("declare const ")
+
+# stable signature of the native statements reachable in `module`'s load closure
+# (only evaluated for units whose emitted code declares native globals)
+bind natives-signature, take natives, like dynamic
+  take module, like text
+  take edges, like dynamic
+  like text
+  case node
+    role typescript
+      (() => { const edges = $edges; const reach = new Set([$module]); const next = [$module]; while (next.length > 0) { for (const loaded of edges.get(next.pop()) ?? []) { if (!reach.has(loaded)) { reach.add(loaded); next.push(loaded) } } } const parts = []; for (const one of ($natives ?? [])) { if (one?.form !== "native" || (typeof one?.file === "string" && reach.has(one.file))) { parts.push(`${one?.file ?? ""}|${one?.path ?? ""}|${one?.alias ?? ""}`) } } return parts.join("\n") })()
+
+# pure memoized unit prelude + SHA-256 cache lookup: skips redundant prelude
+# construction and hashing when the same (key, code) was already processed in this
+# worker
+bind memoized-unit-output, take cache, like dynamic
+  take key, like text
+  take code, like text
+  take compute, like dynamic
+  take hasher, like dynamic
+  like dynamic
+  case node
+    role typescript
+      (() => { const hit = $cache.get($key); if (hit !== undefined && hit.code === $code) { return { code: hit.code, content: hit.content, hash: hit.hash, natives: hit.natives, cached: true } } const built = $compute(); const content = built.content; const natives = built.natives ?? []; const hash = $hasher(content); const entry = { code: $code, content, hash, natives }; $cache.set($key, entry); return { ...entry, cached: false } })()
+
+bind make-unit-built, take content, like text
+  take natives, like list, like text
+  like dynamic
+  case node
+    role typescript
+      ({ content: $content, natives: $natives })
+
+bind record-native-stat, take statter, like dynamic
+  take term, like text
+  take seen, like dynamic
+  like dynamic
+  case node
+    role typescript
+      ((path) => { const rel = process.getBuiltinModule("node:path").relative($term, path).split(process.getBuiltinModule("node:path").sep).join("/"); $seen.add(rel); return $statter(path) })
+
+bind prelude-key, take module, like text
+  take own, like boolean
+  take sig, like text
+  like text
+  case node
+    role typescript
+      `${$module}\0${$own ? "1" : "0"}\0${$sig}`
+
+# memoized unit text + SHA-256 hash + native runtime shim list per worker. Units
+# with no `declare const ` bypass unit-natives BFS and nativePrelude entirely
+task unit-content-cached
+  take work, like dynamic
+  take term, like text
+  take compiler, like dynamic
+  take result, like dynamic
+  take edges, like dynamic
+  take module, like text
+  take code, like text
+  take own, like boolean
+
+  like dynamic
+
+  save has-decl, call has-declared-const, read code
+
+  fork test
+    hook test, call not, read has-decl
+    hook hold
+      save key, call prelude-key, read(module), read(own), text ''
+      send back
+        call memoized-unit-output
+          read work/prelude-memo
+          read key
+          read code
+          task
+            like dynamic
+
+            save body, read code
+
+            fork test
+              hook test, read own
+              hook hold
+                save body, call printer-exports, read code
+            send back, call make-unit-built, read(body), call no-keys
+          read sha
+  save sig, call natives-signature, read(result/natives), read(module), read edges
+  save key, call prelude-key, read(module), read(own), read sig
+  save q, call quiet
+
+  send back
+    call memoized-unit-output
+      read work/prelude-memo
+      read key
+      read code
+      task
+        like dynamic
+
+        save seen-natives, call new-set
+        save recorder
+          call record-native-stat, read(q/stat-sync), read(term), read seen-natives
+        save text-out
+          call unit-text-with
+            read compiler/native-prelude
+            read recorder
+            read result/natives
+            read edges
+            read module
+            read code
+            read own
+        send back
+          call make-unit-built, read(text-out), call sorted-texts, read seen-natives
+      read sha
 
 bind surface-and-docks, take result, like dynamic
   like dynamic
@@ -4618,7 +4868,8 @@ bind unit-imports, take edges, like dynamic
 # whether this turn wrote it and
 # whether it is the entry's own, its interface hash as this compile's unit memo
 # holds it ('' when no answer matched),
-# the units its module loads, and under --check whether the file on disk differs
+# the units its module loads, under --check whether the file on disk differs, and
+# any native runtime shim paths its prelude read
 bind make-unit-module, take slug, like text
   take module, like text
   take out, like text
@@ -4627,10 +4878,18 @@ bind make-unit-module, take slug, like text
   take face, like text
   take imports, like dynamic
   take stale, like boolean
+  take natives, like dynamic
   like dynamic
   case node
     role typescript
-      ({ slug: $slug, module: $module, out: $out, wrote: $wrote, own: $own, face: $face, imports: $imports, ...($stale ? { stale: true } : {}) })
+      ({ slug: $slug, module: $module, out: $out, wrote: $wrote, own: $own, face: $face, imports: $imports, ...($stale ? { stale: true } : {}), ...(Array.isArray($natives) && $natives.length > 0 ? { natives: $natives } : {}) })
+
+bind make-checked-unit, take hash, like text
+  take differs, like boolean
+  like dynamic
+  case node
+    role typescript
+      ({ hash: $hash, differs: $differs })
 
 # a turn that wrote nothing: its compile failed or its sources kept moving
 bind units-left-turn, take tally, like text
@@ -4814,7 +5073,7 @@ task units-turn
       save changed-name, call node-path/relative, read(term), read changed
       call lines/push
         text '  again {name}  ({changed-name} changed while it compiled)'
-      call work/readers/clear
+      call clear-work-caches, read work
       save now, call source-of, read file
       fork test
         hook test, call is-nothing, read now
@@ -4852,8 +5111,8 @@ task units-turn
           read untrackable-seen
   call index-faces, read work
 
-  # each unit's text, its native prelude's reads of the runtime shims traced too:
-  # they are inputs of the file
+  # each unit's text and SHA-256 hash, memoized per worker across entries while still
+  # tracing first-time reads of every native runtime shim
   call begin-module
   call set-recording, true
   save contents, make list
@@ -4862,7 +5121,9 @@ task units-turn
     hook next
       take site, name pair
       call contents/push
-        call unit-text
+        call unit-content-cached
+          read work
+          read term
           read compiler
           read result
           read edges
@@ -4892,9 +5153,15 @@ task units-turn
       save code, read pair/1/code
       save slug, call unit-slug, read(work), read(term), read module
       save own, call is-equal, read(module), read file
-      save content, call member, read(contents), read at
+      save cached, call member, read(contents), read at
+      save content, read cached/content
+      save content-hash, read cached/hash
       save at, call add, read(at), code 1
       save path, call node-path/join, read(units-at), text '{slug}.ts'
+      save already-written
+        call is-equal
+          call work/written-units/get, read slug
+          read content-hash
       # a port's unit is its own entry's to write (the keeper text is its own), or
       # anyone's while it is missing
       save mine
@@ -4902,17 +5169,35 @@ task units-turn
           read own
           call or
             call not, call work/ports/has, read module
-            call not, call fs/exists-sync, read path
+            call and
+              call not, read already-written
+              call not, call fs/exists-sync, read path
       save unit-wrote, false
       save differs, false
       fork test
         hook test, call and, read(mine), call not, read run/check
         hook hold
-          save unit-wrote, call write-changed, read(path), read content
+          fork test
+            hook test, call not, read already-written
+            hook hold
+              save unit-wrote, call write-changed, read(path), read content
+              call work/written-units/set, read(slug), read content-hash
       fork test
         hook test, call and, read(mine), read run/check
         hook hold
-          save differs, call not, call holds-text, read(path), read content
+          save prev-check, call work/checked-units/get, read slug
+          fork test
+            hook test
+              call and
+                call is-something, read prev-check
+                call is-equal, read(prev-check/hash), read content-hash
+            hook hold
+              save differs, read prev-check/differs
+            hook miss
+              save differs, call not, call holds-text, read(path), read content
+              call work/checked-units/set
+                read slug
+                call make-checked-unit, read(content-hash), read differs
       save faces, call faces-of, read(work), read(module), read code
       fork test
         hook test, call is-nothing, read faces
@@ -4929,7 +5214,7 @@ task units-turn
       call modules/push
         call make-unit-module, read slug
           call node-path/relative, read(term), read module
-          call sha, read content
+          read content-hash
           read unit-wrote
           read own
           call face-text, read faces
@@ -4943,6 +5228,7 @@ task units-turn
 
               send back, call unit-slug, read(work), read(term), read dep
           read differs
+          read cached/natives
   save answer
     call shim-of, read(work), read(term), read(root), read(file), read result
   save shim-path, read answer/shim-path
@@ -5092,15 +5378,17 @@ bind named-imports, take one, like dynamic
     role typescript
       (($ports.has($one.module) && $one.ownImports) || $one.imports || $one.ownImports || [])
 
-# a name no unit of this run (or, not whole, of the last) has is not a unit
+# a name no unit of this run (or carried from skipped entries, or, not whole, of
+# the last) has is not a unit
 bind known-imports, take named, like list, like text
   take seen, like dynamic
+  take carried, like dynamic
   take whole, like boolean
   take previous, like dynamic
   like list, like text
   case node
     role typescript
-      (() => { const seen = $seen; const whole = $whole; const previous = $previous; return $named.filter((dep) => seen.has(dep) || (!whole && previous?.units[dep] !== undefined)) })()
+      (() => { const seen = $seen; const carried = $carried; const whole = $whole; const previous = $previous; return $named.filter((dep) => seen.has(dep) || (carried && carried.has(dep)) || (!whole && previous?.units[dep] !== undefined)) })()
 
 # each import with the interface its importers saw, or the last run's row's
 bind imports-row, take imports, like list, like text
@@ -5132,10 +5420,11 @@ bind make-units-manifest, take stage, like text
   take table, like dynamic
   take units, like dynamic
   take shims, like dynamic
+  take deps, like dynamic
   like dynamic
   case node
     role typescript
-      ({ schema: 3, stage0: $stage, fingerprint: $print, table: $table, units: $units, shims: $shims })
+      ({ schema: 3, stage0: $stage, fingerprint: $print, table: $table, units: $units, shims: $shims, ...($deps !== undefined ? { deps: $deps } : {}) })
 
 bind never-table, like dynamic
   case node
@@ -5217,6 +5506,24 @@ task output-path
           send back, true
   send back, call in-port-folder, read path
 
+# any flag that forces a full rebuild without selective or fast-path skipping
+task force-full-flag
+  like dynamic
+
+  fork test
+    hook test, call flag, text '--full'
+    hook hold
+      send back, text '--full'
+  fork test
+    hook test, call flag, text '--cold'
+    hook hold
+      send back, text '--cold'
+  fork test
+    hook test, call flag, text '--fresh'
+    hook hold
+      send back, text '--fresh'
+  send back, call build-nothing
+
 # THE FAST PATH (spec-1339 section 6): the same stage0 and fingerprint, the same
 # entries, every output on disk the one
 # the last run wrote, and every observation the last run's compiles made still
@@ -5238,10 +5545,12 @@ task units-why
     hook test, call is-nothing, read previous
     hook hold
       send back, text 'no schema 3 manifest'
+  save forced, call force-full-flag
+
   fork test
-    hook test, call flag, text '--full'
+    hook test, call is-something, read forced
     hook hold
-      send back, text '--full'
+      send back, read forced
   fork test
     hook test, call is-unequal, read(previous/stage0), read stage0-id
     hook hold
@@ -5384,6 +5693,187 @@ task units-why
             call node-path/relative, read(term), call key-path, read seen/0
           send back, text '{op} {moved} moved'
   send back, call build-nothing
+
+# ---- INCREMENTAL SELECTIVE FILTERING & UNIFIED SINGLE-GRAPH SCHEDULING ----
+
+# build reverse-import lookup tables from a schema 3 manifest's units, shims, and
+# additive deps metadata:
+#   sourceToUnits: rel source path -> Set<unit slug>
+#   nativeToUnits: rel native runtime shim path -> Set<unit slug>
+#   revImports:    dep unit slug -> Set<importer unit slug>
+#   slugToShims:   unit slug -> Set<shim key> (own unit + any extra closure units)
+bind build-reverse-index, take units, like dynamic
+  take shims, like dynamic
+  take deps, like dynamic
+  like dynamic
+  case node
+    role typescript
+      (() => { const norm = (p) => String(p).replace(/\\/g, "/"); const sourceToUnits = new Map(); const nativeToUnits = new Map(); const revImports = new Map(); const slugToShims = new Map(); const addMap = (m, k, v) => { let s = m.get(k); if (!s) { s = new Set(); m.set(k, s) } s.add(v) }; for (const [slug, row] of Object.entries($units ?? {})) { for (const src of Object.keys(row?.sources ?? {})) addMap(sourceToUnits, norm(src), slug); for (const dep of Object.keys(row?.imports ?? {})) addMap(revImports, dep, slug) } for (const [slug, nats] of Object.entries($deps?.natives ?? {})) { if (Array.isArray(nats)) { for (const n of nats) addMap(nativeToUnits, norm(n), slug) } } for (const [shimKey, row] of Object.entries($shims ?? {})) { if (typeof row?.unit === "string") addMap(slugToShims, row.unit, shimKey); const extras = $deps?.extra?.[shimKey]; if (Array.isArray(extras)) { for (const ex of extras) addMap(slugToShims, ex, shimKey) } } return { sourceToUnits, nativeToUnits, revImports, slugToShims } })()
+
+# all unit slugs reachable from an entry's own unit slug (plus any extra slugs),
+# sorted deterministically
+bind closure-slugs-of, take root, like text
+  take units, like dynamic
+  take extras, like dynamic
+  like list, like text
+  case node
+    role typescript
+      (() => { const units = $units ?? {}; const reached = new Set(); const queue = []; const push = (s) => { if (typeof s === "string" && s.length > 0 && !reached.has(s)) { reached.add(s); queue.push(s) } }; push($root); if (Array.isArray($extras)) { for (const s of $extras) push(s) } while (queue.length > 0) { const cur = queue.pop(); for (const dep of Object.keys(units[cur]?.imports ?? {})) push(dep) } return [...reached].sort() })()
+
+# selective dirty-entry selector over a schema 3 manifest:
+#   - returns mode "fast" when 0 entries are dirty
+#   - returns mode "selective" with exact dirty & skipped index lists when a proper
+#     subset of entries is affected via reverse-import propagation
+#   - returns mode "full" on missing/incompatible manifest, missing deps metadata,
+#     --full/--cold/--fresh, stage0/fingerprint change, removed port, or structural
+#     filesystem observation movement (deck/role/exists/list/real/deleted file)
+bind select-dirty-entries, take term, like text
+  take items, like dynamic
+  take previous, like dynamic
+  take stage, like text
+  take print, like dynamic
+  take forced, like boolean
+  take only, like dynamic
+  take observer, like dynamic
+  take hasher, like dynamic
+  like dynamic
+  case node
+    role typescript
+      (() => { const pathMod = process.getBuiltinModule("node:path"); const items = $items ?? []; const n = items.length; const allDirty = Array.from({ length: n }, (_, i) => i); const full = (reason) => ({ mode: "full", reason, dirty: allDirty, skipped: [], unchangedTable: [], changedSources: [], affectedUnits: [] }); const prev = $previous; if (!prev || prev.schema !== 3) return full("no schema 3 manifest"); if ($forced) return full("forced full rebuild"); if (prev.stage0 !== $stage) return full("stage0 moved"); if (prev.fingerprint !== $print) return full("the fingerprint moved"); if (!Array.isArray(prev.table) || prev.table.length === 0) return full("no manifest table"); if (prev.table[0]?.[0] === "untrackable\0") return full("untrackable previous run"); if (!prev.deps || prev.deps.version !== 1) return full("manifest missing dependency metadata"); const shims = prev.shims ?? {}; const units = prev.units ?? {}; const chosen = new Set(); const shimKeyToIndex = new Map(); for (let i = 0; i < n; i++) { chosen.add(items[i].shimKey); shimKeyToIndex.set(items[i].shimKey, i) } if ($only === undefined) { for (const oldKey of Object.keys(shims)) { if (!chosen.has(oldKey)) return full("a port was removed or shelved") } } const norm = (p) => String(p).replace(/\\/g, "/"); const addMap = (m, k, v) => { let s = m.get(k); if (!s) { s = new Set(); m.set(k, s) } s.add(v) }; const sourceToUnits = new Map(); const nativeToUnits = new Map(); const revImports = new Map(); const slugToShims = new Map(); for (const [slug, row] of Object.entries(units)) { for (const src of Object.keys(row?.sources ?? {})) addMap(sourceToUnits, norm(src), slug); for (const dep of Object.keys(row?.imports ?? {})) addMap(revImports, dep, slug) } for (const [slug, nats] of Object.entries(prev.deps.natives ?? {})) { if (Array.isArray(nats)) { for (const nat of nats) addMap(nativeToUnits, norm(nat), slug) } } for (const [shimKey, row] of Object.entries(shims)) { if (typeof row?.unit === "string") addMap(slugToShims, row.unit, shimKey); const extras = prev.deps.extra?.[shimKey]; if (Array.isArray(extras)) { for (const ex of extras) addMap(slugToShims, ex, shimKey) } } const dirtyEntries = new Set(); const dirtyUnits = new Set(); const changedSources = []; const unchangedTable = []; let firstReason = ""; const note = (r) => { if (!firstReason) firstReason = r }; for (let i = 0; i < n; i++) { const it = items[i]; const row = shims[it.shimKey]; if (!row || row.failed || row.module !== it.name) { dirtyEntries.add(i); note(`${it.name} has no good row`); continue } if (it.file && row.text && $hasher(it.file) !== row.text) { dirtyEntries.add(i); if (typeof row.unit === "string") dirtyUnits.add(row.unit); note(`${it.name} source moved`) } if ($hasher(it.shimPath) !== row.out) { dirtyEntries.add(i); note(`${it.shimKey} is not what the last run wrote`) } if (row.run !== undefined && $hasher(it.runPath) !== row.run) { dirtyEntries.add(i); note(`${it.shimKey} run entry is not what the last run wrote`) } } const unitsDir = pathMod.join($term, "host", "unit"); for (const [slug, urow] of Object.entries(units)) { const upath = pathMod.join(unitsDir, `${slug}.ts`); if ($hasher(upath) !== urow.out) { dirtyUnits.add(slug); note(`host/unit/${slug}.ts is not what the last run wrote`) } } for (const seen of prev.table) { const key = seen?.[0]; const saw = seen?.[1]; if (key === "untrackable\0") return full("untrackable previous run"); const cut = key.indexOf("\0"); const op = key.slice(0, cut); const at = key.slice(cut + 1); const now = $observer(op, at); if (now === saw) { unchangedTable.push([key, saw]); continue } const rel = norm(pathMod.relative($term, at)); if (op === "read" && !String(now).startsWith("throw:") && sourceToUnits.has(rel)) { for (const u of sourceToUnits.get(rel)) dirtyUnits.add(u); changedSources.push(rel); note(`read ${rel} moved`) } else if ((op === "stat" || op === "lstat") && String(now).startsWith("f:") && sourceToUnits.has(rel)) { for (const u of sourceToUnits.get(rel)) dirtyUnits.add(u); note(`${op} ${rel} moved`) } else if (op === "read" && !String(now).startsWith("throw:") && nativeToUnits.has(rel)) { for (const u of nativeToUnits.get(rel)) dirtyUnits.add(u); changedSources.push(rel); note(`read ${rel} moved`) } else { return full(`${op} ${rel} moved`) } } const affectedUnits = new Set(dirtyUnits); const bfs = [...dirtyUnits]; while (bfs.length > 0) { const cur = bfs.pop(); for (const imp of revImports.get(cur) ?? []) { if (!affectedUnits.has(imp)) { affectedUnits.add(imp); bfs.push(imp) } } } for (const u of affectedUnits) { for (const sk of slugToShims.get(u) ?? []) { const idx = shimKeyToIndex.get(sk); if (idx !== undefined) dirtyEntries.add(idx) } } const dirty = []; const skipped = []; for (let i = 0; i < n; i++) { if (dirtyEntries.has(i)) dirty.push(i); else skipped.push(i) } const mode = dirty.length === 0 ? "fast" : (dirty.length < n ? "selective" : "full"); return { mode, reason: firstReason, dirty, skipped, unchangedTable, changedSources: [...new Set(changedSources)].sort(), affectedUnits: [...affectedUnits].sort() } })()
+
+# unified single-graph closure deduplication across all dirty entries:
+#   - collects every dirty entry's closure using one shared walk/scan callback
+#   - runs Tarjan SCC over the unified edge graph
+#   - finds shared non-port foundation SCCs reached by >= 2 dirty entries (filtered
+#     to `affected` when selective) for parallel wave pre-warming
+#   - builds an acyclic DAG edge list over [prewarmNodes..., dirtyEntries...]
+bind dedupe-unified-closure, take items, like dynamic
+  take collector, like dynamic
+  take affected, like dynamic
+  take slugger, like dynamic
+  like dynamic
+  case node
+    role typescript
+      (() => { const items = $items ?? []; const d = items.length; const dirtyFileToIdx = new Map(); for (let k = 0; k < d; k++) dirtyFileToIdx.set(items[k].file, k); const unifiedEdges = new Map(); const fileRoot = new Map(); const ruleFiles = new Set(); const reachCount = new Map(); const entryReach = new Array(d); let totalReach = 0; const ensure = (f) => { let s = unifiedEdges.get(f); if (!s) { s = new Set(); unifiedEdges.set(f, s) } return s }; for (let k = 0; k < d; k++) { const it = items[k]; const col = $collector(it.root, it.file); const reached = new Set(); const sources = col?.sources ?? []; for (const src of sources) { const f = src.file; reached.add(f); ensure(f); if (!fileRoot.has(f)) fileRoot.set(f, it.root); if (typeof src.text === "string" && /^rule\b/m.test(src.text)) ruleFiles.add(f) } if (col?.edges) { for (const [from, tos] of col.edges) { const set = ensure(from); for (const to of tos ?? []) { set.add(to); ensure(to); if (!fileRoot.has(to)) fileRoot.set(to, it.root) } } } reached.add(it.file); ensure(it.file); if (!fileRoot.has(it.file)) fileRoot.set(it.file, it.root); entryReach[k] = reached; totalReach += reached.size; for (const f of reached) { if (!dirtyFileToIdx.has(f)) reachCount.set(f, (reachCount.get(f) ?? 0) + 1) } } const allFiles = [...unifiedEdges.keys()].sort(); const indexOf = new Map(); const lowlink = new Map(); const onStack = new Set(); const stack = []; let nextIndex = 0; const sccs = []; const fileToScc = new Map(); const strong = (v) => { indexOf.set(v, nextIndex); lowlink.set(v, nextIndex); nextIndex += 1; stack.push(v); onStack.add(v); const outs = [...(unifiedEdges.get(v) ?? [])].sort(); for (const w of outs) { if (!indexOf.has(w)) { strong(w); lowlink.set(v, Math.min(lowlink.get(v), lowlink.get(w))) } else if (onStack.has(w)) { lowlink.set(v, Math.min(lowlink.get(v), indexOf.get(w))) } } if (lowlink.get(v) === indexOf.get(v)) { const comp = []; while (true) { const w = stack.pop(); onStack.delete(w); comp.push(w); if (w === v) break } comp.sort(); const sid = sccs.length; sccs.push(comp); for (const f of comp) fileToScc.set(f, sid) } }; for (const f of allFiles) { if (!indexOf.has(f)) strong(f) } const sccOut = sccs.map((comp, sid) => { const deps = new Set(); for (const f of comp) { for (const dep of unifiedEdges.get(f) ?? []) { const dsid = fileToScc.get(dep); if (dsid !== undefined && dsid !== sid) deps.add(dsid) } } return [...deps].sort((a, b) => a - b) }); const underProofSccs = new Set(); const markProof = (sid) => { for (const dep of sccOut[sid]) { if (!underProofSccs.has(dep)) { underProofSccs.add(dep); markProof(dep) } } }; for (let sid = 0; sid < sccs.length; sid++) { if (sccs[sid].some((f) => ruleFiles.has(f))) markProof(sid) } const affectedSet = $affected && $affected.size > 0 ? $affected : undefined; const prewarmNodes = []; const sccToPrewarm = new Map(); for (let sid = 0; sid < sccs.length; sid++) { const comp = sccs[sid]; if (comp.some((f) => dirtyFileToIdx.has(f))) continue; let maxReach = 0; for (const f of comp) { const c = reachCount.get(f) ?? 0; if (c > maxReach) maxReach = c } if (maxReach < 2) continue; if (affectedSet !== undefined) { const touches = comp.some((f) => affectedSet.has($slugger(f))); if (!touches) continue } const pIdx = prewarmNodes.length; sccToPrewarm.set(sid, pIdx); prewarmNodes.push({ file: comp[0], root: fileRoot.get(comp[0]), files: comp, sccId: sid, asImport: comp.length > 1, underProof: underProofSccs.has(sid) }) } const pCount = prewarmNodes.length; const total = pCount + d; const depsByNode = Array.from({ length: total }, () => []); for (let p = 0; p < pCount; p++) { const startSid = prewarmNodes[p].sccId; const seenS = new Set([startSid]); const q = [startSid]; const pDeps = new Set(); while (q.length > 0) { const cur = q.pop(); for (const dsid of sccOut[cur]) { if (seenS.has(dsid)) continue; seenS.add(dsid); const dp = sccToPrewarm.get(dsid); if (dp !== undefined) pDeps.add(dp); else q.push(dsid) } } depsByNode[p] = [...pDeps].sort((a, b) => a - b) } for (let k = 0; k < d; k++) { const nodeIdx = pCount + k; const ownFile = items[k].file; const ownSid = fileToScc.get(ownFile); const nodeDeps = new Set(); for (const f of entryReach[k]) { const fSid = fileToScc.get(f); const dp = fSid !== undefined ? sccToPrewarm.get(fSid) : undefined; if (dp !== undefined) nodeDeps.add(dp); const other = dirtyFileToIdx.get(f); if (other !== undefined && other !== k) { const oSid = fileToScc.get(f); if (oSid !== ownSid) nodeDeps.add(pCount + other); else if (other < k) nodeDeps.add(pCount + other) } } depsByNode[nodeIdx] = [...nodeDeps].sort((a, b) => a - b) } return { prewarmNodes, depsByNode, uniqueFiles: allFiles.length, sccCount: sccs.length, totalReach } })()
+
+# acyclic dependency-gated DAG scheduler over unified [prewarm..., dirtyEntries...]:
+# prioritizes highest fan-out dependents first, guarantees dependencies finish into
+# the disk store before dependents start, and also provides `topoOrder()` for
+# single-process runs
+bind make-unified-dag-queue, take total, like number
+  take deps, like dynamic
+  like dynamic
+  case node
+    role typescript
+      (() => { const n = $total; const deps = $deps ?? []; const dependents = Array.from({ length: n }, () => []); const remaining = new Array(n).fill(0); const state = new Uint8Array(n); const acyclic = Array.from({ length: n }, () => []); const visit = (u) => { state[u] = 1; for (const v of deps[u] ?? []) { if (v < 0 || v >= n || v === u || state[v] === 1) continue; acyclic[u].push(v); if (state[v] === 0) visit(v) } state[u] = 2 }; for (let i = 0; i < n; i++) { if (state[i] === 0) visit(i) } for (let i = 0; i < n; i++) { remaining[i] = acyclic[i].length; for (const dep of acyclic[i]) dependents[dep].push(i) } const priority = dependents.map((d) => d.length); const ready = []; const started = new Uint8Array(n); for (let i = 0; i < n; i++) { if (remaining[i] === 0) ready.push(i) } ready.sort((a, b) => priority[b] - priority[a] || a - b); let completed = 0; return { total: n, nextReady() { if (ready.length > 0) { const idx = ready.shift(); started[idx] = 1; return idx } return -1 }, nextFallback() { for (let i = 0; i < n; i++) { if (!started[i]) { started[i] = 1; return i } } return -1 }, finish(idx) { completed += 1; const unlocked = []; for (const dep of dependents[idx]) { if (started[dep]) continue; remaining[dep] -= 1; if (remaining[dep] <= 0) unlocked.push(dep) } if (unlocked.length > 0) { unlocked.sort((a, b) => priority[b] - priority[a] || a - b); for (const u of unlocked) ready.push(u) } }, done() { return completed >= n }, topoOrder() { const order = []; const rem = remaining.slice(); const q = []; const seen = new Uint8Array(n); for (let i = 0; i < n; i++) { if (rem[i] === 0) q.push(i) } q.sort((a, b) => priority[b] - priority[a] || a - b); while (order.length < n) { let u = q.length > 0 ? q.shift() : -1; if (u < 0) { for (let i = 0; i < n; i++) { if (!seen[i]) { u = i; break } } } if (u < 0) break; if (seen[u]) continue; seen[u] = 1; order.push(u); const unlocked = []; for (const dep of dependents[u]) { if (seen[dep]) continue; rem[dep] -= 1; if (rem[dep] <= 0) unlocked.push(dep) } if (unlocked.length > 0) { unlocked.sort((a, b) => priority[b] - priority[a] || a - b); for (const v of unlocked) q.push(v) } } return order } } })()
+
+# build additive manifest.deps ({ version: 1, natives, extra }) for exact reverse-
+# import selective filtering on subsequent runs
+bind build-manifest-deps, take units, like dynamic
+  take shims, like dynamic
+  take emitted, like dynamic
+  take natives, like dynamic
+  take prev, like dynamic
+  like dynamic
+  case node
+    role typescript
+      (() => { const units = $units ?? {}; const shims = $shims ?? {}; const natives = {}; for (const slug of Object.keys(units)) { const nats = $natives?.get(slug); if (Array.isArray(nats) && nats.length > 0) natives[slug] = [...new Set(nats)].sort() } const extra = {}; for (const [shimKey, srow] of Object.entries(shims)) { const em = $emitted?.get(shimKey); if (Array.isArray(em)) { const reached = new Set(); const q = []; if (typeof srow?.unit === "string") { reached.add(srow.unit); q.push(srow.unit) } while (q.length > 0) { const cur = q.pop(); for (const dep of Object.keys(units[cur]?.imports ?? {})) { if (!reached.has(dep)) { reached.add(dep); q.push(dep) } } } const missing = [...new Set(em.filter((slug) => !reached.has(slug) && units[slug] !== undefined))].sort(); if (missing.length > 0) extra[shimKey] = missing } else { const prevExtra = $prev?.extra?.[shimKey]; if (Array.isArray(prevExtra) && prevExtra.length > 0) { const kept = prevExtra.filter((slug) => units[slug] !== undefined); if (kept.length > 0) extra[shimKey] = kept } } } return { version: 1, natives, extra } })()
+
+bind make-selector-item, take root, like text
+  take file, like text
+  take name, like text
+  take key, like text
+  take shim, like text
+  take runner, like text
+  like dynamic
+  case node
+    role typescript
+      ({ root: $root, file: $file, name: $name, shimKey: $key, shimPath: $shim, runPath: $runner })
+
+bind make-dirty-item, take at, like number
+  take root, like text
+  take file, like text
+  take name, like text
+  take key, like text
+  like dynamic
+  case node
+    role typescript
+      ({ at: $at, root: $root, file: $file, name: $name, shimKey: $key })
+
+bind memoized-hash-fn, take hasher, like dynamic
+  like dynamic
+  case node
+    role typescript
+      (() => { const cache = new Map(); return (p) => { if (cache.has(p)) return cache.get(p); const v = $hasher(p); cache.set(p, v); return v } })()
+
+bind memoized-observe-fn, take observer, like dynamic
+  like dynamic
+  case node
+    role typescript
+      (() => { const cache = new Map(); return (op, p) => { const k = `${op}\0${p}`; if (cache.has(k)) return cache.get(k); const v = $observer(op, p); cache.set(k, v); return v } })()
+
+bind make-set-from, take items, like dynamic
+  like dynamic
+  case node
+    role typescript
+      new Set($items ?? [])
+
+# seed a skipped port's own emit metadata into `seen` when a dirty entry imported
+# it, so port-keeper differences stay `keeper-only` (not `disagree`) and keeper
+# imports stay recorded in `unit-rows`
+bind apply-carried-to-seen, take seen, like dynamic
+  take carried, like dynamic
+  take owned, like dynamic
+  take prev, like dynamic
+  like void
+  case node
+    role typescript
+      (() => { const prevUnits = $prev ?? {}; for (const [slug, ownInfo] of $owned) { const it = $seen.get(slug); if (it !== undefined && it.own === undefined) { it.own = ownInfo.out; it.ownFace = ownInfo.face; it.ownImports = ownInfo.imports; const by = it.outs.get(ownInfo.out) ?? []; by.push(ownInfo.module); it.outs.set(ownInfo.out, by) } } for (const slug of $carried) { if ($owned.has(slug)) continue; const it = $seen.get(slug); const prevU = prevUnits[slug]; if (it !== undefined && prevU !== undefined && !it.outs.has(prevU.out)) { it.outs.set(prevU.out, ["(carried)"]) } } })()
+
+# prune orphaned unit-source read rows from `unchangedTable` before merging into
+# `runTable`, while keeping all non-source observations and active unit sources
+bind merge-unchanged-table, take table, like dynamic
+  take unchanged, like dynamic
+  take units, like dynamic
+  take prev, like dynamic
+  take term, like text
+  like boolean
+  case node
+    role typescript
+      (() => { const pathMod = process.getBuiltinModule("node:path"); const norm = (p) => String(p).replace(/\\/g, "/"); const prevSources = new Set(); for (const u of Object.values($prev ?? {})) { for (const s of Object.keys(u?.sources ?? {})) prevSources.add(norm(s)) } const liveSources = new Set(); for (const u of Object.values($units ?? {})) { for (const s of Object.keys(u?.sources ?? {})) liveSources.add(norm(s)) } let drifted = false; for (const pair of ($unchanged ?? [])) { const key = pair[0]; const saw = pair[1]; const cut = key.indexOf("\0"); const op = key.slice(0, cut); const at = key.slice(cut + 1); const rel = norm(pathMod.relative($term, at)); if (op === "read" && prevSources.has(rel) && !liveSources.has(rel)) continue; const held = $table.get(key); if (held === undefined) { $table.set(key, saw) } else if (held !== saw) { drifted = true } } return drifted })()
+
+bind make-carried-own, take module, like text
+  take out, like text
+  take face, like text
+  take imports, like dynamic
+  like dynamic
+  case node
+    role typescript
+      ({ module: $module, out: $out, face: $face, imports: $imports })
+
+bind object-keys-list, take value, like dynamic
+  like list, like text
+  case node
+    role typescript
+      Object.keys($value ?? {})
+
+bind has-own-or-carried, take seen, like dynamic
+  take carried, like dynamic
+  take slug, like text
+  like boolean
+  case node
+    role typescript
+      ($seen.has($slug) || $carried.has($slug))
+
+bind prewarm-job, take root, like text
+  take file, like text
+  take store, like text
+  take importable, like boolean
+  take proved, like boolean
+  like dynamic
+  case node
+    role typescript
+      ({ root: $root, file: $file, store: $store, prewarm: true, asImport: $importable, underProof: $proved })
 
 # every file under a port deck's host/port/ (none when it is absent), untraced:
 # port-build's own output, sorted
@@ -5598,8 +6088,52 @@ task write-units-manifest
     take missed
     send back
 
-# THE UNITS' RUN, cold: every entry handed to the engine, which replays each unit
-# whose key holds and compiles the rest
+# collect one dirty entry's closure through the coordinator's shared per-root
+# `walked` map and `work/cache` scan cache
+task collect-unified-entry
+  take work, like dynamic
+  take root, like text
+  take file, like text
+
+  like dynamic
+
+  save source, call traced-text, read file
+
+  fork test
+    hook test
+      call or
+        call is-nothing, read source
+        call is-shelved, read source
+    hook hold
+      send back, call empty-collected
+  save compiler, read work/c
+  save readers, call work/readers/get, read root
+
+  fork test
+    hook test, call is-nothing, read readers
+    hook hold
+      save readers, call readers-of, read(compiler), read root
+      call work/readers/set, read(root), read readers
+  save parsed, call run-parse-memo, read compiler
+  save scanner, call scan-of-work, read work
+
+  send back
+    call compiler/collect-modules
+      call compile-source, read(file), read source
+      read readers/resolve
+      read parsed
+      read scanner
+      read readers/walked
+
+bind empty-collected, like dynamic
+  case node
+    role typescript
+      ({ sources: [], edges: new Map() })
+
+# THE UNITS' RUN: fast path when nothing moved, selective reverse-import dispatch
+# when only a subset of entries is affected, and unified single-graph wave pre-warm
+# + acyclic DAG scheduling over one persistent worker pool when multiple entries
+# are dirty
 task units-main
   mark async
   take term, like text
@@ -5675,57 +6209,8 @@ task units-main
             read jobs
       send back
   call log, text '  fast path: no, {why}'
-  save loaded, call load-stage0, read term
-  save compiler, read loaded/compiler
-  save id, read loaded/id
-  save lacking, call units-lacking, read compiler
-
-  fork test
-    hook test, call is-unequal, read(lacking), text ''
-    hook hold
-      call raise-text
-        text 'stage0 {id} exports no {lacking}, which --units compiles with. Pin it again from this working tree: pnpm --dir {term} run stage0:pin'
-  save namespace
-    call cut-to
-      call sha, text 'stage0 {id}\nport-build {print}'
-      code 32
-  save unit-store, call project-home, read(term), text 'port-unit'
-  save store, call node-path/join, read(unit-store), read namespace
-  save dropped, code 0
-
-  # only the current namespace is kept: one that is not is a stage0 or a port-build
-  # nobody runs here any more
-  fork test
-    hook test, call fs/exists-sync, read unit-store
-    hook hold
-      walk list, call fs/readdir-sync, read unit-store
-        hook next
-          take site, name old
-          fork test
-            hook test
-              call and
-                call is-unequal, read(old), read namespace
-                call not, read check
-            hook hold
-              call node-fs/rm-sync
-                call node-path/join, read(unit-store), read old
-                call remove-options
-              save dropped, call add, read(dropped), code 1
-  save store-new, text ' (new)'
-
-  fork test
-    hook test, call fs/exists-sync, read store
-    hook hold
-      save store-new, text ''
-  save store-dropped, text ''
-
-  fork test
-    hook test, call is-above, read(dropped), code 0
-    hook hold
-      save store-dropped, text ', {dropped} old namespace(s) removed'
-  save store-name, call node-path/relative, read(term), read store
-  call log, text '  units store {store-name}{store-new}{store-dropped}'
   save order, make list
+  save selector-items, make list
 
   walk list, read planned/decks
     hook next
@@ -5733,23 +6218,48 @@ task units-main
       walk list, read one/files
         hook next
           take site, name planned-file
+          save name, call node-path/relative, read(term), read planned-file/file
+          save shim-path, call port-path, read(one/root), read planned-file/file
+          save shim-key, call node-path/relative, read(term), read shim-path
           call order/push
             make order-item
               bind root, read one/root
               bind file, read planned-file/file
-              bind name, call node-path/relative, read(term), read planned-file/file
-  save work, call units-work-of, read(term), read(compiler), read store
+              bind name, read name
+          call selector-items/push
+            call make-selector-item
+              read one/root
+              read planned-file/file
+              read name
+              read shim-key
+              read shim-path
+              call run-path-of, read shim-path
+  save forced, call force-full-flag
+  save memo-hash, call memoized-hash-fn, read hash-of
+  save memo-obs, call memoized-observe-fn, read observe
 
-  save run
-    make units-run
-      bind term, read term
-      bind work, read work
-      bind check, read check
+  save selection
+    call select-dirty-entries
+      read term
+      read selector-items
+      read previous
+      read stage0-id
+      read print
+      call is-something, read forced
+      read only
+      read memo-obs
+      read memo-hash
+  save dirty-indices, read selection/dirty
+  save skipped-indices, read selection/skipped
   save counts, call new-counts
   save fresh, call new-object
   save failed, call new-set
   save seen, call new-map
   save stale-units, call new-set
+  save carried-units, call new-set
+  save carried-own, call new-map
+  save entry-modules, call new-map
+  save unit-natives, call new-map
 
   # THE RUN'S TABLE: every observation of every compile, each with what it saw;
   # `drift` once two saw one apart, or a
@@ -5760,65 +6270,311 @@ task units-main
   save reused, code 0
   save unmatched, code 0
 
-  # THE JOBS: with more than one, every entry goes to a worker, LONGEST FIRST by the
-  # number of units the last manifest
-  # says its closure holds (none known: the biggest), and the turns are taken in the
-  # plan's order once all are in
-  save parallel
-    call and
-      call is-above, read(jobs), code 1
-      call is-minimum, read(order/length), code 2
+  # O(1) skip of every unaffected entry, preserving its verified shim, unit
+  # closure, and port-keeper metadata
+  fork test
+    hook test, call is-above, read(skipped-indices/length), code 0
+    hook hold
+      call log
+        text '  selective: {dirty-indices/length} of {order/length} entries dirty, {skipped-indices/length} skipped'
+      save prev-shims, call member, read(previous), text 'shims'
+      save prev-units, call member, read(previous), text 'units'
+      save prev-deps, call member, read(previous), text 'deps'
+      save prev-extra, call member, read(prev-deps), text 'extra'
+      walk list, read skipped-indices
+        hook next
+          take site, name skipped-at
+          save item, call member, read(order), read skipped-at
+          save sel-item, call member, read(selector-items), read skipped-at
+          save shim-key, read sel-item/shim-key
+          save prev-row, call member, read(prev-shims), read shim-key
+          call count-up, read(counts), text 'unchanged'
+          fork test
+            hook test, call is-something, read prev-row
+            hook hold
+              call put-member, read(fresh), read(shim-key), read prev-row
+              save extra-list, call member, read(prev-extra), read shim-key
+              save slugs
+                call closure-slugs-of, read(prev-row/unit), read(prev-units), read extra-list
+              walk list, read slugs
+                hook next
+                  take site, name slug
+                  call carried-units/add, read slug
+              save own-unit, call member, read(prev-units), read prev-row/unit
+              fork test
+                hook test, call is-something, read own-unit
+                hook hold
+                  call carried-own/set
+                    read prev-row/unit
+                    call make-carried-own
+                      read item/name
+                      read own-unit/out
+                      read own-unit/interface
+                      call object-keys-list, read own-unit/imports
+  save id, read stage0-id
   save ready, call new-array
+  save prewarm-answers, call new-array
+  save prewarm-names, call new-array
 
   fork test
-    hook test, read parallel
+    hook test, call is-above, read(dirty-indices/length), code 0
     hook hold
-      save keys, make list
-      save names, make list
-      save work-list, make list
-      save at, code 0
-      walk list, read order
-        hook next
-          take site, name item
-          call keys/push
-            call node-path/relative
-              read term
-              call port-path, read(item/root), read item/file
-          call names/push, read item/name
-          call work-list/push
-            make fan-job
-              bind at, read at
-              bind name, read item/name
-              bind job, call units-job, read(item/root), read(item/file), read store
-          save at, call add, read(at), code 1
-      save queue, call make-dag-queue, read(keys), read(names), read previous
-      save keep
-        task
-          take at, like number
-          take turn, like dynamic
-
-          like void
-
-          call put-member, read(ready), read(at), read turn
-      save flags, make list
-      call fan-out-dag
-        read jobs
-        read flags
-        read work-list
-        read queue
-        read keep
-  save place, code 0
-
-  walk list, read order
-    hook next
-      take site, name item
-      save name, read item/name
-      save turn, call member, read(ready), read place
-      save place, call add, read(place), code 1
+      save loaded, call load-stage0, read term
+      save compiler, read loaded/compiler
+      save id, read loaded/id
+      save lacking, call units-lacking, read compiler
       fork test
-        hook test, call not, read parallel
+        hook test, call is-unequal, read(lacking), text ''
         hook hold
-          save turn, call units-turn, read(run), read(item/root), read item/file
+          call raise-text
+            text 'stage0 {id} exports no {lacking}, which --units compiles with. Pin it again from this working tree: pnpm --dir {term} run stage0:pin'
+      save namespace
+        call cut-to
+          call sha, text 'stage0 {id}\nport-build {print}'
+          code 32
+      save unit-store, call project-home, read(term), text 'port-unit'
+      save store, call node-path/join, read(unit-store), read namespace
+      save dropped, code 0
+      # only the current namespace is kept: one that is not is a stage0 or a
+      # port-build nobody runs here any more
+      fork test
+        hook test, call fs/exists-sync, read unit-store
+        hook hold
+          walk list, call fs/readdir-sync, read unit-store
+            hook next
+              take site, name old
+              fork test
+                hook test
+                  call and
+                    call is-unequal, read(old), read namespace
+                    call not, read check
+                hook hold
+                  call node-fs/rm-sync
+                    call node-path/join, read(unit-store), read old
+                    call remove-options
+                  save dropped, call add, read(dropped), code 1
+      save store-new, text ' (new)'
+      fork test
+        hook test, call fs/exists-sync, read store
+        hook hold
+          save store-new, text ''
+      save store-dropped, text ''
+      fork test
+        hook test, call is-above, read(dropped), code 0
+        hook hold
+          save store-dropped, text ', {dropped} old namespace(s) removed'
+      save store-name, call node-path/relative, read(term), read store
+      call log, text '  units store {store-name}{store-new}{store-dropped}'
+      save work, call units-work-of, read(term), read(compiler), read store
+      save run
+        make units-run
+          bind term, read term
+          bind work, read work
+          bind check, read check
+      fork test
+        hook test, call is-equal, read(dirty-indices/length), code 1
+        hook hold
+          save only-at, call member, read(dirty-indices), code 0
+          save only-item, call member, read(order), read only-at
+          call put-member
+            read ready
+            read only-at
+            call units-turn, read(run), read(only-item/root), read only-item/file
+        hook miss
+          save dirty-items, make list
+          walk list, read dirty-indices
+            hook next
+              take site, name dirty-at
+              save item, call member, read(order), read dirty-at
+              save sel-item, call member, read(selector-items), read dirty-at
+              call dirty-items/push
+                call make-dirty-item
+                  read dirty-at
+                  read item/root
+                  read item/file
+                  read item/name
+                  read sel-item/shim-key
+          # unified single-graph collection ONCE across all dirty entries (sharing
+          # per-root `walked` and `work/cache` scan cache), traced into run-table
+          call begin-module
+          call set-recording, true
+          save affected-set, call build-nothing
+          fork test
+            hook test, call is-equal, read(selection/mode), text 'selective'
+            hook hold
+              save affected-set, call make-set-from, read selection/affected-units
+          save unified
+            call dedupe-unified-closure
+              read dirty-items
+              task
+                take root, like text
+                take file, like text
+
+                like dynamic
+
+                send back, call collect-unified-entry, read(work), read(root), read file
+              read affected-set
+              task
+                take file, like text
+
+                like text
+
+                send back, call unit-slug, read(work), read(term), read file
+          call set-recording, false
+          save unified-keys, call end-module
+          fork test
+            hook test, call unified-keys/includes, call untrackable
+            hook hold
+              save drift, true
+          save unified-sighted, call sightings, read unified-keys
+          walk list, read unified-sighted/rows
+            hook next
+              take site, name row
+              save held, call run-table/get, read row/0
+              fork test
+                hook test, call is-nothing, read held
+                hook hold
+                  call run-table/set, read(row/0), read row/1
+                hook miss
+                  fork test
+                    hook test, call is-unequal, read(held), read row/1
+                    hook hold
+                      save drift, true
+          save prewarm-nodes, read unified/prewarm-nodes
+          save prewarm-count, read prewarm-nodes/length
+          save total-nodes, call add, read(prewarm-count), read dirty-items/length
+          save queue
+            call make-unified-dag-queue, read(total-nodes), read unified/deps-by-node
+          walk list, read prewarm-nodes
+            hook next
+              take site, name pnode
+              call prewarm-names/push
+                call node-path/relative, read(term), read pnode/file
+          fork test
+            hook test, call is-above, read(jobs), code 1
+            hook hold
+              save work-list, make list
+              save at, code 0
+              walk list, read prewarm-nodes
+                hook next
+                  take site, name pnode
+                  call work-list/push
+                    make fan-job
+                      bind at, read at
+                      bind name, call member, read(prewarm-names), read at
+                      bind job
+                        call prewarm-job
+                          read pnode/root
+                          read pnode/file
+                          read store
+                          read pnode/as-import
+                          read pnode/under-proof
+                  save at, call add, read(at), code 1
+              walk list, read dirty-items
+                hook next
+                  take site, name ditem
+                  call work-list/push
+                    make fan-job
+                      bind at, read at
+                      bind name, read ditem/name
+                      bind job
+                        call units-job, read(ditem/root), read(ditem/file), read store
+                  save at, call add, read(at), code 1
+              save keep
+                task
+                  take node-at, like number
+                  take turn, like dynamic
+
+                  like void
+
+                  fork test
+                    hook test, call is-below, read(node-at), read prewarm-count
+                    hook hold
+                      call put-member, read(prewarm-answers), read(node-at), read turn
+                    hook miss
+                      save ditem
+                        call member
+                          read dirty-items
+                          call minus, read(node-at), read prewarm-count
+                      call put-member, read(ready), read(ditem/at), read turn
+              save flags, make list
+              call fan-out-dag
+                read jobs
+                read flags
+                read work-list
+                read queue
+                read keep
+            hook miss
+              walk list, call queue/topo-order
+                hook next
+                  take site, name node-at
+                  fork test
+                    hook test, call is-below, read(node-at), read prewarm-count
+                    hook hold
+                      save pnode, call member, read(prewarm-nodes), read node-at
+                      call put-member
+                        read prewarm-answers
+                        read node-at
+                        call prewarm-unit
+                          read work
+                          read term
+                          read pnode/root
+                          read pnode/file
+                          read pnode/as-import
+                          read pnode/under-proof
+                    hook miss
+                      save ditem
+                        call member
+                          read dirty-items
+                          call minus, read(node-at), read prewarm-count
+                      call put-member
+                        read ready
+                        read ditem/at
+                        call units-turn, read(run), read(ditem/root), read ditem/file
+  # fold pre-warm foundation observations and engine build stats deterministically
+  save pat, code 0
+
+  walk list, read prewarm-answers
+    hook next
+      take site, name pturn
+      save pname, call member, read(prewarm-names), read pat
+      save pat, call add, read(pat), code 1
+      fork test
+        hook test, call is-nothing, read pturn
+        hook hold
+          turn next
+      fork test
+        hook test, call is-equal, read(pturn/untrackable), true
+        hook hold
+          save drift, true
+      walk list, call list-or-none, read pturn/rows
+        hook next
+          take site, name row
+          save held, call run-table/get, read row/0
+          fork test
+            hook test, call is-nothing, read held
+            hook hold
+              call run-table/set, read(row/0), read row/1
+            hook miss
+              fork test
+                hook test, call is-unequal, read(held), read row/1
+                hook hold
+                  save drift, true
+      fork test
+        hook test, read explain
+        hook hold
+          walk list, call list-or-none, read pturn/built
+            hook next
+              take site, name built-id
+              call log, text '  unit built {built-id}  (for {pname})'
+      call push-all, read(engine-built), read pturn/built
+      save reused, call add, read(reused), call number-or-zero, read pturn/reused
+  walk list, read dirty-indices
+    hook next
+      take site, name dirty-at
+      save item, call member, read(order), read dirty-at
+      save name, read item/name
+      save turn, call member, read(ready), read dirty-at
       walk list, read turn/lines
         hook next
           take site, name line
@@ -5862,9 +6618,15 @@ task units-main
             read fresh
             read shim-key
             call make-shim-row, read(name), read turn
+      save emitted-slugs, call new-array
       walk list, call list-or-none, read turn/modules
         hook next
           take site, name one
+          call emitted-slugs/push, read one/slug
+          fork test
+            hook test, call is-something, read one/natives
+            hook hold
+              call unit-natives/set, read(one/slug), read one/natives
           save it, call seen/get, read one/slug
           fork test
             hook test, call is-nothing, read it
@@ -5909,6 +6671,10 @@ task units-main
             hook hold
               call stale-units/add, read one/slug
           call seen/set, read(one/slug), read it
+      fork test
+        hook test, call is-above, read(emitted-slugs/length), code 0
+        hook hold
+          call entry-modules/set, read(shim-key), read emitted-slugs
       # `--explain`: each unit the engine built for this entry, by its id
       fork test
         hook test, read explain
@@ -5921,6 +6687,13 @@ task units-main
       save reused, call add, read(reused), call number-or-zero, read turn/reused
       save unmatched
         call add, read(unmatched), call number-or-zero, read turn/unmatched
+  # preserve skipped ports' own metadata and catch any cross-entry disagreement
+  # against carried units
+  call apply-carried-to-seen
+    read seen
+    read carried-units
+    read carried-own
+    call member, read(previous), text 'units'
   # A MODULE TWO COMPILES EMIT OTHERWISE: one no port names must read the same from
   # every entry; a port's own text may
   # differ from another entry's emit only by its keeper, so it is counted, never
@@ -5954,6 +6727,19 @@ task units-main
       save texts, call outs-text, read one
       call log
         text '  DISAGREE host/unit/{slug}.ts  ({one/module}: {one/outs/size} texts, {texts})'
+  save unit-folder, call unit-dir, read term
+
+  fork test
+    hook test
+      call and
+        read check
+        call and
+          call is-nothing, read only
+          call not
+            call fs/exists-sync
+              call node-path/join, read(unit-folder), text '{shared-runtime-path()}.ts'
+    hook hold
+      call stale-units/add, call shared-runtime-path
   walk list, call sorted-texts, read stale-units
     hook next
       take site, name slug
@@ -5968,7 +6754,6 @@ task units-main
         call is-equal, read(counts/failed), code 0
         call is-equal, read(counts/moved), code 0
   save removed, code 0
-  save unit-folder, call unit-dir, read term
 
   fork test
     hook test
@@ -5988,7 +6773,11 @@ task units-main
           fork test
             hook test
               call or
-                call not, call seen/has, call without-ts, read entry
+                call not
+                  call has-own-or-carried
+                    read seen
+                    read carried-units
+                    call without-ts, read entry
                 call not, call ends-with, read(entry), text '.ts'
             hook hold
               call node-fs/rm-sync
@@ -6056,6 +6845,34 @@ task units-main
     hook test, call not, read whole
     hook hold
       save unit-rows, call copied-object, call member, read(previous), text 'units'
+    hook miss
+      save prev-units, call member, read(previous), text 'units'
+      walk list, call items-of, read carried-units
+        hook next
+          take site, name slug
+          fork test
+            hook test, call not, call seen/has, read slug
+            hook hold
+              save prev-u, call member, read(prev-units), read slug
+              fork test
+                hook test, call is-something, read prev-u
+                hook hold
+                  call put-member, read(unit-rows), read(slug), read prev-u
+  # carry native runtime shim metadata for units not recompiled in this run
+  save prev-natives
+    call member
+      call member, read(previous), text 'deps'
+      text 'natives'
+  walk list, call member-pairs, read prev-natives
+    hook next
+      take site, name pair
+      fork test
+        hook test
+          call and
+            call not, call seen/has, read pair/0
+            call is-something, call member, read(unit-rows), read pair/0
+        hook hold
+          call unit-natives/set, read(pair/0), read pair/1
   save largest-slug, text ''
   save largest-bytes, code 0
   save foreign, code 0
@@ -6074,7 +6891,12 @@ task units-main
       save bytes, call fs/read-file-sync, read path
       save named, call named-imports, read(one), read entry-names
       save imports
-        call known-imports, read(named), read(seen), read(whole), read previous
+        call known-imports
+          read named
+          read seen
+          read carried-units
+          read whole
+          read previous
       save foreign
         call add, read(foreign), call minus, read(named/length), read imports/length
       save module-path, call node-path/join, read(term), read one/module
@@ -6121,6 +6943,18 @@ task units-main
             hook hold
               call put-member, read(shim-rows), read(pair/0), read pair/1
   call merge-into, read(shim-rows), read fresh
+  # merge verified unchanged observations from previous.table into run-table so the
+  # next run hits the 0-work fast path immediately
+  fork test
+    hook test
+      call merge-unchanged-table
+        read run-table
+        read selection/unchanged-table
+        read unit-rows
+        call member, read(previous), text 'units'
+        read term
+    hook hold
+      save drift, true
   save table, call never-table
 
   fork test
@@ -6138,6 +6972,13 @@ task units-main
               call not, call output-path, read(term), call key-path, read pair/0
             hook hold
               call table/push, read pair
+  save manifest-deps
+    call build-manifest-deps
+      read unit-rows
+      read shim-rows
+      read entry-modules
+      read unit-natives
+      call member, read(previous), text 'deps'
   fork test
     hook test, call not, read check
     hook hold
@@ -6149,6 +6990,7 @@ task units-main
           read table
           read unit-rows
           read shim-rows
+          read manifest-deps
   save written, code 0
 
   walk list, call items-of, read seen
@@ -6171,9 +7013,10 @@ task units-main
       save table-text, text 'never holds'
   save seconds, call rounded-seconds, read started
   save distinct, call distinct-count, read engine-built
+  save total-units, call key-count, read unit-rows
 
   call log
-    text 'term port-build --units: {order/length} entries in {seconds} s, {seen/size} units ({written} written, {removed} removed, {removed-shims/length} port files removed, largest host/unit/{largest-slug}.ts {largest-bytes} bytes), engine {engine-built/length} unit builds ({distinct} distinct units) and {reused} replays, {keeper-only} port units whose own text differs from another entry\'s emit, {disagree} disagree, {unmatched} emits with no interface found, {foreign} loads naming no unit, table {table-text}'
+    text 'term port-build --units: {order/length} entries in {seconds} s, {total-units} units ({written} written, {removed} removed, {removed-shims/length} port files removed, largest host/unit/{largest-slug}.ts {largest-bytes} bytes), engine {engine-built/length} unit builds ({distinct} distinct units) and {reused} replays, {keeper-only} port units whose own text differs from another entry\'s emit, {disagree} disagree, {unmatched} emits with no interface found, {foreign} loads naming no unit, table {table-text}'
   call log, call summary-line, read(counts), read check
 
   fork test
@@ -6689,6 +7532,28 @@ task port-worker
 
       fork
         mark unsafe
+        # PRE-WARM: populate shared non-port foundation units into the disk store
+        # using the same persistent per-worker `work` caches as entry turns
+        fork test
+          hook test, call truthy, read job/prewarm
+          hook hold
+            save work, call unit-works/get, read job/store
+            fork test
+              hook test, call is-nothing, read work
+              hook hold
+                save work
+                  call units-work-of, read(term), read(compiler), read job/store
+                call unit-works/set, read(job/store), read work
+            call send-reply
+              call answer-reply
+                call prewarm-unit
+                  read work
+                  read term
+                  read job/root
+                  read job/file
+                  call truthy, read job/as-import
+                  call truthy, read job/under-proof
+            send back
         # THE UNITS: each turn traces its own compile, and step 2 of --stage-check
         # compiles with stage1
         fork test
@@ -6753,11 +7618,19 @@ task port-worker
         call send-reply, call thrown-reply, read error
   call send-reply, call ready-reply
 
-# the one start: a worker of THE JOBS, or the run
+# the one start: a worker of THE JOBS, or the run (no-op when loaded as a library
+# by a Term test suite)
 task start
   mark async
   like void
 
+  fork test
+    hook test
+      call and
+        call has-variable, text 'TERM_TEST_REPORT'
+        call not, call has-variable, text 'TERM_TASK_PROGRAM'
+    hook hold
+      send back
   fork test
     hook test, call flag, text '--port-worker'
     hook hold

@@ -70,6 +70,7 @@ load @term/compiler/parser/diagnostic
   find diagnostic
 
 load @term/compiler/compile/program-entry
+  find compile-state
   find fresh-compile-state
   find reading-of
   find given-of
@@ -85,6 +86,9 @@ load @term/compiler/compile/program-driver
 load @term/compiler/compile/program-emit
   find emitted-module
 
+load @term/compiler/compile/separate-units
+  find separate-answer
+
 load ../boot/entry-finding
   find find-project-root
 
@@ -93,11 +97,38 @@ load ../build/project-resolving
   find make-project-resolver
 
 load ../build/role-reading
+  find role-reader
   find make-role-reader
+  find role-of
 
 load ../build/project-compiling
   find project-request
   find project-hands
+
+load ../build/build-graph
+  find build-graph
+  find make-build-graph
+  find renew-readers
+  find graph-role-of
+  find graph-lean-of
+  find graph-deck-of
+
+load ../build/kept-answers
+  find kept-text
+  find make-kept-answers
+  find turn-kept
+
+load ../build/host-faces
+  find face-session
+
+load ../build/unit-naming
+  find is-whole-file
+
+load ../build/separate-compiling
+  find compile-separate-entry
+  find separate-entry-options
+  find separate-answer-of
+  find box-module-url
 
 load ../cache/compile-store
   find process-cache
@@ -112,7 +143,11 @@ load ../bundle/bundling
   find transform-code
   find notes-said
 
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
 load @term/base/file/blocking
+  find exists, name path-exists
   find resolve-real
   find read, name read-file
 
@@ -151,9 +186,15 @@ load @term/base/json
   find from-text, name json-from-text
   find from-number, name json-from-number
   find is-text, name json-is-text
+  find is-boolean, name json-is-boolean
+  find is-array, name json-is-array
+  find is-object, name json-is-object
+  find array-size, name json-array-size
+  find array-item, name json-array-item
   find json-kind
   find as-text, name json-as-text
   find as-number, name json-as-number
+  find as-boolean, name json-as-boolean
 
 load @term/base/truth
   find is-truthy
@@ -206,6 +247,52 @@ form dev-run
     like hash
       like text
       like text
+  # persistent incremental build graph and compiler state across HMR rebuilds
+  link build-graph, like build-graph
+  link compile-state, like compile-state
+  link env, like text
+  # last emitted TS/JS SHA-256 and cached esbuild JS output per module id, so
+  # unchanged modules never re-run esbuild transform across saves
+  link last-emitted-hash
+    like hash
+      like text
+      like text
+  link transformed-code
+    like hash
+      like text
+      like text
+  link transform-count, like number
+  link reused-transform-count, like number
+
+# build and transform telemetry for the dev server, exposed via `read-last-dev-stats`
+form dev-build-stats
+  mark shared
+  link builds, like number
+  link transforms, like number
+  link reused-transforms, like number
+  link last-transforms, like number
+  link last-reused-transforms, like number
+  link separate-builds, like number
+  link fallback-builds, like number
+  link last-units-built, like number
+  link last-units-reused, like number
+
+host last-dev-stats
+  make dev-build-stats
+    bind builds, 0
+    bind transforms, 0
+    bind reused-transforms, 0
+    bind last-transforms, 0
+    bind last-reused-transforms, 0
+    bind separate-builds, 0
+    bind fallback-builds, 0
+    bind last-units-built, 0
+    bind last-units-reused, 0
+
+task read-last-dev-stats
+  like dev-build-stats
+
+  back last-dev-stats
 
 form stamped-update
   link boundary, like text
@@ -597,35 +684,402 @@ task dev-header
 
   back hash-get-or-default(asked/headers, name, '')
 
-# (re)compile the whole app in per-module mode through the compiler's Term driver
-# (mill-level cache reuse, skipping the
-# output cache which cannot serialize the per-module map) and sync the graph.
-# Answers the compile's error messages,
-# empty on success, so a failed recompile is reported to the client as an overlay
-# instead of a state-losing reload
-task dev-build
+# whether a changed path is a project manifest, lock or role file that requires
+# renewing the build graph's readers and cached resolver answers
+task dev-is-config-file
+  take file, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or
+      or
+        or(text-ends-with(file, '/deck.term'), text-ends-with(file, '/deck.tree'))
+        or(text-ends-with(file, '/role.term'), text-ends-with(file, '/role.tree'))
+      or(text-ends-with(file, '/lock.term'), text-ends-with(file, '/lock.tree'))
+
+# the role of `file` from the build graph's role reader, or the empty text
+task dev-role-text
+  take reader, like role-reader
+  take file, like text
+
+  like text
+
+  mark private
+
+  sift role-of(reader, file)
+    case some
+      link found
+      back found
+    case none
+      back ''
+
+# invalidate only the changed file(s) in the persistent build graph across saves
+task dev-invalidate-build-graph
   take run, like dev-run
-  take entry-file, like text
+  take changed-file, like text
   take project-root, like text
-  take resolver, like project-resolver
-  take cache, like dynamic
+
+  like void
+
+  mark private
+
+  fork test, is-equal(changed-file, '')
+    hold
+      back
+  save bg, run/build-graph
+  save session, bg/session
+  turn-kept(session/kept)
+
+  fork test, dev-is-config-file(changed-file)
+    hold
+      renew-readers(bg)
+      save session/kept, make-kept-answers(make-project-resolver(project-root, run/env))
+      session/walked/clear()
+      session/units/clear()
+      back
+  # force a fresh disk read of the changed file even on same-tick, same-size saves
+  save session/kept/texts/{changed-file}
+    make kept-text
+      bind stamp, 'dirty'
+      bind text, ''
+  session/kept/stamps/delete(changed-file)
+  session/walked/delete(changed-file)
+
+  # a newly added file (not yet in the HMR graph) may now satisfy an earlier
+  # unresolved import, so clear kept resolver answers and walks
+  fork test, not(has-module(run/graph, changed-file))
+    hold
+      session/kept/answers/clear()
+      session/walked/clear()
+  # keep the in-memory unit memo bounded across long dev sessions
+  fork test, is-above(session/units/size, bg/unit-cap)
+    hold
+      session/units/clear()
+
+task dev-text-list-of
+  take raw, like dynamic
 
   like list, like text
 
-  mark async
   mark private
 
-  save url-of
-    task
-      take file, like text
+  save out, like list, like text
+    make list
+  fork test, not(json-is-array(raw))
+    hold
+      back out
+  save count, json-array-size(raw)
+  save at, 0
 
+  walk test
+    hook test, is-below(at, count)
+    hook hold
+      save item, json-array-item(raw, at)
+      fork test, json-is-text(item)
+        hold
+          out/push(json-as-text(item))
+      save at, add(at, 1)
+  back out
+
+# convert a module entry from separate-compiling (either a typed `emitted-module`
+# or a plain JS object `{ code, imports, isZone }`) into an `emitted-module`
+task dev-emitted-of
+  take raw, like unknown
+
+  like maybe, like emitted-module
+
+  mark private
+
+  sift raw
+    case emitted-module
+      back make some, raw
+    miss
+      save obj, raw
+      fork test, not(json-is-object(obj))
+        hold
+          back make none
+      save code-val, json-field(obj, 'code')
+      fork test, not(json-is-text(code-val))
+        hold
+          back make none
+      save zone-val, json-field(obj, 'isZone')
+      save is-zone, false
+      fork test, json-is-boolean(zone-val)
+        hold
+          save is-zone, json-as-boolean(zone-val)
+      save imports, dev-text-list-of(json-field(obj, 'imports'))
+      back
+        make some
+          make emitted-module
+            bind code, json-as-text(code-val)
+            bind imports, imports
+            bind is-zone, is-zone
+
+task dev-dynamic-hash-of
+  take value, like dynamic
+
+  like hash
+    like text
+    like dynamic
+
+  mark private
+
+  back value
+
+task dev-dynamic-diagnostics
+  take raw, like dynamic
+
+  like list, like text
+
+  mark private
+
+  save out, like list, like text
+    make list
+  fork test, not(json-is-array(raw))
+    hold
+      back out
+  save count, json-array-size(raw)
+  save at, 0
+
+  walk test
+    hook test, is-below(at, count)
+    hook hold
+      save item, json-array-item(raw, at)
+      save msg, json-field(item, 'message')
+      fork test, json-is-text(msg)
+        hold
+          out/push(json-as-text(msg))
+      save at, add(at, 1)
+  back out
+
+task dev-array-count
+  take raw, like dynamic
+
+  like number
+
+  mark private
+
+  fork test, json-is-array(raw)
+    hold
+      back json-array-size(raw)
+  back 0
+
+# apply emitted modules into `run/graph`, invoking esbuild `dev-transform` ONLY on
+# modules whose emitted TS/JS SHA-256 hash changed (or have no cached transform yet)
+task dev-apply-modules
+  take run, like dev-run
+  take table
+    like hash
+      like text
+      like emitted-module
+
+  like void
+
+  mark private
+
+  save transforms-now, 0
+  save reused-now, 0
+
+  walk hash-entries(table)
+    take entry
+      like pair
+        like text
+        like emitted-module
+    save file, entry/first
+    save emit, entry/second
+    save run/graph
+      ensure-module(run/graph, file, url-for-file(run, file), file)
+    save emit-hash, digest-sha256-text(emit/code)
+    save transformed, ''
+    fork test
+      and
+        and(hash-has(run/last-emitted-hash, file), is-equal(hash-get-or-default(run/last-emitted-hash, file, ''), emit-hash))
+        hash-has(run/transformed-code, file)
+      hold
+        save transformed, hash-get-or-default(run/transformed-code, file, '')
+        save reused-now, add(reused-now, 1)
+      miss
+        # transformed first, so a transform that throws leaves the node and cache as
+        # they were
+        save transformed, dev-transform(emit/code)
+        hash-set(run/last-emitted-hash, file, emit-hash)
+        hash-set(run/transformed-code, file, transformed)
+        save transforms-now, add(transforms-now, 1)
+    save node, module-by-id(run/graph, file)
+    save node/is-self-accepting, emit/is-zone
+    save node/loaded, true
+    save node/compiled, transformed
+    save run/graph, put-module(run/graph, node)
+    walk emit/imports
+      take dep, like text
+      save run/graph
+        ensure-module(run/graph, dep, url-for-file(run, dep), dep)
+    save run/graph, set-imports(run/graph, file, emit/imports)/graph
+  save run/transform-count, add(run/transform-count, transforms-now)
+  save run/reused-transform-count, add(run/reused-transform-count, reused-now)
+  save last-dev-stats/builds, add(last-dev-stats/builds, 1)
+  save last-dev-stats/transforms, add(last-dev-stats/transforms, transforms-now)
+  save last-dev-stats/reused-transforms
+    add(last-dev-stats/reused-transforms, reused-now)
+  save last-dev-stats/last-transforms, transforms-now
+  save last-dev-stats/last-reused-transforms, reused-now
+
+# outcome of the incremental separate-compilation pass: succeeded with modules,
+# refused with compile diagnostics, or `fallback` when the entry requires the
+# whole-program path
+form dev-separate-status
+  case separate-ok
+    link modules
+      like hash
+        like text
+        like emitted-module
+    link units-built, like number
+    link units-reused, like number
+  case separate-refused
+    link errors, like list, like text
+  case separate-fallback
+
+# try compiling only dirty SCCs through the persistent build graph and
+# `compile-separate-entry`, using the dev server's `/@mod/<hash>.mjs` URL scheme
+task dev-try-separate
+  take run, like dev-run
+  take entry-file, like text
+  take source-text, like text
+  take cache, like dynamic
+  take url-of
+    like task
+      take file, like text
       like text
 
-      back url-for-file(run, file)
-  # the role readers are made on every build, as the original made them, so an
-  # edited role file is read again
+  like dev-separate-status
+
+  mark private
+
+  save bg, run/build-graph
+  save session, bg/session
+  save role, dev-role-text(bg/reader, entry-file)
+
+  fork test, is-whole-file(entry-file, source-text, role)
+    hold
+      back make separate-fallback
+  save out, like dev-separate-status
+    make separate-fallback
+  fork
+    mark unsafe
+    save options
+      make separate-entry-options
+        bind resolve, face-session(session)
+        bind cache, cache
+        bind modules, box-module-url(url-of)
+        bind role-of, graph-role-of(bg)
+        bind lean-of, graph-lean-of(bg)
+        bind deck-of, graph-deck-of(bg)
+        bind parsed, session/parsed
+        bind units, session/units
+        bind walked, session/walked
+        bind explain, void
+        bind env, json-from-text(run/env)
+        bind keep-program, false
+        bind answer-as-import, false
+        bind answer-under-proof, false
+        bind is-clean, void
+    save raw
+      compile-separate-entry
+        make(token-source, bind(file, entry-file), bind text, source-text)
+        options
+    sift separate-answer-of(raw)
+      case some
+        link ans
+        sift ans/refused
+          case some
+            link diagnostics
+            save out
+              make separate-refused, bind errors, dev-diagnostic-messages(diagnostics)
+          case none
+            save typed
+              like hash
+                like text
+                like emitted-module
+              make hash
+            walk ans/modules/keys()
+              take mod-file
+              sift dev-emitted-of(ans/modules/get(mod-file))
+                case some
+                  link emitted
+                  hash-set(typed, mod-file, emitted)
+                case none
+                  save nothing, 0
+            fork test, is-above(typed/size, 0)
+              hold
+                save out
+                  make separate-ok
+                    bind modules, typed
+                    bind units-built, ans/built/length
+                    bind units-reused, ans/reused/length
+      case none
+        save ok-val, json-field(raw, 'ok')
+        fork test, and(json-is-boolean(ok-val), not(json-as-boolean(ok-val)))
+          hold
+            save errs, dev-dynamic-diagnostics(json-field(raw, 'diagnostics'))
+            fork test, is-equal(errs/length, 0)
+              hold
+                save errs, dev-no-modules()
+            save out, make separate-refused, bind errors, errs
+          miss
+            fork test, and(json-is-boolean(ok-val), json-as-boolean(ok-val))
+              hold
+                save mod-map, dev-dynamic-hash-of(json-field(raw, 'modules'))
+                save typed
+                  like hash
+                    like text
+                    like emitted-module
+                  make hash
+                walk mod-map/keys()
+                  take mod-file
+                  sift dev-emitted-of(mod-map/get(mod-file))
+                    case some
+                      link emitted
+                      hash-set(typed, mod-file, emitted)
+                    case none
+                      save nothing, 0
+                fork test, is-above(typed/size, 0)
+                  hold
+                    save out
+                      make separate-ok
+                        bind modules, typed
+                        bind units-built, dev-array-count(json-field(raw, 'built'))
+                        bind units-reused, dev-array-count(json-field(raw, 'reused'))
+  halt take
+    take problem
+    # structural or unexpected graph failure: reset kept walks/answers and fall back
+    # cleanly to the whole-program compiler
+    session/kept/answers/clear()
+    session/walked/clear()
+    save out, make separate-fallback
+  back out
+
+# fallback whole-program per-module build, reusing persistent `run/compile-state`
+# and hash-gated `dev-apply-modules`
+task dev-build-whole
+  take run, like dev-run
+  take entry-file, like text
+  take source-text, like text
+  take project-root, like text
+  take cache, like dynamic
+  take url-of
+    like task
+      take file, like text
+      like text
+
+  like list, like text
+
+  mark private
+
+  save resolver, make-project-resolver(project-root, run/env)
   save reader, make-role-reader(project-root)
-  save source-text, read-file(entry-file)
 
   save source
     make token-source
@@ -638,8 +1092,7 @@ task dev-build
   save request/hands, make some, hands
   save cache-state, compile-cache-state(cache)
   save request/cache, make some, cache-state
-  save state, fresh-compile-state()
-  save reading, reading-of(request, state)
+  save reading, reading-of(request, run/compile-state)
   save reading/modules, true
 
   sift
@@ -665,7 +1118,7 @@ task dev-build
       back dev-diagnostic-messages(diagnostics)
     case none
       save nothing, 0
-  save given, given-of(request, state)
+  save given, given-of(request, run/compile-state)
   save given/modules-url, url-of
 
   save job
@@ -708,29 +1161,56 @@ task dev-build
                   back dev-no-modules()
                 case some
                   link table
-                  walk hash-entries(table)
-                    take entry
-                      like pair
-                        like text
-                        like emitted-module
-                    save file, entry/first
-                    save emit, entry/second
-                    save run/graph
-                      ensure-module(run/graph, file, url-for-file(run, file), file)
-                    # transformed first, so a transform that throws leaves the node
-                    # as it was
-                    save transformed, dev-transform(emit/code)
-                    save node, module-by-id(run/graph, file)
-                    save node/is-self-accepting, emit/is-zone
-                    save node/loaded, true
-                    save node/compiled, transformed
-                    save run/graph, put-module(run/graph, node)
-                    walk emit/imports
-                      take dep, like text
-                      save run/graph
-                        ensure-module(run/graph, dep, url-for-file(run, dep), dep)
-                    save run/graph, set-imports(run/graph, file, emit/imports)/graph
+                  dev-apply-modules(run, table)
+                  save last-dev-stats/fallback-builds
+                    add(last-dev-stats/fallback-builds, 1)
+                  save last-dev-stats/last-units-built, 0
+                  save last-dev-stats/last-units-reused, 0
                   back make list
+
+# (re)compile the app incrementally in per-module mode through the persistent
+# build graph (recompiling only dirty SCCs and esbuild-transforming only modules
+# whose emitted TS/JS hash changed), with a clean fallback to the whole-program
+# driver for whole-only files or structural changes. Answers the compile's error
+# messages, empty on success, so a failed recompile is reported to the client as
+# an overlay instead of a state-losing reload
+task dev-build
+  take run, like dev-run
+  take entry-file, like text
+  take project-root, like text
+  take cache, like dynamic
+  take changed-file, like text
+
+  like list, like text
+
+  mark async
+  mark private
+
+  save url-of
+    task
+      take file, like text
+
+      like text
+
+      back url-for-file(run, file)
+  dev-invalidate-build-graph(run, changed-file, project-root)
+  save source-text, read-file(entry-file)
+
+  sift dev-try-separate(run, entry-file, source-text, cache, url-of)
+    case separate-ok
+      link modules
+      link units-built
+      link units-reused
+      dev-apply-modules(run, modules)
+      save last-dev-stats/separate-builds, add(last-dev-stats/separate-builds, 1)
+      save last-dev-stats/last-units-built, units-built
+      save last-dev-stats/last-units-reused, units-reused
+      back make list
+    case separate-refused
+      link errors
+      back errors
+    case separate-fallback
+      back dev-build-whole(run, entry-file, source-text, project-root, cache, url-of)
 
 # start the dev server. `options` is the original's record: root, entry, and port,
 # env and boot when given. Answers
@@ -745,7 +1225,8 @@ task start-dev-server
   save project-root, find-project-root(dev-option-text(options, 'root', ''))
   save env, dev-option-text(options, 'env', 'browser')
   save port, dev-option-number(options, 'port', 5173)
-  save resolver, make-project-resolver(project-root, env)
+  save bg, make-build-graph(project-root)
+  save bg/session/kept, make-kept-answers(make-project-resolver(project-root, env))
 
   # canonicalize the entry so its graph-node id matches the watcher's realpath'd
   # change events
@@ -757,14 +1238,40 @@ task start-dev-server
     make hash
   save clients, like list, like event-stream
     make list
+  save last-emitted-hash
+    like hash
+      like text
+      like text
+    make hash
+  save transformed-code
+    like hash
+      like text
+      like text
+    make hash
   save run
     make dev-run
       bind graph, make-module-graph()
       bind clock, 1
       bind clients, clients
       bind file-by-hash, file-by-hash
+      bind build-graph, bg
+      bind compile-state, fresh-compile-state()
+      bind env, env
+      bind last-emitted-hash, last-emitted-hash
+      bind transformed-code, transformed-code
+      bind transform-count, 0
+      bind reused-transform-count, 0
+  save last-dev-stats/builds, 0
+  save last-dev-stats/transforms, 0
+  save last-dev-stats/reused-transforms, 0
+  save last-dev-stats/last-transforms, 0
+  save last-dev-stats/last-reused-transforms, 0
+  save last-dev-stats/separate-builds, 0
+  save last-dev-stats/fallback-builds, 0
+  save last-dev-stats/last-units-built, 0
+  save last-dev-stats/last-units-reused, 0
   save cache, process-cache(project-root)
-  dev-build(run, entry-file, project-root, resolver, cache)
+  dev-build(run, entry-file, project-root, cache, '')
 
   # recompile and decide the HMR action for a changed source file
   save update
@@ -775,12 +1282,16 @@ task start-dev-server
 
       mark async
       save run/clock, add(run/clock, 1)
+      save changed, file
+      fork test, path-exists(file)
+        hold
+          save changed, resolve-real(file)
 
       # invalidate the changed module and everything that imports it, then recompile
-      walk affected-modules(run/graph, file)
+      walk affected-modules(run/graph, changed)
         take id, like text
         save run/graph, invalidate-module(run/graph, id, run/clock)
-      save errors, dev-build(run, entry-file, project-root, resolver, cache)
+      save errors, dev-build(run, entry-file, project-root, cache, changed)
 
       fork test, is-above(errors/length, 0)
         hold
@@ -788,7 +1299,7 @@ task start-dev-server
           # error overlay instead of reloading
           broadcast(run, dev-message-error(errors))
           back make error, bind errors, errors
-      save answer, propagate-update(run/graph, file)
+      save answer, propagate-update(run/graph, changed)
 
       sift answer
         case update

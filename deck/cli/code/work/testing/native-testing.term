@@ -56,7 +56,12 @@ load @term/base/text
 load @term/base/path
   find join, name join-path
   find directory
+  find file-name, name path-file-name
   find relative-path
+
+load @term/base/environment
+  find variable
+  find has-variable
 
 load @term/base/file/blocking
   find exists
@@ -184,13 +189,19 @@ load ../build/host-faces
 
 load ../cache/compile-store
   find project-cache-dir
-  find make-parse-memo
+  find process-cache
+  find process-parse
+
+load ../cache/node-compile-cache
+  find compile-cache-state
+  find compile-cache-clean
 
 # the native build: the native lane's port of native-build.ts
 # (work/native/building.tree), where it was docked until
 # term-cli-in-term-0069
 load ../native/building
-  find build-native
+  find build-native-typed
+  find native-build-ask
 
 # the backends this command runs a project's tests on (the original's
 # NATIVE_TEST_ENVS)
@@ -203,12 +214,34 @@ task native-test-envs
   envs/push('kotlin')
   back envs
 
-form build-ask
-  link source, like text
-  link target, like text
-  link folder, like text
-  link name, like text
-  link entry, like text
+# Shared Cargo target directory for native Rust test builds across all leased
+# slots so dependencies and `term_runtime` compile once per project (or once
+# globally when `CARGO_TARGET_DIR` is set).
+task native-test-cargo-target-dir
+  take work, like text
+
+  like text
+
+  fork test, has-variable('CARGO_TARGET_DIR')
+    hold
+      save env-dir, trim(variable('CARGO_TARGET_DIR'))
+      fork test, is-unequal(env-dir, '')
+        hold
+          back env-dir
+  back join-path(work, 'target')
+
+# Default Rust build profile for `term test --env rust`: fast incremental `dev`
+# unless `TERM_RUST_PROFILE=release` is explicitly requested.
+task native-test-rust-profile
+  like text
+
+  fork test, has-variable('TERM_RUST_PROFILE')
+    hold
+      save env-profile, trim(variable('TERM_RUST_PROFILE'))
+      fork test, is-equal(env-profile, 'release')
+        hold
+          back 'release'
+  back 'dev'
 
 # what `term test` (test-command.tree) hands a file's native run
 form native-ask
@@ -602,13 +635,20 @@ task compile-native-report
       like list, like twin
 
       back twins
+  save host-cache, process-cache(root)
+  save cache-clean, compile-cache-clean(host-cache)
   save clean
     task
       take path, like text
 
       like boolean
 
-      back true
+      fork test
+        or is-equal(path, report-file)
+          or(is-equal(path, file), is-equal(path, real))
+        hold
+          back false
+      back cache-clean(path)
   save on-load
     task
       take path, like text
@@ -624,13 +664,14 @@ task compile-native-report
     make hash
   save no-twins, like list, like task-choice
     make list
-  save no-cache, like maybe, like compile-cache
-    make none
+  save shared-cache, like maybe, like compile-cache
+    make some
+      bind value, compile-cache-state(host-cache)
   save hands
     make caller-hands
       bind has-resolve, true
       bind resolve, resolve
-      bind parse, parse-task-of(make-parse-memo())
+      bind parse, parse-task-of(process-parse())
       bind walked, walked
       bind keeps-walked, false
       bind adjusted, false
@@ -647,7 +688,7 @@ task compile-native-report
       bind mark-of, marks
       bind env, env
       bind twins, no-twins
-      bind cache, no-cache
+      bind cache, shared-cache
       bind hands, make some, hands
   back compile-text(request)
 
@@ -906,11 +947,30 @@ task run-native-test-file
   save folder, native-folder-leased(work, run-slot)
 
   # built as `term make --emit <env> --build` builds a program, with the same main,
-  # so a test runs on the 1 GiB stack
-  # thread a program runs on, under the same driver for an async or raising entry
+  # so a test runs on the 1 GiB stack thread a program runs on, under the same
+  # driver for an async or raising entry. Rust tests default to the fast incremental
+  # dev profile sharing one Cargo target dir across slots, with one exclusive
+  # crate/binary name per leased slot so parallel `-j` workers never collide.
+  save target-dir, ''
+  save binary-name, 'term-test'
+
+  fork test, is-equal(env, 'rust')
+    hold
+      save target-dir, native-test-cargo-target-dir(work)
+      save slot-label, path-file-name(folder)
+      fork test, is-unequal(slot-label, '')
+        hold
+          save binary-name, 'term-test-{slot-label}'
   save built
-    build-native
-      make(build-ask, bind(source, '{prelude}\n{emitted}'), bind(target, env), bind(folder, folder), bind(name, 'term-test'), bind entry, report-name())
+    build-native-typed
+      make native-build-ask
+        bind source, '{prelude}\n{emitted}'
+        bind target, env
+        bind folder, folder
+        bind name, binary-name
+        bind entry, report-name()
+        bind profile, native-test-rust-profile()
+        bind target-dir, target-dir
   fork test, not(built/ok)
     hold
       native-folder-freed(folder)
@@ -1307,14 +1367,27 @@ task native-folder-freed
   back gone
 
 # a report written whole: to a file of this process's own beside it, then renamed
-# over it, so a reader in another
-# process sees one run's report or another's, never a cut one. True when written
+# over it, so a reader in another process sees one run's report or another's,
+# never a cut one. Skips writing when existing content is identical so mtime stays
+# stable. True when written, false when unchanged.
 task native-report-written
   take path, like text
   take text, like text
 
   like boolean
 
+  fork test, exists(path)
+    hold
+      save same, false
+      fork
+        mark unsafe
+        save same, is-equal(read-path(path), text)
+      halt take
+        take problem
+        save same, false
+      fork test, same
+        hold
+          back false
   save own, '{path}.{own-process()/id}.writing'
 
   fork test, not(write-path(own, text))
