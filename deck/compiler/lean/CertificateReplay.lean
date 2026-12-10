@@ -698,7 +698,7 @@ theorem sound_farkas_cert
 -- ---- Exact division & Gomory cut soundness ----
 
 theorem evalTerms_divideTermsExact (env : String → Int) (terms divided : List (String × Int))
-    (divisor : Int) (hdivPos : divisor > 0)
+    (divisor : Int)
     (hdiv : divideTermsExact terms divisor = some divided) :
     evalTerms env terms = divisor * evalTerms env divided := by
   induction terms generalizing divided with
@@ -738,13 +738,13 @@ theorem evalTerms_divideTermsExact (env : String → Int) (terms divided : List 
           rw [Int.mul_add, ← ihtail, ← Int.mul_assoc, hdecomp]
 
 theorem int_le_ediv_of_mul_le (divisor s m : Int) (hd : divisor > 0) (hle : divisor * s ≤ m) :
-    s ≤ Int.ediv m divisor := by
+    s ≤ m / divisor := by
   have hdecomp := Int.mul_ediv_add_emod m divisor
   have hmodLt := Int.emod_lt_of_pos m hd
   apply Decidable.byContradiction
   intro hnotle
-  have hge : Int.ediv m divisor + 1 ≤ s := by omega
-  have hmul : divisor * (Int.ediv m divisor + 1) ≤ divisor * s :=
+  have hge : m / divisor + 1 ≤ s := by omega
+  have hmul : divisor * (m / divisor + 1) ≤ divisor * s :=
     Int.mul_le_mul_of_nonneg_left hge (by omega)
   rw [Int.mul_add, Int.mul_one] at hmul
   omega
@@ -780,12 +780,13 @@ theorem applyGomoryCut_sound
       refine ⟨?_, fun _ => hscaleOne⟩
       unfold rowHolds evalRow at hholds ⊢
       simp only [hstrict, Bool.false_eq_true, ↓reduceIte, hscaleOne, Int.mul_one] at hholds ⊢
-      have hscaledTerms := evalTerms_divideTermsExact env innerRow.terms nextTerms divisor hdPos hdiv
+      have hscaledTerms := evalTerms_divideTermsExact env innerRow.terms nextTerms divisor hdiv
       rw [hscaledTerms] at hholds
       have hle : divisor * evalTerms env nextTerms ≤ -innerRow.constant := by omega
-      have hfloored : evalTerms env nextTerms ≤ Int.ediv (-innerRow.constant) divisor :=
+      have hfloored : evalTerms env nextTerms ≤ (-innerRow.constant) / divisor :=
         int_le_ediv_of_mul_le divisor (evalTerms env nextTerms) (-innerRow.constant) hdPos hle
       unfold floorDivideInt
+      change evalTerms env nextTerms + -((-innerRow.constant) / divisor) ≤ 0
       omega
 
 theorem replayCuttingPlane_sound
@@ -978,9 +979,9 @@ theorem replayStepList_sound
     | some finalRow =>
       exact contradiction_row_unsat env scale finalRow hvalid.1 hcheck (hlast finalRow rfl)
   | cons step rest ih =>
-    simp only [replayStepList] at hcheck
     cases step with
     | farkasCombine multipliers =>
+      simp only [replayStepList] at hcheck
       cases hcomb : combineFarkasRows rows multipliers with
       | none => simp [hcomb] at hcheck
       | some derived =>
@@ -1004,6 +1005,7 @@ theorem replayStepList_sound
         exact ih (rows ++ [derived]) (some derived) scale
           hvalidNext hholdsNext (fun r hr => by cases hr; exact hderHolds) hcheck
     | gomoryCut sourceIndex divisor =>
+      simp only [replayStepList] at hcheck
       cases hget : rows[sourceIndex]? with
       | none => simp [hget] at hcheck
       | some targetRow =>
@@ -1030,15 +1032,16 @@ theorem replayStepList_sound
           exact ih (rows ++ [derived]) (some derived) scale
             hvalidNext hholdsNext (fun r hr => by cases hr; exact hderHolds) hcheck
     | integerSplitRefutation terms bound lowSteps highSteps =>
+      simp only [replayStepList] at hcheck
       split at hcheck
       · contradiction
       · rename_i hallIntNotFalse
         have hallInt : allIntegerDomain rows = true := by
-          cases h : allIntegerDomain rows <;> simp [h] at hallIntNotFalse ⊢
+          revert hallIntNotFalse
+          cases allIntegerDomain rows <;> simp
         let cleaned := cleanSparseTerms terms
         let lowRow : SparseRow := { terms := cleaned, constant := -bound, strict := false, domain := RowDomain.integer }
         let highRow : SparseRow := { terms := negateTerms cleaned, constant := bound + 1, strict := false, domain := RowDomain.integer }
-        simp only [lowRow, highRow, cleaned] at hcheck
         split at hcheck
         · rename_i hbranches
           simp only [Bool.and_eq_true] at hbranches
@@ -1141,14 +1144,14 @@ theorem sound_proof_replay_artifact
     intro hnotGoal
     have hgoalPos : evalTerms env artifact.goal.terms + artifact.goal.constant * scale > 0 := by omega
     let dom := systemDomain artifact.hypotheses artifact.goal
-    let cleanedHyps := artifact.hypotheses.map (fun h =>
+    let cleanedHyps : List SparseRow := artifact.hypotheses.map (fun h =>
       { terms := cleanSparseTerms h.terms, constant := h.constant, strict := h.strict, domain := h.domain })
     let negGoal := negateGoalRow artifact.goal dom
     have hnegHolds : rowHolds env scale negGoal := by
       unfold negGoal negateGoalRow
       cases hdom : dom with
       | integer =>
-        unfold systemDomain at hdom
+        unfold dom systemDomain at hdom
         split at hdom
         · rename_i hsysInt
           simp only [Bool.and_eq_true] at hsysInt
@@ -1172,7 +1175,7 @@ theorem sound_proof_replay_artifact
       cases hdom : dom with
       | rational => simp [hdom] at hnegDom
       | integer =>
-        unfold systemDomain at hdom
+        unfold dom systemDomain at hdom
         split at hdom
         · rename_i hsysInt
           simp only [Bool.and_eq_true] at hsysInt

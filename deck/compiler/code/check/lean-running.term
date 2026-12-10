@@ -59,12 +59,22 @@ load @term/base/path
 load @term/base/file/blocking
   find exists, name path-exists
   find stat, name path-stat-of
+  find write-path
   find entry-kind
 
 load @term/base/process/run
   find run, name run-process
   find command-timeout
   find command-absence
+
+load ./kernel-tamper
+  find audit-lean-source-with
+  find is-canonical-lean-axiom
+  find make-verification-nonce
+  find inject-nonce-verification-footer
+  find slice-transcript-after-nonce
+  find parse-axiom-lines
+  find output-has-diagnostic-signal
 
 # how to get Lean, in one line, for a run that found none
 host lean-install
@@ -538,16 +548,68 @@ task axioms-said
           save at, add(at, 1)
   back said
 
-# what a run printed, read: its errors, its warnings and a verdict for each of
-# `claims`. `failed` is why Lean did not
-# run, the empty text when it did
-task read-run
+task list-has-text
+  take items, like list, like text
+  take target, like text
+
+  like boolean
+
+  mark private
+
+  walk items
+    take item
+    fork test, is-equal(item, target)
+      hold
+        back true
+  back false
+
+task first-tamper-reason
+  take source, like text
+  take allowed-axioms, like list, like text
+
+  like text
+
+  mark private
+
+  save audit, audit-lean-source-with(source, allowed-axioms)
+
+  fork test, audit/ok
+    hold
+      back ''
+  walk audit/findings
+    take finding
+    back 'anti-tamper audit failed ({finding/rule} at line {finding/line}): {finding/detail}'
+  back 'anti-tamper audit failed'
+
+task status-failure-reason
+  take status, like maybe, like number
+
+  like text
+
+  mark private
+
+  sift status
+    case some
+      link code
+      fork test, is-equal(code, 0)
+        hold
+          back ''
+      back 'Lean exited with non-zero status {code}'
+    case none
+      back 'Lean terminated without exit status'
+
+# Hardened transcript reader with anti-tamper source scan, per-run nonce fencing,
+# duplicate `#print axioms` rejection, and fail-closed rejection of `'checked'` on any
+# non-zero exit code, error, warning, or `declaration uses 'sorry'`.
+task read-run-verified
   take status, like maybe, like number
   take stdout, like text
   take stderr, like text
   take failed, like text
   take source, like text
   take claims, like list, like text
+  take nonce, like text
+  take allowed-axioms, like list, like text
 
   like lean-run
 
@@ -576,10 +638,33 @@ task read-run
         save warnings, add(warnings, 1)
       case none
         save nothing, 0
-  save said, axioms-said(stdout)
+  save tamper-reason, first-tamper-reason(source, allowed-axioms)
+  save exit-reason, status-failure-reason(status)
+  save diagnostic-flag, output-has-diagnostic-signal(output)
+  save nonce-reason, ''
+  save scoped-stdout, stdout
+
+  fork test, is-unequal(nonce, '')
+    hold
+      sift slice-transcript-after-nonce(stdout, nonce)
+        case some
+          link after-nonce
+          save scoped-stdout, after-nonce
+        case none
+          save scoped-stdout, ''
+          save nonce-reason, 'unique per-run verification nonce missing from Lean stdout'
+  save parsed-axioms, parse-axiom-lines(scoped-stdout)
+  save said, parsed-axioms/claims
+  save duplicates, parsed-axioms/duplicate-claims
   save elsewhere, 'Lean printed no axioms line for it'
 
-  fork test, is-unequal(failed, '')
+  fork test, is-unequal(tamper-reason, '')
+    hold
+      save elsewhere, tamper-reason
+  fork test, and(is-equal(tamper-reason, ''), is-unequal(nonce-reason, ''))
+    hold
+      save elsewhere, nonce-reason
+  fork test, and(is-equal(tamper-reason, ''), and(is-equal(nonce-reason, ''), is-unequal(failed, '')))
     hold
       save elsewhere, 'Lean did not run: {failed}'
   fork test, is-above(errors/length, 0)
@@ -593,6 +678,29 @@ task read-run
         case none
           save where, 'a definition'
       save elsewhere, 'it rests on {where}, which Lean refused: {first/text}'
+  save global-refusal, ''
+
+  fork test, is-unequal(tamper-reason, '')
+    hold
+      save global-refusal, tamper-reason
+  fork test, and(is-equal(global-refusal, ''), is-unequal(nonce-reason, ''))
+    hold
+      save global-refusal, nonce-reason
+  fork test, and(is-equal(global-refusal, ''), is-unequal(failed, ''))
+    hold
+      save global-refusal, 'Lean did not run: {failed}'
+  fork test, and(is-equal(global-refusal, ''), is-above(errors/length, 0))
+    hold
+      save global-refusal, elsewhere
+  fork test, and(is-equal(global-refusal, ''), is-above(warnings, 0))
+    hold
+      save global-refusal, 'Lean emitted {warnings} warning(s)'
+  fork test, and(is-equal(global-refusal, ''), diagnostic-flag)
+    hold
+      save global-refusal, 'Lean emitted error, warning, or sorry diagnostic'
+  fork test, and(is-equal(global-refusal, ''), is-unequal(exit-reason, ''))
+    hold
+      save global-refusal, exit-reason
   save verdicts, make list
 
   walk claims
@@ -611,7 +719,25 @@ task read-run
     save reason, own
     fork test, is-equal(reason, '')
       hold
+        save reason, global-refusal
+    fork test, is-equal(reason, '')
+      hold
         save reason, elsewhere
+    fork test, is-unequal(tamper-reason, '')
+      hold
+        verdicts/push
+          make(lean-claim, bind(name, name), bind(verdict, 'refused'), bind(axioms, make list), bind error, tamper-reason)
+        turn next
+    fork test, is-unequal(nonce-reason, '')
+      hold
+        verdicts/push
+          make(lean-claim, bind(name, name), bind(verdict, 'refused'), bind(axioms, make list), bind error, nonce-reason)
+        turn next
+    fork test, list-has-text(duplicates, name)
+      hold
+        verdicts/push
+          make(lean-claim, bind(name, name), bind(verdict, 'refused'), bind(axioms, make list), bind error, 'duplicate #print axioms output detected for {name}')
+        turn next
     fork test, not(said/has(name))
       hold
         verdicts/push
@@ -619,6 +745,7 @@ task read-run
         turn next
     save axioms, said/get(name)
     save sorry, false
+    save unknown-axiom, ''
     save kept, make list
     walk axioms
       take axiom
@@ -627,17 +754,37 @@ task read-run
           save sorry, true
         miss
           kept/push(axiom)
+          save bare-axiom, term-name(axiom)
+          fork test
+            and not(is-canonical-lean-axiom(axiom))
+              and(not(list-has-text(allowed-axioms, axiom)), not(list-has-text(allowed-axioms, bare-axiom)))
+            hold
+              fork test, is-equal(unknown-axiom, '')
+                hold
+                  save unknown-axiom, axiom
     fork test, sorry
       hold
         verdicts/push
           make(lean-claim, bind(name, name), bind(verdict, 'refused'), bind(axioms, kept), bind error, reason)
         turn next
-    save verdict, 'checked'
+    fork test, is-unequal(unknown-axiom, '')
+      hold
+        verdicts/push
+          make(lean-claim, bind(name, name), bind(verdict, 'refused'), bind(axioms, kept), bind error, 'non-whitelisted axiom {unknown-axiom} on {name}')
+        turn next
     fork test, is-above(axioms/length, 0)
       hold
-        save verdict, 'axioms'
+        verdicts/push
+          make(lean-claim, bind(name, name), bind(verdict, 'axioms'), bind(axioms, axioms), bind error, '')
+        turn next
+    # Fail closed: NEVER award `'checked'` when exit status != 0 or any error/warning/sorry occurred.
+    fork test, is-unequal(global-refusal, '')
+      hold
+        verdicts/push
+          make(lean-claim, bind(name, name), bind(verdict, 'refused'), bind(axioms, make list), bind error, reason)
+        turn next
     verdicts/push
-      make(lean-claim, bind(name, name), bind(verdict, verdict), bind(axioms, axioms), bind error, '')
+      make(lean-claim, bind(name, name), bind(verdict, 'checked'), bind(axioms, axioms), bind error, '')
   back
     make lean-run
       bind status, status
@@ -646,19 +793,66 @@ task read-run
       bind warnings, warnings
       bind claims, verdicts
 
+# what a run printed, read: its errors, its warnings and a verdict for each of
+# `claims`. `failed` is why Lean did not
+# run, the empty text when it did
+task read-run
+  take status, like maybe, like number
+  take stdout, like text
+  take stderr, like text
+  take failed, like text
+  take source, like text
+  take claims, like list, like text
+
+  like lean-run
+
+  back
+    read-run-verified
+      bind status, status
+      bind stdout, stdout
+      bind stderr, stderr
+      bind failed, failed
+      bind source, source
+      bind claims, claims
+      bind nonce, ''
+      bind allowed-axioms, make list
+
 # ---- running Lean ----
-# run Lean on `file`, the export `source` written there, for at most `limit`
-# milliseconds, and read a verdict for each
-# of `claims`
-task run-lean
+# Run Lean on `file` with anti-tamper source pre-audit, unique per-run nonce fencing,
+# optional `#check @<claim>` signature checks, and explicit declared-axiom allowlist.
+task run-lean-with-options
   take lean, like text
   take file, like text
   take source, like text
   take claims, like list, like text
   take limit, like number
+  take allowed-axioms, like list, like text
+  take include-checks, like boolean
 
   like lean-run
 
+  # Refuse tampered Lean source BEFORE spawning Lean so `#eval`/`run_cmd` can never execute.
+  save pre-tamper, first-tamper-reason(source, allowed-axioms)
+
+  fork test, is-unequal(pre-tamper, '')
+    hold
+      back
+        read-run-verified
+          bind status, make some, 1
+          bind stdout, ''
+          bind stderr, ''
+          bind failed, ''
+          bind source, source
+          bind claims, claims
+          bind nonce, ''
+          bind allowed-axioms, allowed-axioms
+  save nonce, make-verification-nonce(source, claims, file)
+  save fenced-source, inject-nonce-verification-footer(source, claims, nonce, include-checks)
+  save active-nonce, ''
+
+  fork test, write-path(file, fenced-source)
+    hold
+      save active-nonce, nonce
   save arguments, make list
   arguments/push(file)
   save status, make none
@@ -692,7 +886,38 @@ task run-lean
       case failure
         link note
         save failed, note
-  back read-run(status, stdout, stderr, failed, source, claims)
+  back
+    read-run-verified
+      bind status, status
+      bind stdout, stdout
+      bind stderr, stderr
+      bind failed, failed
+      bind source, source
+      bind claims, claims
+      bind nonce, active-nonce
+      bind allowed-axioms, allowed-axioms
+
+# run Lean on `file`, the export `source` written there, for at most `limit`
+# milliseconds, and read a verdict for each
+# of `claims`
+task run-lean
+  take lean, like text
+  take file, like text
+  take source, like text
+  take claims, like list, like text
+  take limit, like number
+
+  like lean-run
+
+  back
+    run-lean-with-options
+      bind lean, lean
+      bind file, file
+      bind source, source
+      bind claims, claims
+      bind limit, limit
+      bind allowed-axioms, make list
+      bind include-checks, false
 
 # `4.35.0`, read off `lean --version`, or the empty text when it says nothing that
 # looks like one, cannot start, or
