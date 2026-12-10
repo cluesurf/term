@@ -2880,3 +2880,247 @@ task run-certificate-mutation-audit
       bind positive-controls-ok, tracker/positive-controls-ok
       bind by-family, tracker/by-family
       bind failed-cases, tracker/failed-cases
+
+# ---- 7-way differential checker-vs-Lean classification gate ----
+# Classifies every proof file into the exact 7-way verdict:
+#   agree (.), unsafe (u), checker-reject (c), out-of-scope (s),
+#   false-reject (!), timeout (t), infrastructure (e)
+# Failing closed on ANY `!`, `t`, or `e`.
+form differential-outcome
+  link verdict, like text
+  link symbol, like text
+  link fails-gate, like boolean
+  link reason, like text
+
+form differential-entry
+  link file, like text
+  link checker-status, like text
+  link lean-status, like text
+  link detail, like text
+    need false
+
+task make-differential-entry
+  take file, like text
+  take checker-status, like text
+  take lean-status, like text
+  take detail, like text
+
+  like differential-entry
+
+  back
+    make differential-entry
+      bind file, file
+      bind checker-status, checker-status
+      bind lean-status, lean-status
+      bind detail, detail
+
+form differential-classified
+  link file, like text
+  link checker-status, like text
+  link lean-status, like text
+  link outcome, like differential-outcome
+  link detail, like text
+
+form differential-gate-report
+  link passed, like boolean
+  link total, like number
+  link agree-count, like number
+  link unsafe-count, like number
+  link checker-reject-count, like number
+  link out-of-scope-count, like number
+  link false-reject-count, like number
+  link timeout-count, like number
+  link infrastructure-count, like number
+  link entries, like list, like differential-classified
+  link failures, like list, like differential-classified
+  link summary, like text
+
+task normalize-differential-status
+  take raw-status, like text
+
+  like text
+
+  mark private
+
+  fork test
+    or is-equal(raw-status, 'pass')
+      or(is-equal(raw-status, 'checked'), or(is-equal(raw-status, 'proven'), is-equal(raw-status, 'ok')))
+    hold
+      back 'pass'
+  fork test
+    or is-equal(raw-status, 'reject')
+      or(is-equal(raw-status, 'refused'), is-equal(raw-status, 'failed'))
+    hold
+      back 'reject'
+  fork test
+    or is-equal(raw-status, 'unsafe')
+      or(is-equal(raw-status, 'axioms'), or(is-equal(raw-status, 'open'), is-equal(raw-status, 'unverified')))
+    hold
+      back 'unsafe'
+  fork test
+    or is-equal(raw-status, 'out-of-scope')
+      or(is-equal(raw-status, 'declined'), is-equal(raw-status, 'unsupported'))
+    hold
+      back 'out-of-scope'
+  fork test, is-equal(raw-status, 'timeout')
+    hold
+      back 'timeout'
+  fork test
+    or is-equal(raw-status, 'infrastructure')
+      or(is-equal(raw-status, 'infra'), or(is-equal(raw-status, 'error'), or(is-equal(raw-status, 'missing'), is-equal(raw-status, 'crash'))))
+    hold
+      back 'infrastructure'
+  back 'infrastructure'
+
+task classify-differential-outcome
+  take checker-status, like text
+  take lean-status, like text
+
+  like differential-outcome
+
+  save checker, normalize-differential-status(checker-status)
+  save lean, normalize-differential-status(lean-status)
+
+  # 1. Infrastructure / unknown status (fail-closed)
+  fork test, or(is-equal(checker, 'infrastructure'), is-equal(lean, 'infrastructure'))
+    hold
+      back
+        make differential-outcome
+          bind verdict, 'infrastructure'
+          bind symbol, 'e'
+          bind fails-gate, true
+          bind reason, 'infrastructure or unrecognized runner status ({checker-status} vs {lean-status})'
+  # 2. Timeout in either checker or Lean (fail-closed)
+  fork test, or(is-equal(checker, 'timeout'), is-equal(lean, 'timeout'))
+    hold
+      back
+        make differential-outcome
+          bind verdict, 'timeout'
+          bind symbol, 't'
+          bind fails-gate, true
+          bind reason, 'verification timed out ({checker-status} vs {lean-status})'
+  # 3. Both accept cleanly
+  fork test, and(is-equal(checker, 'pass'), is-equal(lean, 'pass'))
+    hold
+      back
+        make differential-outcome
+          bind verdict, 'agree'
+          bind symbol, '.'
+          bind fails-gate, false
+          bind reason, 'Term checker and Lean 4 kernel agree'
+  # 4. Checker accepts and Lean exporter declines (outside exported fragment)
+  fork test, and(is-equal(checker, 'pass'), is-equal(lean, 'out-of-scope'))
+    hold
+      back
+        make differential-outcome
+          bind verdict, 'out-of-scope'
+          bind symbol, 's'
+          bind fails-gate, false
+          bind reason, 'outside Lean export fragment'
+  # 5. Soundness / completeness disagreement: fail-closed `!`
+  fork test
+    or and(is-equal(checker, 'pass'), or(is-equal(lean, 'reject'), is-equal(lean, 'unsafe')))
+      and(is-equal(checker, 'reject'), is-equal(lean, 'pass'))
+    hold
+      back
+        make differential-outcome
+          bind verdict, 'false-reject'
+          bind symbol, '!'
+          bind fails-gate, true
+          bind reason, 'checker and Lean kernel disagreed ({checker-status} vs {lean-status})'
+  # 6. Checker rejects invalid proof and Lean rejects/declines/flags unsafe
+  fork test, is-equal(checker, 'reject')
+    hold
+      back
+        make differential-outcome
+          bind verdict, 'checker-reject'
+          bind symbol, 'c'
+          bind fails-gate, false
+          bind reason, 'rejected by Term checker'
+  # 7. Explicitly unsafe / axiom-dependent / open file
+  fork test, is-equal(checker, 'unsafe')
+    hold
+      back
+        make differential-outcome
+          bind verdict, 'unsafe'
+          bind symbol, 'u'
+          bind fails-gate, false
+          bind reason, 'explicitly marked unsafe or axiom-dependent'
+  # Defensive fail-closed fallback
+  back
+    make differential-outcome
+      bind verdict, 'infrastructure'
+      bind symbol, 'e'
+      bind fails-gate, true
+      bind reason, 'unexpected status pair ({checker-status} vs {lean-status})'
+
+# Runs the 7-way differential classification gate over every proof entry, failing closed on ANY `!`, `t`, or `e`.
+task run-differential-gate
+  take entries, like list, like differential-entry
+
+  like differential-gate-report
+
+  save agree-count, 0
+  save unsafe-count, 0
+  save checker-reject-count, 0
+  save out-of-scope-count, 0
+  save false-reject-count, 0
+  save timeout-count, 0
+  save infrastructure-count, 0
+  save classified, make list
+  save failures, make list
+
+  walk entries
+    take entry
+    save outcome, classify-differential-outcome(entry/checker-status, entry/lean-status)
+    save record
+      make differential-classified
+        bind file, entry/file
+        bind checker-status, entry/checker-status
+        bind lean-status, entry/lean-status
+        bind outcome, outcome
+        bind detail, entry/detail
+    push(classified, record)
+    fork test, is-equal(outcome/verdict, 'agree')
+      hold
+        save agree-count, add(agree-count, 1)
+    fork test, is-equal(outcome/verdict, 'unsafe')
+      hold
+        save unsafe-count, add(unsafe-count, 1)
+    fork test, is-equal(outcome/verdict, 'checker-reject')
+      hold
+        save checker-reject-count, add(checker-reject-count, 1)
+    fork test, is-equal(outcome/verdict, 'out-of-scope')
+      hold
+        save out-of-scope-count, add(out-of-scope-count, 1)
+    fork test, is-equal(outcome/verdict, 'false-reject')
+      hold
+        save false-reject-count, add(false-reject-count, 1)
+    fork test, is-equal(outcome/verdict, 'timeout')
+      hold
+        save timeout-count, add(timeout-count, 1)
+    fork test, is-equal(outcome/verdict, 'infrastructure')
+      hold
+        save infrastructure-count, add(infrastructure-count, 1)
+    fork test, outcome/fails-gate
+      hold
+        push(failures, record)
+  save passed
+    and is-equal(false-reject-count, 0)
+      and(is-equal(timeout-count, 0), is-equal(infrastructure-count, 0))
+  save summary
+    'agree={agree-count} unsafe={unsafe-count} checker-reject={checker-reject-count} out-of-scope={out-of-scope-count} != {false-reject-count} t={timeout-count} e={infrastructure-count}'
+  back
+    make differential-gate-report
+      bind passed, passed
+      bind total, entries/length
+      bind agree-count, agree-count
+      bind unsafe-count, unsafe-count
+      bind checker-reject-count, checker-reject-count
+      bind out-of-scope-count, out-of-scope-count
+      bind false-reject-count, false-reject-count
+      bind timeout-count, timeout-count
+      bind infrastructure-count, infrastructure-count
+      bind entries, classified
+      bind failures, failures
+      bind summary, summary
