@@ -1,37 +1,852 @@
-# Leveled logger. The clean uniform public API forwards to the per-env native
-# implementation, hidden from the user. The build target selects the platform.
+# Canonical structured logging API for Term.
+# Structured internally, clean externally, minimal at the call site:
+#   - 1-arg leveled tasks: trace, debug, info, warn, error, fatal
+#   - structured emission: emit, write, write-error
+#   - zero-allocation lazy tasks: trace-lazy, debug-lazy, info-lazy
+#   - scoped/bound handles: scope, bind, handle/info(...), scoped-*
+#   - timing and spans: time, finish, span
+#   - lifecycle, bounded queue, and deterministic test capture:
+#     flush, configure, current-config, set-sink, reset-logger,
+#     is-enabled, memory-sink, capture
 mark stable
 
+load @term/base/calendar
+  find format, name format-iso-timestamp
+
+load @term/base/clock
+  find now, name monotonic-now
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find starts-with
+
+load @term/base/time
+  find now, name wall-now
+
+load @term/base/log/context
+  find current-context
+  find join-scope
+  find log-context
+  find merge-fields
+  find with-context
+
+load @term/base/log/event
+  find default-config
+  find level-debug
+  find level-error
+  find level-fatal
+  find level-info
+  find level-rank
+  find level-trace
+  find level-warn
+  find log-config
+  find log-error
+  find log-event
+  find log-field
+  find log-level
+  find log-mode
+  find mode-browser
+  find mode-json
+  find mode-pretty
+  find no-log-error
+
+load @term/base/log/redact
+  find redact-event
+
+load @term/base/log/sink
+  find browser-sink
+  find deliver-to-sink
+  find log-sink
+  find make-memory-store
+  find memory-sink-events
+  find memory-sink-of
+  find stream-sink
+
 load @term/base/native/{platform}/log
-  find write-info
-  find write-warn
-  find write-error
-  find write-debug
+  find default-log-mode
+  find flush-stream
+  find is-browser-environment
 
-task info
+# ---- internal shared logger state ----
+
+form logger-state
+  mark shared
+  link ready, like boolean
+  link config, like log-config
+  link custom, like maybe, like log-sink
+  link queue, like list, like log-event
+  link dropped, like number
+  link sequence, like number
+  link span-counter, like number
+  link buffered, like boolean
+  link service, like text
+  link version, like text
+
+task no-custom-sink
+  like maybe, like log-sink
+
+  mark private
+
+  back make none
+
+task platform-default-config
+  like log-config
+
+  mark private
+
+  save base, default-config()
+  save mode, mode-pretty()
+  fork test, is-browser-environment()
+    hold
+      save mode, mode-browser()
+    miss
+      fork test, is-equal(default-log-mode(), 'json')
+        hold
+          save mode, mode-json()
+  back
+    make log-config
+      bind level, base/level
+      bind mode, mode
+      bind scope-prefix, base/scope-prefix
+      bind color, base/color
+      bind show-stdlib-frames, base/show-stdlib-frames
+      bind max-queue, base/max-queue
+      bind redact, base/redact
+      bind stream, base/stream
+
+host global-logger
+  make logger-state
+    bind ready, false
+    bind config, default-config()
+    bind custom, no-custom-sink()
+    bind queue, make list
+    bind dropped, code 0
+    bind sequence, code 0
+    bind span-counter, code 0
+    bind buffered, false
+    bind service, ''
+    bind version, ''
+
+task ensure-logger-ready
+  like void
+
+  mark private
+
+  fork test, not(global-logger/ready)
+    hold
+      save global-logger/config, platform-default-config()
+      save global-logger/ready, true
+
+# ---- filtering and sink resolution ----
+
+task scope-matches
+  take scope-name, like text
+  take prefix, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(prefix, '')
+    hold
+      back true
+  fork test, is-equal(scope-name, prefix)
+    hold
+      back true
+  back starts-with(scope-name, '{prefix}/')
+
+# True when an event at `level` and `scope-name` passes the active level,
+# quiet-mode, and scope-prefix filters.
+task is-enabled
+  take level, like log-level
+  take scope-name, like text
+
+  like boolean
+
+  ensure-logger-ready()
+  save active, global-logger/config
+  save rank, level-rank(level)
+
+  fork case, read active/mode
+    case quiet
+      fork test, is-below(rank, 4)
+        hold
+          back false
+    miss
+      save rank, rank
+
+  fork test, is-below(rank, level-rank(active/level))
+    hold
+      back false
+
+  back scope-matches(scope-name, active/scope-prefix)
+
+task resolve-sink
+  like log-sink
+
+  mark private
+
+  sift global-logger/custom
+    case some
+      link installed
+      back installed
+    case none
+      save active, global-logger/config
+      fork case, read active/mode
+        case browser
+          back browser-sink()
+        case memory
+          back memory-sink-of(make-memory-store(active/max-queue))
+        miss
+          back stream-sink(active/mode, active/color, active/show-stdlib-frames, active/stream)
+
+task enqueue-event
+  take event, like log-event
+
+  like void
+
+  mark private
+
+  save cap, global-logger/config/max-queue
+  fork test, and(is-above(cap, 0), is-minimum(global-logger/queue/length, cap))
+    hold
+      save keep-from, add(subtract(global-logger/queue/length, cap), 1)
+      save trimmed, global-logger/queue/slice(keep-from, global-logger/queue/length)
+      trimmed/push(event)
+      save global-logger/queue, trimmed
+      save global-logger/dropped, add(global-logger/dropped, keep-from)
+    miss
+      global-logger/queue/push(event)
+
+# Emit a fully constructed `log-event` through filtering, context enrichment,
+# secret redaction, bounded queuing (when buffered), and the active sink.
+task emit
+  take event, like log-event
+
+  like void
+
+  save ambient, current-context()
+  save resolved-scope, join-scope(ambient/scope, event/scope)
+
+  fork test, not(is-enabled(event/level, resolved-scope))
+    hold
+      back
+
+  save next-sequence, event/sequence
+  fork test, is-maximum(next-sequence, 0)
+    hold
+      save global-logger/sequence, add(global-logger/sequence, 1)
+      save next-sequence, global-logger/sequence
+
+  save resolved-time, event/time-ms
+  fork test, is-maximum(resolved-time, 0)
+    hold
+      save resolved-time, wall-now()
+
+  save resolved-iso, event/time-iso
+  fork test, is-equal(resolved-iso, '')
+    hold
+      save resolved-iso, format-iso-timestamp(resolved-time)
+
+  save resolved-request, event/request-id
+  fork test, is-equal(resolved-request, '')
+    hold
+      save resolved-request, ambient/request-id
+
+  save resolved-trace, event/trace-id
+  fork test, is-equal(resolved-trace, '')
+    hold
+      save resolved-trace, ambient/trace-id
+
+  save resolved-span, event/span-id
+  fork test, is-equal(resolved-span, '')
+    hold
+      save resolved-span, ambient/span-id
+
+  save resolved-service, event/service
+  fork test, is-equal(resolved-service, '')
+    hold
+      save resolved-service, global-logger/service
+
+  save resolved-version, event/version
+  fork test, is-equal(resolved-version, '')
+    hold
+      save resolved-version, global-logger/version
+
+  save resolved-fields, merge-fields(ambient/fields, event/fields)
+
+  save prepared
+    make log-event
+      bind time-ms, resolved-time
+      bind time-iso, resolved-iso
+      bind level, event/level
+      bind scope, resolved-scope
+      bind message, event/message
+      bind fields, resolved-fields
+      bind error, event/error
+      bind request-id, resolved-request
+      bind trace-id, resolved-trace
+      bind span-id, resolved-span
+      bind duration-ms, event/duration-ms
+      bind service, resolved-service
+      bind version, resolved-version
+      bind sequence, next-sequence
+
+  save outgoing, prepared
+  fork test, global-logger/config/redact
+    hold
+      save outgoing, redact-event(prepared)
+
+  fork test, global-logger/buffered
+    hold
+      enqueue-event(outgoing)
+    miss
+      deliver-to-sink(resolve-sink(), outgoing)
+
+task build-and-emit
+  take level, like log-level
+  take scope-name, like text
+  take message, like text
+  take fields, like list, like log-field
+  take failure, like maybe, like log-error
+  take duration-ms, like number
+
+  like void
+
+  mark private
+
+  save ambient, current-context()
+  save resolved-scope, join-scope(ambient/scope, scope-name)
+  fork test, not(is-enabled(level, resolved-scope))
+    hold
+      back
+
+  save stamp, wall-now()
+  save event
+    make log-event
+      bind time-ms, stamp
+      bind time-iso, format-iso-timestamp(stamp)
+      bind level, level
+      bind scope, scope-name
+      bind message, message
+      bind fields, fields
+      bind error, failure
+      bind request-id, ''
+      bind trace-id, ''
+      bind span-id, ''
+      bind duration-ms, duration-ms
+      bind service, ''
+      bind version, ''
+      bind sequence, code 0
+  emit(event)
+
+# ---- 1-arg backwards-compatible tasks ----
+
+task trace
   take message, like text
 
   like void
 
-  call write-info, read message
-
-task warn
-  take message, like text
-
-  like void
-
-  call write-warn, read message
-
-task error
-  take message, like text
-
-  like void
-
-  call write-error, read message
+  save empty-fields, like list, like log-field
+    make list
+  build-and-emit(level-trace(), '', message, empty-fields, no-log-error(), code -1)
 
 task debug
   take message, like text
 
   like void
 
-  call write-debug, read message
+  save empty-fields, like list, like log-field
+    make list
+  build-and-emit(level-debug(), '', message, empty-fields, no-log-error(), code -1)
+
+task info
+  take message, like text
+
+  like void
+
+  save empty-fields, like list, like log-field
+    make list
+  build-and-emit(level-info(), '', message, empty-fields, no-log-error(), code -1)
+
+task warn
+  take message, like text
+
+  like void
+
+  save empty-fields, like list, like log-field
+    make list
+  build-and-emit(level-warn(), '', message, empty-fields, no-log-error(), code -1)
+
+task error
+  take message, like text
+
+  like void
+
+  save empty-fields, like list, like log-field
+    make list
+  build-and-emit(level-error(), '', message, empty-fields, no-log-error(), code -1)
+
+task fatal
+  take message, like text
+
+  like void
+
+  save empty-fields, like list, like log-field
+    make list
+  build-and-emit(level-fatal(), '', message, empty-fields, no-log-error(), code -1)
+
+# ---- structured and error emission ----
+
+task write
+  take level, like log-level
+  take message, like text
+  take fields, like list, like log-field
+
+  like void
+
+  build-and-emit(level, '', message, fields, no-log-error(), code -1)
+
+task write-error
+  take level, like log-level
+  take message, like text
+  take err, like log-error
+  take fields, like list, like log-field
+
+  like void
+
+  save wrapped, make some, bind value, err
+  build-and-emit(level, '', message, fields, wrapped, code -1)
+
+# ---- lazy tasks (zero evaluation when disabled) ----
+
+task trace-lazy
+  take make-msg, like task, like text
+
+  like void
+
+  save ambient, current-context()
+  fork test, not(is-enabled(level-trace(), ambient/scope))
+    hold
+      back
+  save message, call make-msg
+  save empty-fields, like list, like log-field
+    make list
+  build-and-emit(level-trace(), '', message, empty-fields, no-log-error(), code -1)
+
+task debug-lazy
+  take make-msg, like task, like text
+
+  like void
+
+  save ambient, current-context()
+  fork test, not(is-enabled(level-debug(), ambient/scope))
+    hold
+      back
+  save message, call make-msg
+  save empty-fields, like list, like log-field
+    make list
+  build-and-emit(level-debug(), '', message, empty-fields, no-log-error(), code -1)
+
+task info-lazy
+  take make-msg, like task, like text
+
+  like void
+
+  save ambient, current-context()
+  fork test, not(is-enabled(level-info(), ambient/scope))
+    hold
+      back
+  save message, call make-msg
+  save empty-fields, like list, like log-field
+    make list
+  build-and-emit(level-info(), '', message, empty-fields, no-log-error(), code -1)
+
+# ---- scoped logger handle ----
+
+form log-handle
+  link scope, like text
+  link fields, like list, like log-field
+
+  task trace
+    take self
+    take message, like text
+
+    like void
+
+    build-and-emit(level-trace(), self/scope, message, self/fields, no-log-error(), code -1)
+
+  task debug
+    take self
+    take message, like text
+
+    like void
+
+    build-and-emit(level-debug(), self/scope, message, self/fields, no-log-error(), code -1)
+
+  task info
+    take self
+    take message, like text
+
+    like void
+
+    build-and-emit(level-info(), self/scope, message, self/fields, no-log-error(), code -1)
+
+  task warn
+    take self
+    take message, like text
+
+    like void
+
+    build-and-emit(level-warn(), self/scope, message, self/fields, no-log-error(), code -1)
+
+  task error
+    take self
+    take message, like text
+
+    like void
+
+    build-and-emit(level-error(), self/scope, message, self/fields, no-log-error(), code -1)
+
+  task fatal
+    take self
+    take message, like text
+
+    like void
+
+    build-and-emit(level-fatal(), self/scope, message, self/fields, no-log-error(), code -1)
+
+  task write
+    take self
+    take level, like log-level
+    take message, like text
+    take extra, like list, like log-field
+
+    like void
+
+    save combined, merge-fields(self/fields, extra)
+    build-and-emit(level, self/scope, message, combined, no-log-error(), code -1)
+
+  task child
+    take self
+    take name, like text
+
+    like log-handle
+
+    back
+      make log-handle
+        bind scope, join-scope(self/scope, name)
+        bind fields, self/fields
+
+  task bind
+    take self
+    take extra, like list, like log-field
+
+    like log-handle
+
+    back
+      make log-handle
+        bind scope, self/scope
+        bind fields, merge-fields(self/fields, extra)
+
+task scope
+  take name, like text
+
+  like log-handle
+
+  save empty-fields, like list, like log-field
+    make list
+  back
+    make log-handle
+      bind scope, name
+      bind fields, empty-fields
+
+task bind
+  take fields, like list, like log-field
+
+  like log-handle
+
+  back
+    make log-handle
+      bind scope, ''
+      bind fields, fields
+
+task scoped-trace
+  take handle, like log-handle
+  take message, like text
+
+  like void
+
+  build-and-emit(level-trace(), handle/scope, message, handle/fields, no-log-error(), code -1)
+
+task scoped-debug
+  take handle, like log-handle
+  take message, like text
+
+  like void
+
+  build-and-emit(level-debug(), handle/scope, message, handle/fields, no-log-error(), code -1)
+
+task scoped-info
+  take handle, like log-handle
+  take message, like text
+
+  like void
+
+  build-and-emit(level-info(), handle/scope, message, handle/fields, no-log-error(), code -1)
+
+task scoped-warn
+  take handle, like log-handle
+  take message, like text
+
+  like void
+
+  build-and-emit(level-warn(), handle/scope, message, handle/fields, no-log-error(), code -1)
+
+task scoped-error
+  take handle, like log-handle
+  take message, like text
+
+  like void
+
+  build-and-emit(level-error(), handle/scope, message, handle/fields, no-log-error(), code -1)
+
+task scoped-fatal
+  take handle, like log-handle
+  take message, like text
+
+  like void
+
+  build-and-emit(level-fatal(), handle/scope, message, handle/fields, no-log-error(), code -1)
+
+task scoped-write
+  take handle, like log-handle
+  take level, like log-level
+  take message, like text
+  take fields, like list, like log-field
+
+  like void
+
+  save combined, merge-fields(handle/fields, fields)
+  build-and-emit(level, handle/scope, message, combined, no-log-error(), code -1)
+
+task scoped-scope
+  take handle, like log-handle
+  take name, like text
+
+  like log-handle
+
+  back
+    make log-handle
+      bind scope, join-scope(handle/scope, name)
+      bind fields, handle/fields
+
+task scoped-bind
+  take handle, like log-handle
+  take fields, like list, like log-field
+
+  like log-handle
+
+  back
+    make log-handle
+      bind scope, handle/scope
+      bind fields, merge-fields(handle/fields, fields)
+
+# ---- timing and traced spans ----
+
+form log-timer
+  link label, like text
+  link scope, like text
+  link start-ms, like number
+  link fields, like list, like log-field
+
+task time
+  take label, like text
+
+  like log-timer
+
+  save empty-fields, like list, like log-field
+    make list
+  back
+    make log-timer
+      bind label, label
+      bind scope, ''
+      bind start-ms, monotonic-now()
+      bind fields, empty-fields
+
+task finish
+  take timer, like log-timer
+
+  like number
+
+  save elapsed, subtract(monotonic-now(), timer/start-ms)
+  fork test, is-below(elapsed, 0)
+    hold
+      save elapsed, code 0
+  build-and-emit(level-info(), timer/scope, timer/label, timer/fields, no-log-error(), elapsed)
+  back elapsed
+
+task next-span-id
+  like text
+
+  mark private
+
+  save global-logger/span-counter, add(global-logger/span-counter, 1)
+  save current-number, global-logger/span-counter
+  back 'span-{current-number}'
+
+task span
+  head t
+  take name, like text
+  take fields, like list, like log-field
+  take work, like task, like t
+
+  like t
+
+  save span-token, next-span-id()
+  save start-ms, monotonic-now()
+  save span-context
+    make log-context
+      bind request-id, ''
+      bind trace-id, ''
+      bind span-id, span-token
+      bind scope, name
+      bind fields, fields
+
+  back
+    with-context span-context
+      task
+        fork
+          mark unsafe
+          save answer, call work
+          save elapsed, subtract(monotonic-now(), start-ms)
+          fork test, is-below(elapsed, 0)
+            hold
+              save elapsed, code 0
+          save empty-fields, like list, like log-field
+            make list
+          build-and-emit(level-info(), '', name, empty-fields, no-log-error(), elapsed)
+          back answer
+        halt take
+          take problem
+          save elapsed, subtract(monotonic-now(), start-ms)
+          fork test, is-below(elapsed, 0)
+            hold
+              save elapsed, code 0
+          save empty-fields, like list, like log-field
+            make list
+          build-and-emit(level-error(), '', '{name} failed', empty-fields, no-log-error(), elapsed)
+          halt kink, read problem
+
+# ---- lifecycle, queue, configuration, and deterministic capture ----
+
+task flush
+  like void
+
+  save pending, global-logger/queue
+  save empty-queue, like list, like log-event
+    make list
+  save global-logger/queue, empty-queue
+  save sink, resolve-sink()
+  walk pending
+    take entry
+    deliver-to-sink(sink, entry)
+  flush-stream()
+
+task configure
+  take config, like log-config
+
+  like void
+
+  save global-logger/config, config
+  save global-logger/ready, true
+
+task current-config
+  like log-config
+
+  ensure-logger-ready()
+  back global-logger/config
+
+task set-sink
+  take sink, like log-sink
+
+  like void
+
+  save global-logger/custom, make some, bind value, sink
+
+task set-buffered
+  take enabled, like boolean
+
+  like void
+
+  save global-logger/buffered, enabled
+
+task queued-count
+  like number
+
+  back global-logger/queue/length
+
+task dropped-count
+  like number
+
+  back global-logger/dropped
+
+task set-service
+  take name, like text
+  take version, like text
+
+  like void
+
+  save global-logger/service, name
+  save global-logger/version, version
+
+task reset-logger
+  like void
+
+  save empty-queue, like list, like log-event
+    make list
+  save global-logger/ready, true
+  save global-logger/config, platform-default-config()
+  save global-logger/custom, no-custom-sink()
+  save global-logger/queue, empty-queue
+  save global-logger/dropped, code 0
+  save global-logger/sequence, code 0
+  save global-logger/span-counter, code 0
+  save global-logger/buffered, false
+  save global-logger/service, ''
+  save global-logger/version, ''
+
+task memory-sink
+  like log-sink
+
+  back memory-sink-of(make-memory-store(global-logger/config/max-queue))
+
+# Run `work` capturing every emitted `log-event` into a deterministic list and
+# always restoring the prior sink and buffering state.
+task capture
+  take work, like task, like void
+
+  like list, like log-event
+
+  save previous-sink, global-logger/custom
+  save previous-buffered, global-logger/buffered
+  save sink, memory-sink()
+  save global-logger/custom, make some, bind value, sink
+  save global-logger/buffered, false
+
+  fork
+    mark unsafe
+    call work
+    save global-logger/custom, previous-sink
+    save global-logger/buffered, previous-buffered
+    back memory-sink-events(sink)
+  halt take
+    take problem
+    save global-logger/custom, previous-sink
+    save global-logger/buffered, previous-buffered
+    halt kink, read problem
