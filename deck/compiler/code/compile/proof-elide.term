@@ -50,6 +50,13 @@ load @term/base/integer/big
   find big-add
   find big-compare
 
+load @term/base/environment
+  find has-variable
+  find variable
+
+load ../check/checker-switches
+  find switches-from-env
+
 load ../check/fast-relational
   find labeled-union-find
   find make-labeled-union-find
@@ -779,8 +786,17 @@ form flow-env
       like text
       like text
   link offsets, like labeled-union-find
+  link user-functions
+    like hash
+      like text
+      like boolean
 
-task empty-env
+task empty-env-with
+  take user-functions
+    like hash
+      like text
+      like boolean
+
   like flow-env
 
   mark private
@@ -792,6 +808,7 @@ task empty-env
       bind below-length, make hash
       bind length-aliases, make hash
       bind offsets, make-labeled-union-find()
+      bind user-functions, user-functions
 
 task unreachable-env
   like flow-env
@@ -805,6 +822,7 @@ task unreachable-env
       bind below-length, make hash
       bind length-aliases, make hash
       bind offsets, make-labeled-union-find()
+      bind user-functions, make hash
 
 task clone-env
   take env, like flow-env
@@ -835,6 +853,7 @@ task clone-env
       bind below-length, below
       bind length-aliases, aliases
       bind offsets, clone-labeled-union-find(env/offsets)
+      bind user-functions, env/user-functions
 
 task len-key
   take list-key, like text
@@ -986,6 +1005,41 @@ task invalidate-list
     take k
     env/length-aliases/delete(k)
 
+# conservatively invalidate every tracked list length, relational below-length
+# proof, and length alias when an impure, aliased, callback-bearing, or zero-arg
+# call may mutate any reachable list
+task invalidate-all-lists
+  take env, like flow-env
+
+  mark private
+
+  save drop-intervals, make list
+
+  walk env/intervals/keys()
+    take key
+    fork test, starts-with(key, '@len:')
+      hold
+        push(drop-intervals, key)
+  walk drop-intervals
+    take key
+    env/intervals/delete(key)
+  save drop-below, make list
+
+  walk env/below-length/keys()
+    take key
+    push(drop-below, key)
+  walk drop-below
+    take key
+    env/below-length/delete(key)
+  save drop-aliases, make list
+
+  walk env/length-aliases/keys()
+    take key
+    push(drop-aliases, key)
+  walk drop-aliases
+    take key
+    env/length-aliases/delete(key)
+
 task shift-below-from
   take env, like flow-env
   take target-name, like text
@@ -1028,7 +1082,7 @@ task join-env
   fork test, not(b/reachable)
     hold
       back clone-env(a)
-  save out, empty-env()
+  save out, empty-env-with(a/user-functions)
 
   walk a/intervals/keys()
     take k
@@ -1082,7 +1136,7 @@ task widen-env
   fork test, not(after/reachable)
     hold
       back clone-env(before)
-  save out, empty-env()
+  save out, empty-env-with(before/user-functions)
 
   walk before/intervals/keys()
     take k
@@ -1186,7 +1240,16 @@ task expr-kind
 
   back type-kind-of(expression-type(e))
 
-task is-text-expr
+task is-list-target
+  take e, like expression
+
+  like boolean
+
+  mark private
+
+  back is-equal(expr-kind(e), 'array')
+
+task is-scalar-array
   take e, like expression
 
   like boolean
@@ -1197,34 +1260,21 @@ task is-text-expr
     case some
       link known
       sift known
-        case string
-          back true
-        case named
-          back is-equal(name, 'text')
+        case array
+          link element
+          sift element
+            case number
+              back true
+            case float
+              back true
+            case boolean
+              back true
+            case string
+              back true
+            miss back false
         miss back false
     case none
       back false
-
-task is-list-target
-  take e, like expression
-
-  like boolean
-
-  mark private
-
-  save kind, expr-kind(e)
-
-  fork test, is-equal(kind, 'array')
-    hold
-      back true
-  fork test
-    or(is-equal(kind, 'map'), or(is-equal(kind, 'string'), is-equal(kind, 'named')))
-    hold
-      back false
-  fork test, is-equal(kind, '')
-    hold
-      back true
-  back false
 
 task is-int-arith
   take node, like expression
@@ -1416,13 +1466,39 @@ task is-length-fn-name
 
   mark private
 
-  fork test, contains(list-length-tasks(), name)
-    hold
-      back true
-  back
-    or is-equal(name, 'length'), or(is-equal(name, 'size'), is-equal(name, 'count'))
+  back contains(list-length-tasks(), name)
+
+task is-shadowed-fn
+  take user-functions
+    like hash
+      like text
+      like boolean
+  take callee, like expression
+
+  like boolean
+
+  mark private
+
+  sift callee
+    case variable
+      fork test, user-functions/has(name)
+        hold
+          back true
+      sift binding
+        case some
+          link bound
+          sift bound
+            case parameter
+              back true
+            case local
+              back true
+            miss back false
+        case none
+          back false
+    miss back true
 
 task call-length-target
+  take env, like flow-env
   take callee, like expression
   take args, like list, like expression
 
@@ -1432,10 +1508,12 @@ task call-length-target
 
   sift callee
     case variable
-      fork test, and(is-length-fn-name(name), is-equal(args/length, 1))
+      fork test
+        and is-length-fn-name(name)
+          and(not(is-shadowed-fn(env/user-functions, callee)), is-equal(args/length, 1))
         hold
           save arg0, get(args, 0)
-          fork test, not(is-text-expr(arg0))
+          fork test, is-equal(expr-kind(arg0), 'array')
             hold
               back list-key-of(arg0)
       back ''
@@ -1444,7 +1522,7 @@ task call-length-target
         case none
           fork test
             and is-equal(args/length, 0)
-              and(is-length-fn-name(name), not(is-text-expr(target)))
+              and(is-equal(name, 'length'), is-equal(expr-kind(target), 'array'))
             hold
               back list-key-of(target)
           back ''
@@ -1453,6 +1531,7 @@ task call-length-target
     miss back ''
 
 task length-target-of
+  take env, like flow-env
   take e, like expression
 
   like text
@@ -1463,14 +1542,14 @@ task length-target-of
     case member
       sift index
         case none
-          fork test, and(is-equal(name, 'length'), not(is-text-expr(target)))
+          fork test, and(is-equal(name, 'length'), is-equal(expr-kind(target), 'array'))
             hold
               back list-key-of(target)
           back ''
         case some
           back ''
     case call
-      back call-length-target(callee, args)
+      back call-length-target(env, callee, args)
     miss back ''
 
 task const-int-of
@@ -1593,7 +1672,7 @@ task base-length-list
 
   mark private
 
-  save direct, length-target-of(e)
+  save direct, length-target-of(env, e)
 
   fork test, is-unequal(direct, '')
     hold
@@ -1673,18 +1752,22 @@ task extract-length-ref
       back make none
     miss back make none
 
-task is-read-only-list-fn
+# strictly callback-free, non-mutating native array methods (only valid when the
+# receiver expression is proven `type/array`; callback-bearing methods like `map`,
+# `filter`, `some`, `every`, `reduce`, `find-index` are excluded because callbacks
+# may mutate any reachable list)
+task is-pure-array-method
   take name, like text
 
   like boolean
 
   mark private
 
-  fork test, is-length-fn-name(name)
+  fork test, is-equal(name, 'length')
     hold
       back true
   walk
-    split 'get list_get at list_at contains includes index-of indexOf last-index-of lastIndexOf join slice concat map filter some every reduce find-index findIndex to-reversed toReversed'
+    split 'get list_get at list_at contains includes index-of indexOf last-index-of lastIndexOf join slice concat to-reversed toReversed'
       ' '
     take one
     fork test, is-equal(one, name)
@@ -1828,6 +1911,34 @@ form elision-collector
     like hash
       like text
       like interval
+  link user-functions
+    like hash
+      like text
+      like boolean
+  link gradual-params
+    like hash
+      like text
+      like boolean
+  link address-taken-functions
+    like hash
+      like text
+      like boolean
+  link widths-enabled, like boolean
+  link seam-enabled, like boolean
+
+task widths-checking-active
+  like boolean
+
+  mark private
+
+  save current, switches-from-env()
+  fork test, not(current/widths)
+    hold
+      back false
+  fork test, and(has-variable('TERM_CHECK_WIDTHS'), is-equal(variable('TERM_CHECK_WIDTHS'), '0'))
+    hold
+      back false
+  back true
 
 task new-collector
   like elision-collector
@@ -1848,6 +1959,11 @@ task new-collector
       bind break-envs, make list
       bind continue-envs, make list
       bind top-consts, make hash
+      bind user-functions, make hash
+      bind gradual-params, make hash
+      bind address-taken-functions, make hash
+      bind widths-enabled, widths-checking-active()
+      bind seam-enabled, switches-from-env()/seam
 
 task is-synthetic-span
   take at, like span
@@ -1970,13 +2086,13 @@ task peek-interval
               bind(b, peek-interval(env, right))
       back make unknown
     case member
-      save lkey, length-target-of(e)
+      save lkey, length-target-of(env, e)
       fork test, is-unequal(lkey, '')
         hold
           back lookup-interval(env, len-key(lkey))
       back make unknown
     case call
-      save lkey, length-target-of(e)
+      save lkey, length-target-of(env, e)
       fork test, is-unequal(lkey, '')
         hold
           back lookup-interval(env, len-key(lkey))
@@ -2113,7 +2229,7 @@ task narrow-subject-interval
             bind(iv, lnarrowed)
       back
   # list length expression (`xs/length`, `length(xs)`)
-  save ltarget, length-target-of(subject)
+  save ltarget, length-target-of(env, subject)
   fork test, is-unequal(ltarget, '')
     hold
       save lk, len-key(ltarget)
@@ -2225,11 +2341,13 @@ task narrow-env
                   bind(env, env)
                   bind(cond, left)
                   bind(truth, true)
-              back
+              save second
                 narrow-env
                   bind(env, first)
                   bind(cond, right)
                   bind(truth, true)
+              propagate-expr-writes(second, env/user-functions, right)
+              back second
             miss
               save left-f
                 narrow-env
@@ -2241,6 +2359,7 @@ task narrow-env
                   bind(env, env)
                   bind(cond, right)
                   bind(truth, false)
+              propagate-expr-writes(right-f, env/user-functions, right)
               back join-env(left-f, right-f)
       fork test, is-equal(op-text, '||')
         hold
@@ -2256,6 +2375,7 @@ task narrow-env
                   bind(env, env)
                   bind(cond, right)
                   bind(truth, true)
+              propagate-expr-writes(right-t, env/user-functions, right)
               back join-env(left-t, right-t)
             miss
               save first
@@ -2263,11 +2383,13 @@ task narrow-env
                   bind(env, env)
                   bind(cond, left)
                   bind(truth, false)
-              back
+              save second
                 narrow-env
                   bind(env, first)
                   bind(cond, right)
                   bind(truth, false)
+              propagate-expr-writes(second, env/user-functions, right)
+              back second
       fork test, is-compare-op(op-text)
         hold
           save eff-op, op-text
@@ -2297,6 +2419,8 @@ task narrow-env
             bind(lhs, right)
             bind(op, flip-compare-op(eff-op))
             bind(rhs, left)
+          propagate-expr-writes(out, env/user-functions, left)
+          propagate-expr-writes(out, env/user-functions, right)
           back out
       back clone-env(env)
     miss back clone-env(env)
@@ -2312,6 +2436,7 @@ form block-writes
     like hash
       like text
       like boolean
+  link all-lists, like boolean
 
 task new-block-writes
   like block-writes
@@ -2322,9 +2447,14 @@ task new-block-writes
     make block-writes
       bind vars, make hash
       bind lists, make hash
+      bind all-lists, false
 
 task scan-writes-call
   take writes, like block-writes
+  take user-functions
+    like hash
+      like text
+      like boolean
   take callee, like expression
   take args, like list, like expression
 
@@ -2334,29 +2464,46 @@ task scan-writes-call
 
   sift callee
     case member
-      scan-writes-expr(writes, target)
-      fork test, not(is-read-only-list-fn(name))
+      scan-writes-expr(writes, user-functions, target)
+      save pure-method
+        and is-equal(expr-kind(target), 'array')
+          or(is-pure-array-method(name), and(is-index-write-fn(name), is-scalar-array(target)))
+      fork test, not(pure-method)
         hold
+          save writes/all-lists, true
           save lk, list-key-of(target)
           fork test, is-unequal(lk, '')
             hold
               save writes/lists/{lk}, true
     case variable
-      fork test, not(is-read-only-list-fn(name))
+      save shadowed, is-shadowed-fn(user-functions, callee)
+      save pure-call
+        and not(shadowed)
+          or
+            and(is-length-fn-name(name), and(is-equal(args/length, 1), is-equal(expr-kind(get(args, 0)), 'array')))
+            and(is-minimum(args/length, 2), and(is-equal(expr-kind(get(args, 0)), 'array'), or(is-index-read-fn(name), and(is-index-write-fn(name), is-scalar-array(get(args, 0))))))
+      fork test, not(pure-call)
         hold
+          save writes/all-lists, true
           walk args
             take arg
             save lk, list-key-of(arg)
             fork test, is-unequal(lk, '')
               hold
                 save writes/lists/{lk}, true
-    miss scan-writes-expr(writes, callee)
+    miss
+      save writes/all-lists, true
+      scan-writes-expr(writes, user-functions, callee)
   walk args
     take arg
-    scan-writes-expr(writes, arg)
+    scan-writes-expr(writes, user-functions, arg)
 
 task scan-writes-expr
   take writes, like block-writes
+  take user-functions
+    like hash
+      like text
+      like boolean
   take e, like expression
 
   mark private
@@ -2365,67 +2512,72 @@ task scan-writes-expr
 
   sift e
     case unary
-      scan-writes-expr(writes, operand)
+      scan-writes-expr(writes, user-functions, operand)
     case binary
-      scan-writes-expr(writes, left)
-      scan-writes-expr(writes, right)
+      scan-writes-expr(writes, user-functions, left)
+      scan-writes-expr(writes, user-functions, right)
     case member
-      scan-writes-expr(writes, target)
+      scan-writes-expr(writes, user-functions, target)
       sift index
         case some
           link idx
-          scan-writes-expr(writes, idx)
+          scan-writes-expr(writes, user-functions, idx)
         case none
           noop()
     case call
       scan-writes-call
         bind(writes, writes)
+        bind(user-functions, user-functions)
         bind(callee, callee)
         bind(args, args)
     case array
       walk items
         take item
-        scan-writes-expr(writes, item)
+        scan-writes-expr(writes, user-functions, item)
     case map
       walk entries
         take entry
-        scan-writes-expr(writes, entry/key)
-        scan-writes-expr(writes, entry/value)
+        scan-writes-expr(writes, user-functions, entry/key)
+        scan-writes-expr(writes, user-functions, entry/value)
     case record
       walk fields
         take field
-        scan-writes-expr(writes, field/value)
+        scan-writes-expr(writes, user-functions, field/value)
       walk positional
         take item
-        scan-writes-expr(writes, item)
+        scan-writes-expr(writes, user-functions, item)
     case template
       walk parts
         take part
         sift part
           case value
             link inner
-            scan-writes-expr(writes, inner)
+            scan-writes-expr(writes, user-functions, inner)
           case chunk
             noop()
     case await
-      scan-writes-expr(writes, expr)
+      scan-writes-expr(writes, user-functions, expr)
     case conditional
       walk branches
         take br
-        scan-writes-expr(writes, br/cond)
-        scan-writes-expr(writes, br/value)
+        scan-writes-expr(writes, user-functions, br/cond)
+        scan-writes-expr(writes, user-functions, br/value)
       sift otherwise
         case some
           link alt
-          scan-writes-expr(writes, alt)
+          scan-writes-expr(writes, user-functions, alt)
         case none
           noop()
     case closure
-      scan-writes-block(writes, body)
+      scan-writes-block(writes, user-functions, body)
     miss noop()
 
 task scan-writes-stmt
   take writes, like block-writes
+  take user-functions
+    like hash
+      like text
+      like boolean
   take s, like statement
 
   mark private
@@ -2435,77 +2587,105 @@ task scan-writes-stmt
   sift s
     case let
       save writes/vars/{name}, true
-      scan-writes-expr(writes, init)
+      scan-writes-expr(writes, user-functions, init)
     case assign
       save vname, variable-name-of(target)
+      save target-list, list-key-of(target)
+      fork test, is-unequal(target-list, '')
+        hold
+          save writes/lists/{target-list}, true
       fork test, is-unequal(vname, '')
         hold
           save writes/vars/{vname}, true
           save writes/lists/{vname}, true
         miss
-          scan-writes-expr(writes, target)
-      scan-writes-expr(writes, value)
+          sift target
+            case member
+              link member-target
+              link member-name
+              link member-index
+              save indexed, false
+              sift member-index
+                case some
+                  save indexed, true
+                case none
+                  noop()
+              fork test
+                or or(is-equal(target-list, ''), indexed)
+                  or(not(is-digits(member-name)), not(is-scalar-array(member-target)))
+                hold
+                  save writes/all-lists, true
+            miss
+              fork test, is-equal(target-list, '')
+                hold
+                  save writes/all-lists, true
+          scan-writes-expr(writes, user-functions, target)
+      scan-writes-expr(writes, user-functions, value)
     case expression
-      scan-writes-expr(writes, expr)
+      scan-writes-expr(writes, user-functions, expr)
     case if
       walk branches
         take br
-        scan-writes-expr(writes, br/cond)
-        scan-writes-block(writes, br/body)
+        scan-writes-expr(writes, user-functions, br/cond)
+        scan-writes-block(writes, user-functions, br/body)
       sift otherwise
         case some
           link alt
-          scan-writes-block(writes, alt)
+          scan-writes-block(writes, user-functions, alt)
         case none
           noop()
     case while
-      scan-writes-expr(writes, cond)
-      scan-writes-block(writes, body)
+      scan-writes-expr(writes, user-functions, cond)
+      scan-writes-block(writes, user-functions, body)
     case for-each
-      scan-writes-expr(writes, iterable)
+      scan-writes-expr(writes, user-functions, iterable)
       save writes/vars/{item}, true
       fork test, is-unequal(index, '')
         hold
           save writes/vars/{index}, true
-      scan-writes-block(writes, body)
+      scan-writes-block(writes, user-functions, body)
     case match
-      scan-writes-expr(writes, subject)
+      scan-writes-expr(writes, user-functions, subject)
       walk cases
         take arm
         walk arm/binds
           take bname
           save writes/vars/{bname}, true
-        scan-writes-block(writes, arm/body)
+        scan-writes-block(writes, user-functions, arm/body)
       sift otherwise
         case some
           link alt
-          scan-writes-block(writes, alt)
+          scan-writes-block(writes, user-functions, alt)
         case none
           noop()
     case guard
-      scan-writes-block(writes, body)
+      scan-writes-block(writes, user-functions, body)
       sift catch
         case some
           link clause
           fork test, is-unequal(clause/name, '')
             hold
               save writes/vars/{clause/name}, true
-          scan-writes-block(writes, clause/body)
+          scan-writes-block(writes, user-functions, clause/body)
         case none
           noop()
     case return
       sift value
         case some
           link inner
-          scan-writes-expr(writes, inner)
+          scan-writes-expr(writes, user-functions, inner)
         case none
           noop()
     case throw
-      scan-writes-expr(writes, value)
+      scan-writes-expr(writes, user-functions, value)
     miss noop()
 
 task scan-writes-block
   take writes, like block-writes
+  take user-functions
+    like hash
+      like text
+      like boolean
   take body, like list, like statement
 
   mark private
@@ -2514,7 +2694,69 @@ task scan-writes-block
 
   walk body
     take s
-    scan-writes-stmt(writes, s)
+    scan-writes-stmt(writes, user-functions, s)
+
+task apply-writes-to-env
+  take env, like flow-env
+  take writes, like block-writes
+
+  mark private
+
+  fork test, writes/all-lists
+    hold
+      invalidate-all-lists(env)
+    miss
+      walk writes/lists/keys()
+        take list-key
+        invalidate-list(env, list-key)
+  walk writes/vars/keys()
+    take var-name
+    invalidate-var(env, var-name)
+
+task propagate-expr-writes
+  take env, like flow-env
+  take user-functions
+    like hash
+      like text
+      like boolean
+  take expr, like expression
+
+  mark private
+
+  save writes, new-block-writes()
+  scan-writes-expr(writes, user-functions, expr)
+  apply-writes-to-env(env, writes)
+
+task invalidate-assign-target
+  take env, like flow-env
+  take target, like expression
+  take target-list, like text
+
+  mark private
+
+  fork test, is-unequal(target-list, '')
+    hold
+      invalidate-list(env, target-list)
+  sift target
+    case member
+      link member-target
+      link member-name
+      link member-index
+      save indexed, false
+      sift member-index
+        case some
+          save indexed, true
+        case none
+          noop()
+      fork test
+        or or(is-equal(target-list, ''), indexed)
+          or(not(is-digits(member-name)), not(is-scalar-array(member-target)))
+        hold
+          invalidate-all-lists(env)
+    miss
+      fork test, is-equal(target-list, '')
+        hold
+          invalidate-all-lists(env)
 
 # ---- expression evaluation and elision recording ----
 task eval-call
@@ -2543,36 +2785,40 @@ task eval-call
         take arg
         push arg-ivs
           eval-expr(bind(col, col), bind(env, env), bind(e, arg))
-      fork test
-        and is-list-target(target)
-          and(or(is-index-read-fn(name), is-index-write-fn(name)), is-minimum(args/length, 1))
+      fork test, is-equal(expr-kind(target), 'array')
         hold
-          save lk, list-key-of(target)
-          save idx-expr, get(args, 0)
-          save idx-iv, get(arg-ivs, 0)
-          save safe
-            is-index-proven-safe
-              bind(env, env)
-              bind(list-key, lk)
-              bind(idx-expr, make some, idx-expr)
-              bind(idx-iv, idx-iv)
-          record-index
-            bind(col, col)
-            bind(at, call-span)
-            bind(safe, safe)
-          back make unknown
-      fork test
-        and is-length-fn-name(name)
-          and(is-equal(args/length, 0), not(is-text-expr(target)))
-        hold
-          save lk, list-key-of(target)
-          fork test, is-unequal(lk, '')
+          fork test
+            and or(is-index-read-fn(name), is-index-write-fn(name)), is-minimum(args/length, 1)
             hold
-              back lookup-interval(env, len-key(lk))
-          back nonneg-range()
-      fork test, not(is-read-only-list-fn(name))
-        hold
-          invalidate-list(env, list-key-of(target))
+              save lk, list-key-of(target)
+              save idx-expr, get(args, 0)
+              save idx-iv, get(arg-ivs, 0)
+              save safe
+                is-index-proven-safe
+                  bind(env, env)
+                  bind(list-key, lk)
+                  bind(idx-expr, make some, idx-expr)
+                  bind(idx-iv, idx-iv)
+              record-index
+                bind(col, col)
+                bind(at, call-span)
+                bind(safe, safe)
+              fork test, and(is-index-write-fn(name), not(is-scalar-array(target)))
+                hold
+                  invalidate-all-lists(env)
+              back make unknown
+          fork test, and(is-equal(name, 'length'), is-equal(args/length, 0))
+            hold
+              save lk, list-key-of(target)
+              fork test, is-unequal(lk, '')
+                hold
+                  back lookup-interval(env, len-key(lk))
+              back nonneg-range()
+          fork test, not(is-pure-array-method(name))
+            hold
+              invalidate-all-lists(env)
+          back make unknown
+      invalidate-all-lists(env)
       back make unknown
     case variable
       save arg-ivs, make list
@@ -2580,23 +2826,27 @@ task eval-call
         take arg
         push arg-ivs
           eval-expr(bind(col, col), bind(env, env), bind(e, arg))
-      fork test, and(is-length-fn-name(name), is-equal(args/length, 1))
+      save shadowed, is-shadowed-fn(col/user-functions, callee)
+      fork test
+        and not(shadowed)
+          and(is-length-fn-name(name), is-equal(args/length, 1))
         hold
           save arg0, get(args, 0)
-          fork test, not(is-text-expr(arg0))
+          fork test, is-equal(expr-kind(arg0), 'array')
             hold
               save lk, list-key-of(arg0)
               fork test, is-unequal(lk, '')
                 hold
                   back lookup-interval(env, len-key(lk))
               back nonneg-range()
-          back nonneg-range()
+          invalidate-all-lists(env)
+          back make unknown
       fork test
-        and or(is-index-read-fn(name), is-index-write-fn(name))
-          is-minimum(args/length, 2)
+        and not(shadowed)
+          and(or(is-index-read-fn(name), is-index-write-fn(name)), is-minimum(args/length, 2))
         hold
           save list-arg, get(args, 0)
-          fork test, is-list-target(list-arg)
+          fork test, is-equal(expr-kind(list-arg), 'array')
             hold
               save lk, list-key-of(list-arg)
               save idx-expr, get(args, 1)
@@ -2611,15 +2861,13 @@ task eval-call
                 bind(col, col)
                 bind(at, call-span)
                 bind(safe, safe)
+              fork test, and(is-index-write-fn(name), not(is-scalar-array(list-arg)))
+                hold
+                  invalidate-all-lists(env)
+              back make unknown
+          invalidate-all-lists(env)
           back make unknown
-      fork test, not(is-read-only-list-fn(name))
-        hold
-          walk args
-            take arg
-            save lk, list-key-of(arg)
-            fork test, is-unequal(lk, '')
-              hold
-                invalidate-list(env, lk)
+      invalidate-all-lists(env)
       back make unknown
     miss
       eval-expr
@@ -2632,10 +2880,7 @@ task eval-call
           bind(col, col)
           bind(env, env)
           bind(e, arg)
-        save lk, list-key-of(arg)
-        fork test, is-unequal(lk, '')
-          hold
-            invalidate-list(env, lk)
+      invalidate-all-lists(env)
       back make unknown
 
 task eval-expr
@@ -2691,6 +2936,7 @@ task eval-expr
                 bind(col, col)
                 bind(env, rhs-env)
                 bind(e, right)
+              propagate-expr-writes(env, col/user-functions, right)
           back make unknown
       fork test, is-equal(op-text, '||')
         hold
@@ -2709,6 +2955,7 @@ task eval-expr
                 bind(col, col)
                 bind(env, rhs-env)
                 bind(e, right)
+              propagate-expr-writes(env, col/user-functions, right)
           back make unknown
       save lv
         eval-expr
@@ -2794,7 +3041,7 @@ task eval-expr
                 bind(at, span)
                 bind(safe, safe)
               back make unknown
-          fork test, and(is-equal(name, 'length'), not(is-text-expr(target)))
+          fork test, and(is-equal(name, 'length'), is-equal(expr-kind(target), 'array'))
             hold
               save lk, list-key-of(target)
               fork test, is-unequal(lk, '')
@@ -2866,6 +3113,7 @@ task eval-expr
     case conditional
       save cur, clone-env(env)
       save acc, make empty
+      save writes, new-block-writes()
       walk branches
         take br
         fork test, not(cur/reachable)
@@ -2875,6 +3123,7 @@ task eval-expr
           bind(col, col)
           bind(env, cur)
           bind(e, br/cond)
+        scan-writes-expr(writes, col/user-functions, br/cond)
         save then-env
           narrow-env
             bind(env, cur)
@@ -2888,6 +3137,7 @@ task eval-expr
                 bind(env, then-env)
                 bind(e, br/value)
             save acc, join-interval(acc, bv)
+            scan-writes-expr(writes, col/user-functions, br/value)
         save cur
           narrow-env
             bind(env, cur)
@@ -2904,14 +3154,16 @@ task eval-expr
                   bind(env, cur)
                   bind(e, alt)
               save acc, join-interval(acc, av)
+              scan-writes-expr(writes, col/user-functions, alt)
         case none
           noop()
+      apply-writes-to-env(env, writes)
       sift acc
         case empty
           back make unknown
         miss back acc
     case closure
-      save closure-env, empty-env()
+      save closure-env, empty-env-with(col/user-functions)
       walk col/top-consts/keys()
         take k
         save closure-env/intervals/{k}, col/top-consts/get(k)
@@ -2959,8 +3211,8 @@ task bind-value-facts
       invalidate-var(env, name)
   # invalidate `name` as a list before setting any fresh array length
   invalidate-list(env, name)
-  # record length alias (`n = xs/length` or `n = length(xs)`)
-  save ltarget, length-target-of(rhs)
+  # record length alias (`n = xs/length` or `n = list_length(xs)`)
+  save ltarget, length-target-of(env, rhs)
   fork test, is-unequal(ltarget, '')
     hold
       save env/length-aliases/{name}, ltarget
@@ -3065,6 +3317,7 @@ task walk-statement
     case assign
       save op-text, to-text(op)
       save target-var, variable-name-of(target)
+      save target-list, list-key-of(target)
       fork test, is-equal(op-text, '=')
         hold
           # if assigning into a list slot (`xs/{i} = v` or `xs/0 = v`), check its
@@ -3087,6 +3340,8 @@ task walk-statement
                 bind(name, target-var)
                 bind(rhs, value)
                 bind(rhs-iv, rhs-iv)
+            miss
+              invalidate-assign-target(env, target, target-list)
           back env
       # compound assignment (`+=`, `-=`, `*=`, `/=`)
       save arith-op, assign-arith-op(op-text)
@@ -3151,6 +3406,7 @@ task walk-statement
         bind(col, col)
         bind(env, env)
         bind(e, target)
+      invalidate-assign-target(env, target, target-list)
       back env
     case expression
       eval-expr
@@ -3214,10 +3470,14 @@ task walk-statement
       link while-span
       link loop-invs
       save writes, new-block-writes()
-      scan-writes-block(writes, body)
+      scan-writes-expr(writes, col/user-functions, cond)
+      scan-writes-block(writes, col/user-functions, body)
       # build initial loop header invariant: invalidate lists mutated in body and
       # stale relational links on mutated vars
       save base-entry, clone-env(env)
+      fork test, writes/all-lists
+        hold
+          invalidate-all-lists(base-entry)
       walk writes/lists/keys()
         take lk
         invalidate-list(base-entry, lk)
@@ -3296,6 +3556,9 @@ task walk-statement
           walk writes/vars/keys()
             take vk
             invalidate-var(inv, vk)
+          fork test, writes/all-lists
+            hold
+              invalidate-all-lists(inv)
           walk writes/lists/keys()
             take lk
             invalidate-list(inv, lk)
@@ -3357,9 +3620,13 @@ task walk-statement
         bind(e, iterable)
       save iter-list, list-key-of(iterable)
       save writes, new-block-writes()
-      scan-writes-block(writes, body)
-      save iter-mutated, and(is-unequal(iter-list, ''), writes/lists/has(iter-list))
+      scan-writes-block(writes, col/user-functions, body)
+      save iter-mutated
+        or writes/all-lists, and(is-unequal(iter-list, ''), writes/lists/has(iter-list))
       save base-entry, clone-env(env)
+      fork test, writes/all-lists
+        hold
+          invalidate-all-lists(base-entry)
       walk writes/lists/keys()
         take lk
         invalidate-list(base-entry, lk)
@@ -3451,6 +3718,9 @@ task walk-statement
           walk writes/vars/keys()
             take vk
             invalidate-var(inv, vk)
+          fork test, writes/all-lists
+            hold
+              invalidate-all-lists(inv)
           walk writes/lists/keys()
             take lk
             invalidate-list(inv, lk)
@@ -3548,7 +3818,7 @@ task walk-statement
       back join-env-list(exiting)
     case guard
       save writes, new-block-writes()
-      scan-writes-block(writes, body)
+      scan-writes-block(writes, col/user-functions, body)
       save after-body
         walk-block
           bind(col, col)
@@ -3561,6 +3831,9 @@ task walk-statement
           walk writes/vars/keys()
             take vk
             invalidate-var(catch-env, vk)
+          fork test, writes/all-lists
+            hold
+              invalidate-all-lists(catch-env)
           walk writes/lists/keys()
             take lk
             invalidate-list(catch-env, lk)
@@ -3637,8 +3910,314 @@ task walk-block
         bind(s, stmt)
   back cur
 
+# ---- program pre-scan (user functions and gradual-unknown call sites) ----
+task is-gradual-expr
+  take e, like expression
+
+  like boolean
+
+  mark private
+
+  save kind, expr-kind(e)
+  back
+    or is-equal(kind, 'unknown')
+      or(is-equal(kind, 'dynamic'), is-equal(kind, ''))
+
+task scan-program-expr
+  take col, like elision-collector
+  take e, like expression
+
+  mark private
+
+  mark roam
+
+  sift e
+    case variable
+      sift binding
+        case some
+          link bound
+          sift bound
+            case parameter
+              noop()
+            case local
+              noop()
+            miss
+              save col/address-taken-functions/{name}, true
+        case none
+          save col/address-taken-functions/{name}, true
+    case unary
+      scan-program-expr(col, operand)
+    case binary
+      scan-program-expr(col, left)
+      scan-program-expr(col, right)
+    case member
+      scan-program-expr(col, target)
+      sift index
+        case some
+          link idx
+          scan-program-expr(col, idx)
+        case none
+          noop()
+    case call
+      sift callee
+        case variable
+          link callee-name
+          walk args
+            take arg
+            take idx
+            fork test, is-gradual-expr(arg)
+              hold
+                save gradual-key, '{callee-name}:{idx}'
+                save col/gradual-params/{gradual-key}, true
+                fork test, is-below(idx, names/length)
+                  hold
+                    save named-slot, get(names, idx)
+                    fork test, is-unequal(named-slot, '')
+                      hold
+                        save named-key, '{callee-name}@{named-slot}'
+                        save col/gradual-params/{named-key}, true
+        miss scan-program-expr(col, callee)
+      walk args
+        take arg
+        scan-program-expr(col, arg)
+    case array
+      walk items
+        take item
+        scan-program-expr(col, item)
+    case map
+      walk entries
+        take entry
+        scan-program-expr(col, entry/key)
+        scan-program-expr(col, entry/value)
+    case record
+      walk fields
+        take field
+        scan-program-expr(col, field/value)
+      walk positional
+        take item
+        scan-program-expr(col, item)
+    case template
+      walk parts
+        take part
+        sift part
+          case value
+            link inner
+            scan-program-expr(col, inner)
+          case chunk
+            noop()
+    case await
+      scan-program-expr(col, expr)
+    case conditional
+      walk branches
+        take br
+        scan-program-expr(col, br/cond)
+        scan-program-expr(col, br/value)
+      sift otherwise
+        case some
+          link alt
+          scan-program-expr(col, alt)
+        case none
+          noop()
+    case closure
+      scan-program-block(col, body)
+    miss noop()
+
+# verify whether a `form list` method declaration is a pure single-return stdlib
+# primitive (`return self/length` or `return self/at(index)` / `return self/get(index)`),
+# so `@term/base/list`'s own `list_get` / `list_length` are recognized as pure
+# while any user-defined or mutating function of the same name is treated as shadowing
+task is-pure-stdlib-list-method
+  take function-statement, like statement
+
+  like boolean
+
+  mark private
+
+  sift function-statement
+    case function
+      sift method
+        case some
+          link method-record
+          fork test, is-unequal(method-record/form, 'list')
+            hold
+              back false
+          fork test, is-unequal(body/length, 1)
+            hold
+              back false
+          sift get(body, 0)
+            case return
+              link returned
+              sift returned
+                case some
+                  link returned-expression
+                  sift returned-expression
+                    case member
+                      link target-expression
+                      link member-name
+                      link member-index
+                      sift member-index
+                        case none
+                          fork test
+                            not
+                              and is-equal(params/length, 1)
+                                and(is-length-fn-name(name), or(is-equal(method-record/name, 'length'), is-equal(method-record/name, 'size')))
+                            hold
+                              back false
+                          save self-param, get(params, 0)/name
+                          back
+                            and is-equal(variable-name-of(target-expression), self-param)
+                              is-equal(member-name, 'length')
+                        case some
+                          back false
+                    case call
+                      link call-target
+                      link call-arguments
+                      sift call-target
+                        case member
+                          link receiver
+                          link method-name
+                          link method-index
+                          sift method-index
+                            case none
+                              fork test
+                                not
+                                  and is-equal(params/length, 2)
+                                    and(is-index-read-fn(name), or(is-equal(method-record/name, 'get'), is-equal(method-record/name, 'at')))
+                                hold
+                                  back false
+                              fork test, is-unequal(call-arguments/length, 1)
+                                hold
+                                  back false
+                              save self-param, get(params, 0)/name
+                              save index-param, get(params, 1)/name
+                              back
+                                and is-equal(variable-name-of(receiver), self-param)
+                                  and or(is-equal(method-name, 'at'), is-equal(method-name, 'get'))
+                                    is-equal(variable-name-of(get(call-arguments, 0)), index-param)
+                            case some
+                              back false
+                        miss back false
+                    miss back false
+                case none
+                  back false
+            miss back false
+        case none
+          back false
+    miss back false
+
+task scan-program-stmt
+  take col, like elision-collector
+  take s, like statement
+
+  mark private
+
+  mark roam
+
+  sift s
+    case function
+      fork test, not(is-pure-stdlib-list-method(s))
+        hold
+          save col/user-functions/{name}, true
+      walk params
+        take param
+        sift param/fallback
+          case some
+            link fallback-expr
+            scan-program-expr(col, fallback-expr)
+          case none
+            noop()
+      scan-program-block(col, body)
+    case let
+      scan-program-expr(col, init)
+    case assign
+      scan-program-expr(col, target)
+      scan-program-expr(col, value)
+    case expression
+      scan-program-expr(col, expr)
+    case if
+      walk branches
+        take br
+        scan-program-expr(col, br/cond)
+        scan-program-block(col, br/body)
+      sift otherwise
+        case some
+          link alt
+          scan-program-block(col, alt)
+        case none
+          noop()
+    case while
+      scan-program-expr(col, cond)
+      scan-program-block(col, body)
+    case for-each
+      scan-program-expr(col, iterable)
+      scan-program-block(col, body)
+    case match
+      scan-program-expr(col, subject)
+      walk cases
+        take arm
+        scan-program-block(col, arm/body)
+      sift otherwise
+        case some
+          link alt
+          scan-program-block(col, alt)
+        case none
+          noop()
+    case guard
+      scan-program-block(col, body)
+      sift catch
+        case some
+          link clause
+          scan-program-block(col, clause/body)
+        case none
+          noop()
+    case return
+      sift value
+        case some
+          link inner
+          scan-program-expr(col, inner)
+        case none
+          noop()
+    case throw
+      scan-program-expr(col, value)
+    miss noop()
+
+task scan-program-block
+  take col, like elision-collector
+  take body, like list, like statement
+
+  mark private
+
+  mark roam
+
+  walk body
+    take s
+    scan-program-stmt(col, s)
+
 # ---- function analysis ----
+task param-is-gradual-type
+  take given, like maybe, like type
+
+  like boolean
+
+  mark private
+
+  sift given
+    case some
+      link ptype
+      sift ptype
+        case unknown
+          back true
+        case dynamic
+          back true
+        miss back false
+    case none
+      back false
+
 task param-initial-interval
+  take col, like elision-collector
+  take fn-name, like text
+  take fn-is-local, like boolean
+  take param-index, like number
   take param, like function-param
 
   like interval
@@ -3647,21 +4226,43 @@ task param-initial-interval
 
   save iv, make unknown
 
-  fork test, is-unequal(param/width, '')
+  fork test, param-is-gradual-type(param/type)
     hold
-      save iv, width-interval(param/width)
-    miss
-      sift param/type
-        case some
-          link ptype
-          sift ptype
-            case number
-              fork test, is-unequal(width, '')
-                hold
-                  save iv, width-interval(width)
-            miss noop()
-        case none
-          noop()
+      back iv
+  fork test
+    or col/gradual-params/has('{fn-name}:{param-index}')
+      col/gradual-params/has('{fn-name}@{param/name}')
+    hold
+      back iv
+  sift param/fallback
+    case some
+      link fallback-expr
+      fork test, is-gradual-expr(fallback-expr)
+        hold
+          back iv
+    case none
+      noop()
+  save can-seed-width
+    and col/widths-enabled
+      and not(col/address-taken-functions/has(fn-name))
+        or(col/seam-enabled, fn-is-local)
+  fork test, can-seed-width
+    hold
+      fork test, is-unequal(param/width, '')
+        hold
+          save iv, width-interval(param/width)
+        miss
+          sift param/type
+            case some
+              link ptype
+              sift ptype
+                case number
+                  fork test, is-unequal(width, '')
+                    hold
+                      save iv, width-interval(width)
+                miss noop()
+            case none
+              noop()
   sift param/refine
     case some
       link ref
@@ -3689,18 +4290,20 @@ task analyze-function
       fork test, stub
         hold
           back
+      save fn-is-local, or(private, internal)
       save prev-unsafe, col/fn-unsafe-arith
       save col/fn-unsafe-arith, false
-      save fn-env, empty-env()
+      save fn-env, empty-env-with(col/user-functions)
       # seed top-level immutable constants, shadowed by parameters below
       walk col/top-consts/keys()
         take k
         save fn-env/intervals/{k}, col/top-consts/get(k)
       walk params
         take param
+        take param-index
         invalidate-var(fn-env, param/name)
         invalidate-list(fn-env, param/name)
-        save piv, param-initial-interval(param)
+        save piv, param-initial-interval(col, name, fn-is-local, param-index, param)
         set-interval
           bind(env, fn-env)
           bind(key, param/name)
@@ -3737,16 +4340,22 @@ task analyze-function
     miss noop()
 
 # ---- entry point ----
-task compute-elision-facts
+task compute-elision-facts-in-context
   take program, like list, like statement
+  take context-program, like list, like statement
 
   like elision-facts
 
   save col, new-collector()
 
+  # 0. pre-scan user function declarations, gradual-unknown call sites, and
+  # address-taken functions across both enclosing context and target module
+  scan-program-block(col, context-program)
+  scan-program-block(col, program)
+
   # 1. collect immutable top-level integer constants so functions may use them
   # safely
-  save const-env, empty-env()
+  save const-env, empty-env-with(col/user-functions)
   walk program
     take stmt
     sift stmt
@@ -3760,7 +4369,7 @@ task compute-elision-facts
                 save const-env/intervals/{name}, iv
       miss noop()
   # 2. walk top-level statements and every function declaration
-  save top-env, empty-env()
+  save top-env, empty-env-with(col/user-functions)
   walk-block
     bind(col, col)
     bind(env, top-env)
@@ -3804,18 +4413,9 @@ task compute-elision-facts
       bind elided-div-count, div-count
       bind proven-functions, col/proven-functions
 
-# Single-statement entry point for per-function backend emission: seeds all
-# previously seen top-level immutable constants alongside `target`.
-task compute-statement-elision-facts
-  take top-constants, like list, like statement
-  take target, like statement
+task compute-elision-facts
+  take program, like list, like statement
 
   like elision-facts
 
-  save statements, make list
-
-  walk top-constants
-    take constant-stmt
-    push(statements, constant-stmt)
-  push(statements, target)
-  back compute-elision-facts(statements)
+  back compute-elision-facts-in-context(program, make list)

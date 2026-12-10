@@ -49,6 +49,9 @@ load @term/base/list
   find list
   find get
 
+load @term/base/maybe
+  find maybe
+
 load @term/base/text
   find contains
   find split
@@ -58,6 +61,7 @@ load ../compile/node
   find native-kind
   find expression
   find statement-span
+  find exception-arm
 
 load ../compile/node-reach
   find reach-statements
@@ -362,6 +366,57 @@ task console-defined-names
 # (term/compiler decision 020: the
 # open-console of the Term CLI takes `mark`, which never names the `mark` verb its
 # entry finds)
+task own-names
+  take reached-statements, like list, like statement
+  take reached-expressions, like list, like expression
+
+  like hash
+    like text
+    like boolean
+
+  mark private
+
+  save own, make hash
+  walk reached-statements
+    take each
+    sift each
+      case function
+        walk each/params
+          take param
+          save own/{param/name}, true
+      case let
+        save own/{each/name}, true
+      case for-each
+        save own/{each/item}, true
+        fork test, is-unequal(each/index, '')
+          hold
+            save own/{each/index}, true
+      case match
+        walk each/cases
+          take arm
+          walk arm/binds
+            take bound
+            save own/{bound}, true
+      case guard
+        sift each/catch
+          case some
+            link caught
+            fork test, is-unequal(caught/name, '')
+              hold
+                save own/{caught/name}, true
+          case none
+            turn next
+      miss turn next
+  walk reached-expressions
+    take each
+    sift each
+      case closure
+        walk each/params
+          take param
+          save own/{param/name}, true
+      miss turn next
+  back own
+
 task console-mentions
   take one, like statement
 
@@ -449,102 +504,349 @@ task variant-field-table
       miss save nothing, 0
   back table
 
-# the names a statement binds inside itself: a task's parameters, its `save` locals,
-# a walk's item and index, a match
-# arm's links (and implicit case fields when no explicit links are given), a guard's
-# caught name and a closure's
-# parameters. Inside the statement each shadows a definition of the same name, so a
-# variable of one of these names
-# reads it and names no definition. (The gate's binding marks a module-level value
-# `local` too, so its `binding`
-# cannot tell them apart.)
-task own-names
-  take reached-statements, like list, like statement
-  take reached-expressions, like list, like expression
-
-  like hash
-    like text
-    like boolean
-
-  mark private
-
-  save empty, make hash
-  back own-names-with(reached-statements, reached-expressions, empty)
-
-task own-names-with
-  take reached-statements, like list, like statement
-  take reached-expressions, like list, like expression
-  take variant-fields
+form console-scope-collector
+  mark shared
+  link out, like list, like text
+  link variant-fields
     like hash
       like text
       like list, like text
 
+task copy-scope-names
+  take bound
+    like hash
+      like text
+      like boolean
+
   like hash
     like text
     like boolean
 
   mark private
 
-  save own, make hash
+  save next, make hash
+  walk bound/keys()
+    take key
+    save next/{key}, bound/get(key)
+  back next
 
-  walk reached-statements
-    take each
-    sift each
-      case function
-        walk each/params
-          take param
-          save own/{param/name}, true
+task record-console-variable
+  take variable-name, like text
+  take bound
+    like hash
+      like text
+      like boolean
+  take collector, like console-scope-collector
+
+  like void
+
+  mark private
+
+  fork test, bound/has(variable-name)
+    hold
+      back
+  push(collector/out, 'v:{variable-name}')
+  fork test, contains(variable-name, '/')
+    hold
+      save parts, split(variable-name, '/')
+      push(collector/out, 'v:{get(parts, 0)}')
+
+task collect-console-maybe-expr
+  take node, like maybe, like expression
+  take bound
+    like hash
+      like text
+      like boolean
+  take collector, like console-scope-collector
+
+  like void
+
+  mark private
+
+  sift node
+    case some
+      link inner
+      collect-console-expr(inner, bound, collector)
+    case none
+      back
+
+task collect-console-expr
+  take node, like expression
+  take bound
+    like hash
+      like text
+      like boolean
+  take collector, like console-scope-collector
+
+  like void
+
+  mark private
+
+  sift node
+    case variable
+      record-console-variable(name, bound, collector)
+    case binary
+      collect-console-expr(left, bound, collector)
+      collect-console-expr(right, bound, collector)
+    case unary
+      collect-console-expr(operand, bound, collector)
+    case call
+      collect-console-expr(callee, bound, collector)
+      walk args
+        take argument
+        collect-console-expr(argument, bound, collector)
+    case array
+      walk items
+        take item
+        collect-console-expr(item, bound, collector)
+    case map
+      walk entries
+        take entry
+        collect-console-expr(entry/key, bound, collector)
+        collect-console-expr(entry/value, bound, collector)
+    case record
+      walk fields
+        take field
+        collect-console-expr(field/value, bound, collector)
+      walk positional
+        take item
+        collect-console-expr(item, bound, collector)
+    case member
+      collect-console-expr(target, bound, collector)
+      collect-console-maybe-expr(index, bound, collector)
+    case await
+      collect-console-expr(expr, bound, collector)
+    case template
+      walk parts
+        take part
+        sift part
+          case value
+            link inner
+            collect-console-expr(inner, bound, collector)
+          case chunk
+            turn next
+    case conditional
+      walk branches
+        take branch
+        collect-console-expr(branch/cond, bound, collector)
+        collect-console-expr(branch/value, bound, collector)
+      collect-console-maybe-expr(otherwise, bound, collector)
+    case closure
+      save inner, copy-scope-names(bound)
+      walk params
+        take param
+        save inner/{param/name}, true
+      collect-console-block(body, inner, collector)
+    miss back
+
+task collect-console-block
+  take body, like list, like statement
+  take bound
+    like hash
+      like text
+      like boolean
+  take collector, like console-scope-collector
+
+  like void
+
+  mark private
+
+  save local, copy-scope-names(bound)
+  walk body
+    take one
+    # Evaluate `let` initializers in the outer scope BEFORE binding `let/name`,
+    # so `save helper, helper(1)` still records the top-level reference to `helper`.
+    collect-console-statement(one, local, collector)
+    sift one
       case let
-        save own/{each/name}, true
-      case for-each
-        save own/{each/item}, true
-        save index-name, each/index
-        save own/{index-name}, true
-      case match
-        walk each/cases
-          take arm
-          fork test, is-equal(arm/binds/length, 0)
+        link let-name
+        save local/{let-name}, true
+      case function
+        link function-name
+        save local/{function-name}, true
+      miss turn next
+
+task collect-console-statement
+  take one, like statement
+  take bound
+    like hash
+      like text
+      like boolean
+  take collector, like console-scope-collector
+
+  like void
+
+  mark private
+
+  sift one
+    case let
+      collect-console-expr(init, bound, collector)
+    case assign
+      collect-console-expr(target, bound, collector)
+      collect-console-expr(read(value), bound, collector)
+    case expression
+      collect-console-expr(expr, bound, collector)
+    case return
+      collect-console-maybe-expr(read(value), bound, collector)
+    case throw
+      collect-console-expr(read(value), bound, collector)
+    case hold
+      collect-console-expr(expr, bound, collector)
+    case if
+      walk branches
+        take branch
+        collect-console-expr(branch/cond, bound, collector)
+        collect-console-block(branch/body, bound, collector)
+      sift otherwise
+        case some
+          link rest
+          collect-console-block(rest, bound, collector)
+        case none
+          back
+    case while
+      collect-console-expr(cond, bound, collector)
+      walk
+        read must
+        take assertion
+        collect-console-expr(assertion, bound, collector)
+      collect-console-maybe-expr(down, bound, collector)
+      collect-console-block(body, bound, collector)
+    case for-each
+      collect-console-expr(iterable, bound, collector)
+      save inner, copy-scope-names(bound)
+      save inner/{item}, true
+      fork test, is-unequal(index, '')
+        hold
+          save inner/{index}, true
+      walk
+        read must
+        take assertion
+        collect-console-expr(assertion, inner, collector)
+      collect-console-block(body, inner, collector)
+    case guard
+      collect-console-block(body, bound, collector)
+      sift catch
+        case some
+          link handler
+          save inner, copy-scope-names(bound)
+          fork test, is-unequal(handler/name, '')
             hold
-              fork test, variant-fields/has(arm/label)
-                hold
-                  walk variant-fields/get(arm/label)
-                    take field-name
-                    save own/{field-name}, true
-            miss
-              walk arm/binds
-                take bound
-                save own/{bound}, true
-      case guard
-        sift each/catch
-          case some
-            link caught
-            save own/{caught/name}, true
-          case none
-            save nothing, 0
-      miss save nothing, 0
-  walk reached-expressions
-    take each
-    sift each
-      case closure
-        walk each/params
-          take param
-          save own/{param/name}, true
-      miss save nothing, 0
-  back own
+              save inner/{handler/name}, true
+          collect-console-block(handler/body, inner, collector)
+        case none
+          back
+    case match
+      collect-console-expr(subject, bound, collector)
+      save arms, make list
+      walk exception-arms
+        take caught
+        push(arms, caught)
+      walk cases
+        take arm
+        save inner, copy-scope-names(bound)
+        fork test, is-equal(arm/binds/length, 0)
+          hold
+            fork test, collector/variant-fields/has(arm/label)
+              hold
+                walk collector/variant-fields/get(arm/label)
+                  take field-name
+                  save inner/{field-name}, true
+          miss
+            walk arm/binds
+              take bound-name
+              save inner/{bound-name}, true
+        walk arms
+          take caught
+          fork test, is-equal(caught/label, arm/label)
+            hold
+              walk caught/shared
+                take shared-field
+                save inner/{shared-field}, true
+              walk caught/link
+                take link-field
+                save inner/{link-field}, true
+        collect-console-block(arm/body, inner, collector)
+      sift otherwise
+        case some
+          link rest
+          collect-console-block(rest, bound, collector)
+        case none
+          back
+    case function
+      save inner, copy-scope-names(bound)
+      walk params
+        take param
+        collect-console-maybe-expr(param/fallback, inner, collector)
+        save inner/{param/name}, true
+      walk
+        read have
+        take precondition
+        collect-console-expr(precondition, inner, collector)
+      walk
+        read must
+        take postcondition
+        collect-console-expr(postcondition, inner, collector)
+      collect-console-maybe-expr(down, inner, collector)
+      collect-console-block(body, inner, collector)
+    case record-type
+      walk fields
+        take field
+        collect-console-maybe-expr(field/fallback, bound, collector)
+      walk variants
+        take variant
+        walk variant/index-values
+          take index-value
+          collect-console-expr(index-value, bound, collector)
+      walk pins
+        take pin
+        collect-console-expr(pin/value, bound, collector)
+      sift extend
+        case some
+          link extension
+          walk extension/links
+            take field
+            collect-console-maybe-expr(field/fallback, bound, collector)
+          walk extension/pins
+            take pin
+            collect-console-expr(pin/value, bound, collector)
+        case none
+          back
+    case view
+      save inner, copy-scope-names(bound)
+      walk params
+        take param
+        save inner/{param/name}, true
+      save view-single, make list
+      push(view-single, one)
+      save skip, make list
+      push(skip, 'span')
+      save view-reached, reach-statements(view-single, skip)
+      walk view-reached/expressions
+        take each
+        sift each
+          case variable
+            record-console-variable(each/name, inner, collector)
+          miss turn next
+    case dock
+      save dock-single, make list
+      push(dock-single, one)
+      save skip, make list
+      push(skip, 'span')
+      save dock-reached, reach-statements(dock-single, skip)
+      walk dock-reached/expressions
+        take each
+        sift each
+          case variable
+            record-console-variable(each/name, bound, collector)
+          miss turn next
+    miss back
 
 # THE CONSOLE'S REFERENCES, split by what each can name. A name read as a value (a
-# variable, a call's task, a dock's
-# path) names a task, a dock, a bind or a module value; a name read as a type (a
-# `like`, a `make`, a match arm, an
-# instance's mask and target) names a form or one of its cases. A field's, a
-# parameter's or a local's name names
-# nothing. prune-to-reachable reads every name a statement holds as naming anything,
-# which over a whole console keeps
-# almost all of it: the console's `run` named a form's case `run`
-# (work/need/version-choice.tree), whose form named
-# the case `hold`, which named the verb `hold`, and so every verb's closure stayed
-# (item 0800, 1,663 binds with no rust
-# case kept). Each key is `v:<name>` or `t:<name>`
+# variable, a call's task, a dock's path) names a task, a dock, a bind or a module
+# value; a name read as a type (a `like`, a `make`, a match arm, an instance's mask
+# and target) names a form or one of its cases. Value variable references are
+# resolved with exact lexical scope-stack tracking so nested locals only shadow
+# inside their own lexical scope and never prune live top-level definitions.
 task console-references
   take one, like statement
 
@@ -569,24 +871,17 @@ task console-references-with
   save skip, make list
   push(skip, 'span')
   save reached, reach-statements(single, skip)
-  save own, own-names-with(reached/statements, reached/expressions, variant-fields)
   save out, make list
+  save collector
+    make console-scope-collector
+      bind out, out
+      bind variant-fields, variant-fields
+  save empty-scope, make hash
+  collect-console-statement(one, empty-scope, collector)
 
   walk reached/expressions
     take each
     sift each
-      case variable
-        # a parameter or a local names nothing: `note(note)` in a lean `make route`
-        # read the parameter `note`, which
-        # kept the verb `note` and the package manager behind it
-        fork test, own/has(each/name)
-          hold
-            turn next
-        push(out, 'v:{each/name}')
-        fork test, contains(each/name, '/')
-          hold
-            save parts, split(each/name, '/')
-            push(out, 'v:{get(parts, 0)}')
       case call
         # a method called on its receiver, `items/get(0)`, names the method by its
         # bare name. A field read names nothing

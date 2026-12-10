@@ -41,6 +41,7 @@ load @term/compiler/check/kernel-tamper
   find nonce-marker-line
   find slice-transcript-after-nonce
   find parse-check-signatures
+  find parse-axiom-lines
   find verify-signature-lock
   find run-lean-tamper-self-tests
   find run-certificate-mutation-audit
@@ -525,3 +526,73 @@ test 'live Lean 4 verifies clean nonce-fenced theorem with #check signature and 
       bind claims, make(list, 'keep_eq')
       bind limit, 60000
   want hold, is-equal(get(bad-run/claims, 0)/verdict, 'refused')
+
+# ---- 7. Seat 6 hardening: command-form attributes, warnings on axiom claims,
+#         multi-line #print axioms, and unwritable fenced file fail-closed ----
+test 'Seat 6: audit-lean-source bans command-form attributes, initialize, import, native_decide, infix, and Lean/IO calls'
+  save clean, clean-sample-lean()
+  want hold, not(audit-lean-source(join-lines(make(list, clean, 'attribute [implemented_by TermExport.keep] TermExport.keep')))/ok)
+  want hold, not(audit-lean-source(join-lines(make(list, clean, 'initialize TermExport.init : IO Unit := pure ()')))/ok)
+  want hold, not(audit-lean-source(join-lines(make(list, clean, 'import Lean')))/ok)
+  want hold, not(audit-lean-source(join-lines(make(list, clean, 'theorem TermExport.bad : 1 = 1 := by native_decide')))/ok)
+  want hold, not(audit-lean-source(join-lines(make(list, clean, 'def TermExport.meta : Lean.MetaM Unit := pure ()')))/ok)
+  want hold, not(audit-lean-source(join-lines(make(list, clean, 'def TermExport.io : IO.FS.Mode := IO.FS.Mode.read')))/ok)
+
+test 'Seat 6: warnings or diagnostics refuse axiom-bearing claims, parse-axiom-lines handles wrapped output, and write-path failure fails closed'
+  save clean, clean-sample-lean()
+  save claims, make(list, 'keep_eq')
+  save nonce, make-verification-nonce(clean, claims, 'seat6-test')
+
+  # 1. Multi-line wrapped #print axioms output is parsed intact
+  save wrapped-stdout
+    join-lines
+      make list
+        nonce-marker-line(nonce)
+        '\'TermExport.keep_eq\' depends on axioms: [propext,'
+        ' Classical.choice,'
+        ' Quot.sound]'
+  save parsed-wrapped, parse-axiom-lines(wrapped-stdout)
+  want hold, parsed-wrapped/claims/has('keep_eq')
+  want hold, is-equal(parsed-wrapped/claims/get('keep_eq')/length, 3)
+  want hold, is-equal(parsed-wrapped/duplicate-claims/length, 0)
+
+  # Clean run with multi-line canonical axioms gets verdict 'axioms'
+  save clean-axioms-run
+    read-run-verified
+      bind status, make some, 0
+      bind stdout, wrapped-stdout
+      bind stderr, ''
+      bind failed, ''
+      bind source, clean
+      bind claims, claims
+      bind nonce, nonce
+      bind allowed-axioms, make list
+  want hold, is-equal(get(clean-axioms-run/claims, 0)/verdict, 'axioms')
+  want hold, is-equal(get(clean-axioms-run/claims, 0)/axioms/length, 3)
+
+  # 2. Same axiom-bearing claim with ANY warning on stderr MUST be refused (never 'axioms')
+  save warned-axioms-run
+    read-run-verified
+      bind status, make some, 0
+      bind stdout, wrapped-stdout
+      bind stderr, 'hold.lean:8:9: warning: unused variable'
+      bind failed, ''
+      bind source, clean
+      bind claims, claims
+      bind nonce, nonce
+      bind allowed-axioms, make list
+  want hold, is-equal(get(warned-axioms-run/claims, 0)/verdict, 'refused')
+
+  # 3. Unwritable fenced file fails closed immediately without spawning Lean
+  save unwritable-run
+    run-lean-with-options
+      bind lean, 'lean'
+      bind file, '/nonexistent-term-seat6-dir/cannot-write/proof.lean'
+      bind source, clean
+      bind claims, claims
+      bind limit, 5000
+      bind allowed-axioms, make list
+      bind include-checks, false
+  want hold, is-equal(unwritable-run/claims/length, 1)
+  want hold, is-equal(get(unwritable-run/claims, 0)/verdict, 'refused')
+  want hold, contains(get(unwritable-run/claims, 0)/error, 'could not write nonce-fenced Lean file')

@@ -77,6 +77,10 @@ load ./hold-state
 
 load ./hold-facts
   find forget
+  find forget-compound-keys
+  find key-mentions-any
+  find key-mentions-name
+  find scaled-linear-safe
   find literal-length
   find drop-element-paths
   find alias-facts
@@ -101,6 +105,7 @@ load ./hold-reach
   find expression-parts
   find impure-in
   find impure-effect
+  find forget-mutable-globals
   find forget-writes
   find written-in-block
   find root-of
@@ -768,13 +773,12 @@ task keep-monotone
   save known, current
   save impure, impure-in(block-parts(body), walk)
 
-  # a `set` anywhere in the body may change what a list position holds
+  # an impure call may mutate globals or list elements
   fork test, impure
     hold
-      save known, drop-element-paths(known)
-  # any impure call at all may change a list that is not local to this task, unless
-  # every one changes no length or
-  # pushes onto a list this task made
+      save known, forget-mutable-globals(drop-element-paths(known), walk)
+  # any impure call at all may change state outside fresh unaliased locals, unless
+  # every one changes no length or pushes onto a fresh list this task made
   fork test, impure
     hold
       fork test, not(only-keeps-lengths(start, walk, true))
@@ -787,7 +791,7 @@ task keep-monotone
               take key
               fork test
                 and and(is-state-atom(key), starts-with(key, '@'))
-                  not(walk/local/has(key-root(key)))
+                  not(walk/fresh/has(key-root(key)))
                 hold
                   save keep, false
                   halt
@@ -824,6 +828,12 @@ task keep-monotone
                   save keep, false
                   halt
               turn next
+          # only `@length:` grows monotonically under pure pushes; `@poly:`/`@apply:`
+          # and other state atoms do not
+          fork test, not(starts-with(key, length-prefix()))
+            hold
+              save keep, false
+              halt
           fork test
             or or(is-below(pushes, 0), writes-through-member(body))
               is-minimum(q/linear/terms/get(key), 0.0)
@@ -834,6 +844,11 @@ task keep-monotone
           hold
             push(kept, q)
       save known, kept
+  save written-names-list, texts()
+
+  walk direction/keys()
+    take written-name
+    push(written-names-list, written-name)
   save out, facts()
 
   walk known
@@ -841,6 +856,10 @@ task keep-monotone
     save keep, true
     walk q/linear/terms/keys()
       take key
+      fork test, and(starts-with(key, '@'), key-mentions-any(key, written-names-list))
+        hold
+          save keep, false
+          halt
       save root, key-root(key)
       fork test, not(direction/has(root))
         hold
@@ -956,8 +975,18 @@ task shift-facts
                   back make none
               save delta, scale-linear(v, -1.0)
             miss back make none
+          # if delta still mentions `name` through a compound or state key (`@poly:`,
+          # `@apply:`, `@field:`, `@length:`, `@text:`), it is not a linear shift
+          walk delta/terms/keys()
+            take delta-key
+            fork test, key-mentions-name(delta-key, name)
+              hold
+                back make none
+          # project out any compound or state atoms mentioning `name` before shifting
+          # linear facts over plain `name`
+          save cleaned, forget-compound-keys(current, name)
           save out, facts()
-          walk current
+          walk cleaned
             take q
             save a, 0.0
             fork test, q/linear/terms/has(name)
@@ -967,12 +996,17 @@ task shift-facts
               hold
                 push(out, q)
               miss
-                save moved
-                  make inequality
-                    bind linear
-                      add-linear(q/linear, scale-linear(delta, multiply(-1.0, a)))
-                    bind strict, q/strict
-                push(out, moved)
+                save factor, multiply(-1.0, a)
+                fork test
+                  and scaled-linear-safe(q/linear, 1.0)
+                    scaled-linear-safe(delta, factor)
+                  hold
+                    save moved
+                      make inequality
+                        bind linear
+                          add-linear(q/linear, scale-linear(delta, factor))
+                        bind strict, q/strict
+                    push(out, moved)
           back make some, out
         case none
           back make none
@@ -1009,7 +1043,7 @@ task mentions-root
 
   walk q/linear/terms/keys()
     take key
-    fork test, is-equal(key-root(key), name)
+    fork test, key-mentions-name(key, name)
       hold
         back true
   back false
@@ -1063,7 +1097,7 @@ task defining-equalities
           link v
           walk v/terms/keys()
             take key
-            fork test, is-equal(key-root(key), name)
+            fork test, key-mentions-name(key, name)
               hold
                 back facts()
           save out, facts()
@@ -1529,19 +1563,30 @@ task step-one-statement
           sift to-linear(state, calls, value, side)
             case some
               link v
-              save now, atom-linear(root)
-              save new-val, rename-linear-for-step(v, root, old)
-              save gathered, facts()
-              walk path
-                take q
-                push(gathered, rename-ineq-for-step(q, root, old))
-              walk side
-                take q
-                push(gathered, rename-ineq-for-step(q, root, old))
-              push(gathered, at-most(now, new-val))
-              push(gathered, at-least(now, new-val))
-              save cur, forget(gathered, one-text-list(old))
-              save done, true
+              save compound-in-value, false
+              walk v/terms/keys()
+                take value-key
+                fork test, and(is-unequal(value-key, root), key-mentions-name(value-key, root))
+                  hold
+                    save compound-in-value, true
+                    halt
+              fork test, not(compound-in-value)
+                hold
+                  save now, atom-linear(root)
+                  save new-val, rename-linear-for-step(v, root, old)
+                  save clean-path, forget-compound-keys(path, root)
+                  save clean-side, forget-compound-keys(side, root)
+                  save gathered, facts()
+                  walk clean-path
+                    take q
+                    push(gathered, rename-ineq-for-step(q, root, old))
+                  walk clean-side
+                    take q
+                    push(gathered, rename-ineq-for-step(q, root, old))
+                  push(gathered, at-most(now, new-val))
+                  push(gathered, at-least(now, new-val))
+                  save cur, forget(gathered, one-text-list(old))
+                  save done, true
             case none
               save done, false
       fork test, not(done)
@@ -1645,8 +1690,8 @@ task step-one-statement
           bind ok, true
           bind active, all-active
           bind escaped, all-escaped
-    miss
-      # conservative sound over-approximation for nested loops / match / expression / guard
+    case expression
+      # an expression statement cannot break or continue out of this loop
       save cur, forget(path, written-names(statement-parts(stmt)))
       fork test, impure-in(statement-parts(stmt), walk)
         hold
@@ -1659,6 +1704,30 @@ task step-one-statement
         make loop-step-paths
           bind ok, true
           bind active, out-a
+          bind escaped, empty-e
+    case debug
+      save out-a, empty-path-list()
+      push(out-a, path)
+      back
+        make loop-step-paths
+          bind ok, true
+          bind active, out-a
+          bind escaped, empty-e
+    case probe
+      save out-a, empty-path-list()
+      push(out-a, path)
+      back
+        make loop-step-paths
+          bind ok, true
+          bind active, out-a
+          bind escaped, empty-e
+    miss
+      # fail closed on unhandled control flow (`match`, `guard`, nested loops, etc.)
+      # so early escapes (`break`/`continue`) cannot be dropped during invariant certification
+      back
+        make loop-step-paths
+          bind ok, false
+          bind active, empty-a
           bind escaped, empty-e
 
 # sound symbolic transition over a loop body, returning all reachable end-of-turn
@@ -1804,6 +1873,17 @@ task certify-loop-invariant
   # 2. CONSECUTION: `base && inv && cond && step(body) => inv'` on EVERY reachable path
   save side, facts()
   save start-known, both-facts(base-facts, inv)
+  fork test, impure-in(expression-parts(cond), walk)
+    hold
+      save cond-start, handles()
+      push(cond-start, expression-handle-of(cond))
+      save start-known
+        impure-effect state
+          start-known
+          cond-start
+          expression-parts(cond)
+          walk
+          state/list-pushes
   save cond-facts, loop-cond-facts(state, calls, cond, false, side, walk, start-known)
   save turn-start, both-facts(both-facts(start-known, side), cond-facts)
   save stepped, step-loop-body(state, calls, body, turn-start, walk, 6)
@@ -1856,6 +1936,17 @@ task certify-loop-invariant
       save exit-facts, both-facts(base-facts, inv)
       fork test, not(exits-early(body))
         hold
+          fork test, impure-in(expression-parts(cond), walk)
+            hold
+              save exit-cond-start, handles()
+              push(exit-cond-start, expression-handle-of(cond))
+              save exit-facts
+                impure-effect state
+                  exit-facts
+                  exit-cond-start
+                  expression-parts(cond)
+                  walk
+                  state/list-pushes
           save ended, loop-cond-facts(state, calls, cond, true, facts(), walk, exit-facts)
           save exit-facts, both-facts(exit-facts, ended)
       save post-ok, goal-verdict-proven(goal-provable(state, calls, post-expr, exit-facts))

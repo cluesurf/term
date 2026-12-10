@@ -64,9 +64,11 @@ load ./certificate
   find verify-disequality-certificate
   find mono-factor
   find ring-monomial
+  find ring-hypothesis
   find ring-ideal-step
   find ring-certificate
   find verify-ring-certificate
+  find verify-ring-certificate-with
   find sturm-step
   find sturm-reduction
   find sturm-certificate
@@ -499,7 +501,7 @@ task is-banned-lean-keyword
 
   mark private
 
-  back
+  fork test
     or is-equal(word, 'sorry')
       or
         is-equal(word, 'sorryAx')
@@ -522,6 +524,46 @@ task is-banned-lean-keyword
                         or
                           is-equal(word, 'syntax')
                           or(is-equal(word, 'opaque'), is-equal(word, 'partial'))
+    hold
+      back true
+  back
+    or is-equal(word, 'attribute')
+      or
+        is-equal(word, 'implemented_by')
+        or
+          is-equal(word, 'csimp')
+          or
+            is-equal(word, 'extern')
+            or
+              is-equal(word, 'import')
+              or
+                is-equal(word, 'initialize')
+                or
+                  is-equal(word, 'builtin_initialize')
+                  or
+                    is-equal(word, 'native_decide')
+                    or
+                      is-equal(word, 'declare_syntax_cat')
+                      or
+                        is-equal(word, 'infix')
+                        or
+                          is-equal(word, 'infixl')
+                          or
+                            is-equal(word, 'infixr')
+                            or(is-equal(word, 'prefix'), is-equal(word, 'postfix'))
+
+task is-banned-meta-or-io-word
+  take word, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or starts-with(word, 'Lean.')
+      or
+        starts-with(word, 'IO.')
+        or(is-equal(word, 'Lean'), is-equal(word, 'IO'))
 
 task is-stdout-spoof-word
   take word, like text
@@ -684,7 +726,7 @@ task audit-lean-source-with
                       save scan-index, add(scan-index, 1)
           save index, add(index, 1)
           turn next
-      # 4. Word tokens: banned keywords, axiom, stdout spoofing, and set_option
+      # 4. Word tokens: banned keywords, meta/IO primitives, axiom, stdout spoofing, and set_option
       fork test, is-equal(token/kind, 'word')
         hold
           save word, token/value
@@ -694,6 +736,9 @@ task audit-lean-source-with
           fork test, is-stdout-spoof-word(word)
             hold
               push(findings, make-finding('stdout-spoof', token/line, 'banned Lean stdout output primitive: {word}'))
+          fork test, and(not(is-stdout-spoof-word(word)), is-banned-meta-or-io-word(word))
+            hold
+              push(findings, make-finding('banned-meta-io', token/line, 'banned Lean meta or IO reference: {word}'))
           fork test, is-equal(word, 'axiom')
             hold
               save name-index, next-non-newline-index(tokens, add(index, 1))
@@ -1135,8 +1180,9 @@ task parse-check-signatures
       signatures/set(current-name, normalize-whitespace(current-signature))
   back signatures
 
-# Parses `#print axioms` lines strictly, preserving raw axiom names (never stripping TermExport. off axioms)
-# and flagging duplicate `#print axioms` lines for the same claim so stdout overwrite spoofs fail.
+# Parses `#print axioms` lines strictly (including multi-line wrapped axiom lists),
+# preserving raw axiom names (never stripping TermExport. off axioms) and flagging
+# duplicate `#print axioms` entries for the same claim so stdout overwrite spoofs fail.
 task parse-axiom-lines
   take transcript, like text
 
@@ -1145,46 +1191,96 @@ task parse-axiom-lines
   save claims, make hash
   save duplicates, make list
   save lines, split-source-lines(transcript)
+  save line-count, lines/length
+  save line-index, 0
+  save none-marker, '\' does not depend on any axioms'
+  save some-marker, '\' depends on axioms: ['
+  save depends-marker, '\' depends on axioms:'
 
-  walk lines
-    take raw-line
-    save trimmed, trim(raw-line)
-    fork test, not(starts-with(trimmed, '\'TermExport.'))
-      hold
-        turn next
-    save none-marker, '\' does not depend on any axioms'
-    save some-marker, '\' depends on axioms: ['
-    save none-at, index-of(trimmed, none-marker)
-    fork test, is-above(none-at, 1)
-      hold
-        save claim-name, strip-term-export-prefix(substring(trimmed, 1, none-at))
-        fork test, claims/has(claim-name)
-          hold
-            push(duplicates, claim-name)
-          miss
-            claims/set(claim-name, make list)
-        turn next
-    save some-at, index-of(trimmed, some-marker)
-    fork test, is-above(some-at, 1)
-      hold
-        save claim-name, strip-term-export-prefix(substring(trimmed, 1, some-at))
-        save list-start, add(some-at, some-marker/length)
-        save close-at, index-of(trimmed, ']', list-start)
-        fork test, is-minimum(close-at, list-start)
-          hold
-            save raw-list, substring(trimmed, list-start, close-at)
-            save parsed-axioms, make list
-            walk split(raw-list, ',')
-              take item
-              save cleaned, trim(item)
-              fork test, is-unequal(cleaned, '')
+  walk test
+    hook test, is-below(line-index, line-count)
+    hook hold
+      save raw-line, get(lines, line-index)
+      save trimmed, trim(raw-line)
+      fork test, not(starts-with(trimmed, '\'TermExport.'))
+        hold
+          save line-index, add(line-index, 1)
+          turn next
+      save none-at, index-of(trimmed, none-marker)
+      fork test, is-above(none-at, 1)
+        hold
+          save claim-name, strip-term-export-prefix(substring(trimmed, 1, none-at))
+          fork test, claims/has(claim-name)
+            hold
+              push(duplicates, claim-name)
+            miss
+              claims/set(claim-name, make list)
+          save line-index, add(line-index, 1)
+          turn next
+      save some-at, index-of(trimmed, some-marker)
+      save claim-name, ''
+      save chunk, ''
+      save scan-index, line-index
+      save has-list-start, false
+      fork test, is-above(some-at, 1)
+        hold
+          save claim-name, strip-term-export-prefix(substring(trimmed, 1, some-at))
+          save list-start, add(some-at, some-marker/length)
+          save chunk, substring(trimmed, list-start, trimmed/length)
+          save has-list-start, true
+        miss
+          save depends-at, index-of(trimmed, depends-marker)
+          fork test, and(is-above(depends-at, 1), is-below(add(line-index, 1), line-count))
+            hold
+              save next-trimmed, trim(get(lines, add(line-index, 1)))
+              fork test, starts-with(next-trimmed, '[')
                 hold
-                  push(parsed-axioms, cleaned)
-            fork test, claims/has(claim-name)
-              hold
-                push(duplicates, claim-name)
-              miss
-                claims/set(claim-name, parsed-axioms)
+                  save claim-name, strip-term-export-prefix(substring(trimmed, 1, depends-at))
+                  save chunk, substring(next-trimmed, 1, next-trimmed/length)
+                  save scan-index, add(line-index, 1)
+                  save has-list-start, true
+      fork test, has-list-start
+        hold
+          save accumulated, make list
+          save closed, false
+          save end-index, scan-index
+          walk test
+            hook test, and(is-below(end-index, line-count), not(closed))
+            hook hold
+              save piece, chunk
+              fork test, is-above(end-index, scan-index)
+                hold
+                  save piece, trim(get(lines, end-index))
+              save close-at, index-of(piece, ']')
+              fork test, is-minimum(close-at, 0)
+                hold
+                  push(accumulated, substring(piece, 0, close-at))
+                  save closed, true
+                miss
+                  push(accumulated, piece)
+                  save end-index, add(end-index, 1)
+          fork test, closed
+            hold
+              save raw-list, join(accumulated, ' ')
+              save parsed-axioms, make list
+              walk split(raw-list, ',')
+                take item
+                save cleaned, trim(item)
+                fork test, is-unequal(cleaned, '')
+                  hold
+                    push(parsed-axioms, cleaned)
+              fork test, claims/has(claim-name)
+                hold
+                  push(duplicates, claim-name)
+                  save existing, claims/get(claim-name)
+                  walk parsed-axioms
+                    take extra-axiom
+                    push(existing, extra-axiom)
+                miss
+                  claims/set(claim-name, parsed-axioms)
+              save line-index, add(end-index, 1)
+              turn next
+      save line-index, add(line-index, 1)
   back
     make axiom-parse-result
       bind claims, claims
@@ -1429,6 +1525,16 @@ task run-lean-tamper-self-tests
   push(source-attacks, 'io-println-spoof|def TermExport.spoof : IO Unit := IO.println "\'TermExport.identity_eq\' does not depend on any axioms"')
   push(source-attacks, 'nested-comment-smuggle|/- outer /- inner -/ -/ theorem TermExport.bad : False := by sorry')
   push(source-attacks, 'unclosed-comment|/- unclosed comment trying to swallow check')
+  push(source-attacks, 'command-attribute-implemented-by|attribute [implemented_by TermExport.identity] TermExport.identity')
+  push(source-attacks, 'command-attribute-csimp|attribute [csimp] TermExport.identity_eq')
+  push(source-attacks, 'initialize|initialize TermExport.init : IO Unit := pure ()')
+  push(source-attacks, 'builtin-initialize|builtin_initialize TermExport.binit : IO Unit := pure ()')
+  push(source-attacks, 'import|import Lean')
+  push(source-attacks, 'native-decide|theorem TermExport.bad : 1 = 1 := by native_decide')
+  push(source-attacks, 'declare-syntax-cat|declare_syntax_cat evil')
+  push(source-attacks, 'infix|infix:50 " +++ " => Nat.add')
+  push(source-attacks, 'lean-meta-call|def TermExport.meta : Lean.MetaM Unit := pure ()')
+  push(source-attacks, 'io-call|def TermExport.io : IO.FS.Mode := IO.FS.Mode.read')
 
   walk source-attacks
     take attack-spec
@@ -2342,9 +2448,15 @@ task audit-ring-mutations
       bind rhs-expanded, make list
       bind scale, big-from-number(1)
       bind ideal-steps, make(list, valid-ideal-step)
-  fork test, not(verify-ring-certificate(valid-ideal-ring))
+  save trusted-ideal-hyps
+    make list
+      make ring-hypothesis
+        bind lhs, expr-x
+        bind rhs, expr-y
+  fork test, not(verify-ring-certificate-with(valid-ideal-ring, trusted-ideal-hyps))
     hold
       save tracker/positive-controls-ok, false
+  record-mutation-check(tracker, 'ring-ideal', 'ideal-without-trusted-hypotheses', verify-ring-certificate(valid-ideal-ring))
 
   # 1. Scale mutations (6 mutations)
   save bad-scales, make list
@@ -2355,8 +2467,8 @@ task audit-ring-mutations
   walk bad-scales
     take bad-scale
     record-mutation-check(tracker, 'ring-ideal', 'direct-scale-{bad-scale}', verify-ring-certificate(make(ring-certificate, bind(lhs, lhs-sq), bind(rhs, rhs-sq), bind(lhs-expanded, valid-expanded), bind(rhs-expanded, valid-expanded), bind(scale, big-from-number(bad-scale)), bind(ideal-steps, make list))))
-  record-mutation-check(tracker, 'ring-ideal', 'ideal-scale-0', verify-ring-certificate(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(0)), bind(ideal-steps, make(list, valid-ideal-step)))))
-  record-mutation-check(tracker, 'ring-ideal', 'ideal-scale-2-mismatched', verify-ring-certificate(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(2)), bind(ideal-steps, make(list, valid-ideal-step)))))
+  record-mutation-check(tracker, 'ring-ideal', 'ideal-scale-0', verify-ring-certificate-with(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(0)), bind(ideal-steps, make(list, valid-ideal-step))), trusted-ideal-hyps))
+  record-mutation-check(tracker, 'ring-ideal', 'ideal-scale-2-mismatched', verify-ring-certificate-with(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(2)), bind(ideal-steps, make(list, valid-ideal-step))), trusted-ideal-hyps))
 
   # 2. Expanded monomial coefficient perturbations on lhs-expanded and rhs-expanded (14 mutations)
   save coeff-deltas, make list
@@ -2430,12 +2542,12 @@ task audit-ring-mutations
   record-mutation-check(tracker, 'ring-ideal', 'mismatched-goal-lhs-sign', verify-ring-certificate(make(ring-certificate, bind(lhs, bad-lhs-ast), bind(rhs, rhs-sq), bind(lhs-expanded, valid-expanded), bind(rhs-expanded, valid-expanded), bind(scale, big-from-number(1)), bind(ideal-steps, make list))))
 
   # 4. Ideal-step cofactor & hypothesis mutations (22 mutations)
-  record-mutation-check(tracker, 'ring-ideal', 'ideal-dropped-step', verify-ring-certificate(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(1)), bind(ideal-steps, make list))))
-  record-mutation-check(tracker, 'ring-ideal', 'ideal-duplicated-step', verify-ring-certificate(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(1)), bind(ideal-steps, make(list, valid-ideal-step, valid-ideal-step)))))
-  record-mutation-check(tracker, 'ring-ideal', 'ideal-swapped-hyp-lhs-rhs', verify-ring-certificate(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(1)), bind(ideal-steps, make(list, make(ring-ideal-step, bind(lhs, expr-y), bind(rhs, expr-x), bind(cofactor, valid-cofactor)))))))
-  record-mutation-check(tracker, 'ring-ideal', 'ideal-wrong-hyp-var-z', verify-ring-certificate(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(1)), bind(ideal-steps, make(list, make(ring-ideal-step, bind(lhs, expr-x), bind(rhs, expr-z), bind(cofactor, valid-cofactor)))))))
-  record-mutation-check(tracker, 'ring-ideal', 'ideal-wrong-hyp-const', verify-ring-certificate(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(1)), bind(ideal-steps, make(list, make(ring-ideal-step, bind(lhs, expr-x), bind(rhs, expr-one), bind(cofactor, valid-cofactor)))))))
-  record-mutation-check(tracker, 'ring-ideal', 'ideal-empty-cofactor', verify-ring-certificate(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(1)), bind(ideal-steps, make(list, make(ring-ideal-step, bind(lhs, expr-x), bind(rhs, expr-y), bind(cofactor, make list)))))))
+  record-mutation-check(tracker, 'ring-ideal', 'ideal-dropped-step', verify-ring-certificate-with(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(1)), bind(ideal-steps, make list)), trusted-ideal-hyps))
+  record-mutation-check(tracker, 'ring-ideal', 'ideal-duplicated-step', verify-ring-certificate-with(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(1)), bind(ideal-steps, make(list, valid-ideal-step, valid-ideal-step))), trusted-ideal-hyps))
+  record-mutation-check(tracker, 'ring-ideal', 'ideal-swapped-hyp-lhs-rhs', verify-ring-certificate-with(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(1)), bind(ideal-steps, make(list, make(ring-ideal-step, bind(lhs, expr-y), bind(rhs, expr-x), bind(cofactor, valid-cofactor))))), trusted-ideal-hyps))
+  record-mutation-check(tracker, 'ring-ideal', 'ideal-wrong-hyp-var-z', verify-ring-certificate-with(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(1)), bind(ideal-steps, make(list, make(ring-ideal-step, bind(lhs, expr-x), bind(rhs, expr-z), bind(cofactor, valid-cofactor))))), trusted-ideal-hyps))
+  record-mutation-check(tracker, 'ring-ideal', 'ideal-wrong-hyp-const', verify-ring-certificate-with(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(1)), bind(ideal-steps, make(list, make(ring-ideal-step, bind(lhs, expr-x), bind(rhs, expr-one), bind(cofactor, valid-cofactor))))), trusted-ideal-hyps))
+  record-mutation-check(tracker, 'ring-ideal', 'ideal-empty-cofactor', verify-ring-certificate-with(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(1)), bind(ideal-steps, make(list, make(ring-ideal-step, bind(lhs, expr-x), bind(rhs, expr-y), bind(cofactor, make list))))), trusted-ideal-hyps))
 
   save cofactor-coeffs, make list
   push(cofactor-coeffs, -2)
@@ -2451,11 +2563,11 @@ task audit-ring-mutations
     save cof-first, make list
     push(cof-first, make-ring-monomial-term(bad-c, make(list, make-variable-factor('x', 1))))
     push(cof-first, make-ring-monomial-term(1, make(list, make-variable-factor('y', 1))))
-    record-mutation-check(tracker, 'ring-ideal', 'ideal-cofactor-x-{bad-c}', verify-ring-certificate(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(1)), bind(ideal-steps, make(list, make(ring-ideal-step, bind(lhs, expr-x), bind(rhs, expr-y), bind(cofactor, cof-first)))))))
+    record-mutation-check(tracker, 'ring-ideal', 'ideal-cofactor-x-{bad-c}', verify-ring-certificate-with(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(1)), bind(ideal-steps, make(list, make(ring-ideal-step, bind(lhs, expr-x), bind(rhs, expr-y), bind(cofactor, cof-first))))), trusted-ideal-hyps))
     save cof-second, make list
     push(cof-second, make-ring-monomial-term(1, make(list, make-variable-factor('x', 1))))
     push(cof-second, make-ring-monomial-term(bad-c, make(list, make-variable-factor('y', 1))))
-    record-mutation-check(tracker, 'ring-ideal', 'ideal-cofactor-y-{bad-c}', verify-ring-certificate(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(1)), bind(ideal-steps, make(list, make(ring-ideal-step, bind(lhs, expr-x), bind(rhs, expr-y), bind(cofactor, cof-second)))))))
+    record-mutation-check(tracker, 'ring-ideal', 'ideal-cofactor-y-{bad-c}', verify-ring-certificate-with(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(1)), bind(ideal-steps, make(list, make(ring-ideal-step, bind(lhs, expr-x), bind(rhs, expr-y), bind(cofactor, cof-second))))), trusted-ideal-hyps))
 
 # Family 4: Sum-of-Squares / Gram matrix mutations (46 mutations)
 task audit-sos-gram-mutations

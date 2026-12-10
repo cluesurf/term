@@ -47,6 +47,7 @@ load @term/base/text
   find split
   find index-of
   find char-count
+  find char-code-at
 
 load ../parser/diagnostic
   find diagnostic
@@ -62,6 +63,7 @@ load ../parser/tree
   find node
   find root-node
   find parse
+  find parse-result
   find render-head
 
 load ../compile/node
@@ -85,6 +87,19 @@ load ../compile/minting
 
 load ../compile/templates
   find span-of-whole
+  find tree-template
+  find template-problem
+  find collect-templates
+  find collect-enumerations
+  find expand-templates-bounded
+
+load ../package-paths
+  find dirname-of
+  find join-two
+  find normalize-path
+  find strip-term-ext
+  find is-safe-package-segment
+  find is-safe-package-rest
 
 load ./code-cap
   find code-caps
@@ -94,6 +109,8 @@ load ./code-cap
   find check-file-count-cap
   find check-macro-cap
   find count-fuses
+  find expanded-node-limit
+  find check-cst-caps
   find check-code-caps
 
 # ---- public forms ----
@@ -109,6 +126,14 @@ form sandbox-policy
       like list, like text
   link host-catalog, like list, like text
   link caps, like code-caps
+  link policy-errors, like list, like sandbox-finding
+    need false
+
+# Structured result from parsing a declarative sandbox.term policy document.
+form sandbox-policy-parse
+  link ok, like boolean
+  link policy, like sandbox-policy
+  link findings, like list, like sandbox-finding
 
 # One source unit submitted to the sandbox gate.
 form sandbox-unit
@@ -172,6 +197,9 @@ form unit-analysis
       like imported-binding
   link task-names, like list, like text
   link local-names, like list, like text
+  link exported-names, like list, like text
+  link bear-all-units, like list, like text
+  link bear-external-sinks, like list, like direct-sink
   link module-sinks, like list, like direct-sink
   link module-deps, like list, like text
   link edges
@@ -186,6 +214,11 @@ form unit-analysis
     like hash
       like text
       like number
+
+form parsed-unit-entry
+  link byte-failed, like boolean
+  link raw-cap-failed, like boolean
+  link parsed, like parse-result
 
 form finding-bag
   mark shared
@@ -368,6 +401,28 @@ task cap-finding-to-sandbox
       bind at, finding/span
       bind hint, finding/hint
 
+task copy-policy-errors
+  take items, like list, like sandbox-finding
+
+  like list, like sandbox-finding
+
+  mark private
+
+  save out, like list, like sandbox-finding
+    make list
+  walk items
+    take one
+    out/push(one)
+  back out
+
+# Return any parse/validation findings attached to `policy`.
+task policy-findings
+  take policy, like sandbox-policy
+
+  like list, like sandbox-finding
+
+  back copy-policy-errors(policy/policy-errors)
+
 # ---- policy construction and parsing ----
 # Build the default policy for one named profile (`pure`, `script`, `plugin`,
 # `local`).
@@ -393,6 +448,8 @@ task make-sandbox-policy
       like list, like text
     make hash
   save catalog, make list
+  save empty-errors, like list, like sandbox-finding
+    make list
 
   back
     make sandbox-policy
@@ -402,6 +459,7 @@ task make-sandbox-policy
       bind deck-grants, grants
       bind host-catalog, catalog
       bind caps, make-code-caps()
+      bind policy-errors, empty-errors
 
 task copy-deck-grants
   take grants
@@ -451,6 +509,7 @@ task policy-with-allow
       bind deck-grants, copy-deck-grants(policy/deck-grants)
       bind host-catalog, copy-texts(policy/host-catalog)
       bind caps, policy/caps
+      bind policy-errors, copy-policy-errors(policy/policy-errors)
 
 # Return a copy of `policy` with an explicit grant list for one dependency `deck`.
 task policy-with-deck-grant
@@ -478,6 +537,7 @@ task policy-with-deck-grant
       bind deck-grants, next-grants
       bind host-catalog, copy-texts(policy/host-catalog)
       bind caps, policy/caps
+      bind policy-errors, copy-policy-errors(policy/policy-errors)
 
 # Return a copy of `policy` with extra host catalog task names for `plugin` mode.
 task policy-with-host-catalog
@@ -499,6 +559,7 @@ task policy-with-host-catalog
       bind deck-grants, copy-deck-grants(policy/deck-grants)
       bind host-catalog, catalog
       bind caps, policy/caps
+      bind policy-errors, copy-policy-errors(policy/policy-errors)
 
 # Return a copy of `policy` with an additional trusted deck allowed to use `dock
 # load`.
@@ -519,6 +580,7 @@ task policy-with-trusted-deck
       bind deck-grants, copy-deck-grants(policy/deck-grants)
       bind host-catalog, copy-texts(policy/host-catalog)
       bind caps, policy/caps
+      bind policy-errors, copy-policy-errors(policy/policy-errors)
 
 # Return a copy of `policy` with custom `code-caps`.
 task policy-with-caps
@@ -535,6 +597,25 @@ task policy-with-caps
       bind deck-grants, copy-deck-grants(policy/deck-grants)
       bind host-catalog, copy-texts(policy/host-catalog)
       bind caps, caps
+      bind policy-errors, copy-policy-errors(policy/policy-errors)
+
+task policy-with-errors
+  take policy, like sandbox-policy
+  take errors, like list, like sandbox-finding
+
+  like sandbox-policy
+
+  mark private
+
+  back
+    make sandbox-policy
+      bind profile, policy/profile
+      bind allow, copy-texts(policy/allow)
+      bind trusted-decks, copy-texts(policy/trusted-decks)
+      bind deck-grants, copy-deck-grants(policy/deck-grants)
+      bind host-catalog, copy-texts(policy/host-catalog)
+      bind caps, policy/caps
+      bind policy-errors, copy-policy-errors(errors)
 
 # ---- CST helpers for parsing sandbox.tree ----
 task cst-head-name
@@ -663,9 +744,76 @@ task apply-limit-line
       bind file-count, next-files
       bind macro-expansions, next-macros
 
+task is-valid-sandbox-profile
+  take value, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or is-equal(value, 'pure')
+      or(is-equal(value, 'script'), or(is-equal(value, 'plugin'), is-equal(value, 'local')))
+
+task is-known-limit-key
+  take key, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or is-equal(key, 'source-bytes')
+      or(is-equal(key, 'node'), or(is-equal(key, 'deep'), or(is-equal(key, 'type-deep'), or(is-equal(key, 'file-count'), is-equal(key, 'macro-expansions')))))
+
+task is-known-capability-token
+  take token, like text
+
+  like boolean
+
+  mark private
+
+  save base, token
+  save colon, index-of(token, ':')
+
+  fork test, is-minimum(colon, 0)
+    hold
+      save scope, substring(token, add(colon, 1), char-count(token))
+      fork test, is-equal(scope, '')
+        hold
+          back false
+      save base, substring(token, 0, colon)
+  back
+    or is-equal(base, 'pure')
+      or(is-equal(base, 'stdio'), or(is-equal(base, 'file/read'), or(is-equal(base, 'file/write'), or(is-equal(base, 'net/http'), or(is-equal(base, 'net/tcp'), or(is-equal(base, 'host/env'), or(is-equal(base, 'host/process'), or(is-equal(base, 'host/native'), or(is-equal(base, 'time/clock'), or(is-equal(base, 'math/random'), is-equal(base, 'view/dom')))))))))))
+
+task push-policy-error
+  take bag, like finding-bag
+  take message, like text
+  take at, like span
+  take hint, like text
+
+  like void
+
+  mark private
+
+  save empty-chain, make list
+  save item
+    call make-finding
+      bind code, 'sandbox/policy'
+      bind message, message
+      bind file, 'sandbox.term'
+      bind deck, 'root'
+      bind capability, 'policy'
+      bind chain, empty-chain
+      bind at, at
+      bind hint, hint
+  bag/items/push(item)
+
 task apply-policy-clause
   take policy, like sandbox-policy
   take clause, like node
+  take bag, like finding-bag
 
   like sandbox-policy
 
@@ -674,98 +822,192 @@ task apply-policy-clause
   sift clause
     case group
       save head, cst-head-name(clause)
+      save clause-span, span-of-whole(clause)
       fork test, is-equal(head, 'limit')
         hold
-          fork test, is-above(nodes/length, 2)
+          fork test, is-below(nodes/length, 3)
             hold
-              save key, cst-text-value(get(nodes, 1))
-              sift cst-number-value(get(nodes, 2))
-                case some
-                  link num
-                  save updated-caps
-                    call apply-limit-line
-                      bind caps, policy/caps
-                      bind key, key
-                      bind limit-value, num
-                  back policy-with-caps(policy, updated-caps)
-                case none
+              push-policy-error bag
+                '`limit` directive requires a limit name and non-negative integer value'
+                clause-span
+                'write `limit <source-bytes|node|deep|type-deep|file-count|macro-expansions>, <number>`'
+              back policy
+          save key, cst-text-value(get(nodes, 1))
+          fork test, not(is-known-limit-key(key))
+            hold
+              push-policy-error bag
+                'unrecognized sandbox policy limit "{key}"'
+                clause-span
+                'use one of source-bytes, node, deep, type-deep, file-count, or macro-expansions'
+              back policy
+          sift cst-number-value(get(nodes, 2))
+            case some
+              link num
+              fork test, is-below(num, 0)
+                hold
+                  push-policy-error bag
+                    'sandbox policy limit "{key}" cannot be negative ({num})'
+                    clause-span
+                    'provide a non-negative integer for `limit {key}`'
                   back policy
-          back policy
+              save updated-caps
+                call apply-limit-line
+                  bind caps, policy/caps
+                  bind key, key
+                  bind limit-value, num
+              back policy-with-caps(policy, updated-caps)
+            case none
+              push-policy-error bag
+                'invalid numeric value for sandbox policy limit "{key}"'
+                clause-span
+                'provide a non-negative integer for `limit {key}`'
+              back policy
       fork test, is-equal(head, 'allow')
         hold
-          fork test, is-above(nodes/length, 1)
+          fork test, is-below(nodes/length, 2)
             hold
-              save cap, cst-text-value(get(nodes, 1))
-              fork test, and(is-unequal(cap, ''), is-unequal(cap, 'pure'))
-                hold
-                  save one, make list
-                  one/push(cap)
-                  back policy-with-allow(policy, one)
+              push-policy-error bag
+                '`allow` directive requires a capability name'
+                clause-span
+                'write `allow <capability>` with a valid capability tag'
+              back policy
+          save cap, cst-text-value(get(nodes, 1))
+          fork test, not(is-known-capability-token(cap))
+            hold
+              push-policy-error bag
+                'unrecognized sandbox capability "{cap}" in `allow` directive'
+                clause-span
+                'use a canonical capability tag such as pure, stdio, file/read, file/write, net/http, net/tcp, host/env, host/process, host/native, time/clock, math/random, or view/dom'
+              back policy
+          fork test, is-unequal(cap, 'pure')
+            hold
+              save one, make list
+              one/push(cap)
+              back policy-with-allow(policy, one)
           back policy
       fork test, is-equal(head, 'catalog')
         hold
-          fork test, is-above(nodes/length, 1)
+          fork test, is-below(nodes/length, 2)
             hold
-              save name, cst-text-value(get(nodes, 1))
-              fork test, is-unequal(name, '')
-                hold
-                  save one, make list
-                  one/push(name)
-                  back policy-with-host-catalog(policy, one)
-          back policy
+              push-policy-error bag
+                '`catalog` directive requires a host task name'
+                clause-span
+                'write `catalog <task-name>`'
+              back policy
+          save name, cst-text-value(get(nodes, 1))
+          fork test, is-equal(name, '')
+            hold
+              push-policy-error bag
+                '`catalog` directive requires a non-empty host task name'
+                clause-span
+                'write `catalog <task-name>`'
+              back policy
+          save one, make list
+          one/push(name)
+          back policy-with-host-catalog(policy, one)
       fork test, is-equal(head, 'trust')
         hold
-          fork test, is-above(nodes/length, 1)
+          fork test, is-below(nodes/length, 2)
             hold
-              save deck-name, cst-text-value(get(nodes, 1))
-              fork test, is-unequal(deck-name, '')
-                hold
-                  back policy-with-trusted-deck(policy, deck-name)
-          back policy
+              push-policy-error bag
+                '`trust` directive requires a deck name'
+                clause-span
+                'write `trust @scope/deck`'
+              back policy
+          save deck-name, cst-text-value(get(nodes, 1))
+          fork test, is-equal(deck-name, '')
+            hold
+              push-policy-error bag
+                '`trust` directive requires a non-empty deck name'
+                clause-span
+                'write `trust @scope/deck`'
+              back policy
+          back policy-with-trusted-deck(policy, deck-name)
       fork test, is-equal(head, 'deck')
         hold
-          fork test, is-above(nodes/length, 1)
+          fork test, is-below(nodes/length, 2)
             hold
-              save deck-name, cst-text-value(get(nodes, 1))
-              save grants, make list
-              save at, 2
-              walk test
-                hook test, is-below(at, nodes/length)
-                hook hold
-                  save sub, get(nodes, at)
-                  save at, add(at, 1)
-                  sift sub
-                    case group
-                      link sub-nodes
-                      link sub-opt
-                      link sub-comments
-                      fork test
-                        and is-equal(cst-head-name(sub), 'allow')
-                          is-above(sub-nodes/length, 1)
-                        hold
-                          save cap, cst-text-value(get(sub-nodes, 1))
-                          fork test
-                            and(is-unequal(cap, ''), is-unequal(cap, 'pure'))
-                            hold
-                              save grants, add-unique(grants, cap)
-                    miss turn next
-              back
-                call policy-with-deck-grant
-                  bind policy, policy
-                  bind deck, deck-name
-                  bind grants, grants
-          back policy
+              push-policy-error bag
+                '`deck` directive requires a dependency deck name'
+                clause-span
+                'write `deck @scope/name` with `allow <capability>` lines inside'
+              back policy
+          save deck-name, cst-text-value(get(nodes, 1))
+          fork test, is-equal(deck-name, '')
+            hold
+              push-policy-error bag
+                '`deck` directive requires a non-empty dependency deck name'
+                clause-span
+                'write `deck @scope/name`'
+              back policy
+          save grants, make list
+          save at, 2
+          walk test
+            hook test, is-below(at, nodes/length)
+            hook hold
+              save sub, get(nodes, at)
+              save at, add(at, 1)
+              sift sub
+                case group
+                  link sub-nodes
+                  link sub-opt
+                  link sub-comments
+                  save sub-head, cst-head-name(sub)
+                  save sub-span, span-of-whole(sub)
+                  fork test, is-unequal(sub-head, 'allow')
+                    hold
+                      push-policy-error bag
+                        'unrecognized directive "{sub-head}" inside `deck {deck-name}` block'
+                        sub-span
+                        'only `allow <capability>` directives are permitted inside a `deck` block'
+                      turn next
+                  fork test, is-below(sub-nodes/length, 2)
+                    hold
+                      push-policy-error bag
+                        '`allow` inside `deck {deck-name}` requires a capability name'
+                        sub-span
+                        'write `allow <capability>`'
+                      turn next
+                  save cap, cst-text-value(get(sub-nodes, 1))
+                  fork test, not(is-known-capability-token(cap))
+                    hold
+                      push-policy-error bag
+                        'unrecognized sandbox capability "{cap}" inside `deck {deck-name}`'
+                        sub-span
+                        'use a canonical capability tag such as pure, stdio, file/read, file/write, net/http, net/tcp, host/env, host/process, host/native, time/clock, math/random, or view/dom'
+                      turn next
+                  fork test, is-unequal(cap, 'pure')
+                    hold
+                      save grants, add-unique(grants, cap)
+                miss
+                  push-policy-error bag
+                    'unexpected syntax node inside `deck {deck-name}` block'
+                    clause-span
+                    'write `allow <capability>` lines inside `deck {deck-name}`'
+          back
+            call policy-with-deck-grant
+              bind policy, policy
+              bind deck, deck-name
+              bind grants, grants
+      push-policy-error bag
+        'unrecognized sandbox policy directive "{head}"'
+        clause-span
+        'allowed policy directives are sandbox, limit, allow, catalog, trust, and deck'
       back policy
-    miss back policy
+    miss
+      push-policy-error bag
+        'unexpected top-level syntax node in sandbox policy'
+        span-of-whole(clause)
+        'write declarative `sandbox`, `limit`, `allow`, `catalog`, `trust`, or `deck` clauses'
+      back policy
 
-# Parse a declarative `sandbox.tree` policy document into a `sandbox-policy`.
-# Supports `sandbox <profile>`, `limit <key>, <val>`, `allow <cap>`, `catalog
-# <name>`,
-# `trust <deck>`, and nested `deck <pkg>` attenuation blocks.
-task parse-sandbox-policy
+# Parse and validate a declarative `sandbox.term` policy document, returning
+# explicit fail-closed findings on malformed syntax or unrecognized directives,
+# profiles, limits, or capability tokens.
+task parse-sandbox-policy-checked
   take source-text, like text
 
-  like sandbox-policy
+  like sandbox-policy-parse
 
   save src
     make token-source
@@ -773,10 +1015,32 @@ task parse-sandbox-policy
       bind text, source-text
   save parsed, parse(src)
   save policy, make-sandbox-policy('pure')
+  save errors, like list, like sandbox-finding
+    make list
+  save bag, make finding-bag, bind items, errors
 
   fork test, not(parsed/ok)
     hold
-      back policy
+      fork test, is-above(parsed/diagnostics/length, 0)
+        hold
+          walk parsed/diagnostics
+            take diag
+            push-policy-error bag
+              'malformed sandbox policy syntax: {diag/message}'
+              diag/span
+              'fix syntax errors in sandbox.term'
+        miss
+          push-policy-error bag
+            'malformed sandbox policy syntax'
+            zero-span-for('sandbox.term')
+            'fix syntax errors in sandbox.term'
+      save failed-policy, policy-with-errors(make-sandbox-policy('pure'), bag/items)
+      back
+        make sandbox-policy-parse
+          bind ok, false
+          bind policy, failed-policy
+          bind findings, copy-policy-errors(bag/items)
+  save saw-sandbox-header, false
   sift parsed/tree
     case root
       link root-nodes
@@ -788,15 +1052,33 @@ task parse-sandbox-policy
             link top-opt
             link top-comments
             save head, cst-head-name(top)
+            save top-span, span-of-whole(top)
             fork test, is-equal(head, 'sandbox')
               hold
+                fork test, saw-sandbox-header
+                  hold
+                    push-policy-error bag
+                      'duplicate `sandbox` profile declaration in sandbox policy'
+                      top-span
+                      'declare only one top-level `sandbox <profile>` block'
+                save saw-sandbox-header, true
                 save profile, 'pure'
                 fork test, is-above(top-nodes/length, 1)
                   hold
                     save written, cst-text-value(get(top-nodes, 1))
-                    fork test, is-unequal(written, '')
+                    fork test, is-valid-sandbox-profile(written)
                       hold
                         save profile, written
+                      miss
+                        push-policy-error bag
+                          'unrecognized sandbox profile "{written}"'
+                          top-span
+                          'use one of pure, script, plugin, or local'
+                  miss
+                    push-policy-error bag
+                      '`sandbox` directive requires a profile name'
+                      top-span
+                      'write `sandbox pure`, `sandbox script`, `sandbox plugin`, or `sandbox local`'
                 save policy, make-sandbox-policy(profile)
                 save at, 2
                 walk test
@@ -804,32 +1086,52 @@ task parse-sandbox-policy
                   hook hold
                     save clause, get(top-nodes, at)
                     save at, add(at, 1)
-                    save policy, apply-policy-clause(policy, clause)
+                    save policy, apply-policy-clause(policy, clause, bag)
               miss
-                save policy, apply-policy-clause(policy, top)
-          miss save policy, policy
-  back policy
+                save policy, apply-policy-clause(policy, top, bag)
+          miss
+            push-policy-error bag
+              'unexpected syntax node in sandbox policy'
+              span-of-whole(top)
+              'write valid sandbox policy directives'
+  fork test, is-above(bag/items/length, 0)
+    hold
+      save failed-policy, policy-with-errors(make-sandbox-policy('pure'), bag/items)
+      back
+        make sandbox-policy-parse
+          bind ok, false
+          bind policy, failed-policy
+          bind findings, copy-policy-errors(bag/items)
+  back
+    make sandbox-policy-parse
+      bind ok, true
+      bind policy, policy
+      bind findings, make list
+
+# Parse a declarative `sandbox.term` policy document into a `sandbox-policy`.
+# Malformed syntax or unrecognized directives/capabilities fail closed to a pure
+# policy carrying explicit `policy-errors` surfaced by `check-sandbox-graph`.
+task parse-sandbox-policy
+  take source-text, like text
+
+  like sandbox-policy
+
+  back parse-sandbox-policy-checked(source-text)/policy
 
 # ---- canonical @term/base/* module-to-capability mapping ----
-task pure-base-modules
+# Audited pure @term/base/<name> leaf modules (exact match only, no arbitrary subpaths).
+task pure-base-exact-modules
   like list, like text
 
   mark private
 
   save out, make list
-  out/push('text')
-  out/push('list')
-  out/push('hash')
-  out/push('math')
-  out/push('json')
   out/push('maybe')
   out/push('result')
   out/push('set')
   out/push('number')
-  out/push('float')
   out/push('boolean')
   out/push('bytes')
-  out/push('pattern')
   out/push('sort')
   out/push('order')
   out/push('ordering')
@@ -838,7 +1140,6 @@ task pure-base-modules
   out/push('queue')
   out/push('stack')
   out/push('heap')
-  out/push('tree')
   out/push('graph')
   out/push('bit')
   out/push('bitset')
@@ -847,7 +1148,6 @@ task pure-base-modules
   out/push('unicode')
   out/push('base64')
   out/push('hex')
-  out/push('url')
   out/push('uri')
   out/push('semver')
   out/push('duration')
@@ -857,7 +1157,6 @@ task pure-base-modules
   out/push('hash-code')
   out/push('inspect')
   out/push('arithmetic')
-  out/push('integer')
   out/push('decimal')
   out/push('rational')
   out/push('complex')
@@ -865,67 +1164,191 @@ task pure-base-modules
   out/push('range')
   out/push('sorted-map')
   out/push('sorted-set')
-  out/push('color')
   out/push('csv')
   out/push('toml')
   out/push('gzip')
   out/push('zstd')
-  out/push('regex')
-  out/push('parser')
   out/push('plain-date')
   out/push('timezone')
-  out/push('calendar')
   out/push('truth')
   out/push('void')
   out/push('unit')
-  out/push('error')
   out/push('exception')
   out/push('kink')
   out/push('side')
   out/push('tone')
   out/push('base')
   out/push('form')
-  out/push('task')
-  out/push('mask')
-  out/push('mixin')
   out/push('bond')
   out/push('call')
   out/push('like')
   out/push('take')
   out/push('walk')
   out/push('rule')
-  out/push('proof')
-  out/push('hold')
-  out/push('find')
-  out/push('count')
-  out/push('code')
-  out/push('term')
   out/push('mill')
   out/push('seed')
   out/push('deck')
   out/push('book')
   out/push('lang')
   out/push('lead')
-  out/push('line')
   out/push('look')
   out/push('mesh')
   out/push('road')
-  out/push('show')
   out/push('stop')
   out/push('view')
   out/push('view-file')
   out/push('zone-file')
-  out/push('test')
   out/push('effect')
   out/push('loan')
-  out/push('atomic')
-  out/push('mutex')
-  out/push('channel')
-  out/push('pending')
-  out/push('supervisor')
-  out/push('hive')
-  out/push('camera')
-  out/push('machine')
+  out/push('math')
+  out/push('count')
+  out/push('term')
+  back out
+
+# Audited pure @term/base/<prefix>/* subtrees (every subpath must have clean segments
+# and never reference `native`).
+task pure-base-prefix-modules
+  like list, like text
+
+  mark private
+
+  save out, make list
+  out/push('text')
+  out/push('list')
+  out/push('hash')
+  out/push('float')
+  out/push('integer')
+  out/push('json')
+  out/push('pattern')
+  out/push('regex')
+  out/push('parser')
+  out/push('url')
+  out/push('color')
+  out/push('calendar')
+  out/push('tree')
+  out/push('proof')
+  out/push('hold')
+  out/push('show')
+  out/push('line')
+  out/push('error')
+  out/push('mask')
+  out/push('mixin')
+  back out
+
+# Whether an import specifier contains control characters, backslashes, empty
+# segments, or template interpolation tokens.
+task has-forbidden-import-characters
+  take path, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(path, '')
+    hold
+      back true
+  fork test
+    or contains(path, '\\')
+      or(contains(path, '//'), or(contains(path, '\{'), contains(path, '\}')))
+    hold
+      back true
+  save index, 0
+  save length, char-count(path)
+
+  walk test
+    hook test, is-below(index, length)
+    hook hold
+      save code, char-code-at(path, index)
+      fork test, or(is-equal(code, 0), or(is-equal(code, 10), is-equal(code, 13)))
+        hold
+          back true
+      save index, add(index, 1)
+  back false
+
+task has-dot-segment
+  take path, like text
+
+  like boolean
+
+  mark private
+
+  fork test, contains(path, '..')
+    hold
+      back true
+  walk split(path, '/')
+    take segment
+    fork test, or(is-equal(segment, '.'), is-equal(segment, '..'))
+      hold
+        back true
+  back false
+
+# Whether an import specifier contains unsafe traversal, backslash, NUL, empty
+# segment, or template interpolation tokens.
+task has-unsafe-import-path
+  take path, like text
+
+  like boolean
+
+  mark private
+
+  back or(has-forbidden-import-characters(path), has-dot-segment(path))
+
+# Classify `@term/platform/*` subpaths fail-closed: only explicitly audited
+# subpaths receive specific capability tags; every other platform module fails
+# closed to `host/native`.
+task capabilities-for-platform-load
+  take path, like text
+
+  like list, like text
+
+  mark private
+
+  save out, make list
+
+  fork test, is-equal(path, '@term/platform')
+    hold
+      out/push('host/native')
+      back out
+  save sub, substring(path, 15, char-count(path))
+
+  fork test, starts-with(sub, 'code/')
+    hold
+      save sub, substring(sub, 5, char-count(sub))
+  fork test, or(is-equal(sub, ''), not(is-safe-package-rest(sub)))
+    hold
+      out/push('host/native')
+      back out
+  fork test
+    or(is-equal(sub, 'browser/dom'), starts-with(sub, 'browser/dom/'))
+    hold
+      out/push('view/dom')
+      back out
+  fork test
+    or or(is-equal(sub, 'node/child-process'), starts-with(sub, 'node/child-process/'))
+      or(is-equal(sub, 'javascript/node/child-process'), starts-with(sub, 'javascript/node/child-process/'))
+    hold
+      out/push('host/process')
+      back out
+  fork test
+    or or(is-equal(sub, 'node/fs'), starts-with(sub, 'node/fs/'))
+      or(is-equal(sub, 'javascript/node/fs'), starts-with(sub, 'javascript/node/fs/'))
+    hold
+      out/push('file/read')
+      out/push('file/write')
+      back out
+  fork test
+    or or(is-equal(sub, 'node/http'), starts-with(sub, 'node/http/'))
+      or(is-equal(sub, 'node/https'), starts-with(sub, 'node/https/'))
+    hold
+      out/push('net/http')
+      back out
+  fork test
+    or or(is-equal(sub, 'node/net'), starts-with(sub, 'node/net/'))
+      or(or(is-equal(sub, 'node/tls'), starts-with(sub, 'node/tls/')), or(is-equal(sub, 'node/dns'), starts-with(sub, 'node/dns/')))
+    hold
+      out/push('net/tcp')
+      back out
+  out/push('host/native')
   back out
 
 task file-read-symbols
@@ -1038,7 +1461,8 @@ task pure-crypto-symbols
 
 # Map a module import path and its `find` symbol names to canonical capability tags.
 # Whole-module imports pass an empty `symbols` list and fail closed to the module's
-# full set.
+# full set. Any path traversal, backslash, NUL byte, unresolved relative/local path,
+# or unknown platform/stdlib module fails closed to `host/native`.
 task capabilities-for-load
   take path, like text
   take symbols, like list, like text
@@ -1047,41 +1471,87 @@ task capabilities-for-load
 
   save out, make list
 
-  # relative and project-local paths inherit capabilities via the module graph
+  # Any traversal segment, backslash, NUL byte, empty segment, or interpolation
+  # fails closed immediately before any allowlist is consulted.
+  fork test, has-unsafe-import-path(path)
+    hold
+      out/push('host/native')
+      back out
+  # Unresolved relative and project-local paths fail closed to `host/native`
+  # (matched in-graph units propagate capabilities via graph edges instead).
   fork test
     or starts-with(path, './')
       or(starts-with(path, '../'), starts-with(path, '@/'))
     hold
+      out/push('host/native')
       back out
-  # platform / DOM UI modules
+  # `@term/platform/*` fails closed to `host/native` except for explicitly audited
+  # subpaths.
   fork test
-    or starts-with(path, '@term/platform/browser/dom')
-      starts-with(path, '@term/interface/')
+    or(is-equal(path, '@term/platform'), starts-with(path, '@term/platform/'))
+    hold
+      back capabilities-for-platform-load(path)
+  # `@term/interface/*` UI modules require `view/dom`.
+  fork test
+    or(is-equal(path, '@term/interface'), starts-with(path, '@term/interface/'))
     hold
       out/push('view/dom')
       back out
-  # non-@term bare host specifiers (e.g. node:fs) fail closed
+  # Bare host specifiers (e.g. node:fs) fail closed.
   fork test, not(starts-with(path, '@'))
     hold
       out/push('host/native')
       back out
-  # third-party packages (@scope/pkg) are resolved via the module graph + deck
-  # grants
+  # Unmatched non-`@term/base/*` package paths fail closed to `host/native`
+  # (matched in-graph dependency units are resolved via graph edges + deck grants).
   fork test, not(starts-with(path, '@term/base/'))
     hold
+      out/push('host/native')
       back out
   save rest, substring(path, 11, char-count(path))
+
+  # Normalize explicit `@term/base/code/<subpath>` so the package code-root prefix
+  # can never bypass stdlib capability classification.
+  fork test, starts-with(rest, 'code/')
+    hold
+      save rest, substring(rest, 5, char-count(rest))
+  fork test, or(is-equal(rest, ''), not(is-safe-package-rest(rest)))
+    hold
+      out/push('host/native')
+      back out
   save parts, split(rest, '/')
 
   fork test, is-equal(parts/length, 0)
     hold
       out/push('host/native')
       back out
+  # Any `native` segment anywhere under `@term/base/*` fails closed.
+  fork test, has-text(parts, 'native')
+    hold
+      out/push('host/native')
+      back out
   save head, get(parts, 0)
 
-  # pure stdlib modules
-  fork test, has-text(pure-base-modules(), head)
+  # Pure stdlib modules: exact matches for leaf modules, or audited pure prefixes.
+  fork test, and(is-equal(parts/length, 1), has-text(pure-base-exact-modules(), head))
     hold
+      back out
+  fork test, has-text(pure-base-prefix-modules(), head)
+    hold
+      back out
+  # Capability-wrapped stdlib modules under `@term/base/capability/*`.
+  fork test, is-equal(head, 'capability')
+    hold
+      fork test, and(is-above(parts/length, 1), is-equal(get(parts, 1), 'folder'))
+        hold
+          out/push('file/read')
+          out/push('file/write')
+          back out
+      fork test, and(is-above(parts/length, 1), is-equal(get(parts, 1), 'http'))
+        hold
+          out/push('net/http')
+          back out
+      out/push('host/native')
       back out
   # filesystem modules: distinguish read vs write symbols when imported via `find`
   fork test
@@ -1257,7 +1727,7 @@ task builtin-pure-calls
   out/push('false')
   back out
 
-# ---- Gate 1: CST fallback scan for `dock load` ----
+# ---- Gate 1: CST fallback scan for `dock load` (at any depth) and top-level `bind` ----
 task check-cst-dock-loads
   take tree, like root-node
   take file, like text
@@ -1269,6 +1739,8 @@ task check-cst-dock-loads
   mark private
 
   save found-any, false
+  save stack, like list, like node
+    make list
 
   sift tree
     case root
@@ -1280,46 +1752,111 @@ task check-cst-dock-loads
             link top-nodes
             link top-opt
             link top-comments
-            fork test, is-equal(cst-head-name(top), 'dock')
+            fork test, is-equal(cst-head-name(top), 'bind')
               hold
-                fork test
-                  and is-above(top-nodes/length, 1)
-                    is-equal(cst-text-value(get(top-nodes, 1)), 'load')
+                save bind-name, 'host'
+                fork test, is-above(top-nodes/length, 1)
                   hold
-                    save target, 'native'
-                    fork test, is-above(top-nodes/length, 2)
+                    save written-bind, cst-text-value(get(top-nodes, 1))
+                    fork test, is-unequal(written-bind, '')
                       hold
-                        save third, get(top-nodes, 2)
-                        sift third
-                          case group
-                            link third-nodes
-                            link third-opt
-                            link third-comments
-                            fork test, is-above(third-nodes/length, 1)
-                              hold
-                                save target, cst-text-value(get(third-nodes, 1))
-                          miss save target, target
-                    save found-any, true
-                    save empty-chain, make list
-                    save item
-                      call make-finding
-                        bind code, 'sandbox/dock'
-                        bind message
-                          '`dock load` of native module "{target}" is forbidden in untrusted deck "{deck}"'
-                        bind file, file
-                        bind deck, deck
-                        bind capability, 'dock'
-                        bind chain, empty-chain
-                        bind at, span-of-whole(top)
-                        bind hint
-                          'remove `dock load` and import a capability-gated `@term/base/*` module instead'
-                    bag/items/push(item)
+                        save bind-name, written-bind
+                save found-any, true
+                save empty-chain, make list
+                save bind-item
+                  call make-finding
+                    bind code, 'sandbox/dock'
+                    bind message
+                      'native `dock`/`bind` declaration "{bind-name}" is forbidden in untrusted deck "{deck}"'
+                    bind file, file
+                    bind deck, deck
+                    bind capability, 'dock'
+                    bind chain, empty-chain
+                    bind at, span-of-whole(top)
+                    bind hint, 'remove host `bind` code from untrusted modules'
+                bag/items/push(bind-item)
           miss save found-any, found-any
+        stack/push(top)
+  walk test
+    hook test, is-above(stack/length, 0)
+    hook hold
+      save current, stack/pop()
+      sift current
+        case group
+          link current-nodes
+          link current-opt
+          link current-comments
+          fork test, is-equal(cst-head-name(current), 'dock')
+            hold
+              fork test
+                and is-above(current-nodes/length, 1)
+                  is-equal(cst-text-value(get(current-nodes, 1)), 'load')
+                hold
+                  save target, 'native'
+                  fork test, is-above(current-nodes/length, 2)
+                    hold
+                      save third, get(current-nodes, 2)
+                      sift third
+                        case group
+                          link third-nodes
+                          link third-opt
+                          link third-comments
+                          fork test, is-above(third-nodes/length, 1)
+                            hold
+                              save target, cst-text-value(get(third-nodes, 1))
+                        miss save target, target
+                  save found-any, true
+                  save empty-chain, make list
+                  save item
+                    call make-finding
+                      bind code, 'sandbox/dock'
+                      bind message
+                        '`dock load` of native module "{target}" is forbidden in untrusted deck "{deck}"'
+                      bind file, file
+                      bind deck, deck
+                      bind capability, 'dock'
+                      bind chain, empty-chain
+                      bind at, span-of-whole(current)
+                      bind hint
+                        'remove `dock load` and import a capability-gated `@term/base/*` module instead'
+                  bag/items/push(item)
+          walk current-nodes
+            take child
+            stack/push(child)
+        case interpolation
+          sift group
+            case some
+              link inner
+              stack/push(inner)
+            case none
+              turn next
+        miss turn next
   back found-any
 
 # ---- unit lookup in graph ----
+task matches-resolved-file
+  take expected-base, like text
+  take candidate-file, like text
+
+  like boolean
+
+  mark private
+
+  save clean-candidate, strip-term-ext(candidate-file)
+
+  fork test, is-equal(clean-candidate, expected-base)
+    hold
+      back true
+  fork test
+    or(is-equal(clean-candidate, '{expected-base}/base'), is-equal(clean-candidate, '{expected-base}/note'))
+    hold
+      back true
+  back false
+
 task match-unit-key
   take load-path, like text
+  take from-file, like text
+  take from-deck, like text
   take units, like list, like sandbox-unit
 
   like text
@@ -1328,6 +1865,7 @@ task match-unit-key
 
   save norm-load, strip-dot-slash(strip-tree-suffix(load-path))
 
+  # 1. Exact key/file match (preserves synthetic unit graphs and direct IDs)
   walk units
     take candidate
     save cand-key, unit-key-of(candidate)
@@ -1340,6 +1878,67 @@ task match-unit-key
     fork test, or(is-equal(norm-key, norm-load), is-equal(norm-file, norm-load))
       hold
         back cand-key
+  # 2. Relative path resolved against the importing unit's directory
+  fork test, or(starts-with(load-path, './'), starts-with(load-path, '../'))
+    hold
+      save from-dir, dirname-of(from-file)
+      save joined, normalize-path(join-two(from-dir, load-path))
+      save joined-base, strip-term-ext(joined)
+      walk units
+        take candidate
+        save cand-key, unit-key-of(candidate)
+        fork test
+          or matches-resolved-file(joined-base, candidate/file)
+            matches-resolved-file(joined-base, cand-key)
+          hold
+            back cand-key
+      back ''
+  # 3. Project-local `@/<rest>` matched against units in the same deck
+  fork test, starts-with(load-path, '@/')
+    hold
+      save local-rest, strip-term-ext(substring(load-path, 2, char-count(load-path)))
+      fork test, is-safe-package-rest(local-rest)
+        hold
+          walk units
+            take candidate
+            fork test, is-equal(unit-deck-name(candidate/deck), from-deck)
+              hold
+                save clean-file, strip-term-ext(candidate/file)
+                fork test
+                  or ends-with(clean-file, '/code/{local-rest}')
+                    or(ends-with(clean-file, '/{local-rest}'), or(ends-with(clean-file, '/code/{local-rest}/base'), ends-with(clean-file, '/{local-rest}/base')))
+                  hold
+                    back unit-key-of(candidate)
+      back ''
+  # 4. Dependency package `@scope/name[/subpath]` matched against units of that deck
+  fork test, starts-with(load-path, '@')
+    hold
+      save target-deck, deck-of-load-path(load-path)
+      save sub, ''
+      fork test, starts-with(load-path, '{target-deck}/')
+        hold
+          save sub
+            strip-term-ext(substring(load-path, add(char-count(target-deck), 1), char-count(load-path)))
+      fork test, is-safe-package-rest(sub)
+        hold
+          walk units
+            take candidate
+            fork test, is-equal(unit-deck-name(candidate/deck), target-deck)
+              hold
+                save clean-file, strip-term-ext(candidate/file)
+                fork test, is-equal(sub, '')
+                  hold
+                    fork test
+                      or ends-with(clean-file, '/code/base')
+                        or(ends-with(clean-file, '/code/note'), or(ends-with(clean-file, '/base'), ends-with(clean-file, '/note')))
+                      hold
+                        back unit-key-of(candidate)
+                  miss
+                    fork test
+                      or ends-with(clean-file, '/code/{sub}')
+                        or(ends-with(clean-file, '/{sub}'), or(ends-with(clean-file, '/code/{sub}/base'), ends-with(clean-file, '/{sub}/base')))
+                      hold
+                        back unit-key-of(candidate)
   back ''
 
 task deck-of-load-path
@@ -1557,6 +2156,46 @@ task callee-member-name
       back name
     miss back ''
 
+task callee-member-has-index
+  take expr, like expression
+
+  like boolean
+
+  mark private
+
+  sift expr
+    case member
+      sift index
+        case some
+          back true
+        case none
+          back false
+    miss back false
+
+task callee-is-closure
+  take expr, like expression
+
+  like boolean
+
+  mark private
+
+  sift expr
+    case closure
+      back true
+    miss back false
+
+task callee-is-member
+  take expr, like expression
+
+  like boolean
+
+  mark private
+
+  sift expr
+    case member
+      back true
+    miss back false
+
 task walk-body-effects
   take analysis, like unit-analysis
   take fn-name, like text
@@ -1574,6 +2213,11 @@ task walk-body-effects
   save skip, skip-carried(make list)
   save pure-builtins, builtin-pure-calls()
   save plugin-mode, and(is-equal(policy/profile, 'plugin'), not(is-trusted))
+  save reported-catalog
+    like hash
+      like text
+      like boolean
+    make hash
 
   save stack, like list, like node-handle
     make list
@@ -1593,7 +2237,7 @@ task walk-body-effects
               save direct-target, callee-variable-name(callee)
               fork test, is-unequal(direct-target, '')
                 hold
-                  # built-in print requires stdio
+                  # built-in print requires stdio (recorded on both task and module)
                   fork test, is-equal(direct-target, 'print')
                     hold
                       save stdio-sink
@@ -1606,6 +2250,7 @@ task walk-body-effects
                         bind analysis, analysis
                         bind node-id, current-id
                         bind sink, stdio-sink
+                      analysis/module-sinks/push(stdio-sink)
                     miss
                       save handled, false
                       # check imported symbol binding
@@ -1653,52 +2298,114 @@ task walk-body-effects
                             and not(known-local)
                               and(not(known-builtin), not(known-catalog))
                             hold
-                              save chain, make list
-                              chain/push(fn-name)
-                              chain/push(direct-target)
-                              save refusal
-                                call make-finding
-                                  bind code, 'sandbox/catalog'
-                                  bind message
-                                    'call to "{direct-target}" is not in the plugin host-catalog (chain: {fn-name} -> {direct-target})'
-                                  bind file, analysis/file
-                                  bind deck, analysis/deck
-                                  bind capability, 'host/{direct-target}'
-                                  bind chain, chain
-                                  bind at, call-span
-                                  bind hint
-                                    'register `catalog {direct-target}` in sandbox.term or define `{direct-target}` locally'
-                              bag/items/push(refusal)
+                              save report-key
+                                '{direct-target}@{call-span/start/line}:{call-span/start/column}'
+                              fork test, not(reported-catalog/has(report-key))
+                                hold
+                                  save reported-catalog/{report-key}, true
+                                  save chain, make list
+                                  chain/push(fn-name)
+                                  chain/push(direct-target)
+                                  save refusal
+                                    call make-finding
+                                      bind code, 'sandbox/catalog'
+                                      bind message
+                                        'call to "{direct-target}" is not in the plugin host-catalog (chain: {fn-name} -> {direct-target})'
+                                      bind file, analysis/file
+                                      bind deck, analysis/deck
+                                      bind capability, 'host/{direct-target}'
+                                      bind chain, chain
+                                      bind at, call-span
+                                      bind hint
+                                        'register `catalog {direct-target}` in sandbox.term or define `{direct-target}` locally'
+                                  bag/items/push(refusal)
                 miss
-                  # handle qualified module calls like `http/get` or `file/read`
+                  # handle qualified module calls like `http/get` or `file/read`,
+                  # and fail closed on indirect or host member calls in plugin mode
                   save obj-name, callee-member-obj(callee)
                   save mem-name, callee-member-name(callee)
+                  save is-member-callee, callee-is-member(callee)
+                  save has-dynamic-index, callee-member-has-index(callee)
+                  save member-handled, false
                   fork test
-                    and(is-unequal(obj-name, ''), analysis/imports/has(obj-name))
+                    and is-member-callee
+                      and(not(has-dynamic-index), and(is-unequal(obj-name, ''), analysis/imports/has(obj-name)))
                     hold
+                      save member-handled, true
                       save imp, analysis/imports/get(obj-name)
-                      save syms, make list
-                      syms/push(mem-name)
-                      save member-caps, capabilities-for-load(imp/path, syms)
-                      walk member-caps
-                        take cap
-                        save sink
-                          make direct-sink
-                            bind capability, cap
-                            bind label, '{imp/path}/{mem-name}'
-                            bind file, analysis/file
-                            bind span, call-span
-                        call add-sink
-                          bind analysis, analysis
-                          bind node-id, current-id
-                          bind sink, sink
-                      fork test, is-unequal(imp/target-unit, '')
+                      fork test, is-equal(imp/target-unit, '')
                         hold
+                          save syms, make list
+                          syms/push(mem-name)
+                          save member-caps, capabilities-for-load(imp/path, syms)
+                          walk member-caps
+                            take cap
+                            save sink
+                              make direct-sink
+                                bind capability, cap
+                                bind label, '{imp/path}/{mem-name}'
+                                bind file, analysis/file
+                                bind span, call-span
+                            call add-sink
+                              bind analysis, analysis
+                              bind node-id, current-id
+                              bind sink, sink
+                        miss
                           call add-edge
                             bind analysis, analysis
                             bind from-id, current-id
                             bind to-id, node-id-for(imp/target-unit, mem-name)
+                  fork test, and(plugin-mode, not(member-handled))
+                    hold
+                      save provably-pure-member
+                        and is-member-callee
+                          and not(has-dynamic-index)
+                            and is-unequal(obj-name, '')
+                              or
+                                and(has-text(scope-locals, obj-name), or(has-text(pure-builtins, mem-name), has-text(analysis/task-names, mem-name)))
+                                has-text(policy/host-catalog, '{obj-name}/{mem-name}')
+                      save provably-local-closure, callee-is-closure(callee)
+                      fork test, and(not(provably-pure-member), not(provably-local-closure))
+                        hold
+                          save call-label, 'indirect-call'
+                          fork test, is-member-callee
+                            hold
+                              fork test, and(not(has-dynamic-index), is-unequal(obj-name, ''))
+                                hold
+                                  save call-label, '{obj-name}/{mem-name}'
+                                miss
+                                  save call-label, 'indirect/{mem-name}'
+                          save chain, make list
+                          chain/push(fn-name)
+                          chain/push(call-label)
+                          save refusal
+                            call make-finding
+                              bind code, 'sandbox/catalog'
+                              bind message
+                                'indirect or member call "{call-label}" is not provably pure or in the plugin host-catalog (chain: {fn-name} -> {call-label})'
+                              bind file, analysis/file
+                              bind deck, analysis/deck
+                              bind capability, 'host/{call-label}'
+                              bind chain, chain
+                              bind at, call-span
+                              bind hint
+                                'call only provably local/stdlib functions or register an explicit `catalog` entry in sandbox.term'
+                          bag/items/push(refusal)
             case variable
+              # value-position reference to built-in `print` requires stdio
+              fork test, is-equal(name, 'print')
+                hold
+                  save stdio-sink
+                    make direct-sink
+                      bind capability, 'stdio'
+                      bind label, 'print'
+                      bind file, analysis/file
+                      bind span, span
+                  call add-sink
+                    bind analysis, analysis
+                    bind node-id, current-id
+                    bind sink, stdio-sink
+                  analysis/module-sinks/push(stdio-sink)
               # value-position reference to an imported capability symbol (e.g.
               # callback)
               fork test, analysis/imports/has(name)
@@ -1722,6 +2429,37 @@ task walk-body-effects
                         bind analysis, analysis
                         bind from-id, current-id
                         bind to-id, node-id-for(imp/target-unit, imp/symbol)
+                miss
+                  # in plugin mode, refuse value-position references to unregistered
+                  # external host symbols (prevents `save f, read drop-tables; f()`)
+                  fork test, and(plugin-mode, is-unequal(name, 'print'))
+                    hold
+                      save known-ref
+                        or has-text(scope-locals, name)
+                          or(has-text(analysis/task-names, name), or(has-text(analysis/local-names, name), or(has-text(pure-builtins, name), has-text(policy/host-catalog, name))))
+                      fork test, not(known-ref)
+                        hold
+                          save report-key
+                            '{name}@{span/start/line}:{span/start/column}'
+                          fork test, not(reported-catalog/has(report-key))
+                            hold
+                              save reported-catalog/{report-key}, true
+                              save chain, make list
+                              chain/push(fn-name)
+                              chain/push(name)
+                              save refusal
+                                call make-finding
+                                  bind code, 'sandbox/catalog'
+                                  bind message
+                                    'reference to "{name}" is not in the plugin host-catalog (chain: {fn-name} -> {name})'
+                                  bind file, analysis/file
+                                  bind deck, analysis/deck
+                                  bind capability, 'host/{name}'
+                                  bind chain, chain
+                                  bind at, span
+                                  bind hint
+                                    'register `catalog {name}` in sandbox.term or define `{name}` locally'
+                              bag/items/push(refusal)
             miss save item, item
         miss save item, item
       walk node-children(item, skip)
@@ -1918,6 +2656,12 @@ task analyze-graph
   fork test, is-above(units/length, 0)
     hold
       save first-file, get(units, 0)/file
+  # Gate 0: fail closed on any malformed or invalid policy clauses
+  fork test, enforce
+    hold
+      walk policy/policy-errors
+        take policy-err
+        bag/items/push(policy-err)
   # Gate 2a: file-count cap
   fork test, enforce
     hold
@@ -1973,9 +2717,92 @@ task analyze-graph
       like text
       like list, like text
     make hash
-  # Phase 1: parse, caps, dock ban, mill, and extract per-unit call graphs
+  # Pre-pass: enforce O(1) source-bytes cap, parse each unit once, and collect
+  # cross-unit `tree` templates and `host` enumerations so macro expansion catches
+  # both intra-module and cross-module macro smuggling before scanning or milling.
+  save parsed-entries, like list, like parsed-unit-entry
+    make list
+  save graph-templates
+    like hash
+      like text
+      like tree-template
+    make hash
+  save graph-enums
+    like hash
+      like text
+      like list, like text
+    make hash
+  save empty-root
+    make root-node/root
+      bind nodes, make list
+  save empty-parsed
+    make parse-result
+      bind ok, false
+      bind tree, empty-root
+      bind diagnostics, make list
   walk units
     take unit
+    save deck, unit-deck-name(unit/deck)
+    save byte-errors
+      call check-source-bytes-cap
+        bind file, unit/file
+        bind source-text, unit/source
+        bind caps, policy/caps
+    fork test, and(enforce, is-above(byte-errors/length, 0))
+      hold
+        walk byte-errors
+          take err
+          bag/items/push(cap-finding-to-sandbox(err, deck))
+        parsed-entries/push
+          make parsed-unit-entry
+            bind byte-failed, true
+            bind raw-cap-failed, true
+            bind parsed, empty-parsed
+        turn next
+    save token-src
+      make token-source
+        bind file, unit/file
+        bind text, unit/source
+    save parsed, parse(token-src)
+    save raw-cap-failed, false
+    fork test, parsed/ok
+      hold
+        # Gate 2c: enforce unexpanded CST caps and syntactic macro-expansions cap
+        # BEFORE `collect-templates` / `collect-enumerations` walk the raw CST.
+        fork test, enforce
+          hold
+            save fuse-count, count-fuses(parsed/tree)
+            save macro-errs, check-macro-cap(unit/file, fuse-count, policy/caps)
+            walk macro-errs
+              take err
+              save raw-cap-failed, true
+              bag/items/push(cap-finding-to-sandbox(err, deck))
+            save raw-cst-errs, check-cst-caps(unit/file, parsed/tree, policy/caps)
+            walk raw-cst-errs
+              take err
+              save raw-cap-failed, true
+              bag/items/push(cap-finding-to-sandbox(err, deck))
+        fork test, not(raw-cap-failed)
+          hold
+            save unit-templates, collect-templates(parsed/tree)
+            walk unit-templates/keys()
+              take template-key
+              save graph-templates/{template-key}, unit-templates/get(template-key)
+            save unit-enums, collect-enumerations(parsed/tree)
+            walk unit-enums/keys()
+              take enum-key
+              save graph-enums/{enum-key}, unit-enums/get(enum-key)
+    parsed-entries/push
+      make parsed-unit-entry
+        bind byte-failed, false
+        bind raw-cap-failed, raw-cap-failed
+        bind parsed, parsed
+  # Phase 1: caps, bounded macro expansion, import scan, dock ban, mill, and call graph
+  save unit-index, 0
+  walk units
+    take unit
+    save parsed-entry, get(parsed-entries, unit-index)
+    save unit-index, add(unit-index, 1)
     save deck, unit-deck-name(unit/deck)
     save key, unit-key-of(unit)
     save is-trusted, has-text(policy/trusted-decks, deck)
@@ -1986,6 +2813,10 @@ task analyze-graph
       make hash
     save task-names, make list
     save local-names, make list
+    save exported-names, make list
+    save bear-all-units, make list
+    save bear-external-sinks, like list, like direct-sink
+      make list
     save module-sinks, like list, like direct-sink
       make list
     save module-deps, make list
@@ -2002,42 +2833,153 @@ task analyze-graph
         bind imports, imports
         bind task-names, task-names
         bind local-names, local-names
+        bind exported-names, exported-names
+        bind bear-all-units, bear-all-units
+        bind bear-external-sinks, bear-external-sinks
         bind module-sinks, module-sinks
         bind module-deps, module-deps
         bind edges, all-edges
         bind sinks, all-sinks
         bind incoming, incoming
-    # Gate 2b: source-bytes cap BEFORE parsing so huge inputs fail in O(1)
-    save byte-errors
-      call check-source-bytes-cap
-        bind file, unit/file
-        bind source-text, unit/source
-        bind caps, policy/caps
-    fork test, and(enforce, is-above(byte-errors/length, 0))
+    fork test, parsed-entry/byte-failed
       hold
-        walk byte-errors
-          take err
-          bag/items/push(cap-finding-to-sandbox(err, deck))
         analyses/push(analysis)
         turn next
-    save token-src
-      make token-source
-        bind file, unit/file
-        bind text, unit/source
-    save parsed, parse(token-src)
-    # Gate 2c: macro-expansions cap
-    fork test, and(enforce, parsed/ok)
+    save parsed, parsed-entry/parsed
+    # Fail closed whenever parsing fails (never silently return ok: true), while
+    # still enforcing CST caps and dock/bind bans on any partial tree.
+    fork test, not(parsed/ok)
       hold
-        save fuse-count, count-fuses(parsed/tree)
-        walk check-macro-cap(unit/file, fuse-count, policy/caps)
-          take err
-          bag/items/push(cap-finding-to-sandbox(err, deck))
-    # Extract imports from CST
-    save scanned, scan-parsed(parsed)
+        fork test, enforce
+          hold
+            walk check-cst-caps(unit/file, parsed/tree, policy/caps)
+              take err
+              bag/items/push(cap-finding-to-sandbox(err, deck))
+            walk check-macro-cap(unit/file, count-fuses(parsed/tree), policy/caps)
+              take err
+              bag/items/push(cap-finding-to-sandbox(err, deck))
+            fork test, not(is-trusted)
+              hold
+                save cst-docked
+                  call check-cst-dock-loads
+                    bind tree, parsed/tree
+                    bind file, unit/file
+                    bind deck, deck
+                    bind bag, bag
+                fork test, cst-docked
+                  hold
+                    save cst-docked, cst-docked
+            save parse-message, 'source failed to parse in sandbox mode (fail-closed)'
+            save parse-span, zero-span-for(unit/file)
+            fork test, is-above(parsed/diagnostics/length, 0)
+              hold
+                save first-diag, get(parsed/diagnostics, 0)
+                save parse-message, 'source failed to parse in sandbox mode: {first-diag/message}'
+                save parse-span, first-diag/span
+            save empty-chain, make list
+            bag/items/push
+              call make-finding
+                bind code, 'sandbox/parse'
+                bind message, parse-message
+                bind file, unit/file
+                bind deck, deck
+                bind capability, 'parse'
+                bind chain, empty-chain
+                bind at, parse-span
+                bind hint, 'fix syntax errors before running sandbox verification'
+        analyses/push(analysis)
+        turn next
+    # Gate 2c already ran in the pre-pass before `collect-templates`
+    save raw-cap-failed, parsed-entry/raw-cap-failed
+    # Gate 1a: expand `tree`/`fuse` macros under strict node and expansion budgets
+    # BEFORE CST scanning and milling so macros can never smuggle `dock load`,
+    # `bind`, `print`, or privileged `load` past the sandbox.
+    save expanded-tree, parsed/tree
+    save template-cap-hit, false
+    fork test, not(raw-cap-failed)
+      hold
+        save template-problems, like list, like template-problem
+          make list
+        save expanded-tree
+          call expand-templates-bounded
+            bind tree, parsed/tree
+            bind external-templates, graph-templates
+            bind external-enums, graph-enums
+            bind problems, template-problems
+            bind maximum-nodes, expanded-node-limit(policy/caps)
+            bind maximum-expansions, policy/caps/macro-expansions
+        fork test, enforce
+          hold
+            walk template-problems
+              take problem
+              fork test, is-equal(problem/code, 'template-node-cap')
+                hold
+                  save template-cap-hit, true
+                  save empty-chain, make list
+                  bag/items/push
+                    call make-finding
+                      bind code, 'sandbox/cap'
+                      bind message, problem/message
+                      bind file, unit/file
+                      bind deck, deck
+                      bind capability, 'node'
+                      bind chain, empty-chain
+                      bind at, problem/span
+                      bind hint, 'reduce template expansion or raise `limit node` in sandbox.term'
+                miss
+                  fork test, is-equal(problem/code, 'template-expansion-cap')
+                    hold
+                      save template-cap-hit, true
+                      save empty-chain, make list
+                      bag/items/push
+                        call make-finding
+                          bind code, 'sandbox/cap'
+                          bind message, problem/message
+                          bind file, unit/file
+                          bind deck, deck
+                          bind capability, 'macro-expansions'
+                          bind chain, empty-chain
+                          bind at, problem/span
+                          bind hint
+                            'reduce nested `fuse` expansions or raise `limit macro-expansions` in sandbox.term'
+                    miss
+                      fork test, is-unequal(problem/code, 'empty-site')
+                        hold
+                          save empty-chain, make list
+                          bag/items/push
+                            call make-finding
+                              bind code, 'sandbox/template'
+                              bind message, 'template expansion failed in sandbox mode: {problem/message}'
+                              bind file, unit/file
+                              bind deck, deck
+                              bind capability, 'template'
+                              bind chain, empty-chain
+                              bind at, problem/span
+                              bind hint, 'fix template cycle or argument mismatch before running sandbox checks'
+            fork test, not(template-cap-hit)
+              hold
+                walk check-cst-caps(unit/file, expanded-tree, policy/caps)
+                  take err
+                  bag/items/push(cap-finding-to-sandbox(err, deck))
+    # Extract imports from the EXPANDED CST so macro-generated `load`/`bear` are audited
+    save expanded-parsed
+      make parse-result
+        bind ok, true
+        bind tree, expanded-tree
+        bind diagnostics, make list
+    save scanned, scan-parsed(expanded-parsed)
     walk scanned/finds
       take imp-find
       save imp-path, imp-find/path
-      save matched-unit, match-unit-key(imp-path, units)
+      save is-relative-import
+        or(starts-with(imp-path, './'), starts-with(imp-path, '../'))
+      save unsafe-path
+        or has-forbidden-import-characters(imp-path)
+          and(not(is-relative-import), has-dot-segment(imp-path))
+      save matched-unit, ''
+      fork test, not(unsafe-path)
+        hold
+          save matched-unit, match-unit-key(imp-path, unit/file, deck, units)
       save path-span, zero-span-for(unit/file)
       sift imp-find/at
         case some
@@ -2045,20 +2987,20 @@ task analyze-graph
           save path-span, sp
         case none
           save path-span, path-span
-      # Fail-closed check for unknown external modules not in @term/base/*, graph,
-      # or trusted-decks
-      save is-relative-load
-        or starts-with(imp-path, './')
-          or(starts-with(imp-path, '../'), starts-with(imp-path, '@/'))
+      # Fail-closed check for unresolved imports (including relative `./`, `../`,
+      # `@/` paths and third-party modules not in `@term/*`, the graph, or trusted-decks).
       save is-stdlib-load
-        or starts-with(imp-path, '@term/base/')
-          or(starts-with(imp-path, '@term/platform/'), starts-with(imp-path, '@term/interface/'))
+        and not(unsafe-path)
+          or starts-with(imp-path, '@term/base/')
+            or(starts-with(imp-path, '@term/platform/'), starts-with(imp-path, '@term/interface/'))
       save imp-deck, deck-of-load-path(imp-path)
-      save is-trusted-imp, has-text(policy/trusted-decks, imp-deck)
-      save is-catalog-imp, has-text(policy/host-catalog, imp-path)
+      save is-trusted-imp
+        and(not(unsafe-path), has-text(policy/trusted-decks, imp-deck))
+      save is-catalog-imp
+        and(not(unsafe-path), has-text(policy/host-catalog, imp-path))
       fork test
         and enforce
-          and(not(is-trusted), and(not(is-relative-load), and(not(is-stdlib-load), and(is-equal(matched-unit, ''), and(not(is-trusted-imp), not(is-catalog-imp))))))
+          and(not(is-trusted), and(not(is-stdlib-load), and(is-equal(matched-unit, ''), and(not(is-trusted-imp), not(is-catalog-imp)))))
         hold
           save unknown-code, 'sandbox/capability'
           fork test, is-equal(policy/profile, 'plugin')
@@ -2073,7 +3015,7 @@ task analyze-graph
                 'import "{imp-path}" is not in trusted-decks or the sandbox module graph (fail-closed)'
               bind file, unit/file
               bind deck, deck
-              bind capability, 'host/{imp-path}'
+              bind capability, 'host/native'
               bind chain, chain
               bind at, path-span
               bind hint
@@ -2084,19 +3026,29 @@ task analyze-graph
           save analysis/module-deps, add-unique(analysis/module-deps, matched-unit)
       fork test, is-equal(imp-find/names/length, 0)
         hold
-          # whole-module import
-          save whole-caps, capabilities-for-load(imp-path, make list)
-          walk whole-caps
-            take cap
-            save sink
-              make direct-sink
-                bind capability, cap
-                bind label, imp-path
-                bind file, unit/file
-                bind span, path-span
-            analysis/module-sinks/push(sink)
+          # whole-module `load` or bare `bear` re-export
+          fork test, is-equal(matched-unit, '')
+            hold
+              save whole-caps, capabilities-for-load(imp-path, make list)
+              walk whole-caps
+                take cap
+                save sink
+                  make direct-sink
+                    bind capability, cap
+                    bind label, imp-path
+                    bind file, unit/file
+                    bind span, path-span
+                analysis/module-sinks/push(sink)
+                fork test, imp-find/bear
+                  hold
+                    analysis/bear-external-sinks/push(sink)
+            miss
+              fork test, imp-find/bear
+                hold
+                  save analysis/bear-all-units
+                    add-unique(analysis/bear-all-units, matched-unit)
         miss
-          # per-symbol `find` imports
+          # per-symbol `find` imports (and named `bear` re-exports)
           save idx, 0
           walk test
             hook test, is-below(idx, imp-find/names/length)
@@ -2115,9 +3067,12 @@ task analyze-graph
                       save local-name, alias-name
                     case none
                       save local-name, orig-name
-              save one-sym, make list
-              one-sym/push(orig-name)
-              save sym-caps, capabilities-for-load(imp-path, one-sym)
+              save sym-caps, make list
+              fork test, is-equal(matched-unit, '')
+                hold
+                  save one-sym, make list
+                  one-sym/push(orig-name)
+                  save sym-caps, capabilities-for-load(imp-path, one-sym)
               save binding
                 make imported-binding
                   bind path, imp-path
@@ -2135,27 +3090,88 @@ task analyze-graph
                     bind file, unit/file
                     bind span, sym-span
                 analysis/module-sinks/push(sink)
+                fork test, imp-find/bear
+                  hold
+                    call add-sink
+                      bind analysis, analysis
+                      bind node-id, node-id-for(key, local-name)
+                      bind sink, sink
+              fork test, imp-find/bear
+                hold
+                  save analysis/exported-names
+                    add-unique(analysis/exported-names, local-name)
+                  fork test, is-unequal(matched-unit, '')
+                    hold
+                      call add-edge
+                        bind analysis, analysis
+                        bind from-id, node-id-for(key, local-name)
+                        bind to-id, node-id-for(matched-unit, orig-name)
               save idx, add(idx, 1)
     save unit-module-sinks/{key}, analysis/module-sinks
     save unit-module-deps/{key}, analysis/module-deps
-    # Mill parsed CST to AST
-    save no-role, like maybe, like text
-      make none
-    save milled, mill(parsed/tree, unit/file, no-role, false)
-    fork test, not(milled/ok)
+    # Skip milling when an expansion/CST cap already fired
+    fork test, or(raw-cap-failed, template-cap-hit)
       hold
-        # Even if milling failed, still enforce Gate 1 (`dock load`) from CST
         fork test, and(enforce, not(is-trusted))
           hold
             save cst-docked
               call check-cst-dock-loads
-                bind tree, parsed/tree
+                bind tree, expanded-tree
                 bind file, unit/file
                 bind deck, deck
                 bind bag, bag
             fork test, cst-docked
               hold
                 save cst-docked, cst-docked
+        analyses/push(analysis)
+        turn next
+    # Mill EXPANDED CST to AST
+    save no-role, like maybe, like text
+      make none
+    save milled, mill(expanded-tree, unit/file, no-role, false)
+    fork test, not(milled/ok)
+      hold
+        # Fail closed when milling fails (never return ok: true), while still
+        # enforcing Gate 1 (`dock load` and top-level `bind`) on expanded + raw CST.
+        fork test, and(enforce, not(is-trusted))
+          hold
+            save cst-docked
+              call check-cst-dock-loads
+                bind tree, expanded-tree
+                bind file, unit/file
+                bind deck, deck
+                bind bag, bag
+            fork test, not(cst-docked)
+              hold
+                save raw-docked
+                  call check-cst-dock-loads
+                    bind tree, parsed/tree
+                    bind file, unit/file
+                    bind deck, deck
+                    bind bag, bag
+                fork test, raw-docked
+                  hold
+                    save raw-docked, raw-docked
+        fork test, enforce
+          hold
+            save mill-message, 'source failed to mill in sandbox mode (fail-closed)'
+            save mill-span, zero-span-for(unit/file)
+            fork test, is-above(milled/diagnostics/length, 0)
+              hold
+                save first-mill, get(milled/diagnostics, 0)
+                save mill-message, 'source failed to mill in sandbox mode: {first-mill/message}'
+                save mill-span, first-mill/span
+            save empty-chain, make list
+            bag/items/push
+              call make-finding
+                bind code, 'sandbox/mill'
+                bind message, mill-message
+                bind file, unit/file
+                bind deck, deck
+                bind capability, 'mill'
+                bind chain, empty-chain
+                bind at, mill-span
+                bind hint, 'fix source errors before running sandbox verification'
         analyses/push(analysis)
         turn next
     save prog, milled/program
@@ -2215,14 +3231,14 @@ task analyze-graph
           hold
             save cst-docked
               call check-cst-dock-loads
-                bind tree, parsed/tree
+                bind tree, expanded-tree
                 bind file, unit/file
                 bind deck, deck
                 bind bag, bag
             fork test, cst-docked
               hold
                 save cst-docked, cst-docked
-    # Collect local names and task names for call-graph construction
+    # Collect local names, task names, and exports for call-graph construction
     save top-locals, collect-top-locals(prog)
     walk top-locals
       take local-name
@@ -2232,6 +3248,7 @@ task analyze-graph
       sift stmt
         case function
           save analysis/task-names, add-unique(analysis/task-names, name)
+          save analysis/exported-names, add-unique(analysis/exported-names, name)
         miss turn next
     # Walk each function body and top-level statements
     save top-stmts, like list, like statement
@@ -2265,7 +3282,64 @@ task analyze-graph
           bind policy, policy
           bind is-trusted, is-trusted
           bind bag, bag
+    # Refresh module-level sinks after walking bodies so `print` (`stdio`) sinks
+    # are always propagated across module-level dependency traversals.
+    save unit-module-sinks/{key}, analysis/module-sinks
     analyses/push(analysis)
+  # Phase 1.5: propagate bare `bear` re-exports across the sandbox import graph
+  save analysis-by-key
+    like hash
+      like text
+      like unit-analysis
+    make hash
+  walk analyses
+    take analysis
+    save analysis-by-key/{analysis/key}, analysis
+  save bear-round, 0
+  save bear-changed, true
+  walk test
+    hook test, and(bear-changed, is-below(bear-round, add(analyses/length, 1)))
+    hook hold
+      save bear-changed, false
+      save bear-round, add(bear-round, 1)
+      walk analyses
+        take analysis
+        walk analysis/bear-all-units
+          take target-key
+          fork test, analysis-by-key/has(target-key)
+            hold
+              save target-analysis, analysis-by-key/get(target-key)
+              walk target-analysis/exported-names
+                take sym
+                fork test, not(has-text(analysis/exported-names, sym))
+                  hold
+                    save bear-changed, true
+                    save analysis/exported-names
+                      add-unique(analysis/exported-names, sym)
+                call add-edge
+                  bind analysis, analysis
+                  bind from-id, node-id-for(analysis/key, sym)
+                  bind to-id, node-id-for(target-key, sym)
+              walk target-analysis/bear-external-sinks
+                take ext-sink
+                analysis/bear-external-sinks/push(ext-sink)
+  # Connect callers importing a symbol from a unit that bare-`bear`s an external
+  # module so capability chains reach those re-exported external sinks.
+  walk analyses
+    take caller-analysis
+    walk caller-analysis/imports/keys()
+      take local-sym
+      save binding, caller-analysis/imports/get(local-sym)
+      fork test
+        and(is-unequal(binding/target-unit, ''), analysis-by-key/has(binding/target-unit))
+        hold
+          save target-analysis, analysis-by-key/get(binding/target-unit)
+          walk target-analysis/bear-external-sinks
+            take ext-sink
+            call add-sink
+              bind analysis, target-analysis
+              bind node-id, node-id-for(target-analysis/key, binding/symbol)
+              bind sink, ext-sink
   # Phase 2: transitive BFS per unit to collect shortest capability chains
   save unit-chains
     like hash

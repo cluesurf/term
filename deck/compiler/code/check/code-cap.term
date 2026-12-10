@@ -78,6 +78,17 @@ form code-cap-finding
   link span, like span
   link hint, like text
 
+# Measured compile-time resource counts for one CST (before or after macro expansion).
+form cst-metrics
+  link node, like number
+  link deep, like number
+  link fuses, like number
+
+# Stack frame for iterative CST traversal.
+form cst-measure-frame
+  link item, like node
+  link depth, like number
+
 # Stack frame for iterative AST traversal.
 form measure-frame
   link handle, like node-handle
@@ -271,26 +282,50 @@ task check-macro-cap
       out/push(finding)
   back out
 
-# Count `fuse` heads across a parsed concrete syntax tree iteratively.
-task count-fuses
-  take tree, like root-node
+# Maximum expanded CST node count derived from `caps` (capped at 200,000 nodes).
+task expanded-node-limit
+  take caps, like code-caps
+    fall call make-code-caps
 
   like number
 
-  save count, 0
+  save scaled, multiply(caps/node, 10)
 
-  save stack, like list, like node
+  fork test, or(is-maximum(scaled, 0), is-above(scaled, 200000))
+    hold
+      back 200000
+  back scaled
+
+# Measure total CST nodes, nesting depth, and syntactic `fuse` count iteratively.
+task measure-cst-metrics
+  take tree, like root-node
+
+  like cst-metrics
+
+  save total-nodes, 0
+  save maximum-depth, 0
+  save fuse-count, 0
+
+  save stack, like list, like cst-measure-frame
     make list
   sift tree
     case root
       walk nodes
         take top
-        stack/push(top)
+        stack/push
+          make cst-measure-frame
+            bind item, top
+            bind depth, 1
   walk test
     hook test, is-above(stack/length, 0)
     hook hold
-      save current, stack/pop()
-      sift current
+      save frame, stack/pop()
+      save total-nodes, add(total-nodes, 1)
+      fork test, is-above(frame/depth, maximum-depth)
+        hold
+          save maximum-depth, frame/depth
+      save next-depth, add(frame/depth, 1)
+      sift frame/item
         case group
           fork test, is-above(nodes/length, 0)
             hold
@@ -299,20 +334,98 @@ task count-fuses
                 case name
                   fork test, is-equal(render-head(first), 'fuse')
                     hold
-                      save count, add(count, 1)
-                miss save count, count
+                      save fuse-count, add(fuse-count, 1)
+                miss save fuse-count, fuse-count
           walk nodes
             take child
-            stack/push(child)
+            stack/push
+              make cst-measure-frame
+                bind item, child
+                bind depth, next-depth
+        case name
+          walk parts
+            take part
+            stack/push
+              make cst-measure-frame
+                bind item, part
+                bind depth, next-depth
+        case text
+          walk parts
+            take part
+            stack/push
+              make cst-measure-frame
+                bind item, part
+                bind depth, next-depth
         case interpolation
           sift group
             case some
               link inner
-              stack/push(inner)
+              stack/push
+                make cst-measure-frame
+                  bind item, inner
+                  bind depth, next-depth
             case none
               turn next
         miss turn next
-  back count
+  back
+    make cst-metrics
+      bind node, total-nodes
+      bind deep, maximum-depth
+      bind fuses, fuse-count
+
+# Check CST node count and CST nesting depth against `caps` (usable on both
+# unexpanded and expanded trees, even when milling fails).
+task check-cst-caps
+  take file, like text
+  take tree, like root-node
+  take caps, like code-caps
+    fall call make-code-caps
+
+  like list, like code-cap-finding
+
+  save findings, like list, like code-cap-finding
+    make list
+  save metrics, measure-cst-metrics(tree)
+  save node-limit, expanded-node-limit(caps)
+
+  fork test, is-above(metrics/node, node-limit)
+    hold
+      save finding
+        call cap-finding
+          bind cap, 'node'
+          bind measured, metrics/node
+          bind limit, node-limit
+          bind message
+            'syntax tree builds {metrics/node} CST nodes and the expanded node cap is {node-limit}'
+          bind file, file
+          bind at, cap-zero-span(file)
+          bind hint, 'reduce template expansion or raise `limit node` in sandbox.term'
+      findings/push(finding)
+  save cst-depth-limit, multiply(caps/deep, 4)
+
+  fork test, and(is-above(cst-depth-limit, 0), is-above(metrics/deep, cst-depth-limit))
+    hold
+      save finding
+        call cap-finding
+          bind cap, 'deep'
+          bind measured, metrics/deep
+          bind limit, cst-depth-limit
+          bind message
+            'syntax tree nests {metrics/deep} CST levels deep and the CST deep cap is {cst-depth-limit}'
+          bind file, file
+          bind at, cap-zero-span(file)
+          bind hint
+            'flatten nested blocks or expressions, or raise `limit deep` in sandbox.term'
+      findings/push(finding)
+  back findings
+
+# Count `fuse` heads across a parsed concrete syntax tree iteratively.
+task count-fuses
+  take tree, like root-node
+
+  like number
+
+  back measure-cst-metrics(tree)/fuses
 
 task handle-span-or
   take handle, like node-handle

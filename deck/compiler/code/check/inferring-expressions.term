@@ -66,6 +66,7 @@ load @term/base/text
   find index-of
   find last-index-of
   find substring
+  find starts-with
   find char-count
   find char-at
   find to-upper-case
@@ -90,6 +91,8 @@ load ../compile/node
   find string-type
   find unit-type
   find unknown-type
+  find error-type
+  find is-error-type
   find dynamic-type
   find with-type
   find expression-span
@@ -196,6 +199,15 @@ form arranged
   link node, like expression
   link arrangement, like arrangement
 
+# a single flow-sensitive narrowing learned from a condition branch
+form narrowing-fact
+  case variant-fact
+    link path, like text
+    link variant, like text
+  case type-fact
+    link local-name, like text
+    link narrowed-type, like type
+
 # ---- the cluster, the tasks parts 5 to 7 fill ----
 # check every statement of a body against the task's result, each written back where
 # it stood (part 5). A BODY IS A
@@ -245,6 +257,20 @@ task check-body-at
     fork test, answers-unknown
       hold
         save kept, declared-by-return(one, body, result)
+    # early-return guard narrowing: when an `if` without `miss` exits on every branch
+    # and negating its condition narrows a local or field path, fold the remaining
+    # statements into its `otherwise` branch so narrowing and `sift` rewriting reach
+    # every subsequent statement
+    fork test, is-below(add(idx, 1), total)
+      hold
+        save wrapped, fold-early-exit-guard(st, kept, body, add(idx, 1), body-env)
+        sift wrapped
+          case some
+            link guard-node
+            push(out, check-statement-at(st, guard-node, body-env, result, in-tail))
+            halt
+          case none
+            save idx, idx
     save stmt-tail, and(in-tail, is-equal(add(idx, 1), total))
     push(out, check-statement-at(st, kept, body-env, result, stmt-tail))
     save idx, add(idx, 1)
@@ -639,6 +665,28 @@ task is-loose-hash
       back holds-loose(st, given)
     miss back false
 
+# whether an expression benefits from an expected contextual type (collections,
+# closures, overloaded constructions, and conditional expressions)
+task is-contextual-expression
+  take node, like expression
+
+  like boolean
+
+  mark private
+
+  sift node
+    case array
+      back true
+    case map
+      back true
+    case closure
+      back true
+    case record
+      back true
+    case conditional
+      back true
+    miss back false
+
 # whether an expression is a list or hash literal, the two a place's wanted type can
 # reach (decision 011 of term/compiler)
 task is-made-in-place
@@ -655,14 +703,8 @@ task is-made-in-place
       back true
     miss back false
 
-# THE TYPE A CALL'S LIST OR HASH LITERAL WANTS, at its position, read off the
-# callee's signature instantiated for it: a
-# parameter loose at any depth, none for anything else. A literal handed a loose
-# parameter is held by nothing else, so it
-# takes the parameter's type and each element boxes (decision 011 of term/compiler,
-# rule 1). The name is a direct call
-# of a task: a bare method's receiver and a task value keep inferring the literal by
-# itself
+# THE TYPE A CALL'S ARGUMENT WANTS, at its position, read off the callee's signature
+# instantiated for it
 task wanted-of-argument
   take st, like infer-state
   take name, like text
@@ -686,22 +728,13 @@ task wanted-of-argument
   fork test, not(is-below(at, declared/params/length))
     hold
       back make none
-  fork test, not(holds-loose(st, get(declared/params, at)))
-    hold
-      back make none
   save instance, instantiate(declared, st/sub)
   save param, get(instance/params, at)
   back make some, param
 
 # an expression inferred with the type its place wants handed down, none where
-# nothing is wanted. A list literal wanted
-# as a list whose element is a number of a width, or `unknown` or `dynamic` at any
-# depth, takes that element, and a hash
-# literal wanted loose takes the hash's key and value (the `array` and `map` cases
-# read it, decision 011 of term/compiler,
-# rule 1). The wanted element is cleared after it, where the original cleared it in
-# a `finally` (decision 032 section
-# 4.9) (part 5)
+# nothing is wanted. Pushes expected types uniformly into closures, overloaded
+# variant constructions, list/map literals, and conditional expressions (part 5)
 task infer-wanted
   take st, like infer-state
   take node, like expression
@@ -714,47 +747,50 @@ task infer-wanted
   like inferred
 
   sift node
+    case closure
+      back infer-closure-with(st, node, env, wanted)
+    case record
+      back infer-record-with(st, node, env, wanted)
+    case conditional
+      back infer-conditional-with(st, node, env, wanted)
     case array
+      save previous-wanted, st/wanted-element
       sift wanted
         case some
           link wanted-type
-          save wanted-list, resolve-held(st, wanted-type)
+          save wanted-list, unfold-held(st, resolve-held(st, wanted-type))
           sift wanted-list
             case array
               link wanted-element-of
               save element, resolve-held(st, wanted-element-of)
-              sift element
-                case number
-                  link element-width
-                  fork test, is-unequal(element-width, '')
-                    hold
-                      save st/wanted-element, make some, element
-                miss
-                  fork test, holds-loose(st, element)
-                    hold
-                      save st/wanted-element, make some, element
-            miss save nothing, 0
+              save st/wanted-element, make some, element
+            miss save st/wanted-element, make none
         case none
-          save nothing, 0
+          save st/wanted-element, make none
+      save answer, infer-expression(st, node, env)
+      save st/wanted-element, previous-wanted
+      back answer
     case map
+      save previous-wanted, st/wanted-element
       sift wanted
         case some
           link wanted-type
-          save wanted-hash, resolve-held(st, wanted-type)
-          fork test, is-loose-hash(st, wanted-hash)
-            hold
+          save wanted-hash, unfold-held(st, resolve-held(st, wanted-type))
+          sift wanted-hash
+            case map
               save st/wanted-element, make some, wanted-hash
+            miss save st/wanted-element, make none
         case none
-          save nothing, 0
-    miss save nothing, 0
-  # cleared after the inference. A raise is not caught to clear it: this was ported
-  # before Term could raise a caught
-  # value again (term/compiler decision 023), and no task of the check catches a
-  # raise and goes on with the same state
-  # (decision 050, D027 row 26)
-  save answer, infer-expression(st, node, env)
-  save st/wanted-element, make none
-  back answer
+          save st/wanted-element, make none
+      save answer, infer-expression(st, node, env)
+      save st/wanted-element, previous-wanted
+      back answer
+    miss
+      save previous-wanted, st/wanted-element
+      save st/wanted-element, make none
+      save answer, infer-expression(st, node, env)
+      save st/wanted-element, previous-wanted
+      back answer
 
 # AN `if` WHOSE FIRST TEST ASKS WHAT AN `unknown` LOCAL HOLDS (`is-text(value)`),
 # rewritten into the type-arm match a
@@ -780,14 +816,21 @@ task narrows-unknown
       link if-branches
       link if-otherwise
       link if-span
-      # the first branch whose test is a type test of a name no task has
+      # the first branch whose test is a type test (plain or negated) of a name no task has
       save at, -1
       save index, 0
       walk if-branches
         take branch
         fork test, is-below(at, 0)
           hold
-            save tested-at, type-test-of(branch/cond)
+            save branch-condition, branch/cond
+            sift unwrap-negation(branch-condition)
+              case some
+                link inner-condition
+                save branch-condition, inner-condition
+              case none
+                save branch-condition, branch-condition
+            save tested-at, type-test-of(branch-condition)
             sift tested-at
               case some
                 link test-at
@@ -816,7 +859,17 @@ task narrows-unknown
           save node/otherwise, make some, split-list
           back narrowed-of(false, node)
       save first, get(if-branches, 0)
-      save tested-first, type-test-of(first/cond)
+      save first-cond, first/cond
+      save negated, false
+      save unwrapped-cond, unwrap-negation(first-cond)
+      sift unwrapped-cond
+        case some
+          link inner-cond
+          save first-cond, inner-cond
+          save negated, true
+        case none
+          save negated, false
+      save tested-first, type-test-of(first-cond)
       save test-name, ''
       save test-label, ''
       save subject-name, ''
@@ -846,7 +899,6 @@ task narrows-unknown
             miss save nothing, 0
         case none
           save nothing, 0
-      save first-cond, first/cond
       save cond-args, make list
       save cond-is-call, false
       sift first-cond
@@ -874,17 +926,23 @@ task narrows-unknown
       save subject, get(cond-args, 0)
       save rest, list-from(if-branches, 1)
       save otherwise-list, otherwise-of(rest, if-otherwise)
+      save positive-body, first/body
+      save negative-body, otherwise-list
+      fork test, negated
+        hold
+          save positive-body, otherwise-list
+          save negative-body, first/body
       save arm
         make match-case
           bind label, test-label
-          bind body, first/body
+          bind body, positive-body
       save cases, make list
       push(cases, arm)
       save made
         make statement/match
           bind subject, subject
           bind cases, cases
-          bind otherwise, make some, otherwise-list
+          bind otherwise, make some, negative-body
           bind span, if-span
       back narrowed-of(true, placed-like(made, node))
     miss back narrowed-of(false, node)
@@ -919,9 +977,17 @@ task narrows-case
           back narrowed-of(false, node)
       save first, get(if-branches, 0)
       save first-cond, first/cond
+      save negated, false
+      sift unwrap-negation(first-cond)
+        case some
+          link inner-cond
+          save first-cond, inner-cond
+          save negated, true
+        case none
+          save negated, false
       save called-name, ''
       save subject, first-cond
-      save subject-name, ''
+      save subject-path, ''
       save fits-shape, false
       sift first-cond
         case call
@@ -933,27 +999,18 @@ task narrows-case
               sift cond-callee
                 case variable
                   link cond-callee-name
-                  sift subject
-                    case variable
-                      link cond-subject-name
+                  save candidate-path, narrow-path-key(subject)
+                  fork test, is-unequal(candidate-path, '')
+                    hold
                       save called-name, cond-callee-name
-                      save subject-name, cond-subject-name
+                      save subject-path, candidate-path
                       save fits-shape, true
-                    miss save nothing, 0
                 miss save nothing, 0
         miss save nothing, 0
       fork test, not(fits-shape)
         hold
           back narrowed-of(false, node)
-      # `/^is-(.+)$/` over the name with an overload's suffix removed
-      save stripped, strip-overload-suffix(called-name)
-      save label, ''
-      fork test
-        and is-above(char-count(stripped), 3)
-          is-equal(substring(stripped, 0, 3), 'is-')
-        hold
-          save label, substring(stripped, 3)
-      save held, held-local(st, env, subject-name)
+      save held, held-path-type(st, env, subject)
       save held-name, ''
       sift held
         case some
@@ -965,10 +1022,14 @@ task narrows-case
             miss save nothing, 0
         case none
           save nothing, 0
+      save label, predicate-variant-label(called-name, held-name)
       fork test, or(is-equal(label, ''), is-equal(held-name, ''))
         hold
           back narrowed-of(false, node)
       fork test, not(enum-holds(st, held-name, label))
+        hold
+          back narrowed-of(false, node)
+      fork test, not(is-trusted-variant-predicate(st, env, called-name, held-name, label))
         hold
           back narrowed-of(false, node)
       save variants, st/enums/get(held-name)
@@ -980,13 +1041,19 @@ task narrows-case
         fork test, is-unequal(variant, label)
           hold
             push(others, variant)
-      save own, selected-fields(st, env, held-name, label, first/body)
+      save positive-body, first/body
+      save negative-body, otherwise-list
+      fork test, negated
+        hold
+          save positive-body, otherwise-list
+          save negative-body, first/body
+      save own, selected-fields(st, env, held-name, label, positive-body)
       save no-fields, make list
       save last, make some, no-fields
       fork test, is-equal(others/length, 1)
         hold
           save last
-            selected-fields(st, env, held-name, get(others, 0), otherwise-list)
+            selected-fields(st, env, held-name, get(others, 0), negative-body)
       save own-binds, make list
       save last-binds, make list
       save refused, false
@@ -1006,21 +1073,21 @@ task narrows-case
       # true anyway
       fork test
         or refused
-          and(is-equal(others/length, 0), is-above(otherwise-list/length, 0))
+          and(is-equal(others/length, 0), is-above(negative-body/length, 0))
         hold
           back narrowed-of(false, node)
       save cases, make list
-      push(cases, case-arm(label, first/body, own-binds))
+      push(cases, case-arm(label, positive-body, own-binds))
       fork test, is-equal(others/length, 1)
         hold
-          push(cases, case-arm(get(others, 0), otherwise-list, last-binds))
+          push(cases, case-arm(get(others, 0), negative-body, last-binds))
       fork test, is-above(others/length, 1)
         hold
           save closed-otherwise
             make statement/match
               bind subject, subject
               bind cases, cases
-              bind otherwise, make some, otherwise-list
+              bind otherwise, make some, negative-body
               bind span, if-span
           back narrowed-of(true, placed-like(closed-otherwise, node))
       save made
@@ -1706,14 +1773,12 @@ task bind-member-method
       link method-nick
       link method-tag
       link method-span
-      # a narrowed case subject reads its variant's fields, never a method
-      sift method-target
-        case variable
-          link narrowed-target
-          fork test, st/narrowing/has(narrowed-target)
-            hold
-              back current
-        miss save nothing, 0
+      # a narrowed case subject (local or field path) reads its variant's fields, never a method
+      save narrowed-target-path, narrow-path-key(method-target)
+      fork test
+        and(is-unequal(narrowed-target-path, ''), st/narrowing/has(narrowed-target-path))
+        hold
+          back current
       save target-node, method-target
       save target-known, expression-type(method-target)
       save target-held, unknown-type()
@@ -3277,8 +3342,24 @@ task try-coerce-cast
   fork test, is-unequal(coerce-type-name(sig-res), to-name)
     hold
       back make none
-  unify-at(st, actual, get(sig/params, 0), where)
-  unify-at(st, expected, sig-res, where)
+  save saved-bindings, make hash
+  walk st/sub/bindings/keys()
+    take binding-key
+    save saved-bindings/{binding-key}, st/sub/bindings/get(binding-key)
+  save saved-origin, make hash
+  walk st/sub/origin/keys()
+    take origin-key
+    save saved-origin/{origin-key}, st/sub/origin/get(origin-key)
+  save param-unified, unify-at(st, actual, get(sig/params, 0), where)
+  save result-unified, false
+  fork test, param-unified
+    hold
+      save result-unified, unify-at(st, expected, sig-res, where)
+  fork test, not(and(param-unified, result-unified))
+    hold
+      save st/sub/bindings, saved-bindings
+      save st/sub/origin, saved-origin
+      back make none
 
   save cast-callee
     make expression/variable
@@ -3339,7 +3420,991 @@ task intersect-narrowing
         save out/{key}, survived/get(key)
   back out
 
-# drop every active narrowing whose variable is reassigned anywhere in `body` (for
+# canonical dotted/slashed key for a local variable or pure field path (`x`, `order/customer`)
+task narrow-path-key
+  take node, like expression
+
+  like text
+
+  mark private
+  mark roam
+
+  sift node
+    case variable
+      link variable-name
+      back variable-name
+    case member
+      link member-target
+      link member-name
+      link member-index
+      sift member-index
+        case none
+          save parent-key, narrow-path-key(member-target)
+          fork test, is-unequal(parent-key, '')
+            hold
+              back '{parent-key}/{member-name}'
+          back ''
+        case some
+          back ''
+    miss back ''
+
+# leading local variable name of a narrowing path (`order` for `order/customer`)
+task path-root-name
+  take path, like text
+
+  like text
+
+  mark private
+
+  save slash-index, index-of(path, '/')
+
+  fork test, is-above(slash-index, 0)
+    hold
+      back substring(path, 0, slash-index)
+  back path
+
+# remove a narrowed path and any deeper nested paths under it (e.g. assigning `order` drops `order/customer`)
+task invalidate-narrowing-prefix
+  take st, like infer-state
+  take target-path, like text
+
+  mark private
+
+  fork test, is-equal(target-path, '')
+    hold
+      back
+  save prefix, '{target-path}/'
+  save keys, make list
+
+  walk st/narrowing/keys()
+    take key
+    push(keys, key)
+  walk keys
+    take key
+    fork test, or(is-equal(key, target-path), starts-with(key, prefix))
+      hold
+        st/narrowing/remove(key)
+
+# pure lookup of the resolved type of a local or field path (`x`, `order/customer`),
+# respecting any active variant narrowings along the prefix
+task held-path-type
+  take st, like infer-state
+  take env
+    like hash
+      like text
+      like scheme
+  take node, like expression
+
+  like maybe, like type
+
+  mark private
+  mark roam
+
+  sift node
+    case variable
+      link variable-name
+      back held-local(st, env, variable-name)
+    case member
+      link member-target
+      link member-name
+      link member-index
+      sift member-index
+        case some
+          back make none
+        case none
+          save target-option, held-path-type(st, env, member-target)
+          sift target-option
+            case none
+              back make none
+            case some
+              link target-raw
+              save target-type, unfold-held(st, resolve-held(st, target-raw))
+              save target-path, narrow-path-key(member-target)
+              fork test
+                and(is-unequal(target-path, ''), st/narrowing/has(target-path))
+                hold
+                  save variant, st/narrowing/get(target-path)
+                  save owner-name, ''
+                  sift target-type
+                    case named
+                      link target-form
+                      fork test, st/case-fields/has('{target-form}/{variant}')
+                        hold
+                          save owner-name, target-form
+                    miss save owner-name, owner-name
+                  save variant-table, fields-of(st/variant-fields, variant)
+                  fork test, is-unequal(owner-name, '')
+                    hold
+                      save variant-table, fields-of(st/case-fields, '{owner-name}/{variant}')
+                  sift variant-table
+                    case some
+                      link fields-map
+                      fork test, fields-map/has(member-name)
+                        hold
+                          save form-owner, owner-name
+                          fork test, is-equal(form-owner, '')
+                            hold
+                              fork test, st/variant-enum/has(variant)
+                                hold
+                                  save form-owner, st/variant-enum/get(variant)
+                          save generic-arguments
+                            arguments-by-generic(generics-of(st, form-owner), target-type)
+                          save field-type
+                            resolve-held st
+                              seed-given-type(st, fields-map/get(member-name), generic-arguments)
+                          back make some, field-type
+                    case none
+                      save owner-name, owner-name
+              sift target-type
+                case named
+                  link form-name
+                  fork test, st/records/has(form-name)
+                    hold
+                      save own-fields, st/records/get(form-name)
+                      fork test, own-fields/has(member-name)
+                        hold
+                          save generic-arguments
+                            arguments-by-generic(generics-of(st, form-name), target-type)
+                          save field-type
+                            resolve-held st
+                              seed-given-type(st, own-fields/get(member-name), generic-arguments)
+                          back make some, field-type
+                  back make none
+                miss back make none
+    miss back make none
+
+# unwrap `not(expr)` whether lowered as `unary/not` or a call to `not`
+task unwrap-negation
+  take condition, like expression
+
+  like maybe, like expression
+
+  mark private
+
+  sift condition
+    case unary
+      link unary-operator
+      link unary-operand
+      sift unary-operator
+        case not
+          back make some, unary-operand
+        miss back make none
+    case call
+      link call-callee
+      link call-arguments
+      fork test, is-equal(call-arguments/length, 1)
+        hold
+          sift call-callee
+            case variable
+              link callee-identifier
+              fork test, is-equal(callee-identifier, 'not')
+                hold
+                  save inner-argument, get(call-arguments, 0)
+                  back make some, inner-argument
+            miss back make none
+      back make none
+    miss back make none
+
+# whether a statement list unconditionally exits control flow (`back`, `halt`, `turn next`,
+# or an exhaustive `if`/`sift` where every arm exits)
+task body-always-exits
+  take body, like list, like statement
+
+  like boolean
+
+  mark private
+  mark roam
+
+  walk body
+    take one
+    sift one
+      case return
+        back true
+      case throw
+        back true
+      case break
+        back true
+      case continue
+        back true
+      case if
+        link if-branches
+        link if-otherwise
+        sift if-otherwise
+          case some
+            link otherwise-body
+            save all-exit, body-always-exits(otherwise-body)
+            walk if-branches
+              take branch
+              fork test, not(body-always-exits(branch/body))
+                hold
+                  save all-exit, false
+            fork test, all-exit
+              hold
+                back true
+          case none
+            turn next
+      case match
+        link match-subject
+        link match-cases
+        link match-otherwise
+        save has-fallback, false
+        save all-exit, is-above(match-cases/length, 0)
+        walk match-cases
+          take arm
+          fork test, not(body-always-exits(arm/body))
+            hold
+              save all-exit, false
+        sift match-otherwise
+          case some
+            link otherwise-body
+            save has-fallback, true
+            fork test, not(body-always-exits(otherwise-body))
+              hold
+                save all-exit, false
+          case none
+            save has-fallback, false
+        fork test, and(all-exit, has-fallback)
+          hold
+            back true
+      miss turn next
+  back false
+
+# primitive type corresponding to an `unknown` type-test label (`is-text`, `is-number`, ...)
+task narrowed-type-for-label
+  take label, like text
+
+  like maybe, like type
+
+  mark private
+
+  fork test, or(is-equal(label, 'text'), is-equal(label, 'string'))
+    hold
+      back make some, string-type()
+  fork test, or(is-equal(label, 'number'), is-equal(label, 'integer'))
+    hold
+      back make some, number-type()
+  fork test, is-equal(label, 'float')
+    hold
+      back make some, float-type()
+  fork test, is-equal(label, 'boolean')
+    hold
+      back make some, boolean-type()
+  back make none
+
+# remaining single variant of a two-variant enum when `excluded` is ruled out, else ''
+task sole-other-variant
+  take st, like infer-state
+  take enum-name, like text
+  take excluded, like text
+
+  like text
+
+  mark private
+
+  fork test, not(st/enums/has(enum-name))
+    hold
+      back ''
+  save others, make list
+  walk st/enums/get(enum-name)
+    take variant
+    fork test, is-unequal(variant, excluded)
+      hold
+        push(others, variant)
+  fork test, is-equal(others/length, 1)
+    hold
+      back get(others, 0)
+  back ''
+
+# literal equality narrowing for one orientation `(subject-side, literal-side)`
+task equality-narrowing-side
+  take st, like infer-state
+  take env
+    like hash
+      like text
+      like scheme
+  take subject-side, like expression
+  take literal-side, like expression
+  take positive, like boolean
+
+  like list, like narrowing-fact
+
+  mark private
+
+  save out, make list
+
+  # 1. tag equality on a sum value: `is-equal(x/kind, 'some')`
+  sift subject-side
+    case member
+      link tag-target
+      link tag-field
+      link tag-index
+      sift tag-index
+        case none
+          sift literal-side
+            case string
+              link literal-tag
+              save target-path, narrow-path-key(tag-target)
+              fork test, is-unequal(target-path, '')
+                hold
+                  sift held-path-type(st, env, tag-target)
+                    case some
+                      link target-raw
+                      save target-type, unfold-held(st, resolve-held(st, target-raw))
+                      sift target-type
+                        case named
+                          link form-name
+                          fork test
+                            and st/union-tags/has(form-name)
+                              and(is-equal(st/union-tags/get(form-name), tag-field), enum-holds(st, form-name, literal-tag))
+                            hold
+                              fork test, positive
+                                hold
+                                  push out
+                                    make narrowing-fact/variant-fact
+                                      bind path, target-path
+                                      bind variant, literal-tag
+                                  back out
+                                miss
+                                  save other, sole-other-variant(st, form-name, literal-tag)
+                                  fork test, is-unequal(other, '')
+                                    hold
+                                      push out
+                                        make narrowing-fact/variant-fact
+                                          bind path, target-path
+                                          bind variant, other
+                                  back out
+                        miss save target-path, target-path
+                    case none
+                      save target-path, target-path
+            miss save tag-field, tag-field
+        case some
+          save tag-field, tag-field
+    miss save nothing-tag, 0
+
+  # 2. constructor equality: `is-equal(x, make none)` / `is-equal(order/customer, make none)`
+  save subject-path, narrow-path-key(subject-side)
+  fork test, is-unequal(subject-path, '')
+    hold
+      sift literal-side
+        case record
+          link constructor-name
+          link constructor-fields
+          fork test, is-equal(constructor-fields/length, 0)
+            hold
+              sift held-path-type(st, env, subject-side)
+                case some
+                  link subject-raw
+                  save subject-type, unfold-held(st, resolve-held(st, subject-raw))
+                  sift subject-type
+                    case named
+                      link form-name
+                      fork test, enum-holds(st, form-name, constructor-name)
+                        hold
+                          fork test, positive
+                            hold
+                              push out
+                                make narrowing-fact/variant-fact
+                                  bind path, subject-path
+                                  bind variant, constructor-name
+                              back out
+                            miss
+                              save other, sole-other-variant(st, form-name, constructor-name)
+                              fork test, is-unequal(other, '')
+                                hold
+                                  push out
+                                    make narrowing-fact/variant-fact
+                                      bind path, subject-path
+                                      bind variant, other
+                              back out
+                    miss save constructor-name, constructor-name
+                case none
+                  save constructor-name, constructor-name
+        case string
+          link literal-text
+          sift held-path-type(st, env, subject-side)
+            case some
+              link subject-raw
+              save subject-type, unfold-held(st, resolve-held(st, subject-raw))
+              sift subject-type
+                case named
+                  link form-name
+                  fork test, enum-holds(st, form-name, literal-text)
+                    hold
+                      fork test, positive
+                        hold
+                          push out
+                            make narrowing-fact/variant-fact
+                              bind path, subject-path
+                              bind variant, literal-text
+                          back out
+                        miss
+                          save other, sole-other-variant(st, form-name, literal-text)
+                          fork test, is-unequal(other, '')
+                            hold
+                              push out
+                                make narrowing-fact/variant-fact
+                                  bind path, subject-path
+                                  bind variant, other
+                          back out
+                miss save literal-text, literal-text
+            case none
+              save literal-text, literal-text
+        miss save subject-path, subject-path
+
+  # 3. literal equality on an `unknown` or `dynamic` local: `is-equal(status, 'ok')`
+  fork test, positive
+    hold
+      sift subject-side
+        case variable
+          link local-name
+          save local-held, held-local(st, env, local-name)
+          sift local-held
+            case some
+              link held-type
+              save loose-local, false
+              sift held-type
+                case unknown
+                  save loose-local, true
+                case dynamic
+                  save loose-local, true
+                miss save loose-local, false
+              fork test, loose-local
+                hold
+                  sift literal-side
+                    case string
+                      push out
+                        make narrowing-fact/type-fact
+                          bind local-name, local-name
+                          bind narrowed-type, string-type()
+                    case integer
+                      push out
+                        make narrowing-fact/type-fact
+                          bind local-name, local-name
+                          bind narrowed-type, number-type()
+                    case float
+                      push out
+                        make narrowing-fact/type-fact
+                          bind local-name, local-name
+                          bind narrowed-type, float-type()
+                    case boolean
+                      push out
+                        make narrowing-fact/type-fact
+                          bind local-name, local-name
+                          bind narrowed-type, boolean-type()
+                    miss save loose-local, loose-local
+            case none
+              save local-name, local-name
+        miss back out
+  back out
+
+# extract the variant label from either a bare `is-<variant>` call or a
+# receiver-dispatched `<form>_is-<variant>` method call (stripping overload suffixes)
+task predicate-variant-label
+  take callee-identifier, like text
+  take form-name, like text
+
+  like text
+
+  mark private
+
+  save stripped, strip-overload-suffix(callee-identifier)
+  fork test
+    and is-above(char-count(stripped), 3)
+      is-equal(substring(stripped, 0, 3), 'is-')
+    hold
+      back substring(stripped, 3)
+  fork test, is-unequal(form-name, '')
+    hold
+      save prefixed, '{form-name}_is-'
+      save prefix-size, char-count(prefixed)
+      fork test
+        and is-above(char-count(stripped), prefix-size)
+          is-equal(substring(stripped, 0, prefix-size), prefixed)
+        hold
+          back substring(stripped, prefix-size)
+      save marker-index, last-index-of(stripped, '_is-')
+      fork test, is-above(marker-index, 0)
+        hold
+          save owner-prefix, substring(stripped, 0, marker-index)
+          fork test
+            or is-equal(owner-prefix, form-name)
+              is-equal('{owner-prefix}__form', form-name)
+            hold
+              back substring(stripped, add(marker-index, 4))
+  back ''
+
+# whether a statement list is a single `back true` or `back false` matching `expected-boolean`
+task body-returns-boolean-literal
+  take statements, like list, like statement
+  take expected-boolean, like boolean
+
+  like boolean
+
+  mark private
+
+  fork test, is-unequal(statements/length, 1)
+    hold
+      back false
+  sift get(statements, 0)
+    case return
+      link return-value
+      sift return-value
+        case some
+          link returned-expression
+          sift returned-expression
+            case boolean
+              link literal-value
+              back is-equal(literal-value, expected-boolean)
+            miss back false
+        case none
+          back false
+    miss back false
+
+# verify that a method body is a canonical variant predicate (`sift self / case <v> -> back true / others -> back false`)
+task is-canonical-variant-predicate-body
+  take st, like infer-state
+  take form-name, like text
+  take variant-label, like text
+  take parameters, like list, like function-param
+  take body, like list, like statement
+
+  like boolean
+
+  mark private
+
+  fork test, or(is-unequal(parameters/length, 1), is-unequal(body/length, 1))
+    hold
+      back false
+  save self-name, get(parameters, 0)/name
+  sift get(body, 0)
+    case match
+      link match-subject
+      link match-cases
+      link match-otherwise
+      sift match-subject
+        case variable
+          link subject-name
+          fork test, is-unequal(subject-name, self-name)
+            hold
+              back false
+        miss back false
+      save saw-target, false
+      save covered-count, 0
+      walk match-cases
+        take match-arm
+        fork test, is-equal(match-arm/label, variant-label)
+          hold
+            fork test, not(body-returns-boolean-literal(match-arm/body, true))
+              hold
+                back false
+            save saw-target, true
+          miss
+            fork test, not(body-returns-boolean-literal(match-arm/body, false))
+              hold
+                back false
+        save covered-count, add(covered-count, 1)
+      fork test, not(saw-target)
+        hold
+          back false
+      sift match-otherwise
+        case some
+          link miss-body
+          back body-returns-boolean-literal(miss-body, false)
+        case none
+          fork test, st/enums/has(form-name)
+            hold
+              back is-equal(covered-count, st/enums/get(form-name)/length)
+          back false
+    miss back false
+
+# verify that a mangled `<form>_is-<variant>` method is a genuine variant test
+task is-verified-variant-method
+  take st, like infer-state
+  take mangled-name, like text
+  take form-name, like text
+  take variant-label, like text
+
+  like boolean
+
+  mark private
+
+  save found-function, false
+  walk st/program
+    take statement-node
+    sift statement-node
+      case function
+        link function-name
+        link function-params
+        link function-body
+        fork test, is-equal(function-name, mangled-name)
+          hold
+            save found-function, true
+            fork test, and(is-equal(statement-node/stub, true), is-equal(function-body/length, 0))
+              hold
+                back
+                  and is-equal(form-name, 'maybe')
+                    or(is-equal(variant-label, 'some'), is-equal(variant-label, 'none'))
+            back
+              is-canonical-variant-predicate-body
+                st
+                form-name
+                variant-label
+                function-params
+                function-body
+      miss turn next
+  fork test, not(found-function)
+    hold
+      back
+        and is-equal(form-name, 'maybe')
+          or(is-equal(variant-label, 'some'), is-equal(variant-label, 'none'))
+  back false
+
+# guard both `narrows-case` and `collect-branch-narrowings` so user-defined
+# `task is-<variant>`, local shadowing variables, or custom non-canonical methods
+# are never silently rewritten to `match` or trusted for control-flow narrowing
+task is-trusted-variant-predicate
+  take st, like infer-state
+  take env
+    like hash
+      like text
+      like scheme
+  take callee-name, like text
+  take form-name, like text
+  take variant-label, like text
+
+  like boolean
+
+  mark private
+
+  fork test, and(env/has(callee-name), not(is-module-binding(st, env, callee-name)))
+    hold
+      back false
+  save stripped, strip-overload-suffix(callee-name)
+  fork test
+    and is-above(char-count(stripped), 3)
+      is-equal(substring(stripped, 0, 3), 'is-')
+    hold
+      fork test, or(st/functions/has(callee-name), env/has(callee-name))
+        hold
+          back false
+      fork test, st/method-table/has(form-name)
+        hold
+          save form-methods, st/method-table/get(form-name)
+          fork test, form-methods/has(callee-name)
+            hold
+              back
+                is-verified-variant-method
+                  st
+                  form-methods/get(callee-name)
+                  form-name
+                  variant-label
+      back true
+  fork test, st/own-task-files/has(callee-name)
+    hold
+      back false
+  back is-verified-variant-method(st, callee-name, form-name, variant-label)
+
+# extract all flow-sensitive narrowings implied when `condition` evaluates to `truthy`
+task collect-branch-narrowings
+  take st, like infer-state
+  take env
+    like hash
+      like text
+      like scheme
+  take condition, like expression
+  take truthy, like boolean
+
+  like list, like narrowing-fact
+
+  mark private
+  mark roam
+
+  save out, make list
+
+  # 1. negation flips polarity
+  sift unwrap-negation(condition)
+    case some
+      link inner-condition
+      back collect-branch-narrowings(st, env, inner-condition, not(truthy))
+    case none
+      save nothing-neg, 0
+
+  # 2. compound conjunction/disjunction and equality operators
+  sift condition
+    case binary
+      link binary-operator
+      link binary-left
+      link binary-right
+      sift binary-operator
+        case both
+          fork test, truthy
+            hold
+              save saved-narrowing, copy-text-hash(st/narrowing)
+              save scratch-env, copy-env(env)
+              save left-facts, collect-branch-narrowings(st, scratch-env, binary-left, true)
+              walk left-facts
+                take fact
+                push(out, fact)
+              apply-narrowing-facts(st, scratch-env, left-facts)
+              save right-facts, collect-branch-narrowings(st, scratch-env, binary-right, true)
+              walk right-facts
+                take fact
+                push(out, fact)
+              save st/narrowing, saved-narrowing
+              back out
+          back out
+        case either
+          fork test, not(truthy)
+            hold
+              save saved-narrowing, copy-text-hash(st/narrowing)
+              save scratch-env, copy-env(env)
+              save left-facts, collect-branch-narrowings(st, scratch-env, binary-left, false)
+              walk left-facts
+                take fact
+                push(out, fact)
+              apply-narrowing-facts(st, scratch-env, left-facts)
+              save right-facts, collect-branch-narrowings(st, scratch-env, binary-right, false)
+              walk right-facts
+                take fact
+                push(out, fact)
+              save st/narrowing, saved-narrowing
+              back out
+          back out
+        case equal
+          walk equality-narrowing-side(st, env, binary-left, binary-right, truthy)
+            take fact
+            push(out, fact)
+          walk equality-narrowing-side(st, env, binary-right, binary-left, truthy)
+            take fact
+            push(out, fact)
+          back out
+        case unequal
+          walk equality-narrowing-side(st, env, binary-left, binary-right, not(truthy))
+            take fact
+            push(out, fact)
+          walk equality-narrowing-side(st, env, binary-right, binary-left, not(truthy))
+            take fact
+            push(out, fact)
+          back out
+        miss back out
+    case call
+      link call-callee
+      link call-arguments
+      sift call-callee
+        case variable
+          link callee-identifier
+          # unlowered `and(a, b)` / `or(a, b)` / `is-equal(a, b)` / `is-unequal(a, b)`
+          fork test, is-equal(call-arguments/length, 2)
+            hold
+              save first-argument, get(call-arguments, 0)
+              save second-argument, get(call-arguments, 1)
+              fork test, and(is-equal(callee-identifier, 'and'), truthy)
+                hold
+                  save saved-narrowing, copy-text-hash(st/narrowing)
+                  save scratch-env, copy-env(env)
+                  save left-facts
+                    collect-branch-narrowings(st, scratch-env, first-argument, true)
+                  walk left-facts
+                    take fact
+                    push(out, fact)
+                  apply-narrowing-facts(st, scratch-env, left-facts)
+                  save right-facts
+                    collect-branch-narrowings(st, scratch-env, second-argument, true)
+                  walk right-facts
+                    take fact
+                    push(out, fact)
+                  save st/narrowing, saved-narrowing
+                  back out
+              fork test, and(is-equal(callee-identifier, 'or'), not(truthy))
+                hold
+                  save saved-narrowing, copy-text-hash(st/narrowing)
+                  save scratch-env, copy-env(env)
+                  save left-facts
+                    collect-branch-narrowings(st, scratch-env, first-argument, false)
+                  walk left-facts
+                    take fact
+                    push(out, fact)
+                  apply-narrowing-facts(st, scratch-env, left-facts)
+                  save right-facts
+                    collect-branch-narrowings(st, scratch-env, second-argument, false)
+                  walk right-facts
+                    take fact
+                    push(out, fact)
+                  save st/narrowing, saved-narrowing
+                  back out
+              fork test, is-equal(callee-identifier, 'is-equal')
+                hold
+                  walk equality-narrowing-side(st, env, first-argument, second-argument, truthy)
+                    take fact
+                    push(out, fact)
+                  walk equality-narrowing-side(st, env, second-argument, first-argument, truthy)
+                    take fact
+                    push(out, fact)
+                  back out
+              fork test, is-equal(callee-identifier, 'is-unequal')
+                hold
+                  walk equality-narrowing-side(st, env, first-argument, second-argument, not(truthy))
+                    take fact
+                    push(out, fact)
+                  walk equality-narrowing-side(st, env, second-argument, first-argument, not(truthy))
+                    take fact
+                    push(out, fact)
+                  back out
+          # single-argument predicates: `is-<primitive>(x)` and `is-<variant>(path)`
+          fork test, is-equal(call-arguments/length, 1)
+            hold
+              save subject, get(call-arguments, 0)
+              fork test, truthy
+                hold
+                  sift type-test-of(condition)
+                    case some
+                      link type-test
+                      fork test, not(st/functions/has(type-test/test))
+                        hold
+                          sift held-local(st, env, type-test/subject)
+                            case some
+                              link local-type
+                              save is-loose-local, false
+                              sift local-type
+                                case unknown
+                                  save is-loose-local, true
+                                case dynamic
+                                  save is-loose-local, true
+                                miss save is-loose-local, false
+                              fork test, is-loose-local
+                                hold
+                                  sift narrowed-type-for-label(type-test/label)
+                                    case some
+                                      link primitive-type
+                                      push out
+                                        make narrowing-fact/type-fact
+                                          bind local-name, type-test/subject
+                                          bind narrowed-type, primitive-type
+                                      back out
+                                    case none
+                                      save is-loose-local, is-loose-local
+                            case none
+                              save is-loose-local, false
+                    case none
+                      save nothing-type-test, 0
+              save subject-path, narrow-path-key(subject)
+              fork test, is-unequal(subject-path, '')
+                hold
+                  sift held-path-type(st, env, subject)
+                    case some
+                      link subject-raw
+                      save subject-type, unfold-held(st, resolve-held(st, subject-raw))
+                      sift subject-type
+                        case named
+                          link form-name
+                          save variant-label
+                            predicate-variant-label(callee-identifier, form-name)
+                          fork test
+                            and
+                              and is-unequal(variant-label, '')
+                                enum-holds(st, form-name, variant-label)
+                              is-trusted-variant-predicate(st, env, callee-identifier, form-name, variant-label)
+                            hold
+                              fork test, truthy
+                                hold
+                                  push out
+                                    make narrowing-fact/variant-fact
+                                      bind path, subject-path
+                                      bind variant, variant-label
+                                  back out
+                                miss
+                                  save other, sole-other-variant(st, form-name, variant-label)
+                                  fork test, is-unequal(other, '')
+                                    hold
+                                      push out
+                                        make narrowing-fact/variant-fact
+                                          bind path, subject-path
+                                          bind variant, other
+                                  back out
+                        miss back out
+                    case none
+                      back out
+        miss back out
+    miss back out
+  back out
+
+# apply extracted narrowing facts to `st/narrowing` and `branch-env`
+task apply-narrowing-facts
+  take st, like infer-state
+  take branch-env
+    like hash
+      like text
+      like scheme
+  take facts, like list, like narrowing-fact
+
+  mark private
+
+  walk facts
+    take fact
+    sift fact
+      case variant-fact
+        link path
+        link variant
+        save st/narrowing/{path}, variant
+      case type-fact
+        link local-name
+        link narrowed-type
+        save branch-env/{local-name}, plain-scheme(st, narrowed-type)
+
+# fold a guard `if` whose branches all exit (with no `miss`) over the remaining statements
+# of the enclosing body whenever negating its condition yields at least one narrowing fact
+task fold-early-exit-guard
+  take st, like infer-state
+  take node, like statement
+  take body, like list, like statement
+  take next-index, like number
+  take env
+    like hash
+      like text
+      like scheme
+
+  like maybe, like statement
+
+  mark private
+
+  sift node
+    case if
+      link if-branches
+      link if-otherwise
+      link if-span
+      sift if-otherwise
+        case some
+          back make none
+        case none
+          fork test, is-equal(if-branches/length, 0)
+            hold
+              back make none
+          save all-exit, true
+          save any-negative-fact, false
+          walk if-branches
+            take branch
+            fork test, not(body-always-exits(branch/body))
+              hold
+                save all-exit, false
+            save negative-facts, collect-branch-narrowings(st, env, branch/cond, false)
+            fork test, is-above(negative-facts/length, 0)
+              hold
+                save any-negative-fact, true
+          fork test, or(not(all-exit), not(any-negative-fact))
+            hold
+              back make none
+          save tail-statements, make list
+          save index, next-index
+          walk test
+            hook test, is-below(index, body/length)
+            hook hold
+              push(tail-statements, get(body, index))
+              save index, add(index, 1)
+          save node/otherwise, make some, tail-statements
+          back make some, node
+    miss back make none
+
+# drop every active narrowing whose variable or path root is reassigned anywhere in `body` (for
 # loops, where a write invalidates later iterations)
 task invalidate-assigned-narrowings
   take st, like infer-state
@@ -3354,9 +4419,95 @@ task invalidate-assigned-narrowings
     push(keys, key)
   walk keys
     take key
-    fork test, assigns-name(body, key)
+    save root-name, path-root-name(key)
+    fork test, or(assigns-name(body, root-name), assigns-path(body, key))
       hold
         st/narrowing/remove(key)
+
+# whether a body contains an assignment targeting a member path equal to or prefixing `path`
+task assigns-path
+  take body, like list, like statement
+  take path, like text
+
+  like boolean
+
+  mark private
+  mark roam
+
+  walk body
+    take one
+    sift one
+      case assign
+        link assigned-target
+        save assigned-key, narrow-path-key(assigned-target)
+        fork test
+          and is-unequal(assigned-key, '')
+            or(is-equal(assigned-key, path), starts-with(path, '{assigned-key}/'))
+          hold
+            back true
+      case if
+        link branches
+        link otherwise
+        walk branches
+          take branch
+          fork test, assigns-path(branch/body, path)
+            hold
+              back true
+        sift otherwise
+          case some
+            link rest
+            fork test, assigns-path(rest, path)
+              hold
+                back true
+          case none
+            turn next
+      case while
+        link loop-cond
+        link loop-body
+        fork test, assigns-path(loop-body, path)
+          hold
+            back true
+      case for-each
+        link each-item
+        link each-index
+        link each-iterable
+        link each-body
+        fork test, assigns-path(each-body, path)
+          hold
+            back true
+      case match
+        link match-subject
+        link match-cases
+        link match-otherwise
+        walk match-cases
+          take arm
+          fork test, assigns-path(arm/body, path)
+            hold
+              back true
+        sift match-otherwise
+          case some
+            link rest
+            fork test, assigns-path(rest, path)
+              hold
+                back true
+          case none
+            turn next
+      case guard
+        link guarded-body
+        link guarded-catch
+        fork test, assigns-path(guarded-body, path)
+          hold
+            back true
+        sift guarded-catch
+          case some
+            link handler
+            fork test, assigns-path(handler/body, path)
+              hold
+                back true
+          case none
+            turn next
+      miss turn next
+  back false
 
 # by its first assignment; anything else takes its initializer's type, generalized
 # when it is an immutable value
@@ -3383,6 +4534,7 @@ task check-let
       sift let-type
         case some
           link written-type
+          save node/declared-type, true
           save seeded, seed-given-type(st, written-type, active-generics(st))
           save annotated, make some, seeded
         case none
@@ -3392,10 +4544,8 @@ task check-let
       save init-type, init-found/type
       save node/init, init-node
       # shadowing a narrowed variable with a fresh binding drops the old variant
-      # narrowing
-      fork test, st/narrowing/has(let-name)
-        hold
-          st/narrowing/remove(let-name)
+      # narrowing and any nested field-path narrowings under it
+      invalidate-narrowing-prefix(st, let-name)
       sift annotated
         case some
           link declared
@@ -3475,6 +4625,8 @@ task check-assign
             hold
               st/narrowing/remove(assigned-name)
         miss save nothing, 0
+      save assigned-path, narrow-path-key(target-node)
+      invalidate-narrowing-prefix(st, assigned-path)
       expect(st, value-found/type, target-found/type, assigned-span, 'assignment')
       back node
     miss back node
@@ -3610,13 +4762,16 @@ task check-if
       link if-otherwise
       link if-span
       save before-narrowing, copy-text-hash(st/narrowing)
-      save survived-narrowing, copy-text-hash(st/narrowing)
+      save running-narrowing, copy-text-hash(before-narrowing)
+      save running-env, copy-env(env)
+      save survived-narrowing, copy-text-hash(before-narrowing)
+      save has-survived, false
       save branches-out, make list
       save any-body, false
       walk if-branches
         take branch
-        save st/narrowing, copy-text-hash(before-narrowing)
-        save cond-found, infer-expression(st, branch/cond, env)
+        save st/narrowing, copy-text-hash(running-narrowing)
+        save cond-found, infer-expression(st, branch/cond, running-env)
         save branch/cond, cond-found/node
         expect st
           cond-found/type
@@ -3626,23 +4781,52 @@ task check-if
         fork test, is-above(branch/body/length, 0)
           hold
             save any-body, true
-        save branch/body, check-body-at(st, branch/body, env, result, in-tail)
-        save survived-narrowing, intersect-narrowing(st, survived-narrowing)
+        save positive-facts, collect-branch-narrowings(st, running-env, branch/cond, true)
+        save negative-facts, collect-branch-narrowings(st, running-env, branch/cond, false)
+        save branch-env, copy-env(running-env)
+        apply-narrowing-facts(st, branch-env, positive-facts)
+        save branch/body, check-body-at(st, branch/body, branch-env, result, in-tail)
+        fork test, not(body-always-exits(branch/body))
+          hold
+            fork test, has-survived
+              hold
+                save survived-narrowing, intersect-narrowing(st, survived-narrowing)
+              miss
+                save survived-narrowing, intersect-narrowing(st, before-narrowing)
+                save has-survived, true
+        # update running state with negated condition facts for later branches and `miss`
+        save st/narrowing, copy-text-hash(running-narrowing)
+        apply-narrowing-facts(st, running-env, negative-facts)
+        save running-narrowing, copy-text-hash(st/narrowing)
         push(branches-out, branch)
       save current/branches, branches-out
       sift if-otherwise
         case some
           link otherwise-body
-          save st/narrowing, copy-text-hash(before-narrowing)
+          save st/narrowing, copy-text-hash(running-narrowing)
           fork test, is-above(otherwise-body/length, 0)
             hold
               save any-body, true
           save otherwise-checked
-            check-body-at(st, otherwise-body, env, result, in-tail)
-          save survived-narrowing, intersect-narrowing(st, survived-narrowing)
+            check-body-at(st, otherwise-body, running-env, result, in-tail)
+          fork test, not(body-always-exits(otherwise-checked))
+            hold
+              fork test, has-survived
+                hold
+                  save survived-narrowing, intersect-narrowing(st, survived-narrowing)
+                miss
+                  save survived-narrowing, copy-text-hash(st/narrowing)
+                  save has-survived, true
           save current/otherwise, make some, otherwise-checked
         case none
-          save nothing, 0
+          # implicit fallthrough when every `if` branch is false carries `running-narrowing`
+          save st/narrowing, copy-text-hash(running-narrowing)
+          fork test, has-survived
+            hold
+              save survived-narrowing, intersect-narrowing(st, survived-narrowing)
+            miss
+              save survived-narrowing, copy-text-hash(running-narrowing)
+              save has-survived, true
       save st/narrowing, survived-narrowing
       fork test, not(any-body)
         hold
@@ -3809,29 +4993,16 @@ task check-for-each
         hold
           save inner/{each-index}, plain-scheme(st, number-type())
       invalidate-assigned-narrowings(st, each-body)
-      save had-item-narrowing, st/narrowing/has(each-item)
-      save prev-item-narrowing, ''
-      fork test, had-item-narrowing
+      save saved-narrowing, copy-text-hash(st/narrowing)
+      invalidate-narrowing-prefix(st, each-item)
+      fork test, is-unequal(each-index, '')
         hold
-          save prev-item-narrowing, st/narrowing/get(each-item)
-          st/narrowing/remove(each-item)
-      save had-index-narrowing
-        and(is-unequal(each-index, ''), st/narrowing/has(each-index))
-      save prev-index-narrowing, ''
-      fork test, had-index-narrowing
-        hold
-          save prev-index-narrowing, st/narrowing/get(each-index)
-          st/narrowing/remove(each-index)
+          invalidate-narrowing-prefix(st, each-index)
       enter-loop(st, label-of(each-label), each-span)
       save checked, check-body-at(st, each-body, inner, result, false)
       save node/body, checked
       leave-loop(st)
-      fork test, had-item-narrowing
-        hold
-          save st/narrowing/{each-item}, prev-item-narrowing
-      fork test, had-index-narrowing
-        hold
-          save st/narrowing/{each-index}, prev-index-narrowing
+      save st/narrowing, saved-narrowing
       back node
     miss back node
 
@@ -4429,9 +5600,55 @@ task is-true-literal
       back literal-value
     miss back false
 
+# whether a match's listed case arms unambiguously cover every variant of every matching enum (or boolean)
+task match-exhausts-known-enum
+  take st, like infer-state
+  take cases, like list, like match-case
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(cases/length, 0)
+    hold
+      back false
+  save labels, make list
+  walk cases
+    take arm
+    push(labels, arm/label)
+  fork test, and(contains(labels, 'true'), contains(labels, 'false'))
+    hold
+      back true
+  save first-label, get(labels, 0)
+  fork test, not(st/variant-owners/has(first-label))
+    hold
+      back false
+  save matched-owner, false
+  walk st/variant-owners/get(first-label)
+    take owner
+    fork test, st/enums/has(owner)
+      hold
+        save variants, st/enums/get(owner)
+        save labels-fit, true
+        walk labels
+          take label
+          fork test, not(contains(variants, label))
+            hold
+              save labels-fit, false
+        fork test, labels-fit
+          hold
+            save matched-owner, true
+            walk variants
+              take variant
+              fork test, not(contains(labels, variant))
+                hold
+                  back false
+  back matched-owner
+
 # whether a statement list unconditionally exits (return, throw, exit, or exhaustive
 # branching that exits on all paths)
 task body-leaves-unconditionally
+  take st, like infer-state
   take body, like list, like statement
 
   like boolean
@@ -4453,10 +5670,10 @@ task body-leaves-unconditionally
         sift if-otherwise
           case some
             link miss-body
-            save all-leave, body-leaves-unconditionally(miss-body)
+            save all-leave, body-leaves-unconditionally(st, miss-body)
             walk if-branches
               take b
-              fork test, not(body-leaves-unconditionally(b/body))
+              fork test, not(body-leaves-unconditionally(st, b/body))
                 hold
                   save all-leave, false
             fork test, all-leave
@@ -4468,16 +5685,196 @@ task body-leaves-unconditionally
         link m-subject
         link m-cases
         link m-otherwise
+        save all-arms-leave, is-above(m-cases/length, 0)
+        walk m-cases
+          take m-arm
+          fork test, not(body-leaves-unconditionally(st, m-arm/body))
+            hold
+              save all-arms-leave, false
         sift m-otherwise
           case some
             link m-miss
-            save all-leave, body-leaves-unconditionally(m-miss)
-            walk m-cases
-              take m-arm
-              fork test, not(body-leaves-unconditionally(m-arm/body))
+            fork test
+              and(all-arms-leave, body-leaves-unconditionally(st, m-miss))
+              hold
+                back true
+          case none
+            fork test
+              and(all-arms-leave, match-exhausts-known-enum(st, m-cases))
+              hold
+                back true
+      miss save nothing, 0
+  back false
+
+# whether a statement list contains any conditional exit (an `if` or `match`
+# that exits on some path while allowing fallthrough on another), even when
+# preceded by `let` bindings or other statements
+task body-has-guarded-exit
+  take st, like infer-state
+  take statements, like list, like statement
+
+  like boolean
+
+  mark private
+
+  walk statements
+    take one
+    sift one
+      case if
+        link g-branches
+        link g-otherwise
+        sift g-otherwise
+          case some
+            link miss-body
+            save any-exits
+              or(body-leaves-unconditionally(st, miss-body), body-has-guarded-exit(st, miss-body))
+            save all-leave, body-leaves-unconditionally(st, miss-body)
+            walk g-branches
+              take gb
+              fork test
+                or(body-leaves-unconditionally(st, gb/body), body-has-guarded-exit(st, gb/body))
+                hold
+                  save any-exits, true
+              fork test, not(body-leaves-unconditionally(st, gb/body))
                 hold
                   save all-leave, false
-            fork test, all-leave
+            fork test, and(any-exits, not(all-leave))
+              hold
+                back true
+          case none
+            save prior-may-fallthrough, false
+            walk g-branches
+              take gb
+              fork test, body-has-guarded-exit(st, gb/body)
+                hold
+                  back true
+              fork test, body-leaves-unconditionally(st, gb/body)
+                hold
+                  fork test, or(not(is-true-literal(gb/cond)), prior-may-fallthrough)
+                    hold
+                      back true
+                miss
+                  save prior-may-fallthrough, true
+      case match
+        link m-subject
+        link m-cases
+        link m-otherwise
+        save any-arm-exits, false
+        save all-arms-leave, true
+        walk m-cases
+          take m-arm
+          fork test, body-has-guarded-exit(st, m-arm/body)
+            hold
+              back true
+          fork test, body-leaves-unconditionally(st, m-arm/body)
+            hold
+              save any-arm-exits, true
+            miss
+              save all-arms-leave, false
+        sift m-otherwise
+          case some
+            link m-miss
+            fork test, body-has-guarded-exit(st, m-miss)
+              hold
+                back true
+            fork test, body-leaves-unconditionally(st, m-miss)
+              hold
+                save any-arm-exits, true
+              miss
+                save all-arms-leave, false
+          case none
+            save nothing, 0
+        fork test, and(any-arm-exits, not(all-arms-leave))
+          hold
+            back true
+      miss save nothing, 0
+  back false
+
+# whether a match arm is conditionally guarded (can fall through without
+# unconditionally exiting, because of a fallible guard after zero or more statements)
+task is-guarded-arm
+  take st, like infer-state
+  take branch, like match-case
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(branch/body/length, 0)
+    hold
+      back false
+  fork test, body-leaves-unconditionally(st, branch/body)
+    hold
+      back false
+  back body-has-guarded-exit(st, branch/body)
+
+# whether a statement block contains any value-returning `back <expr>` (as opposed
+# to bare void `back` or purely imperative statements)
+task body-returns-value
+  take statements, like list, like statement
+
+  like boolean
+
+  mark private
+
+  walk statements
+    take one
+    sift one
+      case return
+        sift value
+          case some
+            back true
+          case none
+            save nothing, 0
+      case if
+        link if-branches
+        link if-otherwise
+        walk if-branches
+          take br
+          fork test, body-returns-value(br/body)
+            hold
+              back true
+        sift if-otherwise
+          case some
+            link miss-body
+            fork test, body-returns-value(miss-body)
+              hold
+                back true
+          case none
+            save nothing, 0
+      case match
+        link m-subject
+        link m-cases
+        link m-otherwise
+        walk m-cases
+          take m-arm
+          fork test, body-returns-value(m-arm/body)
+            hold
+              back true
+        sift m-otherwise
+          case some
+            link m-miss
+            fork test, body-returns-value(m-miss)
+              hold
+                back true
+          case none
+            save nothing, 0
+      case while
+        fork test, body-returns-value(body)
+          hold
+            back true
+      case for-each
+        fork test, body-returns-value(body)
+          hold
+            back true
+      case guard
+        fork test, body-returns-value(body)
+          hold
+            back true
+        sift catch
+          case some
+            link catch-clause
+            fork test, body-returns-value(catch-clause/body)
               hold
                 back true
           case none
@@ -4485,62 +5882,32 @@ task body-leaves-unconditionally
       miss save nothing, 0
   back false
 
-# whether a match arm is conditionally guarded (a single `if` without `miss` whose
-# guard can be false and whose body exits)
-task is-guarded-arm
-  take branch, like match-case
-
-  like boolean
-
-  mark private
-
-  fork test, is-unequal(branch/body/length, 1)
-    hold
-      back false
-  save only-stmt, get(branch/body, 0)
-
-  sift only-stmt
-    case if
-      link g-branches
-      link g-otherwise
-      sift g-otherwise
-        case some
-          back false
-        case none
-          fork test, is-equal(g-branches/length, 0)
-            hold
-              back false
-          save any-non-trivial, false
-          walk g-branches
-            take gb
-            fork test, not(is-true-literal(gb/cond))
-              hold
-                save any-non-trivial, true
-            fork test, not(body-leaves-unconditionally(gb/body))
-              hold
-                back false
-          back any-non-trivial
-    miss back false
-
-# whether every arm in a match exits or is a guarded-exit arm (distinguishing
-# value-producing matches from imperative fallthrough)
-task match-is-returning
+task match-returns-value
   take cases, like list, like match-case
 
   like boolean
 
   mark private
 
-  fork test, is-equal(cases/length, 0)
-    hold
-      back false
   walk cases
     take branch
-    fork test
-      and not(is-guarded-arm(branch)), not(body-leaves-unconditionally(branch/body))
+    fork test, body-returns-value(branch/body)
       hold
-        back false
-  back true
+        back true
+  back false
+
+task is-unresolved-result-var
+  take st, like infer-state
+  take given, like type
+
+  like boolean
+
+  mark private
+
+  sift resolve-held(st, given)
+    case variable
+      back true
+    miss back false
 
 # A `sift` OVER A FORM WITH CASES: every arm names one of its cases, and without a
 # `miss` they cover every case the
@@ -4567,7 +5934,7 @@ task enum-closes
   save seen, make list
   save covered, make list
   save guarded-labels, make list
-  save returning, and(guard-strict, match-is-returning(cases))
+  save any-guarded-arm, false
 
   walk cases
     take branch
@@ -4596,7 +5963,11 @@ task enum-closes
               'remove the duplicate `case {branch/label}` arm'
           miss
             push(seen, branch/label)
-            fork test, and(returning, is-guarded-arm(branch))
+            save branch-guarded, is-guarded-arm(st, branch)
+            fork test, branch-guarded
+              hold
+                save any-guarded-arm, true
+            fork test, and(guard-strict, branch-guarded)
               hold
                 push(guarded-labels, branch/label)
               miss
@@ -4631,7 +6002,7 @@ task enum-closes
                 at
                 'match on "{enum-name}" does not cover: {missing-listed}'
           back false
-      back true
+      back not(any-guarded-arm)
   save rest, make list
 
   walk variants
@@ -4897,7 +6268,9 @@ task checked-arms
       take outer-key
       fork test, is-equal(outer-key, subject-var)
         hold
-          fork test, assigns-name(branch/body, subject-var)
+          fork test
+            or assigns-name(branch/body, path-root-name(subject-var))
+              assigns-path(branch/body, subject-var)
             hold
               survived-arms/remove(outer-key)
         miss
@@ -4946,7 +6319,9 @@ task check-match
       save loose, 'an unknown'
       sift subject-type
         case unknown
-          save is-unknown, true
+          fork test, not(is-error-type(subject-type))
+            hold
+              save is-unknown, true
         case dynamic
           save is-unknown, true
           save loose, 'a dynamic'
@@ -5019,40 +6394,12 @@ task check-match
                   match-span
                   '`case {branch/label}` tests a maybe, and this sift is over {show-type(subject-type)}, which is never one, so the arm is never taken'
                   'test the value itself (`fork test` on a boolean), or declare it `like maybe` if it can be absent'
-      save subject-var, ''
-      sift subject-node
-        case variable
-          link subject-variable
-          save subject-var, subject-variable
-        miss save nothing, 0
+      save subject-var, narrow-path-key(subject-node)
       save has-otherwise, false
       sift match-otherwise
         case some
           link otherwise-check
           save has-otherwise, true
-          # detect unreachable `case` arms written after `miss` by source line order
-          fork test, is-above(otherwise-check/length, 0)
-            hold
-              save miss-span, statement-span(get(otherwise-check, 0))
-              save miss-line, miss-span/start/line
-              save miss-file, span-file-text(miss-span)
-              fork test, is-above(miss-line, 0)
-                hold
-                  walk cleared
-                    take arm-after
-                    fork test, is-above(arm-after/body/length, 0)
-                      hold
-                        save arm-span, statement-span(get(arm-after/body, 0))
-                        save arm-line, arm-span/start/line
-                        fork test
-                          and is-above(arm-line, miss-line)
-                            is-equal(span-file-text(arm-span), miss-file)
-                          hold
-                            say-hinted st
-                              make(unexpected-node)
-                              arm-span
-                              'unreachable `case {arm-after/label}` arm after `miss`: the `miss` arm above already catches every remaining case'
-                              'move `case {arm-after/label}` above `miss`, or remove it'
         case none
           save nothing, 0
       save caught-without-form
@@ -5075,7 +6422,10 @@ task check-match
           back check-exception-match(st, node, env, result)
       save is-enum-subject, false
       save is-empty-closed, false
-      save guard-strict, and(in-tail, not(is-void-result(st, result)))
+      save inferred-void-match
+        and(is-unresolved-result-var(st, result), not(match-returns-value(cleared)))
+      save guard-strict
+        and(in-tail, and(not(is-void-result(st, result)), not(inferred-void-match)))
       sift subject-type
         case named
           link enum-name
@@ -5211,7 +6561,6 @@ task check-match
           save saw-false, false
           save covered-true, false
           save covered-false, false
-          save bool-returning, and(guard-strict, match-is-returning(cleared))
           walk cleared
             take arm
             save lit-kind, arm-literal-kind(arm/type)
@@ -5234,7 +6583,7 @@ task check-match
                       'remove the duplicate `case true` arm'
                   miss
                     save saw-true, true
-                    fork test, not(and(bool-returning, is-guarded-arm(arm)))
+                    fork test, not(and(guard-strict, is-guarded-arm(st, arm)))
                       hold
                         save covered-true, true
               miss
@@ -5249,7 +6598,7 @@ task check-match
                           'remove the duplicate `case false` arm'
                       miss
                         save saw-false, true
-                        fork test, not(and(bool-returning, is-guarded-arm(arm)))
+                        fork test, not(and(guard-strict, is-guarded-arm(st, arm)))
                           hold
                             save covered-false, true
                   miss
@@ -6622,12 +7971,12 @@ task infer-expression
       back inferred-of(found-type, with-type(node, found-type))
     case map
       link map-entries
-      # a hash literal wanted loose takes that key and value (infer-wanted); taken
-      # here, as the `array` case does
+      # a hash literal wanted at a concrete or loose map type takes that key and value
       save hinted-map, st/wanted-element
       save st/wanted-element, make none
       save key-type, unknown-type()
       save value-type, unknown-type()
+      save wanted-key, make none
       save wanted-value, make none
       sift hinted-map
         case some
@@ -6638,6 +7987,7 @@ task infer-expression
               link hinted-value
               save key-type, hinted-key
               save value-type, hinted-value
+              save wanted-key, make some, hinted-key
               save wanted-value, make some, hinted-value
             miss
               save key-type, fresh-variable(st)
@@ -6648,7 +7998,7 @@ task infer-expression
       save entries-out, make list
       walk map-entries
         take entry
-        save key-found, infer-expression(st, entry/key, env)
+        save key-found, infer-wanted(st, entry/key, wanted-key, env)
         expect st
           key-found/type
           key-type
@@ -6670,7 +8020,7 @@ task infer-expression
           bind value, value-type
       back inferred-of(found-type, with-type(node, found-type))
     case record
-      back infer-record(st, node, env)
+      back infer-record-with(st, node, env, make none)
     case await
       link awaited
       # await unwraps an async result; the result type is the inner type
@@ -6678,11 +8028,40 @@ task infer-expression
       save node/expr, inner-found/node
       back inferred-of(inner-found/type, with-type(node, inner-found/type))
     case conditional
+      back infer-conditional-with(st, node, env, make none)
+    case member
+      back infer-member(st, node, env, 'value')
+    case call
+      back declared-sort(st, infer-call(st, node, env), env)
+    case closure
+      back infer-closure-with(st, node, env, make none)
+
+# a conditional expression inferred with an optional contextual expected type pushed
+# into every branch value and the `otherwise` expression
+task infer-conditional-with
+  take st, like infer-state
+  take node, like expression
+  take env
+    like hash
+      like text
+      like scheme
+  take wanted, like maybe, like type
+
+  like inferred
+
+  mark private
+
+  sift node
+    case conditional
       link value-branches
       link value-otherwise
-      # each branch's condition is a boolean and every branch (and the otherwise)
-      # yields the same result type
       save found-type, fresh-variable(st)
+      sift wanted
+        case some
+          link wanted-type
+          save found-type, wanted-type
+        case none
+          save found-type, found-type
       save branches-out, make list
       walk value-branches
         take branch
@@ -6692,7 +8071,12 @@ task infer-expression
           boolean-type()
           expression-span(cond-found/node)
           'conditional condition'
-        save value-found, infer-expression(st, branch/value, env)
+        save saved-narrowing, copy-text-hash(st/narrowing)
+        save branch-env, copy-env(env)
+        save positive-facts, collect-branch-narrowings(st, env, branch/cond, true)
+        apply-narrowing-facts(st, branch-env, positive-facts)
+        save value-found, infer-wanted(st, branch/value, wanted, branch-env)
+        save st/narrowing, saved-narrowing
         expect st
           value-found/type
           found-type
@@ -6705,7 +8089,7 @@ task infer-expression
       sift value-otherwise
         case some
           link otherwise-value
-          save otherwise-found, infer-expression(st, otherwise-value, env)
+          save otherwise-found, infer-wanted(st, otherwise-value, wanted, env)
           expect st
             otherwise-found/type
             found-type
@@ -6715,12 +8099,7 @@ task infer-expression
         case none
           save nothing, 0
       back inferred-of(found-type, with-type(node, found-type))
-    case member
-      back infer-member(st, node, env, 'value')
-    case call
-      back declared-sort(st, infer-call(st, node, env), env)
-    case closure
-      back infer-closure(st, node, env)
+    miss back inferred-of(unknown-type(), node)
 
 # the universe a form lives in: `hold` for a `mark hold` form, `type` for any other
 task form-sort
@@ -6798,6 +8177,11 @@ task infer-unary
       link unary-span
       save operand-found, infer-expression(st, unary-operand, env)
       save node/operand, operand-found/node
+      fork test, is-error-type(resolve-held(st, operand-found/type))
+        hold
+          save poisoned, error-type()
+          back inferred-of(poisoned, with-type(node, poisoned))
+      save errors-before, st/diagnostics/length
       sift unary-op-of
         case negate
           save numeric, number-type()
@@ -6807,9 +8191,17 @@ task infer-unary
               save numeric, float-type()
             miss save nothing, 0
           expect(st, operand-found/type, numeric, unary-span, 'negation operand')
+          fork test, is-above(st/diagnostics/length, errors-before)
+            hold
+              save poisoned, error-type()
+              back inferred-of(poisoned, with-type(node, poisoned))
           back inferred-of(numeric, with-type(node, numeric))
         case not
           expect(st, operand-found/type, boolean-type(), unary-span, 'not operand')
+          fork test, is-above(st/diagnostics/length, errors-before)
+            hold
+              save poisoned, error-type()
+              back inferred-of(poisoned, with-type(node, poisoned))
           save found-type, boolean-type()
           back inferred-of(found-type, with-type(node, found-type))
     miss back inferred-of(unknown-type(), node)
@@ -6880,6 +8272,12 @@ task infer-binary
       save node/right, right-node
       save left-type, left-found/type
       save right-type, right-found/type
+      fork test
+        or is-error-type(resolve-held(st, left-type))
+          is-error-type(resolve-held(st, right-type))
+        hold
+          save poisoned, error-type()
+          back inferred-of(poisoned, with-type(node, poisoned))
       save arithmetic, arithmetic-mask-of(binary-op-of)
       sift arithmetic
         case some
@@ -6950,8 +8348,13 @@ task infer-binary
               save found-type, string-type()
               back inferred-of(found-type, with-type(node, found-type))
         miss save nothing, 0
+      save errors-before, st/diagnostics/length
       expect(st, left-type, numeric, left-span, 'arithmetic operand')
       expect(st, right-type, numeric, right-span, 'arithmetic operand')
+      fork test, is-above(st/diagnostics/length, errors-before)
+        hold
+          save poisoned, error-type()
+          back inferred-of(poisoned, with-type(node, poisoned))
       back inferred-of(numeric, with-type(node, numeric))
     miss back inferred-of(unknown-type(), node)
 
@@ -7096,30 +8499,89 @@ task infer-closure
 
   mark private
 
+  back infer-closure-with(st, node, env, make none)
+
+# bidirectional closure inference: when an expected function type is known from a
+# call parameter, binding annotation, field, or return type, push each expected
+# parameter type (and return type when the body returns) into the closure before
+# checking its body
+task infer-closure-with
+  take st, like infer-state
+  take node, like expression
+  take env
+    like hash
+      like text
+      like scheme
+  take wanted, like maybe, like type
+
+  like inferred
+
+  mark private
+
   sift node
     case closure
       link closure-params
       link closure-body
       link closure-result
       link closure-async
+      save expected-parameters, make list
+      save expected-result, make none
+      sift wanted
+        case some
+          link wanted-raw
+          save resolved-wanted, unfold-held(st, resolve-held(st, wanted-raw))
+          sift resolved-wanted
+            case function
+              link wanted-function-parameters
+              link wanted-function-result
+              walk wanted-function-parameters
+                take wanted-parameter
+                push(expected-parameters, wanted-parameter)
+              save expected-result, make some, wanted-function-result
+            miss save expected-result, make none
+        case none
+          save expected-result, make none
       save generics, active-generics(st)
       save inner, copy-env(env)
       save params, make list
+      save params-out, make list
+      save parameter-index, 0
       walk closure-params
         take param
         save param-type, fresh-variable(st)
         sift param/type
           case some
             link written
-            save param-type, seed-given-type(st, written, generics)
+            save free-parameter, false
+            sift written
+              case unknown
+                link written-free
+                save free-parameter, written-free
+              miss save free-parameter, false
+            fork test, and(free-parameter, is-below(parameter-index, expected-parameters/length))
+              hold
+                save contextual-parameter, resolve-deep(st, get(expected-parameters, parameter-index))
+                save param-type, contextual-parameter
+                save param/type, make some, contextual-parameter
+              miss
+                save param-type, seed-given-type(st, written, generics)
           case none
-            save nothing, 0
+            fork test, is-below(parameter-index, expected-parameters/length)
+              hold
+                save contextual-parameter, resolve-deep(st, get(expected-parameters, parameter-index))
+                save param-type, contextual-parameter
+                save param/type, make some, contextual-parameter
         push(params, param-type)
+        push(params-out, param)
         save inner/{param/name}, plain-scheme(st, param-type)
+        save parameter-index, add(parameter-index, 1)
+      save node/params, params-out
       save outer-depth, st/loop-depth
       save outer-labels, st/loop-labels
+      save outer-narrowing, st/narrowing
       save st/loop-depth, 0
       save st/loop-labels, make list
+      save st/narrowing, make hash
       save body-result, fresh-variable(st)
       save declared-result, false
       sift closure-result
@@ -7128,11 +8590,19 @@ task infer-closure
           save body-result, seed-given-type(st, written-result, generics)
           save declared-result, true
         case none
-          save nothing, 0
+          fork test, closure-returns-or-throws(closure-body)
+            hold
+              sift expected-result
+                case some
+                  link contextual-result
+                  save body-result, resolve-deep(st, contextual-result)
+                case none
+                  save declared-result, false
       save checked, check-body(st, closure-body, inner, body-result)
       save node/body, checked
       save st/loop-depth, outer-depth
       save st/loop-labels, outer-labels
+      save st/narrowing, outer-narrowing
       fork test, and(not(declared-result), not(closure-returns-or-throws(checked)))
         hold
           sift resolve-held(st, body-result)
@@ -7255,6 +8725,21 @@ task infer-record
 
   mark private
 
+  back infer-record-with(st, node, env, make none)
+
+task infer-record-with
+  take st, like infer-state
+  take node, like expression
+  take env
+    like hash
+      like text
+      like scheme
+  take wanted, like maybe, like type
+
+  like inferred
+
+  mark private
+
   save qualified, ''
   save is-lean, false
 
@@ -7306,7 +8791,7 @@ task infer-record
   fork test, is-lean
     hold
       save kept, unwrap-lean-fields(st, node, env)
-  back infer-construction(st, kept, qualified, env)
+  back infer-construction-with(st, kept, qualified, env, wanted)
 
 task is-maybe-declared
   take given, like type
@@ -7337,6 +8822,22 @@ task infer-construction
 
   mark private
 
+  back infer-construction-with(st, node, qualified, env, make none)
+
+task infer-construction-with
+  take st, like infer-state
+  take node, like expression
+  take qualified, like text
+  take env
+    like hash
+      like text
+      like scheme
+  take wanted, like maybe, like type
+
+  like inferred
+
+  mark private
+
   sift node
     case record
       link record-name
@@ -7360,15 +8861,39 @@ task infer-construction
           hold
             push(fitting, owner)
       save chosen, qualified
+      # bidirectional contextual disambiguation: when a bare variant constructor is
+      # declared by multiple sum forms, consult the expected `type/named` to pick the
+      # exact owning form before checking fields
+      fork test, and(is-equal(chosen, ''), is-above(owners/length, 1))
+        hold
+          sift wanted
+            case some
+              link wanted-raw
+              save resolved-wanted, unfold-held(st, resolve-held(st, wanted-raw))
+              sift resolved-wanted
+                case named
+                  link wanted-form-name
+                  fork test, contains(owners, wanted-form-name)
+                    hold
+                      save chosen, wanted-form-name
+                      save node/owner, wanted-form-name
+                    miss
+                      save suffixed-form, '{wanted-form-name}__form'
+                      fork test, contains(owners, suffixed-form)
+                        hold
+                          save chosen, suffixed-form
+                          save node/owner, suffixed-form
+                miss save chosen, chosen
+            case none
+              save chosen, chosen
       fork test
         and is-equal(chosen, '')
           and(is-above(owners/length, 1), is-equal(fitting/length, 1))
         hold
           save chosen, get(fitting, 0)
       # an OVERLOADED variant constructor (a name more than one enum declares) its
-      # fields do not settle: the values are
-      # inferred for their own sake and the construction left open, for the position
-      # to decide and the kernel to verify
+      # fields and context do not settle: the values are inferred for their own sake
+      # and the construction left open, for the position to decide and the kernel to verify
       fork test, and(is-above(owners/length, 1), is-equal(chosen, ''))
         hold
           save open-fields, make list
@@ -7403,6 +8928,28 @@ task infer-construction
         save variable, fresh-variable(st)
         save by-generic/{param}, variable
         push(args, variable)
+      # pre-seed form generic parameters from an expected `type/named` of the same form
+      # so nested closures and overloaded variants inside fields receive concrete types
+      sift wanted
+        case some
+          link wanted-raw
+          save resolved-wanted, unfold-held(st, resolve-held(st, wanted-raw))
+          sift resolved-wanted
+            case named
+              link wanted-form-name
+              link wanted-type-args
+              fork test, is-equal(wanted-form-name, enum-name)
+                hold
+                  save type-arg-index, 0
+                  walk wanted-type-args
+                    take wanted-type-arg
+                    fork test, is-below(type-arg-index, args/length)
+                      hold
+                        unify-at(st, get(args, type-arg-index), wanted-type-arg, record-span)
+                    save type-arg-index, add(type-arg-index, 1)
+            miss save enum-name, enum-name
+        case none
+          save enum-name, enum-name
       save declared, make none
       fork test, is-unequal(chosen, '')
         hold
@@ -7416,10 +8963,9 @@ task infer-construction
       save fields-out, make list
       walk record-fields
         take field
-        # a list or hash made as a field's value wants the field's type, seeded once
-        # for both reads
+        # pass contextual field type into closures, overloaded variants, collections, and conditionals
         save field-wanted, make none
-        fork test, is-made-in-place(field/value)
+        fork test, is-contextual-expression(field/value)
           hold
             sift declared
               case some
@@ -7477,6 +9023,22 @@ task infer-construction
                       value-span
                       '"{record-name}" has no field "{field/name}"'
                       'its fields are {listed}. An inline construction stays open after a comma, so a property meant for the enclosing form has to start its own line'
+                # also report unknown fields when contextual disambiguation selected an exact owner
+                fork test
+                  and is-above(entry-count(declared-fields), 0)
+                    and(is-unequal(chosen, ''), is-minimum(by-owner, 2))
+                  hold
+                    save field-names, make list
+                    walk declared-fields/keys()
+                      take declared-name
+                      push(field-names, declared-name)
+                    save separator, ', '
+                    save listed, field-names/join(separator)
+                    say-hinted st
+                      make(unknown-name)
+                      value-span
+                      '"{chosen}/{record-name}" has no field "{field/name}"'
+                      'its fields are {listed}'
           case none
             save nothing, 0
       save node/fields, fields-out
@@ -7546,6 +9108,19 @@ task infer-construction
         hold
           save key-type, fresh-variable(st)
           save value-type, fresh-variable(st)
+          sift wanted
+            case some
+              link wanted-raw
+              save resolved-hash, unfold-held(st, resolve-held(st, wanted-raw))
+              sift resolved-hash
+                case map
+                  link wanted-key
+                  link wanted-value
+                  save key-type, resolve-held(st, wanted-key)
+                  save value-type, resolve-held(st, wanted-value)
+                miss save key-type, key-type
+            case none
+              save key-type, key-type
           save found-type
             make type/map
               bind key, key-type
@@ -7554,6 +9129,17 @@ task infer-construction
       fork test, is-equal(enum-name, 'list')
         hold
           save element-type, fresh-variable(st)
+          sift wanted
+            case some
+              link wanted-raw
+              save resolved-list, unfold-held(st, resolve-held(st, wanted-raw))
+              sift resolved-list
+                case array
+                  link wanted-element
+                  save element-type, resolve-held(st, wanted-element)
+                miss save element-type, element-type
+            case none
+              save element-type, element-type
           save found-type, make type/array, bind element, element-type
           back inferred-of(found-type, with-type(node, found-type))
       save found-type
@@ -7630,58 +9216,60 @@ task infer-member
       link member-tag
       link member-span
       save current-target, member-target
-      # variant-field access: inside a `case <v>` branch the narrowed subject
-      # exposes that variant's fields, the
-      # subject's type arguments put for the enum's generics
-      sift member-target
-        case variable
-          link narrowed-name
-          fork test, st/narrowing/has(narrowed-name)
-            hold
-              save variant, st/narrowing/get(narrowed-name)
-              # inferred, not only looked up, so the target carries its type to the
-              # emitter
-              save subject-found, infer-expression(st, member-target, env)
-              save current-target, subject-found/node
-              save node/target, current-target
-              save subject, resolve-held(st, subject-found/type)
-              save owner, ''
-              sift subject
-                case named
-                  link subject-name
-                  fork test, st/case-fields/has('{subject-name}/{variant}')
-                    hold
-                      save owner, subject-name
-                miss save nothing, 0
-              save table, fields-of(st/variant-fields, variant)
-              fork test, is-unequal(owner, '')
+      # variant-field access: inside a `case <v>` branch or narrowed guard the subject
+      # (local variable or field path like `order/customer`) exposes that variant's fields,
+      # the subject's type arguments put for the enum's generics
+      save narrowed-path, narrow-path-key(member-target)
+      fork test
+        and(is-unequal(narrowed-path, ''), st/narrowing/has(narrowed-path))
+        hold
+          save variant, st/narrowing/get(narrowed-path)
+          # inferred, not only looked up, so the target carries its type to the
+          # emitter
+          save subject-found, infer-expression(st, member-target, env)
+          save current-target, subject-found/node
+          save node/target, current-target
+          save subject, resolve-held(st, subject-found/type)
+          save owner, ''
+          sift subject
+            case named
+              link subject-name
+              fork test, st/case-fields/has('{subject-name}/{variant}')
                 hold
-                  save table, fields-of(st/case-fields, '{owner}/{variant}')
-              sift table
-                case some
-                  link variant-fields
-                  fork test, variant-fields/has(member-name)
+                  save owner, subject-name
+            miss save nothing, 0
+          save table, fields-of(st/variant-fields, variant)
+          fork test, is-unequal(owner, '')
+            hold
+              save table, fields-of(st/case-fields, '{owner}/{variant}')
+          sift table
+            case some
+              link variant-fields
+              fork test, variant-fields/has(member-name)
+                hold
+                  save form-name, owner
+                  fork test, is-equal(form-name, '')
                     hold
-                      save form-name, owner
-                      fork test, is-equal(form-name, '')
+                      fork test, st/variant-enum/has(variant)
                         hold
-                          fork test, st/variant-enum/has(variant)
-                            hold
-                              save form-name, st/variant-enum/get(variant)
-                      save by-generic
-                        arguments-by-generic(generics-of(st, form-name), subject)
-                      save found-type
-                        seed-given-type st
-                          variant-fields/get(member-name)
-                          by-generic
-                      back inferred-of(found-type, with-type(node, found-type))
-                case none
-                  save nothing, 0
-        miss save nothing, 0
+                          save form-name, st/variant-enum/get(variant)
+                  save by-generic
+                    arguments-by-generic(generics-of(st, form-name), subject)
+                  save found-type
+                    seed-given-type st
+                      variant-fields/get(member-name)
+                      by-generic
+                  back inferred-of(found-type, with-type(node, found-type))
+            case none
+              save nothing, 0
       save target-found, infer-expression(st, current-target, env)
       save current-target, target-found/node
       save node/target, current-target
       save target-type, resolve-held(st, target-found/type)
+      fork test, is-error-type(target-type)
+        hold
+          save poisoned, error-type()
+          back inferred-of(poisoned, with-type(node, poisoned))
       save has-index, false
       sift member-index
         case some
@@ -7704,7 +9292,7 @@ task infer-member
                 member-span
                 '"{member-name}" is read off a `{target-name}`, a host handle Term knows nothing inside, so no backend can be told what it is'
                 'read it through a `bind` with a case per backend, or a task of the module that made the handle'
-              save found-type, unknown-type()
+              save found-type, error-type()
               back inferred-of(found-type, with-type(node, found-type))
           # the tag of a form with cases: which case the value is, as text
           save tag-name, ''
@@ -7761,7 +9349,7 @@ task infer-member
                 make(unknown-name)
                 member-span
                 '"{target-name}" has no field "{member-name}"'
-              save found-type, unknown-type()
+              save found-type, error-type()
               back inferred-of(found-type, with-type(node, found-type))
         case array
           link target-element
@@ -7879,7 +9467,7 @@ task infer-member
             make(type-mismatch)
             member-span
             message
-          save found-type, unknown-type()
+          save found-type, error-type()
           back inferred-of(found-type, with-type(node, found-type))
         case dynamic
           # a member of a host value is a host value. Its key is typed, so an
@@ -8639,30 +10227,195 @@ task infer-call
         hold
           save current, choose-overload(st, current, env)
   # an argument already typed by choose-overload is not inferred twice (that would
-  # double its diagnostics)
+  # double its diagnostics). When the callee's signature is known upfront and any
+  # argument is contextual (closure, overloaded variant, collection, conditional),
+  # instantiate the signature ONCE and infer non-deferred arguments first so generic
+  # parameters (like `a` in `map-values(items, task / take item / ...)`) are solved
+  # before pushing expected parameter types into closures and bare variant constructors
+  save call-arguments, arguments-of(current)
+  save name, callee-name(current)
+  save pre-signature, make none
+  save pre-signature-name, ''
+  save expected-parameters, make list
+  save pre-typed-arguments, make hash
+  save pre-typed-types, make hash
+  save method-dispatch-ruled-out, false
+
+  # for bare method calls (`map(items, task ...)`), infer receiver arg 0 first so
+  # receiver dispatch resolves the concrete method signature before later closures
+  fork test
+    and and(is-unequal(name, ''), not(env/has(name)))
+      and(st/method-names/has(name), is-minimum(call-arguments/length, 2))
+    hold
+      save receiver-argument, get(call-arguments, 0)
+      fork test, not(is-deferred-call-argument(receiver-argument))
+        hold
+          save receiver-had, expression-type(receiver-argument)
+          save receiver-type-value, unknown-type()
+          save receiver-node-value, receiver-argument
+          sift receiver-had
+            case some
+              link known-receiver-type
+              save receiver-type-value, known-receiver-type
+            case none
+              save receiver-found, infer-expression(st, receiver-argument, env)
+              save receiver-type-value, receiver-found/type
+              save receiver-node-value, receiver-found/node
+          save zero-index, 0
+          save pre-typed-arguments/{zero-index}, receiver-node-value
+          save pre-typed-types/{zero-index}, receiver-type-value
+          save resolved-receiver, resolve-held(st, receiver-type-value)
+          save receiver-owner, ''
+          sift resolved-receiver
+            case named
+              link receiver-form-name
+              save receiver-owner, receiver-form-name
+            case array
+              save receiver-owner, 'list'
+            case map
+              save receiver-owner, 'hash'
+            miss save receiver-owner, ''
+          save dispatched, ''
+          fork test, and(is-unequal(receiver-owner, ''), st/method-table/has(receiver-owner))
+            hold
+              save owner-methods, st/method-table/get(receiver-owner)
+              fork test, owner-methods/has(name)
+                hold
+                  save dispatched, owner-methods/get(name)
+          save own-task-here, false
+          fork test, and(st/functions/has(name), st/own-task-files/has(name))
+            hold
+              save own-task-here, contains(st/own-task-files/get(name), st/current-file)
+          save dispatched-file, ''
+          fork test, st/method-files/has(dispatched)
+            hold
+              save dispatched-file, st/method-files/get(dispatched)
+          fork test
+            and and(is-unequal(dispatched, ''), st/functions/has(dispatched))
+              not(and(own-task-here, is-unequal(dispatched-file, st/current-file)))
+            hold
+              save current
+                with-callee(current, renamed-variable(callee-of(current), dispatched))
+              save name, dispatched
+            miss
+              fork test, or(own-task-here, is-unequal(receiver-owner, ''))
+                hold
+                  save method-dispatch-ruled-out, true
+
+  fork test
+    and and(is-unequal(name, ''), not(env/has(name)))
+      and st/functions/has(name)
+        or(not(st/method-names/has(name)), method-dispatch-ruled-out)
+    hold
+      save declared-signature, st/functions/get(name)
+      fork test
+        and is-minimum(call-arguments/length, declared-signature/min-args)
+          is-maximum(call-arguments/length, declared-signature/params/length)
+        hold
+          save instantiated-call-signature, instantiate(declared-signature, st/sub)
+          save pre-signature, make some, instantiated-call-signature
+          save pre-signature-name, name
+          save expected-parameters, instantiated-call-signature/params
+    miss
+      fork test, and(is-unequal(name, ''), env/has(name))
+        hold
+          save local-scheme, env/get(name)
+          fork test, is-equal(local-scheme/vars/length, 0)
+            hold
+              save local-function, unfold-held(st, resolve-held(st, local-scheme/type))
+              sift local-function
+                case function
+                  link local-function-parameters
+                  fork test, is-equal(local-function-parameters/length, call-arguments/length)
+                    hold
+                      save expected-parameters, local-function-parameters
+                miss save expected-parameters, expected-parameters
+
+  save has-expected-parameters, is-minimum(expected-parameters/length, call-arguments/length)
+  save has-deferred-argument, false
+  walk call-arguments
+    take check-argument
+    fork test, is-deferred-call-argument(check-argument)
+      hold
+        save has-deferred-argument, true
+
+  # Pass 1: infer all non-deferred arguments and pre-unify against `expected-parameters`
+  # whenever a deferred closure/record argument will read solved generic parameters
+  save argument-index, 0
+  walk call-arguments
+    take arg
+    fork test, pre-typed-types/has(argument-index)
+      hold
+        fork test
+          and and(has-expected-parameters, has-deferred-argument)
+            not(contains(left-out, argument-index))
+          hold
+            unify-at st
+              pre-typed-types/get(argument-index)
+              get(expected-parameters, argument-index)
+              expression-span(pre-typed-arguments/get(argument-index))
+      miss
+        save had, expression-type(arg)
+        sift had
+          case some
+            link had-type
+            save pre-typed-types/{argument-index}, had-type
+            save pre-typed-arguments/{argument-index}, arg
+            fork test
+              and and(has-expected-parameters, has-deferred-argument)
+                not(contains(left-out, argument-index))
+              hold
+                unify-at st
+                  had-type
+                  get(expected-parameters, argument-index)
+                  expression-span(arg)
+          case none
+            fork test, or(not(has-expected-parameters), not(is-deferred-call-argument(arg)))
+              hold
+                save argument-wanted, make none
+                fork test, and(has-expected-parameters, is-contextual-expression(arg))
+                  hold
+                    save resolved-expected
+                      resolve-deep(st, get(expected-parameters, argument-index))
+                    save argument-wanted, make some, resolved-expected
+                  miss
+                    fork test, is-made-in-place(arg)
+                      hold
+                        save argument-wanted, wanted-of-argument(st, name, env, argument-index)
+                save argument-found, infer-wanted(st, arg, argument-wanted, env)
+                save pre-typed-types/{argument-index}, argument-found/type
+                save pre-typed-arguments/{argument-index}, argument-found/node
+                fork test
+                  and and(has-expected-parameters, has-deferred-argument)
+                    not(contains(left-out, argument-index))
+                  hold
+                    unify-at st
+                      argument-found/type
+                      get(expected-parameters, argument-index)
+                      expression-span(argument-found/node)
+    save argument-index, add(argument-index, 1)
+
+  # Pass 2: infer deferred closure and overloaded-variant arguments with solved parameter types
   save arg-types, make list
   save args-out, make list
-  save arg-at, 0
-
-  walk arguments-of(current)
+  save pass-index, 0
+  walk call-arguments
     take arg
-    save had, expression-type(arg)
-    sift had
-      case some
-        link had-type
-        push(arg-types, had-type)
-        push(args-out, arg)
-      case none
-        # a list or hash made as the argument wants the parameter's type when that
-        # type is loose
-        save arg-wanted, make none
-        fork test, is-made-in-place(arg)
+    fork test, pre-typed-types/has(pass-index)
+      hold
+        push(arg-types, pre-typed-types/get(pass-index))
+        push(args-out, pre-typed-arguments/get(pass-index))
+      miss
+        save deferred-wanted, make none
+        fork test, has-expected-parameters
           hold
-            save arg-wanted, wanted-of-argument(st, name, env, arg-at)
-        save arg-found, infer-wanted(st, arg, arg-wanted, env)
-        push(arg-types, arg-found/type)
-        push(args-out, arg-found/node)
-    save arg-at, add(arg-at, 1)
+            save resolved-deferred
+              resolve-deep(st, get(expected-parameters, pass-index))
+            save deferred-wanted, make some, resolved-deferred
+        save deferred-found, infer-wanted(st, arg, deferred-wanted, env)
+        push(arg-types, deferred-found/type)
+        push(args-out, deferred-found/node)
+    save pass-index, add(pass-index, 1)
   save current, with-arguments(current, args-out)
 
   # RECEIVER DISPATCH: a bare method call goes to the mangled method of its
@@ -8731,10 +10484,17 @@ task infer-call
   fork test
     and(and(is-unequal(name, ''), st/functions/has(name)), not(env/has(name)))
     hold
-      # generics instantiated fresh for this call (let-polymorphism). Trailing `need
-      # false` params may be left out, so
-      # the arity accepted is a RANGE
+      # generics instantiated fresh for this call (let-polymorphism), reusing the
+      # signature instantiated before the argument pass when available
       save signature, instantiate(st/functions/get(name), st/sub)
+      fork test, is-equal(name, pre-signature-name)
+        hold
+          sift pre-signature
+            case some
+              link reused-signature
+              save signature, reused-signature
+            case none
+              save signature, signature
       fork test
         or is-below(arg-types/length, signature/min-args)
           is-above(arg-types/length, signature/params/length)
@@ -8747,6 +10507,8 @@ task infer-call
             make(type-mismatch)
             call-span
             '"{name}" expects {wanted} arguments, found {arg-types/length}'
+          save poisoned, error-type()
+          back inferred-of(poisoned, with-type(current, poisoned))
         miss
           save at, 0
           walk arg-types
@@ -8856,6 +10618,11 @@ task infer-call
   save current, with-callee(current, callee-found/node)
   save callee-type, unfold-held(st, resolve-held(st, callee-found/type))
 
+  fork test, is-error-type(callee-type)
+    hold
+      save poisoned, error-type()
+      back inferred-of(poisoned, with-type(current, poisoned))
+
   sift callee-type
     case function
       link fn-params
@@ -8866,6 +10633,8 @@ task infer-call
             make(type-mismatch)
             call-span
             'this function expects {fn-params/length} arguments, found {arg-types/length}'
+          save poisoned, error-type()
+          back inferred-of(poisoned, with-type(current, poisoned))
         miss
           save at, 0
           walk arg-types
@@ -8936,8 +10705,24 @@ task infer-call
         make(type-mismatch)
         expression-span(callee-found/node)
         'this value is not callable (it has type {show-type(callee-type)})'
-      save found-type, unknown-type()
+      save found-type, error-type()
       back inferred-of(found-type, with-type(current, found-type))
+
+# whether a call argument should wait for pass 2 so earlier arguments bind generic
+# parameters first (closures and bare record/variant constructions)
+task is-deferred-call-argument
+  take argument, like expression
+
+  like boolean
+
+  mark private
+
+  sift argument
+    case closure
+      back true
+    case record
+      back true
+    miss back false
 
 # recursively zonk every type variable inside `ty` so conditional `suit` matching
 # sees concrete nested args like `pair(box, pair(box, box))`
@@ -8976,6 +10761,50 @@ task resolve-deep
         make type/map
           bind key, resolve-deep(st, key)
           bind value, resolve-deep(st, value)
+    case function
+      link function-parameters
+      link function-result
+      link function-effects
+      link function-parameter-names
+      save resolved-parameters, make list
+      walk function-parameters
+        take function-parameter
+        push(resolved-parameters, resolve-deep(st, function-parameter))
+      save resolved-result, resolve-deep(st, function-result)
+      save effects-out, make list
+      walk function-effects
+        take effect-item
+        push(effects-out, effect-item)
+      save names-out, make list
+      walk function-parameter-names
+        take name-item
+        push(names-out, name-item)
+      fork test, and(is-above(effects-out/length, 0), is-above(names-out/length, 0))
+        hold
+          back
+            make type/function
+              bind params, resolved-parameters
+              bind result, resolved-result
+              bind effects, effects-out
+              bind param-names, names-out
+      fork test, is-above(effects-out/length, 0)
+        hold
+          back
+            make type/function
+              bind params, resolved-parameters
+              bind result, resolved-result
+              bind effects, effects-out
+      fork test, is-above(names-out/length, 0)
+        hold
+          back
+            make type/function
+              bind params, resolved-parameters
+              bind result, resolved-result
+              bind param-names, names-out
+      back
+        make type/function
+          bind params, resolved-parameters
+          bind result, resolved-result
     miss back cur
 
 # A MASK'S TASK called on a type that needs the mask: typed by the signature the

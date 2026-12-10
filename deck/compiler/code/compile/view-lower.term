@@ -36,6 +36,12 @@ load @term/base/maybe
 load @term/base/text
   find split
   find replace-all
+  find starts-with
+  find to-lower-case
+
+load @term/base/text/unicode
+  find to-runes
+  find rune-to-text
 
 load ../parser/diagnostic
   find span
@@ -87,13 +93,15 @@ task is-html-tag
         back true
   back false
 
-# Tags excluded from static <template> HTML lowering: SVG elements require XML
-# namespace parsing, table elements trigger implicit <tbody> insertion in browser
-# HTML parsers (which would diverge from SSR virtual DOM), <template> parses
-# children into `.content` rather than `.childNodes`, and raw-text elements
-# (script/style/textarea/title/iframe) have special HTML parser tokenization rules.
+# Tags excluded from static <template> HTML lowering: SVG and MathML elements
+# require XML namespace parsing, table elements trigger implicit <tbody> insertion
+# in browser HTML parsers (which would diverge from SSR virtual DOM), <template>
+# parses children into `.content` rather than `.childNodes`, raw-text / scripting
+# elements (script/style/textarea/title/iframe/noscript) have special HTML parser
+# tokenization rules, and auto-closing elements (p/a/button/form/select) split
+# nested markup silently under browser HTML parsing.
 host static-unsafe-tag-words
-  'svg path circle rect line polyline polygon g defs use symbol ellipse tspan script style textarea title iframe template table tbody thead tfoot tr td th colgroup col caption'
+  'svg path circle rect line polyline polygon g defs use symbol ellipse tspan math foreignobject noscript script style textarea title iframe template table tbody thead tfoot tr td th colgroup col caption p a button form select'
 
 host static-void-tag-words
   'area base br col embed hr img input link meta param source track wbr'
@@ -105,9 +113,11 @@ task is-static-unsafe-tag
 
   mark private
 
+  save lowered, to-lower-case(name)
+
   walk split(static-unsafe-tag-words, ' ')
     take one
-    fork test, is-equal(one, name)
+    fork test, is-equal(one, lowered)
       hold
         back true
   back false
@@ -119,11 +129,185 @@ task is-static-void-tag
 
   mark private
 
+  save lowered, to-lower-case(name)
+
   walk split(static-void-tag-words, ' ')
     take one
-    fork test, is-equal(one, name)
+    fork test, is-equal(one, lowered)
       hold
         back true
+  back false
+
+task is-ascii-letter-code
+  take code, like number
+
+  like boolean
+
+  mark private
+
+  back
+    or and(is-minimum(code, 65), is-maximum(code, 90))
+      and(is-minimum(code, 97), is-maximum(code, 122))
+
+task is-ascii-digit-code
+  take code, like number
+
+  like boolean
+
+  mark private
+
+  back and(is-minimum(code, 48), is-maximum(code, 57))
+
+# Validate a static HTML tag name strictly: starts with an ASCII letter followed
+# only by ASCII letters, digits, or hyphens (never spaces, angle brackets, quotes,
+# or slashes).
+task is-valid-static-tag-name
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  save runes, to-runes(name)
+
+  fork test, is-equal(runes/length, 0)
+    hold
+      back false
+  fork test, not(is-ascii-letter-code(get(runes, 0)))
+    hold
+      back false
+  save index, 1
+
+  walk test
+    hook test, is-below(index, runes/length)
+    hook hold
+      save code, get(runes, index)
+      fork test
+        not(or(or(is-ascii-letter-code(code), is-ascii-digit-code(code)), is-equal(code, 45)))
+        hold
+          back false
+      save index, add(index, 1)
+  back true
+
+# Validate a static HTML attribute name strictly and reject inline `on*` event
+# handler attributes so static <template> HTML cannot smuggle scripts or break out
+# of attribute quotes.
+task is-valid-static-attribute-name
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  save runes, to-runes(name)
+
+  fork test, is-equal(runes/length, 0)
+    hold
+      back false
+  save lowered, to-lower-case(name)
+
+  fork test, and(is-above(runes/length, 2), starts-with(lowered, 'on'))
+    hold
+      back false
+  save first-code, get(runes, 0)
+
+  fork test
+    not(or(is-ascii-letter-code(first-code), or(is-equal(first-code, 95), is-equal(first-code, 58))))
+    hold
+      back false
+  save index, 1
+
+  walk test
+    hook test, is-below(index, runes/length)
+    hook hold
+      save code, get(runes, index)
+      fork test
+        not
+          or or(is-ascii-letter-code(code), is-ascii-digit-code(code))
+            or or(is-equal(code, 45), is-equal(code, 95))
+              or(is-equal(code, 58), is-equal(code, 46))
+        hold
+          back false
+      save index, add(index, 1)
+  back true
+
+# Strip ASCII whitespace and control characters (<= 0x20) and lowercase a URI value
+# before checking its scheme, matching HTML URL-parser scheme extraction.
+task normalize-uri-scheme-prefix
+  take raw, like text
+
+  like text
+
+  mark private
+
+  save runes, to-runes(raw)
+  save out, ''
+  save emitted, 0
+  save index, 0
+
+  walk test
+    hook test, and(is-below(index, runes/length), is-below(emitted, 64))
+    hook hold
+      save code, get(runes, index)
+      fork test, is-above(code, 32)
+        hold
+          save out, '{out}{rune-to-text(code)}'
+          save emitted, add(emitted, 1)
+      save index, add(index, 1)
+  back to-lower-case(out)
+
+task is-uri-bearing-attribute
+  take attribute-name, like text
+
+  like boolean
+
+  mark private
+
+  save lowered, to-lower-case(attribute-name)
+
+  back
+    or or(is-equal(lowered, 'href'), is-equal(lowered, 'src'))
+      or or(is-equal(lowered, 'action'), is-equal(lowered, 'formaction'))
+        or or(is-equal(lowered, 'xlink:href'), is-equal(lowered, 'poster'))
+          or(is-equal(lowered, 'data'), is-equal(lowered, 'srcdoc'))
+
+# Whether a static literal attribute value uses a dangerous URI scheme
+# (`javascript:`, `vbscript:`, or `data:`) on a URI-bearing attribute.
+# When `allow-raster-data-src` is true (runtime `writeAttribute`), safe raster
+# `data:image/{png,jpeg,gif,webp};` values on `src` remain allowed while all
+# `javascript:`, `vbscript:`, and active `data:` URIs are rejected.
+task has-unsafe-uri-scheme
+  take attribute-name, like text
+  take raw-value, like text
+  take allow-raster-data-src, like boolean
+
+  like boolean
+
+  mark private
+
+  save lowered-name, to-lower-case(attribute-name)
+
+  fork test, is-equal(lowered-name, 'srcdoc')
+    hold
+      back true
+  fork test, not(is-uri-bearing-attribute(lowered-name))
+    hold
+      back false
+  save cleaned, normalize-uri-scheme-prefix(raw-value)
+
+  fork test, or(starts-with(cleaned, 'javascript:'), starts-with(cleaned, 'vbscript:'))
+    hold
+      back true
+  fork test, starts-with(cleaned, 'data:')
+    hold
+      fork test, and(allow-raster-data-src, is-equal(lowered-name, 'src'))
+        hold
+          fork test
+            or or(starts-with(cleaned, 'data:image/png;'), starts-with(cleaned, 'data:image/jpeg;'))
+              or(starts-with(cleaned, 'data:image/gif;'), starts-with(cleaned, 'data:image/webp;'))
+            hold
+              back false
+      back true
   back false
 
 task is-string-expr
@@ -163,10 +347,10 @@ task is-static-node
     case text
       back true
     case element
-      fork test, and(is-component(state, name), not(forced))
+      fork test, is-component-element(node, state)
         hold
           back false
-      fork test, is-static-unsafe-tag(name)
+      fork test, or(not(is-valid-static-tag-name(name)), is-static-unsafe-tag(name))
         hold
           back false
       fork test, and(not(allow-ref), is-unequal(ref, ''))
@@ -174,12 +358,18 @@ task is-static-node
           back false
       walk attributes
         take attr
-        fork test, or(attr/event, not(is-string-expr(attr/value)))
+        fork test
+          or or(attr/event, not(is-string-expr(attr/value)))
+            or not(is-valid-static-attribute-name(attr/name))
+              has-unsafe-uri-scheme(attr/name, string-expr-value(attr/value), false)
           hold
             back false
       walk props
         take prop
-        fork test, not(is-string-expr(prop/value))
+        fork test
+          or not(is-string-expr(prop/value))
+            or not(is-valid-static-attribute-name(prop/name))
+              has-unsafe-uri-scheme(prop/name, string-expr-value(prop/value), false)
           hold
             back false
       walk children
@@ -258,15 +448,28 @@ task serialize-static-subtree
     case text
       back escape-static-text(value)
     case element
+      fork test, or(not(is-valid-static-tag-name(name)), is-static-unsafe-tag(name))
+        hold
+          back ''
       save attrs, ''
       walk attributes
         take attr
-        save v, escape-static-attr(string-expr-value(attr/value))
-        save attrs, '{attrs} {attr/name}="{v}"'
+        save raw-value, string-expr-value(attr/value)
+        fork test
+          and is-valid-static-attribute-name(attr/name)
+            not(has-unsafe-uri-scheme(attr/name, raw-value, false))
+          hold
+            save v, escape-static-attr(raw-value)
+            save attrs, '{attrs} {attr/name}="{v}"'
       walk props
         take prop
-        save v, escape-static-attr(string-expr-value(prop/value))
-        save attrs, '{attrs} {prop/name}="{v}"'
+        save raw-value, string-expr-value(prop/value)
+        fork test
+          and is-valid-static-attribute-name(prop/name)
+            not(has-unsafe-uri-scheme(prop/name, raw-value, false))
+          hold
+            save v, escape-static-attr(raw-value)
+            save attrs, '{attrs} {prop/name}="{v}"'
       save open, '\<{name}{attrs}\>'
       fork test, is-static-void-tag(name)
         hold
@@ -298,7 +501,7 @@ task walk-key-of
 
   sift only
     case element
-      fork test, and(is-component(state, name), not(forced))
+      fork test, is-component-element(only, state)
         hold
           back make none
       walk props
@@ -419,28 +622,74 @@ task component-of
 
   mark private
 
-  save found, make none
-
   walk state/components
     take one
     fork test, is-equal(one/name, name)
       hold
-        save found, make some, one
-  back found
+        back make some, one
+  back make none
 
-task is-component
-  take state, like lowering
-  take name, like text
+task component-accepts-param
+  take candidate, like component
+  take param-name, like text
 
   like boolean
 
   mark private
 
-  sift component-of(state, name)
-    case some
-      back true
-    case none
-      back false
+  walk candidate/params
+    take declared-param
+    fork test, is-equal(declared-param, param-name)
+      hold
+        back true
+  back false
+
+# Disambiguate a `view-node/element` between a user-defined component call and an
+# intrinsic HTML/SVG element:
+# - `node <tag>` (`forced = true`) is ALWAYS an intrinsic element.
+# - Any registered non-HTML view name is ALWAYS a component call.
+# - A registered view whose name matches an HTML tag (`main`, `header`, `footer`,
+#   `nav`, `form`, `section`, etc.) renders the intrinsic HTML element inside its
+#   own body (`name == state/view-name`) or when invoked with HTML-only attributes/
+#   props that do not match the component's parameters, and dispatches to the user
+#   component otherwise.
+task is-component-element
+  take node, like view-node
+  take state, like lowering
+
+  like boolean
+
+  mark private
+
+  sift node
+    case element
+      fork test, forced
+        hold
+          back false
+      sift component-of(state, name)
+        case none
+          back false
+        case some
+          link declared
+          fork test, not(is-html-tag(name))
+            hold
+              back true
+          fork test, is-equal(name, state/view-name)
+            hold
+              back false
+          fork test, is-above(attributes/length, 0)
+            hold
+              back false
+          fork test, is-equal(props/length, 0)
+            hold
+              back is-equal(ref, '')
+          walk props
+            take prop
+            fork test, not(component-accepts-param(declared, prop/name))
+              hold
+                back false
+          back true
+    miss back false
 
 task has-slot
   take nodes, like list, like view-node
@@ -695,9 +944,13 @@ task attribute-statement
 
   sift given
     case string
+      save safe-value, given
+      fork test, has-unsafe-uri-scheme(name, value, true)
+        hold
+          save safe-value, text-of('', at)
       back
         statement-of
-          call-of(names/attribute, three(variable-of(ref, at), text-of(name, at), given), at)
+          call-of(names/attribute, three(variable-of(ref, at), text-of(name, at), safe-value), at)
           at
     miss
       back
@@ -734,7 +987,7 @@ task fragment-thunk
         case read
           save single, true
         case element
-          save single, or(not(is-component(state, name)), forced)
+          save single, not(is-component-element(only, state))
         miss save single, false
   fork test, single
     hold
@@ -893,7 +1146,7 @@ task build-node
       push out/items
         let-of(made-ref, call-of(names/dynamic, one-arg(getter(read(value), at)), at), at)
     case element
-      fork test, and(is-component(state, name), not(forced))
+      fork test, is-component-element(node, state)
         hold
           # a component where a single returnable node is required: mount it into a
           # container we can return.
@@ -1115,20 +1368,45 @@ task attach
   sift node
     case fork
       # show(parent, () => cond, () => then, () => else)
+      # Lower ALL `else if` branches (`branches[1..]`) into nested `show(...)` chains
+      # so multi-branch conditionals never drop trailing branches.
       save condition
         make expression/boolean
           bind value, false
           bind span, at
       save then-body, make list
+      save else-body, make list
       fork test, is-above(branches/length, 0)
         hold
           save first, get(branches, 0)
           save condition, first/cond
           save then-body, first/body
-      save else-body, make list
-      walk otherwise
-        take other
-        push(else-body, other)
+          fork test, is-above(branches/length, 1)
+            hold
+              save rest-branches, make list
+              save branch-index, 1
+              walk test
+                hook test, is-below(branch-index, branches/length)
+                hook hold
+                  push(rest-branches, get(branches, branch-index))
+                  save branch-index, add(branch-index, 1)
+              save nested-otherwise, make list
+              walk otherwise
+                take other
+                push(nested-otherwise, other)
+              push else-body
+                make view-node/fork
+                  bind branches, rest-branches
+                  bind otherwise, nested-otherwise
+                  bind span, span
+            miss
+              walk otherwise
+                take other
+                push(else-body, other)
+        miss
+          walk otherwise
+            take other
+            push(else-body, other)
       push out/items
         statement-of(call-of(names/show, four(variable-of(parent, at), getter(condition, at), thunk(then-body, state), thunk(else-body, state)), at), at)
     case walk
@@ -1180,7 +1458,7 @@ task attach
       # value, so the head tells them apart
       push(out/items, statement-of(value, at))
     case element
-      fork test, and(is-component(state, name), not(forced))
+      fork test, is-component-element(node, state)
         hold
           push(out/items, statement-of(component-call(node, parent, state), at))
         miss
@@ -1338,33 +1616,30 @@ task lower-views-typed
 
   like list, like statement
 
-  # the program-wide component registry. A view named after an HTML tag is not a
-  # component (it would be unreachable
-  # as one anyway, since `view <tag>` renders the element), so `is-component`
-  # cleanly means "this is a component call"
+  # Register EVERY top-level `view` declaration (including views whose names match
+  # HTML tags like `main`, `header`, `footer`, `nav`, `form`, `section`) so they
+  # always lower into functions and can be disambiguated cleanly from intrinsic tags.
   save components, make list
   walk program
     take one
     sift one
       case view
-        fork test, not(is-html-tag(name))
-          hold
-            save param-names, make list
-            save param-types, make list
-            walk params
-              take param
-              take index
-              fork test, is-above(index, 0)
-                hold
-                  push(param-names, param/name)
-                  push(param-types, param/type)
-            save entry
-              make component
-                bind name, name
-                bind params, param-names
-                bind types, param-types
-                bind slotted, has-slot(body)
-            push(components, entry)
+        save param-names, make list
+        save param-types, make list
+        walk params
+          take param
+          take index
+          fork test, is-above(index, 0)
+            hold
+              push(param-names, param/name)
+              push(param-types, param/type)
+        save entry
+          make component
+            bind name, name
+            bind params, param-names
+            bind types, param-types
+            bind slotted, has-slot(body)
+        push(components, entry)
       miss turn next
   fork test, is-equal(components/length, 0)
     hold

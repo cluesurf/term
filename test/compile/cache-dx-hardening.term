@@ -1,0 +1,1356 @@
+note 'Track K hardening: cache canonicalization, graph-key completeness, separate-unit staleness, tolerant parsing, cross-file diagnostics, lint walker and autofixes, formatter round-trip, and u64 width bounds'
+
+load @term/base/list
+  find list
+  find contains, name list-contains
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find contains
+  find split
+
+load @term/base/environment
+  find has-variable
+  find variable
+  find set-variable
+  find remove-variable
+
+load @term/base/test/temp
+  find temp-folder
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find parse
+  find parse-tolerant
+  find parse-result
+  find root-node
+  find node
+  find comment
+
+load @term/compiler/parser/diagnostic
+  find position
+  find span
+  find severity
+  find marker
+  find diagnostic
+  find render
+  find render-kink
+  find report
+  find report-for-file
+
+load @term/compiler/compile/node
+  find statement
+  find expression
+  find twin
+
+load @term/compiler/compile/rolling
+  find roll-deck
+
+load @term/compiler/compile/minting
+  find mill
+
+load @term/compiler/compile/cache-store
+  find make-text-hashes
+  find canonical-source
+  find canonical-content-hash
+
+load @term/compiler/compile/unit-mill
+  find graph-templates
+  find mill-unit
+
+load @term/compiler/compile/program-driver
+  find graph-key
+  find compile-reading
+  find compile-graph
+  find driver-given
+  find driver-state
+  find driver-milled
+  find gate-bound
+
+load @term/compiler/compile/separate-units
+  find states-rule
+  find separate-given
+
+load @term/compiler/compile/loading
+  find source, name module-source
+  find load-how
+  find import-scan
+
+load @term/compiler/check/checker-switches
+  find checker-switches
+  find switches-from-env
+  find switch-key
+  find width-limits
+  find width-limit-of
+  find within-width-limit
+
+load @term/compiler/check/eliminate
+  find fresh-refine-state
+
+load @term/compiler/check/hold-state
+  find fresh-hold-state
+
+load @term/compiler/check/products
+  find fresh-work-budget
+  find fresh-product-profile
+
+load @term/compiler/check/judging
+  find new-state, name fresh-judge-state
+
+load @term/compiler/lint/lint-lines
+  find lint-finding
+  find referenced-names
+  find reassigned-names
+  find lint-targets
+  find lint-setting
+  find apply-fixes
+
+load @term/compiler/lint/rule-check-dispatch
+  find lint-program
+
+load @term/compiler/format/layout
+  find layout-options
+  find format-tree
+  find format-report
+
+load ../support/judging
+  find make-record
+
+load ../support/separate-compiling
+  find compile-separate
+  find make-cache
+  find project-resolver
+
+dock load
+  load 'node:fs', name test-fs
+  load 'node:path', name test-path
+
+# ---- shared helpers ----
+task make-token-source
+  take file, like text
+  take body, like text
+
+  like token-source
+
+  back
+    make token-source
+      bind file, file
+      bind text, body
+
+task parse-for-test
+  take unit, like token-source
+
+  like parse-result
+
+  back parse(unit)
+
+task mill-snippet
+  take file, like text
+  take body, like text
+
+  like list, like statement
+
+  save parsed, parse(make-token-source(file, body))
+
+  fork test, not(parsed/ok)
+    hold
+      halt 'parse failed in test helper'
+  save no-role, make none
+  save built, mill(parsed/tree, file, no-role, false)
+
+  fork test, not(built/ok)
+    hold
+      halt 'mill failed in test helper'
+  back built/program
+
+task root-node-count
+  take tree, like root-node
+
+  like number
+
+  sift tree
+    case root
+      link nodes
+      back nodes/length
+
+task make-span-in
+  take file, like text
+  take start-line, like number
+  take start-column, like number
+  take end-line, like number
+  take end-column, like number
+
+  like span
+
+  save file-field, make none
+
+  fork test, is-unequal(file, '')
+    hold
+      save file-field, make some, file
+  back
+    make span
+      bind start
+        make position
+          bind line, start-line
+          bind column, start-column
+      bind end
+        make position
+          bind line, end-line
+          bind column, end-column
+      bind file, file-field
+
+task has-finding-code
+  take items, like list, like lint-finding
+  take target-code, like text
+
+  like boolean
+
+  walk items
+    take item
+    fork test, is-equal(item/code, target-code)
+      hold
+        back true
+  back false
+
+task first-finding-has-fix
+  take items, like list, like lint-finding
+  take target-code, like text
+
+  like boolean
+
+  walk items
+    take item
+    fork test, is-equal(item/code, target-code)
+      hold
+        sift item/fix
+          case some
+            back true
+          case none
+            back false
+  back false
+
+# =========================================================================
+# 1. S5-C1: `canonical-source` and `canonical-content-hash`
+# =========================================================================
+host hash-memo, make-text-hashes()
+
+test 'S5-C1: bare line grammar scopes preserve # payloads'
+  save text-first
+    text
+      task show-message
+        like text
+        back text hello # v1
+  save text-second
+    text
+      task show-message
+        like text
+        back text hello # v2
+  want hold, is-unequal(canonical-source(text-first), canonical-source(text-second))
+  want hold, is-unequal(canonical-content-hash(hash-memo, text-first), canonical-content-hash(hash-memo, text-second))
+
+  save head-first
+    text
+      text hello # alpha
+  save head-second
+    text
+      text hello # beta
+  want hold, is-unequal(canonical-source(head-first), canonical-source(head-second))
+
+  save pattern-first
+    text
+      task check
+        save expr, pattern [a-z]+ # one
+        back expr
+  save pattern-second
+    text
+      task check
+        save expr, pattern [a-z]+ # two
+        back expr
+  want hold, is-unequal(canonical-source(pattern-first), canonical-source(pattern-second))
+
+  save glob-first
+    text
+      task match-files
+        save spec, glob **/*.ts # one
+        back spec
+  save glob-second
+    text
+      task match-files
+        save spec, glob **/*.ts # two
+        back spec
+  want hold, is-unequal(canonical-source(glob-first), canonical-source(glob-second))
+
+  save math-first
+    text
+      task formula
+        save expr, math x + 1 # one
+        back expr
+  save math-second
+    text
+      task formula
+        save expr, math x + 1 # two
+        back expr
+  want hold, is-unequal(canonical-source(math-first), canonical-source(math-second))
+
+  save query-first
+    text
+      task run-query
+        save stmt, query SELECT 1 # one
+        back stmt
+  save query-second
+    text
+      task run-query
+        save stmt, query SELECT 1 # two
+        back stmt
+  want hold, is-unequal(canonical-source(query-first), canonical-source(query-second))
+
+  save schedule-first
+    text
+      task run-cron
+        save cron, schedule 0 0 * * * # one
+        back cron
+  save schedule-second
+    text
+      task run-cron
+        save cron, schedule 0 0 * * * # two
+        back cron
+  want hold, is-unequal(canonical-source(schedule-first), canonical-source(schedule-second))
+
+  save imported-first
+    text
+      load @term/grammar/text/note
+        find note
+
+      task render
+        save body, note hello # v1
+        back body
+  save imported-second
+    text
+      load @term/grammar/text/note
+        find note
+
+      task render
+        save body, note hello # v2
+        back body
+  want hold, is-unequal(canonical-source(imported-first), canonical-source(imported-second))
+
+test 'S5-C1: dollar math literals and paren grammar scopes with quotes preserve #'
+  save dollar-first
+    text
+      task calc
+        save expr, $a # 1$
+        back expr
+  save dollar-second
+    text
+      task calc
+        save expr, $a # 2$
+        back expr
+  want hold, is-unequal(canonical-source(dollar-first), canonical-source(dollar-second))
+  want hold, is-unequal(canonical-content-hash(hash-memo, dollar-first), canonical-content-hash(hash-memo, dollar-second))
+
+  save paren-hole-first
+    text
+      task format
+        take f, like task
+          take s, like text
+          like text
+        back text(hello \{f(')')\} # one)
+  save paren-hole-second
+    text
+      task format
+        take f, like task
+          take s, like text
+          like text
+        back text(hello \{f(')')\} # two)
+  want hold, is-unequal(canonical-source(paren-hole-first), canonical-source(paren-hole-second))
+
+  save role-paren-first
+    text
+      task embed
+        back role rust(a # 1)
+  save role-paren-second
+    text
+      task embed
+        back role rust(a # 2)
+  want hold, is-unequal(canonical-source(role-paren-first), canonical-source(role-paren-second))
+
+test 'S5-C1: real line comments and blank lines still canonicalize identically'
+  save plain-source
+    text
+      task increment
+        take value, like number
+        like number
+        back add(value, 1)
+  save commented-source
+    text
+      # file header
+
+      task increment   # inline comment
+        take value, like number   # param comment
+
+        like number
+        back add(value, 1)  # return comment
+  want hold, is-equal(canonical-source(plain-source), canonical-source(commented-source))
+  want hold, is-equal(canonical-content-hash(hash-memo, plain-source), canonical-content-hash(hash-memo, commented-source))
+
+# =========================================================================
+# 2. S5-C2: `graph-key` includes ambiguous, proof budget, library, mark,
+#    and length-prefixed encoding
+# =========================================================================
+task compute-probe-graph-key
+  take sources, like list, like token-source
+  take ambiguous, like boolean
+  take library, like boolean
+  take deck-mark, like text
+  take environment-name, like text
+  take entry-points, like list, like text
+
+  like text
+
+  save empty-role
+    task
+      take file, like text
+      like text
+      back ''
+  save empty-lean
+    task
+      take file, like text
+      like boolean
+      back false
+  save no-resolve-load
+    task
+      take path, like text
+      take from, like text
+      take how, like maybe, like load-how
+      like maybe, like module-source
+      back make none
+  save no-resolve-source
+    task
+      take path, like text
+      take origin, like text
+      like maybe, like token-source
+      back make none
+  save empty-scan
+    task
+      take given, like module-source
+      like import-scan
+      back
+        make import-scan
+          bind paths, make list
+          bind has-zone, false
+          bind has-route, false
+          bind finds, make list
+          bind bits, make none
+          bind strays, make none
+  save no-milled
+    task
+      take unit, like token-source
+      take templates
+        like hash
+          like text
+          like dynamic
+      take template-key, like text
+      like driver-milled
+      back
+        make driver-milled
+          bind ok, true
+          bind program, make list
+  save identity-adjust
+    task
+      take twins, like list, like twin
+      like list, like twin
+      back twins
+  save stub-parse
+    task
+      take unit, like token-source
+      like parse-result
+      back
+        make parse-result
+          bind ok, true
+          bind tree, make root, bind nodes, make list
+          bind diagnostics, make list
+  save reading
+    make compile-reading
+      bind has-resolve, false
+      bind resolve-load, no-resolve-load
+      bind resolve-source, no-resolve-source
+      bind parsed, stub-parse
+      bind scan, empty-scan
+      bind walked, make hash
+      bind keeps-walked, false
+      bind role-of, empty-role
+      bind lean-of, empty-lean
+      bind has-env, is-unequal(environment-name, '')
+      bind env, environment-name
+      bind modules, false
+      bind raw, false
+      bind has-tree-shake, false
+      bind tree-shake, false
+      bind entry-points, entry-points
+      bind roll, false
+      bind roll-only, false
+      bind roll-fast, false
+      bind choices, make list
+      bind expose, false
+      bind adjusted, false
+      bind adjust, identity-adjust
+      bind cover-whole, false
+      bind cover, make none
+      bind library, library
+      bind milled, no-milled
+  save graph
+    make compile-graph
+      bind sources, sources
+      bind scopes, make list
+      bind cover, make none
+      bind tree-shake, false
+  save switches
+    make checker-switches
+      bind await-outside, true
+      bind seam, false
+      bind strict, false
+      bind ambiguous, ambiguous
+      bind widths, true
+  save mark-lookup
+    task
+      take file, like text
+      like text
+      back deck-mark
+  save deck-lookup
+    task
+      take file, like text
+      like maybe, like roll-deck
+      back make none
+  save noop-bound
+    task
+      take bound, like gate-bound
+      like boolean
+      back true
+  save never-same
+    task
+      take left, like expression
+      take right, like expression
+      like boolean
+      back false
+  save never-foreign
+    task
+      take given, like statement
+      like boolean
+      back false
+  save state
+    make driver-state
+      bind refine, fresh-refine-state()
+      bind hashes, hash-memo
+      bind holds, fresh-hold-state()
+      bind work, fresh-work-budget()
+      bind profile, fresh-product-profile()
+      bind judge, fresh-judge-state()
+  save given
+    make driver-given
+      bind deck-of, deck-lookup
+      bind mark-of, mark-lookup
+      bind host-deck-of, make none
+      bind modules-url, make none
+      bind emit-only, make none
+      bind switches, switches
+      bind keep-bound, noop-bound
+      bind same-node, never-same
+      bind foreign, never-foreign
+      bind state, state
+  back graph-key(sources/0, reading, graph, given)
+
+test 'S5-C2: graph-key changes on ambiguous, TERM_PROOF_BUDGET, library, deck mark, and prevents delimiter collisions'
+  save sample-code
+    text
+      task main
+        back 1
+  save sample-unit, make-token-source('main.term', sample-code)
+  save sample-sources, make list(sample-unit)
+  save no-entries, make list
+
+  save had-budget, has-variable('TERM_PROOF_BUDGET')
+  save saved-budget, ''
+  fork test, had-budget
+    hold
+      save saved-budget, variable('TERM_PROOF_BUDGET')
+  remove-variable('TERM_PROOF_BUDGET')
+
+  save baseline, compute-probe-graph-key(sample-sources, true, false, '1.0.0', 'node', no-entries)
+  save ambiguous-off, compute-probe-graph-key(sample-sources, false, false, '1.0.0', 'node', no-entries)
+  save library-on, compute-probe-graph-key(sample-sources, true, true, '1.0.0', 'node', no-entries)
+  save mark-changed, compute-probe-graph-key(sample-sources, true, false, '2.0.0', 'node', no-entries)
+
+  set-variable('TERM_PROOF_BUDGET', '500')
+  save budget-500, compute-probe-graph-key(sample-sources, true, false, '1.0.0', 'node', no-entries)
+  set-variable('TERM_PROOF_BUDGET', '2000')
+  save budget-2000, compute-probe-graph-key(sample-sources, true, false, '1.0.0', 'node', no-entries)
+  remove-variable('TERM_PROOF_BUDGET')
+  fork test, had-budget
+    hold
+      set-variable('TERM_PROOF_BUDGET', saved-budget)
+
+  want hold, is-unequal(baseline, ambiguous-off)
+  want hold, is-unequal(baseline, library-on)
+  want hold, is-unequal(baseline, mark-changed)
+  want hold, is-unequal(baseline, budget-500)
+  want hold, is-unequal(budget-500, budget-2000)
+
+  # Length-prefixed collision check: raw `|` delimiters would collide on crafted strings
+  save collision-left
+    compute-probe-graph-key sample-sources, true, false, '1.0', 'a|b', make list('c')
+  save collision-right
+    compute-probe-graph-key sample-sources, true, false, '1.0', 'a', make list('b|c')
+  want hold, is-unequal(collision-left, collision-right)
+
+# =========================================================================
+# 3. S5-C3: `graph-templates`, cross-module enumerations, `states-rule`,
+#    and line-stamped runtime cutoff
+# =========================================================================
+test 'S5-C3: graph-templates is order-independent, collision-proof, and supplies enumerations to mill-unit'
+  save template-alpha
+    make-token-source 'alpha.term'
+      text
+        tree make-one
+          take value
+          task value
+            like number
+            back 1
+  save template-beta
+    make-token-source 'beta.term'
+      text
+        tree make-two
+          take value
+          task value
+            like number
+            back 2
+
+  save pair-ab, make list(template-alpha, template-beta)
+  save pair-ba, make list(template-beta, template-alpha)
+  save set-ab, graph-templates(pair-ab, parse-for-test)
+  save set-ba, graph-templates(pair-ba, parse-for-test)
+  want hold, is-unequal(set-ab/template-key, '')
+  want hold, is-equal(set-ab/template-key, set-ba/template-key)
+
+  # Boundary collision check across two files
+  save bound-a1
+    make-token-source 'a.term'
+      text
+        tree t1
+          take x
+          task x
+            back 1
+  save bound-b1
+    make-token-source 'b.term'
+      text
+        tree t2
+          take y
+          task y
+            back 23
+  save bound-a2
+    make-token-source 'a.term'
+      text
+        tree t1
+          take x
+          task x
+            back 12
+  save bound-b2
+    make-token-source 'b.term'
+      text
+        tree t2
+          take y
+          task y
+            back 3
+  save bound-pair-1, make list(bound-a1, bound-b1)
+  save bound-pair-2, make list(bound-a2, bound-b2)
+  save key-1, graph-templates(bound-pair-1, parse-for-test)/template-key
+  save key-2, graph-templates(bound-pair-2, parse-for-test)/template-key
+  want hold, is-unequal(key-1, key-2)
+
+  # Cross-module enumeration collected by graph-templates and expanded by mill-unit
+  save enum-source
+    make-token-source 'enums.term'
+      text
+        host colors
+          term red
+          term blue
+  save macro-source
+    make-token-source 'macros.term'
+      text
+        tree define-color
+          take name
+          hook bind
+            task is-\{name\}
+              like number
+              back 1
+
+        tree each
+          take items
+          take maker
+          hook fuse
+            walk list, read items
+              hook step
+                take item
+                fuse read maker
+                  read item
+  save use-source
+    make-token-source 'use.term'
+      text
+        fuse each, read colors
+          read define-color
+  save enum-graph, make list(enum-source, macro-source, use-source)
+  save collected, graph-templates(enum-graph, parse-for-test)
+  save milled, mill-unit(use-source, parse-for-test, collected/templates, void, false)
+  want hold, milled/ok
+  want hold, is-equal(milled/program/length, 2)
+
+test 'S5-C3: states-rule detects mask laws, suit laws, and fuse macros'
+  save stub-given
+    make-record(make list('parsed', parse-for-test))
+  save plain-file
+    make-token-source 'plain.term'
+      text
+        task add-one
+          take n, like number
+          like number
+          back add(n, 1)
+  save mask-law-file
+    make-token-source 'mask-law.term'
+      text
+        mask monoid
+          head item
+          task zero
+            like item
+          rule left-unit
+            take x, like item
+            hold is-equal(x, x)
+  save suit-law-file
+    make-token-source 'suit-law.term'
+      text
+        suit monoid, number
+          task zero
+            like number
+            back 0
+          rule left-unit
+            take x, like number
+            hold is-equal(x, x)
+  save fuse-file
+    make-token-source 'fuse-user.term'
+      text
+        fuse emit-laws, number
+
+  want hold, not(states-rule(stub-given, plain-file))
+  want hold, states-rule(stub-given, mask-law-file)
+  want hold, states-rule(stub-given, suit-law-file)
+  want hold, states-rule(stub-given, fuse-file)
+
+task line-stamp-module-of
+  take file, like text
+
+  like text
+
+  back './{file}'
+
+test 'S5-C3: separate-units does not reuse stale runtime stack-frame line numbers across comment edits'
+  host folder, temp-folder('track-k-line-stamps-')
+  test-fs/mkdir-sync(test-path/join(folder, 'code'), make-record(make list('recursive', true)))
+  save deck-manifest
+    text
+      deck @probe/lines
+        mark '0.0.1'
+  test-fs/write-file-sync(test-path/join(folder, 'deck.tree'), deck-manifest)
+  host entry-path, test-path/join(folder, 'code', 'raise.tree')
+  host cache, make-cache()
+  host resolver, project-resolver(folder)
+
+  save raise-v1
+    text
+      task fail-now
+        take flag, like boolean
+        like number
+        fork test, flag
+          hold
+            halt 'boom'
+        back 0
+  save raise-v2
+    text
+      # comment line 1
+      # comment line 2
+      # comment line 3
+
+      task fail-now
+        take flag, like boolean
+        like number
+        fork test, flag
+          hold
+            halt 'boom'
+        back 0
+
+  test-fs/write-file-sync(entry-path, raise-v1)
+  host options, make-record(make list('resolve', resolver, 'cache', cache, 'modules', line-stamp-module-of))
+  host build-1, compile-separate(make-record(make list('file', entry-path, 'text', raise-v1)), options)
+  want hold, build-1/ok
+  host emit-1, build-1/modules/get(entry-path)/code
+  want hold, contains(emit-1, ':6')
+
+  test-fs/write-file-sync(entry-path, raise-v2)
+  host build-2, compile-separate(make-record(make list('file', entry-path, 'text', raise-v2)), options)
+  want hold, build-2/ok
+  want hold, is-above(build-2/built/length, 0)
+  host emit-2, build-2/modules/get(entry-path)/code
+  want hold, contains(emit-2, ':10')
+  want hold, not(contains(emit-2, ':6'))
+
+# =========================================================================
+# 4. S5-M1: `parse-tolerant` keeps partial CST on lex and indent errors
+# =========================================================================
+test 'S5-M1: parse-tolerant preserves partial CST alongside lex and indent diagnostics'
+  save broken-lex
+    text
+      task before-error
+        like number
+        back 1
+
+      task bad-string
+        like text
+        back 'unclosed string
+
+      task after-error
+        like number
+        back 2
+  save tolerant-lex, parse-tolerant(make-token-source('broken.term', broken-lex))
+  want hold, is-above(tolerant-lex/diagnostics/length, 0)
+  want hold, is-minimum(root-node-count(tolerant-lex/tree), 2)
+
+  save broken-indent
+    text
+      task valid-top
+        like number
+        back 1
+
+      task odd-indent
+         back 2
+
+      task valid-bottom
+        like number
+        back 3
+  save tolerant-indent, parse-tolerant(make-token-source('indent.term', broken-indent))
+  want hold, is-above(tolerant-indent/diagnostics/length, 0)
+  want hold, is-minimum(root-node-count(tolerant-indent/tree), 2)
+
+# =========================================================================
+# 5. S5-M2: cross-file related markers print marker file and never slice wrong file
+# =========================================================================
+test 'S5-M2: render and render-kink use marker/span/file and suppress wrong-file excerpts'
+  save primary-lines
+    make list
+      'PRIMARY_LINE_ONE'
+      'PRIMARY_LINE_TWO'
+      'PRIMARY_LINE_THREE'
+      'PRIMARY_LINE_FOUR'
+      'PRIMARY_LINE_FIVE'
+      'WRONG_FILE_SECRET_LINE_SIX'
+  save primary-span, make-span-in('main.term', 0, 0, 0, 7)
+  save foreign-span, make-span-in('other.term', 5, 0, 5, 5)
+  save same-file-span, make-span-in('main.term', 1, 0, 1, 7)
+  save diag
+    make diagnostic
+      bind code, 7
+      bind name, 'type-mismatch'
+      bind message, 'expected number'
+      bind file, 'main.term'
+      bind span, primary-span
+      bind markers
+        make list
+          make marker
+            bind span, primary-span
+            bind label, 'used here'
+          make marker
+            bind span, foreign-span
+            bind label, 'declared in other file'
+          make marker
+            bind span, same-file-span
+            bind label, 'also in main'
+      bind hint, ''
+      bind severity, make error
+
+  save classic, render(diag, primary-lines)
+  want hold, contains(classic, 'other.term:6:1')
+  want hold, not(contains(classic, 'main.term:6:1'))
+
+  save kink, render-kink(diag, primary-lines)
+  want hold, contains(kink, 'other.term:6:1')
+  want hold, not(contains(kink, 'main.term:6:1'))
+  want hold, not(contains(kink, 'WRONG_FILE_SECRET_LINE_SIX'))
+  want hold, contains(kink, 'PRIMARY_LINE_ONE')
+  want hold, contains(kink, 'PRIMARY_LINE_TWO')
+
+# =========================================================================
+# 6. S5-M3: lint walker traverses member/index, record/positional, and closures
+# =========================================================================
+test 'S5-M3: lint-lines walks member/index, record/positional, and closure bodies'
+  save walker-source
+    text
+      form wrapper
+        link item, like number
+
+      task probe
+        take items, like list, like number
+        take index-key, like number
+        take payload-value, like number
+        take captured-value, like number
+        like number
+        save counter, 0
+        save picked, read items/\{index-key\}
+        save wrapped, make wrapper(payload-value)
+        save runner
+          task
+            like number
+            save counter, add(counter, captured-value)
+            back add(counter, add(0, 0))
+        back add(picked, wrapped/item)
+  save prog, mill-snippet('walker.term', walker-source)
+
+  save reads, referenced-names(prog)
+  want hold, list-contains(reads, 'index-key')
+  want hold, list-contains(reads, 'payload-value')
+  want hold, list-contains(reads, 'captured-value')
+
+  save writes, reassigned-names(prog)
+  want hold, list-contains(writes, 'counter')
+
+  # Closure bodies must also be visited by lint-targets so rules fire inside closures
+  save targets, lint-targets(prog)
+  want hold, is-above(targets/length, 10)
+  save closure-lint-source
+    text
+      task outer
+        like number
+        save runner
+          task
+            like boolean
+            back is-equal(1, 1)
+        back 0
+  save closure-prog, mill-snippet('closure-lint.term', closure-lint-source)
+  save closure-findings, lint-program(closure-prog, 'closure-lint.term', closure-lint-source, make lint-setting)
+  want hold, has-finding-code(closure-findings, 'L014')
+
+# =========================================================================
+# 7. S5-M4 & S5-m2: safe L021 & L017 autofixes + hash-backed duplicate checks
+# =========================================================================
+test 'S5-M4: L021 never autofixes interpolation-injecting or escape-altering string concats'
+  save interp-concat
+    text
+      task greeting
+        take x, like text
+        like text
+        back add('hello ', '\\\{x\\\}')
+  save interp-prog, mill-snippet('l021-interp.term', interp-concat)
+  save interp-findings, lint-program(interp-prog, 'l021-interp.term', interp-concat, make lint-setting)
+  want hold, has-finding-code(interp-findings, 'L021')
+  want hold, not(first-finding-has-fix(interp-findings, 'L021'))
+
+  save split-brace-concat
+    text
+      task split-brace
+        like text
+        back add('\\\{', 'x\\\}')
+  save split-prog, mill-snippet('l021-brace.term', split-brace-concat)
+  save split-findings, lint-program(split-prog, 'l021-brace.term', split-brace-concat, make lint-setting)
+  want hold, has-finding-code(split-findings, 'L021')
+  want hold, not(first-finding-has-fix(split-findings, 'L021'))
+
+  save slash-concat
+    text
+      task slash
+        like text
+        back add('a', '\\\\b')
+  save slash-prog, mill-snippet('l021-slash.term', slash-concat)
+  save slash-findings, lint-program(slash-prog, 'l021-slash.term', slash-concat, make lint-setting)
+  want hold, has-finding-code(slash-findings, 'L021')
+  want hold, not(first-finding-has-fix(slash-findings, 'L021'))
+
+  save safe-concat
+    text
+      task plain
+        like text
+        back add('hello ', 'world')
+  save safe-prog, mill-snippet('l021-safe.term', safe-concat)
+  save safe-findings, lint-program(safe-prog, 'l021-safe.term', safe-concat, make lint-setting)
+  want hold, has-finding-code(safe-findings, 'L021')
+  want hold, first-finding-has-fix(safe-findings, 'L021')
+
+test 'S5-M4: L017 gates autofix strictly on proven boolean operands'
+  save unknown-cmp
+    text
+      task check-unknown
+        take value, like unknown
+        like boolean
+        back is-equal(value, true)
+  save unknown-prog, mill-snippet('l017-unknown.term', unknown-cmp)
+  save unknown-findings, lint-program(unknown-prog, 'l017-unknown.term', unknown-cmp, make lint-setting)
+  want hold, has-finding-code(unknown-findings, 'L017')
+  want hold, not(first-finding-has-fix(unknown-findings, 'L017'))
+
+  save dynamic-cmp
+    text
+      task check-dynamic
+        take value, like dynamic
+        like boolean
+        back is-equal(value, true)
+  save dynamic-prog, mill-snippet('l017-dynamic.term', dynamic-cmp)
+  save dynamic-findings, lint-program(dynamic-prog, 'l017-dynamic.term', dynamic-cmp, make lint-setting)
+  want hold, has-finding-code(dynamic-findings, 'L017')
+  want hold, not(first-finding-has-fix(dynamic-findings, 'L017'))
+
+  save bool-cmp
+    text
+      task check-bool
+        take flag, like boolean
+        like boolean
+        back is-equal(flag, true)
+  save bool-prog, mill-snippet('l017-bool.term', bool-cmp)
+  save bool-findings, lint-program(bool-prog, 'l017-bool.term', bool-cmp, make lint-setting)
+  want hold, has-finding-code(bool-findings, 'L017')
+  want hold, first-finding-has-fix(bool-findings, 'L017')
+  save applied, apply-fixes(bool-cmp, bool-findings)
+  want hold, not(contains(applied, 'is-equal'))
+
+test 'S5-m2: hash-backed duplicate key checks flag duplicates cleanly'
+  save dup-record
+    text
+      form point
+        link x, like number
+        link y, like number
+
+      task make-point
+        back
+          make point
+            bind x, 1
+            bind y, 2
+            bind x, 3
+  save dup-rec-prog, mill-snippet('dup-rec.term', dup-record)
+  save dup-rec-findings, lint-program(dup-rec-prog, 'dup-rec.term', dup-record, make lint-setting)
+  want hold, has-finding-code(dup-rec-findings, 'L015')
+
+  save dup-map
+    text
+      task make-table
+        save table
+          make hash
+            save first, 1
+            save second, 2
+            save first, 3
+        back table
+  save dup-map-prog, mill-snippet('dup-map.term', dup-map)
+  save dup-map-findings, lint-program(dup-map-prog, 'dup-map.term', dup-map, make lint-setting)
+  want hold, has-finding-code(dup-map-findings, 'L036')
+
+# =========================================================================
+# 8. S5-M5: formatter preserves non-group top-level nodes & verifies view/unmillable
+# =========================================================================
+task default-layout-options
+  take role, like maybe, like text
+
+  like layout-options
+
+  back
+    make layout-options
+      bind wrap, make none
+      bind stack, make list
+      bind calls, make none
+      bind lean, make none
+      bind role, role
+      bind dialect, make none
+
+test 'S5-M5: formatter preserves non-group top-level nodes and verifies view/unmillable round-trip'
+  save greet-source
+    text
+      task greet
+        like text
+        back 'hi'
+  save parsed-greet, parse(make-token-source('top.term', greet-source))
+  want hold, parsed-greet/ok
+  save leading-comment
+    make comment
+      bind text, '# keep-top-comment'
+      bind span, make-span-in('top.term', 0, 0, 0, 18)
+  save leading-list, make list(leading-comment)
+  save top-integer
+    make integer
+      bind value, 42
+      bind text, '42'
+      bind span, make-span-in('top.term', 1, 0, 1, 2)
+      bind comments, make some, leading-list
+  save mixed-nodes, like list, like node
+    make list(top-integer)
+  sift parsed-greet/tree
+    case root
+      link nodes
+      walk nodes
+        take one
+        push(mixed-nodes, one)
+  save mixed-tree, make root, bind nodes, mixed-nodes
+  save formatted-top, format-tree(mixed-tree, default-layout-options(make none))
+  want hold, contains(formatted-top, '# keep-top-comment')
+  want hold, contains(formatted-top, '42')
+  want hold, contains(formatted-top, 'task greet')
+
+  save no-program
+    task
+      take tree, like root-node
+      take file, like text
+      take lean, like boolean
+      like maybe, like text
+      back make none
+  save stable-imports
+    task
+      take file, like text
+      take content, like text
+      like text
+      back 'same'
+  save diverging-imports
+    task
+      take file, like text
+      take content, like text
+      like text
+      back content
+
+  save unmillable-source
+    text
+      page   home
+        title   'hello'
+  save ok-report
+    format-report 'page.term', unmillable-source, default-layout-options(make none), no-program, stable-imports
+  save ok-accepted, false
+  sift ok-report/refused
+    case none
+      save ok-accepted, true
+    case some
+      save ok-accepted, false
+  want hold, ok-accepted
+
+  save refused-unmillable
+    format-report 'page.term', unmillable-source, default-layout-options(make none), no-program, diverging-imports
+  save unmillable-refused-cleanly, false
+  sift refused-unmillable/refused
+    case some
+      save unmillable-refused-cleanly, is-equal(refused-unmillable/text, unmillable-source)
+    case none
+      save unmillable-refused-cleanly, false
+  want hold, unmillable-refused-cleanly
+
+  save refused-view
+    format-report 'view.term', unmillable-source, default-layout-options(make some, 'view'), no-program, diverging-imports
+  save view-refused-cleanly, false
+  sift refused-view/refused
+    case some
+      save view-refused-cleanly, is-equal(refused-view/text, unmillable-source)
+    case none
+      save view-refused-cleanly, false
+  want hold, view-refused-cleanly
+
+# =========================================================================
+# 9. S6-M1: full 64-bit unsigned `u64` bounds and `widths` default switch
+# =========================================================================
+test 'S6-M1: u64 accepts up to 18446744073709551615 and rejects 18446744073709551616'
+  save u64-bounds-match, false
+  sift width-limit-of('u64')
+    case some
+      link limit
+      save u64-bounds-match
+        and(is-equal(limit/low, '0'), is-equal(limit/high, '18446744073709551615'))
+    case none
+      save u64-bounds-match, false
+  want hold, u64-bounds-match
+
+  want hold, within-width-limit('u64', '0')
+  want hold, within-width-limit('u64', '9223372036854775807')
+  want hold, within-width-limit('u64', '9223372036854775808')
+  want hold, within-width-limit('u64', '18446744073709551615')
+  want hold, not(within-width-limit('u64', '18446744073709551616'))
+  want hold, not(within-width-limit('u64', '-1'))
+  want hold, within-width-limit('i64', '-9223372036854775808')
+  want hold, within-width-limit('i64', '9223372036854775807')
+  want hold, not(within-width-limit('i64', '9223372036854775808'))
+  want hold, not(within-width-limit('i64', '-9223372036854775809'))
+
+test 'S6-M1: widths defaults ON when unset and turns OFF on TERM_WIDTH_RANGES=0'
+  save had-widths, has-variable('TERM_WIDTH_RANGES')
+  save saved-widths, ''
+  fork test, had-widths
+    hold
+      save saved-widths, variable('TERM_WIDTH_RANGES')
+  remove-variable('TERM_WIDTH_RANGES')
+  save default-switches, switches-from-env()
+  set-variable('TERM_WIDTH_RANGES', '0')
+  save off-switches, switches-from-env()
+  set-variable('TERM_WIDTH_RANGES', '1')
+  save on-switches, switches-from-env()
+  remove-variable('TERM_WIDTH_RANGES')
+  fork test, had-widths
+    hold
+      set-variable('TERM_WIDTH_RANGES', saved-widths)
+
+  want hold, default-switches/widths
+  want hold, not(off-switches/widths)
+  want hold, on-switches/widths
+
+# =========================================================================
+# 10. Round-2 hardening: single-line lint deletions, L032 boolean guard,
+#     UTF-16 lint slicing, cross-file report, and switch-key proof budget
+# =========================================================================
+test 'L010, L022, and L028 suppress whole-line deletion when sharing a line with an enclosing header'
+  save inline-miss-source
+    text
+      task check-inline
+        take flag, like boolean
+        take x, like number
+        fork test, flag
+          hold
+            save x, add(x, 1)
+          miss save x, read x
+  save inline-prog, mill-snippet('inline-miss.term', inline-miss-source)
+  save inline-findings
+    lint-program(inline-prog, 'inline-miss.term', inline-miss-source, make lint-setting)
+  want hold, has-finding-code(inline-findings, 'L010')
+  want hold, not(first-finding-has-fix(inline-findings, 'L010'))
+
+  save standalone-self-source
+    text
+      task check-standalone
+        take x, like number
+        save x, read x
+  save standalone-prog, mill-snippet('standalone-self.term', standalone-self-source)
+  save standalone-findings
+    lint-program(standalone-prog, 'standalone-self.term', standalone-self-source, make lint-setting)
+  want hold, has-finding-code(standalone-findings, 'L010')
+  want hold, first-finding-has-fix(standalone-findings, 'L010')
+
+  save inline-continue-source
+    text
+      task check-loop
+        take go, like boolean
+        walk test
+          hook test, go
+          hook hold, turn next
+  save continue-prog, mill-snippet('inline-continue.term', inline-continue-source)
+  save continue-findings
+    lint-program(continue-prog, 'inline-continue.term', inline-continue-source, make lint-setting)
+  want hold, has-finding-code(continue-findings, 'L022')
+  want hold, not(first-finding-has-fix(continue-findings, 'L022'))
+
+test 'L032 gates autofix strictly on proven boolean conditions'
+  save unknown-cond-source
+    text
+      task choose-unknown
+        take value, like unknown
+        like boolean
+        save out
+          fork test
+            hook test, value
+            hook hold, true
+            hook miss, false
+        back out
+  save unknown-cond-prog, mill-snippet('l032-unknown.term', unknown-cond-source)
+  save unknown-cond-findings
+    lint-program(unknown-cond-prog, 'l032-unknown.term', unknown-cond-source, make lint-setting)
+  want hold, has-finding-code(unknown-cond-findings, 'L032')
+  want hold, not(first-finding-has-fix(unknown-cond-findings, 'L032'))
+
+  save bool-cond-source
+    text
+      task choose-bool
+        take flag, like boolean
+        like boolean
+        save out
+          fork test
+            hook test, flag
+            hook hold, true
+            hook miss, false
+        back out
+  save bool-cond-prog, mill-snippet('l032-bool.term', bool-cond-source)
+  save bool-cond-findings
+    lint-program(bool-cond-prog, 'l032-bool.term', bool-cond-source, make lint-setting)
+  want hold, has-finding-code(bool-cond-findings, 'L032')
+  want hold, first-finding-has-fix(bool-cond-findings, 'L032')
+
+test 'prefer-single-brace slices UTF-16 columns cleanly after astral emoji characters'
+  save emoji-source
+    text
+      task greet
+        take name, like text
+        like text
+        back '🎉 hi \{\{name\}\}'
+  save emoji-prog, mill-snippet('emoji-brace.term', emoji-source)
+  save emoji-findings
+    lint-program(emoji-prog, 'emoji-brace.term', emoji-source, make lint-setting)
+  want hold, has-finding-code(emoji-findings, 'L043')
+  want hold, first-finding-has-fix(emoji-findings, 'L043')
+  save fixed-emoji, apply-fixes(emoji-source, emoji-findings)
+  want hold, contains(fixed-emoji, '🎉 hi \{name\}')
+  want hold, not(contains(fixed-emoji, '\{\{name\}\}'))
+
+test 'cross-file report never slices another file line buffer for secondary diagnostics'
+  save primary-lines
+    make(list, 'primary-line-one', 'primary-line-two', 'primary-line-three', 'primary-line-four')
+  save span-a, make-span-in('a.term', 0, 0, 0, 7)
+  save span-b, make-span-in('b.term', 3, 0, 3, 7)
+  save diag-a
+    make diagnostic
+      bind code, 7
+      bind name, 'type-mismatch'
+      bind severity, make error
+      bind message, 'problem in a'
+      bind file, 'a.term'
+      bind span, span-a
+      bind markers, make(list, make(marker, bind(span, span-a), bind(label, 'in a')))
+      bind hint, ''
+  save diag-b
+    make diagnostic
+      bind code, 7
+      bind name, 'type-mismatch'
+      bind severity, make error
+      bind message, 'problem in b'
+      bind file, 'b.term'
+      bind span, span-b
+      bind markers, make(list, make(marker, bind(span, span-b), bind(label, 'in b')))
+      bind hint, ''
+  save batch-diags, make(list, diag-a, diag-b)
+  save rendered-batch, report(batch-diags, primary-lines, false)
+  want hold, contains(rendered-batch, 'primary-line-one')
+  want hold, not(contains(rendered-batch, 'primary-line-four'))
+  save rendered-for-b
+    report-for-file
+      batch-diags
+      'b.term'
+      make(list, 'b-line-one', 'b-line-two', 'b-line-three', 'b-line-four')
+      false
+  want hold, contains(rendered-for-b, 'b-line-four')
+  want hold, not(contains(rendered-for-b, 'b-line-one'))
+
+test 'switch-key distinguishes TERM_PROOF_BUDGET values'
+  save had-budget, has-variable('TERM_PROOF_BUDGET')
+  save saved-budget, ''
+  fork test, had-budget
+    hold
+      save saved-budget, variable('TERM_PROOF_BUDGET')
+  save switches, switches-from-env()
+  remove-variable('TERM_PROOF_BUDGET')
+  save key-unset, switch-key(switches)
+  set-variable('TERM_PROOF_BUDGET', '500')
+  save key-500, switch-key(switches)
+  set-variable('TERM_PROOF_BUDGET', '2000')
+  save key-2000, switch-key(switches)
+  remove-variable('TERM_PROOF_BUDGET')
+  fork test, had-budget
+    hold
+      set-variable('TERM_PROOF_BUDGET', saved-budget)
+  want hold, is-unequal(key-unset, key-500)
+  want hold, is-unequal(key-500, key-2000)

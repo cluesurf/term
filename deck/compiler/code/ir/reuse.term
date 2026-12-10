@@ -55,6 +55,14 @@ form reuse-scan
       like text
       like statement
   link record-order, like list, like text
+  link variant-fields
+    like hash
+      like text
+      like list, like text
+  link in-scope-generics
+    like hash
+      like text
+      like boolean
   link module-lets
     like hash
       like text
@@ -115,19 +123,6 @@ task expr-type
       back type
     case hole
       back type
-
-task is-lower-letter
-  take text, like text
-
-  like boolean
-
-  mark private
-
-  fork test, is-unequal(text/length, 1)
-    hold
-      back false
-  save code, char-code-at(text, 0)
-  back and(is-minimum(code, 97), is-maximum(code, 122))
 
 task has-text
   take items, like list, like text
@@ -271,7 +266,8 @@ task mark-known-aliased
     case named
       link type-name
       link type-args
-      fork test, and(is-lower-letter(type-name), not(st/records/has(type-name)))
+      fork test
+        and(st/in-scope-generics/has(type-name), not(st/records/has(type-name)))
         hold
           save st/dynamic-cloned, true
       st/aliased/set(type-name, true)
@@ -345,7 +341,21 @@ task is-collection-read
 
   back
     has-text
-      split('get at concat slice to-reversed toReversed map filter some every reduce find-index findIndex flat keys values', ' ')
+      split('get at concat slice to-reversed toReversed to-sorted toSorted map filter flat-map flatMap some every reduce find find-index findIndex first last pop shift splice flat keys values entries get-or-default getOrDefault clone copy for-each forEach take drop chunk zip read', ' ')
+      name
+
+# Methods on a list or map that never return or copy out an element value.
+# Any OTHER method call on an array/map receiver fails closed and aliases elements.
+task is-collection-non-reading
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  back
+    has-text
+      split('length size is-empty isEmpty has clear push set unshift delete remove', ' ')
       name
 
 # merge branch counts: out[k] = max(target[k], branch[k])
@@ -633,13 +643,27 @@ task scan-expr
                 hold
                   save is-native-call, true
             miss save nothing, 0
-          fork test, is-collection-read(m-name)
+          save target-is-collection, false
+          sift expr-type(m-target)
+            case some
+              link target-type
+              sift target-type
+                case array
+                  save target-is-collection, true
+                case map
+                  save target-is-collection, true
+                miss save nothing, 0
+            case none
+              save nothing, 0
+          fork test
+            or is-collection-read(m-name)
+              and(target-is-collection, not(is-collection-non-reading(m-name)))
             hold
               save is-collection-op, true
               save collection-target, make some, m-target
         miss save nothing, 0
-      # collection method reading elements (map/list get/at/slice/...) aliases
-      # element types
+      # collection method reading elements (or any unrecognized method on a list/map)
+      # aliases element types; fail closed on unknown/untyped collection receivers
       fork test, is-collection-op
         hold
           sift collection-target
@@ -661,9 +685,9 @@ task scan-expr
                 case none
                   save st/dynamic-cloned, true
             case none
-              save nothing, 0
+              save st/dynamic-cloned, true
       # free collection helper calls like `get(xs, i)` / `at(xs, i)` / `slice(xs,
-      # ...)`
+      # ...)`: fail closed when the receiver type is unknown/dynamic/generic
       fork test
         and not(is-collection-op)
           and(is-collection-read(callee-name), is-above(call-args/length, 0))
@@ -681,9 +705,29 @@ task scan-expr
                   link mv
                   mark-known-aliased(mk, st)
                   mark-known-aliased(mv, st)
-                miss save nothing, 0
+                case string
+                  save nothing, 0
+                case number
+                  save nothing, 0
+                case float
+                  save nothing, 0
+                case boolean
+                  save nothing, 0
+                case bytes
+                  save nothing, 0
+                case unit
+                  save nothing, 0
+                miss
+                  mark-known-aliased(ftype, st)
+                  sift ftype
+                    case named
+                      link fn-arg-type
+                      fork test, not(st/records/has(fn-arg-type))
+                        hold
+                          save st/dynamic-cloned, true
+                    miss save st/dynamic-cloned, true
             case none
-              save nothing, 0
+              save st/dynamic-cloned, true
       # melt/fill serialize/clone form payloads
       fork test, or(is-equal(callee-name, 'melt'), is-equal(callee-name, 'fill'))
         hold
@@ -1054,9 +1098,17 @@ task mark-captured-in-stmt
       walk cases
         take c
         save c-inner, copy-flags(inner-locals)
-        walk c/binds
-          take b
-          c-inner/set(b, true)
+        fork test, is-equal(c/binds/length, 0)
+          hold
+            fork test, st/variant-fields/has(c/label)
+              hold
+                walk st/variant-fields/get(c/label)
+                  take field-name
+                  c-inner/set(field-name, true)
+          miss
+            walk c/binds
+              take b
+              c-inner/set(b, true)
         walk c/body
           take s
           mark-captured-in-stmt(s, c-inner, outer-locals, st)
@@ -1086,6 +1138,18 @@ task mark-captured-in-stmt
             mark-captured-in-stmt(s, h-inner, outer-locals, st)
         case none
           save nothing, 0
+    case function
+      link nested-name
+      link nested-params
+      link nested-body
+      save f-inner, copy-flags(inner-locals)
+      f-inner/set(nested-name, true)
+      walk nested-params
+        take p
+        f-inner/set(p/name, true)
+      walk nested-body
+        take s
+        mark-captured-in-stmt(s, f-inner, outer-locals, st)
     miss save nothing, 0
 
 task scan-body
@@ -1243,7 +1307,7 @@ task scan-stmt
         in-loop
         loop-concurrent
         st
-      # iterating over a collection reads each element
+      # iterating over a collection reads each element; fail closed if unknown/generic
       sift expr-type(fe-iterable)
         case some
           link itype
@@ -1256,9 +1320,15 @@ task scan-stmt
               link mv
               mark-known-aliased(mk, st)
               mark-known-aliased(mv, st)
-            miss save nothing, 0
+            case string
+              save nothing, 0
+            case bytes
+              save nothing, 0
+            miss
+              mark-known-aliased(itype, st)
+              save st/dynamic-cloned, true
         case none
-          save nothing, 0
+          save st/dynamic-cloned, true
       save f-locals, copy-flags(locals)
       save f-loop-locals, make hash
       f-locals/set(fe-item, true)
@@ -1279,13 +1349,25 @@ task scan-stmt
         save c-counts, copy-counts(counts)
         save c-locals, copy-flags(locals)
         save c-loop-locals, copy-flags(loop-locals)
-        walk c/binds
-          take b
-          c-locals/set(b, true)
-          c-counts/set(b, 0)
-          fork test, in-loop
-            hold
-              c-loop-locals/set(b, true)
+        fork test, is-equal(c/binds/length, 0)
+          hold
+            fork test, st/variant-fields/has(c/label)
+              hold
+                walk st/variant-fields/get(c/label)
+                  take field-name
+                  c-locals/set(field-name, true)
+                  c-counts/set(field-name, 0)
+                  fork test, in-loop
+                    hold
+                      c-loop-locals/set(field-name, true)
+          miss
+            walk c/binds
+              take b
+              c-locals/set(b, true)
+              c-counts/set(b, 0)
+              fork test, in-loop
+                hold
+                  c-loop-locals/set(b, true)
         scan-body c/body
           c-counts
           c-locals
@@ -1338,11 +1420,16 @@ task scan-stmt
         case none
           save nothing, 0
     case function
-      scan-function(stmt, st)
+      scan-function(stmt, locals, in-concurrent, st)
     miss save nothing, 0
 
 task scan-function
   take stmt, like statement
+  take outer-locals
+    like hash
+      like text
+      like boolean
+  take outer-concurrent, like boolean
   take st, like reuse-scan
 
   mark private
@@ -1353,7 +1440,14 @@ task scan-function
       link fn-params
       link fn-body
       link fn-result
-      save fn-async, read async
+      save fn-generics, read generics
+      save fn-async, or(outer-concurrent, read(async))
+      save previous-generics, st/in-scope-generics
+      save next-generics, copy-flags(previous-generics)
+      walk fn-generics
+        take generic-param
+        next-generics/set(generic-param/name, true)
+      save st/in-scope-generics, next-generics
       save locals, make hash
       save counts, make hash
       walk fn-params
@@ -1366,8 +1460,18 @@ task scan-function
       fork test, fn-async
         hold
           mark-named-aliased(fn-result, st)
+      # Nested functions can capture outer locals just like closures: mark any
+      # outer local read inside the nested function body as aliased.
+      fork test, is-above(outer-locals/keys()/length, 0)
+        hold
+          save capture-inner, copy-flags(locals)
+          capture-inner/set(fn-name, true)
+          walk fn-body
+            take body-stmt
+            mark-captured-in-stmt(body-stmt, capture-inner, outer-locals, st)
       save empty-loop, make hash
       scan-body(fn-body, counts, locals, empty-loop, false, fn-async, st)
+      save st/in-scope-generics, previous-generics
     miss save nothing, 0
 
 # close `aliased` transitively over all fields and variant payloads of every
@@ -1436,12 +1540,14 @@ task analyze-ast-reuse
       bind aliased, make hash
       bind records, make hash
       bind record-order, make list
+      bind variant-fields, make hash
+      bind in-scope-generics, make hash
       bind module-lets, make hash
       bind native-names, make hash
       bind escaped-dynamic, make hash
       bind dynamic-cloned, false
-  # pass 1: index all record-types, module-level bindings, and native module
-  # bindings
+  # pass 1: index all record-types, variant fields, module-level bindings, and
+  # native module bindings
   save has-recursive, false
   walk program
     take stmt
@@ -1458,8 +1564,15 @@ task analyze-ast-reuse
         st/records/set(rt-name, stmt)
         walk rt-variants
           take variant
+          save field-names, make list
+          fork test, st/variant-fields/has(variant/name)
+            hold
+              save field-names, st/variant-fields/get(variant/name)
           walk variant/fields
             take field
+            fork test, not(has-text(field-names, field/name))
+              hold
+                push(field-names, field/name)
             sift field/type
               case named
                 link named-name
@@ -1467,6 +1580,7 @@ task analyze-ast-reuse
                   hold
                     save has-recursive, true
               miss save nothing, 0
+          st/variant-fields/set(variant/name, field-names)
       case let
         link let-name
         st/module-lets/set(let-name, true)
@@ -1494,7 +1608,8 @@ task analyze-ast-reuse
     take stmt
     sift stmt
       case function
-        scan-function(stmt, st)
+        save empty-outer, make hash
+        scan-function(stmt, empty-outer, false, st)
       case let
         link let-name
         link let-init

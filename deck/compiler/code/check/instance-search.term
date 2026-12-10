@@ -224,6 +224,30 @@ task is-open-type
       back true
     case unknown
       back true
+    case array
+      link element
+      back is-open-type(element)
+    case map
+      link key
+      link value
+      back or(is-open-type(key), is-open-type(value))
+    case named
+      link args
+      walk args
+        take argument
+        fork test, is-open-type(argument)
+          hold
+            back true
+      back false
+    case function
+      link params
+      link result
+      walk params
+        take parameter
+        fork test, is-open-type(parameter)
+          hold
+            back true
+      back is-open-type(result)
     miss back false
 
 # ---- table construction ----
@@ -1200,6 +1224,10 @@ task local-args-match
         hold
           back false
     miss back false
+  # require exact argument count so extra or missing mask arguments never match by prefix
+  fork test, is-unequal(add(loc/args/length, 1), goal-args/length)
+    hold
+      back false
   # match any extra mask args beyond the primary type parameter
   save i, 1
   walk test
@@ -1211,12 +1239,10 @@ task local-args-match
           not(and(is-equal(mode, 'semi-out'), is-open-type(get(goal-args, i))))
         hold
           save li, subtract(i, 1)
-          fork test, is-below(li, loc/args/length)
+          fork test
+            is-unequal(type-key(get(loc/args, li)), type-key(get(goal-args, i)))
             hold
-              fork test
-                is-unequal(type-key(get(loc/args, li)), type-key(get(goal-args, i)))
-                hold
-                  back false
+              back false
       save i, add(i, 1)
   back true
 
@@ -1265,45 +1291,104 @@ task resolve-from-locals
             back make some, proj-sol
   back make none
 
-task resolve-at-depth
+# canonical root identity of an instance solution, unwrapping superclass projections
+# so a single shared bottom diamond resolves unambiguously while distinct sibling
+# instances are rejected as ambiguous
+task solution-root-key
+  take solution, like instance-solution
+
+  like text
+
+  mark private
+
+  sift solution
+    case local-dict
+      link dict-var
+      back 'local:{dict-var}'
+    case project-dict
+      link inner
+      back solution-root-key(inner)
+    case apply-dict
+      link mask
+      link target
+      link priority
+      link sub-solutions
+      save sub-text, ''
+      walk sub-solutions
+        take sub
+        take index
+        save sub-key, solution-root-key(sub)
+        fork test, is-equal(index, 0)
+          hold
+            save sub-text, sub-key
+          miss
+            save sub-text, '{sub-text},{sub-key}'
+      back 'apply:{mask}:{target}:{priority}({sub-text})'
+
+# internal search outcome tracking whether any cycle/depth cutoff or local hypothesis
+# influenced the answer, preventing global cache poisoning
+form depth-outcome
+  link solution, like maybe, like instance-solution
+  link incomplete, like boolean
+  link used-local, like boolean
+
+task make-outcome
+  take solution, like maybe, like instance-solution
+  take incomplete, like boolean
+  take used-local, like boolean
+
+  like depth-outcome
+
+  mark private
+
+  back
+    make depth-outcome
+      bind solution, solution
+      bind incomplete, incomplete
+      bind used-local, used-local
+
+task resolve-at-depth-tracked
   take table, like search-table
   take goal, like instance-goal
   take locals, like list, like local-bound
   take depth, like number
 
-  like maybe, like instance-solution
+  like depth-outcome
 
   mark private
 
   # depth cap prevents runaway instantiation on non-terminating conditional
-  # instances
+  # instances; never cached globally because it is an incomplete cutoff
   fork test, is-above(depth, 24)
     hold
-      back make none
+      back make-outcome(make(none), true, false)
   save key, goal-key(table, goal)
 
-  # cycle check: active goal on current call stack refuses loop cleanly
+  # cycle check: active goal on current call stack refuses loop cleanly and marks
+  # the result incomplete so callers never cache cycle-cut `none`
   fork test, table/active/has(key)
     hold
-      back make none
+      back make-outcome(make(none), true, false)
   # Step 1: local hypotheses and their transitive superclass projections (checked
   # before global cache because locals vary per task)
   sift resolve-from-locals(table, goal, locals)
     case some
       link found-local
-      back make some, found-local
+      back make-outcome(make(some, found-local), false, true)
     case none
       save nothing, 0
-  # Step 2: tabled cache hit for global ground goals (no open type variables)
+  # Step 2: tabled cache hit for global ground goals with no open type variables
+  # anywhere inside arguments and no local hypotheses in scope
   save ground, true
   walk goal/args
     take a
     fork test, is-open-type(a)
       hold
         save ground, false
-  fork test, and(ground, table/cache/has(key))
+  save cacheable, and(ground, is-equal(locals/length, 0))
+  fork test, and(cacheable, table/cache/has(key))
     hold
-      back table/cache/get(key)
+      back make-outcome(table/cache/get(key), false, false)
   save table/active/{key}, true
 
   # Step 3: global instances in descending priority order (refusing ambiguous
@@ -1312,7 +1397,10 @@ task resolve-at-depth
   save best-priority, 0
   save best-inst, make none
   save best-sol, make none
+  save best-used-local, false
   save ambiguous, false
+  save any-incomplete, false
+  save any-used-local, false
 
   walk table/instances
     take inst
@@ -1320,6 +1408,10 @@ task resolve-at-depth
       hold
         turn next
     fork test, is-equal(goal/args/length, 0)
+      hold
+        turn next
+    # require exact mask argument count (primary target + extra mask args)
+    fork test, is-unequal(add(inst/mask-args/length, 1), goal/args/length)
       hold
         turn next
     # once a match at priority P succeeded, no lower-priority instance can compete
@@ -1340,26 +1432,25 @@ task resolve-at-depth
         match-pattern(target-pat, get(goal/args, 0), gen-names, subst, param-mode-at(table, goal/mask, 0))
       hold
         turn next
-    # match any extra mask arguments (`wear module, like r`)
+    # match every extra mask argument (`wear module, like r`)
     save extra-ok, true
     save ei, 0
     walk test
       hook test, and(extra-ok, is-below(ei, inst/mask-args/length))
       hook hold
         save goal-pos, add(ei, 1)
-        fork test, is-below(goal-pos, goal/args/length)
+        fork test
+          not
+            match-pattern(get(inst/mask-args, ei), get(goal/args, goal-pos), gen-names, subst, param-mode-at(table, goal/mask, goal-pos))
           hold
-            fork test
-              not
-                match-pattern(get(inst/mask-args, ei), get(goal/args, goal-pos), gen-names, subst, param-mode-at(table, goal/mask, goal-pos))
-              hold
-                save extra-ok, false
+            save extra-ok, false
         save ei, add(ei, 1)
     fork test, not(extra-ok)
       hold
         turn next
     # verify every conditional premise (`head a, need monoid`) recursively
     save premises-ok, true
+    save premises-used-local, false
     save sub-solutions, make list
     walk inst/generics
       take g
@@ -1385,7 +1476,15 @@ task resolve-at-depth
           make instance-goal
             bind mask, b/mask
             bind args, p-args
-        sift resolve-at-depth(table, sub-goal, locals, add(depth, 1))
+        save sub-outcome, resolve-at-depth-tracked(table, sub-goal, locals, add(depth, 1))
+        fork test, sub-outcome/incomplete
+          hold
+            save any-incomplete, true
+        fork test, sub-outcome/used-local
+          hold
+            save any-used-local, true
+            save premises-used-local, true
+        sift sub-outcome/solution
           case some
             link sub-sol
             push(sub-solutions, sub-sol)
@@ -1413,6 +1512,7 @@ task resolve-at-depth
             save best-priority, inst/priority
             save best-inst, make some, inst
             save best-sol, make some, sol
+            save best-used-local, premises-used-local
           miss
             # equal-priority competitor: only accept the first winner if it is
             # strictly more specific
@@ -1428,20 +1528,24 @@ task resolve-at-depth
   fork test, and(best-found, not(ambiguous))
     hold
       table/active/remove(key)
-      fork test, ground
+      fork test, and(cacheable, and(not(any-incomplete), not(best-used-local)))
         hold
           save table/cache/{key}, best-sol
-      back best-sol
+      back make-outcome(best-sol, any-incomplete, best-used-local)
   fork test, ambiguous
     hold
       table/active/remove(key)
       save ambig-none, make none
-      fork test, ground
+      fork test, and(cacheable, and(not(any-incomplete), not(any-used-local)))
         hold
           save table/cache/{key}, ambig-none
-      back ambig-none
-  # Step 4: subclass fallback (an instance of a child mask C inheriting goal/mask
-  # projects to goal/mask)
+      back make-outcome(ambig-none, any-incomplete, any-used-local)
+  # Step 4: subclass fallback — check ALL matching child masks for diamond ambiguity
+  # instead of silently picking the first child in declaration order
+  save child-solution, make none
+  save child-root-key, ''
+  save child-used-local, false
+  save child-ambiguous, false
   fork test, table/children-of/has(goal/mask)
     hold
       walk table/children-of/get(goal/mask)
@@ -1450,7 +1554,14 @@ task resolve-at-depth
           make instance-goal
             bind mask, child-mask
             bind args, goal/args
-        sift resolve-at-depth(table, child-goal, locals, add(depth, 1))
+        save child-outcome, resolve-at-depth-tracked(table, child-goal, locals, add(depth, 1))
+        fork test, child-outcome/incomplete
+          hold
+            save any-incomplete, true
+        fork test, child-outcome/used-local
+          hold
+            save any-used-local, true
+        sift child-outcome/solution
           case some
             link child-sol
             save proj
@@ -1459,21 +1570,31 @@ task resolve-at-depth
                 bind to-mask, goal/mask
                 bind inner, child-sol
                 bind solved-args, goal/args
-            save found-proj, make some, proj
-            table/active/remove(key)
-            fork test, ground
+            save candidate-root, solution-root-key(proj)
+            fork test, is-equal(child-root-key, '')
               hold
-                save table/cache/{key}, found-proj
-            back found-proj
+                save child-root-key, candidate-root
+                save child-solution, make some, proj
+                save child-used-local, child-outcome/used-local
+              miss
+                fork test, is-unequal(candidate-root, child-root-key)
+                  hold
+                    save child-ambiguous, true
           case none
             save nothing, 0
   table/active/remove(key)
+  fork test, and(is-unequal(child-root-key, ''), not(child-ambiguous))
+    hold
+      fork test, and(cacheable, and(not(any-incomplete), not(child-used-local)))
+        hold
+          save table/cache/{key}, child-solution
+      back make-outcome(child-solution, any-incomplete, child-used-local)
   save failed, make none
 
-  fork test, ground
+  fork test, and(cacheable, and(not(any-incomplete), not(any-used-local)))
     hold
       save table/cache/{key}, failed
-  back failed
+  back make-outcome(failed, any-incomplete, any-used-local)
 
 # top-level entry point: resolve one typeclass goal against local bounds + global
 # instances
@@ -1484,4 +1605,4 @@ task resolve-instance
 
   like maybe, like instance-solution
 
-  back resolve-at-depth(table, goal, locals, 0)
+  back resolve-at-depth-tracked(table, goal, locals, 0)/solution

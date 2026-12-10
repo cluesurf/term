@@ -35,6 +35,7 @@
 # catalog hint is a text that is not empty
 load @term/base/list
   find list
+  find get
   find sort, name base-sort
 
 load @term/base/ordering
@@ -71,6 +72,12 @@ load @term/cli/work/build/project-resolving
 
 load @term/cli/work/build/project-compiling
   find compile-in-project
+  find project-hands
+
+load @term/cli/work/build/deck-finding
+  find deck-finder
+  find make-deck-finder
+  find find-deck
 
 load @term/cli/work/build/project-search
   find modules-exporting
@@ -126,13 +133,38 @@ load @term/compiler/parser/diagnostic
   find edit
   find position
 
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/compile/program-entry
+  find caller-hands
+
+load @term/compiler/compile/loading
+  find source, name module-source
+  find load-how, name module-load-how
+  find import-scan
+  find walked-module
+  find scan-parsed
+  find scan-imports
+  find collect-modules
+
+load @term/compiler/compile/templates
+  find template-problem
+  find expand-templates-bounded
+  find default-maximum-template-nodes
+  find default-maximum-template-expansions
+
+load @term/compiler/compile/scope
+  find expand-scopes
+
 load @term/compiler/check/sandbox
   find sandbox-policy
   find sandbox-finding
+  find sandbox-unit
   find make-sandbox-policy
   find policy-with-allow
   find parse-sandbox-policy
-  find check-sandbox-unit
+  find check-sandbox-graph
   find finding-to-diagnostic
   find format-capability-audit
 
@@ -621,6 +653,167 @@ task project-json-answer
       save more, ',"applied":{scan-array(titles)},"refused":{scan-array(refusals)}'
   back '\{"ok":{scan-truth(ok)},"files":{file-count},"diagnostics":{scan-array(diagnostics)}{more}\}'
 
+# Stop transitive sandbox graph collection at platform and standard-library
+# capability boundaries so `sandbox.term` classifies those loads directly.
+task is-sandbox-capability-boundary
+  take path, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or or(is-equal(path, '@term/base'), starts-with(path, '@term/base/'))
+      or or(is-equal(path, '@term/platform'), starts-with(path, '@term/platform/'))
+        or(is-equal(path, '@term/interface'), starts-with(path, '@term/interface/'))
+
+task sandbox-deck-for-file
+  take finder, like deck-finder
+  take project-deck-root, like text
+  take file, like text
+
+  like text
+
+  mark private
+
+  sift find-deck(finder, file)
+    case some
+      link place
+      fork test
+        and(is-unequal(project-deck-root, ''), is-equal(place/root, project-deck-root))
+        hold
+          back 'root'
+      fork test, is-unequal(place/name, '')
+        hold
+          back place/name
+      back 'root'
+    case none
+      back 'root'
+
+# Collect the transitive module graph rooted at `entry-files` with deck
+# boundaries so `term check --sandbox` checks the full call and import graph.
+task collect-sandbox-units
+  take root, like text
+  take entry-files, like list, like text
+  take entry-sources
+    like hash
+      like text
+      like text
+
+  like list, like sandbox-unit
+
+  mark private
+
+  save resolver, make-project-resolver(root, 'node', root)
+  save hands, project-hands(resolver)
+  save finder, make-deck-finder()
+  save project-deck-root, ''
+
+  sift find-deck(finder, resolve-path(root, 'deck.term'))
+    case some
+      link root-place
+      save project-deck-root, root-place/root
+    case none
+      fork test, is-above(entry-files/length, 0)
+        hold
+          sift find-deck(finder, get(entry-files, 0))
+            case some
+              link first-place
+              save project-deck-root, first-place/root
+            case none
+              save project-deck-root, ''
+  save sandbox-resolve
+    task
+      take path, like text
+      take from, like text
+      take how, like maybe, like module-load-how
+
+      like maybe, like module-source
+
+      fork test, is-sandbox-capability-boundary(path)
+        hold
+          back make none
+      sift hands/resolve(path, from, how)
+        case some
+          link found
+          fork test, entry-sources/has(found/file)
+            hold
+              back
+                make some
+                  make module-source
+                    bind file, found/file
+                    bind text, entry-sources/get(found/file)
+          back make some, found
+        case none
+          back make none
+  save sandbox-scan
+    task
+      take given, like module-source
+
+      like import-scan
+
+      save parsed
+        hands/parse
+          make token-source
+            bind file, given/file
+            bind text, given/text
+      fork test, not(parsed/ok)
+        hold
+          back scan-parsed(parsed)
+      save problems, like list, like template-problem
+        make list
+      save expanded
+        call expand-templates-bounded
+          bind tree, parsed/tree
+          bind external-templates, make hash
+          bind external-enums, make hash
+          bind problems, problems
+          bind maximum-nodes, default-maximum-template-nodes()
+          bind maximum-expansions, default-maximum-template-expansions()
+      back scan-imports(expand-scopes(expanded, '')/tree)
+  save walked
+    like hash
+      like text
+      like walked-module
+    make hash
+  save seen
+    like hash
+      like text
+      like boolean
+    make hash
+  save units, like list, like sandbox-unit
+    make list
+
+  walk entry-files
+    take entry-file
+    save entry-text, ''
+    fork test, entry-sources/has(entry-file)
+      hold
+        save entry-text, entry-sources/get(entry-file)
+      miss
+        save entry-text, read-whole(entry-file)
+    save collected
+      collect-modules
+        make(module-source, bind(file, entry-file), bind text, entry-text)
+        sandbox-resolve
+        sandbox-scan
+        walked
+        true
+    walk collected/sources
+      take loaded
+      fork test, seen/has(loaded/file)
+        hold
+          turn next
+      save seen/{loaded/file}, true
+      save unit-deck, sandbox-deck-for-file(finder, project-deck-root, loaded/file)
+      units/push
+        make sandbox-unit
+          bind file, loaded/file
+          bind source, loaded/text
+          bind deck, unit-deck
+          bind module-id, loaded/file
+  back units
+
 task call-scan-project
   take input, like scan-ask
 
@@ -669,6 +862,16 @@ task call-scan-project
   save errors, 0
   save warnings, 0
   save sure-count, 0
+  save entry-sources
+    like hash
+      like text
+      like text
+    make hash
+  save source-text-by-file
+    like hash
+      like text
+      like text
+    make hash
 
   walk files
     take file
@@ -702,26 +905,8 @@ task call-scan-project
     fork test, not(one/ok)
       hold
         save overall-ok, false
-    fork test, sandbox-active
-      hold
-        save checked-sandbox
-          call check-sandbox-unit
-            bind file, file
-            bind source-text, one/source
-            bind policy, policy
-            bind deck, 'root'
-        walk checked-sandbox/findings
-          take sb-finding, like sandbox-finding
-          diagnostics/push(finding-to-diagnostic(sb-finding))
-        fork test, not(checked-sandbox/ok)
-          hold
-            save overall-ok, false
-        fork test, input/audit-capabilities
-          hold
-            save rendered, format-capability-audit(checked-sandbox/audit)
-            fork test, is-unequal(rendered, '')
-              hold
-                audit-texts/push(rendered)
+    save entry-sources/{file}, one/source
+    save source-text-by-file/{file}, one/text
     fork test, json
       hold
         walk diagnostics
@@ -747,6 +932,44 @@ task call-scan-project
           hold
             save sure-count
               add(sure-count, sure-fixes(root, file, diagnostics, one)/length)
+  fork test, sandbox-active
+    hold
+      save units, collect-sandbox-units(root, files, entry-sources)
+      walk units
+        take unit
+        fork test, not(source-text-by-file/has(unit/file))
+          hold
+            save source-text-by-file/{unit/file}, unit/source
+      save checked-sandbox, check-sandbox-graph(units, policy)
+      walk checked-sandbox/findings
+        take sandbox-item, like sandbox-finding
+        save sandbox-diagnostic, finding-to-diagnostic(sandbox-item)
+        fork test, json
+          hold
+            all-shaped/push
+              scan-json-diagnostic(root, sandbox-diagnostic, make list)
+          miss
+            fork test, source-text-by-file/has(sandbox-diagnostic/file)
+              hold
+                all-problems/push
+                  make(problem-entry, bind(diagnostic, sandbox-diagnostic), bind text, source-text-by-file/get(sandbox-diagnostic/file))
+              miss
+                all-problems/push
+                  make(problem-entry, bind diagnostic, sandbox-diagnostic)
+            fork test, is-equal(severity-text(sandbox-diagnostic/severity), 'error')
+              hold
+                save errors, add(errors, 1)
+              miss
+                save warnings, add(warnings, 1)
+      fork test, not(checked-sandbox/ok)
+        hold
+          save overall-ok, false
+      fork test, input/audit-capabilities
+        hold
+          save rendered, format-capability-audit(checked-sandbox/audit)
+          fork test, is-unequal(rendered, '')
+            hold
+              audit-texts/push(rendered)
   fork test, json
     hold
       print-data '{project-json-answer(overall-ok, files/length, all-shaped, fixing, all-applied, all-refused)}\n'
@@ -917,12 +1140,17 @@ task call-scan-single
           bind root, root
           bind sandbox-opt, input/sandbox
           bind allow-list, input/allow
-      save checked-sandbox
-        call check-sandbox-unit
-          bind file, file
-          bind source-text, one/source
-          bind policy, policy
-          bind deck, 'root'
+      save entry-files, like list, like text
+        make list
+      entry-files/push(file)
+      save entry-sources
+        like hash
+          like text
+          like text
+        make hash
+      save entry-sources/{file}, one/source
+      save units, collect-sandbox-units(root, entry-files, entry-sources)
+      save checked-sandbox, check-sandbox-graph(units, policy)
       walk checked-sandbox/findings
         take sb-finding, like sandbox-finding
         diagnostics/push(finding-to-diagnostic(sb-finding))

@@ -181,6 +181,8 @@ load ./kotlin-facts
   find fixed-kind
   find field-lists
   find variant-arrays
+  find bounded-params-of
+  find mask-ancestors-of
 
 load ./kotlin-emit
   find kotlin-facts
@@ -262,7 +264,7 @@ task reuse-variants-of
             hold
               turn next
           save done, true
-          fork test, is-above(rt-params/length, 0)
+          fork test, or(is-above(rt-params/length, 0), read(shared))
             hold
               turn next
           save empty, ''
@@ -298,7 +300,8 @@ task reuse-variants-of
                     bind empty, empty
                     bind fields, all-fields
                     bind recursive, links
-                save out/{variant/name}, reused
+                save reuse-key, '{form-name}/{variant/name}'
+                save out/{reuse-key}, reused
         miss save nothing, 0
   back out
 
@@ -1869,6 +1872,25 @@ task emit-kotlin
 
   walk record-places(scope)/writes
     take written-one
+    save place-owner, ''
+    sift written-one/node
+      case assign
+        link target
+        sift named-name(expression-type(target))
+          case some
+            link owner-name
+            save place-owner, owner-name
+          case none
+            save idle, 0
+      case let
+        link init
+        sift named-name(expression-type(init))
+          case some
+            link owner-name
+            save place-owner, owner-name
+          case none
+            save idle, 0
+      miss save idle, 0
     save place-fields, make list
     walk written-one/write/fields
       take place-field
@@ -1877,7 +1899,12 @@ task emit-kotlin
           bind name, place-field/name
           bind value, place-field/value
       push(place-fields, one-field)
-      save assigned-fields/{place-field/name}, true
+      fork test, is-unequal(place-owner, '')
+        hold
+          save field-key, '{place-owner}/{place-field/name}'
+          save assigned-fields/{field-key}, true
+        miss
+          save assigned-fields/{place-field/name}, true
     save one-write
       make place-write
         bind local, written-one/write/local
@@ -1904,7 +1931,8 @@ task emit-kotlin
           hold
             walk fields
               take field
-              save assigned-fields/{field/name}, true
+              save field-key, '{name}/{field/name}'
+              save assigned-fields/{field-key}, true
       miss save idle, 0
   # the reuse answer by row
   save reuse-tasks, make hash
@@ -1943,6 +1971,8 @@ task emit-kotlin
   save union-names, make list
   save alias-names, make list
   save mask-methods, make hash
+  save mask-tasks-map, make hash
+  save mask-heads-map, make hash
   save self-names, make list
 
   walk program
@@ -2013,13 +2043,18 @@ task emit-kotlin
           hold
             push(alias-names, alias)
       case mask
+        link name
         link methods
         link tasks
+        link heads
+        save mask-heads-map/{name}, heads
         walk methods
           take method-name
           save mask-methods/{method-name}, true
         walk tasks
           take mask-task
+          save task-key, '{name}:{mask-task/name}'
+          save mask-tasks-map/{task-key}, mask-task
           sift named-name(mask-task/signature/result)
             case some
               link result-name
@@ -2473,6 +2508,8 @@ task emit-kotlin
         push(imports, line)
   save named-program, name-host-trees(program, host-classes)
   save inspect-walkers, make hash
+  save bounded-params, bounded-params-of(named-program)
+  save mask-ancestors, mask-ancestors-of(named-program)
 
   save facts
     make kotlin-facts
@@ -2495,6 +2532,10 @@ task emit-kotlin
       bind case-fields, case-fields
       bind owned-field-names, classes/owned-field-names
       bind mask-methods, mask-methods
+      bind mask-tasks, mask-tasks-map
+      bind mask-heads, mask-heads-map
+      bind mask-ancestors, mask-ancestors
+      bind bounded-params, bounded-params
       bind self-results, flags-of(self-names)
       bind type-parameters, type-parameters
       bind fixed-params, fixed-params
@@ -2642,9 +2683,14 @@ task emit-kotlin
   # are computed by the caller as
   # arguments, so the spare is written only once all of them are in hand
   walk reuse-variants/keys()
-    take label
-    save reused, reuse-variants/get(label)
-    save cls, reuse-class(label, facts)
+    take reuse-key
+    save reused, reuse-variants/get(reuse-key)
+    save key-parts, split(reuse-key, '/')
+    save label, reuse-key
+    fork test, is-above(key-parts/length, 1)
+      hold
+        save label, get(key-parts, 1)
+    save cls, reuse-class(reuse-key, facts)
     sift first-variant(named-program, reused/form, label)
       case some
         link variant
@@ -2657,16 +2703,22 @@ task emit-kotlin
           push(params, '{field-name}: {kotlin-type-of(field/type, st, facts)}')
           push(sets, 'held.{field-name} = {field-name}')
           push(args, field-name)
-        save reuse-lines, make list
-        push(reuse-lines, '@JvmField var termSpare{cls}: {cls}? = null')
-        push(reuse-lines, '')
-        push(reuse-lines, 'fun termReuse{cls}({join-with(params, ', ')}): {cls} \{')
-        push(reuse-lines, '    val held = termSpare{cls} ?: return {cls}({join-with(args, ', ')})')
-        push(reuse-lines, '    termSpare{cls} = null')
-        push(reuse-lines, '    {join-with(sets, '; ')}')
-        push(reuse-lines, '    return held')
-        push(reuse-lines, '\}')
-        push(body, join-with(reuse-lines, '\n'))
+        save param-text, join-with(params, ', ')
+        save arg-text, join-with(args, ', ')
+        save set-text, join-with(sets, '; ')
+        push body
+          text
+            private val termSpare{cls}Local = ThreadLocal<{cls}?>()
+            var termSpare{cls}: {cls}?
+                get() = termSpare{cls}Local.get()
+                set(value) \{ termSpare{cls}Local.set(value) \}
+
+            fun termReuse{cls}({param-text}): {cls} \{
+                val held = termSpare{cls}Local.get() ?: return {cls}({arg-text})
+                termSpare{cls}Local.set(null)
+                {set-text}
+                return held
+            \}
       case none
         save idle, 0
   # each task a guarded loop calls unchecked, once more with no overflow checks
@@ -2792,6 +2844,9 @@ task emit-kotlin
   fork test, needs/has('remainder')
     hold
       push(prelude, kotlin-remainder-text())
+  fork test, needs/has('int-float')
+    hold
+      push(prelude, kotlin-int-float-text())
   fork test, needs/has('longs')
     hold
       push(prelude, kotlin-longs-text())
@@ -2800,6 +2855,11 @@ task emit-kotlin
       push(prelude, kotlin-exception-text())
   fork test, needs/has('start')
     hold
+      walk make list('import kotlin.coroutines.startCoroutine', 'import kotlin.coroutines.suspendCoroutine', 'import kotlin.coroutines.resume')
+        take line
+        fork test, not(has-name(imports, line))
+          hold
+            push(imports, line)
       push(prelude, kotlin-start-text())
   fork test, needs/has('key')
     hold
@@ -2999,10 +3059,12 @@ task kotlin-text-text
           private fun pad(s: String, w: Long, f: String, front: Boolean): String {
               val n = length(s)
               if (n >= w || f.isEmpty()) return s
-              val out = StringBuilder(s.length + (w - n).toInt() * 2)
+              val gap = Math.toIntExact(w - n)
+              val cap = kotlin.comparisons.minOf(s.length.toLong() + gap.toLong() * 2L, Int.MAX_VALUE.toLong()).toInt()
+              val out = StringBuilder(cap)
               if (!front) out.append(s)
               var u = 0
-              for (i in 0 until (w - n).toInt()) {
+              for (i in 0 until gap) {
                   if (u >= f.length) u = 0
                   val c = f.codePointAt(u)
                   out.appendCodePoint(c)
@@ -3025,7 +3087,11 @@ task kotlin-text-text
           fun includes(s: String, n: String): Boolean = s.contains(n)
           fun startsWith(s: String, n: String): Boolean = s.startsWith(n)
           fun endsWith(s: String, n: String): Boolean = s.endsWith(n)
-          fun repeat(s: String, n: Long): String = if (n > 0) s.repeat(n.toInt()) else ""
+          fun repeat(s: String, n: Long): String {
+              if (n <= 0L) return ""
+              val count = Math.toIntExact(n)
+              return if (s.isEmpty()) "" else s.repeat(count)
+          }
           fun concat(s: String, b: String): String = s + b
           // code point order, read in place. Up to the first unit that differs both strings agree, so that unit's position
           // is a code point boundary in both or the low half of the same high surrogate in both. Two units outside the
@@ -3276,13 +3342,29 @@ task kotlin-stop-text
     role kotlin
       class TermStop(message: String) : Error(message)
 
-      fun termAdd(a: Long, b: Long): Long = try { Math.addExact(a, b) } catch (e: ArithmeticException) { throw TermStop(if (a < 0L) "shortage: a number past -9223372036854775808" else "excess: a number past 9223372036854775807") }
+      fun termAdd(a: Long, b: Long): Long = try {
+          Math.addExact(a, b)
+      } catch (e: ArithmeticException) {
+          throw TermStop(if (a < 0L) "shortage: a number past -9223372036854775808" else "excess: a number past 9223372036854775807")
+      }
 
-      fun termSubtract(a: Long, b: Long): Long = try { Math.subtractExact(a, b) } catch (e: ArithmeticException) { throw TermStop(if (a < 0L) "shortage: a number past -9223372036854775808" else "excess: a number past 9223372036854775807") }
+      fun termSubtract(a: Long, b: Long): Long = try {
+          Math.subtractExact(a, b)
+      } catch (e: ArithmeticException) {
+          throw TermStop(if (b > 0L) "shortage: a number past -9223372036854775808" else "excess: a number past 9223372036854775807")
+      }
 
-      fun termMultiply(a: Long, b: Long): Long = try { Math.multiplyExact(a, b) } catch (e: ArithmeticException) { throw TermStop(if ((a < 0L) != (b < 0L)) "shortage: a number past -9223372036854775808" else "excess: a number past 9223372036854775807") }
+      fun termMultiply(a: Long, b: Long): Long = try {
+          Math.multiplyExact(a, b)
+      } catch (e: ArithmeticException) {
+          throw TermStop(if ((a < 0L) != (b < 0L)) "shortage: a number past -9223372036854775808" else "excess: a number past 9223372036854775807")
+      }
 
-      fun termNegate(a: Long): Long = try { Math.negateExact(a) } catch (e: ArithmeticException) { throw TermStop("excess: a number past 9223372036854775807") }
+      fun termNegate(a: Long): Long = try {
+          Math.negateExact(a)
+      } catch (e: ArithmeticException) {
+          throw TermStop("excess: a number past 9223372036854775807")
+      }
 
 # integer division that stops where the JVM wraps, a zero divisor a `defect`
 task kotlin-divide-text
@@ -3298,7 +3380,48 @@ task kotlin-divide-text
 task kotlin-remainder-text
   like text
 
-  back 'fun termRemainder(a: Long, b: Long): Long = if (b == 0L) throw termByZero() else a % b'
+  back
+    role kotlin
+      fun termRemainder(a: Long, b: Long): Long = if (b == 0L) throw termByZero() else a % b
+
+# exact numerical comparison between Long and Double (no precision loss past 2^53)
+task kotlin-int-float-text
+  like text
+
+  back
+    role kotlin
+      fun termCmpIntFloat(a: Long, b: Double): Int? {
+          if (b.isNaN()) return null
+          if (b < -9223372036854775808.0) return 1
+          if (b >= 9223372036854775808.0) return -1
+          val truncated = kotlin.math.truncate(b)
+          val whole = truncated.toLong()
+          return when {
+              a < whole -> -1
+              a > whole -> 1
+              else -> {
+                  val frac = b - truncated
+                  when {
+                      frac > 0.0 -> -1
+                      frac < 0.0 -> 1
+                      else -> 0
+                  }
+              }
+          }
+      }
+
+      fun termEqIntFloat(a: Long, b: Double): Boolean = termCmpIntFloat(a, b) == 0
+      fun termNeIntFloat(a: Long, b: Double): Boolean = termCmpIntFloat(a, b) != 0
+      fun termLtIntFloat(a: Long, b: Double): Boolean = termCmpIntFloat(a, b) == -1
+      fun termLeIntFloat(a: Long, b: Double): Boolean { val c = termCmpIntFloat(a, b); return c != null && c <= 0 }
+      fun termGtIntFloat(a: Long, b: Double): Boolean = termCmpIntFloat(a, b) == 1
+      fun termGeIntFloat(a: Long, b: Double): Boolean { val c = termCmpIntFloat(a, b); return c != null && c >= 0 }
+      fun termEqFloatInt(a: Double, b: Long): Boolean = termCmpIntFloat(b, a) == 0
+      fun termNeFloatInt(a: Double, b: Long): Boolean = termCmpIntFloat(b, a) != 0
+      fun termLtFloatInt(a: Double, b: Long): Boolean = termCmpIntFloat(b, a) == 1
+      fun termLeFloatInt(a: Double, b: Long): Boolean { val c = termCmpIntFloat(b, a); return c != null && c >= 0 }
+      fun termGtFloatInt(a: Double, b: Long): Boolean = termCmpIntFloat(b, a) == -1
+      fun termGeFloatInt(a: Double, b: Long): Boolean { val c = termCmpIntFloat(b, a); return c != null && c <= 0 }
 
 # the one exception value of a Term program on this backend
 task kotlin-exception-text
@@ -3314,10 +3437,18 @@ task kotlin-exception-text
           }
       }
 
+      @Volatile
+      var termUnhandledHandler: ((TermException) -> Unit)? = null
+
       fun termException(thrown: Any?): TermException = if (thrown is TermException) thrown else TermException("", "failure", thrown?.toString() ?: "", "", 0L, null, thrown)
 
       fun termUnhandled(thrown: Throwable) {
           val raised = (if (thrown is ExceptionInInitializerError) thrown.cause else thrown) as? TermException ?: return
+          val handler = termUnhandledHandler
+          if (handler != null) {
+              handler(raised)
+              return
+          }
           val text = StringBuilder(raised.form + ": " + raised.note + "\n")
           for (frame in raised.flow) text.append("  at ").append(frame).append("\n")
           System.err.print(text)
@@ -3331,64 +3462,128 @@ task kotlin-start-text
 
   back
     role kotlin
-      import kotlin.coroutines.startCoroutine
-
-      import kotlin.coroutines.suspendCoroutine
-
-      import kotlin.coroutines.resume
-
       fun termStart(body: suspend () -> Unit) {
           body.startCoroutine(object : kotlin.coroutines.Continuation<Unit> {
               override val context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext
-              override fun resumeWith(result: Result<Unit>) {
+              override fun resumeWith(result: kotlin.Result<Unit>) {
                   result.getOrThrow()
               }
           })
       }
 
       object termLoop {
-          private val queue = java.util.concurrent.LinkedBlockingQueue<() -> Unit>()
-          // Pending timers and pooled hand-backs,
-          // each settled when the loop RUNS its completion, so a hand-back nobody reads still leaves the count
-          private val pending = java.util.concurrent.atomic.AtomicInteger()
+          private class LoopInstance {
+              val queue = java.util.concurrent.LinkedBlockingQueue<() -> Unit>()
+              val pending = java.util.concurrent.atomic.AtomicInteger()
+              val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+          }
+
+          private val defaultLoop = LoopInstance()
+          private val localLoop = ThreadLocal<LoopInstance?>()
           private val clock = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r -> Thread(r).apply { isDaemon = true } }
-          // the runtime pool: 4 daemon workers, libuv's default and the size on every backend, started on the first hand-back
-          private val pool by kotlin.lazy { java.util.concurrent.Executors.newFixedThreadPool(4) { r -> Thread(r).apply { isDaemon = true } } }
-          fun post(work: () -> Unit) { queue.put(work) }
+          private val pool by kotlin.lazy { java.util.concurrent.Executors.newCachedThreadPool { r -> Thread(r).apply { isDaemon = true } } }
+
+          private fun active(): LoopInstance = localLoop.get() ?: defaultLoop
+
+          fun post(work: () -> Unit) {
+              active().queue.put(work)
+          }
+
+          fun cancel() {
+              val loop = active()
+              loop.cancelled.set(true)
+              loop.queue.offer {}
+          }
+
           // `work` on the loop once `ms` have passed
           fun after(ms: Long, work: () -> Unit) {
-              pending.incrementAndGet()
-              clock.schedule({ post { pending.decrementAndGet(); work() } }, kotlin.comparisons.maxOf(ms, 0L), java.util.concurrent.TimeUnit.MILLISECONDS)
+              val target = active()
+              target.pending.incrementAndGet()
+              clock.schedule({
+                  target.queue.put {
+                      target.pending.decrementAndGet()
+                      if (!target.cancelled.get()) work()
+                  }
+              }, kotlin.comparisons.maxOf(ms, 0L), java.util.concurrent.TimeUnit.MILLISECONDS)
           }
+
           // a blocking call run on the pool, the waiting coroutine resumed with its answer on the loop
           suspend fun <T> handBack(work: () -> T): T = suspendCoroutine { waiting ->
-              pending.incrementAndGet()
-              pool.execute { val answer = kotlin.runCatching(work); post { pending.decrementAndGet(); waiting.resumeWith(answer) } }
+              val target = active()
+              target.pending.incrementAndGet()
+              pool.execute {
+                  val answer = kotlin.runCatching(work)
+                  target.queue.put {
+                      target.pending.decrementAndGet()
+                      if (target.cancelled.get()) {
+                          waiting.resumeWith(kotlin.Result.failure(java.util.concurrent.CancellationException("loop cancelled")))
+                      } else {
+                          waiting.resumeWith(answer)
+                      }
+                  }
+              }
           }
+
           // a platform future (`sendAsync`), its completion posted to the loop the same way, with no pool thread
           suspend fun <T> await(future: java.util.concurrent.CompletableFuture<T>): T = suspendCoroutine { waiting ->
-              pending.incrementAndGet()
-              future.whenComplete { value, failure -> post { pending.decrementAndGet(); waiting.resumeWith(if (failure == null) Result.success(value) else Result.failure(failure)) } }
+              val target = active()
+              target.pending.incrementAndGet()
+              future.whenComplete { value, failure ->
+                  target.queue.put {
+                      target.pending.decrementAndGet()
+                      if (target.cancelled.get()) {
+                          waiting.resumeWith(kotlin.Result.failure(java.util.concurrent.CancellationException("loop cancelled")))
+                      } else {
+                          waiting.resumeWith(if (failure == null) kotlin.Result.success(value) else kotlin.Result.failure(failure))
+                      }
+                  }
+              }
           }
-          // run an asynchronous entry to its answer on this thread, running what is posted meanwhile. With nothing posted,
-          // no timer set and nothing handed out, the program waits on work that nothing can finish, and it stops rather
-          // than hanging
+
+          // run an asynchronous entry to its answer on this thread, running what is posted meanwhile
           fun <T> block(body: suspend () -> T): T {
-              var outcome: Result<T>? = null
-              body.startCoroutine(object : kotlin.coroutines.Continuation<T> {
-                  override val context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext
-                  override fun resumeWith(result: Result<T>) { outcome = result }
-              })
-              // `kotlin.error`, qualified: a program that loads @term/base/log defines its own `error`, which answers Unit
-              // without shadowing by user or logging `error` functions
-              while (outcome == null) {
-                  val work = queue.poll() ?: if (pending.get() == 0) kotlin.error("defect: the program waits on work that nothing can finish") else queue.take()
+              val previous = localLoop.get()
+              val loop = LoopInstance()
+              localLoop.set(loop)
+              val outcome = java.util.concurrent.atomic.AtomicReference<kotlin.Result<T>?>(null)
+              try {
+                  body.startCoroutine(object : kotlin.coroutines.Continuation<T> {
+                      override val context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext
+                      override fun resumeWith(result: kotlin.Result<T>) {
+                          outcome.set(result)
+                          loop.queue.offer {}
+                      }
+                  })
+                  while (outcome.get() == null) {
+                      if (loop.cancelled.get()) throw java.util.concurrent.CancellationException("loop cancelled")
+                      val work = loop.queue.poll() ?: if (loop.pending.get() == 0) {
+                          if (outcome.get() != null) break
+                          kotlin.error("defect: the program waits on work that nothing can finish")
+                      } else {
+                          try {
+                              loop.queue.take()
+                          } catch (interrupted: InterruptedException) {
+                              loop.cancelled.set(true)
+                              Thread.currentThread().interrupt()
+                              throw java.util.concurrent.CancellationException("loop interrupted")
+                          }
+                      }
+                      work()
+                  }
+                  return outcome.get()!!.getOrThrow()
+              } finally {
+                  if (previous == null) localLoop.remove() else localLoop.set(previous)
+              }
+          }
+
+          // run what is posted until nothing is (`run-pending`)
+          fun drain() {
+              val loop = active()
+              while (true) {
+                  val work = loop.queue.poll() ?: return
                   work()
               }
-              return outcome!!.getOrThrow()
           }
-          // run what is posted until nothing is (`run-pending`)
-          fun drain() { while (true) { val work = queue.poll() ?: return; work() } }
       }
 
       // a wait that blocks nothing: the coroutine resumes on the loop once `ms` have passed
@@ -3401,6 +3596,9 @@ task kotlin-key-text
   back
     role kotlin
       interface TermValued { fun termValueEq(other: Any?): Boolean }
+
+      private fun termLongDoubleEq(l: Long, d: Double): Boolean =
+          d.isFinite() && d >= -9223372036854775808.0 && d < 9223372036854775808.0 && d % 1.0 == 0.0 && d.toLong() == l
 
       fun termFolds(v: Any?): Boolean = when (v) {
           is Double -> { val d: Double = v; d == 0.0 && 1.0 / d < 0.0 }
@@ -3417,30 +3615,61 @@ task kotlin-key-text
 
       fun termKeyEq(a: Any?, b: Any?): Boolean = when {
           a is Double && b is Double -> { val x: Double = a; val y: Double = b; x == y || (x.isNaN() && y.isNaN()) }
+          a is Long && b is Double -> termLongDoubleEq(a, b)
+          a is Double && b is Long -> termLongDoubleEq(b, a)
+          a is Int && b is Long -> a.toLong() == b
+          a is Long && b is Int -> a == b.toLong()
           a is DoubleArray && b is DoubleArray -> a.size == b.size && a.indices.all { termKeyEq(a[it], b[it]) }
+          a is FloatArray && b is FloatArray -> a.size == b.size && a.indices.all { termKeyEq(a[it].toDouble(), b[it].toDouble()) }
+          a is LongArray && b is LongArray -> a.contentEquals(b)
+          a is IntArray && b is IntArray -> a.contentEquals(b)
+          a is ShortArray && b is ShortArray -> a.contentEquals(b)
+          a is ByteArray && b is ByteArray -> a.contentEquals(b)
+          a is CharArray && b is CharArray -> a.contentEquals(b)
+          a is BooleanArray && b is BooleanArray -> a.contentEquals(b)
           a is Array<*> && b is Array<*> -> a.size == b.size && a.indices.all { termKeyEq(a[it], b[it]) }
           a is List<*> && b is List<*> -> a.size == b.size && a.indices.all { termKeyEq(a[it], b[it]) }
-          a is LongArray && b is LongArray -> a.contentEquals(b)
+          a is Map<*, *> && b is Map<*, *> -> a.size == b.size && a.all { (k, v) -> b.containsKey(k) && termKeyEq(v, b[k]) }
           else -> a == b
       }
 
       fun termKeyHash(a: Any?): Int = when (a) {
           null -> 0
-          is Double -> { val d: Double = a; if (d == 0.0) 0 else d.hashCode() }
+          is Double -> { val d: Double = a; if (d.isNaN()) 0x7ff80000 else if (d == 0.0) 0 else d.hashCode() }
+          is Float -> { val d: Double = a.toDouble(); if (d.isNaN()) 0x7ff80000 else if (d == 0.0) 0 else d.hashCode() }
           is DoubleArray -> a.fold(1) { h, x -> 31 * h + termKeyHash(x) }
+          is FloatArray -> a.fold(1) { h, x -> 31 * h + termKeyHash(x) }
+          is LongArray -> a.contentHashCode()
+          is IntArray -> a.contentHashCode()
+          is ShortArray -> a.contentHashCode()
+          is ByteArray -> a.contentHashCode()
+          is CharArray -> a.contentHashCode()
+          is BooleanArray -> a.contentHashCode()
           is Array<*> -> a.fold(1) { h, x -> 31 * h + termKeyHash(x) }
           is List<*> -> a.fold(1) { h, x -> 31 * h + termKeyHash(x) }
-          is LongArray -> a.contentHashCode()
+          is Map<*, *> -> a.entries.fold(0) { h, (k, v) -> h + (termKeyHash(k) xor termKeyHash(v)) }
           else -> a.hashCode()
       }
 
       fun termEqual(a: Any?, b: Any?): Boolean = when {
           a is Double && b is Double -> { val x: Double = a; val y: Double = b; x == y }
+          a is Long && b is Double -> termLongDoubleEq(a, b)
+          a is Double && b is Long -> termLongDoubleEq(b, a)
+          a is Int && b is Long -> a.toLong() == b
+          a is Long && b is Int -> a == b.toLong()
+          a is Float && b is Double -> a.toDouble() == b
+          a is Double && b is Float -> a == b.toDouble()
           a is DoubleArray && b is DoubleArray -> a.size == b.size && a.indices.all { val x: Double = a[it]; val y: Double = b[it]; x == y }
+          a is FloatArray && b is FloatArray -> a.size == b.size && a.indices.all { val x: Float = a[it]; val y: Float = b[it]; x == y }
+          a is LongArray && b is LongArray -> a.contentEquals(b)
+          a is IntArray && b is IntArray -> a.contentEquals(b)
+          a is ShortArray && b is ShortArray -> a.contentEquals(b)
+          a is ByteArray && b is ByteArray -> a.contentEquals(b)
+          a is CharArray && b is CharArray -> a.contentEquals(b)
+          a is BooleanArray && b is BooleanArray -> a.contentEquals(b)
           a is Array<*> && b is Array<*> -> a.size == b.size && a.indices.all { termEqual(a[it], b[it]) }
           a is List<*> && b is List<*> -> a.size == b.size && a.indices.all { termEqual(a[it], b[it]) }
           a is Map<*, *> && b is Map<*, *> -> a.size == b.size && a.all { (k, v) -> b.containsKey(k) && termEqual(v, b[k]) }
-          a is LongArray && b is LongArray -> a.contentEquals(b)
           a is TermValued -> a.termValueEq(b)
           else -> a == b
       }

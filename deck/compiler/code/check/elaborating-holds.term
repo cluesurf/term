@@ -44,6 +44,7 @@ load @term/base/maybe
 
 load @term/base/text
   find starts-with
+  find ends-with
   find last-index-of
   find substring
 
@@ -54,6 +55,7 @@ load ../compile/node
   find span
   find binary-op
   find field-value
+  find function-param
 
 load ./judging
   find judge-state
@@ -84,6 +86,7 @@ load ./ring
 
 load ./elaborating-data
   find field-info
+  find kernel-type-at
   find constant
   find variable
   find apply-term
@@ -94,6 +97,7 @@ load ./elaborating-rewrite
   find rewrite-rule
   find rewrite-once
   find rewrite-with-lemmas
+  find shift-rewrite-term
 
 load ./elaborating-cases
   find case-state
@@ -116,8 +120,10 @@ load ./elaborating-proof
   find lemma-rule
   find check-proof
   find check-proof-in
+  find check-proof-in-context
   find register-lemma-attrs
   find register-scoped-rule
+  find register-scoped-binder-types
   find lookup-scoped-rule
   find lookup-scoped-proof
   find make-id-term
@@ -521,6 +527,487 @@ task proof-of
     miss back out
   back out
 
+task is-fixed-integer-width
+  take width-name, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or
+      or(is-equal(width-name, 'u8'), is-equal(width-name, 'u16'))
+      or
+        or(is-equal(width-name, 'u32'), is-equal(width-name, 'u64'))
+        or
+          or(is-equal(width-name, 'i8'), is-equal(width-name, 'i16'))
+          or(is-equal(width-name, 'i32'), is-equal(width-name, 'i64'))
+
+# whether a hold sits under ANY condition (path assumptions, rule guards,
+# `have` preconditions, parameter refinements, or fixed-width constraints)
+task is-conditional-hold
+  take hs, like hold-state
+  take assumptions, like list, like expression-pair
+
+  like boolean
+
+  mark private
+
+  fork test, is-above(assumptions/length, 0)
+    hold
+      back true
+  sift rule-guards(hs/within)
+    case some
+      link guard-list
+      fork test, is-above(guard-list/length, 0)
+        hold
+          back true
+    case none
+      save no-guards, 0
+  sift hs/within
+    case some
+      link owner-statement
+      sift owner-statement
+        case function
+          save contract-haves, have
+          fork test, is-above(contract-haves/length, 0)
+            hold
+              back true
+          walk params
+            take parameter
+            sift parameter/refine
+              case some
+                back true
+              case none
+                save no-refine, 0
+            fork test, is-fixed-integer-width(parameter/width)
+              hold
+                back true
+        miss save no-function, 0
+    case none
+      save no-within, 0
+  back false
+
+# whether an expression mentions any floating-point literal
+task expression-has-float
+  take node, like expression
+
+  like boolean
+
+  mark private
+
+  sift node
+    case float
+      back true
+    case unary
+      link operand
+      back expression-has-float(operand)
+    case binary
+      link left
+      link right
+      back or(expression-has-float(left), expression-has-float(right))
+    case call
+      link callee
+      link args
+      fork test, expression-has-float(callee)
+        hold
+          back true
+      walk args
+        take argument
+        fork test, expression-has-float(argument)
+          hold
+            back true
+      back false
+    case member
+      link target
+      back expression-has-float(target)
+    case array
+      link items
+      walk items
+        take element
+        fork test, expression-has-float(element)
+          hold
+            back true
+      back false
+    case record
+      link fields
+      link positional
+      walk fields
+        take field
+        fork test, expression-has-float(field/value)
+          hold
+            back true
+      walk positional
+        take item
+        fork test, expression-has-float(item)
+          hold
+            back true
+      back false
+    case conditional
+      link branches
+      link otherwise
+      walk branches
+        take branch
+        fork test, or(expression-has-float(branch/cond), expression-has-float(branch/value))
+          hold
+            back true
+      sift otherwise
+        case some
+          link fallback-expr
+          back expression-has-float(fallback-expr)
+        case none
+          back false
+    miss back false
+
+# whether a kernel type is Number or a record whose fields are recursively Number
+task ring-compatible-type
+  take ts, like term-state
+  take ctx, like context
+  take value-type, like kernel-value
+  take depth, like number
+
+  like boolean
+
+  mark private
+
+  fork test, is-above(depth, 8)
+    hold
+      back false
+  save st, ts/st
+  save empty-env, make list
+  fork test
+    are-convertible(st, ctx/level, value-type, evaluate(st, empty-env, constant('Number')))
+    hold
+      back true
+  save type-term, quote(st, ctx/level, value-type)
+  save record-name, head-name(type-term)
+  fork test
+    and(is-unequal(record-name, ''), ts/data/record-field-info/has(record-name))
+    hold
+      save field-infos, ts/data/record-field-info/get(record-name)
+      fork test, is-equal(field-infos/length, 0)
+        hold
+          back false
+      save arity, 0
+      fork test, ts/data/type-former-arity/has(record-name)
+        hold
+          save arity, ts/data/type-former-arity/get(record-name)
+      save spine, spine-args-of(type-term)
+      save frame, make list
+      save witness-index, 0
+      walk spine
+        take spine-argument
+        fork test, is-below(witness-index, arity)
+          hold
+            save fresh-frame, make list
+            push(fresh-frame, evaluate(st, ctx/env, spine-argument))
+            walk frame
+              take existing
+              push(fresh-frame, existing)
+            save frame, fresh-frame
+        save witness-index, add(witness-index, 1)
+      walk ctx/env
+        take env-value
+        push(frame, env-value)
+      walk field-infos
+        take field-info-item
+        sift field-info-item/type
+          case some
+            link field-type-term
+            save field-type-value, evaluate(st, frame, field-type-term)
+            fork test
+              not(ring-compatible-type(ts, ctx, field-type-value, add(depth, 1)))
+              hold
+                back false
+          case none
+            back false
+      back true
+  back false
+
+task ring-compatible-term
+  take ts, like term-state
+  take ctx, like context
+  take term, like kernel-term
+
+  like boolean
+
+  mark private
+
+  save st, ts/st
+  save fuel, st/unfold-fuel
+  save metas, meta-mark(st)
+
+  fork
+    mark unsafe
+    save inferred-type, infer(st, ctx, term)/type
+    back ring-compatible-type(ts, ctx, inferred-type, 0)
+  halt take
+    take problem
+    save st/unfold-fuel, fuel
+    meta-undo(st, metas)
+    back false
+  back false
+
+# both sides elaborate to kernel Number (rejects float and non-numeric types)
+task expressions-numeric
+  take ts, like term-state
+  take left, like expression
+  take right, like expression
+  take scope
+    like hash
+      like text
+      like number
+  take ctx, like context
+
+  like boolean
+
+  mark private
+
+  fork test, or(expression-has-float(left), expression-has-float(right))
+    hold
+      back false
+  save sides, elaborate-goal-sides(ts, left, right, scope, ctx)
+  sift sides/left
+    case some
+      link left-term
+      sift sides/right
+        case some
+          link right-term
+          back and(numeric-term(ts, ctx, left-term), numeric-term(ts, ctx, right-term))
+        case none
+          back false
+    case none
+      back false
+
+# both sides elaborate to Number or all-Number records (rejects float everywhere)
+task expressions-ring-compatible
+  take ts, like term-state
+  take left, like expression
+  take right, like expression
+  take scope
+    like hash
+      like text
+      like number
+  take ctx, like context
+
+  like boolean
+
+  mark private
+
+  fork test, or(expression-has-float(left), expression-has-float(right))
+    hold
+      back false
+  save sides, elaborate-goal-sides(ts, left, right, scope, ctx)
+  sift sides/left
+    case some
+      link left-term
+      sift sides/right
+        case some
+          link right-term
+          back
+            and
+              ring-compatible-term(ts, ctx, left-term)
+              ring-compatible-term(ts, ctx, right-term)
+        case none
+          back false
+    case none
+      back false
+
+# shift free de Bruijn indices of every local rule when entering `delta` binders
+task shift-rules-map
+  take rules
+    like hash
+      like text
+      like lemma-rule
+  take delta, like number
+
+  like hash
+    like text
+    like lemma-rule
+
+  mark private
+
+  save shifted-map, make hash
+  walk rules/keys()
+    take rule-key
+    save rule, rules/get(rule-key)
+    fork test, is-equal(delta, 0)
+      hold
+        shifted-map/set(rule-key, rule)
+      miss
+        save shifted-rule
+          make lemma-rule
+            bind binder-count, rule/binder-count
+            bind lhs, shift-rewrite-term(rule/lhs, delta, rule/binder-count)
+            bind rhs, shift-rewrite-term(rule/rhs, delta, rule/binder-count)
+        shifted-map/set(rule-key, shifted-rule)
+  back shifted-map
+
+task is-canonical-base-math-path
+  take file, like maybe, like text
+
+  like boolean
+
+  mark private
+
+  sift file
+    case some
+      link path
+      back
+        or
+          ends-with(path, '/base/code/math.term')
+          or(is-equal(path, 'base/code/math.term'), is-equal(path, '@term/base/math'))
+    case none
+      back false
+
+task statements-bind-name
+  take statements, like list, like statement
+  take target, like text
+
+  like boolean
+
+  mark private
+
+  walk statements
+    take current
+    sift current
+      case let
+        fork test, is-equal(name, target)
+          hold
+            back true
+      case function
+        fork test, is-equal(name, target)
+          hold
+            back true
+      case for-each
+        fork test, or(is-equal(item, target), is-equal(index, target))
+          hold
+            back true
+        fork test, statements-bind-name(body, target)
+          hold
+            back true
+      case if
+        walk branches
+          take branch
+          fork test, statements-bind-name(branch/body, target)
+            hold
+              back true
+        sift otherwise
+          case some
+            link fallback-body
+            fork test, statements-bind-name(fallback-body, target)
+              hold
+                back true
+          case none
+            save nothing, 0
+      case while
+        fork test, statements-bind-name(body, target)
+          hold
+            back true
+      case match
+        walk cases
+          take arm
+          walk arm/binds
+            take bound-name
+            fork test, is-equal(bound-name, target)
+              hold
+                back true
+          fork test, statements-bind-name(arm/body, target)
+            hold
+              back true
+        sift otherwise
+          case some
+            link fallback-body
+            fork test, statements-bind-name(fallback-body, target)
+              hold
+                back true
+          case none
+            save nothing, 0
+      case guard
+        fork test, statements-bind-name(body, target)
+          hold
+            back true
+        sift catch
+          case some
+            link handler
+            fork test, or(is-equal(handler/name, target), statements-bind-name(handler/body, target))
+              hold
+                back true
+          case none
+            save nothing, 0
+      miss save nothing, 0
+  back false
+
+# whether `power` is shadowed by a user declaration or local parameter/binding
+task power-is-shadowed-in-state
+  take hs, like hold-state
+
+  like boolean
+
+  mark private
+
+  walk hs/program
+    take current
+    sift current
+      case function
+        fork test, is-equal(name, 'power')
+          hold
+            fork test, not(and(stub, is-canonical-base-math-path(span/file)))
+              hold
+                back true
+      case let
+        fork test, is-equal(name, 'power')
+          hold
+            back true
+      case
+        bind
+        fork test, is-equal(name, 'power')
+          hold
+            back true
+      case native
+        fork test, is-equal(alias, 'power')
+          hold
+            back true
+      miss save nothing, 0
+  sift hs/within
+    case some
+      link owner-statement
+      sift owner-statement
+        case function
+          walk params
+            take parameter
+            fork test, is-equal(parameter/name, 'power')
+              hold
+                back true
+          walk universals
+            take universal
+            fork test, is-equal(universal/name, 'power')
+              hold
+                back true
+          fork test, statements-bind-name(body, 'power')
+            hold
+              back true
+        miss save nothing, 0
+    case none
+      save nothing, 0
+  back false
+
+task power-is-shadowed
+  take hs, like hold-state
+  take scope
+    like hash
+      like text
+      like number
+
+  like boolean
+
+  mark private
+
+  fork test, scope/has('power')
+    hold
+      back true
+  back power-is-shadowed-in-state(hs)
+
 task ring-pairs
   take hs, like hold-state
   take pairs, like list, like expression-pair
@@ -531,26 +1018,36 @@ task ring-pairs
   mark private
 
   save out, make list
+  save expand-power, not(power-is-shadowed-in-state(hs))
 
   walk pairs
     take pair
     save left, pair/left
     save right, pair/right
+    fork test, or(expression-has-float(left), expression-has-float(right))
+      hold
+        turn next
     fork test, unfolded
       hold
         save left, hs/host/unfold-definitions(left)
         save right, hs/host/unfold-definitions(right)
+    fork test, or(expression-has-float(left), expression-has-float(right))
+      hold
+        turn next
     save eq
       make ring-equation
-        bind left, normalize-ring-expression(left)
-        bind right, normalize-ring-expression(right)
+        bind left, normalize-ring-expression(left, expand-power)
+        bind right, normalize-ring-expression(right, expand-power)
     push(out, eq)
   back out
 
 # expand unary negation and small literal integer powers into +/-/* so the ring and
-# order provers handle `-x` and `power(e, k)` uniformly without losing exactness
+# order provers handle `-x` and `power(e, k)` uniformly without losing exactness;
+# never expand `power` when shadowed by a user declaration or local binding, and
+# preserve positional records intact so distinct constructors cannot collapse
 task normalize-ring-expression
   take given, like expression
+  take expand-power, like boolean
 
   like expression
 
@@ -571,13 +1068,13 @@ task normalize-ring-expression
             make expression/binary
               bind op, make binary-op/minus
               bind left, zero-literal
-              bind right, normalize-ring-expression(operand)
+              bind right, normalize-ring-expression(operand, expand-power)
               bind span, unary-span
         case not
           back
             make expression/unary
               bind op, unary-op
-              bind operand, normalize-ring-expression(operand)
+              bind operand, normalize-ring-expression(operand, expand-power)
               bind span, unary-span
     case binary
       link bin-op
@@ -587,53 +1084,55 @@ task normalize-ring-expression
       back
         make expression/binary
           bind op, bin-op
-          bind left, normalize-ring-expression(bin-left)
-          bind right, normalize-ring-expression(bin-right)
+          bind left, normalize-ring-expression(bin-left, expand-power)
+          bind right, normalize-ring-expression(bin-right, expand-power)
           bind span, bin-span
     case call
       link callee
       link arguments
       link call-span
-      sift callee
-        case variable
-          link callee-name
-          fork test, and(is-equal(callee-name, 'power'), is-equal(arguments/length, 2))
-            hold
-              save base-expr, normalize-ring-expression(get(arguments, 0))
-              save exponent-expr, get(arguments, 1)
-              sift exponent-expr
-                case integer
-                  link exponent-value
-                  link exponent-digits
-                  fork test
-                    and is-equal(exponent-digits, '')
-                      and(is-minimum(exponent-value, 0), is-maximum(exponent-value, 16))
-                    hold
-                      fork test, is-equal(exponent-value, 0)
+      fork test, expand-power
+        hold
+          sift callee
+            case variable
+              link callee-name
+              fork test, and(is-equal(callee-name, 'power'), is-equal(arguments/length, 2))
+                hold
+                  save base-expr, normalize-ring-expression(get(arguments, 0), expand-power)
+                  save exponent-expr, get(arguments, 1)
+                  sift exponent-expr
+                    case integer
+                      link exponent-value
+                      link exponent-digits
+                      fork test
+                        and is-equal(exponent-digits, '')
+                          and(is-minimum(exponent-value, 0), is-maximum(exponent-value, 16))
                         hold
-                          back
-                            make expression/integer
-                              bind value, 1
-                              bind span, call-span
-                      save product, base-expr
-                      save step-index, 1
-                      walk test
-                        hook test, is-below(step-index, exponent-value)
-                        hook hold
-                          save product
-                            make expression/binary
-                              bind op, make binary-op/times
-                              bind left, product
-                              bind right, base-expr
-                              bind span, call-span
-                          save step-index, add(step-index, 1)
-                      back product
-                miss save nothing, 0
-        miss save nothing, 0
+                          fork test, is-equal(exponent-value, 0)
+                            hold
+                              back
+                                make expression/integer
+                                  bind value, 1
+                                  bind span, call-span
+                          save product, base-expr
+                          save step-index, 1
+                          walk test
+                            hook test, is-below(step-index, exponent-value)
+                            hook hold
+                              save product
+                                make expression/binary
+                                  bind op, make binary-op/times
+                                  bind left, product
+                                  bind right, base-expr
+                                  bind span, call-span
+                              save step-index, add(step-index, 1)
+                          back product
+                    miss save nothing, 0
+            miss save nothing, 0
       save normalized-arguments, make list
       walk arguments
         take argument
-        push(normalized-arguments, normalize-ring-expression(argument))
+        push(normalized-arguments, normalize-ring-expression(argument, expand-power))
       back
         make expression/call
           bind callee, callee
@@ -643,19 +1142,36 @@ task normalize-ring-expression
       link record-name
       link record-fields
       link record-span
+      link record-type
+      link record-positional
+      link record-function-free
+      link record-lean
+      link record-alias
+      link record-owner
+      link record-place-row
+      fork test, is-above(record-positional/length, 0)
+        hold
+          back given
       save normalized-fields, make list
       walk record-fields
         take field
         save normalized-field
           make field-value
             bind name, field/name
-            bind value, normalize-ring-expression(field/value)
+            bind value, normalize-ring-expression(field/value, expand-power)
         push(normalized-fields, normalized-field)
       back
         make expression/record
           bind name, record-name
           bind fields, normalized-fields
           bind span, record-span
+          bind type, record-type
+          bind positional, record-positional
+          bind function-free, record-function-free
+          bind lean, record-lean
+          bind alias, record-alias
+          bind owner, record-owner
+          bind place-row, record-place-row
     miss back given
 
 # check whether two expressions are equal by commutative-ring normalization (raw or
@@ -670,8 +1186,12 @@ task ring-discharges-equality
 
   mark private
 
-  save raw-left, normalize-ring-expression(left-expr)
-  save raw-right, normalize-ring-expression(right-expr)
+  fork test, or(expression-has-float(left-expr), expression-has-float(right-expr))
+    hold
+      back false
+  save expand-power, not(power-is-shadowed-in-state(hs))
+  save raw-left, normalize-ring-expression(left-expr, expand-power)
+  save raw-right, normalize-ring-expression(right-expr, expand-power)
 
   fork test, ring-equal(raw-left, raw-right)
     hold
@@ -679,8 +1199,11 @@ task ring-discharges-equality
   save unfolded-left, hs/host/unfold-definitions(left-expr)
   save unfolded-right, hs/host/unfold-definitions(right-expr)
   save paired, hs/host/eta-pair(unfolded-left, unfolded-right)
-  save norm-unfolded-left, normalize-ring-expression(paired/left)
-  save norm-unfolded-right, normalize-ring-expression(paired/right)
+  fork test, or(expression-has-float(paired/left), expression-has-float(paired/right))
+    hold
+      back false
+  save norm-unfolded-left, normalize-ring-expression(paired/left, expand-power)
+  save norm-unfolded-right, normalize-ring-expression(paired/right, expand-power)
 
   fork test, ring-equal(norm-unfolded-left, norm-unfolded-right)
     hold
@@ -705,6 +1228,7 @@ task ring-discharges-equality
 task push-guard-facts
   take guard-expr, like expression
   take initial, like list, like expression
+  take expand-power, like boolean
 
   like list, like expression
 
@@ -719,24 +1243,24 @@ task push-guard-facts
       link guard-right
       sift guard-op
         case both
-          save out, push-guard-facts(guard-left, out)
-          save out, push-guard-facts(guard-right, out)
+          save out, push-guard-facts(guard-left, out, expand-power)
+          save out, push-guard-facts(guard-right, out, expand-power)
           back out
         case equal
-          push(out, normalize-ring-expression(guard-expr))
+          push(out, normalize-ring-expression(guard-expr, expand-power))
           back out
         case unequal
-          push(out, normalize-ring-expression(guard-expr))
+          push(out, normalize-ring-expression(guard-expr, expand-power))
           back out
         miss
           fork test, is-order-goal(guard-expr)
             hold
-              push(out, normalize-ring-expression(guard-expr))
+              push(out, normalize-ring-expression(guard-expr, expand-power))
           back out
     miss
       fork test, is-order-goal(guard-expr)
         hold
-          push(out, normalize-ring-expression(guard-expr))
+          push(out, normalize-ring-expression(guard-expr, expand-power))
   back out
 
 task collect-order-facts
@@ -747,6 +1271,7 @@ task collect-order-facts
   mark private
 
   save facts, make list
+  save expand-power, not(power-is-shadowed-in-state(hs))
 
   sift hs/within
     case some
@@ -786,7 +1311,7 @@ task collect-order-facts
       link guard-list
       walk guard-list
         take guard-one
-        save facts, push-guard-facts(guard-one, facts)
+        save facts, push-guard-facts(guard-one, facts, expand-power)
     case none
       save nothing, 0
   back facts
@@ -845,12 +1370,14 @@ task prove-connective
           save r, prove-connective(hs, right, scope, ctx, assumptions)
           back or(l, r)
         case equal
-          fork test, ring-equal(left, right)
+          save ring-ok, expressions-ring-compatible(ts, left, right, scope, ctx)
+          fork test, and(ring-ok, ring-equal(left, right))
             hold
               back true
           fork test
-            and is-above(assumptions/length, 0)
-              ring-equal-modulo(left, right, ring-pairs(hs, assumptions, false))
+            and ring-ok
+              and is-above(assumptions/length, 0)
+                ring-equal-modulo(left, right, ring-pairs(hs, assumptions, false))
             hold
               back true
           save sides, elaborate-goal-sides(ts, left, right, scope, ctx)
@@ -1320,7 +1847,7 @@ task decide-by-table
         hold-goal(statement)
         scope
         ctx
-        is-above(given/length, 0)
+        or(is-above(given/length, 0), is-conditional-hold(hs, written))
       back true
   fork test
     ring-case st
@@ -1340,7 +1867,7 @@ task decide-by-table
         hold-goal(statement)
         scope
         ctx
-        is-above(given/length, 0)
+        or(is-above(given/length, 0), is-conditional-hold(hs, written))
       back true
   sift found-counterexample(is/cs)
     case some
@@ -1570,6 +2097,7 @@ task settle
             hold
               discharge(hs, statement)
               save ext-owner, statement-module(statement, hs/within, ts/task-name)
+              save conditional-ext, is-conditional-hold(hs, assumptions)
               record-scoped-lemma-rule ts
                 is/ls
                 ext-owner
@@ -1577,8 +2105,10 @@ task settle
                 goal
                 scope
                 ctx
-                is-above(assumptions/length, 0)
-              register-lemma-attrs(is/ls, hold-name(statement))
+                conditional-ext
+              fork test, not(conditional-ext)
+                hold
+                  register-lemma-attrs(is/ls, hold-name(statement))
               back true
   # the path's equations, as rewrites and as hypotheses
   fork test, is-above(assumptions/length, 0)
@@ -1642,12 +2172,20 @@ task settle
   save proof-steps, proof-of(statement)
 
   save verdict
-    check-proof-in st, is/ls, owner, proof-steps, ctx/level, left-value, right-value
+    check-proof-in-context st
+      is/ls
+      owner
+      proof-steps
+      ctx/level
+      make some, ctx
+      left-value
+      right-value
   fork test, is-equal(verdict, 'ok')
     hold
       discharge(hs, statement)
       save name, hold-name(statement)
-      fork test, filled(name)
+      save conditional-settle, is-conditional-hold(hs, assumptions)
+      fork test, and(filled(name), not(conditional-settle))
         hold
           save lt-quoted, quote(st, ctx/level, left-value)
           save rt-quoted, quote(st, ctx/level, right-value)
@@ -1672,6 +2210,7 @@ task settle
               right-value
               left-type
           register-scoped-rule(is/ls, owner, name, rule, printed)
+          register-scoped-binder-types(st, is/ls, owner, name, ctx)
           register-lemma-attrs(is/ls, name)
           sift synth
             case some
@@ -1701,11 +2240,22 @@ task settle
           link goal-op
           link left-node
           link right-node
-          save unfolded-left, normalize-ring-expression(hs/host/unfold-definitions(left-node))
-          save unfolded-right, normalize-ring-expression(hs/host/unfold-definitions(right-node))
-          save holds, ring-equal(unfolded-left, unfolded-right)
+          save raw-unfolded-left, hs/host/unfold-definitions(left-node)
+          save raw-unfolded-right, hs/host/unfold-definitions(right-node)
+          save ring-allowed
+            and
+              expressions-ring-compatible(ts, left-node, right-node, scope, ctx)
+              and
+                not(expression-has-float(raw-unfolded-left))
+                not(expression-has-float(raw-unfolded-right))
+          save expand-power, not(power-is-shadowed(hs, scope))
+          save unfolded-left, normalize-ring-expression(raw-unfolded-left, expand-power)
+          save unfolded-right, normalize-ring-expression(raw-unfolded-right, expand-power)
+          save holds, and(ring-allowed, ring-equal(unfolded-left, unfolded-right))
           save modulo, false
-          fork test, and(is-equal(holds, false), is-above(assumptions/length, 0))
+          fork test
+            and ring-allowed
+              and(is-equal(holds, false), is-above(assumptions/length, 0))
             hold
               save holds
                 ring-equal-modulo unfolded-left
@@ -1722,7 +2272,7 @@ task settle
                 goal
                 scope
                 ctx
-                modulo
+                or(modulo, is-conditional-hold(hs, assumptions))
               back true
           refuse(hs, statement, 'this proof does not establish the equality', '')
         miss save goal, goal
@@ -2090,8 +2640,10 @@ task match-expr-vars
     miss back same-expr-shape(pat, target)
 
 form rule-shape
-  link params, like list, like text
+  link params, like list, like function-param
   link guards, like list, like expression
+  link haves, like list, like expression
+  link has-generics, like boolean
   link goal, like maybe, like expression
 
 task extract-rule-shape
@@ -2101,26 +2653,28 @@ task extract-rule-shape
 
   mark private
 
-  save param-names, make list
+  save param-list, make list
   save guards, make list
+  save haves, make list
+  save has-generics, false
   save found-goal, make none
 
   sift stmt
     case function
-      link params
-      link body
+      save fn-haves, have
+      walk fn-haves
+        take clause
+        push(haves, clause)
+      fork test, is-above(generics/length, 0)
+        hold
+          save has-generics, true
       walk params
         take p
-        push(param-names, p/name)
+        push(param-list, p)
       save steps, make list
       walk body
         take s
         sift s
-          case let
-            link mutable
-            fork test, mutable
-              hold
-                push(steps, s)
           case return
             save nothing, 0
           miss push(steps, s)
@@ -2150,8 +2704,10 @@ task extract-rule-shape
     miss save nothing, 0
   back
     make rule-shape
-      bind params, param-names
+      bind params, param-list
       bind guards, guards
+      bind haves, haves
+      bind has-generics, has-generics
       bind goal, found-goal
 
 # elaborate a propositional `form` application (`is-even(zero)`, `exists(nat, p)`)
@@ -2302,6 +2858,210 @@ task try-record-ext
     back false
   back false
 
+task check-expression-matches-param
+  take ts, like term-state
+  take value-expr, like expression
+  take parameter, like function-param
+  take scope
+    like hash
+      like text
+      like number
+  take ctx, like context
+
+  like boolean
+
+  mark private
+
+  save st, ts/st
+  save empty-generics, make hash
+  sift kernel-type-at(ts/aliases, parameter/type, ctx/level, empty-generics, ts/data/named-types, scope, ts/data/variant-to-enum)
+    case some
+      link expected-term
+      save expected-value, evaluate(st, ctx/env, expected-term)
+      sift expr(ts, value-expr, scope, ctx, some-value(expected-value))
+        case some
+          link elaborated-value
+          back kernel-check-ok(st, ctx, elaborated-value, expected-value)
+        case none
+          back false
+    case none
+      back false
+
+task integer-expression
+  take amount, like number
+  take at, like span
+
+  like expression
+
+  mark private
+
+  back
+    make expression/integer
+      bind value, amount
+      bind span, at
+
+task bound-expression
+  take op, like binary-op
+  take left, like expression
+  take right, like expression
+  take at, like span
+
+  like expression
+
+  mark private
+
+  back
+    make expression/binary
+      bind op, op
+      bind left, left
+      bind right, right
+      bind span, at
+
+# order goals required to satisfy a rule parameter's refinement or fixed-width bounds
+task param-constraint-goals
+  take parameter, like function-param
+  take value-expr, like expression
+  take at, like span
+
+  like list, like expression
+
+  mark private
+
+  save goals, make list
+  save op-at-least, make binary-op/at-least
+  save op-at-most, make binary-op/at-most
+  sift parameter/refine
+    case some
+      link refined
+      sift refined
+        case natural
+          push(goals, bound-expression(op-at-least, value-expr, integer-expression(0, at), at))
+    case none
+      save no-refine, 0
+  save width-name, parameter/width
+  fork test, is-equal(width-name, 'u8')
+    hold
+      push(goals, bound-expression(op-at-least, value-expr, integer-expression(0, at), at))
+      push(goals, bound-expression(op-at-most, value-expr, integer-expression(255, at), at))
+  fork test, is-equal(width-name, 'u16')
+    hold
+      push(goals, bound-expression(op-at-least, value-expr, integer-expression(0, at), at))
+      push(goals, bound-expression(op-at-most, value-expr, integer-expression(65535, at), at))
+  fork test, is-equal(width-name, 'u32')
+    hold
+      push(goals, bound-expression(op-at-least, value-expr, integer-expression(0, at), at))
+      push(goals, bound-expression(op-at-most, value-expr, integer-expression(4294967295, at), at))
+  fork test, is-equal(width-name, 'u64')
+    hold
+      push(goals, bound-expression(op-at-least, value-expr, integer-expression(0, at), at))
+  fork test, is-equal(width-name, 'i8')
+    hold
+      push(goals, bound-expression(op-at-least, value-expr, integer-expression(subtract(0, 128), at), at))
+      push(goals, bound-expression(op-at-most, value-expr, integer-expression(127, at), at))
+  fork test, is-equal(width-name, 'i16')
+    hold
+      push(goals, bound-expression(op-at-least, value-expr, integer-expression(subtract(0, 32768), at), at))
+      push(goals, bound-expression(op-at-most, value-expr, integer-expression(32767, at), at))
+  fork test, is-equal(width-name, 'i32')
+    hold
+      push(goals, bound-expression(op-at-least, value-expr, integer-expression(subtract(0, 2147483648), at), at))
+      push(goals, bound-expression(op-at-most, value-expr, integer-expression(2147483647, at), at))
+  back goals
+
+task check-ext-condition
+  take hs, like hold-state
+  take inst, like expression
+  take scope
+    like hash
+      like text
+      like number
+  take ctx, like context
+  take assumptions, like list, like expression-pair
+  take local-rules
+    like hash
+      like text
+      like lemma-rule
+  take order-facts, like list, like expression
+
+  like boolean
+
+  mark private
+
+  save ts, hs/is/ts
+  save st, ts/st
+  fork test, is-order-goal(inst)
+    hold
+      back check-order-single(hs, inst, order-facts, scope, ctx)
+  sift inst
+    case binary
+      link iop
+      link il
+      link ir
+      sift iop
+        case equal
+          save sides, elaborate-goal-sides(ts, il, ir, scope, ctx)
+          sift sides/left
+            case some
+              link lt
+              sift sides/right
+                case some
+                  link rt
+                  save lv, evaluate(st, ctx/env, lt)
+                  save rv, evaluate(st, ctx/env, rt)
+                  fork test, are-convertible(st, ctx/level, lv, rv)
+                    hold
+                      back true
+                  fork test, seek-with(hs, lt, rt, ctx, local-rules)
+                    hold
+                      back true
+                  fork test, is-above(assumptions/length, 0)
+                    hold
+                      save hyps, make list
+                      save arules, make list
+                      walk assumptions
+                        take a
+                        sift expr(ts, a/left, scope, ctx, no-value())
+                          case some
+                            link alt
+                            sift expr(ts, a/right, scope, ctx, no-value())
+                              case some
+                                link art
+                                save alv, evaluate(st, ctx/env, alt)
+                                save arv, evaluate(st, ctx/env, art)
+                                save hp, make list
+                                push(hp, alv)
+                                push(hp, arv)
+                                push(hyps, hp)
+                                save ar
+                                  make rewrite-rule
+                                    bind binder-count, 0
+                                    bind lhs, quote(st, ctx/level, alv)
+                                    bind rhs, quote(st, ctx/level, arv)
+                                    bind holes, make hash
+                                push(arules, ar)
+                              case none
+                                save nothing, 0
+                          case none
+                            save nothing, 0
+                      save rl
+                        evaluate st
+                          ctx/env
+                          rewrite-with-lemmas(quote(st, ctx/level, lv), arules, 200)
+                      save rr
+                        evaluate st
+                          ctx/env
+                          rewrite-with-lemmas(quote(st, ctx/level, rv), arules, 200)
+                      fork test, convertible-modulo(st, ctx/level, rl, rr, hyps)
+                        hold
+                          back true
+                  back false
+                case none
+                  back false
+            case none
+              back false
+        miss back false
+    miss back false
+
 task try-ext-rule
   take hs, like hold-state
   take left-node, like expression
@@ -2317,13 +3077,13 @@ task try-ext-rule
     like hash
       like text
       like lemma-rule
+  take order-facts, like list, like expression
 
   like boolean
 
   mark private
 
   save ts, hs/is/ts
-  save st, ts/st
   save ls, hs/is/ls
   save candidates, make list
 
@@ -2343,7 +3103,11 @@ task try-ext-rule
         turn next
     save shape, extract-rule-shape(ls/rule-stmts/get(ename))
     fork test
-      or(is-below(shape/params/length, 2), is-equal(shape/guards/length, 0))
+      or
+        shape/has-generics
+        or
+          is-unequal(shape/params/length, 2)
+          and(is-equal(shape/guards/length, 0), is-equal(shape/haves/length, 0))
       hold
         turn next
     sift shape/goal
@@ -2359,119 +3123,70 @@ task try-ext-rule
                 save p0, get(shape/params, 0)
                 save p1, get(shape/params, 1)
                 save matches-vars, false
+                save swapped, false
                 sift gl
                   case variable
                     link gln
                     sift gr
                       case variable
                         link grn
-                        fork test
-                          or and(is-equal(gln, p0), is-equal(grn, p1))
-                            and(is-equal(gln, p1), is-equal(grn, p0))
+                        fork test, and(is-equal(gln, p0/name), is-equal(grn, p1/name))
                           hold
                             save matches-vars, true
+                        fork test, and(is-equal(gln, p1/name), is-equal(grn, p0/name))
+                          hold
+                            save matches-vars, true
+                            save swapped, true
                       miss save nothing, 0
                   miss save nothing, 0
                 fork test, not(matches-vars)
                   hold
                     turn next
                 save sub, make hash
-                sub/set(p0, left-node)
-                sub/set(p1, right-node)
+                fork test, swapped
+                  hold
+                    sub/set(p0/name, right-node)
+                    sub/set(p1/name, left-node)
+                  miss
+                    sub/set(p0/name, left-node)
+                    sub/set(p1/name, right-node)
                 save all-ok, true
-                walk shape/guards
-                  take guard-expr
-                  save inst, subst-expr(guard-expr, sub)
-                  save guard-ok, false
-                  sift inst
-                    case binary
-                      link iop
-                      link il
-                      link ir
-                      sift iop
-                        case equal
-                          save sides, elaborate-goal-sides(ts, il, ir, scope, ctx)
-                          sift sides/left
-                            case some
-                              link lt
-                              sift sides/right
-                                case some
-                                  link rt
-                                  save lv, evaluate(st, ctx/env, lt)
-                                  save rv, evaluate(st, ctx/env, rt)
-                                  fork test, are-convertible(st, ctx/level, lv, rv)
-                                    hold
-                                      save guard-ok, true
-                                  fork test
-                                    and not(guard-ok)
-                                      seek-with(hs, lt, rt, ctx, local-rules)
-                                    hold
-                                      save guard-ok, true
-                                  fork test
-                                    and not(guard-ok)
-                                      is-above(assumptions/length, 0)
-                                    hold
-                                      save hyps, make list
-                                      save arules, make list
-                                      walk assumptions
-                                        take a
-                                        sift
-                                          expr(ts, a/left, scope, ctx, no-value())
-                                          case some
-                                            link alt
-                                            sift
-                                              expr ts
-                                                a/right
-                                                scope
-                                                ctx
-                                                no-value()
-                                              case some
-                                                link art
-                                                save alv, evaluate(st, ctx/env, alt)
-                                                save arv, evaluate(st, ctx/env, art)
-                                                save hp, make list
-                                                push(hp, alv)
-                                                push(hp, arv)
-                                                push(hyps, hp)
-                                                save ar
-                                                  make rewrite-rule
-                                                    bind binder-count, 0
-                                                    bind lhs
-                                                      quote(st, ctx/level, alv)
-                                                    bind rhs
-                                                      quote(st, ctx/level, arv)
-                                                    bind holes, make hash
-                                                push(arules, ar)
-                                              case none
-                                                save nothing, 0
-                                          case none
-                                            save nothing, 0
-                                      save rl
-                                        evaluate st
-                                          ctx/env
-                                          rewrite-with-lemmas(quote(st, ctx/level, lv), arules, 200)
-                                      save rr
-                                        evaluate st
-                                          ctx/env
-                                          rewrite-with-lemmas(quote(st, ctx/level, rv), arules, 200)
-                                      fork test
-                                        convertible-modulo st
-                                          ctx/level
-                                          rl
-                                          rr
-                                          hyps
-                                        hold
-                                          save guard-ok, true
-                                case none
-                                  save nothing, 0
-                            case none
-                              save nothing, 0
-                        miss save nothing, 0
-                    miss save nothing, 0
-                  fork test, not(guard-ok)
+                walk shape/params
+                  take param
+                  save bound-arg, sub/get(param/name)
+                  fork test, not(check-expression-matches-param(ts, bound-arg, param, scope, ctx))
                     hold
                       save all-ok, false
                       halt
+                  walk param-constraint-goals(param, bound-arg, hs/is/no-span)
+                    take constraint-goal
+                    fork test, not(check-order-single(hs, constraint-goal, order-facts, scope, ctx))
+                      hold
+                        save all-ok, false
+                        halt
+                  fork test, not(all-ok)
+                    hold
+                      halt
+                fork test, all-ok
+                  hold
+                    walk shape/haves
+                      take have-expr
+                      save inst, subst-expr(have-expr, sub)
+                      fork test
+                        not(check-ext-condition(hs, inst, scope, ctx, assumptions, local-rules, order-facts))
+                        hold
+                          save all-ok, false
+                          halt
+                fork test, all-ok
+                  hold
+                    walk shape/guards
+                      take guard-expr
+                      save inst, subst-expr(guard-expr, sub)
+                      fork test
+                        not(check-ext-condition(hs, inst, scope, ctx, assumptions, local-rules, order-facts))
+                        hold
+                          save all-ok, false
+                          halt
                 fork test, all-ok
                   hold
                     back true
@@ -2490,8 +3205,6 @@ task is-literal-num
 
   sift e
     case integer
-      back true
-    case float
       back true
     case unary
       link op
@@ -2513,8 +3226,6 @@ task is-syntactically-linear
     case variable
       back true
     case integer
-      back true
-    case float
       back true
     case member
       back true
@@ -2555,45 +3266,66 @@ task check-order-single
   take hs, like hold-state
   take goal, like expression
   take order-facts, like list, like expression
+  take scope
+    like hash
+      like text
+      like number
+  take ctx, like context
 
   like boolean
 
   mark private
 
+  save ts, hs/is/ts
   walk order-facts
     take fact
     fork test, same-expr-shape(goal, fact)
       hold
         back true
-  save normalized-goal, normalize-ring-expression(goal)
+  save expand-power, not(power-is-shadowed(hs, scope))
+  save normalized-goal, normalize-ring-expression(goal, expand-power)
   save normalized-facts, make list
 
   walk order-facts
     take fact
-    push(normalized-facts, normalize-ring-expression(fact))
+    push(normalized-facts, normalize-ring-expression(fact, expand-power))
   walk normalized-facts
     take fact
     fork test, same-expr-shape(normalized-goal, fact)
       hold
         back true
-  fork test, hs/is/order-follows(normalized-goal, normalized-facts)
-    hold
-      back true
   sift goal
     case binary
       link op
       link left
       link right
       link goal-span
-      save ul, normalize-ring-expression(hs/host/unfold-definitions(left))
-      save ur, normalize-ring-expression(hs/host/unfold-definitions(right))
+      fork test, not(expressions-numeric(ts, left, right, scope, ctx))
+        hold
+          back false
+      fork test
+        and(is-syntactically-linear(goal), hs/is/order-follows(goal, order-facts))
+        hold
+          back true
+      fork test
+        and(is-syntactically-linear(normalized-goal), hs/is/order-follows(normalized-goal, normalized-facts))
+        hold
+          back true
+      save raw-ul, hs/host/unfold-definitions(left)
+      save raw-ur, hs/host/unfold-definitions(right)
+      fork test, or(expression-has-float(raw-ul), expression-has-float(raw-ur))
+        hold
+          back false
+      save ul, normalize-ring-expression(raw-ul, expand-power)
+      save ur, normalize-ring-expression(raw-ur, expand-power)
       save unfolded-goal
         make expression/binary
           bind op, op
           bind left, ul
           bind right, ur
           bind span, goal-span
-      fork test, hs/is/order-follows(unfolded-goal, normalized-facts)
+      fork test
+        and(is-syntactically-linear(unfolded-goal), hs/is/order-follows(unfolded-goal, normalized-facts))
         hold
           back true
       save one-literal
@@ -2629,11 +3361,17 @@ task try-mono-rule
   take goal, like expression
   take explicit-name, like text
   take order-facts, like list, like expression
+  take scope
+    like hash
+      like text
+      like number
+  take ctx, like context
 
   like boolean
 
   mark private
 
+  save ts, hs/is/ts
   save ls, hs/is/ls
   save candidates, make list
 
@@ -2652,24 +3390,58 @@ task try-mono-rule
       hold
         turn next
     save shape, extract-rule-shape(ls/rule-stmts/get(mname))
+    fork test, shape/has-generics
+      hold
+        turn next
     sift shape/goal
       case some
         link pat
         save vars, make hash
         walk shape/params
-          take pn
-          vars/set(pn, true)
+          take param
+          vars/set(param/name, true)
         save matched-vars, make hash
         fork test, match-expr-vars(pat, goal, vars, matched-vars)
           hold
             save all-ok, true
-            walk shape/guards
-              take g
-              save inst, subst-expr(g, matched-vars)
-              fork test, not(check-order-single(hs, inst, order-facts))
+            walk shape/params
+              take param
+              fork test, not(matched-vars/has(param/name))
                 hold
                   save all-ok, false
                   halt
+              save bound-arg, matched-vars/get(param/name)
+              fork test, not(check-expression-matches-param(ts, bound-arg, param, scope, ctx))
+                hold
+                  save all-ok, false
+                  halt
+              walk param-constraint-goals(param, bound-arg, hs/is/no-span)
+                take constraint-goal
+                fork test, not(check-order-single(hs, constraint-goal, order-facts, scope, ctx))
+                  hold
+                    save all-ok, false
+                    halt
+              fork test, not(all-ok)
+                hold
+                  halt
+            fork test, all-ok
+              hold
+                walk shape/haves
+                  take have-expr
+                  save inst, subst-expr(have-expr, matched-vars)
+                  fork test, not(check-order-single(hs, inst, order-facts, scope, ctx))
+                    hold
+                      save all-ok, false
+                      halt
+            fork test, all-ok
+              hold
+                walk shape/guards
+                  take g
+                  save inst, subst-expr(g, matched-vars)
+                  fork test, not(check-order-single(hs, inst, order-facts, scope, ctx))
+                    hold
+                      save all-ok, false
+                      halt
             fork test, all-ok
               hold
                 back true
@@ -3023,13 +3795,13 @@ task check-order-calc
           save j0, get(line-step/children, 0)
           fork test, is-equal(j0/head, 'cite')
             hold
-              fork test, try-mono-rule(hs, strict-goal, j0/arg, order-facts)
+              fork test, try-mono-rule(hs, strict-goal, j0/arg, order-facts, scope, ctx)
                 hold
                   save step-ok, true
                   save saw-strict, true
               fork test
                 and not(step-ok)
-                  try-mono-rule(hs, relaxed-goal, j0/arg, order-facts)
+                  try-mono-rule(hs, relaxed-goal, j0/arg, order-facts, scope, ctx)
                 hold
                   save step-ok, true
           fork test, not(step-ok)
@@ -3054,21 +3826,21 @@ task check-order-calc
                   back 'bad'
       fork test, not(step-ok)
         hold
-          fork test, check-order-single(hs, strict-goal, order-facts)
+          fork test, check-order-single(hs, strict-goal, order-facts, scope, ctx)
             hold
               save step-ok, true
               save saw-strict, true
           fork test
-            and(not(step-ok), check-order-single(hs, relaxed-goal, order-facts))
+            and(not(step-ok), check-order-single(hs, relaxed-goal, order-facts, scope, ctx))
             hold
               save step-ok, true
           fork test
-            and(not(step-ok), try-mono-rule(hs, strict-goal, '', order-facts))
+            and(not(step-ok), try-mono-rule(hs, strict-goal, '', order-facts, scope, ctx))
             hold
               save step-ok, true
               save saw-strict, true
           fork test
-            and(not(step-ok), try-mono-rule(hs, relaxed-goal, '', order-facts))
+            and(not(step-ok), try-mono-rule(hs, relaxed-goal, '', order-facts, scope, ctx))
             hold
               save step-ok, true
           fork test
@@ -3240,6 +4012,21 @@ task check-branch-split
     fork test, is-below(si, arity)
       hold
         push(witnesses, sp)
+  save outer-sides, elaborate-goal-sides(ts, goal-left, goal-right, scope, ctx)
+  save outer-lt, type-zero()
+  save outer-rt, type-zero()
+  sift outer-sides/left
+    case some
+      link found-l
+      save outer-lt, found-l
+    case none
+      back 'fail'
+  sift outer-sides/right
+    case some
+      link found-r
+      save outer-rt, found-r
+    case none
+      back 'fail'
   walk variants
     take variant
     save fields, make list
@@ -3283,7 +4070,9 @@ task check-branch-split
         case none
           back 'fail'
       save fty-val, evaluate(st, frame, fty)
-      inner-scope/set(f/name, inner/level)
+      fork test, not(inner-scope/has(f/name))
+        hold
+          inner-scope/set(f/name, inner/level)
       save inner, bind-context(inner, 'many', fty-val, f/name)
       save fresh-f, make list
       push(fresh-f, neutral-var(subtract(inner/level, 1)))
@@ -3300,34 +4089,23 @@ task check-branch-split
       take j
       save cons-term, apply-term(cons-term, variable(subtract(subtract(k, 1), j)))
     save cons-value, evaluate(st, inner/env, cons-term)
-    save sides, elaborate-goal-sides(ts, goal-left, goal-right, inner-scope, inner)
-    save lt, type-zero()
-    save rt, type-zero()
-    sift sides/left
-      case some
-        link found-l
-        save lt, found-l
-      case none
-        back 'fail'
-    sift sides/right
-      case some
-        link found-r
-        save rt, found-r
-      case none
-        back 'fail'
+    save lt, shift-rewrite-term(outer-lt, k, 0)
+    save rt, shift-rewrite-term(outer-rt, k, 0)
     save subject-idx, add(index, k)
     save case-env, copied-kernel-values(inner/env)
     save case-env/{subject-idx}, cons-value
-    # check if any path assumption makes this variant vacuous
+    # check if any path assumption makes this variant vacuous (elaborated in outer scope!)
     save vacuous, false
     walk assumptions
       take a
-      sift expr(ts, a/left, inner-scope, inner, no-value())
+      sift expr(ts, a/left, scope, ctx, no-value())
         case some
-          link alt
-          sift expr(ts, a/right, inner-scope, inner, no-value())
+          link raw-alt
+          sift expr(ts, a/right, scope, ctx, no-value())
             case some
-              link art
+              link raw-art
+              save alt, shift-rewrite-term(raw-alt, k, 0)
+              save art, shift-rewrite-term(raw-art, k, 0)
               save alv, evaluate(st, case-env, alt)
               save arv, evaluate(st, case-env, art)
               fork test, equation-absurd(st, data, inner, alt, alv, arv)
@@ -3369,7 +4147,7 @@ task check-branch-split
         bind level, inner/level
         bind names, inner/names
         bind mults, inner/mults
-    save branch-rules, copy-rules-map(local-rules)
+    save branch-rules, shift-rules-map(local-rules, k)
     fork test, is-fold
       hold
         save ih-count, 0
@@ -3631,7 +4409,8 @@ task verify-claim
         case equal
           fork test, is-equal(steps/length, 0)
             hold
-              fork test, ring-discharges-equality(hs, left, right, assumptions)
+              fork test
+                and(expressions-ring-compatible(ts, left, right, scope, ctx), ring-discharges-equality(hs, left, right, assumptions))
                 hold
                   back 'ok'
               save sides, elaborate-goal-sides(ts, left, right, scope, ctx)
@@ -3668,7 +4447,7 @@ task verify-claim
             hold
               fork test, is-equal(steps/length, 0)
                 hold
-                  fork test, check-order-single(hs, claim, order-facts)
+                  fork test, check-order-single(hs, claim, order-facts, scope, ctx)
                     hold
                       back 'ok'
                   back 'fail'
@@ -3688,13 +4467,13 @@ task verify-claim
                       order-facts
               fork test, is-equal(s0/head, 'cite')
                 hold
-                  fork test, try-mono-rule(hs, claim, s0/arg, order-facts)
+                  fork test, try-mono-rule(hs, claim, s0/arg, order-facts, scope, ctx)
                     hold
                       back 'ok'
                   back 'open'
               fork test, is-equal(s0/head, 'calm')
                 hold
-                  fork test, check-order-single(hs, claim, order-facts)
+                  fork test, check-order-single(hs, claim, order-facts, scope, ctx)
                     hold
                       back 'ok'
                   back 'open'
@@ -3884,16 +4663,17 @@ task run-eq-vals
           back 'ok'
       fork test, is-above(cur-orders/length, 0)
         hold
+          save expand-power, not(power-is-shadowed(hs, scope))
           save order-equality
             make expression/binary
               bind op, make binary-op/equal
-              bind left, normalize-ring-expression(goal-left)
-              bind right, normalize-ring-expression(goal-right)
+              bind left, normalize-ring-expression(goal-left, expand-power)
+              bind right, normalize-ring-expression(goal-right, expand-power)
               bind span, hs/is/no-span
           save normalized-orders, make list
           walk cur-orders
             take order-one
-            push(normalized-orders, normalize-ring-expression(order-one))
+            push(normalized-orders, normalize-ring-expression(order-one, expand-power))
           fork test, hs/is/order-follows(order-equality, normalized-orders)
             hold
               back 'ok'
@@ -4251,6 +5031,7 @@ task run-eq-vals
             ctx
             cur-assumptions
             lrules
+            cur-orders
           hold
             save closed, true
             turn next
@@ -4692,6 +5473,83 @@ task record-rich-eq-proof
     case none
       back false
 
+# whether an induction variable over `number` is provably non-negative before
+# allowing Peano `host/check-fold`
+task induct-var-non-negative
+  take hs, like hold-state
+  take var-name, like text
+  take scope
+    like hash
+      like text
+      like number
+  take ctx, like context
+  take assumptions, like list, like expression-pair
+
+  like boolean
+
+  mark private
+
+  save ts, hs/is/ts
+  save at, hs/is/no-span
+  save var-expr
+    make expression/variable
+      bind name, var-name
+      bind span, at
+  save zero-expr, integer-expression(0, at)
+  fork test, not(expressions-numeric(ts, var-expr, zero-expr, scope, ctx))
+    hold
+      back false
+  save order-facts, make list
+  sift hs/within
+    case some
+      link owner-statement
+      sift owner-statement
+        case function
+          walk params
+            take param
+            fork test, is-equal(param/name, var-name)
+              hold
+                sift param/refine
+                  case some
+                    link refined
+                    sift refined
+                      case natural
+                        back true
+                  case none
+                    save no-refine, 0
+                fork test
+                  or
+                    or(is-equal(param/width, 'u8'), is-equal(param/width, 'u16'))
+                    or(is-equal(param/width, 'u32'), is-equal(param/width, 'u64'))
+                  hold
+                    back true
+          save contract-haves, have
+          walk contract-haves
+            take clause
+            fork test, is-order-goal(clause)
+              hold
+                push(order-facts, clause)
+        miss save no-function, 0
+    case none
+      save no-within, 0
+  sift rule-guards(hs/within)
+    case some
+      link guard-list
+      walk guard-list
+        take guard-item
+        fork test, is-order-goal(guard-item)
+          hold
+            push(order-facts, guard-item)
+    case none
+      save no-guards, 0
+  save op-equal, make binary-op/equal
+  save op-at-least, make binary-op/at-least
+  walk assumptions
+    take pair
+    push(order-facts, bound-expression(op-equal, pair/left, pair/right, at))
+  save goal, bound-expression(op-at-least, var-expr, zero-expr, at)
+  back check-order-single(hs, goal, order-facts, scope, ctx)
+
 # check one `hold` proof obligation by the KERNEL
 task check-hold
   take hs, like hold-state
@@ -4925,7 +5783,7 @@ task check-hold
                 hold
                   discharge(hs, statement)
                   save hname, hold-name(statement)
-                  save cond-flag, is-above(assumptions/length, 0)
+                  save cond-flag, is-conditional-hold(hs, assumptions)
                   record-scoped-lemma-rule ts
                     is/ls
                     owner
@@ -4934,7 +5792,9 @@ task check-hold
                     scope
                     ctx
                     cond-flag
-                  register-lemma-attrs(is/ls, hname)
+                  fork test, not(cond-flag)
+                    hold
+                      register-lemma-attrs(is/ls, hname)
                   fork test, and(filled(hname), is-equal(cond-flag, false))
                     hold
                       record-rich-eq-proof hs
@@ -4993,6 +5853,7 @@ task check-hold
                         hold
                           discharge(hs, statement)
                           save hname, hold-name(statement)
+                          save conditional-seek, is-conditional-hold(hs, assumptions)
                           record-scoped-lemma-rule ts
                             is/ls
                             owner
@@ -5000,8 +5861,10 @@ task check-hold
                             goal
                             scope
                             ctx
-                            false
-                          record-seek-proof(hs, owner, hname, l, r, seek-steps, ctx)
+                            conditional-seek
+                          fork test, not(conditional-seek)
+                            hold
+                              record-seek-proof(hs, owner, hname, l, r, seek-steps, ctx)
                           back
                     case none
                       save l, l
@@ -5022,6 +5885,8 @@ task check-hold
       fork test, and(is-fold, has-arg)
         hold
           reset-case-state(is/cs)
+          save prev-guarded, is/guarded
+          save is/guarded, is-conditional-hold(hs, assumptions)
           save cited, make list
           save extra, make list
           push(extra, arg)
@@ -5075,6 +5940,7 @@ task check-hold
                   cited
                   assumptions
                   true
+          save is/guarded, prev-guarded
           save guards, rule-guards(hs/within)
           save by-order, false
           fork test, and(is-equal(by-induction, false), is-equal(by-deep, false))
@@ -5088,7 +5954,9 @@ task check-hold
           save proven, or(or(by-induction, by-deep), by-order)
           fork test, is-equal(proven, false)
             hold
-              save proven, host/check-fold goal, arg
+              fork test, induct-var-non-negative(hs, arg, scope, ctx, assumptions)
+                hold
+                  save proven, host/check-fold goal, arg
           fork test, proven
             hold
               discharge(hs, statement)
@@ -5101,7 +5969,7 @@ task check-hold
                     goal
                     scope
                     ctx
-                    is-above(assumptions/length, 0)
+                    is-conditional-hold(hs, assumptions)
                 miss save op, op
             miss
               save found, found-counterexample(is/cs)
@@ -5117,20 +5985,33 @@ task check-hold
       # non-negativity by a sum-of-squares certificate
       fork test, is-equal(has-proof, false)
         hold
-          save order-left, normalize-ring-expression(host/unfold-definitions(left))
-          save order-right, normalize-ring-expression(host/unfold-definitions(right))
+          save raw-order-left, host/unfold-definitions left
+          save raw-order-right, host/unfold-definitions right
+          save sos-numeric
+            and
+              expressions-numeric(ts, left, right, scope, ctx)
+              and
+                not(expression-has-float(raw-order-left))
+                not(expression-has-float(raw-order-right))
+          save expand-power, not(power-is-shadowed(hs, scope))
+          save order-left, normalize-ring-expression(raw-order-left, expand-power)
+          save order-right, normalize-ring-expression(raw-order-right, expand-power)
           sift op
             case at-least
-              fork test, non-negative-difference(order-left, order-right)
+              fork test, and(sos-numeric, non-negative-difference(order-left, order-right))
                 hold
                   discharge(hs, statement)
-                  register-lemma-attrs(is/ls, hold-name(statement))
+                  fork test, not(is-conditional-hold(hs, assumptions))
+                    hold
+                      register-lemma-attrs(is/ls, hold-name(statement))
                   back
             case at-most
-              fork test, non-negative-difference(order-right, order-left)
+              fork test, and(sos-numeric, non-negative-difference(order-right, order-left))
                 hold
                   discharge(hs, statement)
-                  register-lemma-attrs(is/ls, hold-name(statement))
+                  fork test, not(is-conditional-hold(hs, assumptions))
+                    hold
+                      register-lemma-attrs(is/ls, hold-name(statement))
                   back
             miss save op, op
       sift op
@@ -5141,9 +6022,18 @@ task check-hold
       save unfolded-left, host/unfold-definitions left
       save unfolded-right, host/unfold-definitions right
       save ring, host/eta-pair unfolded-left, unfolded-right
-      save ring-left, normalize-ring-expression(ring/left)
-      save ring-right, normalize-ring-expression(ring/right)
-      fork test, and(is-equal(has-proof, false), ring-equal(ring-left, ring-right))
+      save ring-ok
+        and
+          expressions-ring-compatible(ts, left, right, scope, ctx)
+          and
+            not(expression-has-float(ring/left))
+            not(expression-has-float(ring/right))
+      save expand-power, not(power-is-shadowed(hs, scope))
+      save ring-left, normalize-ring-expression(ring/left, expand-power)
+      save ring-right, normalize-ring-expression(ring/right, expand-power)
+      fork test
+        and ring-ok
+          and(is-equal(has-proof, false), ring-equal(ring-left, ring-right))
         hold
           discharge(hs, statement)
           record-scoped-lemma-rule ts
@@ -5153,11 +6043,12 @@ task check-hold
             goal
             scope
             ctx
-            false
+            is-conditional-hold(hs, assumptions)
           back
       fork test
-        and is-above(assumptions/length, 0)
-          ring-equal-modulo(ring-left, ring-right, ring-pairs(hs, assumptions, true))
+        and ring-ok
+          and is-above(assumptions/length, 0)
+            ring-equal-modulo(ring-left, ring-right, ring-pairs(hs, assumptions, true))
         hold
           discharge(hs, statement)
           record-scoped-lemma-rule ts

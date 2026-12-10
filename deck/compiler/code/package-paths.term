@@ -548,6 +548,68 @@ task part-at
       back get(parts, at)
   back ''
 
+# Whether a text holds a NUL byte, backslash, or line terminator.
+task has-forbidden-path-character
+  take value, like text
+
+  like boolean
+
+  mark private
+
+  save index, 0
+
+  walk test
+    hook test, is-below(index, value/length)
+    hook hold
+      save code, char-code-at(value, index)
+      fork test
+        or is-equal(code, 0)
+          or(is-equal(code, 92), or(is-equal(code, 10), or(is-equal(code, 13), or(is-equal(code, 8232), is-equal(code, 8233)))))
+        hold
+          back true
+      save index, add(index, 1)
+  back false
+
+# Whether a single package name, scope name, or path segment is safe (non-empty,
+# no `.` / `..`, no `/`, no `\`, no NUL, no line terminators).
+task is-safe-package-segment
+  take segment, like text
+
+  like boolean
+
+  fork test
+    or is-equal(segment, '')
+      or(is-equal(segment, '.'), is-equal(segment, '..'))
+    hold
+      back false
+  fork test, or(contains(segment, '/'), has-forbidden-path-character(segment))
+    hold
+      back false
+  back true
+
+# Whether a subpath inside a package (`rest`) is safe to join under a package root.
+# Empty text is allowed (package entry); non-empty paths must contain only safe
+# segments with no `.`, `..`, `\`, NUL, empty segments, or leading/trailing `/`.
+task is-safe-package-rest
+  take rest, like text
+
+  like boolean
+
+  fork test, is-equal(rest, '')
+    hold
+      back true
+  fork test
+    or starts-with(rest, '/')
+      or(ends-with(rest, '/'), has-forbidden-path-character(rest))
+    hold
+      back false
+  walk split(rest, '/')
+    take segment
+    fork test, not(is-safe-package-segment(segment))
+      hold
+        back false
+  back true
+
 # the path a package import names INSIDE its package: `@scope/name/a/b` -> `a/b`,
 # `@scope/name` -> ''. Not found for
 # anything that is not a package path (`@` and a scope, a `/` and a name, each
@@ -563,7 +625,9 @@ task package-rest
       bind found, false
       bind pkg, ''
       bind rest, ''
-  fork test, not(starts-with(import-path, '@'))
+  fork test
+    or not(starts-with(import-path, '@'))
+      has-forbidden-path-character(import-path)
     hold
       back missing
   save parts, split(import-path, '/')
@@ -574,7 +638,14 @@ task package-rest
   save scope, get(parts, 0)
   save name, get(parts, 1)
 
-  fork test, or(is-below(char-count(scope), 2), is-equal(char-count(name), 0))
+  fork test, is-below(char-count(scope), 2)
+    hold
+      back missing
+  save scope-name, substring(scope, 1, char-count(scope))
+
+  fork test
+    or not(is-safe-package-segment(scope-name))
+      not(is-safe-package-segment(name))
     hold
       back missing
   save rest, ''
@@ -587,6 +658,9 @@ task package-rest
         take at
         fork test, is-above(at, 1)
           hold
+            fork test, not(is-safe-package-segment(part))
+              hold
+                back missing
             push(tail, part)
       save rest, join(tail, '/')
   back
@@ -907,6 +981,9 @@ task code-root-of-text
                 case some
                   link written
                   save dir, folder-of(written)
+                  fork test, and(is-unequal(dir, '.'), not(is-safe-package-rest(dir)))
+                    hold
+                      turn next
                   fork test, is-equal(head, 'code')
                     hold
                       back dir
@@ -986,9 +1063,21 @@ task resolve-package-path
 
   like package-hit
 
+  fork test, not(is-safe-package-rest(rest))
+    hold
+      save refused
+        make some
+          'package path "{rest}" contains an invalid traversal or control segment'
+      back make package-hit, bind refused, refused
   sift base
     case some
       link forced
+      fork test, not(is-safe-package-segment(forced))
+        hold
+          save refused
+            make some
+              'base folder "{forced}" contains an invalid traversal or control segment'
+          back make package-hit, bind refused, refused
       save first, ''
       save parts, split(rest, '/')
       fork test, is-above(parts/length, 0)
@@ -1002,6 +1091,12 @@ task resolve-package-path
       back make package-hit, bind refused, refused
     case none
       save code, code-root-of(dir)
+      fork test, and(is-unequal(code, '.'), not(is-safe-package-rest(code)))
+        hold
+          save refused
+            make some
+              'package code root "{code}" contains an invalid traversal or control segment'
+          back make package-hit, bind refused, refused
       save code-dir, dir
       fork test, is-unequal(code, '.')
         hold
@@ -1040,6 +1135,9 @@ task stdlib-rest
   fork test, starts-with(path, '@term/base/')
     hold
       save rest, substring(path, 11, path/length)
+      fork test, not(is-safe-package-rest(rest))
+        hold
+          back make none
       back make some, rest
   fork test, is-equal(path, '@term/base')
     hold
@@ -1103,7 +1201,7 @@ task sibling-of
 
   fork test, is-below(slash, 0)
     hold
-      fork test, is-equal(after/length, 0)
+      fork test, not(is-safe-package-segment(after))
         hold
           back make none
       save found
@@ -1114,14 +1212,17 @@ task sibling-of
   fork test, is-equal(slash, 0)
     hold
       back make none
+  save package-name, substring(after, 0, slash)
   save rest, substring(after, add(slash, 1), after/length)
 
-  fork test, is-equal(one-line(rest), false)
+  fork test
+    or not(is-safe-package-segment(package-name))
+      or(is-equal(one-line(rest), false), not(is-safe-package-rest(rest)))
     hold
       back make none
   save found
     make package-in-tree
-      bind pkg, substring(after, 0, slash)
+      bind pkg, package-name
       bind rest, rest
   back make some, found
 
@@ -1679,7 +1780,7 @@ task module-completions
   save pkg, substring(partial, 0, second-slash)
   save rest, substring(partial, add(second-slash, 1), partial/length)
 
-  fork test, is-equal(one-line(rest), false)
+  fork test, or(not(package-rest(pkg)/found), is-equal(one-line(rest), false))
     hold
       back out
   save slash, last-index-of(rest, '/')
@@ -1688,6 +1789,9 @@ task module-completions
   fork test, is-minimum(slash, 0)
     hold
       save sub-dir, substring(rest, 0, slash)
+      fork test, not(is-safe-package-rest(sub-dir))
+        hold
+          back out
   save linked-pkg, join-three(root, 'link', pkg)
   save pkg-dir, linked-pkg
 

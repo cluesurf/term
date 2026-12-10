@@ -219,6 +219,43 @@ task assigned-into
     take child
     assigned-into(child, out)
 
+task named-owner-of
+  take given, like maybe, like type
+
+  like text
+
+  mark private
+
+  sift given
+    case some
+      link known
+      sift known
+        case named
+          link named-name
+          back named-name
+        miss back ''
+    case none
+      back ''
+
+task walked-expression-type
+  take node, like expression
+
+  like maybe, like type
+
+  mark private
+
+  save direct, expression-type(node)
+
+  sift direct
+    case some
+      back direct
+    case none
+      sift node
+        case await
+          link awaited
+          back expression-type(awaited)
+        miss back make none
+
 task add-member-names
   take target, like expression
   take out, like list, like text
@@ -229,7 +266,12 @@ task add-member-names
     case member
       link member-target
       link member-name
-      add-text(out, member-name)
+      save owner, named-owner-of(expression-type(member-target))
+      fork test, is-unequal(owner, '')
+        hold
+          add-text(out, '{owner}/{member-name}')
+        miss
+          add-text(out, member-name)
       add-member-names(member-target, out)
     miss save nothing, 0
 
@@ -579,7 +621,7 @@ task kotlin-reuse
             hold
               turn next
           save done, true
-          fork test, is-above(rt-params/length, 0)
+          fork test, or(is-above(rt-params/length, 0), read(shared))
             hold
               turn next
           save empty, ''
@@ -615,7 +657,8 @@ task kotlin-reuse
                     bind empty, empty
                     bind fields, all-fields
                     bind recursive, links
-                save out/{variant/name}, reused
+                save reuse-key, '{boxed-name}/{variant/name}'
+                save out/{reuse-key}, reused
         miss save nothing, 0
   back out
 
@@ -646,10 +689,47 @@ task takes-function
       back false
     miss back false
 
+# names referenced as first-class values (any variable outside a direct call callee):
+# Kotlin forbids taking `::fn` on an `inline fun`, so value-referenced tasks cannot be inlined
+task value-referenced-into
+  take handle, like node-handle
+  take out
+    like hash
+      like text
+      like boolean
+
+  mark private
+
+  sift handle
+    case expression-handle
+      link node
+      sift node
+        case variable
+          link var-name
+          save out/{var-name}, true
+          back
+        case call
+          link call-callee
+          link call-args
+          sift call-callee
+            case variable
+              save nothing, 0
+            miss
+              value-referenced-into(expression-handle-of(call-callee), out)
+          walk call-args
+            take arg
+            value-referenced-into(expression-handle-of(arg), out)
+          back
+        miss save nothing, 0
+    miss save nothing, 0
+  walk node-children(handle, type-and-span())
+    take child
+    value-referenced-into(child, out)
+
 # The tasks emitted `inline fun`: each takes a function and keeps none
 # (escapingParams), its body is at most 120 nodes
-# (`size-of` counts them as the original's reflective count did), and none reaches
-# itself through the others, since
+# (`size-of` counts them as the original's reflective count did), is never
+# referenced as a function value, and none reaches itself through the others, since
 # kotlinc refuses a recursive inline function
 task inline-tasks
   take program, like list, like statement
@@ -660,6 +740,10 @@ task inline-tasks
 
   like list, like text
 
+  save referenced, text-flags()
+  walk block-handles(program)
+    take handle
+    value-referenced-into(handle, referenced)
   save names, make list
   save bodies, make list
 
@@ -671,6 +755,9 @@ task inline-tasks
         link fn-params
         link fn-body
         fork test, is-equal(fn-body/length, 0)
+          hold
+            turn next
+        fork test, referenced/has(fn-name)
           hold
             turn next
         fork test, not(takes-function(one))
@@ -1837,9 +1924,11 @@ task spares-into
           back
         case record
           link record-name
-          fork test, reused/has(record-name)
+          save owner, named-owner-of(walked-expression-type(node))
+          save reuse-key, '{owner}/{record-name}'
+          fork test, and(is-unequal(owner, ''), reused/has(reuse-key))
             hold
-              add-text(built, record-name)
+              add-text(built, reuse-key)
         miss save nothing, 0
     case statement-handle
       link node
@@ -1849,11 +1938,15 @@ task spares-into
           link match-cases
           fork test, is-taken(fn, match-subject)
             hold
-              walk match-cases
-                take arm
-                fork test, reused/has(arm/label)
-                  hold
-                    add-text(kept, arm/label)
+              save owner, named-owner-of(walked-expression-type(match-subject))
+              fork test, is-unequal(owner, '')
+                hold
+                  walk match-cases
+                    take arm
+                    save reuse-key, '{owner}/{arm/label}'
+                    fork test, reused/has(reuse-key)
+                      hold
+                        add-text(kept, reuse-key)
         miss save nothing, 0
     miss save nothing, 0
   walk node-children(handle, type-and-span())
@@ -3436,3 +3529,114 @@ task proven-int-indexes
               hold
                 save proven/{row}, true
   back proven
+
+# ---- whole-program trait-bounded generic parameters (order-independent) ----
+# Maps each function name to `{ paramIndex -> requiredMask }` for single-mask
+# generic bounds so calls passing retroactive `wear` targets wrap deterministically
+# regardless of declaration order.
+task bounded-params-of
+  take program, like list, like statement
+
+  like hash
+    like text
+    like hash
+      like number
+      like text
+
+  save out, make hash
+
+  walk program
+    take one
+    sift one
+      case function
+        link fn-name
+        link fn-params
+        link fn-body
+        link fn-result
+        link fn-result-width
+        link fn-generics
+        save gen-bounds, make hash
+        walk fn-generics
+          take generic
+          save needs, make list
+          walk generic/bounds
+            take bound
+            push(needs, bound/mask)
+          fork test, and(is-equal(needs/length, 0), is-unequal(generic/need, ''))
+            hold
+              push(needs, generic/need)
+          fork test, is-equal(needs/length, 1)
+            hold
+              save gen-bounds/{generic/name}, get(needs, 0)
+        fork test, is-above(gen-bounds/keys()/length, 0)
+          hold
+            save bound-at, make hash
+            save param-index, 0
+            walk fn-params
+              take param
+              save param-named, named-owner-of(param/type)
+              fork test, and(is-unequal(param-named, ''), gen-bounds/has(param-named))
+                hold
+                  save bound-at/{param-index}, gen-bounds/get(param-named)
+              save param-index, add(param-index, 1)
+            fork test, is-above(bound-at/keys()/length, 0)
+              hold
+                save out/{fn-name}, bound-at
+      miss save nothing, 0
+  back out
+
+# ---- transitive worn ancestor supermasks per mask ----
+task gather-mask-ancestors
+  take parents
+    like hash
+      like text
+      like list, like text
+  take mask-name, like text
+  take seen
+    like hash
+      like text
+      like boolean
+  take out, like list, like text
+
+  mark private
+
+  fork test, not(parents/has(mask-name))
+    hold
+      back
+  walk parents/get(mask-name)
+    take parent-name
+    fork test, not(seen/has(parent-name))
+      hold
+        save seen/{parent-name}, true
+        push(out, parent-name)
+        gather-mask-ancestors(parents, parent-name, seen, out)
+
+task mask-ancestors-of
+  take program, like list, like statement
+
+  like hash
+    like text
+    like list, like text
+
+  save parent-map, make hash
+
+  walk program
+    take one
+    sift one
+      case mask
+        save direct, make list
+        walk parents
+          take parent
+          push(direct, parent/mask)
+        save parent-map/{name}, direct
+      miss save nothing, 0
+  save out, make hash
+
+  walk parent-map/keys()
+    take mask-name
+    save seen, text-flags()
+    save seen/{mask-name}, true
+    save ancestors, make list
+    gather-mask-ancestors(parent-map, mask-name, seen, ancestors)
+    save out/{mask-name}, ancestors
+  back out
