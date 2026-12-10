@@ -235,7 +235,6 @@ load ../check/arm
 load ./proof-elide
   find elision-facts
   find empty-elision-facts
-  find compute-statement-elision-facts
   find is-arith-elided
   find is-index-elided
 
@@ -752,9 +751,8 @@ form rust-state
       like hash
         like number
         like boolean
-  # proof-driven overflow and bounds elision state
+  # proof-driven overflow and bounds elision state (computed once per module)
   link elision, like elision-facts
-  link top-elision-constants, like list, like statement
   # hardware floating-point control-register isolation (MXCSR/FPCR) around native `dock` FFI calls
   link float-guard-used, like boolean
   link float-guard-emitted, like boolean
@@ -844,7 +842,6 @@ task new-rust-state
       bind erased-masks, make hash
       bind erased-fn-params, make hash
       bind elision, empty-elision-facts()
-      bind top-elision-constants, make list
       bind float-guard-used, false
       bind float-guard-emitted, false
 
@@ -4483,7 +4480,8 @@ task emit-binary
       save left-kind, kind-of-node(binary-left)
       save right-kind, kind-of-node(binary-right)
       # text concatenation: two texts join in one allocation of the exact length,
-      # anything else through `format!`
+      # anything else through `format!` with type-aware formatting (floats via
+      # `term_number`, dynamic/unknown via `term_any_text`, unit/collections safe)
       fork test
         and is-equal(op, '+')
           or(or(is-equal(left-kind, 'string'), is-equal(right-kind, 'string')), is-equal(kind-of-node(node), 'string'))
@@ -4494,8 +4492,8 @@ task emit-binary
               save left, emit-expr(binary-left, st, facts)
               save right, emit-expr(binary-right, st, facts)
               back '[&*({left}), &*({right})].concat()'
-          save left, emit-expr(binary-left, st, facts)
-          save right, emit-expr(binary-right, st, facts)
+          save left, format-text-operand(binary-left, st, facts)
+          save right, format-text-operand(binary-right, st, facts)
           back 'format!("\{\}\{\}", {left}, {right})'
       # comparing an unknown slot to `make void` asks the box whether it holds the
       # unit
@@ -4555,18 +4553,28 @@ task emit-binary
           back '(({left} {op} {right}) as i64)'
       save left, binary-operand(binary-left, op, node, st, facts)
       save right, binary-operand(binary-right, op, node, st, facts)
-      # a whole number beside a float is made the `f64`: rustc has no `f64 +
-      # {integer}` nor `f64 == {integer}`
-      # (E0277, `add(total/requests, 1)` in knit/spend.tree,
-      # term-self-host-001-1094)
+      save left-is-int, or(is-equal(left-kind, 'number'), is-form(binary-left, 'integer'))
+      save right-is-int, or(is-equal(right-kind, 'number'), is-form(binary-right, 'integer'))
+      save is-comparison
+        or
+          or(or(is-equal(op, '=='), is-equal(op, '!=')), or(is-equal(op, '<'), is-equal(op, '<=')))
+          or(is-equal(op, '>'), is-equal(op, '>='))
+      # exact numerical comparison between `i64` and `f64` (never lossy `as f64` above 2^53)
       fork test
-        and is-equal(left-kind, 'float')
-          or(is-equal(right-kind, 'number'), is-form(binary-right, 'integer'))
+        and is-comparison, and(left-is-int, is-equal(right-kind, 'float'))
+        hold
+          back emit-int-float-compare(op, left, right, false)
+      fork test
+        and is-comparison, and(is-equal(left-kind, 'float'), right-is-int)
+        hold
+          back emit-int-float-compare(op, left, right, true)
+      # a whole number beside a float in arithmetic is made `f64`: rustc has no `f64 + {integer}`
+      fork test
+        and is-equal(left-kind, 'float'), right-is-int
         hold
           save right, '(({right}) as f64)'
       fork test
-        and is-equal(right-kind, 'float')
-          or(is-equal(left-kind, 'number'), is-form(binary-left, 'integer'))
+        and is-equal(right-kind, 'float'), left-is-int
         hold
           save left, '(({left}) as f64)'
       # a loose value compares as it does on TypeScript, Swift and Kotlin, deeply,
@@ -4590,6 +4598,109 @@ task emit-binary
           back '(({left}) {op} {right})'
       back '({left} {op} {right})'
     miss back ''
+
+# exact comparison between an `i64` and an `f64`, preserving left-to-right
+# evaluation order when `float-first` is true
+task emit-int-float-compare
+  take operator, like text
+  take left, like text
+  take right, like text
+  take float-first, like boolean
+
+  like text
+
+  mark private
+
+  save integer-expression, left
+  save float-expression, right
+  save comparison-operator, operator
+
+  fork test, float-first
+    hold
+      save integer-expression, '__rhs'
+      save float-expression, '__lhs'
+      fork test, is-equal(operator, '<')
+        hold
+          save comparison-operator, '>'
+        miss
+          fork test, is-equal(operator, '<=')
+            hold
+              save comparison-operator, '>='
+            miss
+              fork test, is-equal(operator, '>')
+                hold
+                  save comparison-operator, '<'
+                miss
+                  fork test, is-equal(operator, '>=')
+                    hold
+                      save comparison-operator, '<='
+  save body, ''
+  fork test, is-equal(comparison-operator, '==')
+    hold
+      save body, 'term_eq_int_float({integer-expression}, {float-expression})'
+    miss
+      fork test, is-equal(comparison-operator, '!=')
+        hold
+          save body, '(!term_eq_int_float({integer-expression}, {float-expression}))'
+        miss
+          fork test, is-equal(comparison-operator, '<')
+            hold
+              save body, '(term_cmp_int_float({integer-expression}, {float-expression}) == Some(std::cmp::Ordering::Less))'
+            miss
+              fork test, is-equal(comparison-operator, '<=')
+                hold
+                  save body, 'matches!(term_cmp_int_float({integer-expression}, {float-expression}), Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal))'
+                miss
+                  fork test, is-equal(comparison-operator, '>')
+                    hold
+                      save body, '(term_cmp_int_float({integer-expression}, {float-expression}) == Some(std::cmp::Ordering::Greater))'
+                    miss
+                      save body, 'matches!(term_cmp_int_float({integer-expression}, {float-expression}), Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal))'
+  fork test, float-first
+    hold
+      back '(\{ let __lhs: f64 = {left}; let __rhs: i64 = {right}; {body} \})'
+  back body
+
+# format an expression operand for `format!` / string concatenation so floats use
+# `term_number`, dynamic/unknown use `term_any_text`, and non-Display types compile
+task format-text-operand
+  take part, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+
+  like text
+
+  mark private
+
+  save rendered, emit-expr(part, st, facts)
+  save part-type, resolved-type(part, st, facts)
+  save part-kind, kind-of(part-type)
+
+  fork test, is-equal(part-kind, 'float')
+    hold
+      back 'term_number({rendered})'
+  fork test, is-equal(part-kind, 'unit')
+    hold
+      fork test, is-equal(rendered, '()')
+        hold
+          back '"()"'
+      back '\{ let _ = {rendered}; "()" \}'
+  fork test
+    and not(is-caught-prop-expr(part))
+      or(or(is-equal(part-kind, 'unknown'), is-equal(part-kind, 'dynamic')), is-equal(spell(part-type, facts), 'std::rc::Rc<dyn std::any::Any>'))
+    hold
+      save part-name, variable-name-of(part)
+      fork test
+        and is-variable(part)
+          and(st/borrowed-names/has(part-name), not(st/cell-vars/has(part-name)))
+        hold
+          back 'term_any_text({rendered})'
+      back 'term_any_text(&({rendered}))'
+  fork test
+    or(or(is-equal(part-kind, 'array'), is-equal(part-kind, 'map')), is-equal(part-kind, 'bytes'))
+    hold
+      back 'format!("\{:?\}", {rendered})'
+  back rendered
 
 task unsigned-operand
   take side, like expression
@@ -5033,26 +5144,7 @@ task emit-template
 
   walk values
     take part
-    save rendered, emit-expr(part, st, facts)
-    save part-type, resolved-type(part, st, facts)
-    save part-kind, kind-of(part-type)
-    fork test, is-equal(part-kind, 'float')
-      hold
-        save rendered, 'term_number({rendered})'
-      miss
-        fork test
-          and not(is-caught-prop-expr(part))
-            or(or(is-equal(part-kind, 'unknown'), is-equal(part-kind, 'dynamic')), is-equal(spell(part-type, facts), 'std::rc::Rc<dyn std::any::Any>'))
-          hold
-            save part-name, variable-name-of(part)
-            fork test
-              and is-variable(part)
-                and(st/borrowed-names/has(part-name), not(st/cell-vars/has(part-name)))
-              hold
-                save rendered, 'term_any_text({rendered})'
-              miss
-                save rendered, 'term_any_text(&({rendered}))'
-    push(args, rendered)
+    push(args, format-text-operand(part, st, facts))
   # a template that is one value alone is that value's text
   fork test, and(is-equal(shape, '\{\}'), is-equal(args/length, 1))
     hold
@@ -5061,7 +5153,8 @@ task emit-template
       save only-type, resolved-type(only, st, facts)
       save only-kind, kind-of(only-type)
       fork test
-        or is-equal(only-kind, 'float')
+        or
+          or(is-equal(only-kind, 'float'), or(or(is-equal(only-kind, 'array'), is-equal(only-kind, 'map')), is-equal(only-kind, 'bytes')))
           and(not(is-caught-prop-expr(only)), or(or(is-equal(only-kind, 'unknown'), is-equal(only-kind, 'dynamic')), is-equal(spell(only-type, facts), 'std::rc::Rc<dyn std::any::Any>')))
         hold
           back rendered
@@ -10035,7 +10128,7 @@ task emit-parallel-for-each
       save turn-lines, make list
       push(turn-lines, '#[allow(dead_code, unused_variables, unused_mut)]')
       push turn-lines
-        'fn __term_turn_{turn-id}(__item_bytes: &[u8], __index: i64, __cap_bytes: &[u8]) -> std::result::Result<Vec<(u32, Vec<u8>)>, (String, Vec<u8>)> \{'
+        'fn __term_turn_{turn-id}(__item_bytes: &[u8], __index: i64, __cap_bytes: &[u8], __cap_gen: u64) -> std::result::Result<Vec<(u32, Vec<u8>)>, (String, Vec<u8>)> \{'
       save turn-item-mut, ''
       fork test
         and(turn-assigned/has(for-each-item), not(turn-cells/has(for-each-item)))
@@ -10077,13 +10170,11 @@ task emit-parallel-for-each
           save tuple-pat, '({join-texts(cap-names, ', ')},)'
           save tuple-val, '({join-texts(cap-fills, ', ')},)'
           push turn-lines
-            '    thread_local! \{ static __CAP_CACHE: std::cell::RefCell<Option<(usize, usize, {tuple-ty})>> = const \{ std::cell::RefCell::new(None) \}; \}'
+            '    thread_local! \{ static __CAP_CACHE: std::cell::RefCell<Option<(u64, {tuple-ty})>> = const \{ std::cell::RefCell::new(None) \}; \}'
           push(turn-lines, '    let {tuple-pat} = __CAP_CACHE.with(|__cell| \{')
           push(turn-lines, '        let mut __slot = __cell.borrow_mut();')
           push turn-lines
-            '        let __key = (__cap_bytes.as_ptr() as usize, __cap_bytes.len());'
-          push turn-lines
-            '        if let Some((__p, __l, ref __cached)) = *__slot \{ if __p == __key.0 && __l == __key.1 \{ return __cached.clone(); \} \}'
+            '        if let Some((__cached_gen, ref __cached)) = *__slot \{ if __cached_gen == __cap_gen \{ return __cached.clone(); \} \}'
           push turn-lines
             '        let __cap_val: {tuple-ty} = (|| -> std::result::Result<{tuple-ty}, TermException> \{'
           push turn-lines
@@ -10092,7 +10183,7 @@ task emit-parallel-for-each
           push(turn-lines, '            Ok({tuple-val})')
           push(turn-lines, '        \})().unwrap();')
           push turn-lines
-            '        *__slot = Some((__key.0, __key.1, __cap_val.clone()));'
+            '        *__slot = Some((__cap_gen, __cap_val.clone()));'
           push(turn-lines, '        __cap_val')
           push(turn-lines, '    \});')
       walk fact/slots
@@ -10252,6 +10343,20 @@ task emit-parallel-for-each
 
   push out
     '{d2}let (__p_oks, __p_err) = __term_parallel_run({json-text(fact/key)}, __p_width, &__p_items, &__p_caps, __term_turn_{turn-id});'
+  save raise-action, '__term_unhandled(__p_raised);'
+  fork test, is-unequal(st/guard-label, '')
+    hold
+      save raise-action
+        'break {st/guard-label} std::result::Result::Err(__p_raised);'
+    miss
+      fork test, or(st/current-raising, is-above(st/guard-depth, 0))
+        hold
+          save raise-action, 'return std::result::Result::Err(__p_raised);'
+        miss
+          fork test, st/current-async
+            hold
+              save raise-action
+                'match __term_unhandled_async(__p_raised).await \{\};'
   fork test, is-above(fact/slots/length, 0)
     hold
       push(out, '{d2}for (__p_at, __p_row) in __p_oks.into_iter().enumerate() \{')
@@ -10261,16 +10366,17 @@ task emit-parallel-for-each
       save slot-at, 0
       walk fact/slots
         take slot
-        save slot-view, '{vname(slot/name)}.borrow_mut()'
+        save slot-bind, 'let mut __p_target = {vname(slot/name)}.borrow_mut();'
         fork test, st/lent-names/has(slot/name)
           hold
-            save slot-view, vname(slot/name)
+            save slot-bind, 'let __p_target = &mut {vname(slot/name)}[..];'
           miss
             fork test, st/cell-vars/has(slot/name)
               hold
-                save slot-view, '{vname(slot/name)}.borrow().borrow_mut()'
+                save slot-bind
+                  'let __p_cell = {vname(slot/name)}.borrow(); let mut __p_target = __p_cell.borrow_mut();'
         push out
-          '{d4}        {slot/at}u32 => \{ let __p_val: {spell(slot/element, facts)} = (|| -> std::result::Result<_, TermException> \{ Ok({fill-of(get(slot-kinds, slot-at), 'Some(__term_from_code(&__p_bytes))', 'String::new()', false)}) \})().unwrap(); {slot-view}[__p_at] = __p_val; \}'
+          '{d4}        {slot/at}u32 => \{ let __p_val: {spell(slot/element, facts)} = (|| -> std::result::Result<_, TermException> \{ Ok({fill-of(get(slot-kinds, slot-at), 'Some(__term_from_code(&__p_bytes))', 'String::new()', false)}) \})().unwrap(); let __p_oob: Option<usize> = \{ {slot-bind} if __p_at < __p_target.len() \{ __p_target[__p_at] = __p_val; None \} else \{ Some(__p_target.len()) \} \}; if let Some(__p_slot_len) = __p_oob \{ let __p_raised = term_defect_at("a list write at", __p_at as i64, __p_slot_len); {raise-action} \} \}'
         save slot-at, add(slot-at, 1)
       push(out, '{d4}        _ => \{\}')
       push(out, '{d4}    \}')
@@ -10281,20 +10387,6 @@ task emit-parallel-for-each
       push(out, '{d2}let _ = __p_oks;')
   fork test, is-above(fact/raises/length, 0)
     hold
-      save raise-action, '__term_unhandled(__p_raised);'
-      fork test, is-unequal(st/guard-label, '')
-        hold
-          save raise-action
-            'break {st/guard-label} std::result::Result::Err(__p_raised);'
-        miss
-          fork test, or(st/current-raising, is-above(st/guard-depth, 0))
-            hold
-              save raise-action, 'return std::result::Result::Err(__p_raised);'
-            miss
-              fork test, st/current-async
-                hold
-                  save raise-action
-                    'match __term_unhandled_async(__p_raised).await \{\};'
       push out
         '{d2}if let Some((_, _, __p_err_bytes)) = __p_err \{ let __p_raised = term_fill_raise(__term_from_code(&__p_err_bytes)).unwrap_or_else(|e| e); {raise-action} \}'
     miss
@@ -12024,7 +12116,7 @@ task mark-keys
           link type-args
           fork test, is-key
             hold
-              add-text(marks/names, to-upper-case(type-name))
+              add-text(marks/names, pascal(type-name))
           # the props argument of `exception` is boxed in the carrier, never a
           # generic (decision 085)
           fork test, is-equal(type-name, 'exception')
@@ -12056,7 +12148,7 @@ task scan-named
         case named
           link type-name
           link type-args
-          add-text(out, to-upper-case(type-name))
+          add-text(out, pascal(type-name))
           # the props argument of `exception` is boxed in the carrier, never a
           # generic (decision 085)
           fork test, is-equal(type-name, 'exception')
@@ -12589,10 +12681,6 @@ task emit-function
           save st/erased-fn-params/{fn-name}, erased-param-indices
       save previous-erased-vars, st/erased-vars
       save st/erased-vars, fn-erased-vars
-      save previous-elision, st/elision
-      fork test, is-equal(depth, 0)
-        hold
-          save st/elision, compute-statement-elision-facts(st/top-elision-constants, node)
       # the names this function binds itself shadow a module-level constant of the
       # same name
       save locals, make hash
@@ -12649,7 +12737,7 @@ task emit-function
       save used, make list
       walk fn-generics
         take generic
-        add-text(used, to-upper-case(generic/name))
+        add-text(used, pascal(generic/name))
       save context, facts/context
       save context/var-names, make hash
       save fresh, make list
@@ -12678,19 +12766,27 @@ task emit-function
         save trait-names, make list
         walk generic/bounds
           take bound
-          push(trait-names, pascal(bound/mask))
+          save bound-name, pascal(bound/mask)
+          fork test, is-above(bound/args/length, 0)
+            hold
+              save bound-args, make list
+              walk bound/args
+                take bound-arg
+                push(bound-args, spell-type(bound-arg, facts))
+              save bound-name, '{bound-name}\<{join-texts(bound-args, ', ')}\>'
+          push(trait-names, bound-name)
         fork test
           and(is-equal(trait-names/length, 0), is-unequal(generic/need, ''))
           hold
             push(trait-names, pascal(generic/need))
         fork test, is-above(trait-names/length, 0)
           hold
-            need-trait/set to-upper-case(generic/name)
+            need-trait/set pascal(generic/name)
               join-texts(trait-names, ' + ')
       save decls, make list
       walk fn-generics
         take generic
-        save name, to-upper-case(generic/name)
+        save name, pascal(generic/name)
         fork test, has-text(named-in-sig, name)
           hold
             save base
@@ -12953,7 +13049,6 @@ task emit-function
       save st/cell-vars, previous-cells
       save st/assigned-vars, previous-assigned
       save st/erased-vars, previous-erased-vars
-      save st/elision, previous-elision
       facts/leave-task()
       save async-mark, ''
       fork test, fn-async
@@ -13013,9 +13108,6 @@ task emit-statement
       save st/statement-uses, make hash
   sift node
     case let
-      fork test, is-equal(depth, 0)
-        hold
-          push(st/top-elision-constants, node)
       back emit-let(node, st, facts)
     case assign
       back emit-assign(node, st, facts)

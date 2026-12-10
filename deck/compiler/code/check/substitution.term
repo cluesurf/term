@@ -19,11 +19,18 @@ load @term/base/list
   find list
   find get
 
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find starts-with
+
 load ../parser/diagnostic
   find span
   find position
 
 load ../compile/node
+  find expression
   find type
 
 # where a variable was solved: the span and the type it unified to
@@ -308,7 +315,7 @@ task unify-with
   fork test, is-minimum(y-id, 0)
     hold
       back bind-variable(sub, y-id, x, recorded, at)
-  back unify-shapes(sub, x, y)
+  back unify-shapes(sub, x, y, recorded, deep)
 
 # an unbound variable `given` met `other`, a `dynamic`: noted, the first `dynamic`
 # kept (term-self-host-001-1806)
@@ -561,6 +568,8 @@ task unify-shapes
   take sub, like substitution
   take x, like type
   take y, like type
+  take recorded, like boolean
+  take deep, like boolean
 
   like boolean
 
@@ -570,11 +579,35 @@ task unify-shapes
     case function
       link x-params
       link x-result
+      link x-effects
       sift y
         case function
           link y-params
           link y-result
+          link y-effects
           fork test, is-unequal(x-params/length, y-params/length)
+            hold
+              back false
+          # verify effect compatibility: an async or effectful function must not
+          # silently unify where a synchronous or pure function is required
+          # (while allowing pure -> raising and sync -> async sub-effecting).
+          # Top-level recorded `expect-type` calls defer top-level `async -> sync`
+          # to `async-into-sync` so its specialized diagnostic wording stays intact.
+          save actual-effects, make list
+          walk x-effects
+            take effect-name
+            push(actual-effects, effect-name)
+          save wanted-effects, make list
+          walk y-effects
+            take effect-name
+            push(wanted-effects, effect-name)
+          save defer-top-async, and(recorded, not(deep))
+          fork test
+            not
+              function-effects-compatible
+                actual-effects
+                wanted-effects
+                defer-top-async
             hold
               back false
           walk x-params
@@ -586,7 +619,9 @@ task unify-shapes
                 fork test, is-width-clash(sub, param, y-param)
                   hold
                     back false
-            fork test, not(unify-deep(sub, param, y-param))
+            # contravariant parameter unification so a callback slot expecting
+            # sync cannot be satisfied by one that requires async
+            fork test, not(unify-deep(sub, y-param, param))
               hold
                 back false
           fork test, sub/widths
@@ -644,13 +679,38 @@ task unify-shapes
     case named
       link x-name
       link x-args
+      link x-value-args
       sift y
         case named
           link y-name
           link y-args
+          link y-value-args
           fork test, is-unequal(x-name, y-name)
             hold
               back false
+          # compare dependent value-index arguments whenever both sides carry them
+          # so distinct concrete indices (`vec(number, 3)` vs `vec(number, 4)` or
+          # `vecnat(zero)` vs `vecnat(succ(zero))`) never unify during `term check`
+          save left-values, make list
+          walk x-value-args
+            take value-expression
+            push(left-values, value-expression)
+          save right-values, make list
+          walk y-value-args
+            take value-expression
+            push(right-values, value-expression)
+          fork test, and(is-above(left-values/length, 0), is-above(right-values/length, 0))
+            hold
+              fork test, is-unequal(left-values/length, right-values/length)
+                hold
+                  back false
+              walk left-values
+                take left-expression
+                take value-index
+                save right-expression, get(right-values, value-index)
+                fork test, not(value-index-compatible(left-expression, right-expression))
+                  hold
+                    back false
           # one side unparameterized: gradual; two different non-zero arities are a
           # mismatch
           fork test, is-unequal(x-args/length, y-args/length)
@@ -679,3 +739,395 @@ task unify-shapes
           back true
         miss back false
     miss back is-equal(x/kind, y/kind)
+
+# check whether a text list contains a specific entry
+task has-effect-entry
+  take entries, like list, like text
+  take target, like text
+
+  like boolean
+
+  mark private
+
+  walk entries
+    take entry
+    fork test, is-equal(entry, target)
+      hold
+        back true
+  back false
+
+# check whether a wanted effect list permits raising (`throw` or any `halt ...`)
+task allows-raise-effect
+  take entries, like list, like text
+
+  like boolean
+
+  mark private
+
+  walk entries
+    take entry
+    fork test, or(is-equal(entry, 'throw'), starts-with(entry, 'halt '))
+      hold
+        back true
+  back false
+
+# check whether an effect list carries explicit Term `halt <form>` / `halt kink`
+# slot raise clauses, whose soundness is enforced authoritatively by `effects.term`
+# (`check-slot-raises` and job-raise tracking) and `supervise.term`
+task has-slot-halt-effect
+  take entries, like list, like text
+
+  like boolean
+
+  mark private
+
+  walk entries
+    take entry
+    fork test, starts-with(entry, 'halt ')
+      hold
+        back true
+  back false
+
+# check whether `actual-effects` can safely stand where `wanted-effects` is expected:
+# allows sync -> async and pure -> raising sub-effecting, refuses async -> sync
+# (unless deferred to top-level `async-into-sync`) and bare `throw` -> pure while
+# letting explicit `halt <form>` / `halt kink` slot raises flow to `check-slot-raises`
+task function-effects-compatible
+  take actual-effects, like list, like text
+  take wanted-effects, like list, like text
+  take defer-top-async, like boolean
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(actual-effects/length, 0)
+    hold
+      back true
+  save actual-async, has-effect-entry(actual-effects, 'async')
+  save wanted-async, has-effect-entry(wanted-effects, 'async')
+  fork test, and(actual-async, not(wanted-async))
+    hold
+      fork test, not(defer-top-async)
+        hold
+          back false
+  save actual-throw
+    and
+      has-effect-entry(actual-effects, 'throw')
+      not(has-slot-halt-effect(actual-effects))
+  fork test, and(actual-throw, not(allows-raise-effect(wanted-effects)))
+    hold
+      back false
+  walk actual-effects
+    take effect-name
+    save checked-effect
+      and
+        is-unequal(effect-name, 'async')
+        and
+          is-unequal(effect-name, 'throw')
+          not(starts-with(effect-name, 'halt '))
+    fork test, and(checked-effect, not(has-effect-entry(wanted-effects, effect-name)))
+      hold
+        back false
+  back true
+
+# fold a constant integer value-index expression when possible
+task fold-integer-index
+  take node, like expression
+
+  like maybe, like number
+
+  mark private
+  mark roam
+
+  sift node
+    case integer
+      back make some, bind value, value
+    case unary
+      sift op
+        case negate
+          sift fold-integer-index(operand)
+            case some
+              link folded
+              back make some, bind value, subtract(0, folded)
+            case none
+              back make none
+        miss back make none
+    case binary
+      sift fold-integer-index(left)
+        case some
+          link left-number
+          sift fold-integer-index(right)
+            case some
+              link right-number
+              sift op
+                case plus
+                  back make some, bind value, add(left-number, right-number)
+                case minus
+                  back make some, bind value, subtract(left-number, right-number)
+                case times
+                  back make some, bind value, multiply(left-number, right-number)
+                case remainder
+                  fork test, is-unequal(right-number, 0)
+                    hold
+                      back make some, bind value, modulo(left-number, right-number)
+                  back make none
+                miss back make none
+            case none
+              back make none
+        case none
+          back make none
+    case call
+      link call-callee
+      link call-arguments
+      fork test, is-unequal(call-arguments/length, 2)
+        hold
+          back make none
+      sift call-callee
+        case variable
+          link function-name
+          save first-folded, fold-integer-index(get(call-arguments, 0))
+          save second-folded, fold-integer-index(get(call-arguments, 1))
+          sift first-folded
+            case some
+              link left-number
+              sift second-folded
+                case some
+                  link right-number
+                  fork test, is-equal(function-name, 'add')
+                    hold
+                      back make some, bind value, add(left-number, right-number)
+                  fork test, is-equal(function-name, 'subtract')
+                    hold
+                      back make some, bind value, subtract(left-number, right-number)
+                  fork test, is-equal(function-name, 'multiply')
+                    hold
+                      back make some, bind value, multiply(left-number, right-number)
+                  back make none
+                case none
+                  back make none
+            case none
+              back make none
+        miss back make none
+    miss back make none
+
+# fold a constant boolean value-index expression when possible
+task fold-boolean-index
+  take node, like expression
+
+  like maybe, like boolean
+
+  mark private
+  mark roam
+
+  sift node
+    case boolean
+      back make some, bind value, value
+    case unary
+      sift op
+        case not
+          sift fold-boolean-index(operand)
+            case some
+              link folded
+              back make some, bind value, not(folded)
+            case none
+              back make none
+        miss back make none
+    miss back make none
+
+# whether an expression is a concrete literal or constructor head (not symbolic)
+task is-concrete-value-index
+  take node, like expression
+
+  like boolean
+
+  mark private
+
+  sift node
+    case integer
+      back true
+    case float
+      back true
+    case boolean
+      back true
+    case string
+      back true
+    case unit
+      back true
+    case record
+      back true
+    miss back false
+
+# check whether two dependent value-index expressions are compatible in HM:
+# rejects distinct constant values and mismatched constructor heads/arguments,
+# while allowing symbolic variables so dependent refinement in the kernel can
+# still unify refined index variables
+task value-index-compatible
+  take left-expression, like expression
+  take right-expression, like expression
+
+  like boolean
+
+  mark private
+  mark roam
+
+  # 1. constant integer folding (covers literals and constant arithmetic)
+  save left-integer, fold-integer-index(left-expression)
+  save right-integer, fold-integer-index(right-expression)
+  sift left-integer
+    case some
+      link left-number
+      sift right-integer
+        case some
+          link right-number
+          back is-equal(left-number, right-number)
+        case none
+          fork test, is-concrete-value-index(right-expression)
+            hold
+              back false
+          back true
+    case none
+      sift right-integer
+        case some
+          fork test, is-concrete-value-index(left-expression)
+            hold
+              back false
+          back true
+        case none
+          save skip-integer, 0
+
+  # 2. constant boolean folding
+  save left-boolean, fold-boolean-index(left-expression)
+  save right-boolean, fold-boolean-index(right-expression)
+  sift left-boolean
+    case some
+      link left-flag
+      sift right-boolean
+        case some
+          link right-flag
+          back is-equal(left-flag, right-flag)
+        case none
+          fork test, is-concrete-value-index(right-expression)
+            hold
+              back false
+          back true
+    case none
+      sift right-boolean
+        case some
+          fork test, is-concrete-value-index(left-expression)
+            hold
+              back false
+          back true
+        case none
+          save skip-boolean, 0
+
+  # 3. structural comparison on literals and constructor records
+  sift left-expression
+    case float
+      link left-value
+      sift right-expression
+        case float
+          link right-value
+          back is-equal(left-value, right-value)
+        miss
+          back not(is-concrete-value-index(right-expression))
+    case string
+      link left-value
+      sift right-expression
+        case string
+          link right-value
+          back is-equal(left-value, right-value)
+        miss
+          back not(is-concrete-value-index(right-expression))
+    case unit
+      sift right-expression
+        case unit
+          back true
+        miss
+          back not(is-concrete-value-index(right-expression))
+    case record
+      link left-name
+      link left-fields
+      link left-span
+      link left-type
+      link left-positional
+      sift right-expression
+        case record
+          link right-name
+          link right-fields
+          link right-span
+          link right-type
+          link right-positional
+          fork test, is-unequal(left-name, right-name)
+            hold
+              back false
+          save left-position-list, make list
+          walk left-positional
+            take item
+            push(left-position-list, item)
+          save right-position-list, make list
+          walk right-positional
+            take item
+            push(right-position-list, item)
+          fork test
+            and
+              is-above(left-position-list/length, 0)
+              is-above(right-position-list/length, 0)
+            hold
+              fork test, is-unequal(left-position-list/length, right-position-list/length)
+                hold
+                  back false
+              walk left-position-list
+                take left-item
+                take item-index
+                save right-item, get(right-position-list, item-index)
+                fork test, not(value-index-compatible(left-item, right-item))
+                  hold
+                    back false
+          fork test
+            and
+              is-above(left-fields/length, 0)
+              is-above(right-fields/length, 0)
+            hold
+              walk left-fields
+                take left-field
+                walk right-fields
+                  take right-field
+                  fork test, is-equal(left-field/name, right-field/name)
+                    hold
+                      fork test
+                        not(value-index-compatible(left-field/value, right-field/value))
+                        hold
+                          back false
+          fork test
+            and
+              is-above(left-fields/length, 0)
+              is-equal(right-fields/length, 0)
+            hold
+              fork test, is-equal(left-fields/length, right-position-list/length)
+                hold
+                  walk left-fields
+                    take left-field
+                    take item-index
+                    save right-item, get(right-position-list, item-index)
+                    fork test, not(value-index-compatible(left-field/value, right-item))
+                      hold
+                        back false
+          fork test
+            and
+              is-equal(left-fields/length, 0)
+              is-above(right-fields/length, 0)
+            hold
+              fork test, is-equal(left-position-list/length, right-fields/length)
+                hold
+                  walk right-fields
+                    take right-field
+                    take item-index
+                    save left-item, get(left-position-list, item-index)
+                    fork test, not(value-index-compatible(left-item, right-field/value))
+                      hold
+                        back false
+          back true
+        miss
+          back not(is-concrete-value-index(right-expression))
+    miss back true

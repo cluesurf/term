@@ -104,6 +104,36 @@ form template-problem
   link message, like text
   link span, like span
 
+# shared budget across one whole template expansion pass, stopping exponential DAG
+# template bombs before memory or CPU is exhausted
+form template-budget
+  mark shared
+  link expanded-nodes, like number
+  link maximum-nodes, like number
+  link expansion-count, like number
+  link maximum-expansions, like number
+  link exceeded, like boolean
+
+task default-maximum-template-nodes
+  like number
+
+  back 200000
+
+task default-maximum-template-expansions
+  like number
+
+  back 20000
+
+task maximum-template-depth
+  like number
+
+  back 64
+
+task maximum-cst-scan-depth
+  like number
+
+  back 128
+
 # the expansion context threaded through a fuse body: the template registry, the
 # enumerations, the current parameter
 # substitutions, the beamed site contents, and the problems the fuses found
@@ -124,6 +154,10 @@ form template-context
     like hash
       like text
       like node
+  link bound-node-counts
+    like hash
+      like text
+      like number
   link shadowed, like list, like text
   link beams
     like hash
@@ -140,6 +174,10 @@ form template-context
   # beams in is the caller's code, so a fuse inside it is not a cycle of the
   # template that places it
   link outer, like list, like text
+  # shared node and expansion caps enforced across the entire expansion DAG
+  link budget, like template-budget
+  # nesting depth across fuse, site, and unroll-walk expansions
+  link depth, like number
 
 # ---- nodes this pass makes ----
 task zero-position
@@ -433,6 +471,149 @@ task resolve-bound-node
           back make some, found
         miss back make none
 
+# count CST nodes in `value`, stopping early past `limit` or `maximum-cst-scan-depth`
+# so rich-node template bombs cannot allocate exponential DAGs before tripping the cap
+task count-cst-nodes-depth
+  take value, like node
+  take limit, like number
+  take level, like number
+
+  like number
+
+  mark private
+  mark roam
+
+  fork test, is-maximum(limit, 0)
+    hold
+      back 1
+  fork test, is-minimum(level, maximum-cst-scan-depth())
+    hold
+      back limit
+  save total, 1
+
+  sift value
+    case group
+      walk nodes
+        take child
+        save remaining, subtract(limit, total)
+        fork test, is-maximum(remaining, 0)
+          hold
+            back total
+        save total, add(total, count-cst-nodes-depth(child, remaining, add(level, 1)))
+        fork test, is-above(total, limit)
+          hold
+            back total
+    case name
+      walk parts-of(value)
+        take part
+        save remaining, subtract(limit, total)
+        fork test, is-maximum(remaining, 0)
+          hold
+            back total
+        save total, add(total, count-cst-nodes-depth(part, remaining, add(level, 1)))
+        fork test, is-above(total, limit)
+          hold
+            back total
+    case text
+      walk parts-of(value)
+        take part
+        save remaining, subtract(limit, total)
+        fork test, is-maximum(remaining, 0)
+          hold
+            back total
+        save total, add(total, count-cst-nodes-depth(part, remaining, add(level, 1)))
+        fork test, is-above(total, limit)
+          hold
+            back total
+    case interpolation
+      sift group
+        case some
+          link held
+          save remaining, subtract(limit, total)
+          fork test, is-above(remaining, 0)
+            hold
+              save total, add(total, count-cst-nodes-depth(held, remaining, add(level, 1)))
+        case none
+          save nothing, 0
+    miss save nothing, 0
+  back total
+
+task count-cst-nodes
+  take value, like node
+  take limit, like number
+
+  like number
+
+  mark private
+
+  back count-cst-nodes-depth(value, limit, 0)
+
+task bound-node-cost
+  take bound-node-counts
+    like hash
+      like text
+      like number
+  take param, like text
+  take held, like node
+  take limit, like number
+
+  like number
+
+  mark private
+
+  fork test, bound-node-counts/has(param)
+    hold
+      back bound-node-counts/get(param)
+  back count-cst-nodes(held, limit)
+
+task resolve-bound-node-count
+  take given, like maybe, like node
+  take outer-node-counts
+    like hash
+      like text
+      like number
+  take resolved, like node
+  take limit, like number
+
+  like number
+
+  mark private
+  mark roam
+
+  sift given
+    case none
+      back count-cst-nodes(resolved, limit)
+    case some
+      link found
+      sift found
+        case name
+          save word, name-text(found)
+          fork test, outer-node-counts/has(word)
+            hold
+              back outer-node-counts/get(word)
+          back count-cst-nodes(resolved, limit)
+        case group
+          save args, rest-of(found)
+          save kw, ''
+          sift head-name(found)
+            case some
+              link said
+              save kw, said
+            case none
+              save kw, ''
+          save unwraps
+            or
+              or(or(is-equal(kw, 'read'), is-equal(kw, 'loan')), or(is-equal(kw, 'move'), is-equal(kw, 'like')))
+              or(or(is-equal(kw, 'size'), is-equal(kw, 'mark')), or(is-equal(kw, 'code'), is-equal(kw, 'text')))
+          fork test, and(unwraps, is-above(args/length, 0))
+            hold
+              back resolve-bound-node-count(first-of(args), outer-node-counts, resolved, limit)
+          fork test, and(is-equal(args/length, 0), and(is-unequal(kw, ''), outer-node-counts/has(kw)))
+            hold
+              back outer-node-counts/get(kw)
+          back count-cst-nodes(resolved, limit)
+        miss back count-cst-nodes(resolved, limit)
+
 task with-shadowed
   take ctx, like template-context
   take name, like text
@@ -455,11 +636,14 @@ task with-shadowed
       bind enums, ctx/enums
       bind subs, ctx/subs
       bind bound-nodes, ctx/bound-nodes
+      bind bound-node-counts, ctx/bound-node-counts
       bind shadowed, next-shadowed
       bind beams, ctx/beams
       bind problems, ctx/problems
       bind expanding, ctx/expanding
       bind outer, ctx/outer
+      bind budget, ctx/budget
+      bind depth, ctx/depth
 
 task plain-local-name
   take value, like node
@@ -508,7 +692,7 @@ task expand-label-node
   save empty-shadow, make list
   sift given
     case name
-      back substitute-name-mode(given, ctx/subs, false, empty-shadow)
+      back substitute-name-mode(given, ctx/subs, false, empty-shadow, ctx/budget, span-of-whole(given), ctx/problems)
     case group
       save rebuilt, make list
       fork test, is-above(nodes/length, 0)
@@ -516,7 +700,10 @@ task expand-label-node
           save head-node, get(nodes, 0)
           sift head-node
             case name
-              push(rebuilt, substitute-name-mode(head-node, ctx/subs, false, empty-shadow))
+              push(rebuilt, substitute-name-mode(head-node, ctx/subs, false, empty-shadow, ctx/budget, span-of-whole(head-node), ctx/problems))
+              fork test, ctx/budget/exceeded
+                hold
+                  back given
             miss
               walk expand-body(make(list, head-node), ctx)
                 take expanded-head
@@ -986,6 +1173,13 @@ task transform-interp
     like hash
       like text
       like node
+  take bound-node-counts
+    like hash
+      like text
+      like number
+  take budget, like template-budget
+  take at, like span
+  take problems, like list, like template-problem
 
   like maybe, like node
 
@@ -1005,6 +1199,11 @@ task transform-interp
           save held, bound-nodes/get(param)
           fork test, is-rich-bound-node(held)
             hold
+              save cost
+                bound-node-cost(bound-node-counts, param, held, add(budget/maximum-nodes, 1))
+              fork test, not(charge-template-nodes(budget, cost, at, problems))
+                hold
+                  back make none
               back make some, held
       save bound, subs/get(param)
       fork test, is-numeric(bound)
@@ -1088,17 +1287,26 @@ task substitute-name-mode
       like text
   take allow-bare, like boolean
   take shadowed, like list, like text
+  take budget, like template-budget
+  take at, like span
+  take problems, like list, like template-problem
 
   like node
 
   mark private
 
+  fork test, budget/exceeded
+    hold
+      back value
   save out, ''
   save had-interp, false
   save tail-follows, last-chunk-follows(value)
 
   walk parts-of(value)
     take part
+    fork test, budget/exceeded
+      hold
+        back value
     sift part
       case chunk
         link chunk-text
@@ -1117,7 +1325,11 @@ task substitute-name-mode
             save nothing, 0
         fork test, and(named, subs/has(param))
           hold
-            save out, '{out}{subs/get(param)}'
+            save substituted, subs/get(param)
+            fork test, not(charge-template-nodes(budget, add(1, divide(char-count(substituted), 64)), at, problems))
+              hold
+                back value
+            save out, '{out}{substituted}'
           miss
             save opened, ''
             save closed, ''
@@ -1135,8 +1347,11 @@ task substitute-name-mode
       and allow-bare
         and(not(is-declaration-head(out)), and(not(has-text(shadowed, out)), subs/has(out)))
     hold
-      save out, subs/get(out)
-      back name-node-with-follows(out, tail-follows)
+      save substituted, subs/get(out)
+      fork test, not(charge-template-nodes(budget, add(1, divide(char-count(substituted), 64)), at, problems))
+        hold
+          back value
+      back name-node-with-follows(substituted, tail-follows)
   fork test, had-interp
     hold
       back name-node-with-follows(out, tail-follows)
@@ -1148,15 +1363,24 @@ task substitute-text
     like hash
       like text
       like text
+  take budget, like template-budget
+  take at, like span
+  take problems, like list, like template-problem
 
   like node
 
   mark private
 
+  fork test, budget/exceeded
+    hold
+      back value
   save parts, make list
 
   walk parts-of(value)
     take part
+    fork test, budget/exceeded
+      hold
+        back value
     save kept, part
     sift part
       case interpolation
@@ -1165,7 +1389,11 @@ task substitute-text
             link param
             fork test, subs/has(param)
               hold
-                save kept, chunk-of(subs/get(param))
+                save substituted, subs/get(param)
+                fork test, not(charge-template-nodes(budget, add(1, divide(char-count(substituted), 64)), at, problems))
+                  hold
+                    back value
+                save kept, chunk-of(substituted)
           case none
             save nothing, 0
       miss save nothing, 0
@@ -1238,15 +1466,20 @@ task kind-of
       back make none
     miss back make none
 
-# the sites a body declares, so a `beam` that names none can be refused
-task sites-in
+# the sites a body declares, so a `beam` that names none can be refused; bounded
+# in depth so adversarial nested CSTs cannot overflow the stack before cap checks
+task sites-in-depth
   take nodes, like list, like node
   take into, like list, like text
+  take depth, like number
 
   like list, like text
 
   mark private
 
+  fork test, is-minimum(depth, maximum-cst-scan-depth())
+    hold
+      back into
   walk nodes
     take one
     sift one
@@ -1262,9 +1495,19 @@ task sites-in
                     push(into, site-name)
               case none
                 save nothing, 0
-        sites-in(nodes, into)
+        sites-in-depth(nodes, into, add(depth, 1))
       miss save nothing, 0
   back into
+
+task sites-in
+  take nodes, like list, like node
+  take into, like list, like text
+
+  like list, like text
+
+  mark private
+
+  back sites-in-depth(nodes, into, 0)
 
 # the kind and the default a `take` line says, read from its parts: beside the name
 # or under the `take`. A comma pops
@@ -1461,6 +1704,70 @@ task problem-of
       bind message, message
       bind span, at
 
+task charge-template-nodes
+  take budget, like template-budget
+  take amount, like number
+  take at, like span
+  take problems, like list, like template-problem
+
+  like boolean
+
+  mark private
+
+  fork test, budget/exceeded
+    hold
+      back false
+  save budget/expanded-nodes, add(budget/expanded-nodes, amount)
+  fork test, is-above(budget/expanded-nodes, budget/maximum-nodes)
+    hold
+      save budget/exceeded, true
+      push problems
+        problem-of('template-node-cap', 'template expansion exceeded {budget/maximum-nodes} CST nodes (measured {budget/expanded-nodes})', at)
+      back false
+  back true
+
+task charge-template-expansion
+  take budget, like template-budget
+  take at, like span
+  take problems, like list, like template-problem
+
+  like boolean
+
+  mark private
+
+  fork test, budget/exceeded
+    hold
+      back false
+  save budget/expansion-count, add(budget/expansion-count, 1)
+  fork test, is-above(budget/expansion-count, budget/maximum-expansions)
+    hold
+      save budget/exceeded, true
+      push problems
+        problem-of('template-expansion-cap', 'template expansion exceeded {budget/maximum-expansions} macro expansions (measured {budget/expansion-count})', at)
+      back false
+  back true
+
+task charge-template-depth
+  take depth, like number
+  take budget, like template-budget
+  take at, like span
+  take problems, like list, like template-problem
+
+  like boolean
+
+  mark private
+
+  fork test, budget/exceeded
+    hold
+      back false
+  fork test, is-minimum(depth, maximum-template-depth())
+    hold
+      save budget/exceeded, true
+      push problems
+        problem-of('template-expansion-cap', 'template expansion exceeded maximum recursion depth ({maximum-template-depth()})', at)
+      back false
+  back true
+
 task a-kind
   take kind, like text
 
@@ -1507,6 +1814,10 @@ task fill
     like hash
       like text
       like node
+  take outer-node-counts
+    like hash
+      like text
+      like number
   take subs
     like hash
       like text
@@ -1515,6 +1826,11 @@ task fill
     like hash
       like text
       like node
+  take bound-node-counts
+    like hash
+      like text
+      like number
+  take node-limit, like number
   take given, like list, like text
   take problems, like list, like template-problem
   take at, like span
@@ -1531,6 +1847,8 @@ task fill
     case some
       link bound-node
       save bound-nodes/{param}, bound-node
+      save bound-node-counts/{param}
+        resolve-bound-node-count(value, outer-node-counts, bound-node, node-limit)
     case none
       save nothing, 0
   save kind, ''
@@ -1674,10 +1992,18 @@ task expand-fuse
       push ctx/problems
         problem-of('unexpected-node', '`fuse {name}` is inside the expansion of `{name}` itself ({chain}{name}), so it would expand without end. A template may not fuse itself', at)
       back make list
+  fork test, not(charge-template-depth(ctx/depth, ctx/budget, at, ctx/problems))
+    hold
+      back make list
+  fork test, not(charge-template-expansion(ctx/budget, at, ctx/problems))
+    hold
+      back make list
   save template, ctx/templates/get(name)
   save params, template/params
   save subs, make hash
   save bound-nodes, make hash
+  save bound-node-counts, make hash
+  save node-limit, add(ctx/budget/maximum-nodes, 1)
   save beams, make hash
   save given, make list
   save extra, 0
@@ -1713,8 +2039,11 @@ task expand-fuse
           template
           ctx/subs
           ctx/bound-nodes
+          ctx/bound-node-counts
           subs
           bound-nodes
+          bound-node-counts
+          node-limit
           given
           ctx/problems
           at
@@ -1732,8 +2061,11 @@ task expand-fuse
           template
           ctx/subs
           ctx/bound-nodes
+          ctx/bound-node-counts
           subs
           bound-nodes
+          bound-node-counts
+          node-limit
           given
           ctx/problems
           at
@@ -1766,8 +2098,11 @@ task expand-fuse
                           template
                           ctx/subs
                           ctx/bound-nodes
+                          ctx/bound-node-counts
                           subs
                           bound-nodes
+                          bound-node-counts
+                          node-limit
                           given
                           ctx/problems
                           at
@@ -1824,8 +2159,11 @@ task expand-fuse
           template
           ctx/subs
           ctx/bound-nodes
+          ctx/bound-node-counts
           subs
           bound-nodes
+          bound-node-counts
+          node-limit
           given
           ctx/problems
           at
@@ -1854,16 +2192,22 @@ task expand-fuse
       bind enums, ctx/enums
       bind subs, subs
       bind bound-nodes, bound-nodes
+      bind bound-node-counts, bound-node-counts
       bind shadowed, make list
       bind beams, beams
       bind problems, ctx/problems
       bind expanding, expanding
       bind outer, ctx/expanding
+      bind budget, ctx/budget
+      bind depth, add(ctx/depth, 1)
   # what the substitution built (a filled hole, a `read`) carries no line of its own
   # until it is given the fuse's
   save out, make list
   walk expand-body(stamped, inner-ctx)
     take one
+    fork test, ctx/budget/exceeded
+      hold
+        back make list
     push(out, restamp(one, at, false))
   back out
 
@@ -2019,6 +2363,12 @@ task unroll-walk
 
   walk items
     take item
+    fork test, not(charge-template-depth(ctx/depth, ctx/budget, span-of-whole(group), ctx/problems))
+      hold
+        back make some, out
+    fork test, not(charge-template-expansion(ctx/budget, span-of-whole(group), ctx/problems))
+      hold
+        back make some, out
     save subs, make hash
     walk ctx/subs/keys()
       take key
@@ -2030,14 +2380,20 @@ task unroll-walk
         bind enums, ctx/enums
         bind subs, subs
         bind bound-nodes, ctx/bound-nodes
+        bind bound-node-counts, ctx/bound-node-counts
         bind shadowed, ctx/shadowed
         bind beams, ctx/beams
         bind problems, ctx/problems
         bind expanding, ctx/expanding
         bind outer, ctx/outer
+        bind budget, ctx/budget
+        bind depth, add(ctx/depth, 1)
     walk expand-body(body-nodes, inner-ctx)
       take one
       push(out, one)
+    fork test, ctx/budget/exceeded
+      hold
+        back make some, out
   back make some, out
 
 # a group rebuilt around new nodes, keeping its `optional` and the comments it
@@ -2087,17 +2443,23 @@ task expand-body
 
   walk nodes
     take one
+    fork test, not(charge-template-nodes(ctx/budget, 1, span-of-whole(one), ctx/problems))
+      hold
+        back out
     sift one
       case group
         # a standalone `{param}` interpolation: a bound rich node or numeric param
         # substitutes directly; an unbound one becomes a runtime `read param`; a
         # bound non-numeric bare name falls through to ordinary name substitution
-        sift transform-interp(one, active/subs, active/bound-nodes)
+        sift transform-interp(one, active/subs, active/bound-nodes, active/bound-node-counts, active/budget, span-of-whole(one), active/problems)
           case some
             link made
             push(out, made)
             turn next
           case none
+            fork test, active/budget/exceeded
+              hold
+                back out
             save nothing, 0
         save after, rest-of(one)
         # a standalone bare identifier group (`error-expr` in `trim(error-expr)`,
@@ -2120,8 +2482,12 @@ task expand-body
                       hold
                         fork test, is-empty-parens(tail-follows)
                           hold
+                            save substituted, active/subs/get(word)
+                            fork test, not(charge-template-nodes(active/budget, add(1, divide(char-count(substituted), 64)), span-of-whole(one), active/problems))
+                              hold
+                                back out
                             save call-nodes, make list
-                            push(call-nodes, name-node-with-follows(active/subs/get(word), tail-follows))
+                            push(call-nodes, name-node-with-follows(substituted, tail-follows))
                             push(out, regroup(one, call-nodes))
                             turn next
                         fork test, active/bound-nodes/has(word)
@@ -2129,6 +2495,11 @@ task expand-body
                             save held, active/bound-nodes/get(word)
                             fork test, is-rich-bound-node(held)
                               hold
+                                save cost
+                                  bound-node-cost(active/bound-node-counts, word, held, add(active/budget/maximum-nodes, 1))
+                                fork test, not(charge-template-nodes(active/budget, cost, span-of-whole(one), active/problems))
+                                  hold
+                                    back out
                                 push(out, held)
                                 turn next
                         save bound, active/subs/get(word)
@@ -2136,6 +2507,9 @@ task expand-body
                           hold
                             push(out, integer-node(number-of(bound)))
                             turn next
+                        fork test, not(charge-template-nodes(active/budget, add(1, divide(char-count(bound), 64)), span-of-whole(one), active/problems))
+                          hold
+                            back out
                         save rep-nodes, make list
                         push(rep-nodes, name-node-with-follows(bound, tail-follows))
                         push(out, regroup(one, rep-nodes))
@@ -2249,6 +2623,11 @@ task expand-body
                         save held, active/bound-nodes/get(word)
                         fork test, is-rich-bound-node(held)
                           hold
+                            save cost
+                              bound-node-cost(active/bound-node-counts, word, held, add(active/budget/maximum-nodes, 1))
+                            fork test, not(charge-template-nodes(active/budget, cost, span-of-whole(one), active/problems))
+                              hold
+                                back out
                             push(out, held)
                             turn next
                     save bound, active/subs/get(word)
@@ -2262,10 +2641,19 @@ task expand-body
         # at the fuse site fills
         fork test, or(head-is(one, 'site'), head-is(one, 'slot'))
           hold
+            save site-span, span-of-whole(one)
+            fork test, not(charge-template-depth(active/depth, active/budget, site-span, active/problems))
+              hold
+                back out
+            fork test, not(charge-template-expansion(active/budget, site-span, active/problems))
+              hold
+                back out
             save beamed, make list
+            save expanding-site, ''
             sift group-word(first-of(after))
               case some
                 link slot-name
+                save expanding-site, slot-name
                 fork test, is-unequal(slot-name, '')
                   hold
                     fork test, active/beams/has(slot-name)
@@ -2276,9 +2664,17 @@ task expand-body
                         # which was silent until 2026-10-22.
                         # A warning, at the fuse (the body's lines carry its span)
                         push active/problems
-                          problem-of('empty-site', 'the fuse gives `site {slot-name}` no `beam {slot-name}`, so it expands to nothing', span-of-whole(one))
+                          problem-of('empty-site', 'the fuse gives `site {slot-name}` no `beam {slot-name}`, so it expands to nothing', site-span)
               case none
                 save nothing, 0
+            # shadow the expanding site name in `beam-ctx` so beamed content cannot
+            # recursively self-beam its own `site <name>` into an infinite loop
+            save next-beams, make hash
+            walk active/beams/keys()
+              take beam-key
+              fork test, is-unequal(beam-key, expanding-site)
+                hold
+                  save next-beams/{beam-key}, active/beams/get(beam-key)
             # the beamed content is the caller's code: a fuse in it is expanded as
             # the caller's, not the template's
             save beam-ctx
@@ -2287,11 +2683,14 @@ task expand-body
                 bind enums, active/enums
                 bind subs, active/subs
                 bind bound-nodes, active/bound-nodes
+                bind bound-node-counts, active/bound-node-counts
                 bind shadowed, active/shadowed
-                bind beams, active/beams
+                bind beams, next-beams
                 bind problems, active/problems
                 bind expanding, active/outer
                 bind outer, active/outer
+                bind budget, active/budget
+                bind depth, add(active/depth, 1)
             walk expand-body(beamed, beam-ctx)
               take made
               push(out, made)
@@ -2328,9 +2727,12 @@ task expand-body
                 save head-word, name-text(head-node)
                 fork test, is-declaration-head(head-word)
                   hold
-                    push(rebuilt, substitute-name-mode(head-node, active/subs, false, active/shadowed))
+                    push(rebuilt, substitute-name-mode(head-node, active/subs, false, active/shadowed, active/budget, span-of-whole(head-node), active/problems))
                   miss
-                    push(rebuilt, substitute-name-mode(head-node, active/subs, true, active/shadowed))
+                    push(rebuilt, substitute-name-mode(head-node, active/subs, true, active/shadowed, active/budget, span-of-whole(head-node), active/problems))
+                fork test, active/budget/exceeded
+                  hold
+                    back out
               miss
                 walk expand-body(make(list, head-node), active)
                   take expanded-head
@@ -2353,6 +2755,11 @@ task expand-body
                     save held, active/bound-nodes/get(word)
                     fork test, is-rich-bound-node(held)
                       hold
+                        save cost
+                          bound-node-cost(active/bound-node-counts, word, held, add(active/budget/maximum-nodes, 1))
+                        fork test, not(charge-template-nodes(active/budget, cost, span-of-whole(one), active/problems))
+                          hold
+                            back out
                         push(out, held)
                         turn next
                 save bound, active/subs/get(word)
@@ -2360,9 +2767,15 @@ task expand-body
                   hold
                     push(out, integer-node(number-of(bound)))
                     turn next
-        push(out, substitute-name-mode(one, active/subs, true, active/shadowed))
+        push(out, substitute-name-mode(one, active/subs, true, active/shadowed, active/budget, span-of-whole(one), active/problems))
+        fork test, active/budget/exceeded
+          hold
+            back out
       case text
-        push(out, substitute-text(one, active/subs))
+        push(out, substitute-text(one, active/subs, active/budget, span-of-whole(one), active/problems))
+        fork test, active/budget/exceeded
+          hold
+            back out
       miss push(out, one)
   back out
 
@@ -2381,16 +2794,22 @@ task expand-top
 
   save out, make list
 
+  fork test, not(charge-template-nodes(ctx/budget, 1, span-of-whole(value), ctx/problems))
+    hold
+      back out
   sift value
     case group
       # a standalone `{x}` in ordinary (non-template) code is a runtime variable
       # read from the surrounding scope
-      sift transform-interp(value, ctx/subs, ctx/bound-nodes)
+      sift transform-interp(value, ctx/subs, ctx/bound-nodes, ctx/bound-node-counts, ctx/budget, span-of-whole(value), ctx/problems)
         case some
           link made
           push(out, made)
           back out
         case none
+          fork test, ctx/budget/exceeded
+            hold
+              back out
           save nothing, 0
       fork test, is-template-use(value)
         hold
@@ -2419,6 +2838,9 @@ task expand-top
       save expanded, make list
       walk nodes
         take child
+        fork test, ctx/budget/exceeded
+          hold
+            back out
         walk expand-top(child, ctx, false)
           take made
           push(expanded, made)
@@ -2426,12 +2848,9 @@ task expand-top
       back out
     miss push(out, value), back out
 
-# expand all templates in a parse tree. `external-templates` / `external-enums`
-# carry definitions from other loaded
-# modules, so a `fuse` (or a meta-loop) can use a template or enumeration an
-# imported module defines. `problems`
-# collects every fuse that does not fit its template
-task expand-templates
+# expand all templates in a parse tree under explicit global node and expansion
+# caps, aborting immediately if a DAG template bomb exceeds either budget.
+task expand-templates-bounded
   take tree, like root-node
   take external-templates
     like hash
@@ -2442,6 +2861,8 @@ task expand-templates
       like text
       like list, like text
   take problems, like list, like template-problem
+  take maximum-nodes, like number
+  take maximum-expansions, like number
 
   like root-node
 
@@ -2465,17 +2886,27 @@ task expand-templates
   walk found/keys()
     take key
     save enums/{key}, found/get(key)
+  save budget
+    make template-budget
+      bind expanded-nodes, 0
+      bind maximum-nodes, maximum-nodes
+      bind expansion-count, 0
+      bind maximum-expansions, maximum-expansions
+      bind exceeded, false
   save ctx
     make template-context
       bind templates, templates
       bind enums, enums
       bind subs, make hash
       bind bound-nodes, make hash
+      bind bound-node-counts, make hash
       bind shadowed, make list
       bind beams, make hash
       bind problems, problems
       bind expanding, make list
       bind outer, make list
+      bind budget, budget
+      bind depth, 0
   save nodes, make list
 
   sift tree
@@ -2483,6 +2914,9 @@ task expand-templates
       link top-nodes
       walk top-nodes
         take group
+        fork test, budget/exceeded
+          hold
+            back make root, bind nodes, nodes
         fork test, is-group(group)
           hold
             walk expand-top(group, ctx, true)
@@ -2491,3 +2925,31 @@ task expand-templates
                 hold
                   push(nodes, expanded)
   back make root, bind nodes, nodes
+
+# expand all templates in a parse tree. `external-templates` / `external-enums`
+# carry definitions from other loaded
+# modules, so a `fuse` (or a meta-loop) can use a template or enumeration an
+# imported module defines. `problems`
+# collects every fuse that does not fit its template
+task expand-templates
+  take tree, like root-node
+  take external-templates
+    like hash
+      like text
+      like tree-template
+  take external-enums
+    like hash
+      like text
+      like list, like text
+  take problems, like list, like template-problem
+
+  like root-node
+
+  back
+    call expand-templates-bounded
+      bind tree, tree
+      bind external-templates, external-templates
+      bind external-enums, external-enums
+      bind problems, problems
+      bind maximum-nodes, default-maximum-template-nodes()
+      bind maximum-expansions, default-maximum-template-expansions()

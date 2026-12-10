@@ -31,6 +31,10 @@ load @term/base/list
 load @term/base/maybe
   find maybe
 
+load @term/base/text
+  find char-at
+  find char-count
+
 load ../parser/diagnostic
   find span
 
@@ -38,6 +42,7 @@ load ../compile/node
   find binary-op
   find expression
   find expression-span
+  find expression-type
   find type
 
 load ./egraph
@@ -56,6 +61,49 @@ task is-safe
   back
     and(is-maximum(value, safe-limit), is-minimum(value, subtract(0, safe-limit)))
 
+task is-all-digits
+  take value, like text
+
+  like boolean
+
+  mark private
+
+  save length, char-count(value)
+  fork test, is-equal(length, 0)
+    hold
+      back false
+  save position, 0
+  walk test
+    hook test, is-below(position, length)
+    hook hold
+      save digit, char-at(value, position)
+      fork test
+        not
+          or or(or(is-equal(digit, '0'), is-equal(digit, '1')), or(is-equal(digit, '2'), is-equal(digit, '3')))
+            or or(or(is-equal(digit, '4'), is-equal(digit, '5')), or(is-equal(digit, '6'), is-equal(digit, '7')))
+              or(is-equal(digit, '8'), is-equal(digit, '9'))
+        hold
+          back false
+      save position, add(position, 1)
+  back true
+
+task is-plain-record-target
+  take target, like expression
+
+  like boolean
+
+  mark private
+
+  sift expression-type(target)
+    case some
+      link target-type
+      sift target-type
+        case named
+          back true
+        miss back false
+    case none
+      back false
+
 task is-arith
   take op, like binary-op
 
@@ -72,13 +120,10 @@ task is-arith
       back true
     miss back false
 
-# A canonical structural key for a pure access path: a variable or a member chain
-# over one (`p.x`, `a.b.c`). Equal
-# keys mean the two expressions read the same place, so they share an e-class --
-# this is what lets `p.x - p.x` cancel.
-# `<>` for anything containing a call or other effectful / non-path node, so such a
-# value is never used as a leaf
-# (never reordered or cancelled).
+# A canonical structural key for a pure access path: a variable or a non-indexed
+# record field chain over one (`p.x`, `a.b.c`). Equal keys mean the two expressions
+# read the same trap-free place, so they share an e-class -- this is what lets
+# `p.x - p.x` cancel. Empty text for anything indexed, dynamic, or effectful.
 task path-key
   take node, like expression
 
@@ -90,6 +135,22 @@ task path-key
     case variable
       back 'v:{name}'
     case member
+      save has-index, false
+      sift index
+        case some
+          link at
+          save has-index, true
+        case none
+          save has-index, false
+      fork test, has-index
+        hold
+          back ''
+      fork test, or(is-equal(name, ''), is-all-digits(name))
+        hold
+          back ''
+      fork test, not(is-plain-record-target(target))
+        hold
+          back ''
       save target-key, path-key(target)
       fork test, is-equal(target-key, '')
         hold
@@ -97,15 +158,51 @@ task path-key
       back '{target-key}.{name}#{nick}'
     miss back ''
 
+task is-pure-integer-leaf
+  take node, like expression
+  take expected-width, like text
+
+  like boolean
+
+  mark private
+
+  sift node
+    case integer
+      fork test, or(is-unequal(digits, ''), not(is-safe(value)))
+        hold
+          back false
+      back matches-integer-width-if-typed(node, expected-width)
+    case variable
+      back is-number-typed-with-width(node, expected-width)
+    case member
+      fork test, is-equal(path-key(node), '')
+        hold
+          back false
+      back is-number-typed-with-width(node, expected-width)
+    miss back false
+
+task is-zero-literal
+  take node, like expression
+
+  like boolean
+
+  mark private
+
+  sift node
+    case integer
+      back and(is-equal(digits, ''), is-equal(value, 0))
+    miss back false
+
 # an expression as the e-graph's, recording each leaf's original node so it can be
-# restored with its span, binding
-# and type intact. None the moment the subtree leaves the sound integer fragment.
+# restored with its span, binding and type intact. None the moment the subtree leaves
+# the sound, overflow-preserving integer fragment.
 task to-expr
   take node, like expression
   take leaves
     like hash
       like text
       like expression
+  take expected-width, like text
 
   like maybe, like expr
 
@@ -118,17 +215,49 @@ task to-expr
       fork test, or(is-unequal(digits, ''), not(is-safe(value)))
         hold
           back make none
+      fork test, not(matches-integer-width-if-typed(node, expected-width))
+        hold
+          back make none
       save made, make expr/int, bind value, value
       back make some, made
     case binary
       fork test, not(is-arith(op))
         hold
           back make none
-      save left-out, to-expr(left, leaves)
+      fork test, not(is-number-typed-with-width(node, expected-width))
+        hold
+          back make none
+      # Prevent e-graph cancellation (`x - x -> 0`, `x * 0 -> 0`) from erasing
+      # overflow traps in compound subexpressions (`(a + b) - (a + b)`, `(a + b) * 0`).
+      save allowed, true
+      sift op
+        case minus
+          fork test
+            not
+              or is-zero-literal(right)
+                and(is-pure-integer-leaf(left, expected-width), is-pure-integer-leaf(right, expected-width))
+            hold
+              save allowed, false
+        case times
+          fork test
+            and is-zero-literal(right)
+              not(is-pure-integer-leaf(left, expected-width))
+            hold
+              save allowed, false
+          fork test
+            and is-zero-literal(left)
+              not(is-pure-integer-leaf(right, expected-width))
+            hold
+              save allowed, false
+        miss save allowed, true
+      fork test, not(allowed)
+        hold
+          back make none
+      save left-out, to-expr(left, leaves, expected-width)
       sift left-out
         case some
           link left-expr
-          save right-out, to-expr(right, leaves)
+          save right-out, to-expr(right, leaves, expected-width)
           sift right-out
             case some
               link right-expr
@@ -138,19 +267,17 @@ task to-expr
                   bind left, left-expr
                   bind right, right-expr
               back make some, made
-            miss back make none
-        miss back make none
-    # a pure, integer-typed leaf: a variable or a member chain over one. The
-    # integer-type guard keeps it sound --
-    # float arithmetic is non-associative ((f + 0.1) + 0.2 != f + 0.3) and `f - f`
-    # is NaN when f is Inf/NaN, so
-    # reassociating or cancelling a non-integer leaf is wrong. Bail on float,
-    # unknown, dynamic, or a missing type. A
-    # call or other effectful node has no path key, so it is never admitted.
+            case none
+              back make none
+        case none
+          back make none
+    # a pure, integer-typed leaf: a variable or a non-indexed record field chain
+    # over one. The integer-type guard keeps it sound -- float arithmetic is
+    # non-associative and `f - f` is NaN when f is Inf/NaN.
     case variable
-      back leaf(node, leaves)
+      back leaf(node, leaves, expected-width)
     case member
-      back leaf(node, leaves)
+      back leaf(node, leaves, expected-width)
     miss back make none
 
 task leaf
@@ -159,12 +286,13 @@ task leaf
     like hash
       like text
       like expression
+  take expected-width, like text
 
   like maybe, like expr
 
   mark private
 
-  fork test, not(is-number-typed(node))
+  fork test, not(is-number-typed-with-width(node, expected-width))
     hold
       back make none
   save key, path-key(node)
@@ -178,34 +306,152 @@ task leaf
   save made, make expr/var, bind name, key
   back make some, made
 
-task is-number-typed
+task is-number-typed-with-width
   take node, like expression
+  take expected-width, like text
 
   like boolean
 
   mark private
 
-  save known, expression-type-of(node)
+  save known, expression-type(node)
 
   sift known
     case some
       link given
-      back is-equal(given/kind, 'number')
-    miss back false
+      sift given
+        case number
+          link width
+          back is-equal(width, expected-width)
+        miss back false
+    case none
+      back false
 
-task expression-type-of
+task matches-integer-width-if-typed
   take node, like expression
+  take expected-width, like text
 
-  like maybe, like type
+  like boolean
 
   mark private
 
-  sift node
-    case variable
-      back type
-    case member
-      back type
-    miss back make none
+  save known, expression-type(node)
+
+  sift known
+    case some
+      link given
+      sift given
+        case number
+          link width
+          back is-equal(width, expected-width)
+        miss back false
+    case none
+      back true
+
+# Reject reassociation across opposite-sign additive constants (e.g. `(x + MAX) + (-1)`)
+# or non-positive multiplicative constants (e.g. `(x * -1) * -1` or `(x + y) * (1 - 1)`)
+# where e-graph folding could eliminate an intermediate checked-arithmetic overflow trap.
+task has-only-monotonic-constants
+  take given, like expr
+
+  like boolean
+
+  mark private
+
+  sift given
+    case op
+      fork test, is-equal(op, '+')
+        hold
+          save has-positive, false
+          save has-negative, false
+          save constants, collect-chain-constants(given, '+')
+          walk constants
+            take one
+            fork test, is-above(one, 0)
+              hold
+                save has-positive, true
+            fork test, is-below(one, 0)
+              hold
+                save has-negative, true
+          fork test, and(has-positive, has-negative)
+            hold
+              back false
+      fork test, is-equal(op, '*')
+        hold
+          save constants, collect-chain-constants(given, '*')
+          fork test, is-above(constants/length, 1)
+            hold
+              walk constants
+                take one
+                fork test, is-maximum(one, 0)
+                  hold
+                    back false
+      back and(has-only-monotonic-constants(left), has-only-monotonic-constants(right))
+    miss back true
+
+task collect-chain-constants
+  take given, like expr
+  take chain-op, like text
+
+  like list, like number
+
+  mark private
+
+  save out, make list
+  sift given
+    case int
+      push(out, value)
+    case op
+      fork test, is-equal(op, chain-op)
+        hold
+          walk collect-chain-constants(left, chain-op)
+            take one
+            push(out, one)
+          walk collect-chain-constants(right, chain-op)
+            take one
+            push(out, one)
+    case var
+      back out
+  back out
+
+task is-expr-op
+  take given, like expr
+
+  like boolean
+
+  mark private
+
+  sift given
+    case op
+      back true
+    miss back false
+
+task contains-compound-op
+  take given, like expr
+
+  like boolean
+
+  mark private
+
+  sift given
+    case op
+      back or(is-expr-op(left), is-expr-op(right))
+    miss back false
+
+task count-expr-vars
+  take given, like expr
+
+  like number
+
+  mark private
+
+  sift given
+    case var
+      back 1
+    case op
+      back add(count-expr-vars(left), count-expr-vars(right))
+    case int
+      back 0
 
 task to-op-text
   take op, like binary-op
@@ -236,10 +482,9 @@ task from-op-text
       back make minus
   back make times
 
-# an expression rebuilt from the optimized one, or none if a folded constant left
-# the safe-integer range, so a
-# rounded literal is never emitted. Every op produced is one of `+` / `-` / `*`, the
-# only ones fed in
+# an expression rebuilt from the optimized one, preserving type metadata on every
+# rebuilt literal and binary node, or none if a folded constant left the safe-integer
+# range so a rounded literal is never emitted.
 task from-expr
   take given, like expr
   take leaves
@@ -247,6 +492,7 @@ task from-expr
       like text
       like expression
   take at, like span
+  take result-type, like maybe, like type
 
   like maybe, like expression
 
@@ -261,24 +507,22 @@ task from-expr
         make expression/integer
           bind value, value
           bind span, at
+          bind type, result-type
       back make some, made
     case var
       # reuse the exact original node recorded when the leaf was admitted (keeps its
       # binding / type / nick / span).
-      # The leaf is pure, so sharing the node is safe. If it is somehow absent, the
-      # rewrite bails rather than
-      # fabricating a wrong node.
       fork test, leaves/has(name)
         hold
           save found, leaves/get(name)
           back make some, found
       back make none
     case op
-      save left-out, from-expr(left, leaves, at)
+      save left-out, from-expr(left, leaves, at, result-type)
       sift left-out
         case some
           link left-node
-          save right-out, from-expr(right, leaves, at)
+          save right-out, from-expr(right, leaves, at, result-type)
           sift right-out
             case some
               link right-node
@@ -288,9 +532,12 @@ task from-expr
                   bind left, left-node
                   bind right, right-node
                   bind span, at
+                  bind type, result-type
               back make some, made
-            miss back make none
-        miss back make none
+            case none
+              back make none
+        case none
+          back make none
 
 # node count, to make sure the e-graph form genuinely shrinks the expression before
 # it is taken
@@ -307,8 +554,7 @@ task node-count
     miss back 1
 
 # optimize an arithmetic expression via the e-graph, or answer it unchanged when it
-# is outside the sound fragment or
-# the e-graph finds nothing smaller
+# is outside the sound, overflow-safe integer fragment or the e-graph finds nothing smaller
 task egraph-arith
   take node, like expression
 
@@ -320,13 +566,41 @@ task egraph-arith
         hold
           back node
     miss back node
+  save result-type, expression-type(node)
+  save expected-width, ''
+  sift result-type
+    case some
+      link known
+      sift known
+        case number
+          link width
+          save expected-width, width
+        miss back node
+    case none
+      back node
+  # Fixed-width integers (u8/i32/etc.) have narrow overflow bounds that safe-integer
+  # constant folding cannot validate without width-specific range checks.
+  fork test, is-unequal(expected-width, '')
+    hold
+      back node
   save leaves, make hash
-  save admitted, to-expr(node, leaves)
+  save admitted, to-expr(node, leaves, expected-width)
 
   sift admitted
     case some
       link given
-      save rebuilt, from-expr(optimize(given), leaves, expression-span(node))
+      fork test, not(has-only-monotonic-constants(given))
+        hold
+          back node
+      save optimized, optimize(given)
+      # If an expression with compound operations lost variable occurrences (e.g. via
+      # cancellation of a compound subtree), reject to avoid suppressing overflow traps.
+      fork test
+        and contains-compound-op(given)
+          is-below(count-expr-vars(optimized), count-expr-vars(given))
+        hold
+          back node
+      save rebuilt, from-expr(optimized, leaves, expression-span(node), result-type)
       sift rebuilt
         case some
           link smaller
@@ -334,5 +608,7 @@ task egraph-arith
             hold
               back smaller
           back node
-        miss back node
-    miss back node
+        case none
+          back node
+    case none
+      back node

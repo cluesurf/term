@@ -920,6 +920,40 @@ task runs-async
         back true
   back false
 
+# whether a Rust function body opens a nested function, closure, or async block
+# whose inner `term_open_`/`term_box_`/`return Err(term_fail(...))` sites cannot
+# borrow the outer function's local spare slot
+task has-inner-scope
+  take source, like text
+
+  like boolean
+
+  mark private
+
+  save open, index-of(source, '\{\n', 0)
+
+  fork test, is-below(open, 0)
+    hold
+      back true
+  save inner, substring(source, add(open, 2), source/length)
+
+  fork test, has-bounded(inner, 'fn', true)
+    hold
+      back true
+  fork test
+    or
+      or(contains-text(inner, 'move |'), contains-text(inner, '(|'))
+      or(contains-text(inner, ', |'), contains-text(inner, '= |'))
+    hold
+      back true
+  fork test
+    or
+      or(contains-text(inner, 'return |'), contains-text(inner, 'async \{'))
+      contains-text(inner, 'async move \{')
+    hold
+      back true
+  back false
+
 # The module: the `use` lines, the runtime in front, the statements with their
 # spares and their modules marked, the
 # box pools, and the walkers and wake chain after
@@ -957,43 +991,47 @@ task rust-module
     take index
     save out, text
     save spares, make list
-    walk local-forms
-      take form
-      save name, snake(form)
-      fork test, and(not(starts-with(out, 'fn ')), not(starts-with(out, 'pub fn ')))
-        hold
-          turn next
-      fork test
-        or not(contains-text(out, 'term_open_{name}('))
-          not(contains-text(out, 'term_box_{name}('))
-        hold
-          turn next
-      save spare, '__spare_{name}'
-      save out
-        add-argument out
-          'term_open_{name}'
-          'term_open_local_{name}'
-          '&mut {spare}'
-      save out
-        add-argument out, 'term_box_{name}', 'term_box_local_{name}', '&mut {spare}'
-      save open, index-of(out, '\{\n', 0)
-      save kept, pascal(form)
-      sift reused-payload(input/payloads, form)
-        case some
-          link payload
-          save kept, 'std::mem::MaybeUninit<{payload}\>'
-        case none
-          save nothing, 0
-      save cut, add(open, 2)
-      save out
-        '{substring(out, 0, cut)}    let mut {spare}: Option<Box<{kept}\>\> = None;\n{substring(out, cut, out/length)}'
-      fork test, not(has-text(local-used, form))
-        hold
-          push(local-used, form)
-      push(spares, spare)
-    fork test
-      and is-above(spares/length, 0)
-        and(and(not(contains-text(out, 'move |')), not(contains-text(out, '(|| '))), not(contains-text(out, 'async \{')))
+    save can-rewrite
+      and
+        or(starts-with(out, 'fn '), starts-with(out, 'pub fn '))
+        not(has-inner-scope(out))
+    fork test, can-rewrite
+      hold
+        walk local-forms
+          take form
+          save name, snake(form)
+          fork test
+            or not(contains-text(out, 'term_open_{name}('))
+              not(contains-text(out, 'term_box_{name}('))
+            hold
+              turn next
+          save open, index-of(out, '\{\n', 0)
+          fork test, is-below(open, 0)
+            hold
+              turn next
+          save spare, '__spare_{name}'
+          save out
+            add-argument out
+              'term_open_{name}'
+              'term_open_local_{name}'
+              '&mut {spare}'
+          save out
+            add-argument out, 'term_box_{name}', 'term_box_local_{name}', '&mut {spare}'
+          save kept, pascal(form)
+          sift reused-payload(input/payloads, form)
+            case some
+              link payload
+              save kept, 'std::mem::MaybeUninit<{payload}\>'
+            case none
+              save nothing, 0
+          save cut, add(open, 2)
+          save out
+            '{substring(out, 0, cut)}    let mut {spare}: Option<Box<{kept}\>\> = None;\n{substring(out, cut, out/length)}'
+          fork test, not(has-text(local-used, form))
+            hold
+              push(local-used, form)
+          push(spares, spare)
+    fork test, is-above(spares/length, 0)
       hold
         save held, get(spares, 0)
         fork test, is-above(spares/length, 1)
@@ -1089,6 +1127,9 @@ task rust-module
     or any-prefix-bounded(scanned, 'term_cursor')
       any-bounded(scanned, 'term_width')
   save needs-any-text, any-bounded(scanned, 'term_any_text')
+  save needs-int-float
+    or any-bounded(scanned, 'term_eq_int_float')
+      any-bounded(scanned, 'term_cmp_int_float')
   save needs-number, or(any-bounded(scanned, 'term_number'), needs-any-text)
   save needs-carrier, uses-carrier(scanned, program)
 
@@ -1101,7 +1142,7 @@ task rust-module
   save has-core-runtime
     or
       or(or(needs-map, needs-hash), or(needs-shared, needs-cursor))
-      or(or(needs-number, needs-any-text), or(needs-key, or(needs-carrier, input/boxed-futures)))
+      or(or(or(needs-number, needs-any-text), needs-int-float), or(needs-key, or(needs-carrier, input/boxed-futures)))
   save ordered, make list
   walk input/uses
     take line
@@ -1127,6 +1168,9 @@ task rust-module
   fork test, needs-any-text
     hold
       push(ordered, term-any-text-text())
+  fork test, needs-int-float
+    hold
+      push(ordered, term-int-float-text())
   fork test, needs-key
     hold
       push(ordered, term-key-text())
@@ -1203,7 +1247,8 @@ task budget-text
           }
       }
 
-# the Term `hash` on this backend: an insertion-ordered map and its inline FxHasher
+# the Term `hash` on this backend: an insertion-ordered map backed by SipHash `RandomState`
+# for Hash-DoS resistance, plus a process-seeded `FxHasher` for compatibility
 task term-map-text
   like text
 
@@ -1211,13 +1256,34 @@ task term-map-text
 
   back
     role rust
-      // a compact zero-dependency non-cryptographic hasher for `TermMap`, avoiding `RandomState` per-map entropy overhead
+      // Per-process randomized seed derived from OS entropy via RandomState
       #[allow(dead_code)]
-      #[derive(Default, Clone, Copy)]
+      fn __term_hash_seed() -> u64 {
+          static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+          *SEED.get_or_init(|| {
+              let state = std::collections::hash_map::RandomState::new();
+              let mut h = std::hash::BuildHasher::build_hasher(&state);
+              std::hash::Hasher::write_u64(&mut h, 0x9e3779b97f4a7c15);
+              std::hash::Hasher::finish(&h) | 1
+          })
+      }
+      #[allow(dead_code)]
+      fn __term_map_key_state() -> &'static std::collections::hash_map::RandomState {
+          static STATE: std::sync::OnceLock<std::collections::hash_map::RandomState> = std::sync::OnceLock::new();
+          STATE.get_or_init(std::collections::hash_map::RandomState::new)
+      }
+      #[allow(dead_code)]
+      #[derive(Clone, Copy)]
       pub struct FxHasher { hash: u64 }
+      impl Default for FxHasher {
+          #[inline]
+          fn default() -> Self { FxHasher { hash: __term_hash_seed() } }
+      }
       #[allow(dead_code)]
       impl FxHasher {
           const K: u64 = 0x517cc1b727220a95;
+          #[inline]
+          pub fn with_seed(seed: u64) -> Self { FxHasher { hash: seed } }
           #[inline]
           fn add(&mut self, word: u64) { self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K); }
       }
@@ -1245,7 +1311,7 @@ task term-map-text
       // Insertion-ordered hash map implementing Term `hash` semantics
       #[allow(dead_code)]
       #[derive(Clone)]
-      pub struct TermMap<K, V> { table: Vec<u32>, entry: Vec<Option<(u64, K, V)>>, live: usize, tombs: usize, dead: usize, state: std::hash::BuildHasherDefault<FxHasher> }
+      pub struct TermMap<K, V> { table: Vec<u32>, entry: Vec<Option<(u64, K, V)>>, live: usize, tombs: usize, dead: usize, state: std::collections::hash_map::RandomState }
       #[allow(dead_code)]
       impl<K: TermHash + Clone, V> TermMap<K, V> {
           // each key is held once, in its entry: the table holds entry indexes (EMPTY, or TOMB where one was removed), probed
@@ -1253,7 +1319,7 @@ task term-map-text
           // what a walk visits
           const EMPTY: u32 = u32::MAX;
           const TOMB: u32 = u32::MAX - 1;
-          pub fn new() -> Self { TermMap { table: Vec::new(), entry: Vec::new(), live: 0, tombs: 0, dead: 0, state: std::hash::BuildHasherDefault::default() } }
+          pub fn new() -> Self { TermMap { table: Vec::new(), entry: Vec::new(), live: 0, tombs: 0, dead: 0, state: std::collections::hash_map::RandomState::new() } }
           pub fn len(&self) -> usize { self.live }
           pub fn is_empty(&self) -> bool { self.live == 0 }
           // a key hashed and compared AS A KEY (TermHash), never by value equality: a NaN key is one key and `-0.0` is
@@ -1385,8 +1451,14 @@ task term-map-text
       // a map as a key: by its entries in any order, so the hash is the sum of each entry's own hash
       impl<K: TermHash + Clone, V: TermHash> TermHash for TermMap<K, V> {
           fn term_hash<H: std::hash::Hasher>(&self, h: &mut H) {
+              let key_state = __term_map_key_state();
               let mut sum: u64 = 0;
-              for (k, v) in self.iter() { let mut one = FxHasher::default(); k.term_hash(&mut one); v.term_hash(&mut one); sum = sum.wrapping_add(std::hash::Hasher::finish(&one)); }
+              for (k, v) in self.iter() {
+                  let mut one = std::hash::BuildHasher::build_hasher(key_state);
+                  k.term_hash(&mut one);
+                  v.term_hash(&mut one);
+                  sum = sum.wrapping_add(std::hash::Hasher::finish(&one));
+              }
               std::hash::Hash::hash(&(self.len(), sum), h)
           }
           fn term_eq(&self, other: &Self) -> bool { self.len() == other.len() && self.iter().all(|(k, v)| other.get(k).is_some_and(|w| v.term_eq(w))) }
@@ -1401,10 +1473,8 @@ task term-hash-text
 
   back
     role rust
-      // A VALUE AS A MAP KEY: hashed and compared the way a JavaScript `Map` compares keys, the rule on every backend. A
-      // NaN is one key and `-0.0` is `0.0`; a record by its fields, a list by its items, a shared value by identity. Value
-      // equality (`PartialEq`, `is-equal`) stays IEEE: NaN is not equal to itself. A float key did not build on Rust, nor
-      // supporting floats, records, lists, and maps consistently as map keys
+      // A VALUE AS A MAP KEY: canonical hashing and equality across all backends.
+      // NaN is one key and `-0.0` is `0.0`; RefCell avoids re-entrant double-borrow panics.
       pub trait TermHash {
           fn term_hash<H: std::hash::Hasher>(&self, h: &mut H);
           fn term_eq(&self, other: &Self) -> bool;
@@ -1437,11 +1507,23 @@ task term-hash-text
       }
       impl<T: TermHash + ?Sized> TermHash for std::rc::Rc<T> {
           fn term_hash<H: std::hash::Hasher>(&self, h: &mut H) { (**self).term_hash(h) }
-          fn term_eq(&self, other: &Self) -> bool { (**self).term_eq(&**other) }
+          fn term_eq(&self, other: &Self) -> bool { std::rc::Rc::ptr_eq(self, other) || (**self).term_eq(&**other) }
       }
       impl<T: TermHash + ?Sized> TermHash for std::cell::RefCell<T> {
-          fn term_hash<H: std::hash::Hasher>(&self, h: &mut H) { self.borrow().term_hash(h) }
-          fn term_eq(&self, other: &Self) -> bool { self.borrow().term_eq(&*other.borrow()) }
+          fn term_hash<H: std::hash::Hasher>(&self, h: &mut H) {
+              if let Ok(guard) = self.try_borrow() {
+                  guard.term_hash(h)
+              } else {
+                  std::hash::Hash::hash(&(self as *const std::cell::RefCell<T> as *const () as usize), h)
+              }
+          }
+          fn term_eq(&self, other: &Self) -> bool {
+              if std::ptr::eq(self, other) { return true; }
+              match (self.try_borrow(), other.try_borrow()) {
+                  (Ok(a), Ok(b)) => a.term_eq(&*b),
+                  _ => false,
+              }
+          }
       }
       impl<T: TermHash + ?Sized> TermHash for std::boxed::Box<T> {
           fn term_hash<H: std::hash::Hasher>(&self, h: &mut H) { (**self).term_hash(h) }
@@ -1606,6 +1688,51 @@ task term-any-text-text
           String::new()
       }
 
+# exact numerical comparison between i64 and f64 (no precision loss past 2^53)
+task term-int-float-text
+  like text
+
+  mark private
+
+  save out
+    role rust
+      #[allow(dead_code)]
+      #[inline]
+      pub fn term_cmp_int_float(a: i64, b: f64) -> Option<std::cmp::Ordering> {
+          if b.is_nan() {
+              return None;
+          }
+          const MIN_I64_F64: f64 = -9223372036854775808.0;
+          const MAX_EXCLUSIVE_F64: f64 = 9223372036854775808.0;
+          if b < MIN_I64_F64 {
+              return Some(std::cmp::Ordering::Greater);
+          }
+          if b >= MAX_EXCLUSIVE_F64 {
+              return Some(std::cmp::Ordering::Less);
+          }
+          let truncated = b.trunc();
+          let whole = truncated as i64;
+          match a.cmp(&whole) {
+              std::cmp::Ordering::Equal => {
+                  let frac = b - truncated;
+                  if frac > 0.0 {
+                      Some(std::cmp::Ordering::Less)
+                  } else if frac < 0.0 {
+                      Some(std::cmp::Ordering::Greater)
+                  } else {
+                      Some(std::cmp::Ordering::Equal)
+                  }
+              }
+              other => Some(other),
+          }
+      }
+      #[allow(dead_code)]
+      #[inline]
+      pub fn term_eq_int_float(a: i64, b: f64) -> bool {
+          term_cmp_int_float(a, b) == Some(std::cmp::Ordering::Equal)
+      }
+  back out
+
 # the self-contained portion of the exception carrier: exported by `term_runtime`
 # so Cargo workspace builds compile it once and reuse it across incremental edits
 task carrier-core-text
@@ -1695,10 +1822,52 @@ task carrier-core-text
           eprint!("{}", text);
           std::process::exit(1)
       }
-      // kept for worker-dispatch type compatibility
+      // Send-safe detached exception carrier for worker-dispatch panic boundaries (no `!Send` Rc fields)
       #[allow(dead_code)]
-      pub struct __TermUnwind(pub TermException);
-      unsafe impl Send for __TermUnwind {}
+      #[derive(Clone)]
+      pub struct TermSendRaised {
+          pub host: String,
+          pub form: String,
+          pub note: String,
+          pub code: String,
+          pub time: i64,
+          pub flow: Vec<&'static str>,
+          pub kind: &'static str,
+      }
+      #[allow(dead_code)]
+      #[derive(Clone)]
+      pub struct __TermUnwind(pub TermSendRaised);
+      impl From<TermException> for __TermUnwind {
+          fn from(raised: TermException) -> Self {
+              let inner = *raised.0;
+              __TermUnwind(TermSendRaised {
+                  host: inner.host,
+                  form: inner.form,
+                  note: inner.note,
+                  code: inner.code,
+                  time: inner.time,
+                  flow: inner.flow,
+                  kind: inner.kind,
+              })
+          }
+      }
+      impl __TermUnwind {
+          #[allow(dead_code)]
+          pub fn into_exception(self) -> TermException {
+              let inner = self.0;
+              TermException(Box::new(TermRaised {
+                  host: inner.host,
+                  form: inner.form,
+                  note: inner.note,
+                  code: inner.code,
+                  time: inner.time,
+                  link: std::rc::Rc::new(()),
+                  base: std::rc::Rc::new(()),
+                  flow: inner.flow,
+                  kind: inner.kind,
+              }))
+          }
+      }
   push(parts, body)
   back join-texts(parts, '\n')
 
@@ -1761,6 +1930,7 @@ task rust-runtime-crate-source
   push(parts, term-cursor-text())
   push(parts, term-number-text())
   push(parts, term-any-text-text())
+  push(parts, term-int-float-text())
   push(parts, term-key-text())
   push(parts, carrier-core-text())
   push(parts, boxed-text())
@@ -1831,14 +2001,16 @@ task term-key-text
       // A map key that stores short text of up to 22 bytes inline and allocates only past that threshold.
       // It hashes, compares and prints as the `str` it holds, so a map of them means what a map of `String`s does
       #[derive(Clone)]
-      pub enum TermKey { Inline(u8, [u8; 22]), Heap(Box<str>) }
+      enum TermKeyInner { Inline(u8, [u8; 22]), Heap(Box<str>) }
+      #[derive(Clone)]
+      pub struct TermKey(TermKeyInner);
       impl TermKey {
           #[inline]
           pub fn as_str(&self) -> &str {
-              match self {
-                  // SAFETY: the bytes were copied whole from a `str`, and `len` of them are set
-                  TermKey::Inline(len, bytes) => unsafe { std::str::from_utf8_unchecked(&bytes[..*len as usize]) },
-                  TermKey::Heap(text) => text,
+              match &self.0 {
+                  // SAFETY: TermKeyInner is private and only constructed from a valid `&str` with len <= 22
+                  TermKeyInner::Inline(len, bytes) => unsafe { std::str::from_utf8_unchecked(&bytes[..*len as usize]) },
+                  TermKeyInner::Heap(text) => text,
               }
           }
       }
@@ -1848,9 +2020,9 @@ task term-key-text
               if text.len() <= 22 {
                   let mut bytes = [0u8; 22];
                   bytes[..text.len()].copy_from_slice(text.as_bytes());
-                  TermKey::Inline(text.len() as u8, bytes)
+                  TermKey(TermKeyInner::Inline(text.len() as u8, bytes))
               } else {
-                  TermKey::Heap(text.into())
+                  TermKey(TermKeyInner::Heap(text.into()))
               }
           }
       }
@@ -2120,31 +2292,34 @@ task rust-parallel-prelude
   push(lines, '    __term_read_data(bytes, &mut at, &mut texts, &mut shapes)')
   push(lines, '\}')
   push(lines, '#[allow(dead_code)]')
+  push(lines, 'static __TERM_PARALLEL_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);')
+  push(lines, '#[allow(dead_code)]')
   push(lines, '#[allow(clippy::type_complexity)]')
 
   push lines
-    'fn __term_parallel_run(key: &\'static str, width: usize, items: &[Vec<u8>], captures: &[u8], turn: fn(&[u8], i64, &[u8]) -> std::result::Result<Vec<(u32, Vec<u8>)>, (String, Vec<u8>)>) -> (Vec<Option<Vec<(u32, Vec<u8>)>>>, Option<(usize, String, Vec<u8>)>) \{'
+    'fn __term_parallel_run(key: &\'static str, width: usize, items: &[Vec<u8>], captures: &[u8], turn: fn(&[u8], i64, &[u8], u64) -> std::result::Result<Vec<(u32, Vec<u8>)>, (String, Vec<u8>)>) -> (Vec<Option<Vec<(u32, Vec<u8>)>>>, Option<(usize, String, Vec<u8>)>) \{'
   push(lines, '    let n = items.len();')
   push(lines, '    let trace = __term_parallel_trace_on();')
+  push(lines, '    let walk_generation = __TERM_PARALLEL_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);')
   push(lines, '    let next = std::sync::atomic::AtomicUsize::new(0);')
   push(lines, '    let stop = std::sync::atomic::AtomicBool::new(false);')
   push(lines, '    let stop_at = std::sync::atomic::AtomicUsize::new(usize::MAX);')
 
   push lines
     '    let answers: std::sync::Mutex<Vec<Option<std::result::Result<Vec<(u32, Vec<u8>)>, (String, Vec<u8>)>>>> = std::sync::Mutex::new(vec![None; n]);'
+  push(lines, '    let mut worker_panic: Option<Box<dyn std::any::Any + Send>> = None;')
+  push(lines, '    struct __TermParallelWorkerGuard;')
+  push(lines, '    impl Drop for __TermParallelWorkerGuard \{ fn drop(&mut self) \{ __TERM_PARALLEL_WORKER.with(|f| f.set(false)); \} \}')
   push(lines, '    std::thread::scope(|s| \{')
-  push(lines, '        let mut handles = Vec::with_capacity(width);')
-  push(lines, '        for thread_id in 1..=width \{')
+  push(lines, '        let make_worker = |thread_id: usize| \{')
   push(lines, '            let next = &next;')
   push(lines, '            let stop = &stop;')
   push(lines, '            let stop_at = &stop_at;')
   push(lines, '            let answers = &answers;')
-
-  push lines
-    '            let handle = std::thread::Builder::new().stack_size({entry-stack-bytes()}).spawn_scoped(s, move || \{'
+  push(lines, '            move || \{')
   push(lines, '                __TERM_PARALLEL_WORKER.with(|f| f.set(true));')
+  push(lines, '                let _guard = __TermParallelWorkerGuard;')
   push(lines, '                loop \{')
-
   push lines
     '                    if stop.load(std::sync::atomic::Ordering::Acquire) \{ break; \}'
   push lines
@@ -2153,25 +2328,31 @@ task rust-parallel-prelude
     '                    if i >= n || i >= stop_at.load(std::sync::atomic::Ordering::Acquire) \{ break; \}'
   push lines
     '                    if trace \{ eprintln!("parallel \{\} turn \{\} thread \{\}", key, i, thread_id); \}'
-  push(lines, '                    let out = turn(&items[i], i as i64, captures);')
+  push(lines, '                    let out = turn(&items[i], i as i64, captures, walk_generation);')
   push(lines, '                    if out.is_err() \{')
-
   push lines
     '                        stop_at.fetch_min(i, std::sync::atomic::Ordering::Release);'
   push lines
     '                        stop.store(true, std::sync::atomic::Ordering::Release);'
   push(lines, '                    \}')
-  push(lines, '                    answers.lock().unwrap()[i] = Some(out);')
+  push(lines, '                    answers.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(out);')
   push(lines, '                \}')
-  push(lines, '                __TERM_PARALLEL_WORKER.with(|f| f.set(false));')
-  push(lines, '            \}).expect("failed to spawn parallel worker");')
+  push(lines, '            \}')
+  push(lines, '        \};')
+  push(lines, '        let mut handles = Vec::with_capacity(width);')
+  push(lines, '        for thread_id in 1..=width \{')
+  push lines
+    '            let handle = std::thread::Builder::new().stack_size({entry-stack-bytes()}).spawn_scoped(s, make_worker(thread_id)).or_else(|_| std::thread::Builder::new().spawn_scoped(s, make_worker(thread_id))).expect("failed to spawn parallel worker");'
   push(lines, '            handles.push(handle);')
   push(lines, '        \}')
   push(lines, '        for handle in handles \{')
-  push(lines, '            let _ = handle.join();')
+  push(lines, '            if let Err(payload) = handle.join() \{')
+  push(lines, '                if worker_panic.is_none() \{ worker_panic = Some(payload); \}')
+  push(lines, '            \}')
   push(lines, '        \}')
   push(lines, '    \});')
-  push(lines, '    let mut locked = answers.into_inner().unwrap();')
+  push(lines, '    if let Some(payload) = worker_panic \{ std::panic::resume_unwind(payload); \}')
+  push(lines, '    let mut locked = answers.into_inner().unwrap_or_else(|e| e.into_inner());')
   push(lines, '    let mut first_err: Option<(usize, String, Vec<u8>)> = None;')
   push(lines, '    for (i, slot) in locked.iter().enumerate() \{')
 

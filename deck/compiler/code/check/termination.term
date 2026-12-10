@@ -56,6 +56,7 @@ load ../parser/diagnostic
   find severity
 
 load ../compile/node
+  find assign-op
   find binding
   find expression
   find expression-span
@@ -65,6 +66,7 @@ load ../compile/node
   find statement-span
   find type
   find binary-op
+  find refinement
 
 load ./certificate
   find linear
@@ -400,12 +402,477 @@ form positivity-findings
   link errors, like list, like diagnostic
   link warnings, like list, like diagnostic
 
+# whether an expression contains a `hold` statement (for example inside a closure)
+task expression-has-hold
+  take expr, like expression
+
+  like boolean
+
+  mark private
+
+  sift expr
+    case closure
+      link closure-params
+      link closure-body
+      back block-has-hold(closure-body)
+    case call
+      link callee
+      link args
+      fork test, expression-has-hold(callee)
+        hold
+          back true
+      walk args
+        take argument
+        fork test, expression-has-hold(argument)
+          hold
+            back true
+      back false
+    case binary
+      link op
+      link left
+      link right
+      back or(expression-has-hold(left), expression-has-hold(right))
+    case unary
+      link op
+      link operand
+      back expression-has-hold(operand)
+    case member
+      link target
+      link member-name
+      link index
+      fork test, expression-has-hold(target)
+        hold
+          back true
+      sift index
+        case some
+          link at
+          back expression-has-hold(at)
+        case none
+          back false
+    case array
+      link items
+      walk items
+        take item
+        fork test, expression-has-hold(item)
+          hold
+            back true
+      back false
+    case map
+      link entries
+      walk entries
+        take entry
+        fork test, or(expression-has-hold(entry/key), expression-has-hold(entry/value))
+          hold
+            back true
+      back false
+    case record
+      link record-name
+      link fields
+      link record-span
+      link record-type
+      link positional
+      walk fields
+        take field
+        fork test, expression-has-hold(field/value)
+          hold
+            back true
+      walk positional
+        take item
+        fork test, expression-has-hold(item)
+          hold
+            back true
+      back false
+    case conditional
+      link branches
+      link otherwise
+      walk branches
+        take branch
+        fork test, or(expression-has-hold(branch/cond), expression-has-hold(branch/value))
+          hold
+            back true
+      sift otherwise
+        case some
+          link rest
+          back expression-has-hold(rest)
+        case none
+          back false
+    case await
+      link inner
+      back expression-has-hold(inner)
+    case template
+      link parts
+      walk parts
+        take part
+        sift part
+          case value
+            link inner
+            fork test, expression-has-hold(inner)
+              hold
+                back true
+          case chunk
+            save nothing, 0
+      back false
+    miss back false
+
+# whether a statement block contains any `hold` proof obligation
+task block-has-hold
+  take body, like list, like statement
+
+  like boolean
+
+  mark private
+
+  walk body
+    take one
+    sift one
+      case hold
+        back true
+      case let
+        link let-name
+        link init
+        fork test, expression-has-hold(init)
+          hold
+            back true
+      case assign
+        link target
+        link op
+        link value
+        fork test, or(expression-has-hold(target), expression-has-hold(value))
+          hold
+            back true
+      case expression
+        link expr
+        fork test, expression-has-hold(expr)
+          hold
+            back true
+      case return
+        link value
+        sift value
+          case some
+            link returned
+            fork test, expression-has-hold(returned)
+              hold
+                back true
+          case none
+            save nothing, 0
+      case throw
+        link thrown
+        fork test, expression-has-hold(thrown)
+          hold
+            back true
+      case if
+        link branches
+        link otherwise
+        walk branches
+          take branch
+          fork test, or(expression-has-hold(branch/cond), block-has-hold(branch/body))
+            hold
+              back true
+        sift otherwise
+          case some
+            link rest
+            fork test, block-has-hold(rest)
+              hold
+                back true
+          case none
+            save nothing, 0
+      case while
+        link cond
+        link loop-body
+        fork test, or(expression-has-hold(cond), block-has-hold(loop-body))
+          hold
+            back true
+      case for-each
+        link item
+        link index
+        link iterable
+        link loop-body
+        fork test, or(expression-has-hold(iterable), block-has-hold(loop-body))
+          hold
+            back true
+      case match
+        link subject
+        link cases
+        link otherwise
+        fork test, expression-has-hold(subject)
+          hold
+            back true
+        walk cases
+          take arm
+          fork test, block-has-hold(arm/body)
+            hold
+              back true
+        sift otherwise
+          case some
+            link rest
+            fork test, block-has-hold(rest)
+              hold
+                back true
+          case none
+            save nothing, 0
+      case guard
+        link guard-body
+        link catch-opt
+        fork test, block-has-hold(guard-body)
+          hold
+            back true
+        sift catch-opt
+          case some
+            link clause
+            fork test, block-has-hold(clause/body)
+              hold
+                back true
+          case none
+            save nothing, 0
+      case function
+        link nested-name
+        link nested-params
+        link nested-body
+        fork test, block-has-hold(nested-body)
+          hold
+            back true
+      miss turn next
+  back false
+
+# shared collector for form names referenced inside proof bodies (D1 safe)
+form positivity-name-collector
+  mark shared
+  link items, like list, like text
+
+# collect form names referenced by types or record constructions in an expression
+task collect-positivity-names-in-expression
+  take expr, like expression
+  take collector, like positivity-name-collector
+
+  mark private
+
+  sift expression-type(expr)
+    case some
+      link inferred
+      positivity-names-in(inferred, collector/items)
+    case none
+      save nothing, 0
+  sift expr
+    case record
+      link record-name
+      link fields
+      link record-span
+      link record-type
+      link positional
+      add-text(collector/items, record-name)
+      walk fields
+        take field
+        collect-positivity-names-in-expression(field/value, collector)
+      walk positional
+        take item
+        collect-positivity-names-in-expression(item, collector)
+    case closure
+      link closure-params
+      link closure-body
+      link closure-result
+      walk closure-params
+        take param
+        sift param/type
+          case some
+            link param-type
+            positivity-names-in(param-type, collector/items)
+          case none
+            save nothing, 0
+      sift closure-result
+        case some
+          link result-type
+          positivity-names-in(result-type, collector/items)
+        case none
+          save nothing, 0
+      collect-positivity-names-in-block(closure-body, collector)
+    case call
+      link callee
+      link args
+      collect-positivity-names-in-expression(callee, collector)
+      walk args
+        take argument
+        collect-positivity-names-in-expression(argument, collector)
+    case binary
+      link op
+      link left
+      link right
+      collect-positivity-names-in-expression(left, collector)
+      collect-positivity-names-in-expression(right, collector)
+    case unary
+      link op
+      link operand
+      collect-positivity-names-in-expression(operand, collector)
+    case member
+      link target
+      link member-name
+      link index
+      collect-positivity-names-in-expression(target, collector)
+      sift index
+        case some
+          link at
+          collect-positivity-names-in-expression(at, collector)
+        case none
+          save nothing, 0
+    case array
+      link items
+      walk items
+        take item
+        collect-positivity-names-in-expression(item, collector)
+    case map
+      link entries
+      walk entries
+        take entry
+        collect-positivity-names-in-expression(entry/key, collector)
+        collect-positivity-names-in-expression(entry/value, collector)
+    case conditional
+      link branches
+      link otherwise
+      walk branches
+        take branch
+        collect-positivity-names-in-expression(branch/cond, collector)
+        collect-positivity-names-in-expression(branch/value, collector)
+      sift otherwise
+        case some
+          link rest
+          collect-positivity-names-in-expression(rest, collector)
+        case none
+          save nothing, 0
+    case await
+      link inner
+      collect-positivity-names-in-expression(inner, collector)
+    case template
+      link parts
+      walk parts
+        take part
+        sift part
+          case value
+            link inner
+            collect-positivity-names-in-expression(inner, collector)
+          case chunk
+            save nothing, 0
+    miss save nothing, 0
+
+task collect-positivity-names-in-block
+  take body, like list, like statement
+  take collector, like positivity-name-collector
+
+  mark private
+
+  walk body
+    take one
+    sift one
+      case hold
+        link expr
+        collect-positivity-names-in-expression(expr, collector)
+      case let
+        link let-name
+        link init
+        link mutable
+        link let-span
+        link let-type
+        sift let-type
+          case some
+            link known
+            positivity-names-in(known, collector/items)
+          case none
+            save nothing, 0
+        collect-positivity-names-in-expression(init, collector)
+      case assign
+        link target
+        link op
+        link value
+        collect-positivity-names-in-expression(target, collector)
+        collect-positivity-names-in-expression(value, collector)
+      case expression
+        link expr
+        collect-positivity-names-in-expression(expr, collector)
+      case return
+        link value
+        sift value
+          case some
+            link returned
+            collect-positivity-names-in-expression(returned, collector)
+          case none
+            save nothing, 0
+      case throw
+        link thrown
+        collect-positivity-names-in-expression(thrown, collector)
+      case if
+        link branches
+        link otherwise
+        walk branches
+          take branch
+          collect-positivity-names-in-expression(branch/cond, collector)
+          collect-positivity-names-in-block(branch/body, collector)
+        sift otherwise
+          case some
+            link rest
+            collect-positivity-names-in-block(rest, collector)
+          case none
+            save nothing, 0
+      case while
+        link cond
+        link loop-body
+        collect-positivity-names-in-expression(cond, collector)
+        collect-positivity-names-in-block(loop-body, collector)
+      case for-each
+        link item
+        link index
+        link iterable
+        link loop-body
+        collect-positivity-names-in-expression(iterable, collector)
+        collect-positivity-names-in-block(loop-body, collector)
+      case match
+        link subject
+        link cases
+        link otherwise
+        collect-positivity-names-in-expression(subject, collector)
+        walk cases
+          take arm
+          collect-positivity-names-in-block(arm/body, collector)
+        sift otherwise
+          case some
+            link rest
+            collect-positivity-names-in-block(rest, collector)
+          case none
+            save nothing, 0
+      case guard
+        link guard-body
+        link catch-opt
+        collect-positivity-names-in-block(guard-body, collector)
+        sift catch-opt
+          case some
+            link clause
+            collect-positivity-names-in-block(clause/body, collector)
+          case none
+            save nothing, 0
+      case function
+        link nested-name
+        link nested-params
+        link nested-body
+        link nested-result
+        walk nested-params
+          take param
+          sift param/type
+            case some
+              link param-type
+              positivity-names-in(param-type, collector/items)
+            case none
+              save nothing, 0
+        sift nested-result
+          case some
+            link result-type
+            positivity-names-in(result-type, collector/items)
+          case none
+            save nothing, 0
+        collect-positivity-names-in-block(nested-body, collector)
+      miss save nothing, 0
+
 # The forms the kernel elaborates (term-foundations-0047): every form named in the
-# signature of a rule, a claim, a
-# proof, or a task one of those calls or reads as a value, through any chain, and
-# every form those reach through their
-# fields. A task's name keys every definition of it, so a claim and the task proving
-# it are one entry
+# signature or body of a rule, a claim, a proof, a `hold` statement, or a task one
+# of those calls or reads as a value, through any chain, and every form those reach
+# through their fields. A task's name keys every definition of it, so a claim and
+# the task proving it are one entry
 task kernel-forms
   take program, like list, like statement
   take forms, like positivity-forms
@@ -417,14 +884,44 @@ task kernel-forms
   mark private
 
   save seeds, make list
+  save direct-collector
+    make positivity-name-collector
+      bind items, make list
   save edges, make hash
   save named-by, make hash
 
   walk program
     take one
     sift one
+      case hold
+        link hold-expr
+        collect-positivity-names-in-expression(hold-expr, direct-collector)
+        save found
+          make walked
+            bind calls, make list
+            bind values, make list
+            bind variant-fields, make hash
+            bind descends, make hash
+            bind param-forms, make hash
+            bind dynamic, false
+            bind params, make list
+        save hold-block, make list
+        push(hold-block, one)
+        save no-members, make hash
+        save no-guards, make list
+        save no-hidden, make hash
+        walk-calls(found, hold-block, no-members, no-guards, no-hidden)
+        walk found/calls
+          take call
+          add-text(seeds, call/callee)
+        walk found/values
+          take value
+          add-text(seeds, value)
       case function
-        fork test, or(is-equal(claim, true), is-equal(theorem, true))
+        save has-proof-obligation
+          or or(is-equal(claim, true), is-equal(theorem, true))
+            or(block-has-hold(body), or(is-above(have/length, 0), is-above(must/length, 0)))
+        fork test, has-proof-obligation
           hold
             add-text(seeds, name)
         save named, named-by/get-or-default(name, make list)
@@ -471,7 +968,11 @@ task kernel-forms
                 positivity-names-in(seat-type, named)
               case none
                 save nothing, 0
-        save named-by/{name}, named
+        save body-collector
+          make positivity-name-collector
+            bind items, named
+        collect-positivity-names-in-block(body, body-collector)
+        save named-by/{name}, body-collector/items
         save found
           make walked
             bind calls, make list
@@ -495,6 +996,17 @@ task kernel-forms
         save edges/{name}, callees
       miss save nothing, 0
   save out, make hash
+  walk direct-collector/items
+    take form-name
+    fork test, and(forms/types/has(form-name), not(out/has(form-name)))
+      hold
+        save out/{form-name}, true
+        save beyond, form-reach(forms, form-name)
+        walk forms/order
+          take other
+          fork test, beyond/has(other)
+            hold
+              save out/{other}, true
   save seen, make hash
   save stack, make list
 
@@ -723,7 +1235,33 @@ task shifted
       bind terms, given/terms
       bind constant, add(given/constant, c)
 
-# a linear expression over variables and integer literals, or none
+# whether an expression is floating-point (IEEE-754 floats break integer
+# well-foundedness and step-decrease guarantees via NaN, Infinity, and ULP absorption)
+task is-float-expression
+  take candidate, like expression
+
+  like boolean
+
+  mark private
+
+  sift expression-type(candidate)
+    case some
+      link known
+      sift known
+        case float
+          back true
+        case named
+          link type-name
+          back is-equal(type-name, 'float')
+        miss save nothing, 0
+    case none
+      save nothing, 0
+  sift candidate
+    case float
+      back true
+    miss back false
+
+# a linear expression over integer variables and integer literals, or none
 task linear-of
   take e, like expression
 
@@ -731,6 +1269,9 @@ task linear-of
 
   mark private
 
+  fork test, is-float-expression(e)
+    hold
+      back make none
   sift e
     case variable
       save single, one-variable(name)
@@ -1046,6 +1587,23 @@ task differs-of
         miss back make none
     miss back make none
 
+task is-integer-param-type
+  take param-type, like maybe, like type
+
+  like boolean
+
+  mark private
+
+  sift param-type
+    case some
+      link known
+      sift known
+        case number
+          back true
+        miss back false
+    case none
+      back false
+
 # `n >= 0` for each natural-number parameter: the bound its type promises, which a
 # descent on it may use
 task natural-guards
@@ -1062,26 +1620,31 @@ task natural-guards
       save at-span, span
       walk params
         take param
-        sift param/refine
-          case some
-            link refinement
-            save left
-              make variable
-                bind name, param/name
-                bind span, at-span
-            save right
-              make integer
-                bind value, 0
-                bind span, at-span
-            save bound
-              make binary
-                bind op, make at-least
-                bind left, left
-                bind right, right
-                bind span, at-span
-            push(out, bound)
-          case none
-            turn next
+        fork test, is-integer-param-type(param/type)
+          hold
+            sift param/refine
+              case some
+                link refinement
+                save natural-refinement, make refinement/natural
+                fork test, is-equal(refinement, natural-refinement)
+                  hold
+                    save left
+                      make variable
+                        bind name, param/name
+                        bind span, at-span
+                    save right
+                      make integer
+                        bind value, 0
+                        bind span, at-span
+                    save bound
+                      make binary
+                        bind op, make at-least
+                        bind left, left
+                        bind right, right
+                        bind span, at-span
+                    push(out, bound)
+              case none
+                turn next
     miss save nothing, 0
   back out
 
@@ -2336,6 +2899,12 @@ form verdicts
     like hash
       like text
       like boolean
+  # tasks that only failed termination transitively by calling a non-terminating
+  # or `mark roam` callee, mapped to that callee's name
+  link calls-non-terminating
+    like hash
+      like text
+      like text
 
 form program-calls
   mark shared
@@ -2924,6 +3493,7 @@ task termination-verdict
   save self-calls, make hash
   save grouped, make hash
   save unbounded-loop, make hash
+  save calls-non-terminating, make hash
 
   walk known/order
     take name
@@ -2933,7 +3503,7 @@ task termination-verdict
     push(own, name)
     save self, calls-to(found, own)
     save self-calls/{name}, self/length
-    save has-unbounded, function-has-unbounded-while(one, known)
+    save has-unbounded, function-has-unbounded-while(one, known, proves)
     save ending, verdict-of(known, name, one, self, has-unbounded, proves)
     save ends/{name}, ending
     fork test, not(ending)
@@ -2942,6 +3512,33 @@ task termination-verdict
         fork test, has-unbounded
           hold
             save unbounded-loop/{name}, true
+  # propagate non-termination transitively across call edges: any task reaching a
+  # `mark roam` or non-terminating callee is NOT terminating
+  save callers, make hash
+  walk known/order
+    take name
+    walk known/edges/get-or-default(name, make list)
+      take target
+      save list-of, callers/get-or-default(target, make list)
+      push(list-of, name)
+      save callers/{target}, list-of
+  save stack, make list
+  walk known/order
+    take name
+    fork test, not(ends/get(name))
+      hold
+        push(stack, name)
+  walk test
+    hook test, is-above(stack/length, 0)
+    hook hold
+      save bad-callee, stack/pop()
+      walk callers/get-or-default(bad-callee, make list)
+        take caller
+        fork test, ends/get-or-default(caller, false)
+          hold
+            save ends/{caller}, false
+            save calls-non-terminating/{caller}, bad-callee
+            push(stack, caller)
   back
     make verdicts
       bind names, known/order
@@ -2949,6 +3546,7 @@ task termination-verdict
       bind self-calls, self-calls
       bind grouped, grouped
       bind unbounded-loop, unbounded-loop
+      bind calls-non-terminating, calls-non-terminating
 
 task stub-ends
   take one, like statement
@@ -2981,6 +3579,16 @@ form loop-scope
   link fresh
     like hash
       like text
+      like boolean
+  link captured-mutated
+    like hash
+      like text
+      like boolean
+  link bounds, like list, like expression
+  link proves
+    like task
+      take assumptions, like list, like inequality
+      take goal, like inequality
       like boolean
 
 # lazily compute program purity once per program, only when a `while` loop has a
@@ -3281,9 +3889,454 @@ task fresh-local-containers
         save out/{name}, true
   back out
 
+task root-variable-name
+  take candidate, like expression
+
+  like text
+
+  mark private
+
+  sift candidate
+    case variable
+      back name
+    case member
+      back root-variable-name(target)
+    miss back ''
+
+task copy-text-flags
+  take source
+    like hash
+      like text
+      like boolean
+
+  like hash
+    like text
+    like boolean
+
+  mark private
+
+  save copy, make hash
+
+  walk source/keys()
+    take key
+    save copy/{key}, true
+  back copy
+
+task collect-declared-in-stmts
+  take stmts, like list, like statement
+  take bound-locals
+    like hash
+      like text
+      like boolean
+
+  like void
+
+  mark private
+
+  walk stmts
+    take current
+    sift current
+      case let
+        save bound-locals/{name}, true
+      case function
+        save bound-locals/{name}, true
+      case if
+        walk branches
+          take branch
+          collect-declared-in-stmts(branch/body, bound-locals)
+        sift otherwise
+          case some
+            link rest
+            collect-declared-in-stmts(rest, bound-locals)
+          case none
+            save nothing, 0
+      case while
+        collect-declared-in-stmts(body, bound-locals)
+      case for-each
+        save bound-locals/{item}, true
+        fork test, is-unequal(index, '')
+          hold
+            save bound-locals/{index}, true
+        collect-declared-in-stmts(body, bound-locals)
+      case match
+        walk cases
+          take arm
+          walk arm/binds
+            take bound-name
+            save bound-locals/{bound-name}, true
+          collect-declared-in-stmts(arm/body, bound-locals)
+        sift otherwise
+          case some
+            link rest
+            collect-declared-in-stmts(rest, bound-locals)
+          case none
+            save nothing, 0
+      case guard
+        collect-declared-in-stmts(body, bound-locals)
+        sift catch
+          case some
+            link clause
+            save bound-locals/{clause/name}, true
+            collect-declared-in-stmts(clause/body, bound-locals)
+          case none
+            save nothing, 0
+      miss save nothing, 0
+
+task collect-inner-writes-expr
+  take candidate, like expression
+  take bound-locals
+    like hash
+      like text
+      like boolean
+  take mutated
+    like hash
+      like text
+      like boolean
+
+  like void
+
+  mark private
+
+  sift candidate
+    case closure
+      save inner-declared, copy-text-flags(bound-locals)
+      walk params
+        take param
+        save inner-declared/{param/name}, true
+      collect-declared-in-stmts(body, inner-declared)
+      collect-inner-writes-stmts(body, inner-declared, mutated)
+    case binary
+      collect-inner-writes-expr(left, bound-locals, mutated)
+      collect-inner-writes-expr(right, bound-locals, mutated)
+    case unary
+      collect-inner-writes-expr(operand, bound-locals, mutated)
+    case member
+      collect-inner-writes-expr(target, bound-locals, mutated)
+      sift index
+        case some
+          link idx
+          collect-inner-writes-expr(idx, bound-locals, mutated)
+        case none
+          save nothing, 0
+    case call
+      collect-inner-writes-expr(callee, bound-locals, mutated)
+      walk args
+        take argument
+        collect-inner-writes-expr(argument, bound-locals, mutated)
+    case array
+      walk items
+        take item
+        collect-inner-writes-expr(item, bound-locals, mutated)
+    case map
+      walk entries
+        take entry
+        collect-inner-writes-expr(entry/key, bound-locals, mutated)
+        collect-inner-writes-expr(entry/value, bound-locals, mutated)
+    case record
+      walk fields
+        take field
+        collect-inner-writes-expr(field/value, bound-locals, mutated)
+      walk positional
+        take item
+        collect-inner-writes-expr(item, bound-locals, mutated)
+    case conditional
+      walk branches
+        take branch
+        collect-inner-writes-expr(branch/cond, bound-locals, mutated)
+        collect-inner-writes-expr(branch/value, bound-locals, mutated)
+      sift otherwise
+        case some
+          link rest
+          collect-inner-writes-expr(rest, bound-locals, mutated)
+        case none
+          save nothing, 0
+    case await
+      collect-inner-writes-expr(expr, bound-locals, mutated)
+    case template
+      walk parts
+        take part
+        sift part
+          case value
+            link inner
+            collect-inner-writes-expr(inner, bound-locals, mutated)
+          case chunk
+            save nothing, 0
+    miss save nothing, 0
+
+task collect-inner-writes-stmts
+  take stmts, like list, like statement
+  take bound-locals
+    like hash
+      like text
+      like boolean
+  take mutated
+    like hash
+      like text
+      like boolean
+
+  like void
+
+  mark private
+
+  walk stmts
+    take current
+    sift current
+      case let
+        collect-inner-writes-expr(init, bound-locals, mutated)
+      case assign
+        save root-name, root-variable-name(target)
+        fork test, and(is-unequal(root-name, ''), not(bound-locals/has(root-name)))
+          hold
+            save mutated/{root-name}, true
+        collect-inner-writes-expr(target, bound-locals, mutated)
+        collect-inner-writes-expr(value, bound-locals, mutated)
+      case expression
+        collect-inner-writes-expr(expr, bound-locals, mutated)
+      case return
+        sift value
+          case some
+            link returned
+            collect-inner-writes-expr(returned, bound-locals, mutated)
+          case none
+            save nothing, 0
+      case throw
+        collect-inner-writes-expr(value, bound-locals, mutated)
+      case hold
+        collect-inner-writes-expr(expr, bound-locals, mutated)
+      case if
+        walk branches
+          take branch
+          collect-inner-writes-expr(branch/cond, bound-locals, mutated)
+          collect-inner-writes-stmts(branch/body, bound-locals, mutated)
+        sift otherwise
+          case some
+            link rest
+            collect-inner-writes-stmts(rest, bound-locals, mutated)
+          case none
+            save nothing, 0
+      case while
+        collect-inner-writes-expr(cond, bound-locals, mutated)
+        collect-inner-writes-stmts(body, bound-locals, mutated)
+      case for-each
+        collect-inner-writes-expr(iterable, bound-locals, mutated)
+        collect-inner-writes-stmts(body, bound-locals, mutated)
+      case match
+        collect-inner-writes-expr(subject, bound-locals, mutated)
+        walk cases
+          take arm
+          collect-inner-writes-stmts(arm/body, bound-locals, mutated)
+        sift otherwise
+          case some
+            link rest
+            collect-inner-writes-stmts(rest, bound-locals, mutated)
+          case none
+            save nothing, 0
+      case guard
+        collect-inner-writes-stmts(body, bound-locals, mutated)
+        sift catch
+          case some
+            link clause
+            collect-inner-writes-stmts(clause/body, bound-locals, mutated)
+          case none
+            save nothing, 0
+      case function
+        save inner-declared, copy-text-flags(bound-locals)
+        walk params
+          take param
+          save inner-declared/{param/name}, true
+        collect-declared-in-stmts(body, inner-declared)
+        collect-inner-writes-stmts(body, inner-declared, mutated)
+      miss save nothing, 0
+
+task scan-closure-mutated-expr
+  take candidate, like expression
+  take mutated
+    like hash
+      like text
+      like boolean
+
+  like void
+
+  mark private
+
+  sift candidate
+    case closure
+      save inner-declared, make hash
+      walk params
+        take param
+        save inner-declared/{param/name}, true
+      collect-declared-in-stmts(body, inner-declared)
+      collect-inner-writes-stmts(body, inner-declared, mutated)
+    case binary
+      scan-closure-mutated-expr(left, mutated)
+      scan-closure-mutated-expr(right, mutated)
+    case unary
+      scan-closure-mutated-expr(operand, mutated)
+    case member
+      scan-closure-mutated-expr(target, mutated)
+      sift index
+        case some
+          link idx
+          scan-closure-mutated-expr(idx, mutated)
+        case none
+          save nothing, 0
+    case call
+      scan-closure-mutated-expr(callee, mutated)
+      walk args
+        take argument
+        scan-closure-mutated-expr(argument, mutated)
+    case array
+      walk items
+        take item
+        scan-closure-mutated-expr(item, mutated)
+    case map
+      walk entries
+        take entry
+        scan-closure-mutated-expr(entry/key, mutated)
+        scan-closure-mutated-expr(entry/value, mutated)
+    case record
+      walk fields
+        take field
+        scan-closure-mutated-expr(field/value, mutated)
+      walk positional
+        take item
+        scan-closure-mutated-expr(item, mutated)
+    case conditional
+      walk branches
+        take branch
+        scan-closure-mutated-expr(branch/cond, mutated)
+        scan-closure-mutated-expr(branch/value, mutated)
+      sift otherwise
+        case some
+          link rest
+          scan-closure-mutated-expr(rest, mutated)
+        case none
+          save nothing, 0
+    case await
+      scan-closure-mutated-expr(expr, mutated)
+    case template
+      walk parts
+        take part
+        sift part
+          case value
+            link inner
+            scan-closure-mutated-expr(inner, mutated)
+          case chunk
+            save nothing, 0
+    miss save nothing, 0
+
+task scan-closure-mutated-stmts
+  take stmts, like list, like statement
+  take mutated
+    like hash
+      like text
+      like boolean
+
+  like void
+
+  mark private
+
+  walk stmts
+    take current
+    sift current
+      case let
+        scan-closure-mutated-expr(init, mutated)
+      case assign
+        scan-closure-mutated-expr(target, mutated)
+        scan-closure-mutated-expr(value, mutated)
+      case expression
+        scan-closure-mutated-expr(expr, mutated)
+      case return
+        sift value
+          case some
+            link returned
+            scan-closure-mutated-expr(returned, mutated)
+          case none
+            save nothing, 0
+      case throw
+        scan-closure-mutated-expr(value, mutated)
+      case hold
+        scan-closure-mutated-expr(expr, mutated)
+      case if
+        walk branches
+          take branch
+          scan-closure-mutated-expr(branch/cond, mutated)
+          scan-closure-mutated-stmts(branch/body, mutated)
+        sift otherwise
+          case some
+            link rest
+            scan-closure-mutated-stmts(rest, mutated)
+          case none
+            save nothing, 0
+      case while
+        scan-closure-mutated-expr(cond, mutated)
+        scan-closure-mutated-stmts(body, mutated)
+      case for-each
+        scan-closure-mutated-expr(iterable, mutated)
+        scan-closure-mutated-stmts(body, mutated)
+      case match
+        scan-closure-mutated-expr(subject, mutated)
+        walk cases
+          take arm
+          scan-closure-mutated-stmts(arm/body, mutated)
+        sift otherwise
+          case some
+            link rest
+            scan-closure-mutated-stmts(rest, mutated)
+          case none
+            save nothing, 0
+      case guard
+        scan-closure-mutated-stmts(body, mutated)
+        sift catch
+          case some
+            link clause
+            scan-closure-mutated-stmts(clause/body, mutated)
+          case none
+            save nothing, 0
+      case function
+        save inner-declared, make hash
+        walk params
+          take param
+          save inner-declared/{param/name}, true
+        collect-declared-in-stmts(body, inner-declared)
+        collect-inner-writes-stmts(body, inner-declared, mutated)
+      miss save nothing, 0
+
+task closure-mutated-names
+  take one, like statement
+
+  like hash
+    like text
+    like boolean
+
+  mark private
+
+  save mutated, make hash
+
+  sift one
+    case function
+      scan-closure-mutated-stmts(body, mutated)
+    miss save nothing, 0
+  back mutated
+
+task is-unshared-local
+  take name, like text
+  take scope, like loop-scope
+
+  like boolean
+
+  mark private
+
+  back and(scope/locals/has(name), not(scope/captured-mutated/has(name)))
+
 task make-loop-scope
   take one, like statement
   take known, like program-calls
+  take proves
+    like task
+      take assumptions, like list, like inequality
+      take goal, like inequality
+      like boolean
 
   like loop-scope
 
@@ -3294,6 +4347,9 @@ task make-loop-scope
       bind known, known
       bind locals, text-set(local-names(one))
       bind fresh, fresh-local-containers(one)
+      bind captured-mutated, closure-mutated-names(one)
+      bind bounds, natural-guards(one)
+      bind proves, proves
 
 task loop-scope-with-params
   take scope, like loop-scope
@@ -3316,6 +4372,9 @@ task loop-scope-with-params
       bind known, scope/known
       bind locals, next-locals
       bind fresh, scope/fresh
+      bind captured-mutated, scope/captured-mutated
+      bind bounds, scope/bounds
+      bind proves, scope/proves
 
 # the root variable of a static bound expression: `<>` for an integer literal, `v`
 # for a variable `v` or static
@@ -3479,6 +4538,73 @@ task is-collection-or-scalar
     case none
       back false
 
+# audited pure, non-mutating intrinsics that cannot modify any container or loop
+# bound when called by bare name outside `scope/known/functions`
+task pure-bound-intrinsics
+  like list, like text
+
+  mark private
+
+  save out, make list
+  push(out, 'add')
+  push(out, 'subtract')
+  push(out, 'multiply')
+  push(out, 'divide')
+  push(out, 'remainder')
+  push(out, 'modulo')
+  push(out, 'negate')
+  push(out, 'abs')
+  push(out, 'min')
+  push(out, 'max')
+  push(out, 'floor')
+  push(out, 'ceil')
+  push(out, 'round')
+  push(out, 'increment')
+  push(out, 'decrement')
+  push(out, 'to-decimal')
+  push(out, 'to-integer')
+  push(out, 'to-number')
+  push(out, 'to-text')
+  push(out, 'is-equal')
+  push(out, 'is-unequal')
+  push(out, 'is-below')
+  push(out, 'is-above')
+  push(out, 'is-at-most')
+  push(out, 'is-at-least')
+  push(out, 'is-minimum')
+  push(out, 'is-maximum')
+  push(out, 'and')
+  push(out, 'or')
+  push(out, 'not')
+  push(out, 'get')
+  push(out, 'at')
+  push(out, 'has')
+  push(out, 'length')
+  push(out, 'size')
+  push(out, 'count')
+  push(out, 'is-empty')
+  push(out, 'contains')
+  push(out, 'includes')
+  push(out, 'index-of')
+  push(out, 'last-index-of')
+  push(out, 'starts-with')
+  push(out, 'ends-with')
+  push(out, 'substring')
+  push(out, 'slice')
+  push(out, 'split')
+  push(out, 'join')
+  push(out, 'concat')
+  push(out, 'trim')
+  push(out, 'to-lower-case')
+  push(out, 'to-upper-case')
+  push(out, 'char-count')
+  push(out, 'char-at')
+  push(out, 'char-code-at')
+  push(out, 'rune-count')
+  push(out, 'rune-at')
+  push(out, 'rune-code-at')
+  back out
+
 task read-only-methods
   like list, like text
 
@@ -3633,7 +4759,7 @@ task expr-keeps-bound
       sift callee
         case variable
           link fn-name
-          fork test, scope/known/functions/has(fn-name)
+          fork test, and(not(scope/locals/has(fn-name)), scope/known/functions/has(fn-name))
             hold
               fork test, scope/known/pure-set/has(fn-name)
                 hold
@@ -3657,9 +4783,11 @@ task expr-keeps-bound
                   miss back false
               back true
             miss
-              # not a declared task: a local/param holds an unknown closure,
-              # anything else is a pure intrinsic
-              back not(scope/locals/has(fn-name))
+              # not a declared task: fail closed unless it is an audited pure
+              # intrinsic (never allow host `bind`/`dock` mutators like `push`)
+              back
+                and not(scope/locals/has(fn-name))
+                  contains(pure-bound-intrinsics(), fn-name)
         case member
           link target
           link name
@@ -3965,8 +5093,38 @@ task expr-has-unbounded-while
 # written in the prefix, and for a
 # member-chain bound (`items/length`, `grid/height`, `left/cells/length`) the prefix
 # cannot mutate the bound's root
+task with-sibling-cond
+  take existing, like list, like expression
+  take added, like expression
+
+  like list, like expression
+
+  mark private
+
+  save out, make list
+
+  walk existing
+    take item
+    push(out, item)
+  push(out, added)
+  back out
+
 task is-counted-while
   take cond, like expression
+  take body, like list, like statement
+  take loop-label, like text
+  take scope, like loop-scope
+
+  like boolean
+
+  mark private
+
+  save empty-siblings, make list
+  back is-counted-while-with(cond, empty-siblings, body, loop-label, scope)
+
+task is-counted-while-with
+  take cond, like expression
+  take sibling-conds, like list, like expression
   take body, like list, like statement
   take loop-label, like text
   take scope, like loop-scope
@@ -3990,9 +5148,22 @@ task is-counted-while
       link right
       sift op
         case both
+          fork test
+            is-counted-while-with
+              left
+              with-sibling-cond(sibling-conds, right)
+              body
+              loop-label
+              scope
+            hold
+              back true
           back
-            or is-counted-while(left, body, loop-label, scope)
-              is-counted-while(right, body, loop-label, scope)
+            is-counted-while-with
+              right
+              with-sibling-cond(sibling-conds, left)
+              body
+              loop-label
+              scope
         case below
           save dir, 1
         case at-most
@@ -4002,6 +5173,9 @@ task is-counted-while
         case at-least
           save dir, -1
         miss back false
+      fork test, or(is-float-expression(left), is-float-expression(right))
+        hold
+          back false
       sift left
         case variable
           link name
@@ -4026,6 +5200,9 @@ task is-counted-while
       link target
       link op
       link value
+      fork test, or(is-float-expression(target), is-float-expression(value))
+        hold
+          back false
       sift target
         case variable
           link tname
@@ -4102,11 +5279,198 @@ task is-counted-while
   fork test, and(is-unequal(bound-var, ''), contains(written, bound-var))
     hold
       back false
-  fork test, member-bound
+  fork test, is-above(sibling-conds/length, 0)
     hold
       ensure-purity(scope/known)
-      back stmts-keep-bound(prefix, bound-var, scope)
+      walk sibling-conds
+        take sibling
+        fork test, not(expr-keeps-bound(sibling, counter, scope))
+          hold
+            back false
+        fork test, and(is-unequal(bound-var, ''), not(expr-keeps-bound(sibling, bound-var, scope)))
+          hold
+            back false
+  fork test
+    or member-bound
+      or
+        and(is-unequal(bound-var, ''), not(is-unshared-local(bound-var, scope)))
+        not(is-unshared-local(counter, scope))
+    hold
+      ensure-purity(scope/known)
+      fork test, or(member-bound, and(is-unequal(bound-var, ''), not(is-unshared-local(bound-var, scope))))
+        hold
+          fork test, not(stmts-keep-bound(prefix, bound-var, scope))
+            hold
+              back false
+      fork test, not(is-unshared-local(counter, scope))
+        hold
+          fork test, not(stmts-keep-bound(prefix, counter, scope))
+            hold
+              back false
   back true
+
+# extract a constant integer delta from a straight-line assignment `v = v + k`,
+# `v = v - k`, `v += k`, or `v -= k`
+task constant-step-delta
+  take target-name, like text
+  take op, like assign-op
+  take value, like expression
+
+  like maybe, like float
+
+  mark private
+
+  sift op
+    case set
+      sift value
+        case binary
+          link bop
+          link bleft
+          link bright
+          sift bleft
+            case variable
+              link lname
+              fork test, is-unequal(lname, target-name)
+                hold
+                  back make none
+            miss back make none
+          sift bright
+            case integer
+              link amount
+              sift bop
+                case plus
+                  save delta, to-decimal(amount)
+                  back make some, delta
+                case minus
+                  save delta, multiply(-1.0, to-decimal(amount))
+                  back make some, delta
+                miss back make none
+            miss back make none
+        miss back make none
+    case add
+      sift value
+        case integer
+          link amount
+          save delta, to-decimal(amount)
+          back make some, delta
+        miss back make none
+    case subtract
+      sift value
+        case integer
+          link amount
+          save delta, multiply(-1.0, to-decimal(amount))
+          back make some, delta
+        miss back make none
+    miss back make none
+
+# verify that a `while ... down <measure>` loop genuinely maintains `measure >= 0`
+# on entry to every turn and strictly decreases `measure` by at least 1 each turn
+task while-down-decreases
+  take cond, like expression
+  take measure, like expression
+  take body, like list, like statement
+  take loop-label, like text
+  take scope, like loop-scope
+
+  like boolean
+
+  mark private
+
+  fork test, is-counted-while(cond, body, loop-label, scope)
+    hold
+      back true
+  fork test, is-equal(body/length, 0)
+    hold
+      back false
+  fork test, is-float-expression(measure)
+    hold
+      back false
+  fork test, stmts-has-outer-continue(body, loop-label, 0)
+    hold
+      back false
+  sift linear-of(measure)
+    case none
+      back false
+    case some
+      link measure-linear
+      save guard-list, make list
+      walk scope/bounds
+        take bound-guard
+        push(guard-list, bound-guard)
+      push(guard-list, cond)
+      save facts, sharpened(guard-facts(guard-list), guard-list, scope/proves)
+      save contradiction, at-least(constant-only(0.0), constant-only(1.0))
+      fork test, scope/proves(facts, contradiction)
+        hold
+          back false
+      fork test, not(scope/proves(facts, at-least(measure-linear, constant-only(0.0))))
+        hold
+          back false
+      save measure-vars, make hash
+      walk measure-linear/terms/keys()
+        take key
+        fork test, is-unequal(measure-linear/terms/get(key), 0.0)
+          hold
+            save measure-vars/{key}, true
+      fork test, is-equal(measure-vars/keys()/length, 0)
+        hold
+          back false
+      save deltas, make hash
+      walk measure-vars/keys()
+        take key
+        save deltas/{key}, 0.0
+      # every variable in `measure` may only be updated by straight-line constant
+      # steps in `body` (no conditional/nested writes and no impure mutation of globals)
+      walk body
+        take stmt
+        sift stmt
+          case assign
+            link target
+            link op
+            link value
+            sift target
+              case variable
+                link vname
+                fork test, measure-vars/has(vname)
+                  hold
+                    fork test, or(is-float-expression(target), is-float-expression(value))
+                      hold
+                        back false
+                    sift constant-step-delta(vname, op, value)
+                      case some
+                        link step-value
+                        save deltas/{vname}, add(deltas/get(vname), step-value)
+                      case none
+                        back false
+              miss
+                save written, statement-written(stmt)
+                walk measure-vars/keys()
+                  take key
+                  fork test, or(contains(written, everything()), contains(written, key))
+                    hold
+                      back false
+          miss
+            save written, statement-written(stmt)
+            walk measure-vars/keys()
+              take key
+              fork test, or(contains(written, everything()), contains(written, key))
+                hold
+                  back false
+      # if any variable in `measure` is non-local or captured/mutated by a closure,
+      # require purity of both `cond` and `body` w.r.t. it
+      walk measure-vars/keys()
+        take key
+        fork test, not(is-unshared-local(key, scope))
+          hold
+            ensure-purity(scope/known)
+            fork test, not(and(expr-keeps-bound(cond, key, scope), stmts-keep-bound(body, key, scope)))
+              hold
+                back false
+      save net-delta, 0.0
+      walk measure-vars/keys()
+        take key
+        save net-delta, add(net-delta, multiply(measure-linear/terms/get(key), deltas/get(key)))
+      back is-maximum(net-delta, -1.0)
 
 task stmts-has-unbounded-while
   take stmts, like list, like statement
@@ -4136,6 +5500,10 @@ task stmts-has-unbounded-while
               hold
                 back true
           case some
+            link measure
+            fork test, not(while-down-decreases(cond, measure, body, label, scope))
+              hold
+                back true
             fork test, stmts-has-unbounded-while(body, scope)
               hold
                 back true
@@ -4234,7 +5602,7 @@ task stmts-has-unbounded-while
             back true
       case function
         link body
-        fork test, stmts-has-unbounded-while(body, make-loop-scope(s, scope/known))
+        fork test, stmts-has-unbounded-while(body, make-loop-scope(s, scope/known, scope/proves))
           hold
             back true
       miss turn next
@@ -4243,6 +5611,11 @@ task stmts-has-unbounded-while
 task function-has-unbounded-while
   take one, like statement
   take known, like program-calls
+  take proves
+    like task
+      take assumptions, like list, like inequality
+      take goal, like inequality
+      like boolean
 
   like boolean
 
@@ -4251,7 +5624,7 @@ task function-has-unbounded-while
   sift one
     case function
       link body
-      back stmts-has-unbounded-while(body, make-loop-scope(one, known))
+      back stmts-has-unbounded-while(body, make-loop-scope(one, known, proves))
     miss back false
 
 task verdict-of
@@ -4269,6 +5642,12 @@ task verdict-of
   like boolean
 
   mark private
+
+  # a task explicitly marked `mark roam` runs without a termination proof on
+  # purpose and is never credited as terminating
+  fork test, is-roam-function(one)
+    hold
+      back false
 
   # a separately compiled task: its own unit, which had the body, judged it
   # (`stub-facts`), unless it reaches itself
@@ -4420,6 +5799,38 @@ task subst-measure-expr
           bind span, span
     miss back e
 
+task is-false-condition
+  take expr, like expression
+
+  like boolean
+
+  mark private
+
+  sift expr
+    case boolean
+      link flag
+      back not(flag)
+    case unary
+      link op
+      link operand
+      sift op
+        case not
+          sift operand
+            case boolean
+              link flag
+              back flag
+            miss back false
+        miss back false
+    case binary
+      link op
+      link left
+      link right
+      sift op
+        case both
+          back or(is-false-condition(left), is-false-condition(right))
+        miss back false
+    miss back false
+
 # verify that a direct recursive task's `down <measure>` stays >= 0 and strictly
 # decreases on every self-call
 task down-descends
@@ -4451,7 +5862,19 @@ task down-descends
               back false
             case some
               link m-lin
+              walk have
+                take precondition
+                fork test, is-false-condition(precondition)
+                  hold
+                    back false
               save base-guards, joined(bounds, have)
+              save contradiction, at-least(constant-only(0.0), constant-only(1.0))
+              save base-facts, sharpened(guard-facts(base-guards), base-guards, proves)
+              # never let contradictory `have` preconditions discharge termination
+              # unconditionally via ex falso
+              fork test, proves(base-facts, contradiction)
+                hold
+                  back false
               walk self
                 take call
                 fork test, is-below(call/args/length, param-names/length)
@@ -4465,6 +5888,11 @@ task down-descends
                   save pi, add(pi, 1)
                 save all-guards, joined(base-guards, call/guards)
                 save facts, sharpened(guard-facts(all-guards), all-guards, proves)
+                # refuse calls discharged only by contradiction between `have` and
+                # branch guards (since `have` is erased in the kernel)
+                fork test, proves(facts, contradiction)
+                  hold
+                    back false
                 # measure must be bounded below by 0 (well-founded on naturals)
                 fork test, not(proves(facts, at-least(m-lin, constant-only(0.0))))
                   hold
@@ -4487,8 +5915,9 @@ task down-descends
                       case none
                         save nothing, 0
                   case none
-                    # remainder decrease (e.g. `gcd(b, a % b)` with `down b`): 1 <=
-                    # divisor <= measure implies a % divisor < measure
+                    # remainder decrease (e.g. `gcd(b, a % b)` with `down b`):
+                    # requires dividend >= 0 AND 1 <= divisor <= measure so truncated
+                    # remainder stays in [0, measure - 1]
                     sift call-measure
                       case binary
                         link cop
@@ -4496,18 +5925,24 @@ task down-descends
                         link cright
                         sift cop
                           case remainder
-                            sift linear-of(cright)
+                            sift linear-of(cleft)
                               case some
-                                link d-lin
-                                sift linear-binary(minus-op, m-lin, d-lin)
+                                link l-lin
+                                sift linear-of(cright)
                                   case some
-                                    link diff
-                                    fork test
-                                      and
-                                        proves(facts, at-least(d-lin, constant-only(1.0)))
-                                        proves(facts, at-least(diff, constant-only(0.0)))
-                                      hold
-                                        save decreased, true
+                                    link d-lin
+                                    sift linear-binary(minus-op, m-lin, d-lin)
+                                      case some
+                                        link diff
+                                        fork test
+                                          and proves(facts, at-least(l-lin, constant-only(0.0)))
+                                            and
+                                              proves(facts, at-least(d-lin, constant-only(1.0)))
+                                              proves(facts, at-least(diff, constant-only(0.0)))
+                                          hold
+                                            save decreased, true
+                                      case none
+                                        save nothing, 0
                                   case none
                                     save nothing, 0
                               case none
@@ -5084,6 +6519,30 @@ task sizes-change-down
         save seen/{graph/key}, true
         push(all, graph)
         push(work, graph)
+  # bucket graphs by `from` and `to` so closure only composes matching endpoints,
+  # and bound total composition steps so pathological graphs fail closed fast
+  save by-from
+    like hash
+      like text
+      like list, like size-change
+    make hash
+  save by-to
+    like hash
+      like text
+      like list, like size-change
+    make hash
+  walk all
+    take initial-graph
+    save from-bucket, by-from/get-or-default(initial-graph/from, make list)
+    push(from-bucket, initial-graph)
+    save by-from/{initial-graph/from}, from-bucket
+    save to-bucket, by-to/get-or-default(initial-graph/to, make list)
+    push(to-bucket, initial-graph)
+    save by-to/{initial-graph/to}, to-bucket
+  save composition-steps, 0
+  save step-budget, size-change-step-budget()
+  save empty-graphs, like list, like size-change
+    make list
   walk test
     hook test, is-above(work/length, 0)
     hook hold
@@ -5092,14 +6551,20 @@ task sizes-change-down
           back false
       save g, work/pop()
       save found, make list
-      walk all
+      walk by-from/get-or-default(g/to, empty-graphs)
         take h
-        fork test, is-equal(g/to, h/from)
+        save composition-steps, add(composition-steps, 1)
+        fork test, is-above(composition-steps, step-budget)
           hold
-            push(found, composed(g, h, width))
-        fork test, is-equal(h/to, g/from)
+            back false
+        push(found, composed(g, h, width))
+      walk by-to/get-or-default(g/from, empty-graphs)
+        take h
+        save composition-steps, add(composition-steps, 1)
+        fork test, is-above(composition-steps, step-budget)
           hold
-            push(found, composed(h, g, width))
+            back false
+        push(found, composed(h, g, width))
       walk found
         take made
         fork test, not(seen/has(made/key))
@@ -5107,6 +6572,15 @@ task sizes-change-down
             save seen/{made/key}, true
             push(all, made)
             push(work, made)
+            save from-bucket, by-from/get-or-default(made/from, make list)
+            push(from-bucket, made)
+            save by-from/{made/from}, from-bucket
+            save to-bucket, by-to/get-or-default(made/to, make list)
+            push(to-bucket, made)
+            save by-to/{made/to}, to-bucket
+            fork test, is-above(all/length, size-change-limit())
+              hold
+                back false
   walk all
     take g
     fork test, is-equal(g/from, g/to)
@@ -5136,6 +6610,14 @@ task size-change-limit
   mark private
 
   back 4000
+
+# the most graph compositions allowed during one group's size-change closure
+task size-change-step-budget
+  like number
+
+  mark private
+
+  back 20000
 
 # a size-change graph: arcs `<i>:<j>` from the parameter i of `from` to the position
 # j of `to`, true when strict, and a
@@ -5503,32 +6985,40 @@ task termination-warnings
     save reason, '"{name}" calls itself without an argument that provably decreases'
     save hint
       'pass a structurally smaller value or decreasing counter (e.g. `subtract(n, 1)` with a base case), or add `mark roam` if unbounded recursion is intended'
-    fork test, verdict/unbounded-loop/get-or-default(name, false)
+    fork test, verdict/calls-non-terminating/has(name)
       hold
+        save bad-callee, verdict/calls-non-terminating/get(name)
         save reason
-          '"{name}" contains a loop whose termination bound could not be verified'
+          '"{name}" calls "{bad-callee}", whose termination is not verified'
         save hint
-          'step the loop counter monotonically toward a fixed bound (e.g. `is-below i, limit` with `save i, add(i, 1)`), use `walk list`, or add `mark roam` if the loop is intentionally unbounded'
+          'have "{bad-callee}" terminate, or add `mark roam` on "{name}" if unbounded execution is intended'
       miss
-        fork test
-          or is-equal(verdict/self-calls/get(name), 0)
-            verdict/grouped/get-or-default(name, false)
+        fork test, verdict/unbounded-loop/get-or-default(name, false)
           hold
-            save group, scc-of(known, name)
-            fork test, is-above(group/length, 1)
-              hold
-                save cycle-parts, make list
-                walk group
-                  take member
-                  push(cycle-parts, '"{member}"')
-                push(cycle-parts, '"{name}"')
-                save reason
-                  '"{name}" is part of a mutual-recursion cycle ({join(cycle-parts, ' -> ')}) whose termination is not verified'
-              miss
-                save reason
-                  '"{name}" is part of a mutual-recursion cycle whose termination is not verified'
+            save reason
+              '"{name}" contains a loop whose termination bound could not be verified'
             save hint
-              'have every recursive call in the cycle decrease a shared argument or counter toward a base case, or add `mark roam` on tasks meant to run without a termination proof'
+              'step the loop counter monotonically toward a fixed bound (e.g. `is-below i, limit` with `save i, add(i, 1)`), use `walk list`, or add `mark roam` if the loop is intentionally unbounded'
+          miss
+            fork test
+              or is-equal(verdict/self-calls/get(name), 0)
+                verdict/grouped/get-or-default(name, false)
+              hold
+                save group, scc-of(known, name)
+                fork test, is-above(group/length, 1)
+                  hold
+                    save cycle-parts, make list
+                    walk group
+                      take member
+                      push(cycle-parts, '"{member}"')
+                    push(cycle-parts, '"{name}"')
+                    save reason
+                      '"{name}" is part of a mutual-recursion cycle ({join(cycle-parts, ' -> ')}) whose termination is not verified'
+                  miss
+                    save reason
+                      '"{name}" is part of a mutual-recursion cycle whose termination is not verified'
+                save hint
+                  'have every recursive call in the cycle decrease a shared argument or counter toward a base case, or add `mark roam` on tasks meant to run without a termination proof'
     save input
       make diagnostic-input
         bind file, file

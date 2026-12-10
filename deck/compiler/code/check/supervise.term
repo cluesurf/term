@@ -37,6 +37,7 @@ load ../parser/diagnostic
 load ../compile/node
   find expression
   find field-value
+  find function-param
   find statement
 
 load ../compile/node-reach
@@ -86,7 +87,59 @@ task field-makes
 form worker-site
   link record, like expression
   link body, like list, like statement
+  link params, like list, like function-param
+  link named, like text
   link at, like span
+
+task collect-shadowed-names
+  take params, like list, like function-param
+  take body, like list, like statement
+  take skip, like list, like text
+
+  like list, like text
+
+  mark private
+
+  save out, make list
+  walk params
+    take parameter
+    fork test, not(has-text(out, parameter/name))
+      hold
+        push(out, parameter/name)
+  save reached, reach-statements(body, skip)
+  walk reached/statements
+    take statement-node
+    sift statement-node
+      case let
+        fork test, not(has-text(out, name))
+          hold
+            push(out, name)
+      case for-each
+        fork test, not(has-text(out, item))
+          hold
+            push(out, item)
+        fork test, and(is-unequal(index, ''), not(has-text(out, index)))
+          hold
+            push(out, index)
+      case match
+        walk cases
+          take arm
+          walk arm/binds
+            take bound
+            fork test, not(has-text(out, bound))
+              hold
+                push(out, bound)
+      case guard
+        sift catch
+          case some
+            link clause
+            fork test, not(has-text(out, clause/name))
+              hold
+                push(out, clause/name)
+          case none
+            save nothing, 0
+      miss save nothing, 0
+  back out
 
 task check-supervision
   take program, like list, like statement
@@ -99,6 +152,7 @@ task check-supervision
   # only a program that has the stdlib supervisor's own worker variant: a `worker`
   # of some other form is not this
   save supervised, false
+  save known-tasks, make hash
   walk program
     take one
     sift one
@@ -110,6 +164,16 @@ task check-supervision
               fork test, is-equal(variant/name, 'worker')
                 hold
                   save supervised, true
+      case function
+        save inspectable, is-above(body/length, 0)
+        sift stub-raises
+          case some
+            save inspectable, true
+          case none
+            save nothing, 0
+        fork test, inspectable
+          hold
+            save known-tasks/{name}, true
       miss save nothing, 0
   fork test, not(supervised)
     hold
@@ -124,6 +188,8 @@ task check-supervision
     take one
     sift one
       case function
+        save enclosing-params, params
+        save enclosing-shadowed, collect-shadowed-names(params, body, skip)
         save reached, reach-statements(body, skip)
         walk reached/expressions
           take node
@@ -138,12 +204,48 @@ task check-supervision
                       link work
                       sift work
                         case closure
+                          link closure-params
+                          link closure-body
+                          link closure-result
+                          link closure-async
+                          link closure-span
+                          save combined-params, make list
+                          save closure-param-names, make list
+                          walk closure-params
+                            take parameter
+                            push(closure-param-names, parameter/name)
+                            push combined-params
+                              make function-param
+                                bind name, parameter/name
+                                bind type, parameter/type
+                          walk enclosing-params
+                            take parameter
+                            fork test, not(has-text(closure-param-names, parameter/name))
+                              hold
+                                push(combined-params, parameter)
                           save site
                             make worker-site
                               bind record, node
-                              bind body, body
-                              bind at, span
+                              bind body, closure-body
+                              bind params, combined-params
+                              bind named, ''
+                              bind at, closure-span
                           push(workers, site)
+                        case variable
+                          link work-name
+                          link work-span
+                          fork test
+                            and known-tasks/has(work-name)
+                              not(has-text(enclosing-shadowed, work-name))
+                            hold
+                              save site
+                                make worker-site
+                                  bind record, node
+                                  bind body, make list
+                                  bind params, make list
+                                  bind named, work-name
+                                  bind at, work-span
+                              push(workers, site)
                         miss save nothing, 0
                     case none
                       save nothing, 0
@@ -152,9 +254,8 @@ task check-supervision
   fork test, is-equal(workers/length, 0)
     hold
       back diagnostics
-  # each work's raise set: the closure's body as a task of its own, so its direct
-  # raises and its callees' are read by
-  # the same fixed point every other raise set is
+  # each work's raise set: a closure's body as a task inheriting enclosing params,
+  # or a named top-level worker task directly, evaluated by the same fixed point
   save exceptions, make list
   walk program
     take one
@@ -179,22 +280,26 @@ task check-supervision
   walk workers
     take worker
     take i
-    save no-params, make list
-    save no-generics, make list
-    save probe
-      make statement/function
-        bind name, '__supervised-work-{i}'
-        bind params, no-params
-        bind body, worker/body
-        bind generics, no-generics
-        bind span, worker/at
-    push(probed, probe)
+    fork test, is-equal(worker/named, '')
+      hold
+        save no-generics, make list
+        save probe
+          make statement/function
+            bind name, '__supervised-work-{i}'
+            bind params, worker/params
+            bind body, worker/body
+            bind generics, no-generics
+            bind span, worker/at
+        push(probed, probe)
   save sets, raise-sets-of(probed, exceptions)
 
   walk workers
     take worker
     take i
     save probe-name, '__supervised-work-{i}'
+    fork test, is-unequal(worker/named, '')
+      hold
+        save probe-name, worker/named
     fork test, sets/raises/has(probe-name)
       hold
         save raised, sets/raises/get(probe-name)

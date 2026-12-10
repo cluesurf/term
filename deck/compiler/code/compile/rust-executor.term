@@ -70,33 +70,127 @@ task executor-text
       }
       #[cfg(unix)]
       thread_local! { static __TERM_READY: std::cell::RefCell<Vec<__TermPollFd>> = const { std::cell::RefCell::new(Vec::new()) }; }
-      // the ring: a socket pair any thread writes a byte to, so a wait in poll ends when a hand-back comes back. Made by the
-      // first socket that waits, so a program with no socket makes none; none when the system refuses one
+      // Per-executor wake ring: each executor thread owns its own non-blocking UnixStream pair so
+      // multiple concurrent executors NEVER steal one another's wakeups. Weak sender handles are
+      // registered for external background threads calling `__term_ring()`; hand-backs hold a direct
+      // Arc clone of the submitting thread's own sender.
       #[cfg(unix)]
-      static __TERM_RING: std::sync::OnceLock<Option<(std::os::unix::net::UnixStream, std::os::unix::net::UnixStream)>> = std::sync::OnceLock::new();
+      struct __TermLocalRing {
+          take: std::os::unix::net::UnixStream,
+          give: std::sync::Arc<std::os::unix::net::UnixStream>,
+      }
+      #[cfg(unix)]
+      static __TERM_RINGS: std::sync::OnceLock<std::sync::Mutex<Vec<std::sync::Weak<std::os::unix::net::UnixStream>>>> = std::sync::OnceLock::new();
+      #[cfg(unix)]
+      thread_local! { static __TERM_LOCAL_RING: std::cell::RefCell<Option<Option<__TermLocalRing>>> = const { std::cell::RefCell::new(None) }; }
+      #[cfg(unix)]
+      fn __term_ensure_local_ring() -> Option<std::sync::Arc<std::os::unix::net::UnixStream>> {
+          __TERM_LOCAL_RING.with(|cell| {
+              let mut slot = cell.borrow_mut();
+              if slot.is_none() {
+                  let made = (|| {
+                      let (take, give) = std::os::unix::net::UnixStream::pair().ok()?;
+                      take.set_nonblocking(true).ok()?;
+                      give.set_nonblocking(true).ok()?;
+                      let give = std::sync::Arc::new(give);
+                      let registry = __TERM_RINGS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+                      let mut list = registry.lock().unwrap_or_else(|e| e.into_inner());
+                      list.retain(|weak| weak.strong_count() > 0);
+                      list.push(std::sync::Arc::downgrade(&give));
+                      Some(__TermLocalRing { take, give })
+                  })();
+                  *slot = Some(made);
+              }
+              slot.as_ref().and_then(|opt| opt.as_ref().map(|ring| ring.give.clone()))
+          })
+      }
       #[cfg(unix)]
       fn __term_ring_made() -> bool {
-          __TERM_RING.get_or_init(|| {
-              let (take, give) = std::os::unix::net::UnixStream::pair().ok()?;
-              take.set_nonblocking(true).ok()?;
-              give.set_nonblocking(true).ok()?;
-              Some((take, give))
-          }).is_some()
+          __term_ensure_local_ring().is_some()
       }
-      // end a wait in poll from any thread, once the ring is made
+      #[cfg(unix)]
+      fn __term_ring_one(give: &std::os::unix::net::UnixStream) {
+          let mut writer: &std::os::unix::net::UnixStream = give;
+          let _ = std::io::Write::write(&mut writer, &[1u8]);
+      }
+      // end a wait in poll/kqueue/epoll from any thread, waking every active executor thread
       #[cfg(unix)]
       #[allow(dead_code)]
       fn __term_ring() {
-          if let Some(Some((_, give))) = __TERM_RING.get() {
-              let mut give: &std::os::unix::net::UnixStream = give;
-              let _ = std::io::Write::write(&mut give, &[1u8]);
+          if let Some(registry) = __TERM_RINGS.get() {
+              let targets: Vec<std::sync::Arc<std::os::unix::net::UnixStream>> = {
+                  let mut list = registry.lock().unwrap_or_else(|e| e.into_inner());
+                  let mut live = Vec::with_capacity(list.len());
+                  list.retain(|weak| match weak.upgrade() {
+                      Some(arc) => {
+                          live.push(arc);
+                          true
+                      }
+                      None => false,
+                  });
+                  live
+              };
+              for give in targets {
+                  __term_ring_one(&give);
+              }
           }
+      }
+      // Non-unix (Windows) per-executor Condvar wake signal so waiting futures wake cleanly without panicking
+      #[cfg(not(unix))]
+      type __TermSignal = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+      #[cfg(not(unix))]
+      static __TERM_SIGNALS: std::sync::OnceLock<std::sync::Mutex<Vec<std::sync::Weak<(std::sync::Mutex<bool>, std::sync::Condvar)>>>> = std::sync::OnceLock::new();
+      #[cfg(not(unix))]
+      thread_local! { static __TERM_LOCAL_SIGNAL: std::cell::RefCell<Option<__TermSignal>> = const { std::cell::RefCell::new(None) }; }
+      #[cfg(not(unix))]
+      fn __term_ensure_local_signal() -> __TermSignal {
+          __TERM_LOCAL_SIGNAL.with(|cell| {
+              let mut slot = cell.borrow_mut();
+              if slot.is_none() {
+                  let signal = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+                  let registry = __TERM_SIGNALS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+                  let mut list = registry.lock().unwrap_or_else(|e| e.into_inner());
+                  list.retain(|weak| weak.strong_count() > 0);
+                  list.push(std::sync::Arc::downgrade(&signal));
+                  *slot = Some(signal);
+              }
+              slot.as_ref().unwrap().clone()
+          })
       }
       #[cfg(not(unix))]
       #[allow(dead_code)]
-      fn __term_ring() {}
-      // a socket future that would block: wait for `fd` to read (POLLIN) or, when `write`, to write (POLLOUT), the same bits
-      // on linux and the BSDs. With no ring it waits as a quiet socket did before, noting a wake time 8 ms on
+      fn __term_ring_made() -> bool {
+          let _ = __term_ensure_local_signal();
+          true
+      }
+      #[cfg(not(unix))]
+      fn __term_signal_one(signal: &__TermSignal) {
+          let mut flag = signal.0.lock().unwrap_or_else(|e| e.into_inner());
+          *flag = true;
+          signal.1.notify_one();
+      }
+      #[cfg(not(unix))]
+      #[allow(dead_code)]
+      fn __term_ring() {
+          if let Some(registry) = __TERM_SIGNALS.get() {
+              let targets: Vec<__TermSignal> = {
+                  let mut list = registry.lock().unwrap_or_else(|e| e.into_inner());
+                  let mut live = Vec::with_capacity(list.len());
+                  list.retain(|weak| match weak.upgrade() {
+                      Some(arc) => {
+                          live.push(arc);
+                          true
+                      }
+                      None => false,
+                  });
+                  live
+              };
+              for signal in targets {
+                  __term_signal_one(&signal);
+              }
+          }
+      }
+      // a socket future that would block: wait for `fd` to read (POLLIN) or, when `write`, to write (POLLOUT)
       #[cfg(unix)]
       #[allow(dead_code)]
       fn __term_wait_ready(fd: i32, write: bool) {
@@ -113,12 +207,13 @@ task executor-text
               }
           });
       }
-      // a future that waits on another thread (a server's requests) and not on a descriptor: that thread rings the ring after
-      // each send (`__term_ring`), and the future, having made the ring before it first looked (`__term_ring_made`), waits
-      // on the ring alone. Cleared each round, as the ready list is. With no ring it waits as a quiet socket did, 8 ms
-      #[cfg(unix)]
+      #[cfg(not(unix))]
+      #[allow(dead_code)]
+      fn __term_wait_ready(_fd: i32, _write: bool) {
+          let at = std::time::Instant::now() + std::time::Duration::from_millis(8);
+          __TERM_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
+      }
       thread_local! { static __TERM_RING_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-      #[cfg(unix)]
       #[allow(dead_code)]
       fn __term_wait_ring() {
           if !__term_ring_made() {
@@ -128,12 +223,6 @@ task executor-text
           }
           __TERM_RING_WAIT.with(|wait| wait.set(true));
       }
-      // THE KERNEL'S WAIT: a round's noted descriptors and the ring are waited on in a persistent thread-local kqueue
-      // (darwin) or epoll (linux) reactor, closed on thread exit, updating active registrations per round without creating
-      // or closing a kernel descriptor each poll, and in poll(2) on any other system. Whether it waited: false when the
-      // kernel refused the queue or a descriptor, and the round then waits in poll as before. Never a regular file or
-      // /dev/null: kqueue never fires at a file's end and refuses /dev/null, epoll refuses both, so standard input of those
-      // kinds is read at once and never noted (process/runtime/prompt.rs)
       #[cfg(target_vendor = "apple")]
       #[repr(C)]
       #[derive(Clone, Copy)]
@@ -183,7 +272,10 @@ task executor-text
               if !removals.is_empty() {
                   let zero = __TermTimespec { sec: 0, nsec: 0 };
                   let mut drop_events = vec![__TermKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: std::ptr::null_mut() }; removals.len()];
-                  unsafe { __term_kevent(kq.fd, removals.as_ptr(), removals.len() as i32, drop_events.as_mut_ptr(), drop_events.len() as i32, &zero); }
+                  let removed = unsafe { __term_kevent(kq.fd, removals.as_ptr(), removals.len() as i32, drop_events.as_mut_ptr(), drop_events.len() as i32, &zero) };
+                  if removed >= 0 {
+                      kq.active.retain(|pair| desired.contains(pair));
+                  }
               }
               // EV_ADD (1) on EVFILT_READ (-1) or EVFILT_WRITE (-2), level-triggered, idempotent and safe across fd reuse
               let changes: Vec<__TermKevent> = desired.iter().map(|&(ident, filter)| __TermKevent { ident, filter, flags: 1, fflags: 0, data: 0, udata: std::ptr::null_mut() }).collect();
@@ -194,7 +286,7 @@ task executor-text
               let answer = unsafe { __term_kevent(kq.fd, changes.as_ptr(), changes.len() as i32, fired.as_mut_ptr(), fired.len() as i32, until) };
               let error = std::io::Error::last_os_error();
               if answer < 0 {
-                  kq.active = desired;
+                  // Never mark `desired` active when kevent failed or was interrupted before applying changes
                   return error.kind() == std::io::ErrorKind::Interrupted;
               }
               // EV_ERROR (0x4000) with an errno: a descriptor kqueue refused, so clean up and fall back to poll
@@ -238,7 +330,6 @@ task executor-text
       thread_local! { static __TERM_EPOLL: std::cell::RefCell<Option<__TermEpoll>> = const { std::cell::RefCell::new(None) }; }
       #[cfg(any(target_os = "linux", target_os = "android"))]
       fn __term_wait_kernel(waits: &[__TermPollFd], timeout: i32) -> bool {
-          // one registration per descriptor, its read (EPOLLIN 1) and write (EPOLLOUT 4) together: epoll refuses a second add
           let mut merged: Vec<(i32, u32)> = Vec::new();
           for wait in waits {
               let bits: u32 = if wait.events == 4 { 4 } else { 1 };
@@ -250,13 +341,11 @@ task executor-text
           __TERM_EPOLL.with(|slot| {
               let mut slot = slot.borrow_mut();
               if slot.is_none() {
-                  // EPOLL_CLOEXEC
                   let poller = unsafe { __term_epoll_create1(0o2000000) };
                   if poller < 0 { return false; }
                   *slot = Some(__TermEpoll { fd: poller, active: Vec::new() });
               }
               let ep = slot.as_mut().unwrap();
-              // EPOLL_CTL_DEL (2) for descriptors no longer waited on this round
               for &(old_fd, _) in &ep.active {
                   if !merged.iter().any(|&(fd, _)| fd == old_fd) {
                       unsafe { __term_epoll_ctl(ep.fd, 2, old_fd, std::ptr::null_mut()); }
@@ -267,7 +356,6 @@ task executor-text
                   let mut event = __TermEpollEvent { events: bits, data: fd as u64 };
                   let had = ep.active.iter().any(|&(old_fd, _)| old_fd == fd);
                   let res = if had {
-                      // EPOLL_CTL_MOD (3); fall back to EPOLL_CTL_ADD (1) if the fd was closed and reused (ENOENT)
                       let r = unsafe { __term_epoll_ctl(ep.fd, 3, fd, &mut event) };
                       if r != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound {
                           unsafe { __term_epoll_ctl(ep.fd, 1, fd, &mut event) }
@@ -275,7 +363,6 @@ task executor-text
                           r
                       }
                   } else {
-                      // EPOLL_CTL_ADD (1); fall back to EPOLL_CTL_MOD (3) if already registered (EEXIST)
                       let r = unsafe { __term_epoll_ctl(ep.fd, 1, fd, &mut event) };
                       if r != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::AlreadyExists {
                           unsafe { __term_epoll_ctl(ep.fd, 3, fd, &mut event) }
@@ -305,20 +392,20 @@ task executor-text
       fn __term_wait_kernel(_waits: &[__TermPollFd], _timeout: i32) -> bool {
           false
       }
-      // a round that moved nothing, with sockets or the ring waited on: wait on them and the ring until one is ready or `wake`
-      // is due (the milliseconds left rounded up, so it never wakes early and spins). Whether it waited: with nothing noted it
-      // did not
       #[cfg(unix)]
       fn __term_wait_readiness(wake: Option<std::time::Instant>) -> bool {
           let mut waits = __TERM_READY.with(|ready| std::mem::take(&mut *ready.borrow_mut()));
           if waits.is_empty() && !__TERM_RING_WAIT.with(|wait| wait.replace(false)) {
               return false;
           }
-          let ring = match __TERM_RING.get() {
-              Some(Some(ring)) => ring,
-              _ => return false,
-          };
-          waits.push(__TermPollFd { fd: std::os::unix::io::AsRawFd::as_raw_fd(&ring.0), events: 1, revents: 0 });
+          if !__term_ring_made() {
+              return false;
+          }
+          let ring_fd = __TERM_LOCAL_RING.with(|cell| {
+              cell.borrow().as_ref().and_then(|opt| opt.as_ref().map(|ring| std::os::unix::io::AsRawFd::as_raw_fd(&ring.take)))
+          });
+          let Some(ring_fd) = ring_fd else { return false; };
+          waits.push(__TermPollFd { fd: ring_fd, events: 1, revents: 0 });
           let timeout = match wake {
               Some(at) => {
                   let left = at.saturating_duration_since(std::time::Instant::now()).as_nanos();
@@ -334,21 +421,46 @@ task executor-text
                   }
               }
           }
-          let mut taken = [0u8; 64];
-          let mut take: &std::os::unix::net::UnixStream = &ring.0;
-          while matches!(std::io::Read::read(&mut take, &mut taken), Ok(count) if count > 0) {}
+          __TERM_LOCAL_RING.with(|cell| {
+              if let Some(Some(ring)) = cell.borrow().as_ref() {
+                  let mut taken = [0u8; 64];
+                  let mut take: &std::os::unix::net::UnixStream = &ring.take;
+                  while matches!(std::io::Read::read(&mut take, &mut taken), Ok(count) if count > 0) {}
+              }
+          });
           true
       }
-      // Thread-pool hand-back: a blocking native call that cannot finish
-      // on this thread (a file read, an HTTP request) runs on the runtime's elastic worker pool, and its answer is handed back.
-      // How many are out, and the channel each one's completion comes back on: the count is settled when the driver RECEIVES
-      // a completion, never when a task reads the answer, so a hand-back nobody reads still leaves it
+      #[cfg(not(unix))]
+      fn __term_wait_readiness(wake: Option<std::time::Instant>) -> bool {
+          if !__TERM_RING_WAIT.with(|wait| wait.replace(false)) {
+              return false;
+          }
+          let signal = __term_ensure_local_signal();
+          let mut flag = signal.0.lock().unwrap_or_else(|e| e.into_inner());
+          if *flag {
+              *flag = false;
+              return true;
+          }
+          match wake {
+              Some(at) => {
+                  let left = at.saturating_duration_since(std::time::Instant::now());
+                  if !left.is_zero() {
+                      let (mut guard, _) = signal.1.wait_timeout(flag, left).unwrap_or_else(|e| e.into_inner());
+                      *guard = false;
+                  }
+              }
+              None => {
+                  let mut guard = signal.1.wait(flag).unwrap_or_else(|e| e.into_inner());
+                  *guard = false;
+              }
+          }
+          true
+      }
+      // THE HAND-BACK: a native call that cannot finish on this thread runs on the elastic worker pool
       thread_local! { static __TERM_HANDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
       thread_local! { static __TERM_DONE: (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>) = std::sync::mpsc::channel(); }
       #[allow(dead_code)]
       type __TermWork = Box<dyn FnOnce() + Send>;
-      // the elastic pool: starts with 4 base workers and spawns on demand up to `cap` (scaled from available parallelism,
-      // clamped between 8 and 32) so long-lived watchers or child processes never starve async blocking jobs
       #[allow(dead_code)]
       struct __TermPoolState { queue: std::collections::VecDeque<__TermWork>, busy: usize, spawned: usize }
       #[allow(dead_code)]
@@ -357,7 +469,8 @@ task executor-text
       struct __TermBusyGuard<'a>(&'a __TermPool);
       impl<'a> Drop for __TermBusyGuard<'a> {
           fn drop(&mut self) {
-              if let Ok(mut state) = self.0.state.lock() { state.busy = state.busy.saturating_sub(1); }
+              let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+              state.busy = state.busy.saturating_sub(1);
           }
       }
       #[allow(dead_code)]
@@ -367,13 +480,13 @@ task executor-text
           let pool = pool.clone();
           std::thread::spawn(move || loop {
               let next = {
-                  let mut state = match pool.state.lock() { Ok(s) => s, Err(_) => return };
+                  let mut state = pool.state.lock().expect("term worker pool mutex poisoned");
                   loop {
                       if let Some(work) = state.queue.pop_front() {
                           state.busy += 1;
                           break work;
                       }
-                      state = match pool.wake.wait(state) { Ok(s) => s, Err(_) => return };
+                      state = pool.wake.wait(state).expect("term worker pool mutex poisoned");
                   }
               };
               let _guard = __TermBusyGuard(&pool);
@@ -399,7 +512,8 @@ task executor-text
       #[allow(dead_code)]
       fn __term_pool_submit(job: __TermWork) {
           let pool = __term_pool();
-          let spawn = if let Ok(mut state) = pool.state.lock() {
+          let spawn = {
+              let mut state = pool.state.lock().expect("term worker pool mutex poisoned");
               state.queue.push_back(job);
               let needed = state.busy + state.queue.len();
               if needed > state.spawned && state.spawned < pool.cap {
@@ -408,22 +522,18 @@ task executor-text
               } else {
                   false
               }
-          } else {
-              return;
           };
           if spawn {
               __term_pool_spawn(pool);
           }
           pool.wake.notify_one();
       }
-      // the answer of a call handed out, read on this thread once a worker has stored it; a worker panic is stored and
-      // re-propagated cleanly on poll instead of leaving the waiter hung forever
       #[allow(dead_code)]
       struct __TermHandBack<T> { slot: std::sync::Arc<std::sync::Mutex<Option<std::thread::Result<T>>>> }
       impl<T> std::future::Future for __TermHandBack<T> {
           type Output = T;
           fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<T> {
-              let answer = self.slot.lock().ok().and_then(|mut slot| slot.take());
+              let answer = self.slot.lock().expect("term hand-back slot mutex poisoned").take();
               match answer {
                   Some(Ok(value)) => {
                       __term_progressed();
@@ -440,24 +550,30 @@ task executor-text
               }
           }
       }
-      // `work`, a blocking call, run on the pool: one more handed out, its answer or panic stored, its completion sent back.
       #[allow(dead_code)]
       fn __term_hand_back<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> __TermHandBack<T> {
           __TERM_HANDED.with(|handed| handed.set(handed.get() + 1));
           let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
           let filled = slot.clone();
           let done = __TERM_DONE.with(|channel| channel.0.clone());
+          #[cfg(unix)]
+          let wake_target = __term_ensure_local_ring();
+          #[cfg(not(unix))]
+          let wake_target = __term_ensure_local_signal();
           let job: __TermWork = Box::new(move || {
               let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
               if let Ok(mut slot) = filled.lock() { *slot = Some(outcome); }
               let _ = done.send(());
-              // a wait in poll ends now, rather than when a socket is ready
-              __term_ring();
+              #[cfg(unix)]
+              if let Some(give) = wake_target {
+                  __term_ring_one(&give);
+              }
+              #[cfg(not(unix))]
+              __term_signal_one(&wake_target);
           });
           __term_pool_submit(job);
           __TermHandBack { slot }
       }
-      // the completions already back, each settling one hand-back: whether there were any
       #[allow(dead_code)]
       fn __term_settled() -> bool {
           let mut any = false;
@@ -468,30 +584,36 @@ task executor-text
           any
       }
       #[allow(dead_code)]
+      struct __TermCatchGuard(bool);
+      impl Drop for __TermCatchGuard {
+          fn drop(&mut self) {
+              __TERM_CATCHING.with(|c| c.set(self.0));
+          }
+      }
+      #[allow(dead_code)]
       fn __term_spawn<T: 'static>(work: impl std::future::Future<Output = T> + 'static) {
           let mut work: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> = Box::pin(async move { let _ = work.await; });
           let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-          // queued work is no job's own: a raise in it ends the program, unless it is a job, which sets this again
-          let held = __TERM_CATCHING.with(|c| c.replace(false));
-          let pending = work.as_mut().poll(&mut context).is_pending();
-          __TERM_CATCHING.with(|c| c.set(held));
+          let pending = {
+              let _catch_guard = __TermCatchGuard(__TERM_CATCHING.with(|c| c.replace(false)));
+              work.as_mut().poll(&mut context).is_pending()
+          };
           if pending {
               __TERM_SPAWNED.with(|queue| queue.borrow_mut().push(work));
           } else {
               __term_progressed();
           }
       }
-      // one round over the queued work, each polled once: what finishes is dropped, and what the polled work queued in turn
-      // goes after what is still waiting
       #[allow(dead_code)]
       fn __term_step() {
           let mut context = std::task::Context::from_waker(std::task::Waker::noop());
           let pending: Vec<_> = __TERM_SPAWNED.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
           let mut waiting = Vec::new();
           for mut work in pending {
-              let held = __TERM_CATCHING.with(|c| c.replace(false));
-              let ready = work.as_mut().poll(&mut context).is_ready();
-              __TERM_CATCHING.with(|c| c.set(held));
+              let ready = {
+                  let _catch_guard = __TermCatchGuard(__TERM_CATCHING.with(|c| c.replace(false)));
+                  work.as_mut().poll(&mut context).is_ready()
+              };
               if ready {
                   __term_progressed();
               } else {
@@ -504,7 +626,6 @@ task executor-text
               *queued = waiting;
           });
       }
-      // run the queued work until none of it can go further without waiting (`run-pending`)
       #[allow(dead_code)]
       fn __term_drain() {
           loop {
@@ -515,8 +636,6 @@ task executor-text
               }
           }
       }
-      // a timer: ready once its time is due. Not due, it notes when it will be, so a driver with nothing else to run sleeps
-      // the thread until then rather than spinning
       struct __TermSleep { at: std::time::Instant }
       impl std::future::Future for __TermSleep {
           type Output = ();
@@ -535,7 +654,6 @@ task executor-text
       fn __term_sleep(ms: i64) -> __TermSleep {
           __TermSleep { at: std::time::Instant::now() + std::time::Duration::from_millis(ms.max(0) as u64) }
       }
-      // a wait for `done` to hold, running the queued work meanwhile: a job's `wait` is one, so the job it waits on runs
       struct __TermUntil<F: Fn() -> bool> { done: F }
       impl<F: Fn() -> bool> std::future::Future for __TermUntil<F> {
           type Output = ();
@@ -557,7 +675,6 @@ task executor-text
       fn __term_until<F: Fn() -> bool>(done: F) -> __TermUntil<F> {
           __TermUntil { done }
       }
-      // give the other work a turn once: the preemption budget's yield
       struct __TermYield { yielded: bool }
       impl std::future::Future for __TermYield {
           type Output = ();
@@ -575,9 +692,6 @@ task executor-text
       fn __term_yield() -> __TermYield {
           __TermYield { yielded: false }
       }
-      // run an asynchronous entry to its answer, with the queued work running beside it, sleeping the thread only while
-      // every future waits on a timer, a hand-back or a socket. A round that ends no wait, with no timer due and nothing handed out, is
-      // a program waiting on something nothing can finish, and it stops rather than hanging
       #[allow(dead_code)]
       fn __term_block_on<T>(entry: impl std::future::Future<Output = T>) -> T {
           let mut entry = std::pin::pin!(entry);
@@ -586,29 +700,20 @@ task executor-text
               let before = __TERM_PROGRESS.with(|p| p.get());
               __TERM_WAKE.with(|wake| wake.set(None));
               #[cfg(unix)]
-              {
-                  __TERM_READY.with(|ready| ready.borrow_mut().clear());
-                  __TERM_RING_WAIT.with(|wait| wait.set(false));
-              }
+              __TERM_READY.with(|ready| ready.borrow_mut().clear());
+              __TERM_RING_WAIT.with(|wait| wait.set(false));
               if let std::task::Poll::Ready(value) = entry.as_mut().poll(&mut context) {
                   return value;
               }
               __term_step();
               if __TERM_PROGRESS.with(|p| p.get()) == before {
-                  // a completion already back: its waiter reads it next round
                   if __term_settled() {
                       continue;
                   }
                   let wake = __TERM_WAKE.with(|wake| wake.get());
-                  // a socket waits: poll until one is ready, a hand-back rings or the next timer is due. Its completion is
-                  // already on the channel, and the next round settles it
-                  #[cfg(unix)]
-                  {
-                      if __term_wait_readiness(wake) {
-                          continue;
-                      }
+                  if __term_wait_readiness(wake) {
+                      continue;
                   }
-                  // work handed out: sleep until it comes back, or until the next timer is due
                   if __TERM_HANDED.with(|handed| handed.get()) > 0 {
                       let back = __TERM_DONE.with(|channel| match wake {
                           Some(at) => channel.1.recv_timeout(at.saturating_duration_since(std::time::Instant::now())).is_ok(),

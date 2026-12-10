@@ -35,11 +35,15 @@ load @term/base/text
   find split
   find to-upper-case
 
-# the stack an entry runs on, 1 GiB of address space
+load ./node
+  find statement
+  find type
+
+# the stack an entry runs on, 16 MiB (safe across macOS, Linux, mobile, and containers)
 task entry-stack-bytes
   like number
 
-  back 1073741824
+  back 16777216
 
 # the entries a program is run by, in the order one is chosen when none is named
 task entry-names
@@ -181,7 +185,112 @@ task entry-spelling
       back 'main_'
   back spelled
 
-# `\b<keyword> <name>\(\)`: the declaration of a task that takes nothing
+# replace double-quoted string contents, optional single-quoted string contents
+# (for JS/TS), and `//` / `/* ... */` comments with spaces while keeping newlines
+# and exact character offsets so text fallback scanners never match inside strings
+# or comments
+task mask-strings-and-comments
+  take source, like text
+  take mask-single, like boolean
+
+  like text
+
+  mark private
+
+  save size, source/length
+  save pieces, make list
+  save index, 0
+
+  walk test
+    hook test, is-below(index, size)
+    hook hold
+      save one, char-at(source, index)
+      save next, ''
+      fork test, is-below(add(index, 1), size)
+        hold
+          save next, char-at(source, add(index, 1))
+      # line comment `// ...`
+      fork test, and(is-equal(one, '/'), is-equal(next, '/'))
+        hold
+          push(pieces, '  ')
+          save index, add(index, 2)
+          walk test
+            hook test
+              and(is-below(index, size), is-unequal(char-at(source, index), '\n'))
+            hook hold
+              push(pieces, ' ')
+              save index, add(index, 1)
+          turn next
+      # block comment `/* ... */`
+      fork test, and(is-equal(one, '/'), is-equal(next, '*'))
+        hold
+          push(pieces, '  ')
+          save index, add(index, 2)
+          walk test
+            hook test, is-below(index, size)
+            hook hold
+              save current, char-at(source, index)
+              fork test
+                and
+                  is-equal(current, '*')
+                  and(is-below(add(index, 1), size), is-equal(char-at(source, add(index, 1)), '/'))
+                hold
+                  push(pieces, '  ')
+                  save index, add(index, 2)
+                  halt
+              fork test, is-equal(current, '\n')
+                hold
+                  push(pieces, '\n')
+                miss
+                  push(pieces, ' ')
+              save index, add(index, 1)
+          turn next
+      # quoted string literal
+      fork test
+        or(is-equal(one, '"'), and(mask-single, is-equal(one, '\'')))
+        hold
+          save quote, one
+          push(pieces, ' ')
+          save index, add(index, 1)
+          walk test
+            hook test, is-below(index, size)
+            hook hold
+              save current, char-at(source, index)
+              fork test, is-equal(current, '\\')
+                hold
+                  push(pieces, ' ')
+                  save index, add(index, 1)
+                  fork test, is-below(index, size)
+                    hold
+                      fork test, is-equal(char-at(source, index), '\n')
+                        hold
+                          push(pieces, '\n')
+                        miss
+                          push(pieces, ' ')
+                      save index, add(index, 1)
+                  turn next
+              fork test, is-equal(current, quote)
+                hold
+                  push(pieces, ' ')
+                  save index, add(index, 1)
+                  halt
+              fork test, is-equal(current, '\n')
+                hold
+                  push(pieces, '\n')
+                miss
+                  push(pieces, ' ')
+              save index, add(index, 1)
+          turn next
+      push(pieces, one)
+      save index, add(index, 1)
+  save out, ''
+  walk pieces
+    take chunk
+    save out, '{out}{chunk}'
+  back out
+
+# `\b<keyword> <name>\(\)`: the declaration of a task that takes nothing,
+# ignoring occurrences inside comments and string literals
 task declares-entry
   take emitted, like text
   take keyword, like text
@@ -191,15 +300,49 @@ task declares-entry
 
   mark private
 
-  walk positions-of(emitted, '{keyword} {spelled}()')
+  save masked, mask-strings-and-comments(emitted, is-equal(keyword, 'function'))
+
+  walk positions-of(masked, '{keyword} {spelled}()')
     take at
     fork test, is-equal(at, 0)
       hold
         back true
-    fork test, not(word-code(char-code-at(emitted, subtract(at, 1))))
+    fork test, not(word-code(char-code-at(masked, subtract(at, 1))))
       hold
         back true
   back false
+
+# AST-based entry lookup: finds a zero-parameter top-level `statement/function`
+# matching `named` (or `entry-names()` in order) and returns its backend spelling
+task entry-of-program
+  take backend, like text
+  take program, like list, like statement
+  take named, like maybe, like text
+
+  like maybe, like text
+
+  save names, make list
+
+  sift named
+    case some
+      link one
+      push(names, one)
+    case none
+      save names, entry-names()
+  walk names
+    take candidate
+    walk program
+      take item
+      sift item
+        case function
+          link fn-name
+          link fn-params
+          fork test, and(is-equal(fn-name, candidate), is-equal(fn-params/length, 0))
+            hold
+              save spelled, entry-spelling(backend, candidate)
+              back make some, spelled
+        miss save nothing, 0
+  back make none
 
 # the entry `emitted` defines: `named`, or the first of the entry names it has, as
 # the backend spells it
@@ -286,7 +429,8 @@ task arrow-tail-at
       back make arrow-tail/bare
   back make arrow-tail/refused
 
-# `(async )?fn <entry>\(\)( -> ([^{]+))?\s*\{`, its leftmost match
+# `(async )?fn <entry>\(\)( -> ([^{]+))?\s*\{`, its leftmost match outside
+# comments and string literals
 task rust-signature
   take emitted, like text
   take entry, like text
@@ -295,23 +439,28 @@ task rust-signature
 
   mark private
 
+  save masked, mask-strings-and-comments(emitted, false)
   save head, 'fn {entry}()'
 
-  walk positions-of(emitted, head)
+  walk positions-of(masked, head)
     take at
-    sift arrow-tail-at(emitted, add(at, head/length))
+    fork test
+      and(is-above(at, 0), word-code(char-code-at(masked, subtract(at, 1))))
+      hold
+        turn next
+    sift arrow-tail-at(masked, add(at, head/length))
       case typed
         link answers
         save found
           make signature
-            bind async, preceded-by(emitted, at, 'async ')
+            bind async, preceded-by(masked, at, 'async ')
             bind throws, false
             bind answers, make some, answers
         back make some, found
       case bare
         save found
           make signature
-            bind async, preceded-by(emitted, at, 'async ')
+            bind async, preceded-by(masked, at, 'async ')
             bind throws, false
         back make some, found
       case refused
@@ -335,6 +484,7 @@ task preceded-by
   back is-equal(substring(text, subtract(at, size), at), before)
 
 # `func <entry>\(\)( async)?( throws)?( -> ([^{]+))?\s*\{`, its leftmost match
+# outside comments and string literals
 task swift-signature
   take emitted, like text
   take entry, like text
@@ -343,23 +493,28 @@ task swift-signature
 
   mark private
 
+  save masked, mask-strings-and-comments(emitted, false)
   save head, 'func {entry}()'
 
-  walk positions-of(emitted, head)
+  walk positions-of(masked, head)
     take at
+    fork test
+      and(is-above(at, 0), word-code(char-code-at(masked, subtract(at, 1))))
+      hold
+        turn next
     save k, add(at, head/length)
     # each optional word is taken when it is there; `( async)?( throws)?` backtracks
     # only to fit the tail, and the
     # tail cannot start with either word, so taking them is the only way it fits
-    save is-async, starts-with(substring(emitted, k), ' async')
+    save is-async, starts-with(substring(masked, k), ' async')
     fork test, is-async
       hold
         save k, add(k, 6)
-    save throws, starts-with(substring(emitted, k), ' throws')
+    save throws, starts-with(substring(masked, k), ' throws')
     fork test, throws
       hold
         save k, add(k, 7)
-    sift arrow-tail-at(emitted, k)
+    sift arrow-tail-at(masked, k)
       case typed
         link answers
         save found
@@ -378,7 +533,8 @@ task swift-signature
         save nothing, 0
   back make none
 
-# `fun <entry>\(\)\s*:\s*([^={]+)`, its leftmost match's type, as `trim` leaves it
+# `fun <entry>\(\)\s*:\s*([^={]+)`, its leftmost match's type outside comments
+# and string literals, as `trim` leaves it
 task kotlin-answers
   take emitted, like text
   take entry, like text
@@ -387,23 +543,28 @@ task kotlin-answers
 
   mark private
 
+  save masked, mask-strings-and-comments(emitted, false)
   save head, 'fun {entry}()'
-  save size, emitted/length
+  save size, masked/length
 
-  walk positions-of(emitted, head)
+  walk positions-of(masked, head)
     take at
+    fork test
+      and(is-above(at, 0), word-code(char-code-at(masked, subtract(at, 1))))
+      hold
+        turn next
     save k, add(at, head/length)
     walk test
-      hook test, and(is-below(k, size), whitespace-code(char-code-at(emitted, k)))
+      hook test, and(is-below(k, size), whitespace-code(char-code-at(masked, k)))
       hook hold
         save k, add(k, 1)
-    fork test, and(is-below(k, size), is-equal(char-at(emitted, k), ':'))
+    fork test, and(is-below(k, size), is-equal(char-at(masked, k), ':'))
       hold
         save k, add(k, 1)
         save spaces, k
         walk test
           hook test
-            and(is-below(k, size), whitespace-code(char-code-at(emitted, k)))
+            and(is-below(k, size), whitespace-code(char-code-at(masked, k)))
           hook hold
             save k, add(k, 1)
         # one or more characters that are neither `=` nor `{`; the whitespace before
@@ -412,16 +573,119 @@ task kotlin-answers
         walk test
           hook test
             and is-below(end, size)
-              and(is-unequal(char-at(emitted, end), '='), is-unequal(char-at(emitted, end), '\{'))
+              and(is-unequal(char-at(masked, end), '='), is-unequal(char-at(masked, end), '\{'))
           hook hold
             save end, add(end, 1)
         fork test, is-above(end, k)
           hold
-            save found, js-trim(substring(emitted, k, end))
+            save found, js-trim(substring(masked, k, end))
             back make some, found
         fork test, is-above(k, spaces)
           hold
             back make some, ''
+  back make none
+
+# AST-derived entry characteristics (async, raises, silent) for a top-level
+# zero-parameter `statement/function` matching `entry`, merging inferred raises
+# or return types from masked `emitted` when not explicitly annotated on the AST
+form entry-metadata
+  link async, like boolean
+  link raises, like boolean
+  link silent, like boolean
+
+task program-entry-metadata
+  take program, like list, like statement
+  take backend, like text
+  take emitted, like text
+  take entry, like text
+
+  like maybe, like entry-metadata
+
+  walk program
+    take item
+    sift item
+      case function
+        fork test
+          and(is-equal(entry-spelling(backend, name), entry), is-equal(params/length, 0))
+          hold
+            save is-async, async
+            save does-raise, is-above(raises/length, 0)
+            save silent, true
+            save has-explicit-result, false
+            sift result
+              case some
+                link result-type
+                save has-explicit-result, true
+                sift result-type
+                  case unit
+                    save silent, true
+                  miss
+                    save silent, false
+              case none
+                save silent, true
+            # merge backend-inferred raise / return annotations (e.g. inferred
+            # `Result` or `throws` from body effects) via masked signature scan
+            fork test, is-equal(backend, 'rust')
+              hold
+                sift rust-signature(emitted, entry)
+                  case some
+                    link known
+                    fork test, known/async
+                      hold
+                        save is-async, true
+                    sift known/answers
+                      case some
+                        link written
+                        save trimmed, js-trim(written)
+                        fork test, starts-with(trimmed, 'std::result::Result')
+                          hold
+                            save does-raise, true
+                        fork test, not(has-explicit-result)
+                          hold
+                            save silent
+                              or(is-equal(trimmed, '()'), answers-unit-result(trimmed))
+                      case none
+                        save nothing, 0
+                  case none
+                    save nothing, 0
+            fork test, is-equal(backend, 'swift')
+              hold
+                sift swift-signature(emitted, entry)
+                  case some
+                    link known
+                    fork test, known/async
+                      hold
+                        save is-async, true
+                    fork test, known/throws
+                      hold
+                        save does-raise, true
+                    fork test, not(has-explicit-result)
+                      hold
+                        sift known/answers
+                          case some
+                            link written
+                            save silent, is-equal(js-trim(written), 'Void')
+                          case none
+                            save silent, true
+                  case none
+                    save nothing, 0
+            fork test, is-equal(backend, 'kotlin')
+              hold
+                fork test, not(has-explicit-result)
+                  hold
+                    sift kotlin-answers(emitted, entry)
+                      case some
+                        link answers
+                        save silent, is-equal(answers, 'Unit')
+                      case none
+                        save silent, true
+            save found
+              make entry-metadata
+                bind async, is-async
+                bind raises, does-raise
+                bind silent, silent
+            back make some, found
+      miss save nothing, 0
   back make none
 
 # whether a Rust answer is `std::result::Result<(), ...>`
@@ -512,6 +776,19 @@ task console-mark-literal
   back ''
 
 # ---- the main ----
+# AST-aware entry point: inspects `program` directly when available, falling
+# back to masked source inspection only if `entry` is not a top-level AST task
+task native-main-for-program
+  take backend, like text
+  take program, like list, like statement
+  take emitted, like text
+  take entry, like text
+  take threads, like boolean
+
+  like text
+
+  back native-main-with(backend, emitted, entry, threads, program-entry-metadata(program, backend, emitted, entry))
+
 # the main for `entry` (already spelled for the backend) in `emitted`, to be
 # appended to it. `threads` false is a Rust
 # main with no thread of its own, for WebAssembly under WASI
@@ -522,6 +799,19 @@ task native-main
   take threads, like boolean
 
   like text
+
+  back native-main-with(backend, emitted, entry, threads, make none)
+
+task native-main-with
+  take backend, like text
+  take emitted, like text
+  take entry, like text
+  take threads, like boolean
+  take meta, like maybe, like entry-metadata
+
+  like text
+
+  mark private
 
   # node runs the entry on its own event loop, which ends the process when nothing
   # is left pending. An entry still
@@ -561,31 +851,38 @@ task native-main
       back join-lines(lines)
   fork test, is-equal(backend, 'rust')
     hold
-      save signature, rust-signature(emitted, entry)
       save is-async, false
-      save answers, make none
-      sift signature
-        case some
-          link known
-          save is-async, known/async
-          sift known/answers
-            case some
-              link written
-              save trimmed, js-trim(written)
-              save answers, make some, trimmed
-            case none
-              save nothing, 0
-        case none
-          save nothing, 0
       save raises, false
       save silent, true
-      sift answers
+      sift meta
         case some
-          link text
-          save raises, starts-with(text, 'std::result::Result')
-          save silent, or(is-equal(text, '()'), answers-unit-result(text))
+          link known-meta
+          save is-async, known-meta/async
+          save raises, known-meta/raises
+          save silent, known-meta/silent
         case none
-          save nothing, 0
+          save signature, rust-signature(emitted, entry)
+          save answers, make none
+          sift signature
+            case some
+              link known
+              save is-async, known/async
+              sift known/answers
+                case some
+                  link written
+                  save trimmed, js-trim(written)
+                  save answers, make some, trimmed
+                case none
+                  save nothing, 0
+            case none
+              save nothing, 0
+          sift answers
+            case some
+              link text
+              save raises, starts-with(text, 'std::result::Result')
+              save silent, or(is-equal(text, '()'), answers-unit-result(text))
+            case none
+              save nothing, 0
       save called, '{entry}()'
       fork test, is-async
         hold
@@ -608,72 +905,65 @@ task native-main
           save body, '\{ {finished}; String::new() \}'
       save lines, make list
       push(lines, 'fn main() \{')
-      # a lowered console with a version mark answers `--version` and `-V` directly
-      # from read-only data before
-      # spawning the 1 GiB stack thread or constructing the route table
-      # (07-the-binary.md L1/L2). When the console
-      # defines a `before-console` pre-dispatch hook, only take the zero-thread
-      # shortcut when no version-dispatch
-      # override, user default (`need.tree`), or project `need @term/code` is active
+      # a lowered console with a version mark and no `before_console` pre-dispatch
+      # hook answers `--version` and `-V` directly without spawning a thread;
+      # when `before_console` is defined, always dispatch through the program so
+      # custom pre-dispatch logic runs (never inject compiler-specific env/file probes)
       save mark-literal, console-mark-literal(emitted)
       fork test, is-unequal(mark-literal, '')
         hold
+          save masked-rust, mask-strings-and-comments(emitted, false)
           save before-head, 'fn before'
-          save has-before, is-above(index-of(emitted, '{before-head}_console('), -1)
-          push(lines, '    let mut __args = std::env::args_os();')
-          push lines
-            '    if let (Some(_), Some(__flag), None) = (__args.next(), __args.next(), __args.next()) \{'
-          push(lines, '        if __flag == "--version" || __flag == "-V" \{')
-          fork test, has-before
+          save has-before, is-above(index-of(masked-rust, '{before-head}_console('), -1)
+          fork test, not(has-before)
             hold
+              push(lines, '    let mut __args = std::env::args_os();')
               push lines
-                '            let __fast = std::env::var_os("TERM_VERSION").is_none()'
-              push lines
-                '                && std::env::var_os("TERM_NEED_SWITCH").is_none()'
-              push lines
-                '                && std::env::var_os("TERM_NEED_DEPTH").is_none()'
-              push lines
-                '                && std::env::var_os("TERM_NEED_TRAIL").is_none()'
-              push lines
-                '                && std::env::var_os("TERM_NEED").is_none()'
-              push lines
-                '                && std::env::var_os("HOME").map(|h| \{ let b = std::path::Path::new(&h).join(".base/@term/code"); !b.join("need.term").exists() && !b.join("need.tree").exists() \}).unwrap_or(true)'
-              push lines
-                '                && std::env::current_dir().ok().map(|mut d| \{ loop \{ let p = d.join("deck.term"); if let Ok(s) = std::fs::read_to_string(&p) \{ return !s.contains("need @term/code"); \} let q = d.join("deck.tree"); if let Ok(s) = std::fs::read_to_string(&q) \{ return !s.contains("need @term/code"); \} if !d.pop() \{ return true; \} \} \}).unwrap_or(true);'
-              push(lines, '            if __fast \{')
-              push(lines, '                println!("\{\}", "{mark-literal}");')
-              push(lines, '                return;')
-              push(lines, '            \}')
-            miss
+                '    if let (Some(_), Some(__flag), None) = (__args.next(), __args.next(), __args.next()) \{'
+              push(lines, '        if __flag == "--version" || __flag == "-V" \{')
               push(lines, '            println!("\{\}", "{mark-literal}");')
               push(lines, '            return;')
-          push(lines, '        \}')
-          push(lines, '    \}')
+              push(lines, '        \}')
+              push(lines, '    \}')
+      push(lines, '    fn __term_entry_run() -> String \{ {body} \}')
       push lines
-        '    let answer = std::thread::Builder::new().stack_size({entry-stack-bytes()}).spawn(|| {body}).unwrap().join();'
+        '    let answer = match std::thread::Builder::new().stack_size({entry-stack-bytes()}).spawn(__term_entry_run) \{'
+      push(lines, '        Ok(handle) => handle.join(),')
+      push(lines, '        Err(_) => match std::thread::Builder::new().spawn(__term_entry_run) \{')
+      push(lines, '            Ok(handle) => handle.join(),')
+      push(lines, '            Err(_) => Ok(__term_entry_run()),')
+      push(lines, '        \},')
+      push(lines, '    \};')
       push lines
         '    match answer \{ Ok(text) => print!("\{\}", text), Err(_) => std::process::exit(101) \}'
       push(lines, '\}')
       back join-lines(lines)
   fork test, is-equal(backend, 'swift')
     hold
-      save signature, swift-signature(emitted, entry)
       save is-async, false
       save raises, false
       save silent, true
-      sift signature
+      sift meta
         case some
-          link known
-          save is-async, known/async
-          save raises, known/throws
-          sift known/answers
+          link known-meta
+          save is-async, known-meta/async
+          save raises, known-meta/raises
+          save silent, known-meta/silent
+        case none
+          save signature, swift-signature(emitted, entry)
+          sift signature
             case some
-              link written
-              save silent, is-equal(js-trim(written), 'Void')
+              link known
+              save is-async, known/async
+              save raises, known/throws
+              sift known/answers
+                case some
+                  link written
+                  save silent, is-equal(js-trim(written), 'Void')
+                case none
+                  save nothing, 0
             case none
               save nothing, 0
-        case none
-          save nothing, 0
       save attempt, ''
       fork test, raises
         hold
@@ -707,7 +997,7 @@ task native-main
                   save handler, 'termUnhandled(error)'
               back 'do \{ {run} \} catch \{ {handler} \}'
           back run
-      save value, '__termAnswer = "\\({attempt}{entry}())"'
+      save value, '__termResult.set("\\({attempt}{entry}())")'
       fork test, silent
         hold
           save value, '{attempt}{entry}()'
@@ -722,27 +1012,42 @@ task native-main
             hold
               save call, 'do \{ {value} \} catch \{ termUnhandled(error) \}'
       save lines, make list
-      push(lines, 'var __termAnswer = ""')
+      fork test, not(silent)
+        hold
+          push(lines, 'final class __TermEntryResult: @unchecked Sendable \{')
+          push(lines, '    private let lock = NSLock()')
+          push(lines, '    private var value = ""')
+          push(lines, '    func set(_ next: String) \{ lock.lock(); value = next; lock.unlock() \}')
+          push(lines, '    func get() -> String \{ lock.lock(); defer \{ lock.unlock() \}; return value \}')
+          push(lines, '\}')
+          push(lines, 'let __termResult = __TermEntryResult()')
       push(lines, 'let __termDone = DispatchSemaphore(value: 0)')
       push(lines, 'let __termThread = Thread \{ {call}; __termDone.signal() \}')
       push(lines, '__termThread.stackSize = {entry-stack-bytes()}')
       push(lines, '__termThread.start()')
       push(lines, '__termDone.wait()')
-      push(lines, 'print(__termAnswer, terminator: "")')
+      fork test, not(silent)
+        hold
+          push(lines, 'print(__termResult.get(), terminator: "")')
       back join-lines(lines)
   save suspending, false
-
-  walk positions-of(emitted, 'suspend fun {entry}()')
-    take at
-    save suspending, true
   save silent, true
-
-  sift kotlin-answers(emitted, entry)
+  sift meta
     case some
-      link answers
-      save silent, is-equal(answers, 'Unit')
+      link known-meta
+      save suspending, known-meta/async
+      save silent, known-meta/silent
     case none
-      save nothing, 0
+      save masked-kotlin, mask-strings-and-comments(emitted, false)
+      walk positions-of(masked-kotlin, 'suspend fun {entry}()')
+        take at
+        save suspending, true
+      sift kotlin-answers(emitted, entry)
+        case some
+          link answers
+          save silent, is-equal(answers, 'Unit')
+        case none
+          save nothing, 0
   save called, '{entry}()'
 
   fork test, suspending

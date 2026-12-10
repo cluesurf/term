@@ -133,6 +133,7 @@ load ./unit-mill
   find graph-template-set
   find graph-templates
   find entry-warnings
+  find writes-fuse
 
 load ./explain
   find unit-inputs
@@ -1240,8 +1241,8 @@ task key-as
   back hash-fields(fields)
 
 # whether canonical trivia-free cutoff is permitted for this run: disabled whenever
-# source maps are requested (explicit flag or in switch-key) so emitted positions
-# always match exact raw source line numbers
+# source maps or call-frame tracing are requested so emitted positions always match
+# exact raw source line numbers
 task canonical-allowed
   take run, like separate-run
 
@@ -1255,7 +1256,79 @@ task canonical-allowed
     hold
       back false
   save switch-key, given/switch-key
-  back not(contains(switch-key(), 'source-map'))
+  save active, switch-key()
+  back
+    and not(contains(active, 'source-map'))
+      not(contains(active, 'trace-frames'))
+
+# serialize ONLY the emitted module payloads of a unit answer (without stubs or
+# spans), so canonical reuse and `TERM_CACHE_VERIFY=hits` can inspect the actual
+# emitted runtime code directly across all backends without host binds
+task emitted-files-stored
+  take run, like separate-run
+  take answer, like unit-answer
+
+  like text
+
+  mark private
+
+  sift answer/build
+    case some
+      link built
+      save files-only
+        make unit-build
+          bind files, built/files
+          bind stubs, make list
+          bind interface-hash, ''
+          bind defs, make none
+          bind docks, make none
+          bind roll, make none
+          bind warnings, make list
+          bind open-claims, make none
+          bind obligations, make none
+      save wrapped
+        make unit-answer
+          bind refused, make none
+          bind build, make some, files-only
+      save store, run/given/store
+      back portable-write(run/portable, store(wrapped))
+    case none
+      back ''
+
+# whether a unit's emitted runtime code carries line-stamped frame sites (from
+# `stamp-sites` on `halt`/raises or `trace-frames`): when present, canonical
+# trivia-free reuse must be disabled so comment/blank-line edits never leave stale
+# runtime stack-frame line numbers in the emitted output
+task has-stamped-runtime-sites
+  take run, like separate-run
+  take answer, like unit-answer
+
+  like boolean
+
+  mark private
+
+  save emitted, emitted-files-stored(run, answer)
+  back
+    or contains(emitted, '__termRaised(')
+      or contains(emitted, '__termFrame(')
+        or contains(emitted, '__termTop(')
+          or(contains(emitted, '__site ='), contains(emitted, '__termCoverHit('))
+
+# whether a unit answer may be stored or reused under canonical trivia-free keys:
+# must have zero diagnostics (no errors or warnings) AND zero line-stamped runtime
+# frame sites in its emitted code
+task is-canonically-reusable
+  take run, like separate-run
+  take answer, like unit-answer
+
+  like boolean
+
+  mark private
+
+  fork test, not(is-clean-answer(answer))
+    hold
+      back false
+  back not(has-stamped-runtime-sites(run, answer))
 
 # whether a unit answer has zero diagnostics (no refusal errors and no warnings):
 # only clean answers may be stored or reused under canonical trivia-free keys so
@@ -1930,7 +2003,8 @@ form canonical-hit
   link answer, like unit-answer
 
 # fast canonical lookup: reads `surface-canon:<canon-key>` and resolves the unit
-# without milling or parsing when only comments or formatting changed
+# without milling or parsing when only comments or formatting changed, refusing
+# reuse whenever the cached emitted runtime code holds line-stamped frame sites
 task try-canonical-fast
   take run, like separate-run
   take state, like unit-state
@@ -1954,7 +2028,7 @@ task try-canonical-fast
           sift restore(portable-read(run/portable, held))
             case some
               link ans
-              fork test, is-clean-answer(ans)
+              fork test, is-canonically-reusable(run, ans)
                 hold
                   back
                     make some
@@ -1994,7 +2068,7 @@ task try-canonical-named
       sift restore(portable-read(run/portable, held))
         case some
           link ans
-          fork test, is-clean-answer(ans)
+          fork test, is-canonically-reusable(run, ans)
             hold
               cached-write('trace', 'surface-canon:{canon-key}', job, canon-named)
               back
@@ -2009,10 +2083,9 @@ task try-canonical-named
       save nothing, 0
   back make none
 
-# write canonical trivia-free index entries for a clean unit build so future
-# comment-only or formatting edits reuse it without milling, checking, or emitting.
-# Never writes refused units or units with warnings so diagnostic line numbers
-# remain exact.
+# write canonical trivia-free index entries for a clean unit build whose emitted
+# code carries no line-stamped runtime frame sites, so future comment-only or
+# formatting edits reuse it without milling, checking, or emitting.
 task write-canonical-entries
   take run, like separate-run
   take state, like unit-state
@@ -2028,7 +2101,7 @@ task write-canonical-entries
   sift state/built-answer
     case some
       link built
-      fork test, not(is-clean-answer(built))
+      fork test, not(is-canonically-reusable(run, built))
         hold
           back false
       save given, run/given
@@ -2049,8 +2122,7 @@ task write-canonical-entries
 
 # verify a canonical cache hit under `TERM_CACHE_VERIFY=hits`: rebuilds from scratch
 # and verifies the fresh build is also clean, has identical `interface-hash`,
-# identical emitted file set, and identical trace pointer (stub spans may shift by
-# comment/blank lines, which do not affect clean semantics or downstream keys)
+# identical emitted file set AND emitted runtime code, and identical trace pointer
 task verify-canonical-hit
   take run, like separate-run
   take state, like unit-state
@@ -2066,7 +2138,7 @@ task verify-canonical-hit
   save given, run/given
   save fresh, make-unit(run, state, checked-as)
 
-  fork test, not(is-clean-answer(fresh))
+  fork test, not(is-canonically-reusable(run, fresh))
     hold
       verify-same 'hits canonical-clean', state/label, 'clean', 'dirty'
   sift cached/build
@@ -2091,6 +2163,10 @@ task verify-canonical-hit
             state/label
             join(sort(cached-files, from-texts), '\n')
             join(sort(fresh-files, from-texts), '\n')
+          verify-same 'hits canonical-emit'
+            state/label
+            emitted-files-stored(run, cached)
+            emitted-files-stored(run, fresh)
         case none
           verify-same 'hits canonical-clean', state/label, 'built', 'none'
     case none
@@ -2873,7 +2949,7 @@ task answer-unit
           fork test, given/units/has(canon-memo-key)
             hold
               save memo-held, given/units/get(canon-memo-key)
-              fork test, is-clean-answer(memo-held)
+              fork test, is-canonically-reusable(run, memo-held)
                 hold
                   save found, make some, memo-held
         case some
@@ -3000,7 +3076,7 @@ task answer-unit
   fork test, given/has-units
     hold
       save given/units/{key}, answer
-      fork test, and(allow-canon, is-clean-answer(answer))
+      fork test, and(allow-canon, is-canonically-reusable(run, answer))
         hold
           fork test, is-equal(canon-key, '')
             hold
@@ -3032,14 +3108,126 @@ task job-named-key
 
   back named-key-as(job/run, job/state, job/checked-as)
 
+# whether a milled program states any rule, trait/instance law, hold, or derived
+# proof mark (`mark simp`/`mark ext`/`mark twin`) that requires dependency bodies
+task program-states-rule
+  take statements, like list, like statement
+
+  like boolean
+
+  mark private
+
+  walk statements
+    take one
+    sift one
+      case function
+        fork test
+          or theorem
+            or(simp, or(ext, is-unequal(twin-name, '')))
+          hold
+            back true
+      case mask
+        fork test
+          or is-above(laws/length, 0)
+            or(derive-ext, or(simp, is-unequal(twin-name, '')))
+          hold
+            back true
+      case instance
+        fork test, or(is-above(laws/length, 0), is-unequal(twin-name, ''))
+          hold
+            back true
+      case record-type
+        fork test, or(derive-ext, or(simp, is-unequal(twin-name, '')))
+          hold
+            back true
+      case hold
+        back true
+      miss turn next
+  back false
+
+# CST fallback check for `states-rule` when called without a `template-set`/`milled`
+# callback (e.g. `provedHeads` in `compile/separate.ts`): checks top-level `rule`
+# and `hold` heads as well as nested `rule`/`hold` laws inside `mask` and `suit`
+task cst-group-states-rule
+  take group, like node
+
+  like boolean
+
+  mark private
+
+  sift group
+    case group
+      link nodes
+      sift head-word(group)
+        case some
+          link word
+          fork test, or(is-equal(word, 'rule'), is-equal(word, 'hold'))
+            hold
+              back true
+          fork test, or(is-equal(word, 'mask'), is-equal(word, 'suit'))
+            hold
+              walk nodes
+                take child
+                sift child
+                  case group
+                    sift head-word(child)
+                      case some
+                        link child-word
+                        fork test, or(is-equal(child-word, 'rule'), is-equal(child-word, 'hold'))
+                          hold
+                            back true
+                      case none
+                        save nothing, 0
+                  miss turn next
+        case none
+          save nothing, 0
+    miss save nothing, 0
+  back false
+
+# whether a file's text could possibly contain a rule, mask/suit law, hold, proof
+# derivation mark, or `fuse` macro expansion
+task text-may-state-rule
+  take text, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or contains(text, 'rule')
+      or contains(text, 'hold')
+        or contains(text, 'mark ext')
+          or contains(text, 'mark simp')
+            or contains(text, 'mark twin')
+              writes-fuse(text)
+
+# milled rule check used by `under-proof-of` inside `compile-separate`: expands
+# `fuse` templates with the graph's `template-set` and inspects milled statements
+# (covering top-level `rule`, `mask`/`suit` laws, `hold`, and `fuse`-generated rules)
+task unit-states-rule
+  take given, like separate-given
+  take unit, like token-source
+  take template-set, like graph-template-set
+
+  like boolean
+
+  mark private
+
+  fork test, not(text-may-state-rule(unit/text))
+    hold
+      back false
+  save milled, given/milled
+  save result, milled(unit, template-set/templates, template-set/template-key)
+
+  fork test, result/ok
+    hold
+      back program-states-rule(result/program)
+  back states-rule(given, unit)
+
 # ---- the build ----
-# whether a file states a top-level `rule`, read off its parse (the build's own
-# memo). A group's head word is written
-# in the text as it is read, so a text without `rule` in it states none, and is not
-# parsed: the probe of a no-op parses
-# nothing else, and most of a closure states no rule (item term-self-host-001-0437).
-# Public: the pool's plan asks it to
-# flag the units a rule reaches (compile/separate.ts `provedHeads`, decision 093)
+# whether a file states a rule, `mask`/`suit` law, `hold`, proof mark, or `fuse`
+# that may expand to one. Public: the pool's plan asks it to flag the units a rule
+# reaches (compile/separate.ts `provedHeads`, decision 093)
 task states-rule
   take given, like separate-given
   take unit, like token-source
@@ -3051,7 +3239,10 @@ task states-rule
       or(contains(unit/text, 'mark simp'), contains(unit/text, 'mark twin'))
     hold
       back true
-  fork test, not(contains(unit/text, 'rule'))
+  fork test, writes-fuse(unit/text)
+    hold
+      back true
+  fork test, and(not(contains(unit/text, 'rule')), not(contains(unit/text, 'hold')))
     hold
       back false
   save parsed, given/parsed
@@ -3065,17 +3256,9 @@ task states-rule
       link nodes
       walk nodes
         take one
-        sift one
-          case group
-            sift head-word(one)
-              case some
-                link word
-                fork test, is-equal(word, 'rule')
-                  hold
-                    back true
-              case none
-                save nothing, 0
-          miss turn next
+        fork test, cst-group-states-rule(one)
+          hold
+            back true
   back false
 
 # ---- deterministic dependency-layered wave scheduling ----
@@ -3399,6 +3582,7 @@ task under-proof-of
       like hash
         like number
         like boolean
+  take template-set, like graph-template-set
 
   like list, like boolean
 
@@ -3412,7 +3596,7 @@ task under-proof-of
     save rule-stated, false
     walk group
       take file
-      fork test, states-rule(given, get-or-default(by-file, file, source))
+      fork test, unit-states-rule(given, get-or-default(by-file, file, source), template-set)
         hold
           save rule-stated, true
           halt
@@ -3504,7 +3688,7 @@ task compile-separate
   save parsed, given/parsed
   save template-set, graph-templates(sources, parsed)
   save reach, reach-of(order, edges)
-  save proving, under-proof-of(given, by-file, source, order, reach)
+  save proving, under-proof-of(given, by-file, source, order, reach, template-set)
 
   # A UNIT'S UNDER-PROOF KEY IS BUILT BY ITS OWN JOB (decision 093): a rule-stating
   # importer's walk has the unit and

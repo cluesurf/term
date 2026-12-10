@@ -20,8 +20,13 @@ import {
   refusesAmbiguous,
   switchesFromEnv,
   switchKey,
+  widthLimits,
+  withinWidthLimit,
 } from '@term/compiler/code/check/checker-switches'
-import type { CheckerSwitches } from '@term/compiler/code/check/checker-switches'
+import type { CheckerSwitches, WidthLimit } from '@term/compiler/code/check/checker-switches'
+
+export { widthLimits, withinWidthLimit }
+export type { WidthLimit }
 
 // the process's switches, read from its environment once, at load, as each module-level switch was
 export const checkerSwitches: CheckerSwitches = switchesFromEnv()

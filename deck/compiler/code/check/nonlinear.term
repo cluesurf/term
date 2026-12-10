@@ -51,6 +51,7 @@ load @term/base/maybe
 load @term/base/text
   find split
   find starts-with
+  find contains
 
 load @term/base/integer/big
   find big-integer
@@ -60,6 +61,7 @@ load @term/base/integer/big
   find big-subtract
   find big-multiply
   find big-divide
+  find big-remainder
   find big-compare
 
 load @term/base/rune
@@ -139,6 +141,20 @@ bind literal-float, take value, like number
     text 'Double($value)'
   case kotlin
     text '($value.toDouble())'
+
+# an optional text field (`need false`) is populated and non-empty
+bind has-exact-digits, take value, like text
+  like boolean
+  case node
+    text 'Boolean($value)'
+  case browser
+    text 'Boolean($value)'
+  case rust
+    text '!$value.is_empty()'
+  case swift
+    text '!$value.isEmpty'
+  case kotlin
+    text '$value.isNotEmpty()'
 
 # an integer literal whose double is its value exactly: a safe integer that converts
 # back to the literal
@@ -247,6 +263,56 @@ task big-of
   mark private
 
   back make big-integer, bind dock, rounded-big(value)
+
+# exact non-negative integer square root of a positive big integer when it is a
+# perfect square, or none otherwise
+task big-exact-square-root
+  take value, like big-integer
+
+  like maybe, like big-integer
+
+  mark private
+
+  save zero, big-from-number(0)
+  save one, big-from-number(1)
+  save two, big-from-number(2)
+
+  fork test, is-maximum(big-compare(value, zero), 0)
+    hold
+      back make none
+  save guess, value
+  save next, big-divide(big-add(guess, big-divide(value, guess)), two)
+
+  walk test
+    hook test, is-below(big-compare(next, guess), 0)
+    hook hold
+      save guess, next
+      save next, big-divide(big-add(guess, big-divide(value, guess)), two)
+  fork test, is-unequal(big-compare(big-multiply(guess, guess), value), 0)
+    hold
+      back make none
+  fork test, is-below(big-compare(guess, one), 0)
+    hold
+      back make none
+  back make some, guess
+
+# verify every coefficient in a polynomial table is an exact safe integer
+task all-safe-polynomial
+  take poly
+    like hash
+      like text
+      like float
+
+  like boolean
+
+  mark private
+
+  walk poly/keys()
+    take key
+    fork test, not(safe-integer(poly/get(key)))
+      hold
+        back false
+  back true
 
 # ---- small tables ----
 task poly-table
@@ -648,6 +714,74 @@ task expression-type
     case hole
       back type
 
+task is-kind-float
+  take given, like maybe, like type
+
+  like boolean
+
+  mark private
+
+  sift given
+    case some
+      link known
+      sift known
+        case float
+          back true
+        miss back false
+    case none
+      back false
+
+# whether an expression is floating-point, directly or through any float
+# subexpression: IEEE-754 NaN/Inf breaks real/integer positivity identities
+task has-float-expression
+  take expr, like expression
+
+  like boolean
+
+  fork test, is-kind-float(expression-type(expr))
+    hold
+      back true
+  sift expr
+    case float
+      back true
+    case binary
+      back or(has-float-expression(left), has-float-expression(right))
+    case unary
+      back has-float-expression(operand)
+    case call
+      fork test, has-float-expression(callee)
+        hold
+          back true
+      walk args
+        take argument
+        fork test, has-float-expression(argument)
+          hold
+            back true
+      back false
+    case member
+      fork test, has-float-expression(target)
+        hold
+          back true
+      sift index
+        case some
+          link computed
+          back has-float-expression(computed)
+        case none
+          back false
+    case conditional
+      walk branches
+        take branch
+        fork test, or(has-float-expression(branch/cond), has-float-expression(branch/value))
+          hold
+            back true
+      sift otherwise
+        case some
+          link fallback
+          back has-float-expression(fallback)
+        case none
+          back false
+    miss back false
+
 # the variable names an expression reads, as written, in the order first met
 task names-in
   take e, like expression
@@ -694,6 +828,9 @@ task application-key
 
   like maybe, like text
 
+  fork test, has-float-expression(expr)
+    hold
+      back make none
   sift length-atom(state, expr)
     case some
       link length-key
@@ -749,7 +886,11 @@ task application-key
                   or state/pure-tasks/has(callee-name)
                     state/recurrences/has(callee-name)
                   hold
-                    push(args, '\{{print-expression(arg, 0)}\}')
+                    save printed, print-expression(arg, 0)
+                    fork test, contains(printed, monomial-separator())
+                      hold
+                        back make none
+                    push(args, '\{{printed}\}')
                     walk names-in(arg)
                       take name
                       add-text(variables, name)
@@ -848,6 +989,9 @@ task expand-polynomial
       like text
       like float
 
+  fork test, has-float-expression(expr)
+    hold
+      back make none
   sift application-key(state, expr)
     case some
       link applied
@@ -859,7 +1003,8 @@ task expand-polynomial
   sift expr
     case integer
       link literal
-      fork test, literal-exact(literal)
+      link digits
+      fork test, and(not(has-exact-digits(digits)), literal-exact(literal))
         hold
           save out, poly-table()
           save constant-key, ''
@@ -915,12 +1060,16 @@ task sum-of
 
   mark private
 
+  fork test, or(not(all-safe-polynomial(left)), not(all-safe-polynomial(right)))
+    hold
+      back make none
   save out, copy-poly(left)
 
   walk right/keys()
     take key
-    save next, add(coefficient-at(out, key), multiply(sign, right/get(key)))
-    fork test, not(safe-integer(next))
+    save scaled, multiply(sign, right/get(key))
+    save next, add(coefficient-at(out, key), scaled)
+    fork test, or(not(safe-integer(scaled)), not(safe-integer(next)))
       hold
         back make none
     save out/{key}, next
@@ -943,6 +1092,9 @@ task product-of
 
   mark private
 
+  fork test, or(not(all-safe-polynomial(left)), not(all-safe-polynomial(right)))
+    hold
+      back make none
   save out, poly-table()
 
   walk left/keys()
@@ -982,7 +1134,7 @@ task polynomial-degree
             save degree, size
   back degree
 
-# upper - lower
+# upper - lower, failing closed whenever any coefficient exceeds the exact safe-integer range
 task difference-of
   take high
     like hash
@@ -993,18 +1145,14 @@ task difference-of
       like text
       like float
 
-  like hash
-    like text
-    like float
+  like maybe
+    like hash
+      like text
+      like float
 
   mark private
 
-  save out, copy-poly(high)
-
-  walk low/keys()
-    take key
-    save out/{key}, subtract(coefficient-at(out, key), low/get(key))
-  back out
+  back sum-of(high, low, -1.0)
 
 # ---- structural positivity ----
 task is-zero-literal
@@ -1017,7 +1165,8 @@ task is-zero-literal
   sift e
     case integer
       link literal
-      back is-equal(literal-float(literal), 0.0)
+      link digits
+      back and(not(has-exact-digits(digits)), and(literal-exact(literal), is-equal(literal-float(literal), 0.0)))
     miss back false
 
 # syntactic equality on the arithmetic fragment, so `a * a` is recognized as a
@@ -1033,9 +1182,19 @@ task same-expression
   sift a
     case integer
       link a-value
+      link a-digits
       sift b
         case integer
           link b-value
+          link b-digits
+          save a-has, has-exact-digits(a-digits)
+          save b-has, has-exact-digits(b-digits)
+          fork test, is-unequal(a-has, b-has)
+            hold
+              back false
+          fork test, a-has
+            hold
+              back is-equal(a-digits, b-digits)
           back literal-same(a-value, b-value)
         miss back false
     case variable
@@ -1069,10 +1228,14 @@ task non-negative-expression
 
   mark private
 
+  fork test, has-float-expression(expr)
+    hold
+      back false
   sift expr
     case integer
       link literal
-      back is-minimum(literal-float(literal), 0.0)
+      link digits
+      back and(not(has-exact-digits(digits)), and(literal-exact(literal), is-minimum(literal-float(literal), 0.0)))
     case binary
       link op
       link left
@@ -1096,10 +1259,14 @@ task positive-expression
 
   mark private
 
+  fork test, has-float-expression(expr)
+    hold
+      back false
   sift expr
     case integer
       link literal
-      back is-above(literal-float(literal), 0.0)
+      link digits
+      back and(not(has-exact-digits(digits)), and(literal-exact(literal), is-above(literal-float(literal), 0.0)))
     case binary
       link op
       link left
@@ -1119,6 +1286,9 @@ task positivity-proves
 
   like boolean
 
+  fork test, has-float-expression(expr)
+    hold
+      back false
   sift expr
     case binary
       link op
@@ -1189,7 +1359,7 @@ task sides-of
       back make none
     miss back make none
 
-# upper - lower of a goal, when both sides are polynomials
+# upper - lower of a goal, when both sides are safe-integer polynomials
 task goal-difference
   take state, like hold-state
   take sides, like goal-sides
@@ -1201,14 +1371,16 @@ task goal-difference
 
   mark private
 
+  fork test, or(has-float-expression(sides/upper), has-float-expression(sides/lower))
+    hold
+      back make none
   sift expand-polynomial(state, sides/upper)
     case some
       link high
       sift expand-polynomial(state, sides/lower)
         case some
           link low
-          save difference, difference-of(high, low)
-          back make some, difference
+          back difference-of(high, low)
         case none
           back make none
     case none
@@ -1535,8 +1707,10 @@ task certified
 
   mark private
 
-  # summed as JavaScript sums them, a double that may pass 2^53 (the checker then
-  # refuses it), and handed on as numbers
+  fork test, not(all-safe-polynomial(poly))
+    hold
+      back false
+  # every coefficient and doubled target entry must stay within exact safe integers
   save sums, float-table()
   walk poly/keys()
     take key
@@ -1548,7 +1722,12 @@ task certified
         fork test, sums/has(at)
           hold
             save had, sums/get(at)
-        save sums/{at}, add(had, multiply(2.0, coefficient))
+        save doubled, multiply(2.0, coefficient)
+        save next, add(had, doubled)
+        fork test, or(not(safe-integer(doubled)), not(safe-integer(next)))
+          hold
+            back false
+        save sums/{at}, next
   save target, number-table()
 
   walk sums/keys()
@@ -1566,6 +1745,9 @@ task certified
     save whole-row, make list
     walk one-row
       take v
+      fork test, not(safe-integer(v))
+        hold
+          back false
       push(whole-row, as-number(v))
     push(matrix, whole-row)
   save certificate
@@ -1692,8 +1874,35 @@ task quadratic-proves
       back false
 
 # ---- perfect squares ----
+task big-degree-table
+  like hash
+    like text
+    like big-integer
+
+  mark private
+
+  back make hash
+
+task big-coefficient-of-degree
+  take by-degree
+    like hash
+      like text
+      like big-integer
+  take degree, like number
+
+  like big-integer
+
+  mark private
+
+  save key, '{degree}'
+
+  fork test, by-degree/has(key)
+    hold
+      back by-degree/get(key)
+  back big-from-number(0)
+
 # is a univariate polynomial a perfect square q^2, recovered from its top
-# coefficients and verified exactly
+# coefficients and verified in exact big-integer arithmetic with zero float64 rounding
 task univariate-perfect-square
   take poly
     like hash
@@ -1704,10 +1913,15 @@ task univariate-perfect-square
 
   mark private
 
+  fork test, not(all-safe-polynomial(poly))
+    hold
+      back false
   fork test, is-unequal(sorted-variables(poly)/length, 1)
     hold
       back false
-  save by-degree, float-table()
+  save zero, big-from-number(0)
+  save two, big-from-number(2)
+  save by-degree, big-degree-table()
   save degree, 0
 
   walk poly/keys()
@@ -1715,58 +1929,68 @@ task univariate-perfect-square
     save d, monomial-vars(key)/length
     save coefficient, poly/get(key)
     save degree-key, '{d}'
-    save by-degree/{degree-key}, coefficient
-    fork test, and(is-unequal(coefficient, 0.0), is-above(d, degree))
+    save next, big-add(big-coefficient-of-degree(by-degree, d), big-of(coefficient))
+    save by-degree/{degree-key}, next
+    fork test, and(is-unequal(big-compare(next, zero), 0), is-above(d, degree))
       hold
         save degree, d
   fork test, or(is-below(degree, 2), is-unequal(modulo(degree, 2), 0))
     hold
       back false
   save d, divide(degree, 2)
-  save top, coefficient-of-degree(by-degree, degree)
-  save root, sqrt-round(top)
+  save top, big-coefficient-of-degree(by-degree, degree)
 
-  fork test, or(is-maximum(top, 0.0), is-unequal(multiply(root, root), top))
-    hold
+  sift big-exact-square-root(top)
+    case none
       back false
-  save q, zero-row(add(d, 1))
-  save q/{d}, root
-  save i, subtract(d, 1)
-
-  walk test
-    hook test, is-minimum(i, 0)
-    hook hold
-      save known, 0.0
-      save j, add(i, 1)
+    case some
+      link root
+      save two-root, big-multiply(two, root)
+      save q, make list
+      save fill, 0
       walk test
-        hook test, is-maximum(j, subtract(d, 1))
+        hook test, is-maximum(fill, d)
         hook hold
-          save known
-            add(known, multiply(get(q, j), get(q, subtract(add(d, i), j))))
-          save j, add(j, 1)
-      save numerator, subtract(coefficient-of-degree(by-degree, add(d, i)), known)
-      fork test, is-unequal(js-remainder(numerator, multiply(2.0, root)), 0.0)
-        hold
-          back false
-      save q/{i}, js-divide(numerator, multiply(2.0, root))
-      save i, subtract(i, 1)
-  save power, 0
-
-  walk test
-    hook test, is-below(power, d)
-    hook hold
-      save sum, 0.0
-      save j, 0
+          push(q, zero)
+          save fill, add(fill, 1)
+      save q/{d}, root
+      save i, subtract(d, 1)
       walk test
-        hook test, is-maximum(j, power)
+        hook test, is-minimum(i, 0)
         hook hold
-          save sum, add(sum, multiply(get(q, j), get(q, subtract(power, j))))
-          save j, add(j, 1)
-      fork test, is-unequal(sum, coefficient-of-degree(by-degree, power))
-        hold
-          back false
-      save power, add(power, 1)
-  back true
+          save known, zero
+          save j, add(i, 1)
+          walk test
+            hook test, is-maximum(j, subtract(d, 1))
+            hook hold
+              save known
+                big-add(known, big-multiply(get(q, j), get(q, subtract(add(d, i), j))))
+              save j, add(j, 1)
+          save numerator, big-subtract(big-coefficient-of-degree(by-degree, add(d, i)), known)
+          fork test, is-unequal(big-compare(big-remainder(numerator, two-root), zero), 0)
+            hold
+              back false
+          save q/{i}, big-divide(numerator, two-root)
+          save i, subtract(i, 1)
+      save power, 0
+      walk test
+        hook test, is-maximum(power, degree)
+        hook hold
+          save sum, zero
+          save j, 0
+          walk test
+            hook test, is-maximum(j, d)
+            hook hold
+              save k, subtract(power, j)
+              fork test, and(is-minimum(k, 0), is-maximum(k, d))
+                hold
+                  save sum, big-add(sum, big-multiply(get(q, j), get(q, k)))
+              save j, add(j, 1)
+          fork test, is-unequal(big-compare(sum, big-coefficient-of-degree(by-degree, power)), 0)
+            hold
+              back false
+          save power, add(power, 1)
+      back true
 
 task float-table
   like hash
@@ -1858,6 +2082,9 @@ task multivariate-sos
 
   mark private
 
+  fork test, not(all-safe-polynomial(poly))
+    hold
+      back false
   save p, poly-table()
 
   walk poly/keys()
@@ -1936,6 +2163,7 @@ task multivariate-sos
   walk cartesian(choices)
     take combo
     save matrix, zero-matrix(n)
+    save safe, true
     walk p/keys()
       take key
       save coefficient, p/get(key)
@@ -1946,29 +2174,51 @@ task multivariate-sos
           save chosen, get(pairs, get(combo, index-of-text(ambiguous, key)))
       fork test, is-equal(chosen/i, chosen/j)
         hold
-          bump(matrix, chosen/i, chosen/i, multiply(2.0, coefficient))
+          save doubled, multiply(2.0, coefficient)
+          save next-entry, add(get(get(matrix, chosen/i), chosen/i), doubled)
+          fork test, or(not(safe-integer(doubled)), not(safe-integer(next-entry)))
+            hold
+              save safe, false
+              halt
+          bump(matrix, chosen/i, chosen/i, doubled)
         miss
+          save next-ij, add(get(get(matrix, chosen/i), chosen/j), coefficient)
+          save next-ji, add(get(get(matrix, chosen/j), chosen/i), coefficient)
+          fork test, or(not(safe-integer(next-ij)), not(safe-integer(next-ji)))
+            hold
+              save safe, false
+              halt
           bump(matrix, chosen/i, chosen/j, coefficient)
           bump(matrix, chosen/j, chosen/i, coefficient)
+    fork test, not(safe)
+      hold
+        turn next
     # VERIFY z^T M z == 2p exactly: the soundness guarantee
     save produced, poly-table()
     save a, 0
     walk test
-      hook test, is-below(a, n)
+      hook test, and(safe, is-below(a, n))
       hook hold
         save b, a
         walk test
-          hook test, is-below(b, n)
+          hook test, and(safe, is-below(b, n))
           hook hold
             save product, multiply-monomial(get(basis, a), get(basis, b))
             save contribution, multiply(2.0, get(get(matrix, a), b))
             fork test, is-equal(a, b)
               hold
                 save contribution, get(get(matrix, a), a)
-            save produced/{product}
-              add(coefficient-at(produced, product), contribution)
+            save next-produced, add(coefficient-at(produced, product), contribution)
+            fork test, or(not(safe-integer(contribution)), not(safe-integer(next-produced)))
+              hold
+                save safe, false
+                halt
+            save produced/{product}, next-produced
             save b, add(b, 1)
         save a, add(a, 1)
+    fork test, not(safe)
+      hold
+        turn next
     save identity, true
     save all-keys, make list
     walk produced/keys()
@@ -1979,9 +2229,10 @@ task multivariate-sos
       add-text(all-keys, key)
     walk all-keys
       take key
+      save target-doubled, multiply(2.0, coefficient-at(p, key))
       fork test
-        is-unequal coefficient-at(produced, key)
-          multiply(2.0, coefficient-at(p, key))
+        or not(safe-integer(target-doubled))
+          is-unequal(coefficient-at(produced, key), target-doubled)
         hold
           save identity, false
           halt
@@ -2037,6 +2288,9 @@ task univariate-coefficients
 
   mark private
 
+  fork test, not(all-safe-polynomial(poly))
+    hold
+      back make none
   save only, ''
   save has-only, false
   save powers, float-table()
@@ -2061,7 +2315,11 @@ task univariate-coefficients
               back make none
     save power, vars/length
     save power-key, '{power}'
-    save powers/{power-key}, add(coefficient-of-degree(powers, power), coefficient)
+    save next-coefficient, add(coefficient-of-degree(powers, power), coefficient)
+    fork test, not(safe-integer(next-coefficient))
+      hold
+        back make none
+    save powers/{power-key}, next-coefficient
     fork test, is-above(power, degree)
       hold
         save degree, power
@@ -2083,6 +2341,9 @@ task sturm-proves
 
   mark private
 
+  fork test, has-float-expression(expr)
+    hold
+      back false
   sift sides-of(expr, true, true)
     case some
       link sides
@@ -2127,7 +2388,7 @@ task live-variables
   back out
 
 # `table[i][j]`, the big-integer coefficient of `x^i y^j`, or none unless exactly
-# two variables appear
+# two variables appear and every coefficient is an exact safe integer
 task bivariate-coefficients
   take poly
     like hash
@@ -2138,6 +2399,9 @@ task bivariate-coefficients
 
   mark private
 
+  fork test, not(all-safe-polynomial(poly))
+    hold
+      back make none
   save vars, live-variables(poly)
 
   fork test, is-unequal(vars/length, 2)
@@ -2183,6 +2447,9 @@ task bivariate-proves
 
   mark private
 
+  fork test, has-float-expression(expr)
+    hold
+      back false
   sift sides-of(expr, false, true)
     case some
       link sides
@@ -2209,12 +2476,18 @@ task nvar-proves
 
   mark private
 
+  fork test, has-float-expression(expr)
+    hold
+      back false
   sift sides-of(expr, false, true)
     case some
       link sides
       sift goal-difference(state, sides)
         case some
           link difference
+          fork test, not(all-safe-polynomial(difference))
+            hold
+              back false
           save vars, live-variables(difference)
           save total-degree, 0
           walk difference/keys()
@@ -2268,6 +2541,9 @@ task nonlinear-proves
 
   like boolean
 
+  fork test, has-float-expression(expr)
+    hold
+      back false
   fork test, positivity-proves(expr)
     hold
       back true

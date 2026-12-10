@@ -45,6 +45,7 @@
 load @term/base/list
   find list
   find get
+  find sort
 
 load @term/base/maybe
   find maybe
@@ -52,11 +53,16 @@ load @term/base/maybe
 load @term/base/hash
   find hash
 
+load @term/base/ordering
+  find ordering
+  find from-texts
+
 load @term/base/text
   find char-code-at
   find index-of
   find starts-with
   find contains
+  find substring
 
 load ../parser/tree
   find parse-result
@@ -95,6 +101,7 @@ load ./templates
   find tree-template
   find template-problem
   find collect-templates
+  find collect-enumerations
   find expand-templates
 
 load ./minting
@@ -215,8 +222,34 @@ bind unit-lean, take value, like dynamic
   case kotlin
     text '(($value as? Boolean) ?: false)'
 
+# boxed enumeration list stored beside templates inside `graph-template-set/templates`
+# under the sentinel prefix `\0enum:` so cross-module `host <name> / term ...`
+# enumerations flow through every existing `milled` caller cleanly on all backends
+form template-enumeration
+  link items, like list, like text
+
+task enum-sentinel-prefix
+  like text
+
+  mark private
+
+  back '\0enum:'
+
+bind enumeration-of-value, take value, like dynamic
+  like template-enumeration
+  case node
+    text '$value'
+  case browser
+    text '$value'
+  case rust
+    text '($value.downcast_ref::<TemplateEnumeration>().expect("template enumeration").clone())'
+  case swift
+    text '($value as! TemplateEnumeration)'
+  case kotlin
+    text '($value as TemplateEnumeration)'
+
 # the graph's table as the build hands it back: the templates `graph-templates`
-# gathered
+# gathered (skipping boxed enumerations stored under the `\0enum:` sentinel)
 task as-templates
   take value
     like hash
@@ -230,10 +263,40 @@ task as-templates
   mark private
 
   save out, make hash
+  save prefix, enum-sentinel-prefix()
 
   walk value/entries()
     take entry
+    fork test, starts-with(entry/first, prefix)
+      hold
+        turn next
     save out/{entry/first}, template-of-value(entry/second)
+  back out
+
+# the cross-module enumerations stored beside templates by `graph-templates`
+task as-enumerations
+  take value
+    like hash
+      like text
+      like dynamic
+
+  like hash
+    like text
+    like list, like text
+
+  mark private
+
+  save out, no-enumerations()
+  save prefix, enum-sentinel-prefix()
+
+  walk value/entries()
+    take entry
+    fork test, not(starts-with(entry/first, prefix))
+      hold
+        turn next
+    save enum-name, substring(entry/first, prefix/length)
+    save wrapped, enumeration-of-value(entry/second)
+    save out/{enum-name}, wrapped/items
   back out
 
 # each template as compile/template.ts held it for `checkView`: its holes, and its
@@ -367,6 +430,30 @@ task writes-tree-head
       save at, index-of(text, '\ntree', add(at, 1))
   back false
 
+# `/(^|\n)host\s/`: a line that starts `host` and a space (enumeration candidates)
+task writes-host-head
+  take text, like text
+
+  like boolean
+
+  mark private
+
+  fork test, starts-with(text, 'host')
+    hold
+      fork test, is-space-code(char-code-at(text, 4))
+        hold
+          back true
+  save at, index-of(text, '\nhost')
+
+  walk test
+    hook test, is-minimum(at, 0)
+    hook hold
+      fork test, is-space-code(char-code-at(text, add(at, 5)))
+        hold
+          back true
+      save at, index-of(text, '\nhost', add(at, 1))
+  back false
+
 # `/\bfuse\b/`: `fuse` with no word character either side
 task writes-fuse
   take text, like text
@@ -413,9 +500,46 @@ task merge-templates
     save into/{entry/first}, entry/second
   back into
 
-# Every `tree` template the graph defines, gathered before any module mills, so a
-# module's `fuse` can instantiate one
-# an import defines, and the fingerprint of the modules that define them
+task merge-enumerations
+  take into
+    like hash
+      like text
+      like dynamic
+  take found
+    like hash
+      like text
+      like list, like text
+
+  like hash
+    like text
+    like dynamic
+
+  mark private
+
+  save prefix, enum-sentinel-prefix()
+
+  walk found/entries()
+    take entry
+    save wrapped
+      make template-enumeration
+        bind items, entry/second
+    save enum-key, '{prefix}{entry/first}'
+    save into/{enum-key}, wrapped
+  back into
+
+task compare-sources-by-file
+  take left, like token-source
+  take right, like token-source
+
+  like ordering
+
+  mark private
+
+  back from-texts(left/file, right/file)
+
+# Every `tree` template and `host <name> / term ...` enumeration the graph defines,
+# gathered before any module mills in deterministic path-sorted order with length-
+# prefixed fingerprinting so walk order and boundary shifts never poison or miss cache
 task graph-templates
   take sources, like list, like token-source
   take parsed
@@ -425,25 +549,43 @@ task graph-templates
 
   like graph-template-set
 
-  save templates, no-templates()
-  save template-text, ''
+  save candidates, like list, like token-source
+    make list
 
   walk sources
     take unit
-    fork test, not(writes-tree-head(unit/text))
+    save maybe-template, writes-tree-head(unit/text)
+    save maybe-enum, and(writes-host-head(unit/text), contains(unit/text, 'term'))
+    fork test, or(maybe-template, maybe-enum)
       hold
-        turn next
+        push(candidates, unit)
+  save ordered, sort(candidates, compare-sources-by-file)
+  save templates, no-templates()
+  save fingerprint-text, ''
+  save definition-count, 0
+
+  walk ordered
+    take unit
     save tree, parsed(unit)
     fork test, not(tree/ok)
       hold
         turn next
-    save template-text, '{template-text}{unit/text}'
-    save templates, merge-templates(templates, collect-templates(tree/tree))
+    save found-templates, collect-templates(tree/tree)
+    save found-enums, collect-enumerations(tree/tree)
+    save unit-definitions, add(found-templates/length(), found-enums/length())
+    fork test, is-equal(unit-definitions, 0)
+      hold
+        turn next
+    save definition-count, add(definition-count, unit-definitions)
+    save fingerprint-text
+      '{fingerprint-text}{unit/file/length}:{unit/file}:{unit/text/length}:{unit/text}'
+    save templates, merge-templates(templates, found-templates)
+    save templates, merge-enumerations(templates, found-enums)
   save key, ''
 
-  fork test, is-above(templates/length(), 0)
+  fork test, is-above(definition-count, 0)
     hold
-      save key, hash-key(template-text)
+      save key, hash-key(fingerprint-text)
   back
     make graph-template-set
       bind templates, templates
@@ -506,7 +648,7 @@ task entry-warnings
       save ignored
         expand-templates entry/tree
           as-templates(templates)
-          no-enumerations()
+          as-enumerations(templates)
           problems
   walk problems
     take problem
@@ -640,7 +782,7 @@ task mill-unit
   # reports (`entry-warnings`) and never stops the mill
   save problems, no-problems()
   save expanded
-    expand-templates read/tree, as-templates(templates), no-enumerations(), problems
+    expand-templates read/tree, as-templates(templates), as-enumerations(templates), problems
   save errors, make list
 
   walk problems

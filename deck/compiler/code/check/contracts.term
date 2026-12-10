@@ -78,6 +78,7 @@ load ../compile/node
   find with-type
   find form-field
   find variant-field
+  find refinement
 
 load ../parser/diagnostic
   find span
@@ -829,6 +830,7 @@ form contract-tasks
   # original's one counter did, and what an accessor lifts is worked out once
   mark shared
   link program, like list, like statement
+  link nested, like list, like statement
   link functions
     like hash
       like text
@@ -861,6 +863,16 @@ form contract-context
   # write tier-0 obligations for this task (only for the tasks of the file being
   # compiled)
   link tier0, like boolean
+  # entry snapshots for parameters referenced by `must` and mutated or shadowed in body
+  link param-entry
+    like hash
+      like text
+      like text
+  # parameter types for entry snapshots so record/list access in `must` stays typed
+  link param-entry-types
+    like hash
+      like text
+      like maybe, like type
 
 task fresh-name
   take tasks, like contract-tasks
@@ -882,7 +894,45 @@ task function-at
 
   mark private
 
-  back get(tasks/program, at)
+  fork test, is-below(at, tasks/program/length)
+    hold
+      back get(tasks/program, at)
+  back get(tasks/nested, subtract(at, tasks/program/length))
+
+task register-nested-function
+  take tasks, like contract-tasks
+  take definition, like statement
+
+  like number
+
+  mark private
+
+  push(tasks/nested, definition)
+  back add(tasks/program/length, subtract(tasks/nested/length, 1))
+
+form scoped-function-binding
+  link name, like text
+  link previous, like number
+
+task restore-scoped-functions
+  take functions
+    like hash
+      like text
+      like number
+  take saved, like list, like scoped-function-binding
+
+  like void
+
+  mark private
+
+  save index, subtract(saved/length, 1)
+
+  walk test
+    hook test, is-minimum(index, 0)
+    hook hold
+      save entry, get(saved, index)
+      save functions/{entry/name}, entry/previous
+      save index, subtract(index, 1)
 
 # the position of the task a name calls, or -1
 task function-named
@@ -963,10 +1013,9 @@ task range-of
       bind high, high
   back make some, made
 
-# the range of each width alias of `number` (check/width-range.ts WIDTHS). `u64`
-# stops at the 64-bit signed limit, the
-# range a `number` has, and a bound past 2^53 is never owed, so its value is never
-# read
+# the range of each width alias of `number` (matching `checker-switches.term`
+# exact decimal bounds). A bound past 2^53 is never owed in float arithmetic, so
+# its float value is never read
 task width-range-of
   take width, like text
 
@@ -990,7 +1039,7 @@ task width-range-of
     hold
       back
         range-of width-bound-of(0, '0', true)
-          width-bound-of(0, '9223372036854775807', false)
+          width-bound-of(0, '18446744073709551615', false)
   fork test, is-equal(width, 'i8')
     hold
       back
@@ -1814,7 +1863,7 @@ task reads-only-params
   back true
 
 # ---- natural-number & contract-escape helpers ----
-task is-natural-param
+task has-param-refinement
   take p, like function-param
 
   like boolean
@@ -1825,6 +1874,41 @@ task is-natural-param
     case some
       link refinement
       back true
+    case none
+      back false
+
+task is-integer-param-type
+  take p, like function-param
+
+  like boolean
+
+  mark private
+
+  sift p/type
+    case some
+      link known
+      sift known
+        case number
+          back true
+        miss back false
+    case none
+      back false
+
+task is-natural-param
+  take p, like function-param
+
+  like boolean
+
+  mark private
+
+  fork test, not(is-integer-param-type(p))
+    hold
+      back false
+  sift p/refine
+    case some
+      link refinement
+      save natural-refinement, make refinement/natural
+      back is-equal(refinement, natural-refinement)
     case none
       back false
 
@@ -1852,7 +1936,15 @@ task is-have-guarded
       back false
   sift function-at(tasks, pos)
     case function
-      back is-above(have/length, 0)
+      fork test, is-above(have/length, 0)
+        hold
+          back true
+      walk params
+        take param
+        fork test, has-param-refinement(param)
+          hold
+            back true
+      back false
     miss back false
 
 task is-function-ref
@@ -2049,6 +2141,8 @@ task closure-context-of
       bind current, -1
       bind down-at-entry, make none
       bind tier0, context/tier0
+      bind param-entry, make hash
+      bind param-entry-types, make hash
 
 task lower-closures-expr
   take node, like expression
@@ -2063,7 +2157,8 @@ task lower-closures-expr
       save copy, shallow-copy(node)
       sift copy
         case closure
-          save copy/body, lower-list(body, closure-context-of(context), make none)
+          save empty-turns, make list
+          save copy/body, lower-list(body, closure-context-of(context), empty-turns)
         miss save nothing, 0
       back copy
     case call
@@ -2291,13 +2386,22 @@ task owed-at-calls
                     save param-at, 0
                     walk params
                       take param
-                      fork test
-                        and is-natural-param(param)
-                          is-below(param-at, given/length)
+                      fork test, is-below(param-at, given/length)
                         hold
-                          save origin, make need
-                          push owed
-                            hold-of(at-least-zero(get(given, param-at), at), origin, at)
+                          fork test, is-natural-param(param)
+                            hold
+                              save origin, make need
+                              push owed
+                                hold-of(at-least-zero(get(given, param-at), at), origin, at)
+                            miss
+                              fork test, has-param-refinement(param)
+                                hold
+                                  save denied
+                                    make expression/boolean
+                                      bind value, false
+                                      bind span, at
+                                  save origin, make need
+                                  push(owed, hold-of(denied, origin, at))
                       save param-at, add(param-at, 1)
                     fork test
                       and is-minimum(context/current, 0)
@@ -2474,6 +2578,7 @@ form turn-measure
   link origin, like hold-origin
 
 form turn
+  link label, like text
   link invariants, like list, like expression
   # a measure that must fall every turn: a written `down` (owed as 'down', a
   # contract), or one inferred from the walk's
@@ -2482,6 +2587,49 @@ form turn
   # what the condition owes when it is evaluated again for the next turn
   link again, like list, like statement
   link span, like span
+
+task target-turn
+  take turns, like list, like turn
+  take label, like text
+
+  like maybe, like turn
+
+  mark private
+
+  fork test, is-equal(turns/length, 0)
+    hold
+      back make none
+  fork test, is-equal(label, '')
+    hold
+      save innermost, get(turns, subtract(turns/length, 1))
+      back make some, innermost
+  save index, subtract(turns/length, 1)
+
+  walk test
+    hook test, is-minimum(index, 0)
+    hook hold
+      save candidate, get(turns, index)
+      fork test, is-equal(candidate/label, label)
+        hold
+          back make some, candidate
+      save index, subtract(index, 1)
+  back make none
+
+task append-turn
+  take turns, like list, like turn
+  take added, like turn
+
+  like list, like turn
+
+  mark private
+
+  save out, make list
+
+  walk turns
+    take existing
+    push(out, existing)
+  push(out, added)
+  back out
 
 task end-of-turn
   take given, like maybe, like turn
@@ -2512,10 +2660,12 @@ task end-of-turn
           save nothing, 0
   back out
 
-# does a body break out of THIS loop (a bare `halt`), not counting a break that
-# belongs to a loop nested in it
-task breaks-out
+# does a body break out of the loop at `depth == 0` (bare `halt` at depth 0, or
+# labeled `halt target-label` at any non-shadowed nesting depth)
+task breaks-out-of
   take body, like list, like statement
+  take target-label, like text
+  take depth, like number
 
   like boolean
 
@@ -2525,17 +2675,51 @@ task breaks-out
     take one
     sift one
       case break
-        back true
+        link break-label
+        fork test, is-equal(break-label, '')
+          hold
+            fork test, is-equal(depth, 0)
+              hold
+                back true
+          miss
+            fork test, and(is-unequal(target-label, ''), is-equal(break-label, target-label))
+              hold
+                back true
+      case while
+        link inner-cond
+        link inner-body
+        link inner-span
+        link inner-must
+        link inner-down
+        link inner-label
+        fork test, and(is-unequal(target-label, ''), is-unequal(inner-label, target-label))
+          hold
+            fork test, breaks-out-of(inner-body, target-label, add(depth, 1))
+              hold
+                back true
+      case for-each
+        link inner-item
+        link inner-index
+        link inner-iterable
+        link inner-body
+        link inner-span
+        link inner-must
+        link inner-label
+        fork test, and(is-unequal(target-label, ''), is-unequal(inner-label, target-label))
+          hold
+            fork test, breaks-out-of(inner-body, target-label, add(depth, 1))
+              hold
+                back true
       case if
         walk branches
           take branch
-          fork test, breaks-out(branch/body)
+          fork test, breaks-out-of(branch/body, target-label, depth)
             hold
               back true
         sift otherwise
           case some
             link rest
-            fork test, breaks-out(rest)
+            fork test, breaks-out-of(rest, target-label, depth)
               hold
                 back true
           case none
@@ -2543,31 +2727,352 @@ task breaks-out
       case match
         walk cases
           take arm
-          fork test, breaks-out(arm/body)
+          fork test, breaks-out-of(arm/body, target-label, depth)
             hold
               back true
         sift otherwise
           case some
             link rest
-            fork test, breaks-out(rest)
+            fork test, breaks-out-of(rest, target-label, depth)
               hold
                 back true
           case none
             save nothing, 0
       case guard
-        fork test, breaks-out(body)
+        fork test, breaks-out-of(body, target-label, depth)
           hold
             back true
         sift catch
           case some
             link handler
-            fork test, breaks-out(handler/body)
+            fork test, breaks-out-of(handler/body, target-label, depth)
               hold
                 back true
           case none
             save nothing, 0
       miss save nothing, 0
   back false
+
+# build substitution map from parameters snapshotted at function entry to their
+# immutable snapshot locals
+task entry-substitutions
+  take context, like contract-context
+  take at, like span
+
+  like hash
+    like text
+    like expression
+
+  mark private
+
+  save bound, make hash
+
+  walk context/param-entry/keys()
+    take parameter-name
+    save snapshot-name, context/param-entry/get(parameter-name)
+    save snapshot-expression, variable-of(snapshot-name, at)
+    fork test, context/param-entry-types/has(parameter-name)
+      hold
+        sift context/param-entry-types/get(parameter-name)
+          case some
+            link known-type
+            save snapshot-expression, with-type(snapshot-expression, known-type)
+          case none
+            save nothing, 0
+    save bound/{parameter-name}, snapshot-expression
+  back bound
+
+# shared collector for names rebound inside a function body (D1 value-semantics safe)
+form rebound-collector
+  mark shared
+  link names
+    like hash
+      like text
+      like boolean
+
+# collect all variable names assigned or rebound anywhere inside a block (including
+# nested branches, loops, matches, guards, and closures)
+task collect-rebound-in-expression
+  take expr, like expression
+  take rebound, like rebound-collector
+
+  mark private
+
+  sift expr
+    case closure
+      link closure-params
+      link closure-body
+      collect-rebound-in-block(closure-body, rebound)
+    case call
+      link callee
+      link args
+      collect-rebound-in-expression(callee, rebound)
+      walk args
+        take argument
+        collect-rebound-in-expression(argument, rebound)
+    case binary
+      link op
+      link left
+      link right
+      collect-rebound-in-expression(left, rebound)
+      collect-rebound-in-expression(right, rebound)
+    case unary
+      link op
+      link operand
+      collect-rebound-in-expression(operand, rebound)
+    case member
+      link target
+      link member-name
+      link index
+      collect-rebound-in-expression(target, rebound)
+      sift index
+        case some
+          link at
+          collect-rebound-in-expression(at, rebound)
+        case none
+          save nothing, 0
+    case array
+      link items
+      walk items
+        take item
+        collect-rebound-in-expression(item, rebound)
+    case map
+      link entries
+      walk entries
+        take entry
+        collect-rebound-in-expression(entry/key, rebound)
+        collect-rebound-in-expression(entry/value, rebound)
+    case record
+      link record-name
+      link fields
+      link record-span
+      link record-type
+      link positional
+      walk fields
+        take field
+        collect-rebound-in-expression(field/value, rebound)
+      walk positional
+        take item
+        collect-rebound-in-expression(item, rebound)
+    case conditional
+      link branches
+      link otherwise
+      walk branches
+        take branch
+        collect-rebound-in-expression(branch/cond, rebound)
+        collect-rebound-in-expression(branch/value, rebound)
+      sift otherwise
+        case some
+          link rest
+          collect-rebound-in-expression(rest, rebound)
+        case none
+          save nothing, 0
+    case await
+      link inner
+      collect-rebound-in-expression(inner, rebound)
+    case template
+      link parts
+      walk parts
+        take part
+        sift part
+          case value
+            link inner
+            collect-rebound-in-expression(inner, rebound)
+          case chunk
+            save nothing, 0
+    miss save nothing, 0
+
+task collect-rebound-in-block
+  take body, like list, like statement
+  take rebound, like rebound-collector
+
+  mark private
+
+  walk body
+    take statement
+    sift statement
+      case let
+        link let-name
+        link init
+        save rebound/names/{let-name}, true
+        collect-rebound-in-expression(init, rebound)
+      case assign
+        link target
+        link op
+        link value
+        sift target
+          case variable
+            link target-name
+            save rebound/names/{target-name}, true
+          miss save nothing, 0
+        collect-rebound-in-expression(target, rebound)
+        collect-rebound-in-expression(value, rebound)
+      case expression
+        link expr
+        collect-rebound-in-expression(expr, rebound)
+      case return
+        link value
+        sift value
+          case some
+            link returned
+            collect-rebound-in-expression(returned, rebound)
+          case none
+            save nothing, 0
+      case throw
+        link thrown
+        collect-rebound-in-expression(thrown, rebound)
+      case if
+        link branches
+        link otherwise
+        walk branches
+          take branch
+          collect-rebound-in-expression(branch/cond, rebound)
+          collect-rebound-in-block(branch/body, rebound)
+        sift otherwise
+          case some
+            link rest
+            collect-rebound-in-block(rest, rebound)
+          case none
+            save nothing, 0
+      case while
+        link cond
+        link loop-body
+        collect-rebound-in-expression(cond, rebound)
+        collect-rebound-in-block(loop-body, rebound)
+      case for-each
+        link item
+        link index
+        link iterable
+        link loop-body
+        save rebound/names/{item}, true
+        fork test, is-unequal(index, '')
+          hold
+            save rebound/names/{index}, true
+        collect-rebound-in-expression(iterable, rebound)
+        collect-rebound-in-block(loop-body, rebound)
+      case match
+        link subject
+        link cases
+        link otherwise
+        collect-rebound-in-expression(subject, rebound)
+        walk cases
+          take arm
+          walk arm/binds
+            take bound-name
+            save rebound/names/{bound-name}, true
+          collect-rebound-in-block(arm/body, rebound)
+        sift otherwise
+          case some
+            link rest
+            collect-rebound-in-block(rest, rebound)
+          case none
+            save nothing, 0
+      case guard
+        link guard-body
+        link catch-opt
+        collect-rebound-in-block(guard-body, rebound)
+        sift catch-opt
+          case some
+            link clause
+            save rebound/names/{clause/name}, true
+            collect-rebound-in-block(clause/body, rebound)
+          case none
+            save nothing, 0
+      case function
+        link nested-name
+        link nested-params
+        link nested-body
+        save rebound/names/{nested-name}, true
+        collect-rebound-in-block(nested-body, rebound)
+      miss save nothing, 0
+
+task is-value-return-type
+  take result, like maybe, like type
+
+  like boolean
+
+  mark private
+
+  sift result
+    case some
+      link known
+      sift known
+        case unit
+          back false
+        case named
+          link type-name
+          back and(is-unequal(type-name, 'void'), is-unequal(type-name, 'unit'))
+        miss back true
+    case none
+      back false
+
+task block-ends-directly
+  take body, like list, like statement
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(body/length, 0)
+    hold
+      back false
+  sift get(body, subtract(body/length, 1))
+    case return
+      back true
+    case throw
+      back true
+    case exit
+      back true
+    miss back false
+
+# build `must` postcondition holds for a bare `back` or void function fall-through
+task void-must-holds
+  take context, like contract-context
+  take at, like span
+
+  like list, like statement
+
+  mark private
+
+  save out, make list
+
+  fork test, is-below(context/current, 0)
+    hold
+      back out
+  save current, function-at(context/tasks, context/current)
+
+  sift current
+    case function
+      link result-width
+      link must
+      save promises, read must
+      save needs-natural, is-natural-result(result-width)
+      fork test, and(is-equal(promises/length, 0), not(needs-natural))
+        hold
+          back out
+      save bound, entry-substitutions(context, at)
+      walk promises
+        take one
+        save origin, make must
+        fork test, has-name(names-read(one), 'back')
+          hold
+            save denied
+              make expression/boolean
+                bind value, false
+                bind span, at
+            push(out, hold-of(denied, origin, at))
+          miss
+            push(out, hold-of(substitute(one, bound), origin, at))
+      fork test, needs-natural
+        hold
+          save denied
+            make expression/boolean
+              bind value, false
+              bind span, at
+          save origin, make must
+          push(out, hold-of(denied, origin, at))
+    miss save nothing, 0
+  back out
 
 task one-of
   take e, like expression
@@ -2593,17 +3098,42 @@ task two-of
   push(out, b)
   back out
 
-# lower one statement list. `turn` is the innermost enclosing loop's end-of-turn
-# obligations, owed before every
-# `turn next`; a `halt` owes only the invariant, since a break ends the walk and the
-# measure no longer matters
+# lower one statement list. `turns` is the stack of enclosing loops (innermost
+# last), so bare and labeled `turn next` / `halt` check the targeted loop's
+# obligations
 task lower-list
   take statements, like list, like statement
   take context, like contract-context
-  take turn, like maybe, like turn
+  take turns, like list, like turn
 
   like list, like statement
 
+  save nested-indices
+    like hash
+      like number
+      like number
+    make hash
+  save saved-functions, make list
+  save scan-index, 0
+
+  walk test
+    hook test, is-below(scan-index, statements/length)
+    hook hold
+      save candidate, get(statements, scan-index)
+      sift candidate
+        case function
+          fork test, not(or(is-equal(claim, true), is-equal(stub, true)))
+            hold
+              save registered, register-nested-function(context/tasks, candidate)
+              save nested-indices/{scan-index}, registered
+              save previous, function-named(context/tasks, name)
+              push saved-functions
+                make scoped-function-binding
+                  bind name, name
+                  bind previous, previous
+              save context/tasks/functions/{name}, registered
+        miss save nothing, 0
+      save scan-index, add(scan-index, 1)
   save out, make list
   save at, 0
 
@@ -2709,6 +3239,7 @@ task lower-list
           link return-span
           sift sent-back
             case none
+              append-all(out, void-must-holds(context, return-span))
               push(out, statement)
             case some
               link sent
@@ -2780,7 +3311,7 @@ task lower-list
                           save back-of, with-type(back-of, declared)
                         case none
                           save nothing, 0
-                  save bound, make hash
+                  save bound, entry-substitutions(context, return-span)
                   save back-key, 'back'
                   save bound/{back-key}, back-of
                   push(out, let-of(back-name, lowered-sent, return-span))
@@ -2796,12 +3327,13 @@ task lower-list
                     miss save nothing, 0
                   push(out, replaced)
         case continue
-          append-all(out, end-of-turn(turn))
+          link continue-label
+          append-all(out, end-of-turn(target-turn(turns, continue-label)))
           push(out, statement)
         case break
           link break-label
           link break-span
-          sift turn
+          sift target-turn(turns, break-label)
             case some
               link inside
               walk inside/invariants
@@ -2833,13 +3365,13 @@ task lower-list
                 save made
                   make statement-branch
                     bind cond, lower-closures-expr(branch/cond, context)
-                    bind body, lower-list(branch/body, context, turn)
+                    bind body, lower-list(branch/body, context, turns)
                 push(new-branches, made)
               save copy/branches, new-branches
               sift if-otherwise
                 case some
                   link rest
-                  save lowered-rest, lower-list(rest, context, turn)
+                  save lowered-rest, lower-list(rest, context, turns)
                   save copy/otherwise, make some, lowered-rest
                 case none
                   save nothing, 0
@@ -2858,13 +3390,13 @@ task lower-list
               walk match-cases
                 take arm
                 save made, shallow-copy-case(arm)
-                save made/body, lower-list(arm/body, context, turn)
+                save made/body, lower-list(arm/body, context, turns)
                 push(new-cases, made)
               save copy/cases, new-cases
               sift match-otherwise
                 case some
                   link rest
-                  save lowered-rest, lower-list(rest, context, turn)
+                  save lowered-rest, lower-list(rest, context, turns)
                   save copy/otherwise, make some, lowered-rest
                 case none
                   save nothing, 0
@@ -2876,14 +3408,14 @@ task lower-list
           save copy, shallow-copy-statement(statement)
           sift copy
             case guard
-              save copy/body, lower-list(guard-body, context, turn)
+              save copy/body, lower-list(guard-body, context, turns)
               sift guard-catch
                 case some
                   link handler
                   save made
                     make catch-clause
                       bind name, handler/name
-                      bind body, lower-list(handler/body, context, turn)
+                      bind body, lower-list(handler/body, context, turns)
                       bind span, handler/span
                   save copy/catch, make some, made
                 case none
@@ -2896,6 +3428,7 @@ task lower-list
           link while-span
           link while-must
           link while-down
+          link while-label
           save rest, rest-of(statements, at)
           save stated, make list
           walk while-must
@@ -2909,12 +3442,14 @@ task lower-list
               while-span
               stated
               while-down
+              while-label
               context
-              turn
+              turns
               out
               rest
           fork test, ended
             hold
+              restore-scoped-functions(context/tasks/functions, saved-functions)
               back out
         case for-each
           link each-item
@@ -2923,6 +3458,7 @@ task lower-list
           link each-body
           link each-span
           link each-must
+          link each-label
           save rest, rest-of(statements, at)
           save no-down, make none
           save stated, make list
@@ -2937,14 +3473,29 @@ task lower-list
               each-span
               stated
               no-down
+              each-label
               context
-              turn
+              turns
               out
               rest
           fork test, ended
             hold
+              restore-scoped-functions(context/tasks/functions, saved-functions)
               back out
+        case function
+          save statement-index, subtract(at, 1)
+          fork test, nested-indices/has(statement-index)
+            hold
+              save lowered-nested
+                lower-function-body statement
+                  context/tasks
+                  nested-indices/get(statement-index)
+                  context/tier0
+              push(out, lowered-nested)
+            miss
+              push(out, statement)
         miss push(out, statement)
+  restore-scoped-functions(context/tasks/functions, saved-functions)
   back out
 
 task rest-of
@@ -2977,8 +3528,9 @@ task lower-walk
   take at, like span
   take stated, like list, like expression
   take written, like maybe, like expression
+  take loop-label, like text
   take context, like contract-context
-  take turn, like maybe, like turn
+  take turns, like list, like turn
   take out, like list, like statement
   take rest, like list, like statement
 
@@ -3058,7 +3610,6 @@ task lower-walk
   fork test, is-while
     hold
       save again, owed
-  save inner, make none
   save measure, make none
 
   sift down
@@ -3077,24 +3628,14 @@ task lower-walk
           save nothing, 0
     case none
       save nothing, 0
-  save has-down, false
-
-  sift down
-    case some
-      link d
-      save has-down, true
-    case none
-      save nothing, 0
-  fork test
-    or(or(is-above(invariants/length, 0), has-down), is-above(again/length, 0))
-    hold
-      save made
-        make turn
-          bind invariants, invariants
-          bind measure, measure
-          bind again, again
-          bind span, at
-      save inner, make some, made
+  save current-turn
+    make turn
+      bind label, loop-label
+      bind invariants, invariants
+      bind measure, measure
+      bind again, again
+      bind span, at
+  save inner-turns, append-turn(turns, current-turn)
   # the turn: the measure is a natural number and is kept, then the body, then the
   # end-of-turn holds
   save turn-body, make list
@@ -3110,8 +3651,9 @@ task lower-walk
           save nothing, 0
     case none
       save nothing, 0
-  append-all(turn-body, lower-list(body, context, inner))
-  append-all(turn-body, end-of-turn(inner))
+  save wrapped-turn, make some, current-turn
+  append-all(turn-body, lower-list(body, context, inner-turns))
+  append-all(turn-body, end-of-turn(wrapped-turn))
   append-all(out, owed)
 
   walk invariants
@@ -3130,15 +3672,15 @@ task lower-walk
   push(out, copy)
 
   # what follows a walk with an invariant may assume it, and the negated condition
-  # too when nothing breaks out early.
+  # too when nothing breaks out early (including labeled breaks from nested loops).
   # The rest of the list is lowered inside that assumption
   fork test, is-above(invariants/length, 0)
     hold
       save after, joined(invariants, make list)
-      fork test, and(is-while, not(breaks-out(body)))
+      fork test, and(is-while, not(breaks-out-of(body, loop-label, 0)))
         hold
           push(after, not-of(walked, at))
-      append-all(out, under(after, lower-list(rest, context, turn), at))
+      append-all(out, under(after, lower-list(rest, context, turns), at))
       back true
   back false
 
@@ -3191,6 +3733,105 @@ task own-task
           back same-file(span/file, file)
       back true
     miss back false
+
+# lower one function's body with its own fresh contract-context (shared between
+# top-level tasks in `lower-contracts` and nested tasks in `lower-list`)
+task lower-function-body
+  take definition, like statement
+  take tasks, like contract-tasks
+  take current-index, like number
+  take tier0, like boolean
+
+  like statement
+
+  mark private
+
+  save chosen, definition
+
+  sift definition
+    case function
+      save param-entry
+        like hash
+          like text
+          like text
+        make hash
+      save param-entry-types
+        like hash
+          like text
+          like maybe, like type
+        make hash
+      save context
+        make contract-context
+          bind tasks, tasks
+          bind current, current-index
+          bind down-at-entry, make none
+          bind tier0, tier0
+          bind param-entry, param-entry
+          bind param-entry-types, param-entry-types
+      save entry, make list
+      # snapshot any parameter referenced by `must` that is mutated or shadowed
+      # in the body so postconditions always refer to entry parameter values
+      fork test, is-above(must/length, 0)
+        hold
+          save must-names, make list
+          save must-clauses, read must
+          walk must-clauses
+            take one
+            walk names-read(one)
+              take read-name
+              fork test, not(has-name(must-names, read-name))
+                hold
+                  push(must-names, read-name)
+          save rebound
+            make rebound-collector
+              bind names, make hash
+          collect-rebound-in-block(body, rebound)
+          walk params
+            take param
+            fork test
+              and has-name(must-names, param/name)
+                rebound/names/has(param/name)
+              hold
+                save snapshot-name, fresh-name(tasks, 'entry')
+                save param-entry/{param/name}, snapshot-name
+                save param-entry-types/{param/name}, param/type
+                save param-variable, variable-of(param/name, span)
+                sift param/type
+                  case some
+                    link known-type
+                    save param-variable, with-type(param-variable, known-type)
+                  case none
+                    save nothing, 0
+                push(entry, let-of(snapshot-name, param-variable, span))
+      sift down
+        case some
+          link measure
+          save kept, fresh-name(tasks, 'down')
+          save context/down-at-entry, make some, kept
+          save origin, make down
+          push(entry, hold-of(at-least-zero(measure, span), origin, span))
+          push(entry, let-of(kept, measure, span))
+        case none
+          save nothing, 0
+      save empty-turns, make list
+      append-all(entry, lower-list(body, context, empty-turns))
+      fork test
+        and is-above(must/length, 0)
+          and(not(is-value-return-type(result)), not(block-ends-directly(body)))
+        hold
+          append-all(entry, void-must-holds(context, span))
+      save conditions, make list
+      walk
+        have
+        take one
+        push(conditions, one)
+      save chosen, shallow-copy-statement(definition)
+      sift chosen
+        case function
+          save chosen/body, under(conditions, entry, span)
+        miss save nothing, 0
+    miss save nothing, 0
+  back chosen
 
 # the checker's copy of a program, with every contract lowered into holds, and the
 # tier-0 obligations of the tasks that
@@ -3249,6 +3890,7 @@ task lower-contracts
   save tasks
     make contract-tasks
       bind program, copy
+      bind nested, make list
       bind functions, functions
       bind lifted, make hash
       bind fresh, 0
@@ -3268,34 +3910,7 @@ task lower-contracts
             fork test, not(has-name(lowered, name))
               hold
                 push(lowered, name)
-            save context
-              make contract-context
-                bind tasks, tasks
-                bind current, at
-                bind down-at-entry, make none
-                bind tier0, tier0
-            save entry, make list
-            sift down
-              case some
-                link measure
-                save kept, fresh-name(tasks, 'down')
-                save context/down-at-entry, make some, kept
-                save origin, make down
-                push(entry, hold-of(at-least-zero(measure, span), origin, span))
-                push(entry, let-of(kept, measure, span))
-              case none
-                save nothing, 0
-            append-all(entry, lower-list(body, context, make none))
-            save conditions, make list
-            walk
-              have
-              take one
-              push(conditions, one)
-            save chosen, shallow-copy-statement(s)
-            sift chosen
-              case function
-                save chosen/body, under(conditions, entry, span)
-              miss save nothing, 0
+            save chosen, lower-function-body(s, tasks, at, tier0)
           miss save nothing, 0
     push(out, chosen)
     save at, add(at, 1)
@@ -3322,19 +3937,19 @@ task has-contracts
     take one
     sift one
       case function
-        link fn-name
-        link fn-params
-        link fn-body
-        link fn-result
-        link fn-result-width
+        link params
+        link result-width
+        link have
+        link must
+        link down
         fork test
           or or(is-above(have/length, 0), is-above(must/length, 0))
-            or(is-down(down), is-natural-result(fn-result-width))
+            or(is-down(down), is-natural-result(result-width))
           hold
             back true
-        walk fn-params
+        walk params
           take p
-          fork test, is-natural-param(p)
+          fork test, has-param-refinement(p)
             hold
               back true
       case while

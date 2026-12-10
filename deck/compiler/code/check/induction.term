@@ -63,6 +63,9 @@ load ../parser/diagnostic
 load ./ring
   find ring-equal
 
+load ./nonlinear
+  find has-float-expression
+
 load ./unfolding
   find shallow-copy
 
@@ -184,6 +187,157 @@ task subst
       back copy
     miss back e
 
+# simultaneously substitute `params[i] := values[i]` in an expression (prevents
+# sequential parameter-swap capture)
+task substitute-many
+  take e, like expression
+  take params, like list, like text
+  take values, like list, like expression
+
+  like expression
+
+  mark private
+
+  sift e
+    case variable
+      save index, 0
+      walk params
+        take param
+        fork test, is-equal(name, param)
+          hold
+            back get(values, index)
+        save index, add(index, 1)
+      back e
+    case binary
+      save copy, shallow-copy(e)
+      sift copy
+        case binary
+          save copy/left, substitute-many(left, params, values)
+          save copy/right, substitute-many(right, params, values)
+        miss save nothing, 0
+      back copy
+    case unary
+      save copy, shallow-copy(e)
+      sift copy
+        case unary
+          save copy/operand, substitute-many(operand, params, values)
+        miss save nothing, 0
+      back copy
+    case call
+      save copy, shallow-copy(e)
+      sift copy
+        case call
+          save new-args, make list
+          walk args
+            take arg
+            push(new-args, substitute-many(arg, params, values))
+          save copy/callee, substitute-many(callee, params, values)
+          save copy/args, new-args
+        miss save nothing, 0
+      back copy
+    case conditional
+      save copy, shallow-copy(e)
+      sift copy
+        case conditional
+          save new-branches, make list
+          walk branches
+            take branch
+            save made
+              make value-branch
+                bind cond, substitute-many(branch/cond, params, values)
+                bind value, substitute-many(branch/value, params, values)
+            push(new-branches, made)
+          save copy/branches, new-branches
+          sift otherwise
+            case some
+              link last
+              save replaced, substitute-many(last, params, values)
+              save copy/otherwise, make some, replaced
+            case none
+              save copy/otherwise, make none
+        miss save nothing, 0
+      back copy
+    miss back e
+
+# collect every variable identifier appearing anywhere in an expression
+task collect-expression-names
+  take expr, like expression
+  take out, like list, like text
+
+  mark private
+
+  sift expr
+    case variable
+      fork test, not(contains(out, name))
+        hold
+          push(out, name)
+    case binary
+      collect-expression-names(left, out)
+      collect-expression-names(right, out)
+    case unary
+      collect-expression-names(operand, out)
+    case call
+      collect-expression-names(callee, out)
+      walk args
+        take arg
+        collect-expression-names(arg, out)
+    case conditional
+      walk branches
+        take branch
+        collect-expression-names(branch/cond, out)
+        collect-expression-names(branch/value, out)
+      sift otherwise
+        case some
+          link last
+          collect-expression-names(last, out)
+        case none
+          save nothing, 0
+    case member
+      collect-expression-names(target, out)
+      sift index
+        case some
+          link computed
+          collect-expression-names(computed, out)
+        case none
+          save nothing, 0
+    case record
+      walk fields
+        take field
+        collect-expression-names(field/value, out)
+      walk positional
+        take item
+        collect-expression-names(item, out)
+    case array
+      walk items
+        take item
+        collect-expression-names(item, out)
+    case map
+      walk entries
+        take entry
+        collect-expression-names(entry/key, out)
+        collect-expression-names(entry/value, out)
+    miss save nothing, 0
+
+# produce a fresh identifier disjoint from every name in `used` and record it
+task fresh-induction-name
+  take base-name, like text
+  take used, like list, like text
+
+  like text
+
+  mark private
+
+  save candidate, base-name
+  save suffix, 0
+
+  walk test
+    hook test, contains(used, candidate)
+    hook hold
+      save candidate, '{base-name}_{suffix}'
+      save suffix, add(suffix, 1)
+  push(used, candidate)
+  back candidate
+
 # what a matched call becomes: a fixed expression, or f's body at the call's
 # arguments
 form replacement
@@ -205,15 +359,7 @@ task replaced-by
     case fixed
       back value
     case instantiated
-      # the body of f at given arguments: every parameter substituted, one after
-      # another
-      save out, body
-      save i, 0
-      walk params
-        take param
-        save out, subst(out, param, get(args, i))
-        save i, add(i, 1)
-      back out
+      back substitute-many(body, params, args)
 
 # replace every call `f(arg)` of one argument ring-equal to `at` with `with`
 task replace-call
@@ -375,16 +521,18 @@ task recurrence
                           back make none
                         case some
                           link last
-                          walk branches
-                            take branch
-                            fork test, is-equal(zero-test-of(branch/cond), param)
-                              hold
-                                save found
-                                  make simple-recurrence
-                                    bind param, param
-                                    bind zero, branch/value
-                                    bind otherwise, last
-                                back make some, found
+                          fork test, is-unequal(branches/length, 1)
+                            hold
+                              back make none
+                          save only-branch, get(branches, 0)
+                          fork test, is-equal(zero-test-of(only-branch/cond), param)
+                            hold
+                              save found
+                                make simple-recurrence
+                                  bind param, param
+                                  bind zero, only-branch/value
+                                  bind otherwise, last
+                              back make some, found
                           back make none
                     miss back make none
                 case none
@@ -448,6 +596,9 @@ task check-fold
 
   like boolean
 
+  fork test, has-float-expression(goal)
+    hold
+      back false
   sift goal
     case binary
       sift op
@@ -464,10 +615,14 @@ task check-fold
           back false
         case some
           link rec
-          # base: n := 0, f(0) := zero
+          fork test, or(has-float-expression(rec/zero), has-float-expression(rec/otherwise))
+            hold
+              back false
+          # base: n := 0, f(0) := zero[param := 0]
           save zero-e, int-e(0, at)
+          save zero-expansion, subst(rec/zero, rec/param, zero-e)
           save goal-zero, subst(goal, induct-var, zero-e)
-          save base, replace-call(goal-zero, fname, zero-e, fixed-of(rec/zero))
+          save base, replace-call(goal-zero, fname, zero-e, fixed-of(zero-expansion))
           sift base
             case binary
               link base-op
@@ -477,15 +632,22 @@ task check-fold
                 hold
                   back false
             miss back false
-          # step: n := k+1, f(k+1) := otherwise[param := k+1], f(k) abstracted as S
-          # in the step and the hypothesis
+          # step: n := k+1, f(k+1) := otherwise[param := k+1], f(k) abstracted as a
+          # guaranteed-fresh variable S disjoint from all identifiers in goal and rec
+          save used-names, make list
+          push(used-names, induct-var)
+          push(used-names, rec/param)
+          collect-expression-names(goal, used-names)
+          collect-expression-names(rec/zero, used-names)
+          collect-expression-names(rec/otherwise, used-names)
+          save hypothesis-name, fresh-induction-name('__induction_hypothesis', used-names)
           save add-op, make plus
           save k-plus-1, bin-e(add-op, var-e(induct-var, at), int-e(1, at), at)
           save expansion, subst(rec/otherwise, rec/param, k-plus-1)
           save goal-step, subst(goal, induct-var, k-plus-1)
           save expanded
             replace-call(goal-step, fname, k-plus-1, fixed-of(expansion))
-          save hypothesis-var, var-e('__induction_hypothesis', at)
+          save hypothesis-var, var-e(hypothesis-name, at)
           save k-var, var-e(induct-var, at)
           save step-goal
             replace-call(expanded, fname, k-var, fixed-of(hypothesis-var))
@@ -593,12 +755,92 @@ task index-in
     save at, add(at, 1)
   back -1
 
-# replace every call of f whose counter argument is ring-equal to `at`, building
-# from its arguments
+# whether two call argument lists match on every non-counter position by ring-equal
+task same-non-counter-arguments
+  take first-args, like list, like expression
+  take second-args, like list, like expression
+  take counter, like number
+
+  like boolean
+
+  mark private
+
+  fork test, is-unequal(first-args/length, second-args/length)
+    hold
+      back false
+  save index, 0
+
+  walk test
+    hook test, is-below(index, first-args/length)
+    hook hold
+      fork test, is-unequal(index, counter)
+        hold
+          fork test, not(ring-equal(get(first-args, index), get(second-args, index)))
+            hold
+              back false
+      save index, add(index, 1)
+  back true
+
+# collect every distinct call argument tuple of `fname` whose counter argument is
+# ring-equal to `at`, deduplicated by `same-non-counter-arguments`
+task collect-counted-calls
+  take e, like expression
+  take fname, like text
+  take counter, like number
+  take expected-arity, like number
+  take at, like expression
+  take out, like list, like list, like expression
+
+  mark private
+
+  sift e
+    case call
+      walk args
+        take arg
+        collect-counted-calls(arg, fname, counter, expected-arity, at, out)
+      sift callee
+        case variable
+          link callee-name
+          fork test
+            and is-equal(callee-name, fname)
+              and(is-equal(args/length, expected-arity), ring-equal(get(args, counter), at))
+            hold
+              save seen, false
+              walk out
+                take existing
+                fork test, same-non-counter-arguments(existing, args, counter)
+                  hold
+                    save seen, true
+                    halt
+              fork test, not(seen)
+                hold
+                  push(out, args)
+        miss save nothing, 0
+    case binary
+      collect-counted-calls(left, fname, counter, expected-arity, at, out)
+      collect-counted-calls(right, fname, counter, expected-arity, at, out)
+    case unary
+      collect-counted-calls(operand, fname, counter, expected-arity, at, out)
+    case conditional
+      walk branches
+        take branch
+        collect-counted-calls(branch/cond, fname, counter, expected-arity, at, out)
+        collect-counted-calls(branch/value, fname, counter, expected-arity, at, out)
+      sift otherwise
+        case some
+          link last
+          collect-counted-calls(last, fname, counter, expected-arity, at, out)
+        case none
+          save nothing, 0
+    miss save nothing, 0
+
+# replace every call of f of exact arity whose counter argument is ring-equal to `at`
+# (used for unfolding f(.., 0, ..) and f(.., k + 1, ..) into f's own body)
 task replace-counted
   take e, like expression
   take fname, like text
   take counter, like number
+  take expected-arity, like number
   take at, like expression
   take with, like replacement
 
@@ -611,16 +853,15 @@ task replace-counted
       save new-args, make list
       walk args
         take arg
-        push(new-args, replace-counted(arg, fname, counter, at, with))
+        push(new-args, replace-counted(arg, fname, counter, expected-arity, at, with))
       sift callee
         case variable
           link callee-name
           fork test
-            and(is-equal(callee-name, fname), is-below(counter, new-args/length))
+            and is-equal(callee-name, fname)
+              and(is-equal(new-args/length, expected-arity), ring-equal(get(new-args, counter), at))
             hold
-              fork test, ring-equal(get(new-args, counter), at)
-                hold
-                  back replaced-by(with, new-args)
+              back replaced-by(with, new-args)
         miss save nothing, 0
       save copy, shallow-copy(e)
       sift copy
@@ -632,15 +873,69 @@ task replace-counted
       save copy, shallow-copy(e)
       sift copy
         case binary
-          save copy/left, replace-counted(left, fname, counter, at, with)
-          save copy/right, replace-counted(right, fname, counter, at, with)
+          save copy/left, replace-counted(left, fname, counter, expected-arity, at, with)
+          save copy/right, replace-counted(right, fname, counter, expected-arity, at, with)
         miss save nothing, 0
       back copy
     case unary
       save copy, shallow-copy(e)
       sift copy
         case unary
-          save copy/operand, replace-counted(operand, fname, counter, at, with)
+          save copy/operand, replace-counted(operand, fname, counter, expected-arity, at, with)
+        miss save nothing, 0
+      back copy
+    miss back e
+
+# replace a call of f with `placeholder` ONLY when BOTH the counter argument AND
+# every non-counter argument `j != counter` are ring-equal to `target-args`
+task replace-counted-tuple
+  take e, like expression
+  take fname, like text
+  take counter, like number
+  take expected-arity, like number
+  take target-args, like list, like expression
+  take placeholder, like expression
+
+  like expression
+
+  mark private
+
+  sift e
+    case call
+      save new-args, make list
+      walk args
+        take arg
+        push(new-args, replace-counted-tuple(arg, fname, counter, expected-arity, target-args, placeholder))
+      sift callee
+        case variable
+          link callee-name
+          fork test
+            and is-equal(callee-name, fname)
+              and is-equal(new-args/length, expected-arity)
+                and ring-equal(get(new-args, counter), get(target-args, counter))
+                  same-non-counter-arguments(new-args, target-args, counter)
+            hold
+              back placeholder
+        miss save nothing, 0
+      save copy, shallow-copy(e)
+      sift copy
+        case call
+          save copy/args, new-args
+        miss save nothing, 0
+      back copy
+    case binary
+      save copy, shallow-copy(e)
+      sift copy
+        case binary
+          save copy/left, replace-counted-tuple(left, fname, counter, expected-arity, target-args, placeholder)
+          save copy/right, replace-counted-tuple(right, fname, counter, expected-arity, target-args, placeholder)
+        miss save nothing, 0
+      back copy
+    case unary
+      save copy, shallow-copy(e)
+      sift copy
+        case unary
+          save copy/operand, replace-counted-tuple(operand, fname, counter, expected-arity, target-args, placeholder)
         miss save nothing, 0
       back copy
     miss back e
@@ -1085,8 +1380,26 @@ task instantiated-of
       bind params, params
       bind body, body
 
+task flatten-conjunction
+  take expr, like expression
+  take out, like list, like expression
+
+  mark private
+
+  sift expr
+    case binary
+      sift op
+        case both
+          flatten-conjunction(left, out)
+          flatten-conjunction(right, out)
+          back
+        miss save nothing, 0
+    miss save nothing, 0
+  push(out, expr)
+
 # prove an order goal by induction on `n`, given the rule's hypotheses (its `have`
-# guards)
+# guards). Requires `n >= 0` to be established by `guards`, preserves non-counter
+# argument identity when abstracting recursive calls, and uses fresh IH placeholders
 task check-fold-order
   take program, like list, like statement
   take goal, like expression
@@ -1104,6 +1417,9 @@ task check-fold-order
 
   like boolean
 
+  fork test, has-float-expression(goal)
+    hold
+      back false
   sift goal
     case binary
       sift op
@@ -1129,13 +1445,26 @@ task check-fold-order
       back false
     case some
       link rec
-      # hypotheses: the range of n is supplied by the induction itself, and any
-      # other mention of n is refused
-      save fixed, make list
+      fork test, or(has-float-expression(rec/zero), has-float-expression(rec/otherwise))
+        hold
+          back false
+      save arity, rec/params/length
+      # hypotheses: `n >= 0` MUST be provable from `guards`, and any other mention
+      # of `n` is refused so base/step cannot assume counter-dependent bounds
+      save flat-guards, make list
       walk guards
+        take g
+        fork test, has-float-expression(g)
+          hold
+            back false
+        flatten-conjunction(g, flat-guards)
+      save fixed, make list
+      save has-range, false
+      walk flat-guards
         take g
         fork test, is-range-of(g, n)
           hold
+            save has-range, true
             turn next
         fork test, mentions(g, n)
           hold
@@ -1148,6 +1477,11 @@ task check-fold-order
             walk these
               take one
               push(fixed, one)
+      save range-poly, make hash
+      save range-poly/{n}, rational-whole(1)
+      fork test, and(not(has-range), not(proves(fixed, range-poly, false)))
+        hold
+          back false
       save at-span, expression-span(goal)
       # BASE: n := 0, f(.., 0, ..) := its zero branch
       save zero-e, int-e(0, at-span)
@@ -1155,32 +1489,58 @@ task check-fold-order
         replace-counted subst(goal, n, zero-e)
           fname
           rec/counter
+          arity
           zero-e
           instantiated-of(rec/params, rec/zero)
       fork test, not(proves-all(base, fixed, proves))
         hold
           back false
-      # STEP: n := k + 1, f(.., k + 1, ..) := its otherwise branch, and f(.., k, ..)
-      # := S in the step and the hypothesis
+      # STEP: n := k + 1, f(.., k + 1, ..) := its otherwise branch, and each distinct
+      # f(.., k, ..) tuple appearing in `goal` is abstracted as its own fresh variable
+      # ONLY where every non-counter argument `j != counter` is ring-equal
       save k, var-e(n, at-span)
+      save goal-tuples, make list
+      collect-counted-calls(goal, fname, rec/counter, arity, k, goal-tuples)
+      fork test, is-equal(goal-tuples/length, 0)
+        hold
+          back false
+      save used-names, make list
+      push(used-names, n)
+      walk rec/params
+        take param-name
+        fork test, not(contains(used-names, param-name))
+          hold
+            push(used-names, param-name)
+      collect-expression-names(goal, used-names)
+      collect-expression-names(rec/zero, used-names)
+      collect-expression-names(rec/otherwise, used-names)
+      walk flat-guards
+        take g
+        collect-expression-names(g, used-names)
       save add-op, make plus
       save k-plus-1, bin-e(add-op, k, int-e(1, at-span), at-span)
-      save s-var, var-e('__induction_value', at-span)
       save expanded
         replace-counted subst(goal, n, k-plus-1)
           fname
           rec/counter
+          arity
           k-plus-1
           instantiated-of(rec/params, rec/otherwise)
-      save step, replace-counted(expanded, fname, rec/counter, k, fixed-of(s-var))
-      save hypothesis, replace-counted(goal, fname, rec/counter, k, fixed-of(s-var))
+      save step, expanded
+      save hypothesis, goal
+      walk goal-tuples
+        take tuple
+        save placeholder-name, fresh-induction-name('__induction_value', used-names)
+        save placeholder-var, var-e(placeholder-name, at-span)
+        save step
+          replace-counted-tuple(step, fname, rec/counter, arity, tuple, placeholder-var)
+        save hypothesis
+          replace-counted-tuple(hypothesis, fname, rec/counter, arity, tuple, placeholder-var)
       sift facts-of(hypothesis)
         case none
           back false
         case some
           link ih
-          save range-poly, make hash
-          save range-poly/{n}, rational-whole(1)
           save all, make list
           walk fixed
             take one

@@ -56,12 +56,11 @@ form held-field
   link type, like type
   link span, like maybe, like span
 
-# the path of fields from a form to a sole/linear form it holds (empty for none),
-# the sole form, and the forms seen so far
+# the path of fields from a form to a sole/linear form it holds (empty for none)
+# and the sole form name reached
 form held-path
   link path, like list, like text
   link sole, like text
-  link seen, like list, like text
 
 # whether a named type is a QTT linear carrier (`once<T>`, `linear<T>`, `mult-one<T>`)
 task is-linear-carrier-name
@@ -78,7 +77,8 @@ task is-linear-carrier-name
   back or(is-equal(name, 'once'), or(is-equal(name, 'linear'), is-equal(name, 'mult-one')))
 
 # walk into a field's type (direct form, container/generic type arguments, array
-# elements, linear carriers) to find whether it holds any sole or linear type
+# elements, maps, functions, linear carriers) using a per-branch ancestor stack so
+# sibling branches never poison cycle detection
 task type-path-to-sole
   take given, like type
   take field-name, like text
@@ -86,13 +86,11 @@ task type-path-to-sole
     like hash
       like text
       like held-form
-  take seen, like list, like text
+  take ancestors, like list, like text
 
   like held-path
 
   mark private
-
-  save known, seen
 
   sift given
     case named
@@ -106,7 +104,6 @@ task type-path-to-sole
             make held-path
               bind path, path
               bind sole, type-name
-              bind seen, known
       fork test, forms/has(type-name)
         hold
           save inner, forms/get(type-name)
@@ -118,16 +115,14 @@ task type-path-to-sole
                 make held-path
                   bind path, path
                   bind sole, inner/name
-                  bind seen, known
-          fork test, not(contains(known, inner/name))
+          fork test, not(contains(ancestors, inner/name))
             hold
-              save grown, make list
-              walk known
+              save branch-ancestors, make list
+              walk ancestors
                 take one
-                push(grown, one)
-              push(grown, inner/name)
-              save deeper, path-to-sole(inner, forms, grown)
-              save known, deeper/seen
+                push(branch-ancestors, one)
+              push(branch-ancestors, inner/name)
+              save deeper, path-to-sole(inner, forms, branch-ancestors)
               fork test, is-above(deeper/path/length, 0)
                 hold
                   save path, make list
@@ -139,59 +134,61 @@ task type-path-to-sole
                     make held-path
                       bind path, path
                       bind sole, deeper/sole
-                      bind seen, known
       walk type-args
-        take arg
-        save arg-hit, type-path-to-sole(arg, field-name, forms, known)
-        save known, arg-hit/seen
-        fork test, is-above(arg-hit/path/length, 0)
+        take argument
+        save argument-hit, type-path-to-sole(argument, field-name, forms, ancestors)
+        fork test, is-above(argument-hit/path/length, 0)
           hold
-            back arg-hit
+            back argument-hit
       back
         make held-path
           bind path, make list
           bind sole, ''
-          bind seen, known
     case array
       link element
-      back type-path-to-sole(element, field-name, forms, known)
+      back type-path-to-sole(element, field-name, forms, ancestors)
     case map
       link map-key
       link map-value
-      save key-hit, type-path-to-sole(map-key, field-name, forms, known)
-      save known, key-hit/seen
+      save key-hit, type-path-to-sole(map-key, field-name, forms, ancestors)
       fork test, is-above(key-hit/path/length, 0)
         hold
           back key-hit
-      back type-path-to-sole(map-value, field-name, forms, known)
+      back type-path-to-sole(map-value, field-name, forms, ancestors)
+    case function
+      link function-params
+      link function-result
+      walk function-params
+        take parameter
+        save param-hit, type-path-to-sole(parameter, field-name, forms, ancestors)
+        fork test, is-above(param-hit/path/length, 0)
+          hold
+            back param-hit
+      back type-path-to-sole(function-result, field-name, forms, ancestors)
     miss
       back
         make held-path
           bind path, make list
           bind sole, ''
-          bind seen, known
 
 # the path of fields from `form` to a sole/linear form it holds. A field typed by
 # a sole/linear form (directly or inside a container) ends the path; a field typed
-# by another form not yet seen is walked into
+# by another form not on the current ancestor stack is walked into
 task path-to-sole
   take holder, like held-form
   take forms
     like hash
       like text
       like held-form
-  take seen, like list, like text
+  take ancestors, like list, like text
 
   like held-path
 
   mark private
 
-  save known, seen
-
   walk holder/fields
     take field
-    save hit, type-path-to-sole(field/type, field/name, forms, known)
-    save known, hit/seen
+    save hit, type-path-to-sole(field/type, field/name, forms, ancestors)
     fork test, is-above(hit/path/length, 0)
       hold
         back hit
@@ -199,7 +196,6 @@ task path-to-sole
     make held-path
       bind path, make list
       bind sole, ''
-      bind seen, known
 
 # a span, its file written as `file`
 task with-file
@@ -264,6 +260,15 @@ task type-has-linear-carrier
       link map-key
       link map-value
       back or(type-has-linear-carrier(map-key), type-has-linear-carrier(map-value))
+    case function
+      link function-params
+      link function-result
+      walk function-params
+        take parameter
+        fork test, type-has-linear-carrier(parameter)
+          hold
+            back true
+      back type-has-linear-carrier(function-result)
     miss back false
 
 task check-sole-earned
@@ -365,6 +370,33 @@ task check-sole-earned
   walk order
     take each-name
     save holder, forms/get(each-name)
+    fork test, and(holder/sole, holder/shared)
+      hold
+        save from, file
+        sift holder/span/file
+          case some
+            link written
+            save from, written
+          case none
+            save nothing, 0
+        save at, with-file(holder/span, from)
+        save markers, make list
+        save pin, make marker, bind span, at
+        push(markers, pin)
+        save input
+          make diagnostic-input
+            bind file, from
+            bind span, at
+            bind message
+              make some
+                'the form "{holder/name}" cannot carry both `mark sole` and `mark shared`: a shared form aliases values, while `mark sole` requires a single owner'
+            bind markers, make some, markers
+            bind hint
+              make some
+                'remove either `mark shared` or `mark sole` from {holder/name}'
+        save kind, make sole-unearned
+        push(out, diagnose(kind, input))
+        turn next
     fork test, and(holder/sole, not(holder/shared))
       hold
         turn next

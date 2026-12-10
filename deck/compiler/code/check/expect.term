@@ -14,6 +14,7 @@
 load @term/base/list
   find list
   find get
+  find contains
 
 load ../parser/diagnostic
   find diagnose
@@ -25,6 +26,7 @@ load ../parser/diagnostic
 
 load ../compile/node
   find type
+  find is-error-type
 
 load ../compile/type-text
   find show-type
@@ -35,6 +37,7 @@ load ./alias
 
 load ./substitution
   find substitution
+  find solved
   find resolve-type
   find unify-types-at
   find is-width-clash
@@ -59,11 +62,48 @@ task expect-type
 
   save out, make list
 
+  # a poisoned error type already reported its root cause; suppress cascading mismatches
+  fork test, or(contains-error-type(sub, actual), contains-error-type(sub, wanted))
+    hold
+      back out
+
   # remember which sides were still inference variables, so we can blame where they
   # were first fixed
   save suspects, make list
   push-variable(suspects, actual)
   push-variable(suspects, wanted)
+
+  save unfolded-actual, unfold-alias(actual, aliases)
+  save unfolded-wanted, unfold-alias(wanted, aliases)
+
+  # collect nested inference variables inside containers, generic forms, and functions
+  # so provenance points to the exact use that pinned an inner type parameter
+  save nested-suspects, make list
+  walk collect-nested-variables(sub, unfolded-actual)
+    take variable-identifier
+    fork test, not(contains(nested-suspects, variable-identifier))
+      hold
+        push(nested-suspects, variable-identifier)
+  walk collect-nested-variables(sub, unfolded-wanted)
+    take variable-identifier
+    fork test, not(contains(nested-suspects, variable-identifier))
+      hold
+        push(nested-suspects, variable-identifier)
+
+  save pending-variables, make list
+  walk nested-suspects
+    take variable-identifier
+    save probe, make type/variable, bind id, variable-identifier
+    save resolved-probe, resolve-type(sub, probe)
+    sift resolved-probe
+      case variable
+        link probe-identifier
+        fork test, not(sub/origin/has(probe-identifier))
+          hold
+            fork test, not(contains(pending-variables, probe-identifier))
+              hold
+                push(pending-variables, probe-identifier)
+      miss turn next
 
   # the span a variable this solves is recorded at names its file, so a later
   # conflict can tell whether the use that
@@ -75,8 +115,8 @@ task expect-type
       bind file, make some, file
   save unified
     unify-types-at sub
-      unfold-alias(actual, aliases)
-      unfold-alias(wanted, aliases)
+      unfolded-actual
+      unfolded-wanted
       here
   # `number` and `float` unify, so arithmetic can mix them, but a fraction is not a
   # whole number: `number` is `i64` on
@@ -90,6 +130,7 @@ task expect-type
   # compresses the path it follows
   fork test, unified
     hold
+      record-nested-origins(sub, pending-variables, here)
       save actual-now, resolve-type(sub, actual)
       fork test, is-equal(actual-now/kind, 'float')
         hold
@@ -115,8 +156,8 @@ task expect-type
     hold
       save clash
         width-clash-texts sub
-          unfold-alias(actual, aliases)
-          unfold-alias(wanted, aliases)
+          unfolded-actual
+          unfolded-wanted
       fork test, is-above(clash/length, 0)
         hold
           save found-element, get(clash, 0)
@@ -137,15 +178,15 @@ task expect-type
           save kind, make type-mismatch
           push(out, diagnose(kind, input))
           back out
-  save wanted-text, show-type(resolve-type(sub, wanted))
-  save actual-text, show-type(resolve-type(sub, actual))
+  save wanted-text, show-type(zonk(wanted, sub))
+  save actual-text, show-type(zonk(actual, sub))
 
   # a loose element on one side of a list, hash or form, the other settled (decision
   # 011 of term/compiler): the three ways out
   fork test
     holds-loose-clash sub
-      unfold-alias(actual, aliases)
-      unfold-alias(wanted, aliases)
+      unfolded-actual
+      unfolded-wanted
     hold
       save wanted-whole, show-type(zonk(wanted, sub))
       save actual-whole, show-type(zonk(actual, sub))
@@ -177,23 +218,49 @@ task expect-type
   save first, make marker, bind span, at
   push(markers, first)
 
+  save blamed-identifiers, make hash
   walk suspects
     take id
     fork test, sub/origin/has(id)
       hold
+        save blamed-identifiers/{id}, true
         save where, sub/origin/get(id)
-        save shown, show-type(where/type)
+        save shown, show-type(zonk(where/type, sub))
         save blamed
           make marker
             bind span, where/span
             bind label, 'first used as {shown} here'
         push(markers, blamed)
+
+  save has-nested-origin, false
+  walk nested-suspects
+    take variable-identifier
+    fork test
+      and(not(blamed-identifiers/has(variable-identifier)), sub/origin/has(variable-identifier))
+      hold
+        save blamed-identifiers/{variable-identifier}, true
+        save where, sub/origin/get(variable-identifier)
+        save shown, show-type(zonk(where/type, sub))
+        save nested-marker
+          make marker
+            bind span, where/span
+            bind label, 'type parameter fixed to {shown} here'
+        push(markers, nested-marker)
+        save has-nested-origin, true
+
+  save hint-value, make none
+  fork test, has-nested-origin
+    hold
+      save hint-value
+        make some
+          'an earlier use fixed the inner type parameter; align both sides or annotate the container explicitly'
   save input
     make diagnostic-input
       bind file, file
       bind span, at
       bind message, make some, '{what}: expected {wanted-text}, found {actual-text}'
       bind markers, make some, markers
+      bind hint, hint-value
   save kind, make type-mismatch
   push(out, diagnose(kind, input))
   back out
@@ -320,3 +387,214 @@ task is-before
     hold
       back is-below(a/start/line, b/start/line)
   back is-below(a/start/column, b/start/column)
+
+# whether a type is or structurally contains a poisoned error type
+task contains-error-type
+  take sub, like substitution
+  take given, like type
+
+  like boolean
+
+  mark private
+  mark roam
+
+  save resolved, resolve-type(sub, given)
+
+  fork test, is-error-type(resolved)
+    hold
+      back true
+  sift resolved
+    case array
+      link element
+      back contains-error-type(sub, element)
+    case map
+      link key
+      link value
+      back or(contains-error-type(sub, key), contains-error-type(sub, value))
+    case named
+      link form-name
+      link type-arguments
+      walk type-arguments
+        take type-argument
+        fork test, contains-error-type(sub, type-argument)
+          hold
+            back true
+      back false
+    case function
+      link parameter-types
+      link result-type
+      walk parameter-types
+        take parameter-type
+        fork test, contains-error-type(sub, parameter-type)
+          hold
+            back true
+      back contains-error-type(sub, result-type)
+    miss back false
+
+# inference variable identifiers appearing nested inside a container, generic form, or function type
+task collect-nested-variables
+  take sub, like substitution
+  take given, like type
+
+  like list, like number
+
+  mark private
+  mark roam
+
+  save out, make list
+
+  sift given
+    case array
+      link element
+      back collect-type-variables(sub, element)
+    case map
+      link key
+      link value
+      walk collect-type-variables(sub, key)
+        take identifier
+        fork test, not(contains(out, identifier))
+          hold
+            push(out, identifier)
+      walk collect-type-variables(sub, value)
+        take identifier
+        fork test, not(contains(out, identifier))
+          hold
+            push(out, identifier)
+      back out
+    case named
+      link form-name
+      link type-arguments
+      walk type-arguments
+        take type-argument
+        walk collect-type-variables(sub, type-argument)
+          take identifier
+          fork test, not(contains(out, identifier))
+            hold
+              push(out, identifier)
+      back out
+    case function
+      link parameter-types
+      link result-type
+      walk parameter-types
+        take parameter-type
+        walk collect-type-variables(sub, parameter-type)
+          take identifier
+          fork test, not(contains(out, identifier))
+            hold
+              push(out, identifier)
+      walk collect-type-variables(sub, result-type)
+        take identifier
+        fork test, not(contains(out, identifier))
+          hold
+            push(out, identifier)
+      back out
+    case variable
+      link outer-identifier
+      # if a top-level variable resolved to a composite type, collect its inner variables too
+      save resolved, resolve-type(sub, given)
+      sift resolved
+        case variable
+          link resolved-identifier
+          back out
+        miss back collect-nested-variables(sub, resolved)
+    miss back out
+
+# all inference variable identifiers reachable inside a type (including already-bound variables)
+task collect-type-variables
+  take sub, like substitution
+  take given, like type
+
+  like list, like number
+
+  mark private
+  mark roam
+
+  save out, make list
+
+  sift given
+    case variable
+      link variable-identifier
+      push(out, variable-identifier)
+      save resolved, resolve-type(sub, given)
+      sift resolved
+        case variable
+          link resolved-identifier
+          fork test, not(contains(out, resolved-identifier))
+            hold
+              push(out, resolved-identifier)
+        miss
+          walk collect-nested-variables(sub, resolved)
+            take nested-identifier
+            fork test, not(contains(out, nested-identifier))
+              hold
+                push(out, nested-identifier)
+      back out
+    case array
+      link element
+      back collect-type-variables(sub, element)
+    case map
+      link key
+      link value
+      walk collect-type-variables(sub, key)
+        take identifier
+        fork test, not(contains(out, identifier))
+          hold
+            push(out, identifier)
+      walk collect-type-variables(sub, value)
+        take identifier
+        fork test, not(contains(out, identifier))
+          hold
+            push(out, identifier)
+      back out
+    case named
+      link form-name
+      link type-arguments
+      walk type-arguments
+        take type-argument
+        walk collect-type-variables(sub, type-argument)
+          take identifier
+          fork test, not(contains(out, identifier))
+            hold
+              push(out, identifier)
+      back out
+    case function
+      link parameter-types
+      link result-type
+      walk parameter-types
+        take parameter-type
+        walk collect-type-variables(sub, parameter-type)
+          take identifier
+          fork test, not(contains(out, identifier))
+            hold
+              push(out, identifier)
+      walk collect-type-variables(sub, result-type)
+        take identifier
+        fork test, not(contains(out, identifier))
+          hold
+            push(out, identifier)
+      back out
+    miss back out
+
+# record origin spans for nested inference variables that became bound during unification
+task record-nested-origins
+  take sub, like substitution
+  take pending-variables, like list, like number
+  take here, like span
+
+  mark private
+
+  walk pending-variables
+    take variable-identifier
+    fork test, not(sub/origin/has(variable-identifier))
+      hold
+        save probe, make type/variable, bind id, variable-identifier
+        save resolved, resolve-type(sub, probe)
+        sift resolved
+          case variable
+            turn next
+          miss
+            save solved-origin
+              make solved
+                bind span, here
+                bind type, zonk(resolved, sub)
+            save sub/origin/{variable-identifier}, solved-origin

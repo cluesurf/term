@@ -43,6 +43,7 @@ load @term/base/ordering
 
 load @term/base/text
   find index-of
+  find split
   find starts-with
 
 load ../parser/diagnostic
@@ -92,27 +93,30 @@ task twin-task-name
 
   back 'twin:{given/of}:{given/name}'
 
-# a TEST TWIN: a twin declared in a file under its package's `test/` directory
-# (spec, term/decisions-2026-10/mocks §2.1).
-# It stands in for a task in a test and is not claimed equivalent, so it is admitted
-# by its signature alone: the
-# refusals that say it could not stand in at all stay (unknown task, signature, ease
-# word, a cycle of twins) and the
-# three that say it might not AGREE go (a task that is not pure, a twin that is not
-# pure, a twin that may not end), with
-# the refusal of an impure `hook test`. The same rule as check/private.tree
-# `test-of`, asked of the twin's own file: a
-# file path with a `test/` segment. A file the build knows no path for is never a
-# test twin
+# a TEST TWIN: a twin declared strictly under a package's `test/` directory
+# (never under `code/`, never via `..` traversal, and never merely because an
+# unrelated parent or subdirectory is named `test` beside `code/`).
 task is-test-file
   take file, like text
 
   like boolean
 
-  fork test, starts-with(file, 'test/')
+  fork test, is-equal(file, '')
     hold
-      back true
-  back is-minimum(index-of(file, '/test/'), 0)
+      back false
+
+  save segments, split(file, '/')
+  save seen-test, false
+
+  walk segments
+    take segment
+    fork test, or(is-equal(segment, '..'), is-equal(segment, 'code'))
+      hold
+        back false
+    fork test, is-equal(segment, 'test')
+      hold
+        save seen-test, true
+  back seen-test
 
 task is-test-twin
   take given, like twin
@@ -271,6 +275,8 @@ task synthetic
           bind name, new-name
           bind params, all-params
           bind body, new-body
+          bind result, result
+          bind result-width, result-width
           bind generics, generics
           bind async, async
           bind stub, stub
@@ -278,6 +284,8 @@ task synthetic
           bind stub-writes, writes
           bind claim, claim
           bind roam, roam
+          bind have, have
+          bind must, must
           bind span, at
       back made
     miss back reference
@@ -421,11 +429,28 @@ task check-twins
           '`twin {one/of}, name {one/name}`: there is no task `{one/of}` here'
         turn next
     save reference, tasks/get(one/of)
+    fork test, is-unimplementable-reference(reference)
+      hold
+        save kind, make twin-signature
+        refuse refused
+          kind
+          one
+          '`{one/of}` is a claim or axiom and cannot be replaced by twin `{one/name}`'
+        turn next
     save expected, make list
     walk task-params(reference)
       take param
       push(expected, param/name)
-    fork test, is-unequal(join(expected, ','), join(one/params, ','))
+    save params-match, is-equal(expected/length, one/params/length)
+    fork test, params-match
+      hold
+        walk expected
+          take expected-name
+          take param-index
+          fork test, is-unequal(expected-name, get(one/params, param-index))
+            hold
+              save params-match, false
+    fork test, not(params-match)
       hold
         save kind, make twin-signature
         save theirs, listed(one/params)
@@ -434,6 +459,33 @@ task check-twins
           kind
           one
           '`{one/name}` takes {theirs}, and `{one/of}` takes {ours}'
+        turn next
+    save knob-collision, ''
+    walk one/knobs
+      take knob
+      fork test, contains(expected, knob/name)
+        hold
+          save knob-collision, knob/name
+    fork test, is-unequal(knob-collision, '')
+      hold
+        save kind, make twin-signature
+        refuse refused
+          kind
+          one
+          '`{one/name}` knob `{knob-collision}` collides with parameter `{knob-collision}` of `{one/of}`'
+        turn next
+    # check that a non-test twin does not tighten contracts with extra unverified `have`
+    # preconditions unless explicitly trusted or guarded by a runtime `hook test`
+    fork test
+      and not(is-test-twin(one))
+        and not(one/trust)
+          and(is-above(one/have/length, 0), is-equal(one/test/length, 0))
+      hold
+        save kind, make twin-signature
+        refuse refused
+          kind
+          one
+          '`{one/name}` adds `have` preconditions beyond `{one/of}` without a runtime `hook test` or `mark trust`'
         turn next
     save ease-listed, join(ease, ', ')
     walk one/ease
@@ -475,6 +527,25 @@ task check-twins
       push made-tasks
         synthetic(reference, guard-name, none-extra, returned, test-span)
       save index, add(index, 1)
+    save have-index, 0
+    walk one/have
+      take have-clause
+      save have-guard-name, '{own-name}:have:{have-index}'
+      fork test, not(guards/has(have-guard-name))
+        hold
+          push(guard-names, have-guard-name)
+      save guards/{have-guard-name}, one
+      save have-span, expression-span(have-clause)
+      save have-returned, make list
+      save back-have
+        make return
+          bind value, make some, have-clause
+          bind span, have-span
+      push(have-returned, back-have)
+      save none-have-extra, make list
+      push made-tasks
+        synthetic(reference, have-guard-name, none-have-extra, have-returned, have-span)
+      save have-index, add(have-index, 1)
     push(checked, one)
   fork test, is-above(checked/length, 0)
     hold
@@ -550,11 +621,17 @@ task check-twins
                 turn next
             save kind, make guard-impure
             refuse(refused, kind, one, 'a `hook test` of `{one/name}` is not pure')
-  # a cycle through twins: a twin of A calls B, and a twin of B calls A (directly or
-  # further round). A twin calling its
-  # OWN task is not a cycle here: it is how a twin falls back to the reference, and
-  # the selection pass never replaces a
-  # call to a task inside that task's own twins
+  # a cycle through twins: a twin of A calls B (directly OR indirectly through any
+  # helper chain `twin(A) -> helper -> ... -> B`), and a twin of B reaches A. A twin
+  # calling its OWN task directly is not a cycle (it falls back to the reference),
+  # whereas calling a helper that calls back into A IS an indirect cycle.
+  save program-bodies, make hash
+  walk program
+    take one
+    sift one
+      case function
+        save program-bodies/{name}, body
+      miss save nothing, 0
   save edges, make hash
   save starts, make list
 
@@ -567,10 +644,15 @@ task check-twins
       miss
         push(starts, one/of)
     walk callees-of(one/body)
-      take callee
-      fork test, and(is-unequal(callee, one/of), twin-of-any(twins, callee))
+      take direct-callee
+      fork test, is-equal(direct-callee, one/of)
         hold
-          add-text(out-edges, callee)
+          turn next
+      walk reachable(program-bodies, direct-callee)
+        take reached-callee
+        fork test, twin-of-any(twins, reached-callee)
+          hold
+            add-text(out-edges, reached-callee)
     save edges/{one/of}, out-edges
   save reported, make list
 
@@ -617,6 +699,18 @@ task twin-of-any
       hold
         back true
   back false
+
+task is-unimplementable-reference
+  take one, like statement
+
+  like boolean
+
+  mark private
+
+  sift one
+    case function
+      back or(claim, axiom)
+    miss back false
 
 task task-params
   take one, like statement

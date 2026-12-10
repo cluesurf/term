@@ -131,6 +131,8 @@ load ./nonlinear
   find expand-polynomial
   find polynomial-degree
   find nonlinear-proves
+  find has-float-expression
+  find has-exact-digits
   find plain-path
   find length-atom
 
@@ -155,6 +157,7 @@ load ./hold-state
 
 load ./checker-switches
   find width-limits
+  find compare-decimal-integers
 
 load @term/base/text/number
   find host-parse-float
@@ -285,9 +288,9 @@ bind negated-big, take value, like big-handle
     role rust
       (std::rc::Rc::new(-($value).downcast_ref::<num_bigint::BigInt>().unwrap().clone()) as std::rc::Rc<dyn std::any::Any>)
   case swift
-    text '$value'
+    text 'termbig.negate($value)'
   case kotlin
-    text '$value'
+    text '($value as java.math.BigInteger).negate()'
 
 # `/^[0-9]+$/`: a field named by its position
 bind digits-only, take value, like text
@@ -774,7 +777,7 @@ task is-kind-float
     case none
       back false
 
-# whether an expression is floating-point (directly or through a float
+# whether an expression is floating-point (directly or through any float
 # subexpression)
 task has-float-expr
   take expr, like expression
@@ -783,22 +786,7 @@ task has-float-expr
 
   mark private
 
-  fork test, is-kind-float(expression-type(expr))
-    hold
-      back true
-  sift expr
-    case float
-      back true
-    case binary
-      link op
-      link left-expr
-      link right-expr
-      back or(has-float-expr(left-expr), has-float-expr(right-expr))
-    case unary
-      link op
-      link operand
-      back has-float-expr(operand)
-    miss back false
+  back has-float-expression(expr)
 
 task is-kind-array
   take given, like maybe, like type
@@ -931,8 +919,8 @@ task constant-mask
       back make none
 
 # the mask of `bitwise-and(x, k)` or `bitwise-and(k, x)` when k is a whole constant
-# from 0 to 2^53 - 1, so the value is
-# between 0 and k, or none for any other expression
+# from 0 to 2^31 - 1 (2147483647), where signed 32-bit and 64-bit bitwise-and
+# both guarantee 0 <= result <= k, or none for any other expression
 task mask-of
   take state, like hold-state
   take calls, like hold-calls
@@ -942,6 +930,9 @@ task mask-of
 
   mark private
 
+  fork test, has-float-expr(expr)
+    hold
+      back make none
   sift expr
     case call
       link callee
@@ -963,7 +954,7 @@ task mask-of
                   link mask
                   fork test
                     and whole-float(mask)
-                      and(is-minimum(mask, 0.0), is-maximum(mask, 9007199254740991.0))
+                      and(is-minimum(mask, 0.0), is-maximum(mask, 2147483647.0))
                     hold
                       back make some, mask
                 case none
@@ -985,12 +976,25 @@ task to-linear
 
   # floating-point expressions are not integers: integer tightening (`x > 0 => x >=
   # 1`) is unsound for floats
-  fork test, is-kind-float(expression-type(expr))
+  fork test, has-float-expr(expr)
     hold
       back make none
   sift expr
     case integer
       link literal
+      link digits
+      fork test, has-exact-digits(digits)
+        hold
+          fork test
+            or is-below(compare-decimal-integers(digits, '-9007199254740991'), 0)
+              is-above(compare-decimal-integers(digits, '9007199254740991'), 0)
+            hold
+              back make none
+          save exact-value, host-parse-float(digits)
+          fork test, not(safe-float(exact-value))
+            hold
+              back make none
+          back within(constant-linear(exact-value))
       back within(constant-linear(literal-float(literal)))
     case variable
       link name
@@ -1853,9 +1857,10 @@ task difference-of
       like text
       like float
 
-  like hash
-    like text
-    like float
+  like maybe
+    like hash
+      like text
+      like float
 
   mark private
 
@@ -1863,15 +1868,27 @@ task difference-of
 
   walk left/keys()
     take key
-    save out/{key}, left/get(key)
+    save value, left/get(key)
+    fork test, not(safe-float(value))
+      hold
+        back make none
+    save out/{key}, value
   walk right/keys()
     take key
+    save right-value, right/get(key)
+    fork test, not(safe-float(right-value))
+      hold
+        back make none
     save had, 0.0
     fork test, out/has(key)
       hold
         save had, out/get(key)
-    save out/{key}, subtract(had, right/get(key))
-  back out
+    save next, subtract(had, right-value)
+    fork test, not(safe-float(next))
+      hold
+        back make none
+    save out/{key}, next
+  back make some, out
 
 # check/products.tree, under the work budget `calls` carries: does the goal
 # polynomial follow from the facts, `>= 0` or
@@ -1944,6 +1961,9 @@ task product-goal-linear
 
   like boolean
 
+  fork test, has-float-expr(expr)
+    hold
+      back false
   sift expr
     case binary
       link op
@@ -1964,32 +1984,37 @@ task product-goal-linear
               sift all-read
                 case some
                   link all
-                  sift from-numbers(difference-of(left, right))
+                  sift difference-of(left, right)
                     case some
-                      link exact
-                      save multipliers, texts()
-                      walk all
-                        take one
-                        walk one/polynomial/keys()
-                          take monomial
-                          walk monomial-vars(monomial)
-                            take v
-                            fork test, not(is-application(state, v))
-                              hold
-                                add-text(multipliers, v)
-                      walk exact/keys()
-                        take monomial
-                        walk monomial-vars(monomial)
-                          take v
-                          fork test, not(is-application(state, v))
-                            hold
-                              add-text(multipliers, v)
-                      back
-                        proved-by-products calls
-                          op
-                          all
-                          exact
-                          make(some, multipliers)
+                      link diff
+                      sift from-numbers(diff)
+                        case some
+                          link exact
+                          save multipliers, texts()
+                          walk all
+                            take one
+                            walk one/polynomial/keys()
+                              take monomial
+                              walk monomial-vars(monomial)
+                                take v
+                                fork test, not(is-application(state, v))
+                                  hold
+                                    add-text(multipliers, v)
+                          walk exact/keys()
+                            take monomial
+                            walk monomial-vars(monomial)
+                              take v
+                              fork test, not(is-application(state, v))
+                                hold
+                                  add-text(multipliers, v)
+                          back
+                            proved-by-products calls
+                              op
+                              all
+                              exact
+                              make(some, multipliers)
+                        case none
+                          back false
                     case none
                       back false
                 case none
@@ -2048,6 +2073,9 @@ task product-goal
 
   like boolean
 
+  fork test, has-float-expr(expr)
+    hold
+      back false
   sift product-searches(state, expr, available)
     case some
       link searches
@@ -2121,6 +2149,9 @@ task product-search-of
 
   mark private
 
+  fork test, has-float-expr(expr)
+    hold
+      back make none
   sift expr
     case binary
       link op
@@ -2147,51 +2178,56 @@ task product-search-of
               sift product-facts(available)
                 case some
                   link all
-                  sift from-numbers(difference-of(left, right))
+                  sift difference-of(left, right)
                     case some
-                      link exact
-                      save reach, texts()
-                      walk exact/keys()
-                        take key
-                        walk monomial-vars(key)
-                          take v
-                          add-text(reach, v)
-                      save kept, fact-list()
-                      save grew, true
-                      walk test
-                        hook test, grew
-                        hook hold
-                          save grew, false
+                      link diff
+                      sift from-numbers(diff)
+                        case some
+                          link exact
+                          save reach, texts()
+                          walk exact/keys()
+                            take key
+                            walk monomial-vars(key)
+                              take v
+                              add-text(reach, v)
                           save kept, fact-list()
-                          walk all
-                            take one
-                            save touches, false
-                            walk fact-variables(one)
-                              take v
-                              fork test, has-text(reach, v)
-                                hold
-                                  save touches, true
-                                  halt
-                            fork test, touches
-                              hold
-                                push(kept, one)
-                          walk kept
-                            take one
-                            walk fact-variables(one)
-                              take v
-                              fork test, not(has-text(reach, v))
-                                hold
-                                  push(reach, v)
-                                  save grew, true
-                      fork test, is-above(kept/length, 13)
-                        hold
+                          save grew, true
+                          walk test
+                            hook test, grew
+                            hook hold
+                              save grew, false
+                              save kept, fact-list()
+                              walk all
+                                take one
+                                save touches, false
+                                walk fact-variables(one)
+                                  take v
+                                  fork test, has-text(reach, v)
+                                    hold
+                                      save touches, true
+                                      halt
+                                fork test, touches
+                                  hold
+                                    push(kept, one)
+                              walk kept
+                                take one
+                                walk fact-variables(one)
+                                  take v
+                                  fork test, not(has-text(reach, v))
+                                    hold
+                                      push(reach, v)
+                                      save grew, true
+                          fork test, is-above(kept/length, 13)
+                            hold
+                              back make none
+                          save search
+                            make product-search
+                              bind op, op
+                              bind kept, kept
+                              bind exact, exact
+                          back make some, search
+                        case none
                           back make none
-                      save search
-                        make product-search
-                          bind op, op
-                          bind kept, kept
-                          bind exact, exact
-                      back make some, search
                     case none
                       back make none
                 case none
@@ -2469,6 +2505,9 @@ task nonlinear-proves-within
 
   mark private
 
+  fork test, has-float-expr(expr)
+    hold
+      back false
   save goal-work, calls/provers/work
   save lift, sample-work-of(subtract(goal-work/budget, goal-work/spent))
   save proved, nonlinear-proves(state, expr, on-uncertified, lift)
@@ -2624,6 +2663,9 @@ task field-provable
 
   like boolean
 
+  fork test, has-float-expr(expr)
+    hold
+      back false
   sift expr
     case binary
       link op
@@ -2676,6 +2718,9 @@ task linearly-provable
 
   like boolean
 
+  fork test, has-float-expr(expr)
+    hold
+      back false
   sift expr
     case binary
       link op

@@ -58,6 +58,11 @@ load @term/base/text
   find starts-with
   find substring
 
+load @term/base/float
+  find to-number
+  find round
+  find absolute, name float-absolute
+
 # binary-op is found because this file builds its case `make equal`, which ordering
 # (found too) also declares: a file
 # that finds two owners leaves the case to its position (`bind op`), where finding
@@ -1084,7 +1089,52 @@ task visit-down
       visit-down(operand, task-name, params, counter, flag)
     miss save nothing, 0
 
+# whether a parameter carries a width constraint (`u8`, `i32`, etc.) on the
+# parameter itself or on its `number` type
+task has-width-constraint
+  take param, like function-param
+
+  like boolean
+
+  mark private
+
+  fork test, filled-text(param/width)
+    hold
+      back true
+  sift param/type
+    case some
+      link known
+      sift known
+        case number
+          back filled-text(width)
+        miss back false
+    case none
+      back false
+
+# true ONLY when `param` is an un-widthed numeric parameter whose refinement is
+# explicitly `refinement/natural` (`>= 0`), never blindly for any `case some`
 task is-natural
+  take param, like function-param
+
+  like boolean
+
+  mark private
+
+  fork test, or(not(is-number-param(param)), has-width-constraint(param))
+    hold
+      back false
+  sift param/refine
+    case some
+      link refinement
+      sift refinement
+        case natural
+          back true
+        miss back false
+    case none
+      back false
+
+# true when a parameter carries any refinement predicate other than `natural`
+task has-unsupported-refinement
   take param, like function-param
 
   like boolean
@@ -1094,7 +1144,10 @@ task is-natural
   sift param/refine
     case some
       link refinement
-      back true
+      sift refinement
+        case natural
+          back false
+        miss back true
     case none
       back false
 
@@ -1283,13 +1336,15 @@ task cited-everywhere
             fork test, has-universals(rule)
               hold
                 turn next
-            save numbers, true
+            save supported, true
             walk params
               take param
-              fork test, not(or(is-natural(param), is-number-param(param)))
+              fork test
+                or not(is-number-param(param))
+                  or(has-unsupported-refinement(param), has-width-constraint(param))
                 hold
-                  save numbers, false
-            fork test, not(numbers)
+                  save supported, false
+            fork test, not(supported)
               hold
                 turn next
             save goal, parts/goal
@@ -1302,6 +1357,21 @@ task cited-everywhere
                 save with-hypotheses
                   binary-node '||'
                     negated-condition(get(parts/hypotheses, at))
+                    with-hypotheses
+                    goal
+            save have-list, expressions()
+            walk
+              read have
+              take item
+              push(have-list, item)
+            save have-at, have-list/length
+            walk test
+              hook test, is-above(have-at, 0)
+              hook hold
+                save have-at, subtract(have-at, 1)
+                save with-hypotheses
+                  binary-node '||'
+                    negated-condition(get(have-list, have-at))
                     with-hypotheses
                     goal
             save guarded-expr, with-hypotheses
@@ -1359,7 +1429,10 @@ task is-number-param
 task with-universals
   take state, like hold-state
   take more, like list, like binder-fact
-  take run, like task, like boolean
+  take run
+    like task
+      like boolean
+      halt failure
 
   like boolean
 
@@ -3051,6 +3124,72 @@ task guards-at
       save nothing, 0
   back out
 
+# build the negated comparison expression for a plain-variable linear inequality
+# (`sum c_i * x_i + constant > 0` for `<= 0`, or `>= 0` for `< 0`), or none if any
+# atom is synthetic or any coefficient is not an exact safe integer
+task negated-plain-inequality
+  take q, like inequality
+  take span-source, like expression
+
+  like maybe, like expression
+
+  mark private
+
+  save at, expression-span(span-source)
+  save constant, q/linear/constant
+
+  fork test, or(not(whole-float(constant)), is-above(float-absolute(constant), 9007199254740991.0))
+    hold
+      back make none
+  save sum, integer-node(to-number(round(constant)), span-source)
+  save has-term, is-unequal(constant, 0.0)
+
+  walk q/linear/terms/keys()
+    take key
+    save coefficient, q/linear/terms/get(key)
+    fork test, is-equal(coefficient, 0.0)
+      hold
+        turn next
+    fork test, or(starts-with(key, '@'), starts-with(key, '__'))
+      hold
+        back make none
+    fork test, or(not(whole-float(coefficient)), is-above(float-absolute(coefficient), 9007199254740991.0))
+      hold
+        back make none
+    save variable, variable-node(key, span-source)
+    save term, variable
+    fork test, is-unequal(coefficient, 1.0)
+      hold
+        save term
+          make binary
+            bind op, make times
+            bind left, integer-node(to-number(round(coefficient)), span-source)
+            bind right, variable
+            bind span, at
+    fork test, not(has-term)
+      hold
+        save sum, term
+        save has-term, true
+      miss
+        save sum, binary-node('+', sum, term, span-source)
+  save zero, integer-node(0, span-source)
+  fork test, q/strict
+    hold
+      save made
+        make binary
+          bind op, make at-least
+          bind left, sum
+          bind right, zero
+          bind span, at
+      back make some, made
+  save made
+    make binary
+      bind op, make above
+      bind left, sum
+      bind right, zero
+      bind span, at
+  back make some, made
+
 # PEANO INDUCTION over n >= 0 for a goal about quantified functions, whose
 # recurrences are universal hypotheses: the
 # base is the goal at 0, and the step is the goal at n + 1 from the goal at n (as
@@ -3059,7 +3198,7 @@ task guards-at
 # each case, where the guards at n + 1
 # imply the guards at n. GENERALIZED, the step assumes the goal at n for EVERY value
 # of the theorem's other marks the
-# guards allow
+# guards allow; unguarded P(n, m) is injected ONLY when downward-closure holds
 task universal-induction
   take state, like hold-state
   take calls, like hold-calls
@@ -3072,7 +3211,12 @@ task universal-induction
 
   save zero, integer-node(0, goal)
   save next, binary-node('+', variable-node(n, goal), integer-node(1, goal), goal)
+  save range, at-least(linear-of(n, 1.0, 0.0), constant-linear(0.0))
 
+  # Peano induction is valid only when `n >= 0` is provable from `available`
+  fork test, not(proves-in(calls/provers/refine, available, range))
+    hold
+      back false
   # a fact about n is not a fact about 0 or n + 1, so the cases start from the facts
   # that do not read n
   save fixed, facts()
@@ -3081,7 +3225,6 @@ task universal-induction
     fork test, not(fact-mentions(state, q, n))
       hold
         push(fixed, q)
-  save range, at-least(linear-of(n, 1.0, 0.0), constant-linear(0.0))
   save counter-guards, facts()
 
   walk available
@@ -3143,16 +3286,7 @@ task universal-induction
       universal-goal(state, calls, substitute-name(goal, n, zero), both-facts(fixed, guards-at-zero), expressions())
     hold
       back false
-  save hypothesis
-    instance-facts state
-      calls
-      goal
-      both-facts(with-fact(fixed, range), guards-at-next)
-  save step-facts
-    both-facts(both-facts(with-fact(fixed, range), guards-at-next), hypothesis)
-  save step-goal, substitute-name(goal, n, next)
-  save seeds, expressions()
-  push(seeds, goal)
+  save step-base, both-facts(with-fact(fixed, range), guards-at-next)
   save others, texts()
   save hypotheses, expressions()
 
@@ -3163,16 +3297,58 @@ task universal-induction
       save hypotheses, known/hypotheses
     case none
       save nothing, 0
+  # check whether EVERY hypothesis in `general/hypotheses` mentioning `n` is implied
+  # at `n` by `step-base` (`fixed && n >= 0 && guards-at-next`); only then is the
+  # unguarded hypothesis P(n, m) sound for the same `m`
+  save hypotheses-downward, true
+
+  fork test, is-above(others/length, 0)
+    hold
+      walk hypotheses
+        take h
+        fork test, has-text(names-in(h), n)
+          hold
+            save side-at-n, facts()
+            save at-n
+              calls/assumption-inequalities(state, calls/provers, h, false, side-at-n)
+            fork test, is-equal(at-n/length, 0)
+              hold
+                save hypotheses-downward, false
+                halt
+            walk at-n
+              take g
+              fork test, not(proves-in(calls/provers/refine, step-base, g))
+                hold
+                  save hypotheses-downward, false
+                  halt
+            fork test, not(hypotheses-downward)
+              hold
+                halt
+  save all-downward, and(downward, hypotheses-downward)
+  save step-facts, step-base
+
+  fork test, or(is-equal(others/length, 0), all-downward)
+    hold
+      save hypothesis, instance-facts(state, calls, goal, step-base)
+      save step-facts, both-facts(step-base, hypothesis)
+  save step-goal, substitute-name(goal, n, next)
+  save seeds, expressions()
+  push(seeds, goal)
+
   fork test, is-equal(others/length, 0)
     hold
       back universal-goal(state, calls, step-goal, step-facts, seeds)
-  # the goal at n, for every value of the other marks: each guard that reads one of
-  # them, negated, or the goal
+  # the goal at n, for every value of the other marks: each guard that reads `n` or
+  # any generalized mark (including parameter-refinement bounds in `fixed`), negated,
+  # or the goal
   save chain, expressions()
   walk hypotheses
     take h
     save reads, false
     save read-names, names-in(h)
+    fork test, has-text(read-names, n)
+      hold
+        save reads, true
     walk others
       take name
       fork test, has-text(read-names, name)
@@ -3182,6 +3358,24 @@ task universal-induction
     fork test, reads
       hold
         push(chain, negated-condition(h))
+  walk fixed
+    take q
+    save touches-other, false
+    walk others
+      take name
+      fork test, fact-mentions(state, q, name)
+        hold
+          save touches-other, true
+          halt
+    fork test, touches-other
+      hold
+        sift negated-plain-inequality(q, goal)
+          case some
+            link negated-expr
+            push(chain, negated-expr)
+          case none
+            # fail closed: never drop a fixed constraint on a generalized variable
+            back false
   push(chain, goal)
   save generalized-expr, get(chain, subtract(chain/length, 1))
   save at, subtract(chain/length, 1)
