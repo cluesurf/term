@@ -58,7 +58,7 @@ export function millByGrammar(
   role?: string,
   // the grammar to read with. Omitted, the baked one is used, which is what the compiler does
   grammar?: Grammar,
-  // `mark lean` on the file's role rule
+  // Concise syntax is the default (`true`); `mark base` on the file's role rule sets `false`
   lean?: boolean,
 ): MillResult {
   const given: port.MintGrammar =
@@ -80,7 +80,7 @@ export function millByGrammar(
         ? { form: 'none' }
         : { form: 'some', value: role },
       given,
-      lean === true,
+      lean !== false,
     ),
   )
 }

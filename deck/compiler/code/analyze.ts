@@ -43,7 +43,7 @@ function askedOf(config: LintConfig): port.LintAsked {
         : new Map(Object.entries(config.severity)),
     lean:
       'lean' in config
-        ? { form: 'some', value: config.lean ?? false }
+        ? { form: 'some', value: config.lean ?? true }
         : { form: 'none' },
   }
 }
@@ -57,9 +57,8 @@ export function analyze(
     // the role a project's `role.tree` gives this file. A `view` document is read by its own reader, not by the
     // code mill, so without this the editor underlines every `view` line as an undefined name.
     role?: string | null
-    // `mark lean` on the file's role rule (projectLeanOf in call/code/role-of.ts). Without it a lean file mills as
-    // longhand, so every bare head reads as an unknown name and the lint rules run over a program that is not the
-    // one the build compiles.
+    // concise syntax flag (default `true`; `mark base` on the file's role rule sets `false`, projectLeanOf in
+    // call/code/role-of.ts).
     lean?: boolean
     catalog?: ViewCatalog
   },
@@ -67,7 +66,7 @@ export function analyze(
   const made = port.analyze(
     source,
     options?.role ?? undefined,
-    options?.lean ?? false,
+    options?.lean ?? true,
     options?.catalog,
   )
 

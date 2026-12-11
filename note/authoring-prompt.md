@@ -1,137 +1,304 @@
-# Term 3.4 Authoring Prompt
+# Term Authoring Specification
 
-Use this reference when writing or editing modern Term 3.4+ code. Every construct below compiles on TypeScript, Rust, Swift, and Kotlin from a single `.term` source.
+Single-file reference for Term 3.5.0+. One `.term` source compiles to TypeScript (`node`), Rust (`rust`), Swift (`swift`), and Kotlin (`kotlin`) with build-time proofs and optional Lean 4 checking. Concise syntax is the default everywhere. Add `mark base` inside a `role code` entry only when you explicitly want verbose base spelling (`read`, `call`, `code`, `text`, `send back`).
 
 ## Project layout
 
-- Place only `deck.term` at a project root. Put all source modules in `code/` and all tests in `test/`.
-- File names, directories, and identifiers use `kebab-case`. Never abbreviate identifiers (`position`, `argument`, `configuration`, `directory`, `environment`, `maximum`, `minimum`, `notice`, `sequence`).
-- Use `rune` instead of `char` in code-point APIs (`rune-count`, `rune-at`, `rune-code-at`).
-- Prefer declarative DSLs first: `hook`/`slot`/`take` for CLIs and HTTP routes, `view` for UI, `style` for CSS, `tree`/`fuse` for templates, and `mine`/`mint` for parsers.
+- Place only `deck.term` at a project root. Put source modules under `code/` and tests under `test/`.
+- Use `kebab-case` for directories, files, and identifiers. Never abbreviate names (`argument`, `configuration`, `directory`, `environment`, `maximum`, `minimum`, `notice`, `position`, `sequence`).
+- Use `rune` instead of `char` for Unicode code-point APIs (`rune-count`, `rune-at`, `rune-code-at`).
 
-## Tree syntax rules
+## Three-rule indentation tree
 
-Three rules turn characters into a tree:
+Every `.term` file parses into one generic tree before dialect lowering:
 
 1. A space nests the next word under the previous word.
-2. A comma pops one level so the next item is a sibling (never past the line head or out of parentheses).
-3. Two-space indentation makes children of the line above.
+2. A comma pops one level so the next item is a sibling (never past the line head or outside parentheses).
+3. Two-space indentation opens children under the line above.
 
-Use parentheses around nested calls in argument position: write `add(double(n), 1)`, not `add double n, 1`.
+Literals (`'...'`, `42`) and closed calls `f(a, b)` open no depth level. Always parenthesize nested calls in value and condition positions (`add(double(n), 1)`, `fork test, is-above(x, 0)`).
 
-## Strings and embedded blocks
+## Values, bindings, and types
 
-- Single-quoted strings support escapes and `{expr}` interpolation: `'hello, {name}'`.
-- Multi-line text uses an indented `text` block, never `\n`-escaped single-line strings:
+- Strings use single quotes with `{expr}` interpolation (`'hello {name}'`). Concatenate text with interpolation, never `add`.
+- Multi-line text uses an indented `text` block, never `\n`-escaped single-line strings. Verbatim host code uses indented `role <language>` (`typescript`, `rust`, `swift`, `kotlin`, `code`) with zero escaping and zero interpolation.
+- `host <name>, <value>` declares an immutable constant. `save <name>, <value>` creates a mutable binding on first write and updates that outer binding on later writes (`save` never shadows inside inner blocks).
+- Dot-member access reads fields and dynamic indices (`user.name`, `items.{index}`). Legacy `user/name` is rejected.
+- Built-in scalars: `text`, `number` (checked integer), `float` (64-bit IEEE-754), `boolean`, `void`, `bytes`, `natural-number`.
+- Single-argument generics stay inline (`like list, like text`, `like maybe, like number`). Multi-argument generics take indented sibling `like` children (`like hash` with indented `like text` and `like number`).
+- Hash literals use `make hash` with indented `save <key>, <value>` entries, never `bind`.
 
-```term
-host greeting
-  text
-    Hello, {name}.
-    Welcome to Term.
+## Forms, tasks, masks, and control flow
+
+- `form <name>` defines a record (`link` fields, `slot` positional fields) or a tagged union (`case <variant>` arms with fields). Construct records with `make <form>` and `bind <field>, <value>`. Construct union variants by `case` name (`make ok, bind value, 42`).
+- `task <name>` declares parameters with `take`, return type with bare `like <type>`, and returns with `back <value>`. Mark async tasks `mark async`. Calling a `mark async` Term task awaits automatically, while calling an unmarked host promise requires `wait <call>`.
+- Use concise positional calls `foo(a, b)` for 1 or 2 obvious arguments. Use named `bind` arguments for 3 or more arguments or non-obvious flags. A bare task name `foo` is the function value, while `foo()` invokes it.
+- `mask <name>` defines a nominal trait and `suit <form>, wear <mask>` implements it.
+- `fork test, <boolean-expr>` branches with `hold`, optional `hook test, <expr>` chains, and `miss`.
+- `sift <value>` pattern-matches every `case` exhaustively (or finishes with `miss`). Unpack variant fields with exact field names (`link value`, or `link <field>, name <local>` to rename).
+- Loops: `walk <list>` (`take item`, optional `take index`), `walk size` (`take index`, `bind base, 0`, `bind head, count`, `hook next`), or `walk test` (`hook test, <cond>`, `hook hold`). Use `turn next` to continue and `halt` to break.
+- Exceptions: raise with `halt <form>` or `halt 'message'`, catch with `fork` + `mark unsafe` followed by `halt take` and `take problem`.
+- Built-in value heads (`text`, `code`, `read`, `make`, `bind`, `link`, `wait`, `hook`, `term`) match before locals, so reference a local with one of those names as `read <name>` or `bind <name>, <value>`.
+
+## Declarative DSLs and grammar literals
+
+Always prefer Term's declarative DSLs over imperative boilerplate:
+
+- CLI apps: `hook <verb>` with `slot` (positional), `take` (flags), `#` doc comments, and `task <handler>`.
+- HTTP servers: `hook /path` with `task get`, `task post`, `task patch`, `task delete`.
+- UI and CSS: `view` for declarative markup and `style` for typed CSS rules.
+- Repeated code and grammars: `tree`/`fuse` templates and `mine`/`mint` mills.
+- Grammar literals: `math(x^2 + 1)` or `$x^2 + 1$`, `glob(**/*.(term|md))`, `pattern([0-9]{2,4})`, `query(...)`, `schedule(0 9 * * 1-5)`.
+
+## Build-time proofs and contracts
+
+- `have <pred>` states a precondition checked at call sites. `must <pred>` states a postcondition (referencing `back`) or loop invariant. `down <expr>` states a non-negative decreasing termination measure.
+- `rule <name>` declares a theorem with `seat` (universal variable), `have` (hypothesis), `find` (witness), and `show` (goal).
+- Verify obligations with `term prove` and re-check pure claims in Lean 4 with `term prove --lean`. All contracts and rules erase before code generation.
+
+## Sandboxing and agent loop
+
+- Run `term check <file> --format json --fix` to apply verified `sure` fixes and inspect remaining structured diagnostics (`name`, `code`, `span`, `hint`, `fixes`). Write `hole` where a type or candidate name is unknown.
+- Constrain capabilities at check or run time with `--sandbox <profile>` (`pure`, `script`, `plugin`, `local`) and `--allow <capability>`.
+- Audit capability and exception drift before and after edits with `term list --json > before.json` and `term list --diff before.json --strict`.
+- Start the stdio MCP server with `term serve mcp` (`term_check`, `term_test`, `term_prove`, `term_inspect`, `term_diff`, `term_format`).
+- Print focused language specs on demand with `term teach --print` or `term teach <topic> --print` (`syntax`, `proofs`, `dsl`, `stdlib`, `mcp`, `cli`).
+
+## Common mistakes
+
+### 1. Import alias
+
+```term correct
+load @term/base/list
+  find get, name fetch-item
+
+task first-name
+  take names, like list, like text
+  like text
+  back fetch-item(names, 0)
 ```
 
-- Verbatim host code uses `role <language>` (`role typescript`, `role rust`, `role swift`, `role kotlin`, `role code`) with zero escaping and zero interpolation.
-- Concatenate text with interpolation `'{left}{right}'`, never `add(left, right)`.
+```term wrong
+load @term/base/list
+  find get as fetch-item
 
-## Bindings and types
+task first-name
+  take names, like list, like text
+  like text
+  back fetch-item(names, 0)
+```
 
-- `host <name>, <value>` declares an immutable constant (module or local).
-- `save <name>, <value>` declares a mutable binding on first write and reassigns the same binding on later writes in the task. `save` never shadows across inner blocks.
-- Built-in scalar types: `text`, `number` (checked integer), `float` (64-bit IEEE-754), `boolean`, `void`, `bytes`, `natural-number`.
-- Single-argument generics: `like list, like text` or `like maybe, like number`.
-- Multi-argument generics take indented sibling `like` children, never comma-chained:
+### 2. Text interpolation vs add
 
-```term
-take headers
+```term correct
+task greet
+  take name, like text
+  like text
+  back 'hello {name}'
+```
+
+```term wrong
+task greet
+  take name, like text
+  like text
+  back add('hello ', name)
+```
+
+### 3. Multi-argument generics
+
+```term correct
+task header-size
+  take headers
+    like hash
+      like text
+      like number
+  like number
+  back headers.size
+```
+
+```term wrong
+task header-size
+  take headers, like hash, like text, like number
+  like number
+  back headers.size
+```
+
+### 4. Hash literal entries
+
+```term correct
+task defaults
   like hash
     like text
+    like number
+  save table
+    make hash
+      save 'limit', 10
+  back table
+```
+
+```term wrong
+task defaults
+  like hash
     like text
+    like number
+  save table
+    make hash
+      bind limit, 10
+  back table
 ```
 
-## Forms and tasks
+### 5. Dot-member access
 
-```term
-form result-code
-  case ok
-    link value, like number
-  case failed
-    link reason, like text
+```term correct
+form user
+  link name, like text
 
-task clamp-upper
+task pick-label
+  take account, like user
+  take labels, like list, like text
+  take index, like number
+  like text
+  back '{account.name}: {labels.{index}}'
+```
+
+```term wrong
+form user
+  link name, like text
+
+task pick-label
+  take account, like user
+  like text
+  back account/name
+```
+
+### 6. Condition call parentheses
+
+```term correct
+task is-positive
   take value, like number
-  take ceiling, like number
-
-  like number
-
-  fork test, is-above(value, ceiling)
+  like boolean
+  fork test, is-above(value, 0)
     hold
-      back ceiling
+      back true
     miss
-      back value
+      back false
 ```
 
-- Construct `link` records with `make <form>` and `bind <field>, <value>`. Construct `slot` records positionally.
-- Construct sum-type variants by `case` name (`make ok, bind value, 42`), never by the parent `form` name.
-- Use named `bind` arguments for calls with 3 or more arguments or non-obvious flags. Keep clear 1-argument or 2-argument calls positional (`add(1, 2)`).
-- Mark async tasks with `mark async`. Calling a `mark async` Term task awaits automatically.
+```term wrong
+task is-positive
+  take value, like number
+  like boolean
+  fork test, is-above value 0
+    hold
+      back true
+    miss
+      back false
+```
 
-## Control flow
+### 7. Exact sift field names
 
-- Branching: `fork test, <boolean-expr>` with `hold` and optional `miss`. Multi-branch chains keep `hook test` on every branch. Value-position `fork test` (under `back` or `save`) requires `miss` and one expression per arm.
-- Pattern matching: `sift <value>` with `case <variant>` (exhaustive on forms and exceptions) and optional `miss`.
-- Loops: `walk <list>` (`take item`, optional `take index`), `walk size` (`take index`, `bind base, 0`, `bind head, count`, `hook next`), or `walk test` (`hook test, <cond>`, `hook hold`). Use `turn next` to continue and `halt` to break.
-- Exceptions: raise with `halt <form>` or `halt 'message'`. Guard with `fork` + `mark unsafe` followed by `halt take` and `take problem`.
+```term correct
+form box
+  case full
+    link value, like number
+  case empty
 
-## Grammar literals
-
-Delegate embedded micro-syntax to `mine`/`mint` mills:
-
-- Math: `$x^2 + 2x + 1$` or `math(x^2 + 2x + 1)` (supports Unicode symbols, `{expr}` interpolation, and `\{...\}` set braces).
-- Regex: `pattern([0-9]{2,4})`.
-- Zsh globs: `glob(**/*.(term|md))`.
-- Queries and schedules: `query(...)`, `schedule(0 9 * * 1-5)`.
-
-## Verification and proofs
-
-```term
-task safe-divide
-  take numerator, like number
-  take denominator, like number
-  have is-unequal(denominator, 0)
-
+task unwrap-box
+  take item, like box
   like number
-
-  back divide(numerator, denominator)
-
-rule double-non-negative
-  seat value, like natural-number
-  show hold, is-minimum(add(value, value), value)
+  sift item
+    case full
+      link value
+      back value
+    case empty
+      back 0
 ```
 
-- `have` states a precondition (checked at call sites). `must` states a postcondition (referencing `back`) or loop invariant. `down` states a non-negative decreasing termination measure.
-- `rule` declares a theorem using `seat` (universal variable), `have` (named hypothesis), `find` (existential witness), and `show` (goal). Close hard proofs with `calm`, `melt`, `fold`, `sift`, `cite`, `turn`, `link`, or `back`.
-- All `have`, `must`, `down`, and `rule` declarations erase completely before code generation.
+```term wrong
+form box
+  case full
+    link value, like number
+  case empty
 
-## Verification workflow
+task unwrap-box
+  take item, like box
+  like number
+  sift item
+    case full
+      link valeu
+      back value
+    case empty
+      back 0
+```
 
-Run these commands (or their MCP tools via `term serve mcp`) in order after every edit:
+### 8. Awaiting host promises with wait
 
-1. `term check <file>` (or `term check --format json`): fast type, effect, and sandbox verification.
-2. `term prove <file>` (add `--lean` for Lean 4 re-check): bounds, divisor, termination, contract, and rule gate.
-3. `term test <file>` (add `--case <phrase>` to focus): execute `test '...'` suites.
-4. `term format <file>`: apply canonical layout without touching broken files.
-5. `term inspect <module>` or `term show symbol <name>`: zero-codegen signature and usage lookup.
+```term correct
+dock load
+  load 'node:fs/promises', name fs
 
-## Top 10 mistakes to avoid
+task read-note
+  mark async
+  take target, like text
+  like text
+  save content, wait fs.read-file(target, 'utf8')
+  back content
+```
 
-1. **Nested calls without parentheses**: `add double n, 1` parses as `add(double(n, 1))`. Write `add(double(n), 1)`.
-2. **Using `add` on text**: `add` is numeric. Use `'{left}{right}'` for strings.
-3. **Aliasing imports with `as`**: `find get as list-get` fails. Write `find get, name list-get`.
-4. **Comma-chaining multi-arg generics**: `like hash, like text, like number` nests `number` inside `text`. Indent `like text` and `like number` as siblings under `like hash`.
-5. **Assuming `save` shadows in inner blocks**: `save x, 2` inside `hold` overwrites outer `save x`. Pick a distinct local name when you want a separate variable.
-6. **Misspelling a `link` field inside `sift`**: if every `link` matches a declared field name, fields are filtered by name. If any `link` does not match, all `link` lines silently become positional renames.
-7. **Confusing task values with zero-argument calls**: `foo` is the task function value, while `foo()` invokes it.
-8. **Writing bare value-head names**: locals or fields named `text`, `code`, `read`, `make`, `bind`, `link`, `wait`, `hook`, or `term` require explicit `read <name>` or `bind <name>, <value>`.
-9. **Using `bind` inside `make hash`**: map literals use `save <key>, <value>` entries, not `bind`.
-10. **Writing `\n`-escaped multi-line strings**: use indented `text` blocks or `role <language>` blocks instead.
+```term wrong
+dock load
+  load 'node:fs/promises', name fs
+
+task read-note
+  mark async
+  take target, like text
+  like text
+  save content, fs.read-file(target, 'utf8')
+  back content
+```
+
+### 9. Missing back statement
+
+```term correct
+task double-value
+  take value, like number
+  like number
+  back multiply(value, 2)
+```
+
+```term wrong
+task double-value
+  take value, like number
+  like number
+  save doubled, multiply(value, 2)
+```
+
+### 10. Exhaustive sift cases
+
+```term correct
+form status
+  case ready
+  case busy
+
+task label
+  take state, like status
+  like text
+  sift state
+    case ready
+      back 'ok'
+    case busy
+      back 'wait'
+```
+
+```term wrong
+form status
+  case ready
+  case busy
+
+task label
+  take state, like status
+  like text
+  sift state
+    case ready
+      back 'ok'
+```
