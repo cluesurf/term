@@ -1,0 +1,1770 @@
+# Shared typed `look` Intermediate Representation (`look-ir`).
+#
+# Lowers a parsed `look` CST once through `lower-look-ir` with unified diagnostics
+# covering closed CSS properties, keyword enums, typed CSS lengths/units, `tint`
+# colors, and `host`/`tone` design tokens. Both `look-css.term` (web CSS backend)
+# and `look-table.term` (native toolkit style-table backend) consume the lowered
+# `look-sheet` directly.
+load @term/base/list
+  find list
+  find get
+  find join
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find char-at
+  find char-count
+  find contains
+  find ends-with
+  find split
+  find starts-with
+  find substring
+  find to-lower-case
+  find trim
+
+load ../parser/diagnostic
+  find diagnose
+  find diagnostic
+  find diagnostic-input
+  find span
+  find position
+
+load ../parser/tree
+  find node
+  find parse
+  find root-node
+
+load ../parser/token
+  find token-source
+
+# ---- Typed `look` IR forms ----
+form look-value
+  mark tag, name kind
+  case keyword
+    link word, like text
+  case length
+    link amount, like text
+    link unit, like text
+  case number
+    link written, like text
+  case tint
+    link space, like text
+    link components, like list, like text
+    link rendered, like text
+  case token-ref
+    link name, like text
+  case call
+    link name, like text
+    link args, like list, like look-value
+    link rendered, like text
+  case compound
+    link separator, like text
+    link items, like list, like look-value
+    link rendered, like text
+  case raw
+    link written, like text
+
+form look-decl
+  link property, like text
+  link value, like look-value
+  link rendered, like text
+  link span, like span
+
+form look-variant
+  link name, like text
+  link declarations, like list, like look-decl
+  link span, like span
+
+form look-token
+  link name, like text
+  link scheme, like text
+  link value, like look-value
+  link rendered, like text
+  link from-host, like boolean
+  link span, like span
+
+form look-rule
+  mark tag, name kind
+  case face
+    link name, like text
+    link head, like text
+    link marks, like list, like text
+    link declarations, like list, like look-decl
+    link variants, like list, like look-variant
+    link source-node, like node
+    link span, like span
+  case base-rule
+    link base-kind, like text
+    link name, like text
+    link declarations, like list, like look-decl
+    link source-node, like node
+    link span, like span
+
+form look-sheet
+  link ok, like boolean
+  link file, like text
+  link tokens, like list, like look-token
+  link token-names, like list, like text
+  link host-token-names, like list, like text
+  link rules, like list, like look-rule
+  link groups, like list, like node
+  link diagnostics, like list, like diagnostic
+
+# ---- internal accumulator and helpers ----
+form ir-findings
+  mark shared
+  link items, like list, like diagnostic
+
+form ir-tokens
+  mark shared
+  link items, like list, like look-token
+
+form tint-arity
+  link known, like boolean
+  link least, like number
+  link most, like number
+
+form split-dimension
+  link matched, like boolean
+  link amount, like text
+  link unit, like text
+
+task ir-node-text
+  take given, like node
+
+  like text
+
+  mark private
+
+  sift given
+    case name
+      back ir-chunks-of(parts)
+    case text
+      back ir-chunks-of(parts)
+    case integer
+      back '{value}'
+    case decimal
+      back '{value}'
+    miss back ''
+
+task ir-chunks-of
+  take parts, like list, like node
+
+  like text
+
+  mark private
+
+  save out, ''
+
+  walk parts
+    take part
+    sift part
+      case chunk
+        link chunk-text
+        save out, '{out}{chunk-text}'
+      miss turn next
+  back out
+
+task ir-head-name
+  take group, like node
+
+  like text
+
+  mark private
+
+  sift group
+    case group
+      walk nodes
+        take first
+        sift first
+          case name
+            back ir-node-text(first)
+          miss back ''
+      back ''
+    miss back ''
+
+task ir-rest-of
+  take group, like node
+
+  like list, like node
+
+  mark private
+
+  save out, make list
+
+  sift group
+    case group
+      walk nodes
+        take one
+        take at
+        fork test, is-above(at, 0)
+          hold
+            push(out, one)
+    miss back out
+  back out
+
+task ir-is-group
+  take given, like node
+
+  like boolean
+
+  mark private
+
+  back is-equal(given.kind, 'group')
+
+task ir-children-named
+  take group, like node
+  take head, like text
+
+  like list, like node
+
+  mark private
+
+  save out, make list
+
+  walk ir-rest-of(group)
+    take one
+    fork test, and(ir-is-group(one), is-equal(ir-head-name(one), head))
+      hold
+        push(out, one)
+  back out
+
+task ir-rest-at
+  take group, like node
+  take index, like number
+
+  like list, like node
+
+  mark private
+
+  save out, make list
+  save all, ir-rest-of(group)
+
+  fork test, is-below(index, all.length)
+    hold
+      push(out, get(all, index))
+  back out
+
+task ir-arg-name
+  take group, like node
+  take index, like number
+
+  like text
+
+  mark private
+
+  walk ir-rest-at(group, index)
+    take arg
+    fork test, ir-is-group(arg)
+      hold
+        back ir-head-name(arg)
+    back ir-node-text(arg)
+  back ''
+
+task ir-arg-text
+  take group, like node
+  take index, like number
+
+  like text
+
+  mark private
+
+  walk ir-rest-at(group, index)
+    take arg
+    sift arg
+      case group
+        fork test, is-equal(ir-head-name(arg), 'text')
+          hold
+            walk ir-rest-at(arg, 0)
+              take inner
+              back ir-node-text(inner)
+            back ''
+        walk nodes
+          take first
+          back ir-node-text(first)
+        back ''
+      miss back ir-node-text(arg)
+  back ''
+
+task ir-has-text
+  take values, like list, like text
+  take value, like text
+
+  like boolean
+
+  mark private
+
+  walk values
+    take one
+    fork test, is-equal(one, value)
+      hold
+        back true
+  back false
+
+task ir-is-look-rule-head
+  take head, like text
+
+  like boolean
+
+  mark private
+
+  back or(is-equal(head, 'face'), is-equal(head, 'look'))
+
+task ir-is-comma-list
+  take property, like text
+
+  like boolean
+
+  mark private
+
+  save listed, make list
+  push(listed, 'font-family')
+  push(listed, 'font')
+  push(listed, 'transition')
+  push(listed, 'transition-property')
+  push(listed, 'animation')
+  push(listed, 'grid-template-areas')
+  push(listed, 'will-change')
+  push(listed, 'cursor')
+  push(listed, 'voice-family')
+  push(listed, 'mask')
+  push(listed, 'background')
+  push(listed, 'box-shadow')
+  back ir-has-text(listed, property)
+
+task ir-is-space-color
+  take space, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or is-equal(space, 'oklch')
+      or(is-equal(space, 'oklab'), or(is-equal(space, 'lab'), or(is-equal(space, 'lch'), or(is-equal(space, 'color'), is-equal(space, 'hwb')))))
+
+task ir-first-text
+  take parts, like list, like node
+
+  like text
+
+  mark private
+
+  walk parts
+    take first
+    fork test, ir-is-group(first)
+      hold
+        back ir-head-name(first)
+    back ir-node-text(first)
+  back ''
+
+task ir-is-host-theme-block
+  take group, like node
+
+  like boolean
+
+  mark private
+
+  save scope, ir-arg-name(group, 0)
+
+  fork test, not(or(is-equal(scope, 'base'), is-equal(scope, 'dark')))
+    hold
+      back false
+  save nested-hosts, ir-children-named(group, 'host')
+  save nested-haves, ir-children-named(group, 'have')
+  back or(is-above(nested-hosts.length, 0), is-above(nested-haves.length, 0))
+
+task ir-group-span
+  take group, like node
+  take file, like text
+
+  like span
+
+  mark private
+
+  sift group
+    case group
+      walk nodes
+        take head
+        sift head
+          case name
+            walk parts
+              take part
+              sift part
+                case chunk
+                  link chunk-text
+                  link chunk-span
+                  back
+                    make span
+                      bind file, make some, file
+                      bind start, chunk-span.start
+                      bind end, chunk-span.end
+                miss turn next
+          miss halt
+        halt
+    miss 0
+  save start
+    make position
+      bind line, 0
+      bind column, 0
+  back
+    make span
+      bind file, make some, file
+      bind start, start
+      bind end, start
+
+task ir-push-problem
+  take one, like node
+  take file, like text
+  take problem, like text
+  take found, like ir-findings
+
+  mark private
+
+  save input
+    make diagnostic-input
+      bind file, file
+      bind span, ir-group-span(one, file)
+      bind message, make some, problem
+  save kind, make look-tint
+  push(found.items, diagnose(kind, input))
+
+# ---- Public typed validation primitives ----
+task is-css-identifier
+  take name, like text
+
+  like boolean
+
+  save count, char-count(name)
+
+  fork test, is-equal(count, 0)
+    hold
+      back false
+  save lowered, to-lower-case(name)
+  save first, char-at(lowered, 0)
+
+  fork test
+    not(or(contains('abcdefghijklmnopqrstuvwxyz', first), is-equal(first, '-')))
+    hold
+      back false
+  save at, 1
+
+  walk test
+    hook test, is-below(at, count)
+    hook hold
+      save c, char-at(lowered, at)
+      fork test, not(contains('abcdefghijklmnopqrstuvwxyz0123456789-', c))
+        hold
+          back false
+      save at, add(at, 1)
+  back true
+
+task is-valid-css-unit
+  take unit, like text
+
+  like boolean
+
+  save lowered, to-lower-case(unit)
+  save valid, make list
+  push(valid, 'px')
+  push(valid, 'rem')
+  push(valid, 'em')
+  push(valid, 'ch')
+  push(valid, 'ex')
+  push(valid, 'cap')
+  push(valid, 'ic')
+  push(valid, 'lh')
+  push(valid, 'rlh')
+  push(valid, '%')
+  push(valid, 'vw')
+  push(valid, 'vh')
+  push(valid, 'vi')
+  push(valid, 'vb')
+  push(valid, 'vmin')
+  push(valid, 'vmax')
+  push(valid, 'svw')
+  push(valid, 'svh')
+  push(valid, 'lvw')
+  push(valid, 'lvh')
+  push(valid, 'dvw')
+  push(valid, 'dvh')
+  push(valid, 'cqw')
+  push(valid, 'cqh')
+  push(valid, 'cqi')
+  push(valid, 'cqb')
+  push(valid, 'cqmin')
+  push(valid, 'cqmax')
+  push(valid, 'cm')
+  push(valid, 'mm')
+  push(valid, 'in')
+  push(valid, 'pt')
+  push(valid, 'pc')
+  push(valid, 'q')
+  push(valid, 'fr')
+  push(valid, 'deg')
+  push(valid, 'rad')
+  push(valid, 'grad')
+  push(valid, 'turn')
+  push(valid, 's')
+  push(valid, 'ms')
+  push(valid, 'hz')
+  push(valid, 'khz')
+  push(valid, 'dpi')
+  push(valid, 'dpcm')
+  push(valid, 'dppx')
+  push(valid, 'x')
+  back ir-has-text(valid, lowered)
+
+task allowed-enum-values
+  take property, like text
+
+  like list, like text
+
+  save out, make list
+
+  fork test, is-equal(property, 'display')
+    hold
+      push(out, 'block')
+      push(out, 'inline')
+      push(out, 'inline-block')
+      push(out, 'flex')
+      push(out, 'inline-flex')
+      push(out, 'grid')
+      push(out, 'inline-grid')
+      push(out, 'flow-root')
+      push(out, 'none')
+      push(out, 'contents')
+      push(out, 'table')
+      push(out, 'inline-table')
+      push(out, 'table-row')
+      push(out, 'table-cell')
+      push(out, 'list-item')
+      push(out, 'ruby')
+      push(out, 'subgrid')
+      back out
+  fork test, is-equal(property, 'position')
+    hold
+      push(out, 'static')
+      push(out, 'relative')
+      push(out, 'absolute')
+      push(out, 'fixed')
+      push(out, 'sticky')
+      back out
+  fork test, is-equal(property, 'flex-direction')
+    hold
+      push(out, 'row')
+      push(out, 'row-reverse')
+      push(out, 'column')
+      push(out, 'column-reverse')
+      back out
+  fork test, is-equal(property, 'flex-wrap')
+    hold
+      push(out, 'nowrap')
+      push(out, 'wrap')
+      push(out, 'wrap-reverse')
+      back out
+  fork test, is-equal(property, 'box-sizing')
+    hold
+      push(out, 'content-box')
+      push(out, 'border-box')
+      back out
+  fork test, is-equal(property, 'text-align')
+    hold
+      push(out, 'left')
+      push(out, 'right')
+      push(out, 'center')
+      push(out, 'justify')
+      push(out, 'start')
+      push(out, 'end')
+      push(out, 'match-parent')
+      back out
+  fork test, is-equal(property, 'border-style')
+    hold
+      push(out, 'none')
+      push(out, 'hidden')
+      push(out, 'dotted')
+      push(out, 'dashed')
+      push(out, 'solid')
+      push(out, 'double')
+      push(out, 'groove')
+      push(out, 'ridge')
+      push(out, 'inset')
+      push(out, 'outset')
+      back out
+  fork test
+    or is-equal(property, 'overflow')
+      or(is-equal(property, 'overflow-x'), is-equal(property, 'overflow-y'))
+    hold
+      push(out, 'visible')
+      push(out, 'hidden')
+      push(out, 'clip')
+      push(out, 'scroll')
+      push(out, 'auto')
+      back out
+  fork test, is-equal(property, 'visibility')
+    hold
+      push(out, 'visible')
+      push(out, 'hidden')
+      push(out, 'collapse')
+      back out
+  fork test, is-equal(property, 'pointer-events')
+    hold
+      push(out, 'auto')
+      push(out, 'none')
+      push(out, 'all')
+      push(out, 'visible')
+      push(out, 'painted')
+      push(out, 'fill')
+      push(out, 'stroke')
+      back out
+  fork test, is-equal(property, 'white-space')
+    hold
+      push(out, 'normal')
+      push(out, 'nowrap')
+      push(out, 'pre')
+      push(out, 'pre-wrap')
+      push(out, 'pre-line')
+      push(out, 'break-spaces')
+      push(out, 'collapse')
+      push(out, 'preserve')
+      back out
+  fork test, is-equal(property, 'text-transform')
+    hold
+      push(out, 'none')
+      push(out, 'capitalize')
+      push(out, 'uppercase')
+      push(out, 'lowercase')
+      push(out, 'full-width')
+      push(out, 'full-size-kana')
+      back out
+  back out
+
+task is-css-wide-keyword
+  take value, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or is-equal(value, 'inherit')
+      or(is-equal(value, 'initial'), or(is-equal(value, 'unset'), or(is-equal(value, 'revert'), is-equal(value, 'revert-layer'))))
+
+task ir-is-plain-number
+  take value, like text
+
+  like boolean
+
+  mark private
+
+  save count, char-count(value)
+
+  fork test, is-equal(count, 0)
+    hold
+      back false
+  save dots, 0
+  save digits, 0
+  save at, 0
+
+  walk test
+    hook test, is-below(at, count)
+    hook hold
+      save c, char-at(value, at)
+      fork test, is-equal(c, '.')
+        hold
+          save dots, add(dots, 1)
+          fork test, is-above(dots, 1)
+            hold
+              back false
+        miss
+          fork test, not(contains('0123456789', c))
+            hold
+              back false
+          save digits, add(digits, 1)
+      save at, add(at, 1)
+  back is-above(digits, 0)
+
+task ir-number-above
+  take value, like text
+  take limit, like number
+
+  like boolean
+
+  mark private
+
+  save whole, 0
+  save at, 0
+  save count, char-count(value)
+  save seen-dot, false
+  save has-nonzero-fraction, false
+
+  walk test
+    hook test, is-below(at, count)
+    hook hold
+      save c, char-at(value, at)
+      fork test, is-equal(c, '.')
+        hold
+          save seen-dot, true
+        miss
+          fork test, seen-dot
+            hold
+              fork test, is-unequal(c, '0')
+                hold
+                  save has-nonzero-fraction, true
+            miss
+              save digit, 0
+              fork test, is-equal(c, '1')
+                hold
+                  save digit, 1
+              fork test, is-equal(c, '2')
+                hold
+                  save digit, 2
+              fork test, is-equal(c, '3')
+                hold
+                  save digit, 3
+              fork test, is-equal(c, '4')
+                hold
+                  save digit, 4
+              fork test, is-equal(c, '5')
+                hold
+                  save digit, 5
+              fork test, is-equal(c, '6')
+                hold
+                  save digit, 6
+              fork test, is-equal(c, '7')
+                hold
+                  save digit, 7
+              fork test, is-equal(c, '8')
+                hold
+                  save digit, 8
+              fork test, is-equal(c, '9')
+                hold
+                  save digit, 9
+              save whole, add(multiply(whole, 10), digit)
+      save at, add(at, 1)
+  fork test, is-above(whole, limit)
+    hold
+      back true
+  fork test, and(is-equal(whole, limit), has-nonzero-fraction)
+    hold
+      back true
+  back false
+
+task ir-is-hex-color
+  take value, like text
+
+  like boolean
+
+  mark private
+
+  save count, char-count(value)
+
+  fork test
+    not(or(is-equal(count, 3), or(is-equal(count, 4), or(is-equal(count, 6), is-equal(count, 8)))))
+    hold
+      back false
+  save lowered, to-lower-case(value)
+  save at, 0
+
+  walk test
+    hook test, is-below(at, count)
+    hook hold
+      fork test, not(contains('0123456789abcdef', char-at(lowered, at)))
+        hold
+          back false
+      save at, add(at, 1)
+  back true
+
+task ir-tint-arity
+  take space, like text
+
+  like tint-arity
+
+  mark private
+
+  fork test
+    or is-equal(space, 'rgb')
+      or(is-equal(space, 'hsl'), or(is-equal(space, 'hwb'), or(is-equal(space, 'lab'), or(is-equal(space, 'lch'), or(is-equal(space, 'oklab'), is-equal(space, 'oklch'))))))
+    hold
+      back
+        make tint-arity
+          bind known, true
+          bind least, 3
+          bind most, 4
+  fork test, or(is-equal(space, 'rgba'), is-equal(space, 'hsla'))
+    hold
+      back
+        make tint-arity
+          bind known, true
+          bind least, 4
+          bind most, 4
+  fork test, is-equal(space, 'color')
+    hold
+      back
+        make tint-arity
+          bind known, true
+          bind least, 4
+          bind most, 5
+  back
+    make tint-arity
+      bind known, false
+      bind least, 0
+      bind most, 0
+
+task ir-split-dimension
+  take token, like text
+
+  like split-dimension
+
+  mark private
+
+  save empty
+    make split-dimension
+      bind matched, false
+      bind amount, ''
+      bind unit, ''
+  save count, char-count(token)
+
+  fork test, is-below(count, 2)
+    hold
+      back empty
+  save at, 0
+  save first, char-at(token, 0)
+
+  fork test, or(is-equal(first, '-'), is-equal(first, '+'))
+    hold
+      save at, 1
+  save digit-start, at
+
+  walk test
+    hook test, and(is-below(at, count), contains('0123456789', char-at(token, at)))
+    hook hold
+      save at, add(at, 1)
+  fork test, is-equal(at, digit-start)
+    hold
+      back empty
+  fork test, and(is-below(at, count), is-equal(char-at(token, at), '.'))
+    hold
+      save at, add(at, 1)
+      walk test
+        hook test
+          and(is-below(at, count), contains('0123456789', char-at(token, at)))
+        hook hold
+          save at, add(at, 1)
+  fork test, is-equal(at, count)
+    hold
+      back empty
+  save amount, substring(token, 0, at)
+  save unit, substring(token, at, count)
+  save u-at, 0
+  save u-count, char-count(unit)
+
+  walk test
+    hook test, is-below(u-at, u-count)
+    hook hold
+      save uc, char-at(to-lower-case(unit), u-at)
+      fork test
+        not(or(contains('abcdefghijklmnopqrstuvwxyz', uc), is-equal(uc, '%')))
+        hold
+          back empty
+      save u-at, add(u-at, 1)
+  back
+    make split-dimension
+      bind matched, true
+      bind amount, amount
+      bind unit, unit
+
+task ir-dimension-problem
+  take token, like text
+
+  like text
+
+  mark private
+
+  save parsed, ir-split-dimension(token)
+
+  fork test, not(parsed.matched)
+    hold
+      back ''
+  fork test, is-valid-css-unit(parsed.unit)
+    hold
+      back ''
+  back '`{token}` uses unknown CSS unit `{parsed.unit}`'
+
+# ---- Rendering typed `look-value` to canonical CSS text ----
+task render-look-value
+  take given, like look-value
+
+  like text
+
+  mark roam
+
+  sift given
+    case keyword
+      back word
+    case length
+      back '{amount}{unit}'
+    case number
+      back written
+    case tint
+      back rendered
+    case token-ref
+      back 'var(--{name})'
+    case call
+      back rendered
+    case compound
+      back rendered
+    case raw
+      back written
+
+# ---- Lowering CST value nodes to typed `look-value` ----
+task classify-scalar-value
+  take written, like text
+  take tokens, like list, like text
+
+  like look-value
+
+  mark private
+
+  fork test, ir-has-text(tokens, written)
+    hold
+      back make look-value.token-ref, bind name, written
+  save dimension, ir-split-dimension(written)
+  fork test, and(dimension.matched, is-valid-css-unit(dimension.unit))
+    hold
+      back
+        make look-value.length
+          bind amount, dimension.amount
+          bind unit, dimension.unit
+  fork test, ir-is-plain-number(written)
+    hold
+      back make look-value.number, bind written, written
+  fork test, is-css-identifier(written)
+    hold
+      back make look-value.keyword, bind word, written
+  back make look-value.raw, bind written, written
+
+task lower-tint-value
+  take group, like node
+  take file, like text
+  take found, like ir-findings
+
+  like look-value
+
+  mark private
+  mark roam
+
+  save parts, ir-rest-of(group)
+  save space, ir-first-text(parts)
+  save components, make list
+  save tint-unused, make ir-findings, bind items, make list
+  save index, 1
+
+  walk test
+    hook test, is-below(index, parts.length)
+    hook hold
+      save lowered, lower-value-node(get(parts, index), file, make(list), tint-unused)
+      push(components, render-look-value(lowered))
+      save index, add(index, 1)
+
+  # Validate tint color space, arity, and channels
+  fork test, is-equal(space, 'hex')
+    hold
+      fork test, not(and(is-equal(components.length, 1), ir-is-hex-color(get(components, 0))))
+        hold
+          ir-push-problem group
+            file
+            '`tint hex` takes 3, 4, 6 or 8 hex digits, and this gives `{join(components, ', ')}`'
+            found
+      save hex-rendered, '#'
+      fork test, is-above(components.length, 0)
+        hold
+          save hex-rendered, '#{get(components, 0)}'
+      back
+        make look-value.tint
+          bind space, space
+          bind components, components
+          bind rendered, hex-rendered
+
+  save arity, ir-tint-arity(space)
+  fork test, not(arity.known)
+    hold
+      ir-push-problem group
+        file
+        '`{space}` is not a color space. A tint is one of hex, rgb, rgba, hsl, hsla, hwb, lab, lch, oklab, oklch, color'
+        found
+    miss
+      fork test, or(is-below(components.length, arity.least), is-above(components.length, arity.most))
+        hold
+          save wanted, '{arity.least} or {arity.most}'
+          fork test, is-equal(arity.least, arity.most)
+            hold
+              save wanted, '{arity.least}'
+          ir-push-problem group
+            file
+            '`tint {space}` takes {wanted} values, and this gives {components.length}'
+            found
+        miss
+          fork test, or(is-equal(space, 'rgb'), is-equal(space, 'rgba'))
+            hold
+              walk components
+                take channel
+                take channel-index
+                fork test, is-above(channel-index, 2)
+                  hold
+                    halt
+                fork test, ends-with(channel, '%')
+                  hold
+                    save inner, substring(channel, 0, subtract(char-count(channel), 1))
+                    fork test, ir-is-plain-number(inner)
+                      hold
+                        fork test, ir-number-above(inner, 100)
+                          hold
+                            ir-push-problem group
+                              file
+                              'an `rgb` channel is 0 to 255, or a percent, and this gives {channel}'
+                              found
+                            halt
+                        turn next
+                fork test, or(not(ir-is-plain-number(channel)), ir-number-above(channel, 255))
+                  hold
+                    ir-push-problem group
+                      file
+                      'an `rgb` channel is 0 to 255, or a percent, and this gives {channel}'
+                      found
+                    halt
+
+  save rendered, '{space}({join(components, ', ')})'
+  fork test, ir-is-space-color(space)
+    hold
+      save rendered, '{space}({join(components, ' ')})'
+  back
+    make look-value.tint
+      bind space, space
+      bind components, components
+      bind rendered, rendered
+
+task lower-function-value
+  take group, like node
+  take file, like text
+  take tokens, like list, like text
+  take found, like ir-findings
+
+  like look-value
+
+  mark private
+  mark roam
+
+  save fn-name, ir-arg-name(group, 0)
+  save parts, ir-rest-of(group)
+  save arg-values, make list
+  save arg-texts, make list
+  save index, 1
+
+  walk test
+    hook test, is-below(index, parts.length)
+    hook hold
+      save lowered, lower-value-node(get(parts, index), file, tokens, found)
+      push(arg-values, lowered)
+      push(arg-texts, render-look-value(lowered))
+      save index, add(index, 1)
+
+  save rendered, '{fn-name}({join(arg-texts, ', ')})'
+  fork test, or(is-equal(fn-name, 'url'), is-equal(fn-name, 'format'))
+    hold
+      save quoted, make list
+      walk arg-texts
+        take one
+        push(quoted, '"{one}"')
+      save rendered, '{fn-name}({join(quoted, ', ')})'
+  fork test, or(is-equal(fn-name, 'calc'), or(is-equal(fn-name, 'min'), or(is-equal(fn-name, 'max'), is-equal(fn-name, 'clamp'))))
+    hold
+      fork test, is-equal(fn-name, 'calc')
+        hold
+          save rendered, 'calc({join(arg-texts, ' ')})'
+  back
+    make look-value.call
+      bind name, fn-name
+      bind args, arg-values
+      bind rendered, rendered
+
+task lower-value-node
+  take given, like node
+  take file, like text
+  take tokens, like list, like text
+  take found, like ir-findings
+
+  like look-value
+
+  mark private
+  mark roam
+
+  fork test, not(ir-is-group(given))
+    hold
+      save written, ir-node-text(given)
+      fork test, is-unequal(given.kind, 'text')
+        hold
+          save unit-err, ir-dimension-problem(written)
+          fork test, is-unequal(unit-err, '')
+            hold
+              ir-push-problem(given, file, unit-err, found)
+      back classify-scalar-value(written, tokens)
+
+  save head, ir-head-name(given)
+
+  fork test, is-equal(head, 'text')
+    hold
+      save raw-text, ir-arg-text(given, 0)
+      back make look-value.raw, bind written, raw-text
+  fork test, is-equal(head, 'read')
+    hold
+      save token-name, ir-arg-name(given, 0)
+      fork test, or(is-equal(token-name, ''), not(ir-has-text(tokens, token-name)))
+        hold
+          ir-push-problem given
+            file
+            '`read {token-name}` references undeclared design token `{token-name}`'
+            found
+      back make look-value.token-ref, bind name, token-name
+  fork test, is-equal(head, 'tint')
+    hold
+      back lower-tint-value(given, file, found)
+  fork test, is-equal(head, 'have')
+    hold
+      back lower-function-value(given, file, tokens, found)
+  fork test, is-equal(head, 'list')
+    hold
+      save items, make list
+      save texts, make list
+      walk ir-rest-of(given)
+        take child
+        save lowered, lower-value-node(child, file, tokens, found)
+        push(items, lowered)
+        push(texts, render-look-value(lowered))
+      back
+        make look-value.compound
+          bind separator, ' '
+          bind items, items
+          bind rendered, join(texts, ' ')
+
+  save rest, ir-rest-of(given)
+  fork test, is-equal(rest.length, 0)
+    hold
+      save written, head
+      save is-quoted, false
+      fork test, is-equal(written, '')
+        hold
+          sift given
+            case group
+              walk nodes
+                take first
+                save written, ir-node-text(first)
+                fork test, is-equal(first.kind, 'text')
+                  hold
+                    save is-quoted, true
+                halt
+            miss 0
+      fork test, not(is-quoted)
+        hold
+          save unit-err, ir-dimension-problem(written)
+          fork test, is-unequal(unit-err, '')
+            hold
+              ir-push-problem(given, file, unit-err, found)
+      back classify-scalar-value(written, tokens)
+
+  save items, make list
+  save texts, make list
+  walk rest
+    take child
+    save lowered, lower-value-node(child, file, tokens, found)
+    push(items, lowered)
+    push(texts, render-look-value(lowered))
+  back
+    make look-value.compound
+      bind separator, ' '
+      bind items, items
+      bind rendered, join(texts, ' ')
+
+task lower-declaration-list
+  take have, like node
+  take file, like text
+  take tokens, like list, like text
+  take found, like ir-findings
+
+  like look-decl
+
+  mark private
+  mark roam
+
+  save property, ir-arg-name(have, 0)
+  save decl-span, ir-group-span(have, file)
+
+  fork test, not(is-css-identifier(property))
+    hold
+      ir-push-problem have, file, '`{property}` is not a valid CSS property name', found
+      back
+        make look-decl
+          bind property, property
+          bind value, make look-value.raw, bind written, ''
+          bind rendered, ''
+          bind span, decl-span
+
+  save value-nodes, make list
+  walk ir-rest-of(have)
+    take child
+    take at
+    fork test, is-above(at, 0)
+      hold
+        push(value-nodes, child)
+
+  fork test, is-equal(value-nodes.length, 0)
+    hold
+      ir-push-problem have, file, '`have {property}` is missing a CSS value', found
+      back
+        make look-decl
+          bind property, property
+          bind value, make look-value.raw, bind written, ''
+          bind rendered, ''
+          bind span, decl-span
+
+  save value-ir, make look-value.raw, bind written, ''
+  fork test, is-equal(value-nodes.length, 1)
+    hold
+      save value-ir, lower-value-node(get(value-nodes, 0), file, tokens, found)
+    miss
+      save sep, ' '
+      fork test, ir-is-comma-list(property)
+        hold
+          save sep, ', '
+      save items, make list
+      save texts, make list
+      walk value-nodes
+        take item
+        save lowered, lower-value-node(item, file, tokens, found)
+        push(items, lowered)
+        push(texts, render-look-value(lowered))
+      save value-ir
+        make look-value.compound
+          bind separator, sep
+          bind items, items
+          bind rendered, join(texts, sep)
+
+  save rendered, trim(render-look-value(value-ir))
+  save allowed, allowed-enum-values(property)
+  fork test, is-above(allowed.length, 0)
+    hold
+      fork test
+        not
+          or starts-with(rendered, 'var(')
+            or(starts-with(rendered, 'calc('), or(starts-with(rendered, 'env('), or(is-css-wide-keyword(rendered), ir-has-text(allowed, rendered))))
+        hold
+          ir-push-problem have, file, '`{rendered}` is not a valid `{property}` value', found
+
+  back
+    make look-decl
+      bind property, property
+      bind value, value-ir
+      bind rendered, rendered
+      bind span, decl-span
+
+task lower-token-value-nodes
+  take group, like node
+  take file, like text
+  take tokens, like list, like text
+  take found, like ir-findings
+
+  like look-value
+
+  mark private
+  mark roam
+
+  save value-nodes, make list
+  walk ir-rest-of(group)
+    take one
+    take at
+    fork test, is-above(at, 0)
+      hold
+        fork test, and(ir-is-group(one), is-equal(ir-head-name(one), 'case'))
+          hold
+            turn next
+        push(value-nodes, one)
+
+  fork test, is-equal(value-nodes.length, 0)
+    hold
+      back make look-value.raw, bind written, ''
+  fork test, is-equal(value-nodes.length, 1)
+    hold
+      back lower-value-node(get(value-nodes, 0), file, tokens, found)
+
+  save items, make list
+  save texts, make list
+  walk value-nodes
+    take item
+    save lowered, lower-value-node(item, file, tokens, found)
+    push(items, lowered)
+    push(texts, render-look-value(lowered))
+  back
+    make look-value.compound
+      bind separator, ' '
+      bind items, items
+      bind rendered, join(texts, ' ')
+
+task ir-is-valid-keyframe-stop-part
+  take part, like text
+
+  like boolean
+
+  mark private
+
+  save cleaned, to-lower-case(trim(part))
+  fork test, or(is-equal(cleaned, 'from'), is-equal(cleaned, 'to'))
+    hold
+      back true
+  fork test, not(ends-with(cleaned, '%'))
+    hold
+      back false
+  save inner, substring(cleaned, 0, subtract(char-count(cleaned), 1))
+  fork test, not(ir-is-plain-number(inner))
+    hold
+      back false
+  back not(ir-number-above(inner, 100))
+
+task ir-is-valid-keyframe-stop
+  take raw, like text
+
+  like boolean
+
+  mark private
+
+  save cleaned, trim(raw)
+  fork test, is-equal(cleaned, '')
+    hold
+      back false
+  save parts, split(cleaned, ',')
+  fork test, is-equal(parts.length, 0)
+    hold
+      back false
+  walk parts
+    take part
+    fork test, not(ir-is-valid-keyframe-stop-part(part))
+      hold
+        back false
+  back true
+
+task ir-keyframe-name
+  take group, like node
+
+  like text
+
+  mark private
+
+  walk ir-children-named(group, 'name')
+    take named
+    back ir-arg-text(named, 0)
+  walk ir-rest-at(group, 1)
+    take second
+    fork test, and(ir-is-group(second), is-equal(ir-head-name(second), 'case'))
+      hold
+        back ''
+    back ir-arg-text(group, 1)
+  back ''
+
+task lower-base-rule
+  take group, like node
+  take file, like text
+  take all-tokens, like list, like text
+  take found, like ir-findings
+
+  like look-rule
+
+  mark private
+  mark roam
+
+  save which, ir-arg-name(group, 0)
+  save rule-span, ir-group-span(group, file)
+  save decls, make list
+
+  fork test, or(is-equal(which, 'style'), is-equal(which, 'font-face'))
+    hold
+      walk ir-children-named(group, 'have')
+        take child
+        push(decls, lower-declaration-list(child, file, all-tokens, found))
+      back
+        make look-rule.base-rule
+          bind base-kind, which
+          bind name, which
+          bind declarations, decls
+          bind source-node, group
+          bind span, rule-span
+
+  fork test, or(is-equal(which, 'media'), or(is-equal(which, 'container'), is-equal(which, 'layer')))
+    hold
+      walk ir-rest-of(group)
+        take child
+        fork test, ir-is-group(child)
+          hold
+            save child-head, ir-head-name(child)
+            fork test, ir-is-look-rule-head(child-head)
+              hold
+                lower-face-rule(child, file, all-tokens, found)
+            fork test, is-equal(child-head, 'base')
+              hold
+                lower-base-rule(child, file, all-tokens, found)
+      back
+        make look-rule.base-rule
+          bind base-kind, which
+          bind name, which
+          bind declarations, decls
+          bind source-node, group
+          bind span, rule-span
+
+  fork test, is-equal(which, 'keyframes')
+    hold
+      save animation-name, ir-keyframe-name(group)
+      fork test, is-equal(animation-name, '')
+        hold
+          ir-push-problem group, file, '`base keyframes` is missing an animation name', found
+        miss
+          fork test, not(is-css-identifier(animation-name))
+            hold
+              ir-push-problem group, file, '`{animation-name}` is not a valid `@keyframes` animation name', found
+      save stops, ir-children-named(group, 'case')
+      fork test, is-equal(stops.length, 0)
+        hold
+          ir-push-problem group, file, '`base keyframes` has no keyframe stops', found
+      walk stops
+        take stop
+        save at-label, ir-arg-name(stop, 0)
+        fork test, is-equal(at-label, '')
+          hold
+            save at-label, ir-arg-text(stop, 0)
+        fork test, not(ir-is-valid-keyframe-stop(at-label))
+          hold
+            ir-push-problem stop, file, '`{at-label}` is not a valid keyframe stop; expected `from`, `to`, or `0%` to `100%`', found
+        walk ir-children-named(stop, 'have')
+          take child
+          push(decls, lower-declaration-list(child, file, all-tokens, found))
+      back
+        make look-rule.base-rule
+          bind base-kind, 'keyframes'
+          bind name, animation-name
+          bind declarations, decls
+          bind source-node, group
+          bind span, rule-span
+
+  fork test, is-equal(which, 'layers')
+    hold
+      back
+        make look-rule.base-rule
+          bind base-kind, 'layers'
+          bind name, 'layers'
+          bind declarations, decls
+          bind source-node, group
+          bind span, rule-span
+
+  # Legacy raw selector `base <...>`
+  walk ir-children-named(group, 'have')
+    take child
+    push(decls, lower-declaration-list(child, file, all-tokens, found))
+  walk ir-children-named(group, 'base')
+    take nested
+    lower-base-rule(nested, file, all-tokens, found)
+  back
+    make look-rule.base-rule
+      bind base-kind, 'raw'
+      bind name, ir-arg-text(group, 0)
+      bind declarations, decls
+      bind source-node, group
+      bind span, rule-span
+
+task lower-face-rule
+  take group, like node
+  take file, like text
+  take all-tokens, like list, like text
+  take found, like ir-findings
+
+  like look-rule
+
+  mark private
+  mark roam
+
+  save head, ir-head-name(group)
+  save face-name, ir-arg-text(group, 0)
+  save rule-span, ir-group-span(group, file)
+  save marks, make list
+
+  walk ir-children-named(group, 'mark')
+    take mark-node
+    save mark-name, ir-arg-name(mark-node, 0)
+    fork test, is-unequal(mark-name, '')
+      hold
+        push(marks, mark-name)
+
+  save decls, make list
+  walk ir-children-named(group, 'have')
+    take child
+    push(decls, lower-declaration-list(child, file, all-tokens, found))
+
+  save variants, make list
+  walk ir-children-named(group, 'case')
+    take variant-node
+    save variant-name, ir-arg-name(variant-node, 0)
+    fork test, is-equal(variant-name, '')
+      hold
+        ir-push-problem variant-node
+          file
+          '`case` variant on `{head} {face-name}` is missing a variant name'
+          found
+    save variant-decls, make list
+    walk ir-children-named(variant-node, 'have')
+      take child
+      push(variant-decls, lower-declaration-list(child, file, all-tokens, found))
+    push variants
+      make look-variant
+        bind name, variant-name
+        bind declarations, variant-decls
+        bind span, ir-group-span(variant-node, file)
+
+  back
+    make look-rule.face
+      bind name, face-name
+      bind head, head
+      bind marks, marks
+      bind declarations, decls
+      bind variants, variants
+      bind source-node, group
+      bind span, rule-span
+
+task collect-ir-host-tokens
+  take groups, like list, like node
+
+  like list, like text
+
+  mark private
+
+  save out, make list
+
+  walk groups
+    take group
+    fork test, is-unequal(ir-head-name(group), 'host')
+      hold
+        turn next
+    fork test, ir-is-host-theme-block(group)
+      hold
+        walk ir-children-named(group, 'host')
+          take child
+          save name, ir-arg-name(child, 0)
+          fork test, and(is-unequal(name, ''), not(ir-has-text(out, name)))
+            hold
+              push(out, name)
+        walk ir-children-named(group, 'have')
+          take child
+          save name, ir-arg-name(child, 0)
+          fork test, and(is-unequal(name, ''), not(ir-has-text(out, name)))
+            hold
+              push(out, name)
+      miss
+        save name, ir-arg-name(group, 0)
+        fork test, and(is-unequal(name, ''), not(ir-has-text(out, name)))
+          hold
+            push(out, name)
+  back out
+
+task collect-ir-all-tokens
+  take groups, like list, like node
+
+  like list, like text
+
+  mark private
+
+  save out, collect-ir-host-tokens(groups)
+
+  walk groups
+    take group
+    fork test, is-equal(ir-head-name(group), 'tone')
+      hold
+        walk ir-children-named(group, 'have')
+          take child
+          save name, ir-arg-name(child, 0)
+          fork test, and(is-unequal(name, ''), not(ir-has-text(out, name)))
+            hold
+              push(out, name)
+  back out
+
+task lower-host-token-node
+  take group, like node
+  take scheme, like text
+  take file, like text
+  take all-tokens, like list, like text
+  take found, like ir-findings
+  take out-tokens, like ir-tokens
+
+  mark private
+  mark roam
+
+  save name, ir-arg-name(group, 0)
+  save token-span, ir-group-span(group, file)
+
+  fork test, not(is-css-identifier(name))
+    hold
+      ir-push-problem group, file, '`{name}` is not a valid design token name', found
+      back
+
+  save val, lower-token-value-nodes(group, file, all-tokens, found)
+  save rendered, render-look-value(val)
+  fork test, is-equal(rendered, '')
+    hold
+      ir-push-problem group, file, '`host {name}` is missing a token value', found
+    miss
+      push out-tokens.items
+        make look-token
+          bind name, name
+          bind scheme, scheme
+          bind value, val
+          bind rendered, rendered
+          bind from-host, true
+          bind span, token-span
+
+  walk ir-children-named(group, 'case')
+    take override
+    save override-scheme, ir-arg-name(override, 0)
+    save override-val, lower-token-value-nodes(override, file, all-tokens, found)
+    save override-rendered, render-look-value(override-val)
+    fork test, is-equal(override-rendered, '')
+      hold
+        ir-push-problem override, file, '`case {override-scheme}` for token `{name}` is missing a value', found
+      miss
+        push out-tokens.items
+          make look-token
+            bind name, name
+            bind scheme, override-scheme
+            bind value, override-val
+            bind rendered, override-rendered
+            bind from-host, true
+            bind span, ir-group-span(override, file)
+
+# Lower a parsed `look` sheet ONCE into the shared typed `look-sheet` IR with
+# unified diagnostics covering closed properties, keyword enums, CSS units,
+# `tint` colors, and `host`/`tone` design tokens.
+task lower-look-ir
+  take source, like token-source
+
+  like look-sheet
+
+  mark roam
+
+  save parsed, parse(source)
+  fork test, not(parsed.ok)
+    hold
+      back
+        make look-sheet
+          bind ok, false
+          bind file, source.file
+          bind tokens, make list
+          bind token-names, make list
+          bind host-token-names, make list
+          bind rules, make list
+          bind groups, make list
+          bind diagnostics, parsed.diagnostics
+
+  save groups, make list
+  sift parsed.tree
+    case root
+      walk nodes
+        take one
+        fork test, ir-is-group(one)
+          hold
+            push(groups, one)
+
+  save host-token-names, collect-ir-host-tokens(groups)
+  save all-token-names, collect-ir-all-tokens(groups)
+  save found, make ir-findings, bind items, make list
+  save tokens, make ir-tokens, bind items, make list
+  save rules, make list
+
+  walk groups
+    take group
+    save head, ir-head-name(group)
+    fork test, is-equal(head, 'host')
+      hold
+        fork test, ir-is-host-theme-block(group)
+          hold
+            save block-scheme, ir-arg-name(group, 0)
+            walk ir-children-named(group, 'host')
+              take child
+              lower-host-token-node(child, block-scheme, source.file, all-token-names, found, tokens)
+            walk ir-children-named(group, 'have')
+              take child
+              lower-host-token-node(child, block-scheme, source.file, all-token-names, found, tokens)
+          miss
+            lower-host-token-node(group, 'base', source.file, all-token-names, found, tokens)
+        turn next
+    fork test, is-equal(head, 'tone')
+      hold
+        save tone-scheme, ir-arg-name(group, 0)
+        fork test, is-unequal(tone-scheme, 'dark')
+          hold
+            save tone-scheme, 'base'
+        walk ir-children-named(group, 'have')
+          take have
+          save token-name, ir-arg-name(have, 0)
+          save lowered-decl, lower-declaration-list(have, source.file, all-token-names, found)
+          fork test, is-unequal(token-name, '')
+            hold
+              push tokens.items
+                make look-token
+                  bind name, token-name
+                  bind scheme, tone-scheme
+                  bind value, lowered-decl.value
+                  bind rendered, lowered-decl.rendered
+                  bind from-host, false
+                  bind span, lowered-decl.span
+        turn next
+    fork test, ir-is-look-rule-head(head)
+      hold
+        push(rules, lower-face-rule(group, source.file, all-token-names, found))
+        turn next
+    fork test, is-equal(head, 'base')
+      hold
+        push(rules, lower-base-rule(group, source.file, all-token-names, found))
+        turn next
+
+  back
+    make look-sheet
+      bind ok, is-equal(found.items.length, 0)
+      bind file, source.file
+      bind tokens, tokens.items
+      bind token-names, all-token-names
+      bind host-token-names, host-token-names
+      bind rules, rules
+      bind groups, groups
+      bind diagnostics, found.items
+
+# Resolve the flat token value table for `scheme` (`'light'`/`'base'` or `'dark'`)
+# directly from a lowered `look-sheet` without re-walking CST nodes.
+task look-sheet-tokens-for
+  take sheet, like look-sheet
+  take scheme, like text, fall 'light'
+
+  like hash
+    like text
+    like text
+
+  save out, make hash
+
+  walk sheet.tokens
+    take entry
+    fork test, is-unequal(entry.scheme, 'dark')
+      hold
+        save out.{entry.name}, entry.rendered
+
+  fork test, is-equal(scheme, 'dark')
+    hold
+      walk sheet.tokens
+        take entry
+        fork test, is-equal(entry.scheme, 'dark')
+          hold
+            save out.{entry.name}, entry.rendered
+  back out

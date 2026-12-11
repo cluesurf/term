@@ -772,9 +772,26 @@ task kind-crosses
       back true
     miss back true
 
+# whether a named type is a synchronized channel conduit (`channel`, `sender`,
+# `receiver`, `bounded-channel`, `channel-pair`) that transfers owned `mark sole`
+# payloads between concurrent tasks without aliasing them
+task is-channel-conduit-name
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or is-equal(name, 'channel')
+      or is-equal(name, 'sender')
+        or is-equal(name, 'receiver')
+          or(is-equal(name, 'bounded-channel'), is-equal(name, 'channel-pair'))
+
 # whether a type is a `mark sole` form, a QTT linear carrier (`once<T>`,
 # `linear<T>`, `mult-one<T>`), or a container holding one (cannot be captured and
-# shared/consumed across parallel turns; only per-element owned moves are safe)
+# shared/consumed across parallel turns; only per-element owned moves or
+# synchronized channel transfers are safe)
 task is-sole-capture-raw
   take scan, like parallel-scan
   take given, like type
@@ -787,6 +804,9 @@ task is-sole-capture-raw
     case named
       link named-name
       link named-args
+      fork test, is-channel-conduit-name(named-name)
+        hold
+          back false
       fork test
         and is-above(named-args.length, 0)
           or is-equal(named-name, 'once')
@@ -826,6 +846,36 @@ task is-sole-capture-type
     case none
       back false
 
+task is-loan-capture-raw
+  take given, like type
+
+  like boolean
+
+  mark private
+  mark roam
+
+  sift given
+    case named
+      link named-name
+      link named-args
+      fork test, and(is-above(named-args.length, 0), or(is-equal(named-name, 'loan'), is-equal(named-name, 'loan-mut')))
+        hold
+          back true
+      walk named-args
+        take argument-type
+        fork test, is-loan-capture-raw(argument-type)
+          hold
+            back true
+      back false
+    case array
+      link element-type
+      back is-loan-capture-raw(element-type)
+    case map
+      link map-key
+      link map-value
+      back or(is-loan-capture-raw(map-key), is-loan-capture-raw(map-value))
+    miss back false
+
 task is-loan-capture-type
   take given, like maybe, like type
 
@@ -836,12 +886,7 @@ task is-loan-capture-type
   sift given
     case some
       link known
-      sift known
-        case named
-          link named-name
-          link named-args
-          back and(is-above(named-args.length, 0), or(is-equal(named-name, 'loan'), is-equal(named-name, 'loan-mut')))
-        miss back false
+      back is-loan-capture-raw(known)
     case none
       back false
 
@@ -2524,6 +2569,11 @@ task is-shared-capture-raw
     case named
       link named-text
       link named-arguments
+      # `task-group` is the structured cancellation scope handle from
+      # `@term/base/concurrency/scope`; allow passing it into `group-spawn`
+      fork test, is-equal(named-text, 'task-group')
+        hold
+          back false
       fork test, scan.shared-forms.has(named-text)
         hold
           back true
@@ -2631,6 +2681,18 @@ task is-spawn-call
       back is-equal(name, 'spawn')
     miss back false
 
+task is-group-spawn-call
+  take callee, like expression
+
+  like boolean
+
+  mark private
+
+  sift callee
+    case variable
+      back is-equal(name, 'group-spawn')
+    miss back false
+
 task increment-counter
   take table
     like hash
@@ -2659,7 +2721,7 @@ task has-concurrent-in-expression
 
   sift node
     case call
-      fork test, or(background, is-spawn-call(callee))
+      fork test, or(background, or(is-spawn-call(callee), is-group-spawn-call(callee)))
         hold
           back true
       fork test, has-concurrent-in-expression(callee)
@@ -3361,6 +3423,33 @@ task scan-enclosing-expression
                   tally-task-closure-effects(scan, scope, body, shadowed, weight, seen)
                   back
                 miss back
+      fork test, and(is-group-spawn-call(callee), is-minimum(args.length, 2))
+        hold
+          save task-closure, get(args, 1)
+          sift task-closure
+            case variable
+              link variable-name
+              fork test, scope.local-closures.has(variable-name)
+                hold
+                  save task-closure, scope.local-closures.get(variable-name)
+            miss save inline-group-argument, 0
+          sift task-closure
+            case closure
+              save weight, 1
+              fork test, in-loop
+                hold
+                  save weight, 2
+              save seen
+                make concurrent-seen-effects
+                  bind writes, make hash
+                  bind soles, make hash
+              save shadowed, make hash
+              walk params
+                take closure-parameter
+                save shadowed.{closure-parameter.name}, true
+              tally-task-closure-effects(scan, scope, body, shadowed, weight, seen)
+              back
+            miss back
       sift callee
         case member
           link receiver
@@ -4147,6 +4236,25 @@ task inspect-concurrent-expression
                   check-concurrent-closure-statements(scan, scope, body, shadowed, '`spawn` task', false)
                   back
                 miss back
+      fork test, and(is-group-spawn-call(callee), is-minimum(args.length, 2))
+        hold
+          save task-closure, get(args, 1)
+          sift task-closure
+            case variable
+              link variable-name
+              fork test, scope.local-closures.has(variable-name)
+                hold
+                  save task-closure, scope.local-closures.get(variable-name)
+            miss save inline-group-spawn-closure, 0
+          sift task-closure
+            case closure
+              save shadowed, make hash
+              walk params
+                take closure-parameter
+                save shadowed.{closure-parameter.name}, true
+              check-concurrent-closure-statements(scan, scope, body, shadowed, '`group-spawn` task', false)
+              back
+            miss back
       inspect-concurrent-expression(scan, scope, callee)
       walk args
         take argument-item

@@ -1,7 +1,7 @@
 # Term Reference for AI Agents
 
 **Term** is a statically typed, formally verified language written in
-`.tree` files that compiles to readable TypeScript (`node`), Rust
+`.term` files that compiles to readable TypeScript (`node`), Rust
 (`rust`), Swift (`swift`), and Kotlin (`kotlin`) with no virtual machine
 or custom rendering engine.
 
@@ -10,13 +10,13 @@ Canonical URL:
 
 ## 30-second mental model
 
-- **One indentation tree everywhere**: code, manifests (`deck.tree`),
-  roles (`role.tree`), lockfiles (`lock.tree`), data, UI views, and
+- **One indentation tree everywhere**: code, manifests (`deck.term`),
+  roles (`role.term`), lockfiles (`lock.term`), data, UI views, and
   grammars all parse into the same generic tree before dialect lowering
   (`mine`/`mint`).
 - **Three syntax layout rules**: a space nests one level, a comma pops
   one level (never past the line head or enclosing `(...)`), and 2-space
-  indentation nests children beneath a line. Literals (`<...>`, `42`)
+  indentation nests children beneath a line. Literals (`'...'`, `42`)
   and closed calls `f(a, b)` open no level.
 - **No infix operators in ordinary code**: `+`, `<`, `&&` are named
   built-in calls (`add(a, b)`, `is-below(a, b)`, `and(a, b)`). No
@@ -70,17 +70,17 @@ Read only the spec needed for the task at hand:
 | File                                 | Covers                                                                                                                    |
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
 | [readme.md](./readme.md)             | 30-second mental model, declarative-first rules, starter skeleton, 6-step agent loop                                      |
-| [syntax.md](./syntax.md)             | `.tree` layout rules, `mark concise` vs base, all constructs, `tree`/`fuse` templates, top 15 gotchas                     |
+| [syntax.md](./syntax.md)             | `.term` layout rules, `mark concise` vs base, all constructs, `tree`/`fuse` templates, top 15 gotchas                     |
 | [types.md](./types.md)               | Inference, generics, `form`, `mask`/`suit`, `maybe`/`result`, `unknown`, `mark sole`/`hide`, numeric bounds, kernel       |
 | [proofs.md](./proofs.md)             | `term prove`, tier-0 obligations, accessor lifting, contracts, `rule`, `hold.json`, `mark roam`, `--lean`, trust boundary |
 | [stdlib.md](./stdlib.md)             | Standard library (`@term/base`) modules, collections, math, text, files, time, concurrency                                |
 | [applications.md](./applications.md) | Declarative `hook` CLIs, HTTP/REST servers, SSR web `view` + `style` DSL, reactive UI, native desktop/mobile targets      |
-| [parsers.md](./parsers.md)           | Custom dialects, `mine.tree` and `mint.tree` mills, text and binary format grammars                                       |
+| [parsers.md](./parsers.md)           | Custom dialects, `mine.term` and `mint.term` mills, text and binary format grammars                                       |
 | [interop.md](./interop.md)           | Host platform FFI (`dock load`, `dock type`, `bind` native blocks)                                                        |
 | [testing.md](./testing.md)           | `test` blocks, `want hold`/`miss`/`snapshot`, property laws, controls, `term fuzz`, `term benchmark`                      |
 | [style-guide.md](./style-guide.md)   | Idiomatic Term style: declarative DSLs, project layout, whitespace grouping, focused tests, clear human naming            |
 | [practices/security.md](./practices/security.md) | Security engineering rules, reference Rust/TS oracles, and mandatory differential permutation matrices |
-| [cli.md](./cli.md)                   | Term 3.0.0 commands, hidden aliases, global flags, exit codes, manifests, `term teach`                                    |
+| [cli.md](./cli.md)                   | Term 3.5.0 commands, hidden aliases, global flags, exit codes, manifests, `term teach`                                    |
 
 Complete runnable reference apps in this repository ([case/](../case/readme.md)):
 - [case/note](../case/note) (like TodoMVC / Todoist plus a full REST API, declarative views and `style` DSL, proofs, multi-target)
@@ -89,28 +89,28 @@ Complete runnable reference apps in this repository ([case/](../case/readme.md))
 
 ## Minimal project skeleton
 
-`deck.tree` is the ONLY top-level `.tree` file in a project. Role config goes in `base/role.tree` (Term's default location, read automatically without a `role` line in `deck.tree`), all code and UI files go in `code/`, and tests go in `test/`.
+`deck.term` is the ONLY top-level `.term` file in a project. Role config goes in `base/role.term` (Term's default location, read automatically without a `role` line in `deck.term`), all code and UI files go in `code/`, and tests go in `test/`.
 
-`deck.tree`
+`deck.term`
 
-```tree
+```term
 deck hello
-  mark <0.0.1>
+  mark '0.0.1'
   boot ./code/boot
 ```
 
-`base/role.tree`
+`base/role.term`
 
-```tree
+```term
 role code
   mark concise
-  take @/code/**/*.tree
-  take @/test/**/*.tree
+  take @/code/**/*.term
+  take @/test/**/*.term
 ```
 
-`code/boot.tree`
+`code/boot.term`
 
-```tree
+```term
 load @term/base/console
   find log
 
@@ -119,22 +119,22 @@ task greet
 
   like text
 
-  back <hello, {name}>
+  back 'hello, {name}'
 
 task boot
   mark async
-  log <hello from term>
-  log greet(<ada>)
+  log 'hello from term'
+  log greet('ada')
 ```
 
-`test/boot.tree`
+`test/boot.term`
 
-```tree
+```term
 load ../code/boot
   find greet
 
-test <greet formats a name>
-  want hold, is-equal greet(<ada>), <hello, ada>
+test 'greet formats a name'
+  want hold, is-equal greet('ada'), 'hello, ada'
 ```
 
 Run `term run` to execute `boot`, `term test` to run tests, `term build`
@@ -166,8 +166,8 @@ lists matching in-scope values and returning tasks.
 3. **Fast single-file check and machine autofix**
 
 ```sh
-term check code/boot.tree --format json
-term check code/boot.tree --fix
+term check code/boot.term --format json
+term check code/boot.term --fix
 term format
 term lint --fix
 ```
@@ -188,7 +188,7 @@ term build
 `term build` verifies the full module graph, raise bounds, `have`/`must`
 contracts, `mark sole` linearity, and `mark hide` construction rules. To
 check another backend immediately, run
-`term build --emit rust code/boot.tree --run`.
+`term build --emit rust code/boot.term --run`.
 
 5. **Test and prove**
 
@@ -214,18 +214,18 @@ gained new native capability.
 
 ## Module and file resolution
 
-- **Relative load (`./foo/bar`)**: tries `bar.tree`, `bar/base.tree`,
-  then `bar/note.tree`.
+- **Relative load (`./foo/bar`)**: tries `bar.term`, `bar/base.term`,
+  then `bar/note.term`.
 - **Package load (`@scope/pkg/sub`)**: checks the package's code root
-  (`./code` default) first (`code/sub.tree`, `code/sub/base.tree`,
-  `code/sub/note.tree`), then the package root. Add `base <dir>` under
+  (`./code` default) first (`code/sub.term`, `code/sub/base.term`,
+  `code/sub/note.term`), then the package root. Add `base <dir>` under
   `load` to start from the package root.
 - **Standard library (`@term/base`)**: bundled with the compiler, needs
-  no `link` entry in `deck.tree`.
+  no `link` entry in `deck.term`.
 - **Skipped by `term build`**: `host/`, `link/`, `tmp/`,
   `node_modules/`, dot folders (`.git/`, `.base/`), manifests
-  (`deck.tree`, `role.tree`, `lock.tree`), nested packages, non-matching
-  `native/<platform>/` folders, and `mark draft` files or `draft.tree`
+  (`deck.term`, `role.term`, `lock.term`), nested packages, non-matching
+  `native/<platform>/` folders, and `mark draft` files or `draft.term`
   folders.
 
 ## Diagnostic JSON schema (`term check --format json`)
@@ -243,7 +243,7 @@ gained new native capability.
       "severity": "error",
       "message": "the name \"scale\" is not defined",
       "hint": "define it, import it, or check the spelling",
-      "file": "code/missing.tree",
+      "file": "code/missing.term",
       "span": { "start": { "line": 5, "column": 7 }, "end": { "line": 5, "column": 12 } },
       "fixes": [{ "title": "...", "sure": true, "edits": [{ "span": {...}, "was": "...", "text": "..." }] }]
     }

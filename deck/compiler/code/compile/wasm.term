@@ -1,0 +1,1875 @@
+# Direct standalone WebAssembly backend: emits both WebAssembly Text (WAT) and
+# executable WebAssembly binary bytes (`\0asm\x01\0\0\0`) directly from the
+# monomorphized Term AST.
+#
+# Supported fragment:
+# - Numeric scalars (`number` -> `i64`, `float` -> `f64`, `boolean` -> `i32`, `unit` -> void)
+# - Arithmetic, comparisons, boolean logic, unary negation/not
+# - Structured control flow (`if`/`else`, value conditionals, `while`, `break`, `continue`)
+# - Named function calls and direct recursion
+# - Flat records and tagged algebraic data types allocated via linear-memory bump allocator
+#   with `sift` (`match`) dispatch and field projection
+#
+# Constructs outside this fragment (strings, dynamic lists/maps, closures, exceptions,
+# native FFI, async/await, and IO calls) record structured `fragment-gap` diagnostics.
+load @term/base/list
+  find list
+  find get
+  find join
+
+load @term/base/hash
+  find hash
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find char-code-at
+  find replace-all
+
+load @term/base/bytes
+  find bytes
+  find from-hex
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-right
+
+load @term/base/float
+  find round-down
+  find to-number
+
+load ../parser/diagnostic
+  find span
+
+load ./node
+  find assign-op
+  find binary-op
+  find expression
+  find expression-span
+  find expression-type
+  find field-value
+  find form-field
+  find form-variant
+  find match-case
+  find statement
+  find statement-branch
+  find statement-span
+  find type
+  find unary-op
+  find value-branch
+
+load ../ir/monomorphize
+  find monomorphize
+
+load ./backend-registry
+  find experimental-banner
+
+load ./type-text
+  find integer-text
+
+load ./hvm
+  find fragment-gap
+
+# WebAssembly value types used by this emitter.
+form wasm-value-type
+  mark text
+  case i32-type
+    text 'i32'
+  case i64-type
+    text 'i64'
+  case f64-type
+    text 'f64'
+  case void-type
+    text 'void'
+
+form wasm-field-layout
+  link name, like text
+  link offset, like number
+  link value-type, like wasm-value-type
+
+form wasm-variant-layout
+  link name, like text
+  link form-name, like text
+  link tag, like number
+  link total-bytes, like number
+  link fields, like list, like wasm-field-layout
+
+form wasm-record-layout
+  link name, like text
+  link is-tagged, like boolean
+  link total-bytes, like number
+  link fields, like list, like wasm-field-layout
+  link variants, like list, like wasm-variant-layout
+
+form wasm-function-signature
+  link name, like text
+  link index, like number
+  link type-index, like number
+  link parameter-names, like list, like text
+  link parameter-types, like list, like wasm-value-type
+  link result-type, like wasm-value-type
+  link exported, like boolean
+
+form wasm-local-slot
+  link name, like text
+  link index, like number
+  link value-type, like wasm-value-type
+
+form wasm-loop-target
+  link label, like text
+  link break-depth, like number
+  link continue-depth, like number
+
+form wasm-module-state
+  mark shared
+  link gaps, like list, like fragment-gap
+  link unsupported, like list, like text
+  link records
+    like hash
+      like text
+      like wasm-record-layout
+  link variants
+    like hash
+      like text
+      like wasm-variant-layout
+  link functions
+    like hash
+      like text
+      like wasm-function-signature
+  link function-order, like list, like wasm-function-signature
+  link uses-memory, like boolean
+
+form octet-buffer
+  mark shared
+  link octets, like list, like number
+
+form wasm-function-context
+  mark shared
+  link module-state, like wasm-module-state
+  link current-name, like text
+  link result-type, like wasm-value-type
+  link locals
+    like hash
+      like text
+      like wasm-local-slot
+  link extra-locals, like list, like wasm-local-slot
+  link next-local-index, like number
+  link wat-lines, like list, like text
+  link bytecode, like octet-buffer
+  link block-depth, like number
+  link loops, like list, like wasm-loop-target
+  link scratch-counter, like number
+
+task wasm-identifier
+  take name, like text
+
+  like text
+
+  mark private
+
+  back replace-all(name, '-', '_')
+
+task record-wasm-gap
+  take state, like wasm-module-state
+  take construct, like text
+  take at, like maybe, like span
+
+  mark private
+
+  save entry
+    make fragment-gap
+      bind form, construct
+      bind span, at
+  push(state.gaps, entry)
+  save seen, false
+
+  walk state.unsupported
+    take existing
+    fork test, is-equal(existing, construct)
+      hold
+        save seen, true
+  fork test, not(seen)
+    hold
+      push(state.unsupported, construct)
+
+task lower-value-type
+  take given, like maybe, like type
+  take state, like wasm-module-state
+
+  like wasm-value-type
+
+  mark private
+
+  sift given
+    case some
+      link known
+      sift known
+        case number
+          back make i64-type
+        case float
+          back make f64-type
+        case boolean
+          back make i32-type
+        case unit
+          back make void-type
+        case named
+          fork test, or(state.records.has(name), state.variants.has(name))
+            hold
+              back make i32-type
+          back make i64-type
+        miss back make i64-type
+    case none
+      back make i64-type
+
+task lower-concrete-type
+  take known, like type
+  take state, like wasm-module-state
+
+  like wasm-value-type
+
+  mark private
+
+  sift known
+    case number
+      back make i64-type
+    case float
+      back make f64-type
+    case boolean
+      back make i32-type
+    case unit
+      back make void-type
+    case named
+      fork test, or(state.records.has(name), state.variants.has(name))
+        hold
+          back make i32-type
+      back make i64-type
+    miss back make i64-type
+
+task value-type-opcode
+  take value-type, like wasm-value-type
+
+  like number
+
+  mark private
+
+  sift value-type
+    case i32-type
+      back 127
+    case i64-type
+      back 126
+    case f64-type
+      back 124
+    case void-type
+      back 64
+
+task value-type-name
+  take value-type, like wasm-value-type
+
+  like text
+
+  mark private
+
+  sift value-type
+    case i32-type
+      back 'i32'
+    case i64-type
+      back 'i64'
+    case f64-type
+      back 'f64'
+    case void-type
+      back ''
+
+task is-float-value-type
+  take value-type, like wasm-value-type
+
+  like boolean
+
+  mark private
+
+  sift value-type
+    case f64-type
+      back true
+    miss back false
+
+task is-i32-value-type
+  take value-type, like wasm-value-type
+
+  like boolean
+
+  mark private
+
+  sift value-type
+    case i32-type
+      back true
+    miss back false
+
+task is-void-value-type
+  take value-type, like wasm-value-type
+
+  like boolean
+
+  mark private
+
+  sift value-type
+    case void-type
+      back true
+    miss back false
+
+# ---- Binary encoding helpers ----
+task new-octet-buffer
+  like octet-buffer
+
+  mark private
+
+  back make octet-buffer, bind octets, make list
+
+task write-octet
+  take buffer, like octet-buffer
+  take octet, like number
+
+  mark private
+
+  push(buffer.octets, octet)
+
+task push-unsigned-leb128
+  take buffer, like octet-buffer
+  take value, like number
+
+  mark private
+
+  save remaining, value
+
+  fork test, is-below(remaining, 0)
+    hold
+      save remaining, 0
+  walk test
+    hook test, true
+    hook hold
+      save byte, bitwise-and(remaining, 127)
+      save remaining, shift-right(remaining, 7)
+      fork test, is-unequal(remaining, 0)
+        hold
+          push(buffer.octets, bitwise-or(byte, 128))
+        miss
+          push(buffer.octets, byte)
+          halt
+
+task push-signed-leb128
+  take buffer, like octet-buffer
+  take value, like number
+
+  mark private
+
+  save remaining, value
+  save done, false
+
+  walk test
+    hook test, not(done)
+    hook hold
+      save byte, bitwise-and(remaining, 127)
+      save remaining, shift-right(remaining, 7)
+      save sign-bit, bitwise-and(byte, 64)
+      save positive-done, and(is-equal(remaining, 0), is-equal(sign-bit, 0))
+      save negative-done, and(is-equal(remaining, -1), is-unequal(sign-bit, 0))
+      fork test, or(positive-done, negative-done)
+        hold
+          push(buffer.octets, byte)
+          save done, true
+        miss
+          push(buffer.octets, bitwise-or(byte, 128))
+
+# Encode an IEEE-754 binary64 float as 8 little-endian octets.
+task push-ieee754-f64
+  take buffer, like octet-buffer
+  take value, like float
+
+  mark private
+
+  fork test, is-equal(value, 0.0)
+    hold
+      save index, 0
+      walk test
+        hook test, is-below(index, 8)
+        hook hold
+          push(buffer.octets, 0)
+          save index, add(index, 1)
+      back
+  save sign, 0
+  save magnitude, value
+
+  fork test, is-below(magnitude, 0.0)
+    hold
+      save sign, 1
+      save magnitude, subtract(0.0, magnitude)
+  save exponent, 0
+
+  walk test
+    hook test, is-minimum(magnitude, 2.0)
+    hook hold
+      save magnitude, divide(magnitude, 2.0)
+      save exponent, add(exponent, 1)
+  walk test
+    hook test, is-below(magnitude, 1.0)
+    hook hold
+      save magnitude, multiply(magnitude, 2.0)
+      save exponent, subtract(exponent, 1)
+  save biased, add(exponent, 1023)
+  save fraction, subtract(magnitude, 1.0)
+  # Extract 52 fraction bits: top 4 bits share byte 6 with low 4 bits of exponent,
+  # remaining 48 bits fill bytes 5 down to 0.
+  save scaled-high, multiply(fraction, 16.0)
+  save top-nibble, to-number(round-down(scaled-high))
+  save remainder-fraction, subtract(scaled-high, round-down(scaled-high))
+  save low-bytes, make list
+  save byte-index, 0
+
+  walk test
+    hook test, is-below(byte-index, 6)
+    hook hold
+      save scaled, multiply(remainder-fraction, 256.0)
+      save chunk, to-number(round-down(scaled))
+      push(low-bytes, chunk)
+      save remainder-fraction, subtract(scaled, round-down(scaled))
+      save byte-index, add(byte-index, 1)
+  save byte7, bitwise-or(multiply(sign, 128), shift-right(biased, 4))
+  save byte6, bitwise-or(multiply(bitwise-and(biased, 15), 16), bitwise-and(top-nibble, 15))
+  push(buffer.octets, get(low-bytes, 5))
+  push(buffer.octets, get(low-bytes, 4))
+  push(buffer.octets, get(low-bytes, 3))
+  push(buffer.octets, get(low-bytes, 2))
+  push(buffer.octets, get(low-bytes, 1))
+  push(buffer.octets, get(low-bytes, 0))
+  push(buffer.octets, byte6)
+  push(buffer.octets, byte7)
+
+task push-utf8-name
+  take buffer, like octet-buffer
+  take name, like text
+
+  mark private
+
+  push-unsigned-leb128(buffer, name.length)
+  save index, 0
+
+  walk test
+    hook test, is-below(index, name.length)
+    hook hold
+      push(buffer.octets, bitwise-and(char-code-at(name, index), 255))
+      save index, add(index, 1)
+
+task push-section
+  take buffer, like octet-buffer
+  take section-id, like number
+  take payload, like octet-buffer
+
+  mark private
+
+  push(buffer.octets, section-id)
+  push-unsigned-leb128(buffer, payload.octets.length)
+  walk payload.octets
+    take octet
+    push(buffer.octets, octet)
+
+task hex-digit
+  take nibble, like number
+
+  like text
+
+  mark private
+
+  save table, '0123456789abcdef'
+
+  fork test, is-equal(nibble, 0)
+    hold
+      back '0'
+  fork test, is-equal(nibble, 1)
+    hold
+      back '1'
+  fork test, is-equal(nibble, 2)
+    hold
+      back '2'
+  fork test, is-equal(nibble, 3)
+    hold
+      back '3'
+  fork test, is-equal(nibble, 4)
+    hold
+      back '4'
+  fork test, is-equal(nibble, 5)
+    hold
+      back '5'
+  fork test, is-equal(nibble, 6)
+    hold
+      back '6'
+  fork test, is-equal(nibble, 7)
+    hold
+      back '7'
+  fork test, is-equal(nibble, 8)
+    hold
+      back '8'
+  fork test, is-equal(nibble, 9)
+    hold
+      back '9'
+  fork test, is-equal(nibble, 10)
+    hold
+      back 'a'
+  fork test, is-equal(nibble, 11)
+    hold
+      back 'b'
+  fork test, is-equal(nibble, 12)
+    hold
+      back 'c'
+  fork test, is-equal(nibble, 13)
+    hold
+      back 'd'
+  fork test, is-equal(nibble, 14)
+    hold
+      back 'e'
+  fork test, is-equal(nibble, 15)
+    hold
+      back 'f'
+  back '{table}'
+
+task octets-to-hex-text
+  take octets, like list, like number
+
+  like text
+
+  mark private
+
+  save parts, make list
+
+  walk octets
+    take octet
+    save clamped, bitwise-and(octet, 255)
+    save high, shift-right(clamped, 4)
+    save low, bitwise-and(clamped, 15)
+    push(parts, '{hex-digit(high)}{hex-digit(low)}')
+  back join(parts, '')
+
+# ---- Local allocation and record layouts ----
+task allocate-local
+  take context, like wasm-function-context
+  take name, like text
+  take value-type, like wasm-value-type
+
+  like wasm-local-slot
+
+  mark private
+
+  save safe-type, value-type
+
+  fork test, is-void-value-type(safe-type)
+    hold
+      save safe-type, make i32-type
+  fork test, context.locals.has(name)
+    hold
+      back context.locals.get(name)
+  save slot
+    make wasm-local-slot
+      bind name, name
+      bind index, context.next-local-index
+      bind value-type, safe-type
+  save context.next-local-index, add(context.next-local-index, 1)
+  context.locals.set(name, slot)
+  push(context.extra-locals, slot)
+  back slot
+
+task allocate-scratch-local
+  take context, like wasm-function-context
+  take prefix, like text
+  take value-type, like wasm-value-type
+
+  like wasm-local-slot
+
+  mark private
+
+  save context.scratch-counter, add(context.scratch-counter, 1)
+  save scratch-name, '__{prefix}_{context.scratch-counter}'
+  back allocate-local(context, scratch-name, value-type)
+
+task register-record-layouts
+  take program, like list, like statement
+  take state, like wasm-module-state
+
+  mark private
+
+  # Pass 1: register record names so self-referential fields resolve to `i32` pointers.
+  walk program
+    take current
+    sift current
+      case record-type
+        save placeholder
+          make wasm-record-layout
+            bind name, name
+            bind is-tagged, is-above(variants.length, 0)
+            bind total-bytes, 8
+            bind fields, make list
+            bind variants, make list
+        state.records.set(name, placeholder)
+      miss save idle, 0
+  # Pass 2: compute exact field offsets and total byte sizes (8-byte uniform slots).
+  walk program
+    take current
+    sift current
+      case record-type
+        fork test, is-equal(variants.length, 0)
+          hold
+            save layout-fields, make list
+            save offset, 0
+            walk fields
+              take field
+              push layout-fields
+                make wasm-field-layout
+                  bind name, field.name
+                  bind offset, offset
+                  bind value-type, lower-concrete-type(field.type, state)
+              save offset, add(offset, 8)
+            save size, offset
+            fork test, is-equal(size, 0)
+              hold
+                save size, 8
+            save layout
+              make wasm-record-layout
+                bind name, name
+                bind is-tagged, false
+                bind total-bytes, size
+                bind fields, layout-fields
+                bind variants, make list
+            state.records.set(name, layout)
+          miss
+            save maximum-fields, 0
+            walk variants
+              take variant
+              fork test, is-above(variant.fields.length, maximum-fields)
+                hold
+                  save maximum-fields, variant.fields.length
+            save total-bytes, multiply(add(maximum-fields, 1), 8)
+            save variant-layouts, make list
+            save tag-index, 0
+            walk variants
+              take variant
+              save variant-fields, make list
+              save field-offset, 8
+              walk variant.fields
+                take field
+                push variant-fields
+                  make wasm-field-layout
+                    bind name, field.name
+                    bind offset, field-offset
+                    bind value-type, lower-concrete-type(field.type, state)
+                save field-offset, add(field-offset, 8)
+              save variant-layout
+                make wasm-variant-layout
+                  bind name, variant.name
+                  bind form-name, name
+                  bind tag, tag-index
+                  bind total-bytes, total-bytes
+                  bind fields, variant-fields
+              push(variant-layouts, variant-layout)
+              state.variants.set(variant.name, variant-layout)
+              save tag-index, add(tag-index, 1)
+            save layout
+              make wasm-record-layout
+                bind name, name
+                bind is-tagged, true
+                bind total-bytes, total-bytes
+                bind fields, make list
+                bind variants, variant-layouts
+            state.records.set(name, layout)
+      miss save idle, 0
+
+task register-function-signatures
+  take program, like list, like statement
+  take state, like wasm-module-state
+
+  mark private
+
+  save function-index, 0
+
+  walk program
+    take current
+    sift current
+      case function
+        fork test, async
+          hold
+            record-wasm-gap(state, 'async function', make some, span)
+          miss
+            save parameter-names, make list
+            save parameter-types, make list
+            walk params
+              take parameter
+              push(parameter-names, parameter.name)
+              push(parameter-types, lower-value-type(parameter.type, state))
+            save result-type, lower-value-type(result, state)
+            save signature
+              make wasm-function-signature
+                bind name, name
+                bind index, function-index
+                bind type-index, function-index
+                bind parameter-names, parameter-names
+                bind parameter-types, parameter-types
+                bind result-type, result-type
+                bind exported, not(private)
+            state.functions.set(name, signature)
+            push(state.function-order, signature)
+            save function-index, add(function-index, 1)
+      miss save idle, 0
+
+task infer-expression-value-type
+  take node, like expression
+  take context, like wasm-function-context
+
+  like wasm-value-type
+
+  mark private
+
+  sift node
+    case integer
+      back make i64-type
+    case float
+      back make f64-type
+    case boolean
+      back make i32-type
+    case unit
+      back make void-type
+    case null
+      back make i32-type
+    case variable
+      fork test, context.locals.has(name)
+        hold
+          back context.locals.get(name).value-type
+      back lower-value-type(type, context.module-state)
+    case binary
+      sift op
+        case equal
+          back make i32-type
+        case unequal
+          back make i32-type
+        case below
+          back make i32-type
+        case at-most
+          back make i32-type
+        case above
+          back make i32-type
+        case at-least
+          back make i32-type
+        case both
+          back make i32-type
+        case either
+          back make i32-type
+        miss back infer-expression-value-type(left, context)
+    case unary
+      sift op
+        case not
+          back make i32-type
+        case negate
+          back infer-expression-value-type(operand, context)
+    case call
+      sift callee
+        case variable
+          link callee-name
+          fork test, context.module-state.functions.has(callee-name)
+            hold
+              back context.module-state.functions.get(callee-name).result-type
+        miss save idle, 0
+      back lower-value-type(type, context.module-state)
+    case record
+      back make i32-type
+    case member
+      save member-type, expression-type(node)
+      sift member-type
+        case some
+          back lower-value-type(member-type, context.module-state)
+        case none
+          # Fall back to scanning declared record layouts for a matching field name.
+          walk context.module-state.records.keys()
+            take record-name
+            save layout, context.module-state.records.get(record-name)
+            walk layout.fields
+              take field
+              fork test, is-equal(field.name, name)
+                hold
+                  back field.value-type
+          back make i64-type
+    case conditional
+      fork test, is-above(branches.length, 0)
+        hold
+          back infer-expression-value-type(get(branches, 0).value, context)
+      back lower-value-type(type, context.module-state)
+    miss back make i64-type
+
+# ---- Instruction emission helpers ----
+task emit-load
+  take context, like wasm-function-context
+  take value-type, like wasm-value-type
+  take offset, like number
+
+  mark private
+
+  sift value-type
+    case f64-type
+      push(context.wat-lines, '    (f64.load offset={offset})')
+      push(context.bytecode.octets, 43)
+      push-unsigned-leb128(context.bytecode, 3)
+      push-unsigned-leb128(context.bytecode, offset)
+    case i32-type
+      push(context.wat-lines, '    (i32.load offset={offset})')
+      push(context.bytecode.octets, 40)
+      push-unsigned-leb128(context.bytecode, 2)
+      push-unsigned-leb128(context.bytecode, offset)
+    miss
+      push(context.wat-lines, '    (i64.load offset={offset})')
+      push(context.bytecode.octets, 41)
+      push-unsigned-leb128(context.bytecode, 3)
+      push-unsigned-leb128(context.bytecode, offset)
+
+task emit-store
+  take context, like wasm-function-context
+  take value-type, like wasm-value-type
+  take offset, like number
+
+  mark private
+
+  sift value-type
+    case f64-type
+      push(context.wat-lines, '    (f64.store offset={offset})')
+      push(context.bytecode.octets, 57)
+      push-unsigned-leb128(context.bytecode, 3)
+      push-unsigned-leb128(context.bytecode, offset)
+    case i32-type
+      push(context.wat-lines, '    (i32.store offset={offset})')
+      push(context.bytecode.octets, 54)
+      push-unsigned-leb128(context.bytecode, 2)
+      push-unsigned-leb128(context.bytecode, offset)
+    miss
+      push(context.wat-lines, '    (i64.store offset={offset})')
+      push(context.bytecode.octets, 55)
+      push-unsigned-leb128(context.bytecode, 3)
+      push-unsigned-leb128(context.bytecode, offset)
+
+task emit-local-get
+  take context, like wasm-function-context
+  take slot, like wasm-local-slot
+
+  mark private
+
+  push(context.wat-lines, '    local.get ${wasm-identifier(slot.name)}')
+  push(context.bytecode.octets, 32)
+  push-unsigned-leb128(context.bytecode, slot.index)
+
+task emit-local-set
+  take context, like wasm-function-context
+  take slot, like wasm-local-slot
+
+  mark private
+
+  push(context.wat-lines, '    local.set ${wasm-identifier(slot.name)}')
+  push(context.bytecode.octets, 33)
+  push-unsigned-leb128(context.bytecode, slot.index)
+
+task emit-i32-const
+  take context, like wasm-function-context
+  take value, like number
+
+  mark private
+
+  push(context.wat-lines, '    i32.const {value}')
+  push(context.bytecode.octets, 65)
+  push-signed-leb128(context.bytecode, value)
+
+task emit-i64-const
+  take context, like wasm-function-context
+  take value, like number
+
+  mark private
+
+  push(context.wat-lines, '    i64.const {value}')
+  push(context.bytecode.octets, 66)
+  push-signed-leb128(context.bytecode, value)
+
+task emit-f64-const
+  take context, like wasm-function-context
+  take value, like float
+
+  mark private
+
+  push(context.wat-lines, '    f64.const {value}')
+  push(context.bytecode.octets, 68)
+  push-ieee754-f64(context.bytecode, value)
+
+task emit-default-value
+  take context, like wasm-function-context
+  take value-type, like wasm-value-type
+
+  mark private
+
+  sift value-type
+    case f64-type
+      emit-f64-const(context, 0.0)
+    case i32-type
+      emit-i32-const(context, 0)
+    case i64-type
+      emit-i64-const(context, 0)
+    case void-type
+      save idle, 0
+
+task emit-binary-opcode
+  take context, like wasm-function-context
+  take operator, like binary-op
+  take operand-type, like wasm-value-type
+
+  mark private
+
+  fork test, is-float-value-type(operand-type)
+    hold
+      sift operator
+        case plus
+          push(context.wat-lines, '    f64.add')
+          push(context.bytecode.octets, 160)
+        case minus
+          push(context.wat-lines, '    f64.sub')
+          push(context.bytecode.octets, 161)
+        case times
+          push(context.wat-lines, '    f64.mul')
+          push(context.bytecode.octets, 162)
+        case divide
+          push(context.wat-lines, '    f64.div')
+          push(context.bytecode.octets, 163)
+        case equal
+          push(context.wat-lines, '    f64.eq')
+          push(context.bytecode.octets, 97)
+        case unequal
+          push(context.wat-lines, '    f64.ne')
+          push(context.bytecode.octets, 98)
+        case below
+          push(context.wat-lines, '    f64.lt')
+          push(context.bytecode.octets, 99)
+        case above
+          push(context.wat-lines, '    f64.gt')
+          push(context.bytecode.octets, 100)
+        case at-most
+          push(context.wat-lines, '    f64.le')
+          push(context.bytecode.octets, 101)
+        case at-least
+          push(context.wat-lines, '    f64.ge')
+          push(context.bytecode.octets, 102)
+        miss
+          push(context.wat-lines, '    f64.add')
+          push(context.bytecode.octets, 160)
+      back
+  fork test, is-i32-value-type(operand-type)
+    hold
+      sift operator
+        case both
+          push(context.wat-lines, '    i32.and')
+          push(context.bytecode.octets, 113)
+        case either
+          push(context.wat-lines, '    i32.or')
+          push(context.bytecode.octets, 114)
+        case equal
+          push(context.wat-lines, '    i32.eq')
+          push(context.bytecode.octets, 70)
+        case unequal
+          push(context.wat-lines, '    i32.ne')
+          push(context.bytecode.octets, 71)
+        case below
+          push(context.wat-lines, '    i32.lt_s')
+          push(context.bytecode.octets, 72)
+        case above
+          push(context.wat-lines, '    i32.gt_s')
+          push(context.bytecode.octets, 74)
+        case at-most
+          push(context.wat-lines, '    i32.le_s')
+          push(context.bytecode.octets, 76)
+        case at-least
+          push(context.wat-lines, '    i32.ge_s')
+          push(context.bytecode.octets, 78)
+        case plus
+          push(context.wat-lines, '    i32.add')
+          push(context.bytecode.octets, 106)
+        case minus
+          push(context.wat-lines, '    i32.sub')
+          push(context.bytecode.octets, 107)
+        miss
+          push(context.wat-lines, '    i32.and')
+          push(context.bytecode.octets, 113)
+      back
+  sift operator
+    case plus
+      push(context.wat-lines, '    i64.add')
+      push(context.bytecode.octets, 124)
+    case minus
+      push(context.wat-lines, '    i64.sub')
+      push(context.bytecode.octets, 125)
+    case times
+      push(context.wat-lines, '    i64.mul')
+      push(context.bytecode.octets, 126)
+    case divide
+      push(context.wat-lines, '    i64.div_s')
+      push(context.bytecode.octets, 127)
+    case remainder
+      push(context.wat-lines, '    i64.rem_s')
+      push(context.bytecode.octets, 129)
+    case equal
+      push(context.wat-lines, '    i64.eq')
+      push(context.bytecode.octets, 81)
+    case unequal
+      push(context.wat-lines, '    i64.ne')
+      push(context.bytecode.octets, 82)
+    case below
+      push(context.wat-lines, '    i64.lt_s')
+      push(context.bytecode.octets, 83)
+    case above
+      push(context.wat-lines, '    i64.gt_s')
+      push(context.bytecode.octets, 85)
+    case at-most
+      push(context.wat-lines, '    i64.le_s')
+      push(context.bytecode.octets, 87)
+    case at-least
+      push(context.wat-lines, '    i64.ge_s')
+      push(context.bytecode.octets, 89)
+    case both
+      push(context.wat-lines, '    i64.and')
+      push(context.bytecode.octets, 131)
+    case either
+      push(context.wat-lines, '    i64.or')
+      push(context.bytecode.octets, 132)
+
+task lookup-field-expression
+  take fields, like list, like field-value
+  take positional, like list, like expression
+  take field-name, like text
+  take position, like number
+
+  like maybe, like expression
+
+  mark private
+
+  walk fields
+    take field
+    fork test, is-equal(field.name, field-name)
+      hold
+        back make some, field.value
+  fork test, is-below(position, positional.length)
+    hold
+      save item, get(positional, position)
+      back make some, item
+  back make none
+
+task emit-bump-allocate
+  take context, like wasm-function-context
+  take byte-count, like number
+
+  like wasm-local-slot
+
+  mark private
+
+  save context.module-state.uses-memory, true
+  save pointer-slot, allocate-scratch-local(context, 'record_ptr', make i32-type)
+  push(context.wat-lines, '    global.get $__heap')
+  push(context.bytecode.octets, 35)
+  push-unsigned-leb128(context.bytecode, 0)
+  emit-local-set(context, pointer-slot)
+  emit-local-get(context, pointer-slot)
+  emit-i32-const(context, byte-count)
+  push(context.wat-lines, '    i32.add')
+  push(context.bytecode.octets, 106)
+  push(context.wat-lines, '    global.set $__heap')
+  push(context.bytecode.octets, 36)
+  push-unsigned-leb128(context.bytecode, 0)
+  back pointer-slot
+
+task find-field-layout
+  take node, like expression
+  take field-name, like text
+  take context, like wasm-function-context
+
+  like maybe, like wasm-field-layout
+
+  mark private
+
+  sift expression-type(node)
+    case some
+      link target-type
+      sift target-type
+        case named
+          fork test, context.module-state.records.has(name)
+            hold
+              save layout, context.module-state.records.get(name)
+              walk layout.fields
+                take field
+                fork test, is-equal(field.name, field-name)
+                  hold
+                    back make some, field
+        miss save idle, 0
+    case none
+      save idle, 0
+  walk context.module-state.records.keys()
+    take record-name
+    save layout, context.module-state.records.get(record-name)
+    walk layout.fields
+      take field
+      fork test, is-equal(field.name, field-name)
+        hold
+          back make some, field
+  back make none
+
+# ---- Expression emission ----
+task emit-expression
+  take context, like wasm-function-context
+  take node, like expression
+
+  mark private
+
+  sift node
+    case integer
+      emit-i64-const(context, value)
+    case float
+      emit-f64-const(context, value)
+    case boolean
+      fork test, value
+        hold
+          emit-i32-const(context, 1)
+        miss
+          emit-i32-const(context, 0)
+    case unit
+      save idle, 0
+    case null
+      emit-i32-const(context, 0)
+    case variable
+      fork test, context.locals.has(name)
+        hold
+          emit-local-get(context, context.locals.get(name))
+        miss
+          record-wasm-gap(context.module-state, 'external variable "{name}"', make some, span)
+          emit-i64-const(context, 0)
+    case binary
+      save left-type, infer-expression-value-type(left, context)
+      emit-expression(context, left)
+      emit-expression(context, right)
+      emit-binary-opcode(context, op, left-type)
+    case unary
+      save operand-type, infer-expression-value-type(operand, context)
+      sift op
+        case negate
+          fork test, is-float-value-type(operand-type)
+            hold
+              emit-expression(context, operand)
+              push(context.wat-lines, '    f64.neg')
+              push(context.bytecode.octets, 154)
+            miss
+              emit-i64-const(context, 0)
+              emit-expression(context, operand)
+              push(context.wat-lines, '    i64.sub')
+              push(context.bytecode.octets, 125)
+        case not
+          emit-expression(context, operand)
+          push(context.wat-lines, '    i32.eqz')
+          push(context.bytecode.octets, 69)
+    case call
+      save call-span, span
+      save call-args, args
+      fork test, background
+        hold
+          record-wasm-gap(context.module-state, 'background call', make some, call-span)
+          emit-i64-const(context, 0)
+          back
+      sift callee
+        case variable
+          link callee-name
+          fork test, context.module-state.functions.has(callee-name)
+            hold
+              save signature, context.module-state.functions.get(callee-name)
+              walk call-args
+                take argument
+                emit-expression(context, argument)
+              push(context.wat-lines, '    call ${wasm-identifier(signature.name)}')
+              push(context.bytecode.octets, 16)
+              push-unsigned-leb128(context.bytecode, signature.index)
+            miss
+              record-wasm-gap(context.module-state, 'call "{callee-name}"', make some, call-span)
+              emit-i64-const(context, 0)
+        miss
+          record-wasm-gap(context.module-state, 'computed call', make some, call-span)
+          emit-i64-const(context, 0)
+    case conditional
+      save result-type, infer-expression-value-type(node, context)
+      emit-conditional-chain(context, branches, 0, otherwise, result-type)
+    case record
+      # Tagged ADT variant construction.
+      fork test, context.module-state.variants.has(name)
+        hold
+          save variant, context.module-state.variants.get(name)
+          save pointer-slot, emit-bump-allocate(context, variant.total-bytes)
+          emit-local-get(context, pointer-slot)
+          emit-i32-const(context, variant.tag)
+          save tag-type, make i32-type
+          emit-store(context, tag-type, 0)
+          save field-position, 0
+          walk variant.fields
+            take field-layout
+            emit-local-get(context, pointer-slot)
+            sift lookup-field-expression(fields, positional, field-layout.name, field-position)
+              case some
+                link field-expression
+                emit-expression(context, field-expression)
+              case none
+                emit-default-value(context, field-layout.value-type)
+            emit-store(context, field-layout.value-type, field-layout.offset)
+            save field-position, add(field-position, 1)
+          emit-local-get(context, pointer-slot)
+          back
+      # Flat record construction.
+      fork test, context.module-state.records.has(name)
+        hold
+          save layout, context.module-state.records.get(name)
+          save pointer-slot, emit-bump-allocate(context, layout.total-bytes)
+          save field-position, 0
+          walk layout.fields
+            take field-layout
+            emit-local-get(context, pointer-slot)
+            sift lookup-field-expression(fields, positional, field-layout.name, field-position)
+              case some
+                link field-expression
+                emit-expression(context, field-expression)
+              case none
+                emit-default-value(context, field-layout.value-type)
+            emit-store(context, field-layout.value-type, field-layout.offset)
+            save field-position, add(field-position, 1)
+          emit-local-get(context, pointer-slot)
+          back
+      record-wasm-gap(context.module-state, 'unknown record "{name}"', make some, span)
+      emit-i32-const(context, 0)
+    case member
+      sift index
+        case some
+          record-wasm-gap(context.module-state, 'dynamic member index', make some, span)
+          emit-i64-const(context, 0)
+          back
+        case none
+          save idle, 0
+      sift find-field-layout(target, name, context)
+        case some
+          link field-layout
+          save context.module-state.uses-memory, true
+          emit-expression(context, target)
+          emit-load(context, field-layout.value-type, field-layout.offset)
+        case none
+          record-wasm-gap(context.module-state, 'member "{name}"', make some, span)
+          emit-i64-const(context, 0)
+    case await
+      record-wasm-gap(context.module-state, 'await', make some, span)
+      emit-i64-const(context, 0)
+    case string
+      record-wasm-gap(context.module-state, 'string', make some, span)
+      emit-i64-const(context, 0)
+    case template
+      record-wasm-gap(context.module-state, 'template', make some, span)
+      emit-i64-const(context, 0)
+    case array
+      record-wasm-gap(context.module-state, 'array', make some, span)
+      emit-i64-const(context, 0)
+    case map
+      record-wasm-gap(context.module-state, 'map', make some, span)
+      emit-i64-const(context, 0)
+    case closure
+      record-wasm-gap(context.module-state, 'closure', make some, span)
+      emit-i64-const(context, 0)
+    case hole
+      record-wasm-gap(context.module-state, 'hole', make some, span)
+      emit-i64-const(context, 0)
+
+task emit-conditional-chain
+  take context, like wasm-function-context
+  take branches, like list, like value-branch
+  take index, like number
+  take otherwise, like maybe, like expression
+  take result-type, like wasm-value-type
+
+  mark private
+
+  fork test, is-minimum(index, branches.length)
+    hold
+      sift otherwise
+        case some
+          link fallback
+          emit-expression(context, fallback)
+        case none
+          emit-default-value(context, result-type)
+      back
+  save branch, get(branches, index)
+  emit-expression(context, branch.cond)
+  save result-annotation, value-type-name(result-type)
+
+  fork test, is-equal(result-annotation, '')
+    hold
+      push(context.wat-lines, '    if')
+    miss
+      push(context.wat-lines, '    if (result {result-annotation})')
+  push(context.bytecode.octets, 4)
+  push(context.bytecode.octets, value-type-opcode(result-type))
+  save context.block-depth, add(context.block-depth, 1)
+  emit-expression(context, branch.value)
+  push(context.wat-lines, '    else')
+  push(context.bytecode.octets, 5)
+  emit-conditional-chain(context, branches, add(index, 1), otherwise, result-type)
+  push(context.wat-lines, '    end')
+  push(context.bytecode.octets, 11)
+  save context.block-depth, subtract(context.block-depth, 1)
+
+# ---- Statement emission ----
+task lookup-loop-target
+  take context, like wasm-function-context
+  take label, like text
+
+  like maybe, like wasm-loop-target
+
+  mark private
+
+  save index, subtract(context.loops.length, 1)
+
+  walk test
+    hook test, is-minimum(index, 0)
+    hook hold
+      save entry, get(context.loops, index)
+      fork test, or(is-equal(label, ''), is-equal(entry.label, label))
+        hold
+          back make some, entry
+      save index, subtract(index, 1)
+  back make none
+
+task emit-if-chain
+  take context, like wasm-function-context
+  take branches, like list, like statement-branch
+  take index, like number
+  take otherwise, like maybe, like list, like statement
+
+  mark private
+
+  fork test, is-minimum(index, branches.length)
+    hold
+      sift otherwise
+        case some
+          link fallback-body
+          emit-statement-list(context, fallback-body)
+        case none
+          save idle, 0
+      back
+  save branch, get(branches, index)
+  emit-expression(context, branch.cond)
+  push(context.wat-lines, '    if')
+  push(context.bytecode.octets, 4)
+  push(context.bytecode.octets, 64)
+  save context.block-depth, add(context.block-depth, 1)
+  emit-statement-list(context, branch.body)
+  save has-more, is-below(add(index, 1), branches.length)
+  save has-else, false
+
+  sift otherwise
+    case some
+      save has-else, true
+    case none
+      save has-else, false
+  fork test, or(has-more, has-else)
+    hold
+      push(context.wat-lines, '    else')
+      push(context.bytecode.octets, 5)
+      emit-if-chain(context, branches, add(index, 1), otherwise)
+  push(context.wat-lines, '    end')
+  push(context.bytecode.octets, 11)
+  save context.block-depth, subtract(context.block-depth, 1)
+
+task emit-match-arms
+  take context, like wasm-function-context
+  take subject-slot, like wasm-local-slot
+  take tag-slot, like wasm-local-slot
+  take cases, like list, like match-case
+  take index, like number
+  take otherwise, like maybe, like list, like statement
+
+  mark private
+
+  fork test, is-minimum(index, cases.length)
+    hold
+      sift otherwise
+        case some
+          link fallback-body
+          emit-statement-list(context, fallback-body)
+        case none
+          save idle, 0
+      back
+  save arm, get(cases, index)
+  save expected-tag, index
+  save variant-fields, make list
+
+  fork test, context.module-state.variants.has(arm.label)
+    hold
+      save variant, context.module-state.variants.get(arm.label)
+      save expected-tag, variant.tag
+      save variant-fields, variant.fields
+  emit-local-get(context, tag-slot)
+  emit-i32-const(context, expected-tag)
+  push(context.wat-lines, '    i32.eq')
+  push(context.bytecode.octets, 70)
+  push(context.wat-lines, '    if')
+  push(context.bytecode.octets, 4)
+  push(context.bytecode.octets, 64)
+  save context.block-depth, add(context.block-depth, 1)
+
+  # Bind every variant payload field into its arm local.
+  save field-index, 0
+
+  walk variant-fields
+    take field-layout
+    save bind-name, field-layout.name
+    fork test, is-below(field-index, arm.binds.length)
+      hold
+        save bind-name, get(arm.binds, field-index)
+    save bound-slot, allocate-local(context, bind-name, field-layout.value-type)
+    emit-local-get(context, subject-slot)
+    emit-load(context, field-layout.value-type, field-layout.offset)
+    emit-local-set(context, bound-slot)
+    save field-index, add(field-index, 1)
+  emit-statement-list(context, arm.body)
+  save has-more, is-below(add(index, 1), cases.length)
+  save has-else, false
+
+  sift otherwise
+    case some
+      save has-else, true
+    case none
+      save has-else, false
+  fork test, or(has-more, has-else)
+    hold
+      push(context.wat-lines, '    else')
+      push(context.bytecode.octets, 5)
+      emit-match-arms(context, subject-slot, tag-slot, cases, add(index, 1), otherwise)
+  push(context.wat-lines, '    end')
+  push(context.bytecode.octets, 11)
+  save context.block-depth, subtract(context.block-depth, 1)
+
+task emit-statement
+  take context, like wasm-function-context
+  take current, like statement
+
+  mark private
+
+  sift current
+    case let
+      save inferred, infer-expression-value-type(init, context)
+      save local-type, inferred
+      sift type
+        case some
+          save local-type, lower-value-type(type, context.module-state)
+        case none
+          save local-type, inferred
+      save slot, allocate-local(context, name, local-type)
+      emit-expression(context, init)
+      emit-local-set(context, slot)
+    case assign
+      sift target
+        case variable
+          link target-name
+          fork test, context.locals.has(target-name)
+            hold
+              save slot, context.locals.get(target-name)
+              sift op
+                case set
+                  emit-expression(context, value)
+                case add
+                  emit-local-get(context, slot)
+                  emit-expression(context, value)
+                  save add-operator, make plus
+                  emit-binary-opcode(context, add-operator, slot.value-type)
+                case subtract
+                  emit-local-get(context, slot)
+                  emit-expression(context, value)
+                  save subtract-operator, make minus
+                  emit-binary-opcode(context, subtract-operator, slot.value-type)
+                case multiply
+                  emit-local-get(context, slot)
+                  emit-expression(context, value)
+                  save multiply-operator, make times
+                  emit-binary-opcode(context, multiply-operator, slot.value-type)
+                case divide
+                  emit-local-get(context, slot)
+                  emit-expression(context, value)
+                  save divide-operator, make divide
+                  emit-binary-opcode(context, divide-operator, slot.value-type)
+              emit-local-set(context, slot)
+            miss
+              record-wasm-gap(context.module-state, 'assign external "{target-name}"', make some, span)
+        miss
+          record-wasm-gap(context.module-state, 'assign non-variable target', make some, span)
+    case expression
+      save expression-result-type, infer-expression-value-type(expr, context)
+      emit-expression(context, expr)
+      fork test, not(is-void-value-type(expression-result-type))
+        hold
+          push(context.wat-lines, '    drop')
+          push(context.bytecode.octets, 26)
+    case if
+      emit-if-chain(context, branches, 0, otherwise)
+    case while
+      save break-depth, add(context.block-depth, 1)
+      save continue-depth, add(context.block-depth, 2)
+      push context.loops
+        make wasm-loop-target
+          bind label, label
+          bind break-depth, break-depth
+          bind continue-depth, continue-depth
+      push(context.wat-lines, '    block')
+      push(context.bytecode.octets, 2)
+      push(context.bytecode.octets, 64)
+      push(context.wat-lines, '    loop')
+      push(context.bytecode.octets, 3)
+      push(context.bytecode.octets, 64)
+      save context.block-depth, continue-depth
+      emit-expression(context, cond)
+      push(context.wat-lines, '    i32.eqz')
+      push(context.bytecode.octets, 69)
+      push(context.wat-lines, '    br_if 1')
+      push(context.bytecode.octets, 13)
+      push-unsigned-leb128(context.bytecode, 1)
+      emit-statement-list(context, body)
+      push(context.wat-lines, '    br 0')
+      push(context.bytecode.octets, 12)
+      push-unsigned-leb128(context.bytecode, 0)
+      push(context.wat-lines, '    end')
+      push(context.bytecode.octets, 11)
+      push(context.wat-lines, '    end')
+      push(context.bytecode.octets, 11)
+      save context.block-depth, subtract(context.block-depth, 2)
+      context.loops.pop()
+    case break
+      sift lookup-loop-target(context, label)
+        case some
+          link loop-target
+          save relative, subtract(context.block-depth, loop-target.break-depth)
+          push(context.wat-lines, '    br {relative}')
+          push(context.bytecode.octets, 12)
+          push-unsigned-leb128(context.bytecode, relative)
+        case none
+          record-wasm-gap(context.module-state, 'break outside loop', make some, span)
+    case continue
+      sift lookup-loop-target(context, label)
+        case some
+          link loop-target
+          save relative, subtract(context.block-depth, loop-target.continue-depth)
+          push(context.wat-lines, '    br {relative}')
+          push(context.bytecode.octets, 12)
+          push-unsigned-leb128(context.bytecode, relative)
+        case none
+          record-wasm-gap(context.module-state, 'continue outside loop', make some, span)
+    case match
+      save context.module-state.uses-memory, true
+      save subject-slot, allocate-scratch-local(context, 'match_subject', make i32-type)
+      save tag-slot, allocate-scratch-local(context, 'match_tag', make i32-type)
+      emit-expression(context, subject)
+      emit-local-set(context, subject-slot)
+      emit-local-get(context, subject-slot)
+      save tag-type, make i32-type
+      emit-load(context, tag-type, 0)
+      emit-local-set(context, tag-slot)
+      emit-match-arms(context, subject-slot, tag-slot, cases, 0, otherwise)
+    case return
+      sift value
+        case some
+          link returned
+          emit-expression(context, returned)
+        case none
+          fork test, not(is-void-value-type(context.result-type))
+            hold
+              emit-default-value(context, context.result-type)
+      push(context.wat-lines, '    return')
+      push(context.bytecode.octets, 15)
+    case hold
+      save idle, 0
+    miss
+      save at, statement-span(current)
+      record-wasm-gap(context.module-state, current.form, make some, at)
+
+task emit-statement-list
+  take context, like wasm-function-context
+  take statements, like list, like statement
+
+  mark private
+
+  walk statements
+    take current
+    emit-statement(context, current)
+
+# ---- Module compilation (shared by WAT and binary emitters) ----
+form compiled-wasm-function
+  link signature, like wasm-function-signature
+  link extra-locals, like list, like wasm-local-slot
+  link wat-lines, like list, like text
+  link bytecode, like list, like number
+
+form compiled-wasm-module
+  link state, like wasm-module-state
+  link functions, like list, like compiled-wasm-function
+
+task compile-wasm-module
+  take input, like list, like statement
+  take gaps, like list, like fragment-gap
+
+  like compiled-wasm-module
+
+  mark private
+
+  save program, monomorphize(input)
+  save state
+    make wasm-module-state
+      bind gaps, gaps
+      bind unsupported, make list
+      bind records, make hash
+      bind variants, make hash
+      bind functions, make hash
+      bind function-order, make list
+      bind uses-memory, false
+  register-record-layouts(program, state)
+  register-function-signatures(program, state)
+
+  save compiled-functions, make list
+
+  walk program
+    take current
+    sift current
+      case function
+        fork test, not(async)
+          hold
+            save signature, state.functions.get(name)
+            save locals, make hash
+            save local-index, 0
+            walk signature.parameter-names
+              take parameter-name
+              save parameter-type, get(signature.parameter-types, local-index)
+              save slot
+                make wasm-local-slot
+                  bind name, parameter-name
+                  bind index, local-index
+                  bind value-type, parameter-type
+              locals.set(parameter-name, slot)
+              save local-index, add(local-index, 1)
+            save context
+              make wasm-function-context
+                bind module-state, state
+                bind current-name, name
+                bind result-type, signature.result-type
+                bind locals, locals
+                bind extra-locals, make list
+                bind next-local-index, local-index
+                bind wat-lines, make list
+                bind bytecode, new-octet-buffer()
+                bind block-depth, 0
+                bind loops, make list
+                bind scratch-counter, 0
+            emit-statement-list(context, body)
+            # Ensure non-void functions end with a stack value even after branched returns.
+            fork test, not(is-void-value-type(signature.result-type))
+              hold
+                emit-default-value(context, signature.result-type)
+            push(context.bytecode.octets, 11)
+            push compiled-functions
+              make compiled-wasm-function
+                bind signature, signature
+                bind extra-locals, context.extra-locals
+                bind wat-lines, context.wat-lines
+                bind bytecode, context.bytecode.octets
+      case record-type
+        turn next
+      case mask
+        turn next
+      case instance
+        turn next
+      case view
+        turn next
+      miss
+        save at, statement-span(current)
+        record-wasm-gap(state, current.form, make some, at)
+  back
+    make compiled-wasm-module
+      bind state, state
+      bind functions, compiled-functions
+
+# Emit clean WebAssembly Text (WAT) for `input`.
+task emit-wasm-wat
+  take input, like list, like statement
+  take gaps, like list, like fragment-gap
+    fall make list
+
+  like text
+
+  save compiled, compile-wasm-module(input, gaps)
+  save banner, experimental-banner('wasm', ';;')
+  save header, ''
+
+  fork test, is-above(compiled.state.unsupported.length, 0)
+    hold
+      save listed, join(compiled.state.unsupported, ', ')
+      save header
+        ';; SEED-UNSUPPORTED on WebAssembly (outside the numeric/ADT fragment): {listed}\n'
+  save lines, make list
+  push(lines, '(module')
+  push(lines, '  (memory (export "memory") 1)')
+  push(lines, '  (global $__heap (mut i32) (i32.const 1024))')
+
+  walk compiled.functions
+    take item
+    save signature, item.signature
+    save header-parts, make list
+    push(header-parts, '  (func ${wasm-identifier(signature.name)}')
+    fork test, signature.exported
+      hold
+        push(header-parts, '(export "{wasm-identifier(signature.name)}")')
+    save parameter-index, 0
+    walk signature.parameter-names
+      take parameter-name
+      save parameter-type, get(signature.parameter-types, parameter-index)
+      push(header-parts, '(param ${wasm-identifier(parameter-name)} {value-type-name(parameter-type)})')
+      save parameter-index, add(parameter-index, 1)
+    fork test, not(is-void-value-type(signature.result-type))
+      hold
+        push(header-parts, '(result {value-type-name(signature.result-type)})')
+    push(lines, join(header-parts, ' '))
+    walk item.extra-locals
+      take local-slot
+      push(lines, '    (local ${wasm-identifier(local-slot.name)} {value-type-name(local-slot.value-type)})')
+    walk item.wat-lines
+      take instruction-line
+      push(lines, instruction-line)
+    push(lines, '  )')
+  push(lines, ')')
+  save body, join(lines, '\n')
+  back '{banner}{header}{body}\n'
+
+# Emit executable WebAssembly binary octets (`0x00 0x61 0x73 0x6d 0x01 0x00 0x00 0x00 ...`).
+task emit-wasm-octets
+  take input, like list, like statement
+  take gaps, like list, like fragment-gap
+    fall make list
+
+  like list, like number
+
+  save compiled, compile-wasm-module(input, gaps)
+  save output, new-octet-buffer()
+  # Magic `\0asm` and version 1.
+  write-octet(output, 0)
+  write-octet(output, 97)
+  write-octet(output, 115)
+  write-octet(output, 109)
+  write-octet(output, 1)
+  write-octet(output, 0)
+  write-octet(output, 0)
+  write-octet(output, 0)
+
+  # Section 1: Type section.
+  save type-section, new-octet-buffer()
+  push-unsigned-leb128(type-section, compiled.functions.length)
+
+  walk compiled.functions
+    take item
+    save signature, item.signature
+    write-octet(type-section, 96)
+    push-unsigned-leb128(type-section, signature.parameter-types.length)
+    walk signature.parameter-types
+      take parameter-type
+      write-octet(type-section, value-type-opcode(parameter-type))
+    fork test, is-void-value-type(signature.result-type)
+      hold
+        push-unsigned-leb128(type-section, 0)
+      miss
+        push-unsigned-leb128(type-section, 1)
+        write-octet(type-section, value-type-opcode(signature.result-type))
+  fork test, is-above(compiled.functions.length, 0)
+    hold
+      push-section(output, 1, type-section)
+
+  # Section 3: Function section.
+  save function-section, new-octet-buffer()
+  push-unsigned-leb128(function-section, compiled.functions.length)
+
+  walk compiled.functions
+    take item
+    push-unsigned-leb128(function-section, item.signature.type-index)
+  fork test, is-above(compiled.functions.length, 0)
+    hold
+      push-section(output, 3, function-section)
+
+  # Section 5: Memory section (1 page = 64 KiB linear memory).
+  save memory-section, new-octet-buffer()
+  push-unsigned-leb128(memory-section, 1)
+  write-octet(memory-section, 0)
+  push-unsigned-leb128(memory-section, 1)
+  push-section(output, 5, memory-section)
+
+  # Section 6: Global section (mutable i32 $__heap initialized to 1024).
+  save global-section, new-octet-buffer()
+  push-unsigned-leb128(global-section, 1)
+  write-octet(global-section, 127)
+  write-octet(global-section, 1)
+  write-octet(global-section, 65)
+  push-signed-leb128(global-section, 1024)
+  write-octet(global-section, 11)
+  push-section(output, 6, global-section)
+
+  # Section 7: Export section (`memory` plus every non-private function).
+  save export-count, 1
+
+  walk compiled.functions
+    take item
+    fork test, item.signature.exported
+      hold
+        save export-count, add(export-count, 1)
+  save export-section, new-octet-buffer()
+  push-unsigned-leb128(export-section, export-count)
+  push-utf8-name(export-section, 'memory')
+  write-octet(export-section, 2)
+  push-unsigned-leb128(export-section, 0)
+
+  walk compiled.functions
+    take item
+    fork test, item.signature.exported
+      hold
+        push-utf8-name(export-section, wasm-identifier(item.signature.name))
+        write-octet(export-section, 0)
+        push-unsigned-leb128(export-section, item.signature.index)
+  push-section(output, 7, export-section)
+
+  # Section 10: Code section.
+  save code-section, new-octet-buffer()
+  push-unsigned-leb128(code-section, compiled.functions.length)
+
+  walk compiled.functions
+    take item
+    save body-bytes, new-octet-buffer()
+    push-unsigned-leb128(body-bytes, item.extra-locals.length)
+    walk item.extra-locals
+      take local-slot
+      push-unsigned-leb128(body-bytes, 1)
+      write-octet(body-bytes, value-type-opcode(local-slot.value-type))
+    walk item.bytecode
+      take octet
+      write-octet(body-bytes, octet)
+    push-unsigned-leb128(code-section, body-bytes.octets.length)
+    walk body-bytes.octets
+      take octet
+      write-octet(code-section, octet)
+  fork test, is-above(compiled.functions.length, 0)
+    hold
+      push-section(output, 10, code-section)
+  back output.octets
+
+# Emit executable WebAssembly binary `bytes` directly loadable by `WebAssembly.instantiate`.
+task emit-wasm-binary
+  take input, like list, like statement
+  take gaps, like list, like fragment-gap
+    fall make list
+
+  like bytes
+
+  save octets, emit-wasm-octets(input, gaps)
+  back from-hex(octets-to-hex-text(octets))
