@@ -25,7 +25,7 @@ export type LintConfig = {
   severity?: Record<string, Severity | 'off'>
   // codes suppressed on a given zero-based line (from `# lint off Lxxx` comments)
   suppress?: Map<number, Set<string>>
-  // the file's role rule carries `mark lean` (projectLeanOf in call/code/role-of.ts)
+  // concise syntax flag (default `true`; `mark base` on the file's role rule sets `false`, projectLeanOf in call/code/role-of.ts)
   lean?: boolean
 }
 

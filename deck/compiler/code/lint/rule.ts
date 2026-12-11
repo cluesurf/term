@@ -62,7 +62,7 @@ export type LintContext = {
   program: Program
   // whole-program analyses, computed at most once per lint call. See LintMemo above.
   memo: LintMemo
-  // the file's role rule carries `mark lean`, so the lean spellings are the house ones
+  // concise syntax is active (default `true`, off under `mark base`), so concise spellings are the house ones
   lean: boolean
   slice(span: Span): string
   report(

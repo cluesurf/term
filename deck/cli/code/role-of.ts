@@ -57,8 +57,9 @@ export function projectRoleOf(root: string): RoleOf {
 }
 
 /**
- * Whether a file's role rule carries `mark concise` (or legacy `mark lean` / `mark trim`): the files it matches are
- * read with the concise syntax surface, where a bare head is a call and a property head is a named argument.
+ * Whether a file is read with the concise syntax surface (default `true`). Only a role rule carrying `mark base`
+ * opts out (`false`) to enforce verbose base syntax. Explicit `mark concise` / `mark lean` / `mark trim` remain
+ * accepted aliases unless `mark base` is present.
  *
  * A SECOND FUNCTION over the same cache rather than a widened `RoleOf`, because every existing caller wants
  * the name and only the mill wants the flag.
@@ -69,11 +70,11 @@ export function projectLeanOf(root: string): (file: string) => boolean {
   return file => {
     const marks = ruleOf(file)?.mark
 
-    return (
-      marks?.includes('concise') ||
-      marks?.includes('trim') ||
-      marks?.includes('lean')
-    ) ?? false
+    if (marks?.includes('base')) {
+      return false
+    }
+
+    return true
   }
 }
 

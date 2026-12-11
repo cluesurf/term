@@ -1,28 +1,22 @@
-# The locals a `fork case` arm brings into scope. A variant's fields are visible in
-# its arm by their own names. A
-# leading run of `link <name>` lines under the `case` says which, or renames them:
-# when every name is a field of the
-# variant, the arm selects those fields by name (in any order, the others stay out
-# of scope); otherwise the names
-# rename the fields in declaration order, so a nested match on the same enum can
-# bind both without a collision.
-# The checker types the locals and the emitters declare them, from this one answer.
-#
-# The first checker module in Term (self-hosting, phase 2, 2026-10-02). It replaced
-# check/arm.ts, which was deleted
-# in the same change: the checker and all four emitters import `armLocals` from the
-# module this emits.
+# The locals a `fork case` / `sift` arm brings into scope.
+# - No `link` lines: every declared field of the variant, by its own name.
+# - Single-field variants (`fields.length == 1`): `link <local>` is unambiguous shorthand
+#   for binding that sole field to `<local>`, and `link <field>, name <local>` also binds
+#   it when `<field>` matches the declared field name.
+# - Multi-field variants (`fields.length > 1`): strictly by declared field name! Every
+#   `link` must match a declared field (`link <field>`) or explicitly rename one
+#   (`link <field>, name <local>`). Unknown field names NEVER fall back to positional
+#   destructuring (the checker emits hard error `unknown-arm-field`).
+# The checker types the locals and all four emitters declare them from this one answer.
 load @term/base/list
   find list
+  find get
 
 form arm-local
   link field, like text
   link local, like text
 
-# whether a name is one of the fields. It read the text task `contains` over the
-# list, which TypeScript's `includes`
-# answered for an array too, and which was ambiguous wherever both of the stdlib's
-# text modules were in scope
+# whether a name is one of the fields
 task has-field
   take fields, like list, like text
   take name, like text
@@ -38,11 +32,34 @@ task has-field
         back true
   back false
 
-task arm-locals
+# resolve the declared field name for bind index `index`: uses `bind-fields` when
+# provided and non-empty, otherwise falls back to the local name itself
+task declared-field-at
+  take binds, like list, like text
+  take bind-fields, like list, like text
+  take index, like number
+
+  like text
+
+  mark private
+
+  fork test, is-below(index, bind-fields.length)
+    hold
+      save given, get(bind-fields, index)
+      fork test, is-unequal(given, '')
+        hold
+          back given
+  back get(binds, index)
+
+# the locals an arm brings into scope, carrying explicit `link <field>, name <local>`
+# mappings in `bind-fields` parallel to `binds`
+task arm-locals-mapped
   # the variant's field names, in declaration order
   take fields, like list, like text
-  # the arm's `link` names, in source order, empty when it wrote none
+  # the arm's local variable names, in source order, empty when it wrote none
   take binds, like list, like text
+  # the declared field names parallel to `binds`, empty when no explicit aliases
+  take bind-fields, like list, like text
 
   like list, like arm-local
 
@@ -58,33 +75,67 @@ task arm-locals
             bind field, read field
             bind local, read field
       back out
-  # every name a field: those fields, selected by name, in the order written
-  save every, true
-  walk binds
-    take name
-    fork test, not(has-field(fields, name))
-      hold
-        save every, false
-  fork test, every
+  # single-field variant shorthand: one `link <local>` unambiguously binds the sole
+  # field unless an explicit `link <wrong-field>, name <local>` named another field
+  fork test, and(is-equal(fields.length, 1), is-equal(binds.length, 1))
     hold
-      walk binds
-        take name
+      save sole-field, get(fields, 0)
+      save local-name, get(binds, 0)
+      save field-name, declared-field-at(binds, bind-fields, 0)
+      save explicit-alias, is-unequal(field-name, local-name)
+      fork test, or(not(explicit-alias), is-equal(field-name, sole-field))
+        hold
+          out.push
+            make arm-local
+              bind field, read sole-field
+              bind local, read local-name
+      back out
+  # multi-field and zero-field variants (and >1 links on a 1-field variant):
+  # strictly match declared field names, NEVER silent positional fallback.
+  # When an arm writes explicit `link <field>, name <local>` renames (e.g.
+  # `link name, name record-name` to avoid shadowing an outer variable), every
+  # remaining unmentioned declared field stays bound by its own name unless
+  # shadowed by one of the chosen local names; pure selection (`link a`, `link b`
+  # with no `name` alias) selects only the listed fields.
+  save index, 0
+  save has-alias, false
+  save bound-fields, make list
+  save bound-locals, make list
+
+  walk binds
+    take local-name
+    save field-name, declared-field-at(binds, bind-fields, index)
+    fork test, is-unequal(field-name, local-name)
+      hold
+        save has-alias, true
+    fork test, has-field(fields, field-name)
+      hold
         out.push
           make arm-local
-            bind field, read name
-            bind local, read name
-      back out
-  # otherwise the names rename the fields in declaration order, and a field past the
-  # last name keeps its own
-  walk fields
-    take field
-    take at
-    save local, field
-    fork test, is-below(at, binds.length)
-      hold
-        save local, get(binds, at)
-    out.push
-      make arm-local
-        bind field, read field
-        bind local, read local
+            bind field, read field-name
+            bind local, read local-name
+        bound-fields.push(field-name)
+        bound-locals.push(local-name)
+    save index, add(index, 1)
+  fork test, has-alias
+    hold
+      walk fields
+        take field
+        fork test, and(not(has-field(bound-fields, field)), not(has-field(bound-locals, field)))
+          hold
+            out.push
+              make arm-local
+                bind field, read field
+                bind local, read field
   back out
+
+task arm-locals
+  # the variant's field names, in declaration order
+  take fields, like list, like text
+  # the arm's `link` names, in source order, empty when it wrote none
+  take binds, like list, like text
+
+  like list, like arm-local
+
+  save empty-fields, make list
+  back arm-locals-mapped(fields, binds, empty-fields)

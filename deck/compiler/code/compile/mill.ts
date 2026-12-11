@@ -18,7 +18,7 @@ export function mill(
   tree: RootNode,
   file: string,
   role?: string,
-  // `mark lean` on the file's role rule: a bare head is a call and a property head is a named argument.
+  // Concise syntax is the default (`true`); `mark base` on the file's role rule sets `false`.
   // See note/project/term/mill/lean.md.
   lean?: boolean,
 ): MillResult {
@@ -29,7 +29,7 @@ export function mill(
       role === undefined
         ? { form: 'none' }
         : { form: 'some', value: role },
-      lean === true,
+      lean !== false,
     ),
   )
 }
