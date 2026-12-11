@@ -1,25 +1,27 @@
-// Longhand and lean compile to the same program, held over every .tree that exists (self-hosting-0013, H2 in
-// note/project/term/self-host/03-lean.md).
+// Longhand and concise compile to the same program, held over every code `.term` file that exists (self-hosting-0013,
+// H2 in note/project/term/self-host/03-lean.md).
 //
-// WHY A CORPUS. Lean was proven on one data DSL (the v4 grammar) and one stdlib file (`pnpm term:lean-port`). A
-// compiler port is the opposite shape: deep control flow, closures, method calls, mutation. Every lean defect so far
-// was found by a real file held against another implementation ("a worked example only carries the shapes its
-// author thought of", lean.md), so this takes every file somebody already wrote, converts it with
-// `task/term/lean-convert.ts`, and requires the two spellings to emit the same bytes.
+// WHY A CORPUS. Concise syntax is Term 3.5.0's default. Every defect so far was found by a real file held against
+// another implementation ("a worked example only carries the shapes its author thought of", lean.md), so this takes
+// every code-role file somebody already wrote, converts it with `task/term/lean-convert.ts`, and requires the original
+// and converted spellings to emit the exact same bytes under concise-default compilation (or from `mark base` baseline
+// with `--from-base`).
 //
 // WHAT IS COMPARED. The emitted TypeScript, and with `--rust` the emitted Rust too. Spans are not compared because
-// the lean file has fewer lines, so `program-json` would differ on every node; the emitted code carries no spans.
-// Only the ENTRY file is converted and compiled lean: its imports stay longhand, so a difference is about the entry.
+// the concise file has fewer lines, so `program-json` would differ on every node; the emitted code carries no spans.
+// Only the ENTRY file is converted: imported modules use each package's actual role lean setting (default `true`,
+// `false` only on `mark base`), so a difference is about the entry.
 //
 // WHAT A RESULT MEANS.
 //   equal      the two spellings emit the same bytes
-//   differ     both compile and the output differs: a lean defect, or a converter rule that is wrong
-//   lean-fail  the longhand compiles and the lean does not: the same, louder
-//   skip       the longhand itself does not compile here (not evidence about lean), or the file is `mark draft`
+//   differ     both compile and the output differs: a concise defect, or a converter rule that is wrong
+//   lean-fail  the original compiles and the converted does not: the same, louder
+//   skip       not a code-role file (`mill`, `host`, `data`, `mark draft`, `mark base`), or original does not compile
 //
 //   pnpm term:lean-equal                       every corpus, TypeScript only
 //   pnpm term:lean-equal --rust                 also the Rust
-//   pnpm term:lean-equal --only deck/cli       one corpus, or any path substring
+//   pnpm term:lean-equal --from-base            compare `lean=false` baseline against `lean=true` converted
+//   pnpm term:lean-equal --only deck/cli        one corpus, or any path substring
 //   pnpm term:lean-equal --show 5               print the first five differences in full
 //
 // Reports and writes nothing. Exits 1 on any differ or lean-fail.
@@ -28,13 +30,16 @@ import { existsSync, readFileSync, readdirSync, lstatSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { compileText, emitTypescript } from '@term/compiler/host/port/code/compile/program-entry'
 import { emitRust as emitRustPort } from '@term/compiler/host/port/code/compile/rust-program'
+import { isDataFile } from '@term/compiler/host/port/code/compile/host-data'
 import { makeProjectResolver } from '@term/cli/host/port/code/work/build/project-resolving'
-import { makeRoleReader } from '@term/cli/host/port/code/work/build/role-reading'
+import { leanOf as roleLeanOf, makeRoleReader, roleOf } from '@term/cli/host/port/code/work/build/role-reading'
 import { memoHands, projectRequest } from '@term/cli/host/port/code/work/build/project-compiling'
 import { freshParseMemo } from '@term/compiler/host/port/code/compile/loading-parses'
 import type { CompileCache } from '@term/compiler/host/port/code/compile/cache-store'
 import { projectCache } from '@term/cli/host/port/code/work/cache/compile-store'
 import { compileCacheClean, compileCacheState } from '@term/cli/host/port/code/work/cache/node-compile-cache'
+import { toLean } from './lean-convert'
+import { TERM_ROOT, parentPaths } from './root'
 
 const emitRust = (program: Parameters<typeof emitRustPort>[0]): string =>
   emitRustPort(program, [], false, reason => {
@@ -42,14 +47,15 @@ const emitRust = (program: Parameters<typeof emitRustPort>[0]): string =>
   })
 
 // ONE PARSE MEMO FOR THE WHOLE RUN. Every file compiles its import closure twice, and without a shared memo the
-// stdlib closure was re-parsed for every file: ten files a minute over the stdlib's 872. Keyed by text, so the lean
-// entry file and its longhand twin never share an entry.
+// stdlib closure was re-parsed for every file: ten files a minute over the stdlib's 872. Keyed by text, so the
+// converted entry file and its original twin never share an entry.
 const parsed = freshParseMemo(2048)
 
-// and the project's build cache, one per package, exactly what `term make` uses, so each imported module is milled
+// and the project's build cache, one per package, exactly what `term build` uses, so each imported module is milled
 // once rather than twice per file. Its keys carry the text and the lean flag (`#lean`, compile/compile.ts), so a
-// lean entry can never be served its longhand twin's answer.
+// concise entry can never be served a verbose twin's answer.
 const caches = new Map<string, { state: CompileCache; clean: (file: string) => boolean }>()
+const readers = new Map<string, ReturnType<typeof makeRoleReader>>()
 
 function cacheOf(root: string): { state: CompileCache; clean: (file: string) => boolean } {
   const known = caches.get(root)
@@ -64,14 +70,28 @@ function cacheOf(root: string): { state: CompileCache; clean: (file: string) => 
 
   return made
 }
-import { toLean } from './lean-convert'
-import { TERM_ROOT, parentPaths } from './root'
 
-// Names the compiler derives from a SOURCE POSITION, which a lean file moves by having fewer lines. They are
+function readerOf(root: string): ReturnType<typeof makeRoleReader> {
+  const known = readers.get(root)
+
+  if (known) {
+    return known
+  }
+
+  const made = makeRoleReader(root)
+  readers.set(root, made)
+
+  return made
+}
+
+// Names the compiler derives from a SOURCE POSITION, which a concise file moves by having fewer lines. They are
 // deterministic and carry no meaning, so they are compared with the position taken out: `walk-head-94-2` (a walk's
 // sequence held in a local, compile/mint-bridge.ts) emits as `walkHead942`.
 function positionless(text: string): string {
-  return text.replace(/\bwalkHead\d+\b/g, 'walkHead#').replace(/\bwalk_head_\d+_\d+\b/g, 'walk_head_#')
+  return text
+    .replace(/\bwalkHead\d+\b/g, 'walkHead#')
+    .replace(/\bwalk_head_\d+_\d+\b/g, 'walk_head_#')
+    .replace(/\.(term|tree):\d+/g, '.$1:#')
 }
 
 // run from the Term root, the way every other term task is
@@ -79,22 +99,45 @@ const TERM = TERM_ROOT
 const HOME = TERM_ROOT
 
 const CORPORA = [
-  join(TERM, 'deck/cli/code/work'),
-  ...parentPaths('deck/zone/code'),
+  join(TERM, 'deck/compiler/code'),
+  join(TERM, 'deck/cli/code'),
   join(TERM, 'deck/base/code'),
-  join(TERM, 'deck/interface/code'),
+  join(TERM, 'deck/data/code'),
   join(TERM, 'deck/application/code'),
-  join(TERM, 'deck/compiler/code/term'),
+  join(TERM, 'deck/interface/code'),
+  join(TERM, 'deck/native/code'),
+  join(TERM, 'deck/package/code'),
+  join(TERM, 'deck/platform/code'),
+  join(TERM, 'deck/language-server/code'),
+  join(TERM, 'deck/audit/code'),
+  join(TERM, 'deck/benchmark'),
+  join(TERM, 'deck/test/code'),
+  join(TERM, 'deck/grammar/code'),
+  join(TERM, 'task'),
+  ...parentPaths('deck/zone/code'),
 ]
 
 const argv = process.argv.slice(2)
 const rust = argv.includes('--rust')
+const fromBase = argv.includes('--from-base')
 const onlyAt = argv.indexOf('--only')
 const only = onlyAt >= 0 ? argv[onlyAt + 1] : undefined
 const showAt = argv.indexOf('--show')
 const show = showAt >= 0 ? Number(argv[showAt + 1]) : 3
 
 const SKIP = new Set(['node_modules', 'host', '.base', 'tmp', 'link', 'target', '.build', 'test'])
+const SKIP_FILES = new Set([
+  'draft.term',
+  'draft.tree',
+  'role.term',
+  'role.tree',
+  'deck.term',
+  'deck.tree',
+  'mine.term',
+  'mine.tree',
+  'mint.term',
+  'mint.tree',
+])
 
 function trees(dir: string, out: string[]): void {
   if (!existsSync(dir)) {
@@ -120,7 +163,7 @@ function trees(dir: string, out: string[]): void {
 
     if (stat.isDirectory()) {
       trees(full, out)
-    } else if ((name.endsWith('.term') || name.endsWith('.tree')) && name !== 'draft.term' && name !== 'draft.tree') {
+    } else if ((name.endsWith('.term') || name.endsWith('.tree')) && !SKIP_FILES.has(name)) {
       out.push(full)
     }
   }
@@ -141,18 +184,58 @@ function rootOf(file: string): string {
   return dirname(file)
 }
 
+function isNonCodeFile(file: string, text: string, root: string): boolean {
+  const head = text.slice(0, 2000)
+
+  if (/^(mark|note) draft\s*$/m.test(head)) {
+    return true
+  }
+
+  if (!fromBase && /^mark base\s*$/m.test(head)) {
+    return true
+  }
+
+  if (/^(mine|mint)\b/m.test(head)) {
+    return true
+  }
+
+  const reader = readerOf(root)
+
+  try {
+    const role = roleOf(reader, file)
+
+    if (role.form === 'some') {
+      if (role.value !== 'code') {
+        return true
+      }
+    } else if (isDataFile({ file, text })) {
+      return true
+    }
+
+    if (!fromBase && !roleLeanOf(reader, file)) {
+      return true
+    }
+  } catch {
+    return false
+  }
+
+  return false
+}
+
 type Emit = { ok: true; ts: string; rs?: string } | { ok: false; why: string }
 
 function emit(file: string, text: string, root: string, lean: boolean): Emit {
   const resolver = makeProjectResolver(root, 'node')
-  const leanOf = (unit: string) => lean && unit === file
-  // the role a file is read in, exactly as `term make` passes it: without it the CONTENT rule decides, and a file
-  // of `host` constants whose `text <...>` lean drops reads as a data file instead of the code its role says it is
-  const reader = makeRoleReader(root)
+  // the role a file is read in, exactly as `term build` passes it: without it the CONTENT rule decides, and a file
+  // of `host` constants whose `text '...'` concise drops reads as a data file instead of the code its role says it is
+  const reader = readerOf(root)
 
   try {
     const cache = cacheOf(root)
     const nodeRequest = projectRequest(file, text, resolver, reader)
+    // imported modules keep each package's actual role lean setting (default `true`, `false` only on `mark base`)
+    const baseLeanOf = nodeRequest.leanOf
+    const leanOf = (unit: string) => (unit === file ? lean : baseLeanOf(unit))
     const hands = memoHands(resolver, parsed)
     hands.clean = cache.clean
     nodeRequest.hands = { form: 'some', value: hands }
@@ -172,6 +255,10 @@ function emit(file: string, text: string, root: string, lean: boolean): Emit {
 
     const rustResolver = makeProjectResolver(root, 'rust')
     const rustRequest = projectRequest(file, text, rustResolver, reader)
+    const rustHands = memoHands(rustResolver, parsed)
+    rustHands.clean = cache.clean
+    rustRequest.hands = { form: 'some', value: rustHands }
+    rustRequest.cache = { form: 'some', value: cache.state }
     rustRequest.env = 'rust'
     rustRequest.leanOf = leanOf
     const native = compileText(rustRequest)
@@ -193,7 +280,7 @@ function firstDiff(a: string, b: string): string {
 
   for (let i = 0; i < Math.max(x.length, y.length); i++) {
     if (x[i] !== y[i]) {
-      return `line ${i + 1}\n      long: ${(x[i] ?? '<end>').slice(0, 150)}\n      lean: ${(y[i] ?? '<end>').slice(0, 150)}`
+      return `line ${i + 1}\n      orig: ${(x[i] ?? '<end>').slice(0, 150)}\n      lean: ${(y[i] ?? '<end>').slice(0, 150)}`
     }
   }
 
@@ -210,8 +297,11 @@ function main(): void {
   const chosen = only ? files.filter(file => file.includes(only)) : files
   const tally = { equal: 0, differ: 0, leanFail: 0, skip: 0, untouched: 0 }
   const bad: string[] = []
+  const baselineLean = !fromBase
 
-  console.log(`term lean-equal: ${chosen.length} files, TypeScript${rust ? ' and Rust' : ''}`)
+  console.log(
+    `term lean-equal: ${chosen.length} files, TypeScript${rust ? ' and Rust' : ''}${fromBase ? ' (from-base)' : ''}`,
+  )
 
   let at = 0
 
@@ -231,7 +321,9 @@ function main(): void {
       }
     }
 
-    if (/^(mark|note) draft\s*$/m.test(text.slice(0, 2000))) {
+    const root = rootOf(file)
+
+    if (isNonCodeFile(file, text, root)) {
       tally.skip++
       continue
     }
@@ -248,10 +340,9 @@ function main(): void {
       continue
     }
 
-    const root = rootOf(file)
-    const long = emit(file, text, root, false)
+    const baseline = emit(file, text, root, baselineLean)
 
-    if (!long.ok) {
+    if (!baseline.ok) {
       tally.skip++
       continue
     }
@@ -267,15 +358,15 @@ function main(): void {
       continue
     }
 
-    if (lean.ts !== long.ts) {
+    if (lean.ts !== baseline.ts) {
       tally.differ++
-      bad.push(`  DIFFER ts ${name}\n      ${firstDiff(long.ts, lean.ts)}`)
+      bad.push(`  DIFFER ts ${name}\n      ${firstDiff(baseline.ts, lean.ts)}`)
       continue
     }
 
-    if (rust && lean.rs !== long.rs) {
+    if (rust && lean.rs !== baseline.rs) {
       tally.differ++
-      bad.push(`  DIFFER rs ${name}\n      ${firstDiff(long.rs ?? '', lean.rs ?? '')}`)
+      bad.push(`  DIFFER rs ${name}\n      ${firstDiff(baseline.rs ?? '', lean.rs ?? '')}`)
       continue
     }
 
