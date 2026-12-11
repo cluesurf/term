@@ -76,6 +76,7 @@ load ../parser/diagnostic
   find diagnostic-input
   find diagnostic-name
   find span
+  find nearest
 
 load ../parser/member-path
   find is-mixed-member-path
@@ -127,6 +128,7 @@ load ./resolving
 
 load ./arm
   find arm-locals
+  find arm-locals-mapped
 
 load ./seam
   find type-test-of
@@ -5077,6 +5079,133 @@ task binds-of
     push(out, one)
   back out
 
+task bind-fields-of
+  take arm, like match-case
+
+  like list, like text
+
+  mark private
+
+  save out, make list
+
+  walk arm.bind-fields
+    take one
+    push(out, one)
+  back out
+
+task bind-spans-of
+  take arm, like match-case
+
+  like list, like span
+
+  mark private
+
+  save out, make list
+
+  walk arm.bind-spans
+    take one
+    push(out, one)
+  back out
+
+# emit `unknown-arm-field` for one invalid `link` inside a `sift` arm
+task report-unknown-arm-field
+  take st, like infer-state
+  take label, like text
+  take field-name, like text
+  take field-names, like list, like text
+  take where, like span
+
+  mark private
+
+  save hint
+    'To bind a declared field under a different local name, write `link <field>, name <local>`.'
+  fork test, is-equal(field-names.length, 0)
+    hold
+      say-hinted st
+        make(unknown-arm-field)
+        where
+        '"link {field-name}" under "case {label}" binds nothing: the variant declares no fields'
+        hint
+      back
+  save listed, field-names.join(', ')
+  save suggestion, nearest(field-name, field-names)
+
+  fork test, is-unequal(suggestion, '')
+    hold
+      say-hinted st
+        make(unknown-arm-field)
+        where
+        '"link {field-name}" under "case {label}" does not match any declared field ({listed}): did you mean `{suggestion}`?'
+        hint
+    miss
+      say-hinted st
+        make(unknown-arm-field)
+        where
+        '"link {field-name}" under "case {label}" does not match any declared field ({listed})'
+        hint
+
+# validate every `link` in a `sift` arm strictly against declared field names:
+# - single-field variants allow unambiguous `link <local>` shorthand (and `link <field>, name <local>`)
+# - multi-field and zero-field variants require every `link` to name a declared field (or `link <field>, name <local>`)
+task check-arm-link-fields
+  take st, like infer-state
+  take label, like text
+  take field-names, like list, like text
+  take branch, like match-case
+  take fallback-span, like span
+
+  mark private
+
+  save binds, binds-of(branch)
+
+  fork test, is-equal(binds.length, 0)
+    hold
+      back
+  save bind-fields, bind-fields-of(branch)
+  save bind-spans, bind-spans-of(branch)
+
+  # single-field variant with one `link`: allow bare `link <local>` shorthand,
+  # but still reject an explicit `link <wrong-field>, name <local>`
+  fork test, and(is-equal(field-names.length, 1), is-equal(binds.length, 1))
+    hold
+      save sole-field, get(field-names, 0)
+      save local-name, get(binds, 0)
+      save field-name, local-name
+      fork test, is-above(bind-fields.length, 0)
+        hold
+          save given-field, get(bind-fields, 0)
+          fork test, is-unequal(given-field, '')
+            hold
+              save field-name, given-field
+      save explicit-alias, is-unequal(field-name, local-name)
+      fork test, and(explicit-alias, is-unequal(field-name, sole-field))
+        hold
+          save link-span, fallback-span
+          fork test, is-above(bind-spans.length, 0)
+            hold
+              save link-span, get(bind-spans, 0)
+          report-unknown-arm-field(st, label, field-name, field-names, link-span)
+      back
+  save index, 0
+
+  walk binds
+    take local-name
+    save field-name, local-name
+    fork test, is-below(index, bind-fields.length)
+      hold
+        save given-field, get(bind-fields, index)
+        fork test, is-unequal(given-field, '')
+          hold
+            save field-name, given-field
+    save link-span, fallback-span
+    fork test, is-below(index, bind-spans.length)
+      hold
+        save link-span, get(bind-spans, index)
+    fork test, not(contains(field-names, field-name))
+      hold
+        report-unknown-arm-field(st, label, field-name, field-names, link-span)
+    save index, add(index, 1)
+
 # whether a name is one of the four primitive type tests an arm over an `unknown`
 # names by its label
 task primitive-arm
@@ -5492,7 +5621,8 @@ task check-exception-match
         walk fields.keys()
           take field-name
           push(field-names, field-name)
-        walk arm-locals(field-names, binds-of(branch))
+        check-arm-link-fields(st, branch.label, field-names, branch, match-span)
+        walk arm-locals-mapped(field-names, binds-of(branch), bind-fields-of(branch))
           take pair
           save no-generics, make hash
           save inner.{pair.local}
@@ -6194,39 +6324,9 @@ task checked-arms
           take field-name
           push(field-names, field-name)
         save binds, binds-of(branch)
-        save selecting, is-above(binds.length, 0)
-        walk binds
-          take one
-          fork test, not(contains(field-names, one))
-            hold
-              save selecting, false
-        # a `link` past the variant's last field binds nothing
-        fork test, and(not(selecting), is-above(binds.length, field-names.length))
-          hold
-            save extra, make list
-            save bind-at, 0
-            walk binds
-              take one
-              fork test, is-minimum(bind-at, field-names.length)
-                hold
-                  push(extra, one)
-              save bind-at, add(bind-at, 1)
-            save count, field-names.length
-            save plural, 's'
-            fork test, is-equal(count, 1)
-              hold
-                save plural, ''
-            save listed, ''
-            fork test, is-above(count, 0)
-              hold
-                save field-listed, field-names.join(', ')
-                save listed, ' ({field-listed})'
-            save extra-listed, extra.join('", "link "')
-            say st
-              make(type-mismatch)
-              at
-              '"link {extra-listed}" under "case {label}" binds nothing: the variant has {count} field{plural}{listed}, and a link either selects fields by name or renames them in order'
-        walk arm-locals(field-names, binds)
+        save bind-fields, bind-fields-of(branch)
+        check-arm-link-fields(st, label, field-names, branch, at)
+        walk arm-locals-mapped(field-names, binds, bind-fields)
           take pair
           save local, pair.local
           save field, pair.field
@@ -6244,13 +6344,13 @@ task checked-arms
                     make(type-mismatch)
                     at
                     '"case {label}" binds its field "{field}" as "{local}", so a `save {local}` in the arm writes the field, not the "{local}" outside it, and is lost when the arm ends'
-                    'rename the outer "{local}", or rename the field under `case {label}` with a `link` line'
+                    'rename the outer "{local}", or bind the field under a different local name with `link {field}, name <local>`'
                 miss
                   say-hinted st
                     make(arm-shadow)
                     at
                     '"case {label}" binds its field "{field}" as "{local}", which hides the "{local}" already in scope for the whole arm'
-                    'rename the fields under `case {label}` with `link` lines, which name them in the order the variant declares them, or rename the outer "{local}"'
+                    'bind the field under a different local name with `link {field}, name <local>`, or rename the outer "{local}"'
           save inner.{local}
             plain-scheme(st, seed-given-type(st, arm-fields.get(field), arg-map))
           # the name IS the field for the whole arm, so a path off it is the field's
