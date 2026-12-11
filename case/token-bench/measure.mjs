@@ -2,26 +2,42 @@ import { existsSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
-
-import {
-  encode as encodeO200k,
-  decode as decodeO200k,
-} from '/Users/lancepollard/base/crew/cluesurf/mesh/node_modules/gpt-tokenizer/esm/encoding/o200k_base.js'
-import {
-  encode as encodeCl100k,
-} from '/Users/lancepollard/base/crew/cluesurf/mesh/node_modules/gpt-tokenizer/esm/encoding/cl100k_base.js'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const TASKS_DIR = path.join(HERE, 'tasks')
 const WORKTREE_LINE_JS = path.resolve(HERE, '../../host/line.js')
-const FALLBACK_LINE_JS = '/Users/lancepollard/base/crew/cluesurf/deck/term/deck/term/host/line.js'
 const lineFlagIndex = process.argv.indexOf('--line')
 const LINE_JS =
   (lineFlagIndex >= 0 && process.argv[lineFlagIndex + 1]) ||
   process.env.TERM_LINE_JS ||
-  (existsSync(WORKTREE_LINE_JS) ? WORKTREE_LINE_JS : FALLBACK_LINE_JS)
+  WORKTREE_LINE_JS
 const SKIP_CHECK = process.argv.includes('--skip-check')
+
+async function loadTokenizer(encoding) {
+  try {
+    return await import(`gpt-tokenizer/encoding/${encoding}`)
+  } catch {
+    const candidates = [
+      process.env.GPT_TOKENIZER_DIR,
+      path.resolve(HERE, '../../node_modules/gpt-tokenizer'),
+      path.resolve(HERE, '../../../../../mesh/node_modules/gpt-tokenizer'),
+      path.resolve(HERE, '../../../../../../../mesh/node_modules/gpt-tokenizer'),
+    ].filter(Boolean)
+    for (const base of candidates) {
+      const target = path.join(base, 'esm', 'encoding', `${encoding}.js`)
+      if (existsSync(target)) {
+        return await import(pathToFileURL(target).href)
+      }
+    }
+    throw new Error(
+      `Could not resolve gpt-tokenizer/encoding/${encoding}. Install gpt-tokenizer or set GPT_TOKENIZER_DIR.`,
+    )
+  }
+}
+
+const { encode: encodeO200k, decode: decodeO200k } = await loadTokenizer('o200k_base')
+const { encode: encodeCl100k } = await loadTokenizer('cl100k_base')
 
 const CATEGORIES = [
   {
@@ -217,6 +233,7 @@ function classifyTermHotspots(source) {
 function checkTermFile(filePath) {
   const started = Date.now()
   const run = spawnSync('node', [LINE_JS, 'check', filePath], {
+    cwd: path.resolve(HERE, '../..'),
     encoding: 'utf8',
     maxBuffer: 4 * 1024 * 1024,
   })
@@ -393,7 +410,7 @@ async function main() {
       exactBpe: true,
     },
     compiler: {
-      binary: LINE_JS,
+      binary: 'host/line.js',
       skipped: SKIP_CHECK,
     },
     tasks: [],
