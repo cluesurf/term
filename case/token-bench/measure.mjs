@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -13,7 +14,13 @@ import {
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const TASKS_DIR = path.join(HERE, 'tasks')
-const LINE_JS = '/Users/lancepollard/base/crew/cluesurf/deck/term/deck/term/host/line.js'
+const WORKTREE_LINE_JS = path.resolve(HERE, '../../host/line.js')
+const FALLBACK_LINE_JS = '/Users/lancepollard/base/crew/cluesurf/deck/term/deck/term/host/line.js'
+const lineFlagIndex = process.argv.indexOf('--line')
+const LINE_JS =
+  (lineFlagIndex >= 0 && process.argv[lineFlagIndex + 1]) ||
+  process.env.TERM_LINE_JS ||
+  (existsSync(WORKTREE_LINE_JS) ? WORKTREE_LINE_JS : FALLBACK_LINE_JS)
 const SKIP_CHECK = process.argv.includes('--skip-check')
 
 const CATEGORIES = [
@@ -48,6 +55,7 @@ const VARIANTS = [
   { id: 'term-base', label: 'Term (base)', file: 'term-base.term', isTerm: true },
   { id: 'term-round1', label: 'Term (Round 1)', file: 'term-round1.term', isTerm: true },
   { id: 'term-concise', label: 'Term (Round 2)', file: 'term-concise.term', isTerm: true },
+  { id: 'term-round3', label: 'Term (Round 3)', file: 'term-round3.term', isTerm: true },
   { id: 'typescript', label: 'TypeScript', file: 'solution.ts', isTerm: false },
   { id: 'rust', label: 'Rust', file: 'solution.rs', isTerm: false },
   { id: 'python', label: 'Python', file: 'solution.py', isTerm: false },
