@@ -78,7 +78,44 @@ const LABELS = process.argv.includes('--labels')
 // a call's own modifiers: present under a call, never an argument (lean-0030)
 const MODIFIER = new Set(['wait', 'halt', 'like', 'link', 'hook'])
 
-type Ctx = 'value' | 'statement' | 'other'
+type Ctx = 'value' | 'call-arg' | 'statement' | 'other'
+
+function isValueCtx(ctx: Ctx): boolean {
+  return ctx === 'value' || ctx === 'call-arg'
+}
+
+const BLOCK_HEAD = new Set(['fork', 'sift', 'walk', 'task', 'hook', 'case', 'hold', 'miss', 'test'])
+
+// whether a call's arguments can safely flatten into parenthesized `f(a, b)` form
+function canParenCall(kids: readonly Node[]): boolean {
+  for (const kid of kids) {
+    const h = headOf(kid)
+    if (h !== undefined && (MODIFIER.has(h) || h === 'bind' || h === 'note' || BLOCK_HEAD.has(h))) {
+      return false
+    }
+    if (!canFlattenNode(kid)) {
+      return false
+    }
+  }
+  return true
+}
+
+function canFlattenNode(node: Node): boolean {
+  if (node.kind === 'text') {
+    return isPlainTextLiteral(node)
+  }
+  if (node.kind !== 'group') {
+    return true
+  }
+  if (hasComments(node)) {
+    return false
+  }
+  const h = headOf(node)
+  if (h !== undefined && (BLOCK_HEAD.has(h) || MODIFIER.has(h) || h === 'note')) {
+    return false
+  }
+  return node.nodes.every(canFlattenNode)
+}
 
 function commentsOf(node: Node | undefined): Comment[] {
   if (!node || !('comments' in node) || !node.comments) {
@@ -238,6 +275,17 @@ function withEmptyParens(name: NameNode): NameNode {
   return { ...name, parts }
 }
 
+// mark a name's final chunk with `paren` so `formatTree` prints `f(a, b)` and nested calls are never read as bare labels
+function withParen(name: NameNode): NameNode {
+  const parts = name.parts.map((part, index) =>
+    index === name.parts.length - 1 && part.kind === 'chunk'
+      ? ({ ...part, follows: 'paren' } as unknown as typeof part)
+      : part,
+  )
+
+  return { ...name, parts }
+}
+
 // the name node a word promotes to, as a group's head
 function promoted(node: Node): NameNode {
   return nameNode(node)!
@@ -282,20 +330,20 @@ class Converter {
     const bare = !hasComments(g)
 
     // text: `text '...'` -> `'...'` (never unwrap block/grammar-scoped or multiline text literals)
-    if (!this.keepText && ctx === 'value' && head === 'text' && g.nodes.length === 2 && isPlainTextLiteral(g.nodes[1]) && bare) {
+    if (!this.keepText && isValueCtx(ctx) && head === 'text' && g.nodes.length === 2 && isPlainTextLiteral(g.nodes[1]) && bare) {
       this.count.text++
       return g.nodes[1]!
     }
 
     // code: `code <lit>` -> `<lit>` (integer, decimal, radix, boolean)
-    if (!this.keepCode && ctx === 'value' && head === 'code' && g.nodes.length === 2 && isCodeLiteral(g.nodes[1]) && bare) {
+    if (!this.keepCode && isValueCtx(ctx) && head === 'code' && g.nodes.length === 2 && isCodeLiteral(g.nodes[1]) && bare) {
       this.count.code++
       return g.nodes[1]!
     }
 
     // read: `read x` or `read a.b` -> `x` or `a.b` (keeps `read` on dynamic `a.{k}`, optional `a.b?`, reserved roots)
     if (
-      ctx === 'value' &&
+      isValueCtx(ctx) &&
       head === 'read' &&
       g.nodes.length === 2 &&
       bare &&
@@ -323,7 +371,7 @@ class Converter {
 
     // call: 0-arg `call f` -> `f()` in value or statement position (skip modifiers, comments, optional, reserved)
     if (
-      (ctx === 'value' || ctx === 'statement') &&
+      (isValueCtx(ctx) || ctx === 'statement') &&
       head === 'call' &&
       g.nodes.length === 2 &&
       !isOptional(g.nodes[1]) &&
@@ -334,7 +382,34 @@ class Converter {
       return group(g, [withEmptyParens(promoted(g.nodes[1]!))])
     }
 
-    // call: `call f` with an argument -> `f ...`
+    // call: 2-node `call f(a, b)` or `call / f / a / b` -> `f(a, b)`
+    if (
+      head === 'call' &&
+      g.nodes.length === 2 &&
+      bare &&
+      g.nodes[1]?.kind === 'group' &&
+      g.nodes[1].nodes.length >= 2 &&
+      !isOptional(g.nodes[1]) &&
+      !hasComments(g.nodes[1]) &&
+      !isOptional(g.nodes[1].nodes[0]) &&
+      !hasComments(g.nodes[1].nodes[0]) &&
+      calleeOk(word(g.nodes[1].nodes[0]))
+    ) {
+      const inner = g.nodes[1]
+      const kids = inner.nodes.slice(1)
+      const args = kids.filter(kid => !MODIFIER.has(headOf(kid) ?? '') && headOf(kid) !== 'bind')
+      const noHookNote = !kids.some(kid => headOf(kid) === 'hook' || headOf(kid) === 'note')
+      const parenOk = canParenCall(kids)
+
+      if (args.length > 0 && noHookNote && (ctx !== 'call-arg' || parenOk)) {
+        this.count.call++
+        const callee = parenOk ? withParen(promoted(inner.nodes[0]!)) : promoted(inner.nodes[0]!)
+        g = group(inner, [callee, ...kids])
+        head = word(g.nodes[0])
+      }
+    }
+
+    // call: `call f, a, b` with an argument -> `f(a, b)` (or `f ...` when carrying `bind`/modifiers outside call-arg)
     if (
       head === 'call' &&
       g.nodes.length > 2 &&
@@ -345,13 +420,15 @@ class Converter {
       // a `bind` is not an argument here: the mill reads a bare head as a call only with at least one PLAIN
       // argument, so `call is-minimum / bind a, x / bind b, y` keeps its `call` (log.term lost both, and its
       // task its return value, when it was dropped)
-      const args = g.nodes
-        .slice(2)
-        .filter(kid => !MODIFIER.has(headOf(kid) ?? '') && headOf(kid) !== 'bind')
+      const kids = g.nodes.slice(2)
+      const args = kids.filter(kid => !MODIFIER.has(headOf(kid) ?? '') && headOf(kid) !== 'bind')
+      const noHookNote = !kids.some(kid => headOf(kid) === 'hook' || headOf(kid) === 'note')
+      const parenOk = canParenCall(kids)
 
-      if (args.length > 0 && !g.nodes.slice(2).some(kid => headOf(kid) === 'hook' || headOf(kid) === 'note')) {
+      if (args.length > 0 && noHookNote && (ctx !== 'call-arg' || parenOk)) {
         this.count.call++
-        g = group(g, [promoted(g.nodes[1]!), ...g.nodes.slice(2)])
+        const callee = parenOk ? withParen(promoted(g.nodes[1]!)) : promoted(g.nodes[1]!)
+        g = group(g, [callee, ...kids])
         head = word(g.nodes[0])
       }
     }
@@ -431,13 +508,14 @@ class Converter {
       case 'back':
       case 'send':
       case 'make':
-      case 'call':
         return 'value'
+      case 'call':
+        return 'call-arg'
       case 'form':
         return 'other'
     }
 
-    return RESERVED.has(head.split('.')[0]!) ? 'other' : 'value'
+    return RESERVED.has(head.split('.')[0]!) ? 'other' : 'call-arg'
   }
 
   // convert one arm of a `fork` or `sift` (`hook hold`/`hook miss`, bare `hold`/`miss`, `case`)
@@ -739,7 +817,7 @@ function collectTermFiles(dir: string, out: string[]): void {
 
     if (stat.isDirectory()) {
       collectTermFiles(full, out)
-    } else if ((name.endsWith('.term') || name.endsWith('.tree')) && !SKIP_FILES.has(name)) {
+    } else if (name.endsWith('.term') && !SKIP_FILES.has(name)) {
       out.push(full)
     }
   }
@@ -854,7 +932,7 @@ function main(): void {
   for (const file of files) {
     const text = readFileSync(file, 'utf8')
 
-    if (/^(mark|note) (draft|base)\s*$/m.test(text.slice(0, 2000))) {
+    if (/^(mark|note) (draft|base)\s*$/m.test(text.slice(0, 2000)) || /^(mine|mint)\b/m.test(text.slice(0, 2000))) {
       skipped++
       continue
     }
