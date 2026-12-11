@@ -1,0 +1,524 @@
+note 'Structured concurrency scopes, typed split channels, bounded backpressure channels, and parallel.term ownership handoff'
+
+load @term/base/list
+  find list
+
+load @term/base/clock
+  find sleep
+
+load @term/base/concurrency/scope
+  find task-group
+  find make-task-group
+  find with-scope
+  find group-spawn
+  find cancel-group
+  find group-cancelled
+  find group-closed
+  find group-count
+
+load @term/base/concurrency/channel
+  find split-channel
+  find make-bounded-channel
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find parse, name parse-tree
+
+load @term/compiler/parser/diagnostic
+  find diagnostic
+  find severity
+
+load @term/compiler/compile/templates
+  find expand-templates
+
+load @term/compiler/compile/minting
+  find mill, name mill-tree
+
+load @term/compiler/check/checker-switches
+  find checker-switches
+
+load @term/compiler/check/resolving
+  find resolve-program
+
+load @term/compiler/check/inferring-main
+  find infer-program
+
+load @term/compiler/check/parallel
+  find check-parallel-walks
+
+load @term/compiler/check/sole-spending
+  find check-sole-uses
+  find check-sole-generics
+
+form check-outcome
+  link ok, like boolean
+  link frontend-errors, like number
+  link diagnostics, like list, like diagnostic
+
+host concurrency-prelude
+  role code
+    form loan
+      head a
+      link value, like a
+
+    form permit
+      mark sole
+      link note, like text
+
+    form shared-box
+      head a
+      mark shared
+      link item, like a
+
+    form channel
+      head t
+      link marker, like number
+      task send
+        mark async
+        take self
+        take item, like t
+        like void
+        save ignored, 0
+      task receive
+        mark async
+        take self
+        like t
+        halt 'stub'
+
+    form sender
+      head t
+      link inner, like channel t
+      task send
+        mark async
+        take self
+        take item, like t
+        like void
+        call self.inner.send, read(item), wait true
+
+    form receiver
+      head t
+      link inner, like channel t
+      task receive
+        mark async
+        take self
+        like t
+        send back, call self.inner.receive, wait true
+
+    form task-group
+      mark shared
+      link closed, like boolean
+        fall false
+
+    task grant
+      take note, like text
+      like permit
+      send back
+        make permit
+          bind note, read note
+
+    task spend
+      take ticket, like permit
+      like text
+      send back, read ticket.note
+
+    task spawn
+      head r
+      take job
+        like task
+          mark async
+          like r
+      like number
+      send back, 0
+
+    task group-spawn
+      head r
+      take group, like task-group
+      take job
+        like task
+          mark async
+          like r
+      like number
+      send back, 0
+
+    task with-scope
+      mark async
+      head r
+      take body
+        like task
+          mark async
+          take group, like task-group
+          like r
+      like r
+      save group, make task-group
+      send back, call body, read(group), wait true
+
+task default-switches
+  like checker-switches
+
+  back
+    make checker-switches
+      bind await-outside, true
+      bind seam, false
+      bind strict, false
+      bind ambiguous, true
+      bind widths, false
+
+task check-concurrency-program
+  take source-body, like text
+
+  like check-outcome
+
+  save file-name, '/pkg/code/concurrency-ownership-probe.term'
+  save combined, '{concurrency-prelude}\n{source-body}'
+  save parsed
+    parse-tree
+      make token-source
+        bind file, file-name
+        bind text, combined
+  fork test, not(parsed.ok)
+    hold
+      back
+        make check-outcome
+          bind ok, false
+          bind frontend-errors, parsed.diagnostics.length
+          bind diagnostics, parsed.diagnostics
+  save no-templates, make hash
+  save no-enums, make hash
+  save no-problems, make list
+  save expanded, expand-templates(parsed.tree, no-templates, no-enums, no-problems)
+  save no-role, make none
+  save built, mill-tree(expanded, file-name, no-role, false)
+  fork test, not(built.ok)
+    hold
+      back
+        make check-outcome
+          bind ok, false
+          bind frontend-errors, built.diagnostics.length
+          bind diagnostics, built.diagnostics
+  save no-groups, make hash
+  save no-scope, make none
+  save no-only, make none
+  save resolved, resolve-program(built.program, file-name, no-groups, no-scope, no-only)
+  save no-profile, make none
+  save infer-groups, make hash
+  save checked
+    infer-program built.program
+      file-name
+      false
+      no-only
+      default-switches()
+      no-profile
+      infer-groups
+  save front-errors, 0
+  walk resolved
+    take item
+    fork test, is-unequal(item.severity, make severity.warning)
+      hold
+        save front-errors, add(front-errors, 1)
+  walk checked.diagnostics
+    take item
+    fork test, is-unequal(item.severity, make severity.warning)
+      hold
+        save front-errors, add(front-errors, 1)
+  fork test, is-above(front-errors, 0)
+    hold
+      back
+        make check-outcome
+          bind ok, false
+          bind frontend-errors, front-errors
+          bind diagnostics, checked.diagnostics
+  save collected, make list
+  walk check-parallel-walks(checked.program, file-name)
+    take parallel-diagnostic
+    push(collected, parallel-diagnostic)
+  walk check-sole-uses(checked.program, file-name)
+    take sole-diagnostic
+    push(collected, sole-diagnostic)
+  walk check-sole-generics(checked.program, file-name)
+    take generic-diagnostic
+    push(collected, generic-diagnostic)
+  back
+    make check-outcome
+      bind ok, is-equal(collected.length, 0)
+      bind frontend-errors, 0
+      bind diagnostics, collected
+
+task refused-as
+  take outcome, like check-outcome
+  take expected-code, like text
+
+  like boolean
+
+  fork test, outcome.ok
+    hold
+      back false
+  walk outcome.diagnostics
+    take item
+    fork test, is-equal(item.name, expected-code)
+      hold
+        back true
+  back false
+
+# ---- 1. Structured concurrency runtime tests (`with-scope` / `group-spawn`) ----
+
+test 'with-scope runs group-spawn children concurrently and settles all results'
+  save sum
+    call with-scope
+      task
+        mark async
+        take group, like task-group
+        like number
+
+        save first
+          call group-spawn
+            read group
+            task
+              mark async
+              like number
+              send back, 19
+        save second
+          call group-spawn
+            read group
+            task
+              mark async
+              like number
+              send back, 23
+        want hold, is-equal(group-count(group), 2)
+        save left, call first.wait, wait true
+        save right, call second.wait, wait true
+        send back, add(left, right)
+      wait true
+  want hold, is-equal(sum, 42)
+
+test 'with-scope cancels sibling tasks immediately when one child fails'
+  save caught-failure, false
+  fork
+    mark unsafe
+    call with-scope
+      task
+        mark async
+        take group, like task-group
+        like number
+
+        call group-spawn
+          read group
+          task
+            mark async
+            like number
+            call sleep, 200, wait true
+            send back, 1
+        call group-spawn
+          read group
+          task
+            mark async
+            like number
+            halt 'child-boom'
+        send back, 0
+      wait true
+  halt take
+    take problem
+    save caught-failure, true
+  want hold, caught-failure
+
+test 'spawning into a cancelled task-group fails with outage'
+  save group, make-task-group()
+  cancel-group(group)
+  want hold, group-cancelled(group)
+  want hold, group-closed(group)
+  save raised, false
+  fork
+    mark unsafe
+    call group-spawn
+      read group
+      task
+        mark async
+        like number
+        send back, 1
+  halt take
+    take problem
+    save raised, true
+  want hold, raised
+
+# ---- 2. Typed split channels and bounded backpressure channels ----
+
+test 'split-channel separates sender and receiver endpoints cleanly in FIFO order'
+  save pair, call split-channel
+  save send-end, read pair.sender
+  save receive-end, read pair.receiver
+
+  call send-end.send, 'alpha', wait true
+  call send-end.send, 'beta', wait true
+  save first, call receive-end.receive, wait true
+  save second, call receive-end.receive, wait true
+  call send-end.close, wait true
+  want hold, is-equal(first, 'alpha')
+  want hold, is-equal(second, 'beta')
+
+test 'make-bounded-channel transfers items across concurrent producer and consumer with capacity backpressure'
+  save queue, call make-bounded-channel, 2, wait true
+  save total
+    call with-scope
+      task
+        mark async
+        take group, like task-group
+        like number
+
+        call group-spawn
+          read group
+          task
+            mark async
+            like number
+            call queue.send, 10, wait true
+            call queue.send, 20, wait true
+            call queue.send, 30, wait true
+            send back, 3
+        save consumer
+          call group-spawn
+            read group
+            task
+              mark async
+              like number
+              save a, call queue.receive, wait true
+              save b, call queue.receive, wait true
+              save c, call queue.receive, wait true
+              send back, add(add(a, b), c)
+        send back, call consumer.wait, wait true
+      wait true
+  call queue.close, wait true
+  want hold, is-equal(total, 60)
+
+# ---- 3. parallel.term + sole-spending.term ownership handoff checks ----
+
+test 'mark sole values move cleanly through typed split channels and task scopes without aliasing'
+  host channel-handoff-ok
+    role code
+      task transfer-permits
+        mark async
+        take send-end, like sender, like permit
+        take receive-end, like receiver, like permit
+        like number
+        call with-scope
+          task
+            mark async
+            take group, like task-group
+            like number
+            save ticket, grant('handoff-1')
+            call group-spawn
+              read group
+              task
+                mark async
+                like number
+                call send-end.send, read(ticket), wait true
+                send back, 1
+            call group-spawn
+              read group
+              task
+                mark async
+                like text
+                save received, call receive-end.receive, wait true
+                send back, spend(received)
+            send back, 0
+          wait true
+        send back, 1
+
+  save ok-outcome, check-concurrency-program(channel-handoff-ok)
+  want hold, is-equal(ok-outcome.frontend-errors, 0)
+  want hold, ok-outcome.ok
+
+test 'group-spawn still refuses shared-box captures, scoped loan captures, and aliased mark sole captures'
+  host group-spawn-shared-refused
+    role code
+      task bad-shared-capture
+        mark async
+        take box, like shared-box, like number
+        like number
+        call with-scope
+          task
+            mark async
+            take group, like task-group
+            like number
+            call group-spawn
+              read group
+              task
+                mark async
+                like number
+                send back, read box.item
+            send back, 0
+          wait true
+        send back, 1
+
+  save shared-outcome, check-concurrency-program(group-spawn-shared-refused)
+  want hold, is-equal(shared-outcome.frontend-errors, 0)
+  want hold, refused-as(shared-outcome, 'parallel-crossing')
+
+  host group-spawn-loan-refused
+    role code
+      task bad-loan-capture
+        mark async
+        take borrowed, like loan, like permit
+        like number
+        call with-scope
+          task
+            mark async
+            take group, like task-group
+            like number
+            call group-spawn
+              read group
+              task
+                mark async
+                like text
+                send back, read borrowed.value.note
+            send back, 0
+          wait true
+        send back, 1
+
+  save loan-outcome, check-concurrency-program(group-spawn-loan-refused)
+  want hold, is-equal(loan-outcome.frontend-errors, 0)
+  want hold, refused-as(loan-outcome, 'parallel-crossing')
+
+  host group-spawn-sole-alias-refused
+    role code
+      task bad-sole-alias
+        mark async
+        like number
+        call with-scope
+          task
+            mark async
+            take group, like task-group
+            like number
+            save ticket, grant('aliased')
+            call group-spawn
+              read group
+              task
+                mark async
+                like text
+                send back, spend(ticket)
+            call group-spawn
+              read group
+              task
+                mark async
+                like text
+                send back, spend(ticket)
+            send back, 0
+          wait true
+        send back, 1
+
+  save alias-outcome, check-concurrency-program(group-spawn-sole-alias-refused)
+  want hold, is-equal(alias-outcome.frontend-errors, 0)
+  want hold, refused-as(alias-outcome, 'parallel-crossing')
+
+  host send-then-reuse-refused
+    role code
+      task bad-reuse-after-send
+        mark async
+        take send-end, like sender, like permit
+        like text
+        save ticket, grant('sent-once')
+        call send-end.send, read(ticket), wait true
+        send back, spend(ticket)
+
+  save reuse-outcome, check-concurrency-program(send-then-reuse-refused)
+  want hold, is-equal(reuse-outcome.frontend-errors, 0)
+  want hold, refused-as(reuse-outcome, 'sole-reused')

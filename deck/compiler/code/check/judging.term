@@ -196,6 +196,14 @@ form symbolic-level-solution
       like text
       like level
 
+# reducibility hint for height-ordered lazy delta reduction
+form definition-height
+  mark tag, name kind
+  case abbrev
+  case regular
+    link height, like number
+  case opaque
+
 form judge-state
   mark shared
   link meta-type
@@ -212,6 +220,20 @@ form judge-state
     like hash
       like text
       like kernel-value
+  link definition-heights
+    like hash
+      like text
+      like definition-height
+  link whnf-cache
+    like hash
+      like text
+      like kernel-value
+  link whnf-cache-count, like number
+  link negative-defeq-cache
+    like hash
+      like text
+      like boolean
+  link negative-defeq-count, like number
   link unfold-fuel, like number
   link truncation
     like hash
@@ -277,6 +299,21 @@ task default-eval-budget
 
   back 500000
 
+task conversion-cache-limit
+  like number
+
+  mark private
+
+  back 4096
+
+task clear-conversion-caches
+  take state, like judge-state
+
+  save state.whnf-cache, make hash
+  save state.whnf-cache-count, 0
+  save state.negative-defeq-cache, make hash
+  save state.negative-defeq-count, 0
+
 task new-state
   like judge-state
 
@@ -287,6 +324,11 @@ task new-state
       bind meta-trail, make list
       bind next-meta, 0
       bind definition, make hash
+      bind definition-heights, make hash
+      bind whnf-cache, make hash
+      bind whnf-cache-count, 0
+      bind negative-defeq-cache, make hash
+      bind negative-defeq-count, 0
       bind unfold-fuel, 0
       bind truncation, make hash
       bind circle, false
@@ -311,12 +353,376 @@ task new-state
       bind eval-budget, default-eval-budget()
       bind eval-depth, 0
 
+task larger-number
+  take left, like number
+  take right, like number
+
+  like number
+
+  mark private
+
+  fork test, is-above(left, right)
+    hold
+      back left
+  back right
+
+task is-opaque-definition
+  take state, like judge-state
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  fork test, not(state.definition-heights.has(name))
+    hold
+      back false
+  sift state.definition-heights.get(name)
+    case opaque
+      back true
+    miss back false
+
+task height-rank-of-name
+  take state, like judge-state
+  take name, like text
+
+  like number
+
+  mark private
+
+  fork test, state.definition-heights.has(name)
+    hold
+      sift state.definition-heights.get(name)
+        case regular
+          link height
+          back height
+        case abbrev
+          back 0
+        case opaque
+          back 0
+  fork test, state.definition.has(name)
+    hold
+      back 1
+  back 0
+
+task compute-term-height
+  take state, like judge-state
+  take term, like kernel-term
+  take depth, like number
+
+  like number
+
+  mark private
+
+  fork test, is-minimum(depth, 32)
+    hold
+      back 0
+  save next-depth, add(depth, 1)
+
+  sift term
+    case const
+      link name
+      back height-rank-of-name(state, name)
+    case app
+      link fun
+      link arg
+      back
+        larger-number
+          compute-term-height(state, fun, next-depth)
+          compute-term-height(state, arg, next-depth)
+    case lam
+      link body
+      back compute-term-height(state, body, next-depth)
+    case pi
+      link domain
+      link codomain
+      back
+        larger-number
+          compute-term-height(state, domain, next-depth)
+          compute-term-height(state, codomain, next-depth)
+    case sigma
+      link domain
+      link codomain
+      back
+        larger-number
+          compute-term-height(state, domain, next-depth)
+          compute-term-height(state, codomain, next-depth)
+    case pair
+      link first
+      link second
+      back
+        larger-number
+          compute-term-height(state, first, next-depth)
+          compute-term-height(state, second, next-depth)
+    case fst
+      link pair
+      back compute-term-height(state, pair, next-depth)
+    case snd
+      link pair
+      back compute-term-height(state, pair, next-depth)
+    case id
+      link type
+      link left
+      link right
+      back
+        larger-number
+          compute-term-height(state, type, next-depth)
+          larger-number(compute-term-height(state, left, next-depth), compute-term-height(state, right, next-depth))
+    case refl
+      link type
+      link value
+      back
+        larger-number
+          compute-term-height(state, type, next-depth)
+          compute-term-height(state, value, next-depth)
+    case j
+      link proof
+      link motive
+      link base
+      back
+        larger-number
+          compute-term-height(state, proof, next-depth)
+          larger-number(compute-term-height(state, motive, next-depth), compute-term-height(state, base, next-depth))
+    case self
+      link body
+      back compute-term-height(state, body, next-depth)
+    case ann
+      link term
+      link type
+      back
+        larger-number
+          compute-term-height(state, term, next-depth)
+          compute-term-height(state, type, next-depth)
+    miss back 0
+
+task compute-spine-height
+  take state, like judge-state
+  take spine, like list, like kernel-elim
+  take depth, like number
+
+  like number
+
+  mark private
+
+  save best, 0
+  save next-depth, add(depth, 1)
+
+  walk spine
+    take frame
+    sift frame
+      case app
+        link arg
+        save best, larger-number(best, compute-value-height(state, arg, next-depth))
+      case j
+        link motive
+        link base
+        save best, larger-number(best, compute-value-height(state, motive, next-depth))
+        save best, larger-number(best, compute-value-height(state, base, next-depth))
+      miss save best, best
+  back best
+
+task compute-environment-height
+  take state, like judge-state
+  take environment, like closure-environment
+  take depth, like number
+
+  like number
+
+  mark private
+
+  save best, 0
+  save cursor, environment
+  save steps, 0
+  save next-depth, add(depth, 1)
+
+  walk test
+    hook test, is-below(steps, 16)
+    hook hold
+      sift cursor
+        case environment-empty
+          back best
+        case environment-extend
+          link parent
+          link value
+          save best, larger-number(best, compute-value-height(state, value, next-depth))
+          save cursor, parent
+          save steps, add(steps, 1)
+  back best
+
+task compute-closure-height
+  take state, like judge-state
+  take closure, like kernel-closure
+  take depth, like number
+
+  like number
+
+  mark private
+
+  fork test, is-minimum(depth, 32)
+    hold
+      back 0
+  save next-depth, add(depth, 1)
+
+  sift closure
+    case term-closure
+      link environment
+      link body
+      back
+        larger-number
+          compute-term-height(state, body, next-depth)
+          compute-environment-height(state, environment, next-depth)
+    miss back 0
+
+task compute-value-height
+  take state, like judge-state
+  take value, like kernel-value
+  take depth, like number
+
+  like number
+
+  mark private
+
+  fork test, is-minimum(depth, 32)
+    hold
+      back 0
+  save next-depth, add(depth, 1)
+
+  sift value
+    case rigid
+      link name
+      link spine
+      back
+        larger-number
+          height-rank-of-name(state, name)
+          compute-spine-height(state, spine, next-depth)
+    case neutral
+      link spine
+      back compute-spine-height(state, spine, next-depth)
+    case flex
+      link spine
+      back compute-spine-height(state, spine, next-depth)
+    case lam
+      link body
+      back compute-closure-height(state, body, next-depth)
+    case pi
+      link domain
+      link codomain
+      back
+        larger-number
+          compute-value-height(state, domain, next-depth)
+          compute-closure-height(state, codomain, next-depth)
+    case sigma
+      link domain
+      link codomain
+      back
+        larger-number
+          compute-value-height(state, domain, next-depth)
+          compute-closure-height(state, codomain, next-depth)
+    case pair
+      link first
+      link second
+      back
+        larger-number
+          compute-value-height(state, first, next-depth)
+          compute-value-height(state, second, next-depth)
+    case id
+      link type
+      link left
+      link right
+      back
+        larger-number
+          compute-value-height(state, type, next-depth)
+          larger-number(compute-value-height(state, left, next-depth), compute-value-height(state, right, next-depth))
+    case refl
+      link type
+      link value
+      back
+        larger-number
+          compute-value-height(state, type, next-depth)
+          compute-value-height(state, value, next-depth)
+    case self
+      link body
+      back compute-closure-height(state, body, next-depth)
+    case j-elim
+      link proof
+      link motive
+      link base
+      link spine
+      back
+        larger-number
+          larger-number(compute-value-height(state, proof, next-depth), compute-value-height(state, motive, next-depth))
+          larger-number(compute-value-height(state, base, next-depth), compute-spine-height(state, spine, next-depth))
+    miss back 0
+
+task abbrev-definition-height
+  like definition-height
+
+  back make definition-height.abbrev
+
+task regular-definition-height
+  take height, like number
+
+  like definition-height
+
+  back make definition-height.regular, bind height, height
+
+task opaque-definition-height
+  like definition-height
+
+  back make definition-height.opaque
+
+task definition-height-of
+  take state, like judge-state
+  take name, like text
+
+  like definition-height
+
+  fork test, state.definition-heights.has(name)
+    hold
+      back state.definition-heights.get(name)
+  fork test, state.definition.has(name)
+    hold
+      back make definition-height.regular, bind height, 1
+  back make definition-height.opaque
+
+task set-definition-height
+  take state, like judge-state
+  take name, like text
+  take height, like definition-height
+
+  state.definition-heights.set(name, height)
+  clear-conversion-caches(state)
+
 task define-constant
   take st, like judge-state
   take name, like text
   take val, like kernel-value
 
+  save computed-height, add(compute-value-height(st, val, 0), 1)
+  save entry-height, make definition-height.regular, bind height, computed-height
   st.definition.set(name, val)
+  st.definition-heights.set(name, entry-height)
+  clear-conversion-caches(st)
+
+task define-abbrev
+  take state, like judge-state
+  take name, like text
+  take value, like kernel-value
+
+  save entry-height, make definition-height.abbrev
+  state.definition.set(name, value)
+  state.definition-heights.set(name, entry-height)
+  clear-conversion-caches(state)
+
+task define-opaque
+  take state, like judge-state
+  take name, like text
+  take value, like kernel-value
+
+  save entry-height, make definition-height.opaque
+  state.definition.set(name, value)
+  state.definition-heights.set(name, entry-height)
+  clear-conversion-caches(state)
 
 # register a guarded corecursive definition: never unfolded blindly by `whnf`,
 # unfolded 1 step only when forced by an eliminator
@@ -327,6 +733,7 @@ task define-cofix
 
   st.definition.set(name, val)
   st.cofix.set(name, true)
+  clear-conversion-caches(st)
 
 task register-truncation
   take st, like judge-state
@@ -377,6 +784,7 @@ task register-struct-eta
         bind field-count, projections.length
         bind field-index, fi
     st.struct-projs.set(proj-name, pinfo)
+  clear-conversion-caches(st)
 
 task is-prop-const
   take st, like judge-state
@@ -404,6 +812,7 @@ task enable-circle
   take st, like judge-state
 
   save st.circle, true
+  clear-conversion-caches(st)
 
 task reset-level-constraints
   take st, like judge-state
@@ -450,6 +859,8 @@ task reset-definitions
   take st, like judge-state
 
   save st.definition, make hash
+  save st.definition-heights, make hash
+  clear-conversion-caches(st)
   save st.truncation, make hash
   save st.circle, false
   save st.prop-consts, make hash
@@ -480,6 +891,7 @@ task reset-metas
   save st.check-depth, 0
   save st.eval-steps, 0
   save st.eval-depth, 0
+  clear-conversion-caches(st)
 
 # A REFUSED CHECK LEAVES NO SOLUTION (term-self-host-001-0786). Every solution is
 # pushed on the trail, so a caller that
@@ -1943,9 +2355,17 @@ form kernel-term
   case self
     link body, like kernel-term
 
+# persistent parent-linked closure environment giving O(1) beta extension
+form closure-environment
+  case environment-empty
+  case environment-extend
+    link parent, like closure-environment
+    link value, like kernel-value
+    link depth, like number
+
 form kernel-closure
   case term-closure
-    link env, like list, like kernel-value
+    link environment, like closure-environment
     link body, like kernel-term
   # Id ((a:S) -> T a) f g at `a`: Id (T a) (f a) (g a)
   case id-pi
@@ -2294,8 +2714,89 @@ task v-lam
 
   back make kernel-value.lam, bind body, cl
 
+task empty-closure-environment
+  like closure-environment
+
+  mark private
+
+  back make closure-environment.environment-empty
+
+task closure-environment-depth
+  take environment, like closure-environment
+
+  like number
+
+  mark private
+
+  sift environment
+    case environment-empty
+      back 0
+    case environment-extend
+      link depth
+      back depth
+
+task extend-closure-environment
+  take environment, like closure-environment
+  take value, like kernel-value
+
+  like closure-environment
+
+  mark private
+
+  back
+    make closure-environment.environment-extend
+      bind parent, environment
+      bind value, value
+      bind depth, add(closure-environment-depth(environment), 1)
+
+task closure-environment-from-list
+  take values, like list, like kernel-value
+
+  like closure-environment
+
+  mark private
+
+  save result, empty-closure-environment()
+  save index, subtract(values.length, 1)
+
+  walk test
+    hook test, is-minimum(index, 0)
+    hook hold
+      save result, extend-closure-environment(result, get(values, index))
+      save index, subtract(index, 1)
+  back result
+
+task lookup-closure-environment
+  take environment, like closure-environment
+  take index, like number
+
+  like kernel-value
+
+  mark private
+
+  save cursor, environment
+  save remaining, index
+
+  walk test
+    hook test, is-minimum(remaining, 0)
+    hook hold
+      sift cursor
+        case environment-empty
+          save empty, make list
+          back value-at(empty, 0)
+        case environment-extend
+          link parent
+          link value
+          fork test, is-equal(remaining, 0)
+            hold
+              back value
+          save cursor, parent
+          save remaining, subtract(remaining, 1)
+  save fallback, make list
+  back value-at(fallback, 0)
+
 task term-closure
-  take env, like list, like kernel-value
+  take environment, like closure-environment
   take b, like kernel-term
 
   like kernel-closure
@@ -2304,7 +2805,7 @@ task term-closure
 
   back
     make kernel-closure.term-closure
-      bind env, env
+      bind environment, environment
       bind body, b
 
 # a spine with one more eliminator, a new list
@@ -2502,6 +3003,16 @@ task whnf
   like kernel-value
 
   save current, force(st, val)
+  save cache-key, exact-ground-value-key(current, 12)
+
+  sift cache-key
+    case some
+      link key
+      fork test, st.whnf-cache.has(key)
+        hold
+          back st.whnf-cache.get(key)
+    case none
+      save nothing, 0
   save fuel, whnf-fuel()
 
   walk test
@@ -2522,16 +3033,31 @@ task whnf
             case none
               save nothing, 0
           fork test
-            or(is-equal(st.definition.has(name), false), st.cofix.has(name))
+            or
+              or(is-equal(st.definition.has(name), false), st.cofix.has(name))
+              is-opaque-definition(st, name)
             hold
-              back current
+              halt
           fork test, is-maximum(fuel, 0)
             hold
               back current
           save fuel, subtract(fuel, 1)
           save current, force(st, unfold-rigid(st, name, rigid-spine(current)))
         case none
-          back current
+          halt
+  fork test, is-above(fuel, 0)
+    hold
+      sift cache-key
+        case some
+          link key
+          fork test, is-minimum(st.whnf-cache-count, conversion-cache-limit())
+            hold
+              save st.whnf-cache, make hash
+              save st.whnf-cache-count, 0
+          st.whnf-cache.set(key, current)
+          save st.whnf-cache-count, add(st.whnf-cache-count, 1)
+        case none
+          save nothing, 0
   back current
 
 # a fresh metavariable of the given type, as a term ready to splice into elaboration
@@ -3028,14 +3554,16 @@ bind value-at, take values, like list, like kernel-value
   case kotlin
     text '$values[$index.toInt()]'
 
-task evaluate
+task evaluate-in
   take st, like judge-state
-  take init-env, like list, like kernel-value
+  take init-environment, like closure-environment
   take init-trm, like kernel-term
 
   like kernel-value
 
-  save env, init-env
+  mark private
+
+  save environment, init-environment
   save trm, init-trm
   save depth, st.eval-depth
 
@@ -3054,7 +3582,7 @@ task evaluate
         case var
           link index
           save st.eval-depth, depth
-          back value-at(env, index)
+          back lookup-closure-environment(environment, index)
         case meta
           link id
           save sp, make list
@@ -3088,36 +3616,31 @@ task evaluate
           link mult
           link domain
           link codomain
-          save dom-val, evaluate(st, env, domain)
+          save dom-val, evaluate-in(st, environment, domain)
           save st.eval-depth, depth
           back
             make kernel-value.pi
               bind mult, mult
               bind domain, dom-val
-              bind codomain, term-closure(env, codomain)
+              bind codomain, term-closure(environment, codomain)
         case lam
           link body
           save st.eval-depth, depth
-          back v-lam(term-closure(env, body))
+          back v-lam(term-closure(environment, body))
         case app
           link fun
           link arg
-          save fn-val, force(st, evaluate(st, env, fun))
-          save arg-val, evaluate(st, env, arg)
+          save fn-val, force(st, evaluate-in(st, environment, fun))
+          save arg-val, evaluate-in(st, environment, arg)
           sift fn-val
             case lam
               link body
               sift body
                 case term-closure
-                  link cl-env
+                  link closure-env
                   link cl-body
                   tick-eval(st)
-                  save extended, make list
-                  push(extended, arg-val)
-                  walk cl-env
-                    take one
-                    push(extended, one)
-                  save env, extended
+                  save environment, extend-closure-environment(closure-env, arg-val)
                   save trm, cl-body
                   turn next
                 miss
@@ -3138,16 +3661,16 @@ task evaluate
           link right
           save out
             id-value st
-              evaluate(st, env, type)
-              evaluate(st, env, left)
-              evaluate(st, env, right)
+              evaluate-in(st, environment, type)
+              evaluate-in(st, environment, left)
+              evaluate-in(st, environment, right)
           save st.eval-depth, depth
           back out
         case refl
           link type
           link value
-          save ty-val, evaluate(st, env, type)
-          save val-val, evaluate(st, env, value)
+          save ty-val, evaluate-in(st, environment, type)
+          save val-val, evaluate-in(st, environment, value)
           save st.eval-depth, depth
           back
             make kernel-value.refl
@@ -3159,27 +3682,27 @@ task evaluate
           link base
           save out
             apply-j st
-              evaluate(st, env, proof)
-              evaluate(st, env, motive)
-              evaluate(st, env, base)
+              evaluate-in(st, environment, proof)
+              evaluate-in(st, environment, motive)
+              evaluate-in(st, environment, base)
           save st.eval-depth, depth
           back out
         case sigma
           link mult
           link domain
           link codomain
-          save dom-val, evaluate(st, env, domain)
+          save dom-val, evaluate-in(st, environment, domain)
           save st.eval-depth, depth
           back
             make kernel-value.sigma
               bind mult, mult
               bind domain, dom-val
-              bind codomain, term-closure(env, codomain)
+              bind codomain, term-closure(environment, codomain)
         case pair
           link first
           link second
-          save first-val, evaluate(st, env, first)
-          save second-val, evaluate(st, env, second)
+          save first-val, evaluate-in(st, environment, first)
+          save second-val, evaluate-in(st, environment, second)
           save st.eval-depth, depth
           back
             make kernel-value.pair
@@ -3187,20 +3710,29 @@ task evaluate
               bind second, second-val
         case fst
           link pair
-          save out, apply-fst(st, evaluate(st, env, pair))
+          save out, apply-fst(st, evaluate-in(st, environment, pair))
           save st.eval-depth, depth
           back out
         case snd
           link pair
-          save out, apply-snd(st, evaluate(st, env, pair))
+          save out, apply-snd(st, evaluate-in(st, environment, pair))
           save st.eval-depth, depth
           back out
         case self
           link body
           save st.eval-depth, depth
-          back make kernel-value.self, bind body, term-closure(env, body)
+          back make kernel-value.self, bind body, term-closure(environment, body)
   save st.eval-depth, depth
   back v-prop()
+
+task evaluate
+  take st, like judge-state
+  take init-env, like list, like kernel-value
+  take init-trm, like kernel-term
+
+  like kernel-value
+
+  back evaluate-in(st, closure-environment-from-list(init-env), init-trm)
 
 # infer the universe sort of a semantic type value when determinable from
 # universes and `st/globals` (returns `none` for unknown neutral variables)
@@ -3743,14 +4275,9 @@ task close-over
 
   sift cl
     case term-closure
-      link env
+      link environment
       link body
-      save extended, make list
-      push(extended, x)
-      walk env
-        take one
-        push(extended, one)
-      back evaluate(st, extended, body)
+      back evaluate-in(st, extend-closure-environment(environment, x), body)
     case id-pi
       link codomain
       link left
@@ -4870,7 +5397,9 @@ task is-defined-rigid
   sift val
     case rigid
       link name
-      back and(st.definition.has(name), not(st.cofix.has(name)))
+      back
+        and st.definition.has(name)
+          and(not(st.cofix.has(name)), not(is-opaque-definition(st, name)))
     miss back false
 
 task is-flex-or-lam
@@ -5130,48 +5659,349 @@ task max-unfold
   back 1024
 
 # ---- per-conversion path-compressing share-cell union-find ----
-# maps each kernel-value reference to a dense integer identity scoped strictly to
-# one conversion query (never mutating kernel values in place; falls through safely
-# on value-type backends)
+# maps each kernel-value reference (on JS/Kotlin) or collision-free exact structural
+# key (on Rust/Swift) to a dense integer identity scoped strictly to one conversion
+# query, never mutating kernel values in place
+bind uses-reference-identity, like boolean
+  case node
+    text 'true'
+  case browser
+    text 'true'
+  case rust
+    text 'false'
+  case swift
+    text 'false'
+  case kotlin
+    text 'true'
+
 bind new-identity-table, like unknown
   case node
     text '(new Map())'
   case browser
     text '(new Map())'
   case rust
-    text '(std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>)'
+    text '(std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::<String, i64>::new())) as std::rc::Rc<dyn std::any::Any>)'
   case swift
-    text '(() as Any)'
+    text '(SeedMap<String, Int>() as Any)'
   case kotlin
     text '(java.util.IdentityHashMap<Any, Long>() as Any)'
 
 bind lookup-reference-identity, take table, like unknown
   take value, like kernel-value
+  take key, like text
   like number
   case node
     text '(($table as Map<object, number>).get($value as object) ?? -1)'
   case browser
     text '(($table as Map<object, number>).get($value as object) ?? -1)'
   case rust
-    text '-1'
+    role rust
+      {
+        let _ = &$value;
+        if ($key).is_empty() {
+          -1_i64
+        } else {
+          ($table)
+            .downcast_ref::<std::cell::RefCell<std::collections::HashMap<String, i64>>>()
+            .and_then(|map| map.borrow().get(($key).as_str()).copied())
+            .unwrap_or(-1_i64)
+        }
+      }
   case swift
-    text '-1'
+    role swift
+      ({ (_: Any) -> Int in
+        if $key.isEmpty { return -1 }
+        return (($table as? SeedMap<String, Int>)?.data[$key]) ?? -1
+      }($value))
   case kotlin
     text '((($table as java.util.IdentityHashMap<Any, Long>)[$value as Any]) ?: -1L)'
 
 bind store-reference-identity, take table, like unknown
   take value, like kernel-value
+  take key, like text
   take identifier, like number
   case node
     text '(($table as Map<object, number>).set($value as object, $identifier))'
   case browser
     text '(($table as Map<object, number>).set($value as object, $identifier))'
   case rust
-    text '()'
+    role rust
+      {
+        let _ = &$value;
+        if !($key).is_empty() {
+          if let Some(map) = ($table).downcast_ref::<std::cell::RefCell<std::collections::HashMap<String, i64>>>() {
+            map.borrow_mut().insert(($key).clone(), $identifier);
+          }
+        }
+      }
   case swift
-    text '()'
+    role swift
+      ({ (_: Any) in
+        if !$key.isEmpty {
+          ($table as? SeedMap<String, Int>)?.setting($key, $identifier)
+        }
+      }($value))
   case kotlin
     text '(($table as java.util.IdentityHashMap<Any, Long>).put($value as Any, $identifier))'
+
+# collision-free bounded structural key for kernel values; when `allow-flex` is false,
+# rejects any term containing an unsolved metavariable or universe metavariable so the
+# result is safe as a ground WHNF / negative-DefEq cache key
+task exact-spine-key
+  take spine, like list, like kernel-elim
+  take remaining-depth, like number
+  take allow-flex, like boolean
+
+  like maybe, like text
+
+  mark private
+
+  fork test, is-above(spine.length, 16)
+    hold
+      back make none
+  save parts, make list
+
+  walk spine
+    take frame
+    sift frame
+      case app
+        link argument
+        sift exact-value-key-at(argument, remaining-depth, allow-flex)
+          case some
+            link encoded
+            push(parts, 'A({encoded.length}:{encoded})')
+          case none
+            back make none
+      case j
+        link motive
+        link base
+        sift exact-value-key-at(motive, remaining-depth, allow-flex)
+          case some
+            link encoded-motive
+            sift exact-value-key-at(base, remaining-depth, allow-flex)
+              case some
+                link encoded-base
+                push(parts, 'J({encoded-motive.length}:{encoded-motive},{encoded-base.length}:{encoded-base})')
+              case none
+                back make none
+          case none
+            back make none
+      case fst
+        push(parts, 'F')
+      case snd
+        push(parts, 'S')
+  back make some, bind value, join(parts, ';')
+
+task level-has-meta-variable
+  take given-level, like level
+
+  like boolean
+
+  mark private
+
+  walk given-level.vars.keys()
+    take name
+    fork test, starts-with(name, '?')
+      hold
+        back true
+  walk imaxes-of(given-level)
+    take entry
+    fork test
+      or level-has-meta-variable(entry.domain)
+        level-has-meta-variable(entry.codomain)
+      hold
+        back true
+  back false
+
+task exact-value-key-at
+  take value, like kernel-value
+  take remaining-depth, like number
+  take allow-flex, like boolean
+
+  like maybe, like text
+
+  mark private
+
+  fork test, is-maximum(remaining-depth, 0)
+    hold
+      back make none
+  save next-depth, subtract(remaining-depth, 1)
+
+  sift value
+    case prop
+      back make some, 'P'
+    case type
+      link level
+      fork test, and(not(allow-flex), level-has-meta-variable(level))
+        hold
+          back make none
+      save shown, show-level(level)
+      back make some, 'T({shown.length}:{shown})'
+    case sort
+      link level
+      fork test, and(not(allow-flex), level-has-meta-variable(level))
+        hold
+          back make none
+      save shown, show-level(level)
+      back make some, 'U({shown.length}:{shown})'
+    case neutral
+      link head
+      link spine
+      link proof
+      link proof-type
+      save proof-tag, '0'
+      fork test, proof
+        hold
+          save proof-tag, '1'
+      save proof-type-key, '-'
+      sift proof-type
+        case some
+          link held-type
+          sift exact-value-key-at(held-type, next-depth, allow-flex)
+            case some
+              link encoded-type
+              save proof-type-key, '{encoded-type.length}:{encoded-type}'
+            case none
+              back make none
+        case none
+          save proof-type-key, '-'
+      sift exact-spine-key(spine, next-depth, allow-flex)
+        case some
+          link encoded-spine
+          back make some, 'N({head},{proof-tag},{proof-type-key})[{encoded-spine}]'
+        case none
+          back make none
+    case rigid
+      link name
+      link spine
+      sift exact-spine-key(spine, next-depth, allow-flex)
+        case some
+          link encoded-spine
+          back make some, 'R({name.length}:{name})[{encoded-spine}]'
+        case none
+          back make none
+    case flex
+      link id
+      link spine
+      fork test, not(allow-flex)
+        hold
+          back make none
+      sift exact-spine-key(spine, next-depth, allow-flex)
+        case some
+          link encoded-spine
+          back make some, 'M({id})[{encoded-spine}]'
+        case none
+          back make none
+    case pair
+      link first
+      link second
+      sift exact-value-key-at(first, next-depth, allow-flex)
+        case some
+          link encoded-first
+          sift exact-value-key-at(second, next-depth, allow-flex)
+            case some
+              link encoded-second
+              back make some, 'K({encoded-first.length}:{encoded-first},{encoded-second.length}:{encoded-second})'
+            case none
+              back make none
+        case none
+          back make none
+    case id
+      link type
+      link left
+      link right
+      sift exact-value-key-at(type, next-depth, allow-flex)
+        case some
+          link encoded-type
+          sift exact-value-key-at(left, next-depth, allow-flex)
+            case some
+              link encoded-left
+              sift exact-value-key-at(right, next-depth, allow-flex)
+                case some
+                  link encoded-right
+                  back make some, 'I({encoded-type.length}:{encoded-type},{encoded-left.length}:{encoded-left},{encoded-right.length}:{encoded-right})'
+                case none
+                  back make none
+            case none
+              back make none
+        case none
+          back make none
+    case refl
+      link type
+      link inner-value
+      sift exact-value-key-at(type, next-depth, allow-flex)
+        case some
+          link encoded-type
+          sift exact-value-key-at(inner-value, next-depth, allow-flex)
+            case some
+              link encoded-value
+              back make some, 'E({encoded-type.length}:{encoded-type},{encoded-value.length}:{encoded-value})'
+            case none
+              back make none
+        case none
+          back make none
+    case j-elim
+      link proof
+      link motive
+      link base
+      link spine
+      sift exact-value-key-at(proof, next-depth, allow-flex)
+        case some
+          link encoded-proof
+          sift exact-value-key-at(motive, next-depth, allow-flex)
+            case some
+              link encoded-motive
+              sift exact-value-key-at(base, next-depth, allow-flex)
+                case some
+                  link encoded-base
+                  sift exact-spine-key(spine, next-depth, allow-flex)
+                    case some
+                      link encoded-spine
+                      back make some, 'JE({encoded-proof.length}:{encoded-proof},{encoded-motive.length}:{encoded-motive},{encoded-base.length}:{encoded-base})[{encoded-spine}]'
+                    case none
+                      back make none
+                case none
+                  back make none
+            case none
+              back make none
+        case none
+          back make none
+    miss back make none
+
+task exact-value-identity-key
+  take value, like kernel-value
+  take maximum-depth, like number
+
+  like maybe, like text
+
+  back exact-value-key-at(value, maximum-depth, true)
+
+task exact-ground-value-key
+  take value, like kernel-value
+  take maximum-depth, like number
+
+  like maybe, like text
+
+  mark private
+
+  back exact-value-key-at(value, maximum-depth, false)
+
+task identity-key-for-backend
+  take value, like kernel-value
+
+  like text
+
+  mark private
+
+  fork test, uses-reference-identity()
+    hold
+      back ''
+  sift exact-value-identity-key(value, 16)
+    case some
+      link encoded
+      back encoded
+    case none
+      back ''
 
 # per-conversion equivalence table keyed by (binder depth, object reference identity)
 # with path compression, union-by-rank, and exact LIFO speculative rollback
@@ -5304,7 +6134,8 @@ task lookup-scoped-slot
   fork test, is-equal(equivalence.depth-slots.has(depth), false)
     hold
       back -1
-  save identity, lookup-reference-identity(equivalence.identity-table, value)
+  save backend-key, identity-key-for-backend(value)
+  save identity, lookup-reference-identity(equivalence.identity-table, value, backend-key)
 
   fork test, is-below(identity, 0)
     hold
@@ -5325,13 +6156,14 @@ task ensure-scoped-slot
 
   mark private
 
-  save identity, lookup-reference-identity(equivalence.identity-table, value)
+  save backend-key, identity-key-for-backend(value)
+  save identity, lookup-reference-identity(equivalence.identity-table, value, backend-key)
 
   fork test, is-below(identity, 0)
     hold
       save assigned, equivalence.next-identity
-      store-reference-identity(equivalence.identity-table, value, assigned)
-      fork test, is-below(lookup-reference-identity(equivalence.identity-table, value), 0)
+      store-reference-identity(equivalence.identity-table, value, backend-key, assigned)
+      fork test, is-below(lookup-reference-identity(equivalence.identity-table, value, backend-key), 0)
         hold
           back -1
       save equivalence.next-identity, add(assigned, 1)
@@ -5442,46 +6274,50 @@ task convert-spine-step
   fork test, is-unequal(a.length, b.length)
     hold
       back false
-  walk a
-    take x
-    take i
-    save y, get(b, i)
-    sift x
-      case app
-        link arg
-        save left-arg, arg
-        sift y
-          case app
-            link arg
-            fork test, is-equal(convert-step(st, lv, left-arg, arg, equivalence), false)
-              hold
-                back false
-          miss back false
-      case j
-        link motive
-        link base
-        save left-motive, motive
-        save left-base, base
-        sift y
-          case j
-            link motive
-            link base
-            fork test
-              or is-equal(convert-step(st, lv, left-motive, motive, equivalence), false)
-                is-equal(convert-step(st, lv, left-base, base, equivalence), false)
-              hold
-                back false
-          miss back false
-      case fst
-        sift y
-          case fst
-            turn next
-          miss back false
-      case snd
-        sift y
-          case snd
-            turn next
-          miss back false
+  save index, subtract(a.length, 1)
+
+  walk test
+    hook test, is-minimum(index, 0)
+    hook hold
+      save x, get(a, index)
+      save y, get(b, index)
+      sift x
+        case app
+          link argument
+          save left-argument, argument
+          sift y
+            case app
+              link argument
+              fork test, is-equal(convert-step(st, lv, left-argument, argument, equivalence), false)
+                hold
+                  back false
+            miss back false
+        case j
+          link motive
+          link base
+          save left-motive, motive
+          save left-base, base
+          sift y
+            case j
+              link motive
+              link base
+              fork test
+                or is-equal(convert-step(st, lv, left-motive, motive, equivalence), false)
+                  is-equal(convert-step(st, lv, left-base, base, equivalence), false)
+                hold
+                  back false
+            miss back false
+        case fst
+          sift y
+            case fst
+              save matched-fst, true
+            miss back false
+        case snd
+          sift y
+            case snd
+              save matched-snd, true
+            miss back false
+      save index, subtract(index, 1)
   back true
 
 task convert-rigid-spine
@@ -5498,46 +6334,50 @@ task convert-rigid-spine
   fork test, is-unequal(left-spine.length, right-spine.length)
     hold
       back false
-  walk left-spine
-    take left-frame
-    take index
-    save right-frame, get(right-spine, index)
-    sift left-frame
-      case app
-        link arg
-        save left-argument, arg
-        sift right-frame
-          case app
-            link arg
-            fork test, is-equal(convert-rigid-step(st, depth, left-argument, arg, equivalence), false)
-              hold
-                back false
-          miss back false
-      case j
-        link motive
-        link base
-        save left-motive, motive
-        save left-base, base
-        sift right-frame
-          case j
-            link motive
-            link base
-            fork test
-              or is-equal(convert-rigid-step(st, depth, left-motive, motive, equivalence), false)
-                is-equal(convert-rigid-step(st, depth, left-base, base, equivalence), false)
-              hold
-                back false
-          miss back false
-      case fst
-        sift right-frame
-          case fst
-            turn next
-          miss back false
-      case snd
-        sift right-frame
-          case snd
-            turn next
-          miss back false
+  save index, subtract(left-spine.length, 1)
+
+  walk test
+    hook test, is-minimum(index, 0)
+    hook hold
+      save left-frame, get(left-spine, index)
+      save right-frame, get(right-spine, index)
+      sift left-frame
+        case app
+          link argument
+          save left-argument, argument
+          sift right-frame
+            case app
+              link argument
+              fork test, is-equal(convert-rigid-step(st, depth, left-argument, argument, equivalence), false)
+                hold
+                  back false
+            miss back false
+        case j
+          link motive
+          link base
+          save left-motive, motive
+          save left-base, base
+          sift right-frame
+            case j
+              link motive
+              link base
+              fork test
+                or is-equal(convert-rigid-step(st, depth, left-motive, motive, equivalence), false)
+                  is-equal(convert-rigid-step(st, depth, left-base, base, equivalence), false)
+                hold
+                  back false
+            miss back false
+        case fst
+          sift right-frame
+            case fst
+              save matched-fst, true
+            miss back false
+        case snd
+          sift right-frame
+            case snd
+              save matched-snd, true
+            miss back false
+      save index, subtract(index, 1)
   back true
 
 # two values' kinds, so `convert` can ask of a pair what the original asked with
@@ -5952,7 +6792,7 @@ task mark-if-expandable-rigid
   save name, rigid-name-of(value)
 
   fork test
-    or st.definition.has(name)
+    or and(st.definition.has(name), and(not(st.cofix.has(name)), not(is-opaque-definition(st, name))))
       or(is-reducible-rigid-head(st, name), st.struct-ctors.has(name))
     hold
       save equivalence.needs-full-pass, true
@@ -6269,7 +7109,12 @@ task convert-rigid-body
       fork test
         and(is-equal(left-name, right-name), is-equal(left-spine.length, right-spine.length))
         hold
-          back convert-rigid-spine(st, depth, left-spine, right-spine, equivalence)
+          sift is-def-eq-offset-rigid(st, depth, left, right, equivalence)
+            case some
+              link offset-matched
+              back offset-matched
+            case none
+              back convert-rigid-spine(st, depth, left-spine, right-spine, equivalence)
       back false
   back false
 
@@ -6439,6 +7284,438 @@ task can-eta-project
                 miss back false
           back false
     miss back false
+
+# ---- Nat / successor offset peeling and height-ordered lazy delta ----
+task is-successor-head
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or is-equal(name, 'succ')
+      or
+        or(is-equal(name, 'Nat.succ'), is-equal(name, 'nat__succ'))
+        or(is-equal(name, 'nat-succ'), is-equal(name, 'Succ'))
+
+task unwrap-successor-once
+  take state, like judge-state
+  take head-name, like text
+  take value, like kernel-value
+
+  like maybe, like kernel-value
+
+  mark private
+
+  save forced, force(state, value)
+
+  sift forced
+    case rigid
+      link name
+      link spine
+      fork test, and(is-equal(name, head-name), is-equal(spine.length, 1))
+        hold
+          sift get(spine, 0)
+            case app
+              link argument
+              back make some, bind value, force(state, argument)
+            miss back make none
+      back make none
+    miss back make none
+
+# flat O(k) peeling for `succ^k(a) =?= succ^k(b)` in Phase 1 rigid conversion
+task is-def-eq-offset-rigid
+  take state, like judge-state
+  take depth, like number
+  take left, like kernel-value
+  take right, like kernel-value
+  take equivalence, like conversion-equivalence
+
+  like maybe, like boolean
+
+  mark private
+
+  save head-name, rigid-name-of(left)
+
+  fork test, not(is-successor-head(head-name))
+    hold
+      back make none
+  save left-current, left
+  save right-current, right
+  save peeled, 0
+
+  walk test
+    hook test, true
+    hook hold
+      sift unwrap-successor-once(state, head-name, left-current)
+        case some
+          link next-left
+          sift unwrap-successor-once(state, head-name, right-current)
+            case some
+              link next-right
+              save left-current, next-left
+              save right-current, next-right
+              save peeled, add(peeled, 1)
+              tick-eval(state)
+            case none
+              halt
+        case none
+          halt
+  fork test, is-equal(peeled, 0)
+    hold
+      back make none
+  back make some, bind value, convert-rigid-step(state, depth, left-current, right-current, equivalence)
+
+# flat O(k) peeling for `succ^k(a) =?= succ^k(b)` before unfolding definitions
+task is-def-eq-offset
+  take state, like judge-state
+  take depth, like number
+  take left, like kernel-value
+  take right, like kernel-value
+  take equivalence, like conversion-equivalence
+
+  like maybe, like boolean
+
+  mark private
+
+  save head-name, rigid-name-of(left)
+
+  fork test, not(is-successor-head(head-name))
+    hold
+      back make none
+  save left-current, left
+  save right-current, right
+  save peeled, 0
+
+  walk test
+    hook test, true
+    hook hold
+      sift unwrap-successor-once(state, head-name, left-current)
+        case some
+          link next-left
+          sift unwrap-successor-once(state, head-name, right-current)
+            case some
+              link next-right
+              save left-current, next-left
+              save right-current, next-right
+              save peeled, add(peeled, 1)
+              tick-eval(state)
+            case none
+              halt
+        case none
+          halt
+  fork test, is-equal(peeled, 0)
+    hold
+      back make none
+  save meta-checkpoint, meta-mark(state)
+  save level-checkpoint, level-constraint-mark(state)
+  save equivalence-checkpoint-value, equivalence-checkpoint(equivalence)
+
+  fork test, convert-step(state, depth, left-current, right-current, equivalence)
+    hold
+      equivalence-commit(equivalence, equivalence-checkpoint-value)
+      back make some, true
+  meta-undo(state, meta-checkpoint)
+  level-constraint-undo(state, level-checkpoint)
+  equivalence-rollback(equivalence, equivalence-checkpoint-value)
+
+  fork test
+    and not(is-unfoldable-rigid(state, left))
+      and(not(state.struct-ctors.has(head-name)), not(state.truncation.has(head-name)))
+    hold
+      back make some, false
+  back make none
+
+# unfold priority for height-ordered lazy delta:
+#   2000000000 = kernel-native iota / projection / cast / array / quotient / circle redex
+#   1000000000 = abbrev definition
+#   height     = regular transparent definition (higher height unfolds first)
+#   -1         = non-unfoldable or opaque
+task unfold-priority-of
+  take state, like judge-state
+  take value, like kernel-value
+  take allow-struct-constructor, like boolean
+
+  like number
+
+  mark private
+
+  sift value
+    case rigid
+      link name
+      link spine
+      fork test, and(not(allow-struct-constructor), state.struct-ctors.has(name))
+        hold
+          back -1
+      sift reduce-rigid-value(state, name, spine)
+        case some
+          back 2000000000
+        case none
+          save not-reducible, true
+      fork test
+        and state.definition.has(name)
+          and(not(state.cofix.has(name)), not(is-opaque-definition(state, name)))
+        hold
+          sift definition-height-of(state, name)
+            case abbrev
+              back 1000000000
+            case regular
+              link height
+              back height
+            case opaque
+              back -1
+      back -1
+    miss back -1
+
+task unfold-one-step
+  take state, like judge-state
+  take value, like kernel-value
+
+  like maybe, like kernel-value
+
+  mark private
+
+  sift value
+    case rigid
+      link name
+      link spine
+      sift reduce-rigid-value(state, name, spine)
+        case some
+          link reduced
+          back make some, bind value, force(state, reduced)
+        case none
+          save not-reducible, true
+      fork test
+        and state.definition.has(name)
+          and(not(state.cofix.has(name)), not(is-opaque-definition(state, name)))
+        hold
+          back make some, bind value, force(state, unfold-rigid(state, name, spine))
+      back make none
+    miss back make none
+
+task did-unfold-make-progress
+  take before, like kernel-value
+  take after, like kernel-value
+
+  like boolean
+
+  mark private
+
+  fork test, same-ref(before, after)
+    hold
+      back false
+  fork test, same-bare-atom(kind-of(before), kind-of(after), before, after)
+    hold
+      back false
+  back true
+
+# height-ordered 1-step lazy delta loop: unfolds only the higher-height rigid head
+# one step at a time (or both in lockstep when rigid heads match), avoiding eager
+# deep WHNF when two layered definitions meet at a common intermediate layer
+task convert-lazy-delta-loop
+  take state, like judge-state
+  take depth, like number
+  take initial-left, like kernel-value
+  take initial-right, like kernel-value
+  take equivalence, like conversion-equivalence
+  take allow-struct-constructor, like boolean
+
+  like maybe, like boolean
+
+  mark private
+
+  save left-current, initial-left
+  save right-current, initial-right
+  save saved-fuel, state.unfold-fuel
+  save stepped-any, false
+
+  walk test
+    hook test, true
+    hook hold
+      save left-priority, unfold-priority-of(state, left-current, allow-struct-constructor)
+      save right-priority, unfold-priority-of(state, right-current, allow-struct-constructor)
+      fork test, and(is-below(left-priority, 0), is-below(right-priority, 0))
+        hold
+          fork test, stepped-any
+            hold
+              save answer, convert-step(state, depth, left-current, right-current, equivalence)
+              save state.unfold-fuel, saved-fuel
+              back make some, answer
+          save state.unfold-fuel, saved-fuel
+          back make none
+      fork test, is-minimum(state.unfold-fuel, max-unfold())
+        hold
+          save state.unfold-fuel, saved-fuel
+          back make some, false
+      save state.unfold-fuel, add(state.unfold-fuel, 1)
+      tick-eval(state)
+      save next-left, left-current
+      save next-right, right-current
+      save left-same-head
+        and is-minimum(left-priority, 0)
+          and is-minimum(right-priority, 0)
+            and is-equal(kind-of(left-current), 'rigid')
+              and(is-equal(kind-of(right-current), 'rigid'), is-equal(rigid-name-of(left-current), rigid-name-of(right-current)))
+      fork test, left-same-head
+        hold
+          sift unfold-one-step(state, left-current)
+            case some
+              link stepped-left
+              save next-left, stepped-left
+            case none
+              save state.unfold-fuel, saved-fuel
+              back make some, false
+          sift unfold-one-step(state, right-current)
+            case some
+              link stepped-right
+              save next-right, stepped-right
+            case none
+              save state.unfold-fuel, saved-fuel
+              back make some, false
+          fork test
+            and not(did-unfold-make-progress(left-current, next-left))
+              not(did-unfold-make-progress(right-current, next-right))
+            hold
+              save state.unfold-fuel, saved-fuel
+              back make some, false
+        miss
+          fork test, is-minimum(left-priority, right-priority)
+            hold
+              sift unfold-one-step(state, left-current)
+                case some
+                  link stepped-left
+                  fork test, not(did-unfold-make-progress(left-current, stepped-left))
+                    hold
+                      save state.unfold-fuel, saved-fuel
+                      back make some, false
+                  save next-left, stepped-left
+                case none
+                  save state.unfold-fuel, saved-fuel
+                  back make some, false
+            miss
+              sift unfold-one-step(state, right-current)
+                case some
+                  link stepped-right
+                  fork test, not(did-unfold-make-progress(right-current, stepped-right))
+                    hold
+                      save state.unfold-fuel, saved-fuel
+                      back make some, false
+                  save next-right, stepped-right
+                case none
+                  save state.unfold-fuel, saved-fuel
+                  back make some, false
+      save stepped-any, true
+      save left-current, next-left
+      save right-current, next-right
+      fork test, or(same-ref(left-current, right-current), are-equivalent-in(equivalence, depth, left-current, right-current))
+        hold
+          save state.unfold-fuel, saved-fuel
+          back make some, true
+      save left-kind, kind-of(left-current)
+      save right-kind, kind-of(right-current)
+      fork test, same-bare-atom(left-kind, right-kind, left-current, right-current)
+        hold
+          save state.unfold-fuel, saved-fuel
+          back make some, true
+      fork test
+        or
+          or(is-unequal(left-kind, 'rigid'), is-unequal(right-kind, 'rigid'))
+          or(is-proof-value(state, left-current), is-proof-value(state, right-current))
+        hold
+          # if one side hit a struct constructor while non-struct-ctor unfolding, let
+          # struct eta run first before unfolding further
+          fork test
+            and not(allow-struct-constructor)
+              or
+                and(is-equal(left-kind, 'rigid'), state.struct-ctors.has(rigid-name-of(left-current)))
+                and(is-equal(right-kind, 'rigid'), state.struct-ctors.has(rigid-name-of(right-current)))
+            hold
+              fork test, and(is-equal(left-kind, 'rigid'), state.struct-ctors.has(rigid-name-of(left-current)))
+                hold
+                  fork test
+                    or is-equal(right-kind, 'neutral')
+                      and(is-equal(right-kind, 'rigid'), not(state.struct-ctors.has(rigid-name-of(right-current))))
+                    hold
+                      fork test, struct-eta-match-step(state, depth, left-current, right-current, equivalence)
+                        hold
+                          save state.unfold-fuel, saved-fuel
+                          back make some, true
+              fork test, and(is-equal(right-kind, 'rigid'), state.struct-ctors.has(rigid-name-of(right-current)))
+                hold
+                  fork test
+                    or is-equal(left-kind, 'neutral')
+                      and(is-equal(left-kind, 'rigid'), not(state.struct-ctors.has(rigid-name-of(left-current))))
+                    hold
+                      fork test, struct-eta-match-step(state, depth, right-current, left-current, equivalence)
+                        hold
+                          save state.unfold-fuel, saved-fuel
+                          back make some, true
+          save answer, convert-step(state, depth, left-current, right-current, equivalence)
+          save state.unfold-fuel, saved-fuel
+          back make some, answer
+      # both sides are still rigid: check truncation, offset fast path, and structural
+      # head match before taking another delta step
+      save left-name, rigid-name-of(left-current)
+      save right-name, rigid-name-of(right-current)
+      save left-spine, spine-of(left-current)
+      save right-spine, spine-of(right-current)
+      fork test
+        and is-equal(left-name, right-name)
+          and(state.truncation.has(left-name), and(and(is-equal(state.truncation.get(left-name), left-spine.length), is-equal(left-spine.length, right-spine.length)), is-minimum(left-spine.length, 1)))
+        hold
+          save trunc-matched
+            convert-spine-step state
+              depth
+              slice-to(left-spine, subtract(left-spine.length, 1))
+              slice-to(right-spine, subtract(right-spine.length, 1))
+              equivalence
+          save state.unfold-fuel, saved-fuel
+          back make some, trunc-matched
+      fork test
+        and(is-equal(left-name, right-name), is-equal(left-spine.length, right-spine.length))
+        hold
+          sift is-def-eq-offset(state, depth, left-current, right-current, equivalence)
+            case some
+              link offset-matched
+              save state.unfold-fuel, saved-fuel
+              back make some, offset-matched
+            case none
+              save no-offset, true
+          save rigid-mark, meta-mark(state)
+          save level-checkpoint, level-constraint-mark(state)
+          save equivalence-checkpoint-value, equivalence-checkpoint(equivalence)
+          fork test, convert-spine-step(state, depth, left-spine, right-spine, equivalence)
+            hold
+              equivalence-commit(equivalence, equivalence-checkpoint-value)
+              save state.unfold-fuel, saved-fuel
+              back make some, true
+          meta-undo(state, rigid-mark)
+          level-constraint-undo(state, level-checkpoint)
+          equivalence-rollback(equivalence, equivalence-checkpoint-value)
+  save state.unfold-fuel, saved-fuel
+  back make none
+
+task negative-defeq-cache-key
+  take depth, like number
+  take left, like kernel-value
+  take right, like kernel-value
+
+  like maybe, like text
+
+  mark private
+
+  sift exact-ground-value-key(left, 10)
+    case some
+      link left-key
+      sift exact-ground-value-key(right, 10)
+        case some
+          link right-key
+          back make some, '{depth}|{left-key.length}:{left-key}|{right-key}'
+        case none
+          back make none
+    case none
+      back make none
 
 # Phase 2 full WHNF/unfolding conversion body backed by the per-conversion
 # path-compressing union-find equivalence table
@@ -6627,11 +7904,18 @@ task convert-body
               slice-to(a-spine, subtract(a-spine.length, 1))
               slice-to(b-spine, subtract(b-spine.length, 1))
               equivalence
-      # rigid constants: try structural spine match first (rolling back solved metas,
-      # universe constraints, and union-find merges on mismatch before unfolding)
+      # rigid constants: try Nat/succ offset fast path, then structural spine match
+      # (rolling back solved metas, universe constraints, and union-find merges on
+      # mismatch before unfolding)
       fork test
         and(is-equal(a-name, b-name), is-equal(a-spine.length, b-spine.length))
         hold
+          sift is-def-eq-offset(st, lv, a, b, equivalence)
+            case some
+              link offset-matched
+              back offset-matched
+            case none
+              save no-offset, true
           save rigid-mark, meta-mark(st)
           save level-checkpoint, level-constraint-mark(st)
           save equivalence-checkpoint-value, equivalence-checkpoint(equivalence)
@@ -6660,24 +7944,15 @@ task convert-body
       and(is-equal(ka, 'neutral'), and(not(is-unfoldable-rigid(st, b)), not(st.struct-ctors.has(rigid-name-of(b)))))
     hold
       back false
-  # unfold non-constructor defined or reducible constants first so aliases of struct
-  # constructors hit the fast structural path
-  fork test
-    and(is-unfoldable-rigid(st, a), not(st.struct-ctors.has(rigid-name-of(a))))
-    hold
-      save unfolded, whnf(st, a)
-      fork test, is-unfoldable-rigid(st, unfolded)
-        hold
-          back false
-      back convert-unfolding-step(st, lv, unfolded, b, equivalence)
-  fork test
-    and(is-unfoldable-rigid(st, b), not(st.struct-ctors.has(rigid-name-of(b))))
-    hold
-      save unfolded, whnf(st, b)
-      fork test, is-unfoldable-rigid(st, unfolded)
-        hold
-          back false
-      back convert-unfolding-step(st, lv, a, unfolded, equivalence)
+  # height-ordered 1-step lazy delta over non-constructor defined or reducible heads
+  # so aliases of struct constructors hit the fast structural/eta path and layered
+  # definitions meet at their highest shared layer
+  sift convert-lazy-delta-loop(st, lv, a, b, equivalence, false)
+    case some
+      link delta-answer
+      back delta-answer
+    case none
+      save no-nonstruct-delta, true
   # DEFINITIONAL STRUCTURE ETA: `make__S p.. (S__f0 p.. x) ... === x`
   fork test, and(is-equal(ka, 'rigid'), st.struct-ctors.has(rigid-name-of(a)))
     hold
@@ -6697,23 +7972,14 @@ task convert-body
           fork test, struct-eta-match-step(st, lv, b, a, equivalence)
             hold
               back true
-  # the whole chain of transparent heads unfolded in one step; a head still
-  # unfoldable after `whnf` spent its fuel
-  fork test, is-unfoldable-rigid(st, a)
-    hold
-      save unfolded, whnf(st, a)
-      fork test, is-unfoldable-rigid(st, unfolded)
-        hold
-          back false
-      back convert-unfolding-step(st, lv, unfolded, b, equivalence)
-  fork test, is-unfoldable-rigid(st, b)
-    hold
-      save unfolded, whnf(st, b)
-      fork test, is-unfoldable-rigid(st, unfolded)
-        hold
-          back false
-      back convert-unfolding-step(st, lv, a, unfolded, equivalence)
-  back false
+  # remaining unfoldable heads (including struct constructors) unfolded lazily in height
+  # order one step at a time
+  sift convert-lazy-delta-loop(st, lv, a, b, equivalence, true)
+    case some
+      link struct-delta-answer
+      back struct-delta-answer
+    case none
+      back false
 
 task convert-step
   take st, like judge-state
@@ -6749,12 +8015,38 @@ task convert-step
   fork test, same-bare-atom(ka, kb, a, b)
     hold
       back true
+  save negative-key, make none
+
+  fork test, is-equal(st.unfold-fuel, 0)
+    hold
+      save negative-key, negative-defeq-cache-key(lv, a, b)
+      sift negative-key
+        case some
+          link key
+          fork test, st.negative-defeq-cache.has(key)
+            hold
+              back false
+        case none
+          save no-negative-hit, true
   save matched, convert-body(st, lv, ka, kb, a, b, equivalence)
 
   fork test, matched
     hold
       record-conversion-pair(st, equivalence, lv, given-a, a, given-b, b)
       back true
+  fork test, is-equal(st.unfold-fuel, 0)
+    hold
+      sift negative-key
+        case some
+          link key
+          fork test, is-minimum(st.negative-defeq-count, conversion-cache-limit())
+            hold
+              save st.negative-defeq-cache, make hash
+              save st.negative-defeq-count, 0
+          st.negative-defeq-cache.set(key, true)
+          save st.negative-defeq-count, add(st.negative-defeq-count, 1)
+        case none
+          save no-negative-store, true
   back false
 
 task convert
@@ -6882,8 +8174,7 @@ task codomain-of
       link codomain
       back codomain
     miss
-      save none, make list
-      back term-closure(none, t-var(0))
+      back term-closure(empty-closure-environment(), t-var(0))
 
 task body-of
   take val, like kernel-value
@@ -6900,8 +8191,7 @@ task body-of
       link body
       back body
     miss
-      save none, make list
-      back term-closure(none, t-var(0))
+      back term-closure(empty-closure-environment(), t-var(0))
 
 task id-type-of
   take val, like kernel-value
@@ -7084,7 +8374,142 @@ form congruence
   link nodes, like list, like kernel-value
   link shapes, like list, like maybe, like congruence-shape
   link parents, like list, like number
+  link buckets
+    like hash
+      like text
+      like list, like number
   link overflow, like boolean
+
+task congruence-leaf-bucket
+  take state, like judge-state
+  take value, like kernel-value
+
+  like text
+
+  mark private
+
+  save head-value, whnf(state, value)
+
+  fork test, is-proof-value(state, head-value)
+    hold
+      back '*'
+  sift head-value
+    case rigid
+      link name
+      link spine
+      fork test
+        or is-unfoldable-rigid(state, head-value)
+          or(state.struct-ctors.has(name), state.truncation.has(name))
+        hold
+          back '*'
+      back 'r:{name}#{spine.length}'
+    case neutral
+      link head
+      link spine
+      back 'n:{head}#{spine.length}'
+    case prop
+      back 'prop'
+    case type
+      back 'type'
+    case sort
+      back 'sort'
+    case pi
+      back 'pi'
+    case sigma
+      back 'sigma'
+    case id
+      back 'id'
+    case refl
+      back 'refl'
+    case self
+      back 'self'
+    case j-elim
+      back 'j'
+    miss back '*'
+
+task congruence-bucket-key
+  take state, like judge-state
+  take value, like kernel-value
+
+  like text
+
+  mark private
+
+  save head-value, whnf(state, value)
+
+  fork test, is-proof-value(state, head-value)
+    hold
+      back '*'
+  sift head-value
+    case rigid
+      link name
+      link spine
+      fork test
+        or is-unfoldable-rigid(state, head-value)
+          or(state.struct-ctors.has(name), state.truncation.has(name))
+        hold
+          back '*'
+      fork test, is-equal(spine.length, 0)
+        hold
+          back 'r:{name}#0'
+      save last-frame, get(spine, subtract(spine.length, 1))
+      sift last-frame
+        case app
+          link argument
+          save tail-bucket, congruence-leaf-bucket(state, argument)
+          fork test, is-equal(tail-bucket, '*')
+            hold
+              back '*'
+          back 'r:{name}#{spine.length}:{tail-bucket}'
+        miss back 'r:{name}#{spine.length}'
+    case neutral
+      link head
+      link spine
+      fork test, is-equal(spine.length, 0)
+        hold
+          back 'n:{head}#0'
+      save last-frame, get(spine, subtract(spine.length, 1))
+      sift last-frame
+        case app
+          link argument
+          save tail-bucket, congruence-leaf-bucket(state, argument)
+          fork test, is-equal(tail-bucket, '*')
+            hold
+              back '*'
+          back 'n:{head}#{spine.length}:{tail-bucket}'
+        miss back 'n:{head}#{spine.length}'
+    case prop
+      back 'prop'
+    case type
+      back 'type'
+    case sort
+      back 'sort'
+    case pi
+      back 'pi'
+    case sigma
+      back 'sigma'
+    case id
+      back 'id'
+    case refl
+      back 'refl'
+    case self
+      back 'self'
+    case j-elim
+      back 'j'
+    miss back '*'
+
+task add-congruence-bucket-entry
+  take cg, like congruence
+  take bucket-key, like text
+  take node-index, like number
+
+  mark private
+
+  fork test, not(cg.buckets.has(bucket-key))
+    hold
+      save fresh, make list
+      cg.buckets.set(bucket-key, fresh)
+  push(cg.buckets.get(bucket-key), node-index)
 
 task node-of
   take st, like judge-state
@@ -7096,12 +8521,31 @@ task node-of
 
   mark private
 
-  walk cg.nodes
-    take node
-    take at
-    fork test, convert(st, lv, node, val)
-      hold
-        back at
+  save bucket-key, congruence-bucket-key(st, val)
+
+  fork test, is-equal(bucket-key, '*')
+    hold
+      walk cg.nodes
+        take node
+        take at
+        fork test, convert(st, lv, node, val)
+          hold
+            back at
+    miss
+      fork test, cg.buckets.has(bucket-key)
+        hold
+          walk cg.buckets.get(bucket-key)
+            take at
+            fork test, convert(st, lv, get(cg.nodes, at), val)
+              hold
+                back at
+      fork test, cg.buckets.has('*')
+        hold
+          walk cg.buckets.get('*')
+            take at
+            fork test, convert(st, lv, get(cg.nodes, at), val)
+              hold
+                back at
   fork test, is-minimum(cg.nodes.length, congruence-terms())
     hold
       save cg.overflow, true
@@ -7111,6 +8555,7 @@ task node-of
   push(cg.parents, at)
   save no-shape, make none
   push(cg.shapes, no-shape)
+  add-congruence-bucket-entry(cg, bucket-key, at)
   save forced, force(st, val)
   save head, ''
   save has-head, false
@@ -7193,9 +8638,25 @@ task join-nodes
   save cg.parents.{rx}, ry
   back true
 
+task congruence-shape-signature
+  take cg, like congruence
+  take shape, like congruence-shape
+
+  like text
+
+  mark private
+
+  save parts, make list
+
+  walk shape.args
+    take argument-node
+    push(parts, '{find-root(cg, argument-node)}')
+  save joined-arguments, join(parts, ',')
+  back '{shape.head.length}:{shape.head}|{shape.args.length}|{joined-arguments}'
+
 # CONGRUENCE CLOSURE over the hypotheses: each hypothesis joins its two sides, and
-# two applications of one head join when
-# their arguments are joined, until nothing changes
+# two applications of one head join when their arguments are joined, until nothing
+# changes (O(N) signature-hashed per round)
 task congruent
   take st, like judge-state
   take lv, like number
@@ -7212,6 +8673,7 @@ task congruent
       bind nodes, make list
       bind shapes, make list
       bind parents, make list
+      bind buckets, make hash
       bind overflow, false
   save na, node-of(st, lv, cg, a)
 
@@ -7240,33 +8702,25 @@ task congruent
     hook test, and(changed, is-unequal(find-root(cg, na), find-root(cg, nb)))
     hook hold
       save changed, false
+      save signature-table, make hash
       save i, 0
       walk test
         hook test, is-below(i, cg.nodes.length)
         hook hold
-          save j, add(i, 1)
-          walk test
-            hook test, is-below(j, cg.nodes.length)
-            hook hold
-              sift get(cg.shapes, i)
-                case some
-                  link si
-                  sift get(cg.shapes, j)
-                    case some
-                      link sj
-                      fork test
-                        and
-                          and(is-unequal(find-root(cg, i), find-root(cg, j)), is-equal(si.head, sj.head))
-                          and(is-equal(si.args.length, sj.args.length), args-joined(cg, si.args, sj.args))
-                        hold
-                          fork test, join-nodes(cg, i, j)
-                            hold
-                              save changed, true
-                    case none
-                      save nothing, 0
-                case none
-                  save nothing, 0
-              save j, add(j, 1)
+          sift get(cg.shapes, i)
+            case some
+              link shape
+              save signature, congruence-shape-signature(cg, shape)
+              fork test, signature-table.has(signature)
+                hold
+                  save existing, signature-table.get(signature)
+                  fork test, join-nodes(cg, existing, i)
+                    hold
+                      save changed, true
+                miss
+                  signature-table.set(signature, i)
+            case none
+              save no-shape-entry, true
           save i, add(i, 1)
   back is-equal(find-root(cg, na), find-root(cg, nb))
 
@@ -8246,7 +9700,7 @@ task infer
       link body
       # formation: Self x. T : s, where T is typed with x standing for the self type
       # itself
-      save self-type, make kernel-value.self, bind body, term-closure(ctx.env, body)
+      save self-type, make kernel-value.self, bind body, term-closure(closure-environment-from-list(ctx.env), body)
       save inner, bind-context(ctx, mult-many(), self-type, '')
       save sort, infer-sort(st, inner, body)
       back inferred-of(sort, zero-usage(ctx.level))
@@ -8372,7 +9826,7 @@ task motive-pi-type
     make kernel-value.pi
       bind mult, mult-many()
       bind domain, a-type
-      bind codomain, term-closure(env, inner)
+      bind codomain, term-closure(closure-environment-from-list(env), inner)
 
 task lam-name
   take trm, like kernel-term
@@ -10478,6 +11932,7 @@ task declare-inductive-with
             bind field-count, c0.field-count
             bind field-index, proj.field-index
         st.struct-projs.set(proj.name, pinfo)
+  clear-conversion-caches(st)
   back
     make inductive-declaration-result
       bind ok, true
