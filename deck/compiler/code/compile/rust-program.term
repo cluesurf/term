@@ -142,6 +142,13 @@ load ./backend-elements
 load ./places
   find scope-of
   find private-forms
+  find record-reuse
+
+load ../ir/hot-sharing
+  find analyze-form-sharing
+
+load ../ir/reuse
+  find analyze-ast-reuse
 
 load ../check/effects
   find raise-sets-of
@@ -2570,6 +2577,22 @@ task emit-rust-pass
   save no-rows, make hash
   save no-carriers, make hash
   save private, private-forms(scope, lend, fresh, no-rows, no-carriers)
+  save sharing, analyze-form-sharing(program)
+  save reuse, record-reuse(scope)
+  save slot-private, flags-of(private.forms)
+
+  walk sharing.unshared
+    take unshared-name
+    fork test
+      and(plain-records.has(unshared-name), not(exception-forms.has(unshared-name)))
+      hold
+        save slot-private.{unshared-name}, true
+  walk reuse.forms
+    take reused-name
+    fork test
+      and(plain-records.has(reused-name), not(exception-forms.has(reused-name)))
+      hold
+        save slot-private.{reused-name}, true
 
   # ONE LIST SHAPE WHERE A WALKER IS WRITTEN (traps T-0421): every fill and melt
   # walker reads and builds each list it
@@ -2589,7 +2612,7 @@ task emit-rust-pass
   fork test, not(or(codec-wanted, has-parallel))
     hold
       save field-lists
-        flags-of(owned-fields(program, fresh, lend, flags-of(private.forms)))
+        flags-of(owned-fields(program, fresh, lend, slot-private))
   # every `+`, `-` and `*` the interval fact bounds inside the safe integers, with
   # the counted steps
   save task-ids, make list
@@ -3953,6 +3976,63 @@ task statement-span-of
       link span
       back span
 
+task same-flag-sets
+  take left
+    like hash
+      like text
+      like boolean
+  take right
+    like hash
+      like text
+      like boolean
+
+  like boolean
+
+  mark private
+
+  save left-keys, left.keys()
+  save right-keys, right.keys()
+
+  fork test, is-unequal(left-keys.length, right-keys.length)
+    hold
+      back false
+  walk left-keys
+    take key
+    fork test, not(right.has(key))
+      hold
+        back false
+  back true
+
+# intersect AST-proven reusable and unshared recursive forms with the set that
+# actually avoided cloning during emission
+task unshared-boxable-forms
+  take program, like list, like statement
+  take ast-reusable, like list, like text
+  take sharing-unshared, like list, like text
+  take cloned, like list, like text
+
+  like list, like text
+
+  mark private
+
+  save boxable, flags-of(boxable-forms(program, cloned))
+  save out, make list
+  save seen, make hash
+
+  walk ast-reusable
+    take name
+    fork test, and(boxable.has(name), not(seen.has(name)))
+      hold
+        save seen.{name}, true
+        push(out, name)
+  walk sharing-unshared
+    take name
+    fork test, and(boxable.has(name), not(seen.has(name)))
+      hold
+        save seen.{name}, true
+        push(out, name)
+  back out
+
 # ---- the entries ----
 # a whole program as one Rust module. `units` keeps each module's statements marked,
 # for the caller to write one file
@@ -3973,25 +4053,32 @@ task emit-rust
   # node of its own (D011 rule 4)
   save program, stamp-places(handed)
   save context, new-context()
+  save ast-reuse, analyze-ast-reuse(program)
+  save sharing, analyze-form-sharing(program)
+  save initial-boxed, flags-of(ast-reuse.reusable)
 
   save record
     make rust-clone-record
       bind forms, make hash
       bind generic, false
-  save none-boxed, make hash
-  save first, emit-rust-pass(program, wake, none-boxed, record, context, fail)
+  save first, emit-rust-pass(program, wake, initial-boxed, record, context, fail)
   save text, first
 
+  save cloned, keys-of(record.forms)
+  save target-boxed, make hash
   fork test, not(record.generic)
     hold
-      save boxed, flags-of(boxable-forms(program, keys-of(record.forms)))
-      fork test, is-above(boxed.keys().length, 0)
-        hold
-          save again
-            make rust-clone-record
-              bind forms, make hash
-              bind generic, false
-          save text, emit-rust-pass(program, wake, boxed, again, context, fail)
+      save target-boxed, flags-of(boxable-forms(program, cloned))
+    miss
+      save target-boxed
+        flags-of(unshared-boxable-forms(program, ast-reuse.reusable, sharing.unshared, cloned))
+  fork test, not(same-flag-sets(initial-boxed, target-boxed))
+    hold
+      save again
+        make rust-clone-record
+          bind forms, make hash
+          bind generic, false
+      save text, emit-rust-pass(program, wake, target-boxed, again, context, fail)
   fork test, units
     hold
       back format-unit-marked-code(text, 96, false)
@@ -4010,6 +4097,8 @@ task rust-boxing-of
   like rust-boxing
 
   save program, stamp-places(handed)
+  save ast-reuse, analyze-ast-reuse(program)
+  save sharing, analyze-form-sharing(program)
 
   save record
     make rust-clone-record
@@ -4024,6 +4113,9 @@ task rust-boxing-of
   fork test, not(record.generic)
     hold
       save boxed, boxable-forms(program, cloned)
+    miss
+      save boxed
+        unshared-boxable-forms(program, ast-reuse.reusable, sharing.unshared, cloned)
   back
     make rust-boxing
       bind cloned, sort-texts(cloned)

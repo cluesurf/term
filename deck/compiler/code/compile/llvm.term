@@ -1,0 +1,1187 @@
+# Direct standalone LLVM IR backend: emits valid SSA `.ll` directly from the
+# monomorphized Term AST.
+#
+# Supported fragment:
+# - Numeric scalars (`number` -> `i64`, `float` -> `double`, `boolean` -> `i1`, `unit` -> `void`)
+# - Arithmetic, comparisons, boolean logic, unary negation/not
+# - Structured control flow (`br`, `phi` for value conditionals, `while`, `break`, `continue`, `switch`)
+# - Named function definitions, calls, and direct recursion (`define`/`call`)
+# - Flat records and tagged algebraic data types lowered via `%struct.<name>`, `alloca`,
+#   `getelementptr inbounds`, `load`, `store`, and `switch` tag dispatch
+#
+# Constructs outside this fragment (strings, dynamic lists/maps, closures, exceptions,
+# native FFI, async/await, and IO calls) record structured `fragment-gap` diagnostics.
+load @term/base/list
+  find list
+  find get
+  find join
+
+load @term/base/hash
+  find hash
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find replace-all
+
+load ../parser/diagnostic
+  find span
+
+load ./node
+  find assign-op
+  find binary-op
+  find expression
+  find expression-span
+  find expression-type
+  find field-value
+  find form-field
+  find form-variant
+  find match-case
+  find statement
+  find statement-branch
+  find statement-span
+  find type
+  find unary-op
+  find value-branch
+
+load ../ir/monomorphize
+  find monomorphize
+
+load ./backend-registry
+  find experimental-banner
+
+load ./type-text
+  find integer-text
+
+load ./hvm
+  find fragment-gap
+
+form llvm-field-layout
+  link name, like text
+  link slot-index, like number
+  link ir-type, like text
+
+form llvm-variant-layout
+  link name, like text
+  link form-name, like text
+  link struct-type, like text
+  link tag, like number
+  link fields, like list, like llvm-field-layout
+
+form llvm-record-layout
+  link name, like text
+  link struct-type, like text
+  link is-tagged, like boolean
+  link slot-types, like list, like text
+  link fields, like list, like llvm-field-layout
+  link variants, like list, like llvm-variant-layout
+
+form llvm-function-signature
+  link name, like text
+  link parameter-names, like list, like text
+  link parameter-types, like list, like text
+  link result-type, like text
+
+form llvm-local-binding
+  link name, like text
+  link slot-register, like text
+  link ir-type, like text
+
+form llvm-loop-labels
+  link label, like text
+  link continue-label, like text
+  link break-label, like text
+
+form llvm-operand
+  link register, like text
+  link ir-type, like text
+
+form llvm-module-state
+  mark shared
+  link gaps, like list, like fragment-gap
+  link unsupported, like list, like text
+  link records
+    like hash
+      like text
+      like llvm-record-layout
+  link record-order, like list, like text
+  link variants
+    like hash
+      like text
+      like llvm-variant-layout
+  link functions
+    like hash
+      like text
+      like llvm-function-signature
+
+form llvm-function-context
+  mark shared
+  link module-state, like llvm-module-state
+  link current-name, like text
+  link result-type, like text
+  link locals
+    like hash
+      like text
+      like llvm-local-binding
+  link lines, like list, like text
+  link register-counter, like number
+  link label-counter, like number
+  link current-block, like text
+  link terminated, like boolean
+  link loops, like list, like llvm-loop-labels
+
+task llvm-identifier
+  take name, like text
+
+  like text
+
+  mark private
+
+  back replace-all(name, '-', '_')
+
+task record-llvm-gap
+  take state, like llvm-module-state
+  take construct, like text
+  take at, like maybe, like span
+
+  mark private
+
+  save entry
+    make fragment-gap
+      bind form, construct
+      bind span, at
+  push(state.gaps, entry)
+  save seen, false
+
+  walk state.unsupported
+    take existing
+    fork test, is-equal(existing, construct)
+      hold
+        save seen, true
+  fork test, not(seen)
+    hold
+      push(state.unsupported, construct)
+
+task lower-llvm-type
+  take given, like maybe, like type
+  take state, like llvm-module-state
+
+  like text
+
+  mark private
+
+  sift given
+    case some
+      link known
+      back lower-concrete-llvm-type(known, state)
+    case none
+      back 'i64'
+
+task lower-concrete-llvm-type
+  take known, like type
+  take state, like llvm-module-state
+
+  like text
+
+  mark private
+
+  sift known
+    case number
+      back 'i64'
+    case float
+      back 'double'
+    case boolean
+      back 'i1'
+    case unit
+      back 'void'
+    case named
+      fork test, or(state.records.has(name), state.variants.has(name))
+        hold
+          back 'ptr'
+      back 'i64'
+    miss back 'i64'
+
+task fresh-register
+  take context, like llvm-function-context
+  take prefix, like text
+
+  like text
+
+  mark private
+
+  save context.register-counter, add(context.register-counter, 1)
+  back '%{prefix}.{context.register-counter}'
+
+task fresh-label
+  take context, like llvm-function-context
+  take prefix, like text
+
+  like text
+
+  mark private
+
+  save context.label-counter, add(context.label-counter, 1)
+  back '{prefix}.{context.label-counter}'
+
+task emit-line
+  take context, like llvm-function-context
+  take text-line, like text
+
+  mark private
+
+  push(context.lines, text-line)
+
+task start-block
+  take context, like llvm-function-context
+  take block-label, like text
+
+  mark private
+
+  emit-line(context, '{block-label}:')
+  save context.current-block, block-label
+  save context.terminated, false
+
+task default-llvm-literal
+  take ir-type, like text
+
+  like text
+
+  mark private
+
+  fork test, is-equal(ir-type, 'double')
+    hold
+      back '0.0'
+  fork test, is-equal(ir-type, 'i1')
+    hold
+      back 'false'
+  fork test, is-equal(ir-type, 'ptr')
+    hold
+      back 'null'
+  back '0'
+
+# ---- Record and signature registration ----
+task register-llvm-records
+  take program, like list, like statement
+  take state, like llvm-module-state
+
+  mark private
+
+  walk program
+    take current
+    sift current
+      case record-type
+        save struct-type, '%struct.{llvm-identifier(name)}'
+        save placeholder
+          make llvm-record-layout
+            bind name, name
+            bind struct-type, struct-type
+            bind is-tagged, is-above(variants.length, 0)
+            bind slot-types, make list
+            bind fields, make list
+            bind variants, make list
+        state.records.set(name, placeholder)
+        push(state.record-order, name)
+      miss save idle, 0
+  walk program
+    take current
+    sift current
+      case record-type
+        save struct-type, '%struct.{llvm-identifier(name)}'
+        fork test, is-equal(variants.length, 0)
+          hold
+            save slot-types, make list
+            save field-layouts, make list
+            save slot-index, 0
+            walk fields
+              take field
+              save field-ir-type, lower-concrete-llvm-type(field.type, state)
+              push(slot-types, field-ir-type)
+              push field-layouts
+                make llvm-field-layout
+                  bind name, field.name
+                  bind slot-index, slot-index
+                  bind ir-type, field-ir-type
+              save slot-index, add(slot-index, 1)
+            fork test, is-equal(slot-types.length, 0)
+              hold
+                push(slot-types, 'i64')
+            save layout
+              make llvm-record-layout
+                bind name, name
+                bind struct-type, struct-type
+                bind is-tagged, false
+                bind slot-types, slot-types
+                bind fields, field-layouts
+                bind variants, make list
+            state.records.set(name, layout)
+          miss
+            save slot-types, make list
+            push(slot-types, 'i32')
+            save maximum-fields, 0
+            walk variants
+              take variant
+              fork test, is-above(variant.fields.length, maximum-fields)
+                hold
+                  save maximum-fields, variant.fields.length
+            save payload-index, 0
+            walk test
+              hook test, is-below(payload-index, maximum-fields)
+              hook hold
+                push(slot-types, 'i64')
+                save payload-index, add(payload-index, 1)
+            save variant-layouts, make list
+            save tag-index, 0
+            walk variants
+              take variant
+              save variant-fields, make list
+              save field-slot, 1
+              walk variant.fields
+                take field
+                save field-ir-type, lower-concrete-llvm-type(field.type, state)
+                push variant-fields
+                  make llvm-field-layout
+                    bind name, field.name
+                    bind slot-index, field-slot
+                    bind ir-type, field-ir-type
+                save field-slot, add(field-slot, 1)
+              save variant-layout
+                make llvm-variant-layout
+                  bind name, variant.name
+                  bind form-name, name
+                  bind struct-type, struct-type
+                  bind tag, tag-index
+                  bind fields, variant-fields
+              push(variant-layouts, variant-layout)
+              state.variants.set(variant.name, variant-layout)
+              save tag-index, add(tag-index, 1)
+            save layout
+              make llvm-record-layout
+                bind name, name
+                bind struct-type, struct-type
+                bind is-tagged, true
+                bind slot-types, slot-types
+                bind fields, make list
+                bind variants, variant-layouts
+            state.records.set(name, layout)
+      miss save idle, 0
+
+task register-llvm-functions
+  take program, like list, like statement
+  take state, like llvm-module-state
+
+  mark private
+
+  walk program
+    take current
+    sift current
+      case function
+        fork test, async
+          hold
+            record-llvm-gap(state, 'async function', make some, span)
+          miss
+            save parameter-names, make list
+            save parameter-types, make list
+            walk params
+              take parameter
+              push(parameter-names, parameter.name)
+              push(parameter-types, lower-llvm-type(parameter.type, state))
+            save result-type, lower-llvm-type(result, state)
+            save signature
+              make llvm-function-signature
+                bind name, name
+                bind parameter-names, parameter-names
+                bind parameter-types, parameter-types
+                bind result-type, result-type
+            state.functions.set(name, signature)
+      miss save idle, 0
+
+task lookup-record-field-expression
+  take fields, like list, like field-value
+  take positional, like list, like expression
+  take field-name, like text
+  take position, like number
+
+  like maybe, like expression
+
+  mark private
+
+  walk fields
+    take field
+    fork test, is-equal(field.name, field-name)
+      hold
+        back make some, field.value
+  fork test, is-below(position, positional.length)
+    hold
+      save item, get(positional, position)
+      back make some, item
+  back make none
+
+form resolved-llvm-member
+  link struct-type, like text
+  link field-layout, like llvm-field-layout
+
+task resolve-member-field
+  take target, like expression
+  take field-name, like text
+  take state, like llvm-module-state
+
+  like maybe, like resolved-llvm-member
+
+  mark private
+
+  sift expression-type(target)
+    case some
+      link target-type
+      sift target-type
+        case named
+          fork test, state.records.has(name)
+            hold
+              save layout, state.records.get(name)
+              walk layout.fields
+                take field
+                fork test, is-equal(field.name, field-name)
+                  hold
+                    back
+                      make some
+                        make resolved-llvm-member
+                          bind struct-type, layout.struct-type
+                          bind field-layout, field
+        miss save idle, 0
+    case none
+      save idle, 0
+  walk state.record-order
+    take record-name
+    save layout, state.records.get(record-name)
+    walk layout.fields
+      take field
+      fork test, is-equal(field.name, field-name)
+        hold
+          back
+            make some
+              make resolved-llvm-member
+                bind struct-type, layout.struct-type
+                bind field-layout, field
+  back make none
+
+task resolve-subject-struct
+  take subject, like expression
+  take cases, like list, like match-case
+  take state, like llvm-module-state
+
+  like text
+
+  mark private
+
+  sift expression-type(subject)
+    case some
+      link subject-type
+      sift subject-type
+        case named
+          fork test, state.records.has(name)
+            hold
+              back state.records.get(name).struct-type
+        miss save idle, 0
+    case none
+      save idle, 0
+  walk cases
+    take arm
+    fork test, state.variants.has(arm.label)
+      hold
+        back state.variants.get(arm.label).struct-type
+  back '%struct.unknown'
+
+# ---- Expression emission ----
+task emit-binary-instruction
+  take context, like llvm-function-context
+  take operator, like binary-op
+  take left, like llvm-operand
+  take right, like llvm-operand
+
+  like llvm-operand
+
+  mark private
+
+  save result-register, fresh-register(context, 'bin')
+  save operand-type, left.ir-type
+
+  fork test, is-equal(operand-type, 'double')
+    hold
+      sift operator
+        case plus
+          emit-line(context, '  {result-register} = fadd double {left.register}, {right.register}')
+          back make llvm-operand, bind(register, result-register), bind(ir-type, 'double')
+        case minus
+          emit-line(context, '  {result-register} = fsub double {left.register}, {right.register}')
+          back make llvm-operand, bind(register, result-register), bind(ir-type, 'double')
+        case times
+          emit-line(context, '  {result-register} = fmul double {left.register}, {right.register}')
+          back make llvm-operand, bind(register, result-register), bind(ir-type, 'double')
+        case divide
+          emit-line(context, '  {result-register} = fdiv double {left.register}, {right.register}')
+          back make llvm-operand, bind(register, result-register), bind(ir-type, 'double')
+        case equal
+          emit-line(context, '  {result-register} = fcmp oeq double {left.register}, {right.register}')
+          back make llvm-operand, bind(register, result-register), bind(ir-type, 'i1')
+        case unequal
+          emit-line(context, '  {result-register} = fcmp one double {left.register}, {right.register}')
+          back make llvm-operand, bind(register, result-register), bind(ir-type, 'i1')
+        case below
+          emit-line(context, '  {result-register} = fcmp olt double {left.register}, {right.register}')
+          back make llvm-operand, bind(register, result-register), bind(ir-type, 'i1')
+        case at-most
+          emit-line(context, '  {result-register} = fcmp ole double {left.register}, {right.register}')
+          back make llvm-operand, bind(register, result-register), bind(ir-type, 'i1')
+        case above
+          emit-line(context, '  {result-register} = fcmp ogt double {left.register}, {right.register}')
+          back make llvm-operand, bind(register, result-register), bind(ir-type, 'i1')
+        case at-least
+          emit-line(context, '  {result-register} = fcmp oge double {left.register}, {right.register}')
+          back make llvm-operand, bind(register, result-register), bind(ir-type, 'i1')
+        miss
+          emit-line(context, '  {result-register} = fadd double {left.register}, {right.register}')
+          back make llvm-operand, bind(register, result-register), bind(ir-type, 'double')
+  sift operator
+    case plus
+      emit-line(context, '  {result-register} = add {operand-type} {left.register}, {right.register}')
+      back make llvm-operand, bind(register, result-register), bind(ir-type, operand-type)
+    case minus
+      emit-line(context, '  {result-register} = sub {operand-type} {left.register}, {right.register}')
+      back make llvm-operand, bind(register, result-register), bind(ir-type, operand-type)
+    case times
+      emit-line(context, '  {result-register} = mul {operand-type} {left.register}, {right.register}')
+      back make llvm-operand, bind(register, result-register), bind(ir-type, operand-type)
+    case divide
+      emit-line(context, '  {result-register} = sdiv {operand-type} {left.register}, {right.register}')
+      back make llvm-operand, bind(register, result-register), bind(ir-type, operand-type)
+    case remainder
+      emit-line(context, '  {result-register} = srem {operand-type} {left.register}, {right.register}')
+      back make llvm-operand, bind(register, result-register), bind(ir-type, operand-type)
+    case equal
+      emit-line(context, '  {result-register} = icmp eq {operand-type} {left.register}, {right.register}')
+      back make llvm-operand, bind(register, result-register), bind(ir-type, 'i1')
+    case unequal
+      emit-line(context, '  {result-register} = icmp ne {operand-type} {left.register}, {right.register}')
+      back make llvm-operand, bind(register, result-register), bind(ir-type, 'i1')
+    case below
+      emit-line(context, '  {result-register} = icmp slt {operand-type} {left.register}, {right.register}')
+      back make llvm-operand, bind(register, result-register), bind(ir-type, 'i1')
+    case at-most
+      emit-line(context, '  {result-register} = icmp sle {operand-type} {left.register}, {right.register}')
+      back make llvm-operand, bind(register, result-register), bind(ir-type, 'i1')
+    case above
+      emit-line(context, '  {result-register} = icmp sgt {operand-type} {left.register}, {right.register}')
+      back make llvm-operand, bind(register, result-register), bind(ir-type, 'i1')
+    case at-least
+      emit-line(context, '  {result-register} = icmp sge {operand-type} {left.register}, {right.register}')
+      back make llvm-operand, bind(register, result-register), bind(ir-type, 'i1')
+    case both
+      emit-line(context, '  {result-register} = and {operand-type} {left.register}, {right.register}')
+      back make llvm-operand, bind(register, result-register), bind(ir-type, 'i1')
+    case either
+      emit-line(context, '  {result-register} = or {operand-type} {left.register}, {right.register}')
+      back make llvm-operand, bind(register, result-register), bind(ir-type, 'i1')
+
+task emit-llvm-conditional
+  take context, like llvm-function-context
+  take branches, like list, like value-branch
+  take index, like number
+  take otherwise, like maybe, like expression
+
+  like llvm-operand
+
+  mark private
+
+  fork test, is-minimum(index, branches.length)
+    hold
+      sift otherwise
+        case some
+          link fallback
+          back emit-llvm-expression(context, fallback)
+        case none
+          back make llvm-operand, bind(register, '0'), bind(ir-type, 'i64')
+  save branch, get(branches, index)
+  save condition-operand, emit-llvm-expression(context, branch.cond)
+  save then-label, fresh-label(context, 'cond.then')
+  save else-label, fresh-label(context, 'cond.else')
+  save merge-label, fresh-label(context, 'cond.merge')
+  emit-line(context, '  br i1 {condition-operand.register}, label %{then-label}, label %{else-label}')
+  start-block(context, then-label)
+  save then-value, emit-llvm-expression(context, branch.value)
+  save then-end-block, context.current-block
+  emit-line(context, '  br label %{merge-label}')
+  start-block(context, else-label)
+  save else-value, emit-llvm-conditional(context, branches, add(index, 1), otherwise)
+  save else-end-block, context.current-block
+  emit-line(context, '  br label %{merge-label}')
+  start-block(context, merge-label)
+  save phi-register, fresh-register(context, 'phi')
+  emit-line
+    context
+    '  {phi-register} = phi {then-value.ir-type} [ {then-value.register}, %{then-end-block} ], [ {else-value.register}, %{else-end-block} ]'
+  back make llvm-operand, bind(register, phi-register), bind(ir-type, then-value.ir-type)
+
+task emit-llvm-expression
+  take context, like llvm-function-context
+  take node, like expression
+
+  like llvm-operand
+
+  mark private
+
+  sift node
+    case integer
+      back make llvm-operand, bind(register, integer-text(node)), bind(ir-type, 'i64')
+    case float
+      back make llvm-operand, bind(register, '{value}'), bind(ir-type, 'double')
+    case boolean
+      fork test, value
+        hold
+          back make llvm-operand, bind(register, 'true'), bind(ir-type, 'i1')
+        miss
+          back make llvm-operand, bind(register, 'false'), bind(ir-type, 'i1')
+    case unit
+      back make llvm-operand, bind(register, '0'), bind(ir-type, 'void')
+    case null
+      back make llvm-operand, bind(register, 'null'), bind(ir-type, 'ptr')
+    case variable
+      fork test, context.locals.has(name)
+        hold
+          save binding, context.locals.get(name)
+          save loaded, fresh-register(context, 'load')
+          emit-line(context, '  {loaded} = load {binding.ir-type}, ptr {binding.slot-register}')
+          back make llvm-operand, bind(register, loaded), bind(ir-type, binding.ir-type)
+        miss
+          record-llvm-gap(context.module-state, 'external variable "{name}"', make some, span)
+          back make llvm-operand, bind(register, '0'), bind(ir-type, 'i64')
+    case binary
+      save left-operand, emit-llvm-expression(context, left)
+      save right-operand, emit-llvm-expression(context, right)
+      back emit-binary-instruction(context, op, left-operand, right-operand)
+    case unary
+      save operand-value, emit-llvm-expression(context, operand)
+      save result-register, fresh-register(context, 'un')
+      sift op
+        case negate
+          fork test, is-equal(operand-value.ir-type, 'double')
+            hold
+              emit-line(context, '  {result-register} = fneg double {operand-value.register}')
+              back make llvm-operand, bind(register, result-register), bind(ir-type, 'double')
+            miss
+              emit-line(context, '  {result-register} = sub i64 0, {operand-value.register}')
+              back make llvm-operand, bind(register, result-register), bind(ir-type, 'i64')
+        case not
+          emit-line(context, '  {result-register} = xor i1 {operand-value.register}, true')
+          back make llvm-operand, bind(register, result-register), bind(ir-type, 'i1')
+    case call
+      save call-span, span
+      save call-args, args
+      fork test, background
+        hold
+          record-llvm-gap(context.module-state, 'background call', make some, call-span)
+          back make llvm-operand, bind(register, '0'), bind(ir-type, 'i64')
+      sift callee
+        case variable
+          link callee-name
+          fork test, context.module-state.functions.has(callee-name)
+            hold
+              save signature, context.module-state.functions.get(callee-name)
+              save formatted-arguments, make list
+              walk call-args
+                take argument
+                save evaluated, emit-llvm-expression(context, argument)
+                push(formatted-arguments, '{evaluated.ir-type} {evaluated.register}')
+              save argument-list, join(formatted-arguments, ', ')
+              save target-name, llvm-identifier(signature.name)
+              fork test, is-equal(signature.result-type, 'void')
+                hold
+                  emit-line(context, '  call void @{target-name}({argument-list})')
+                  back make llvm-operand, bind(register, '0'), bind(ir-type, 'void')
+                miss
+                  save call-register, fresh-register(context, 'call')
+                  emit-line(context, '  {call-register} = call {signature.result-type} @{target-name}({argument-list})')
+                  back make llvm-operand, bind(register, call-register), bind(ir-type, signature.result-type)
+            miss
+              record-llvm-gap(context.module-state, 'call "{callee-name}"', make some, call-span)
+              back make llvm-operand, bind(register, '0'), bind(ir-type, 'i64')
+        miss
+          record-llvm-gap(context.module-state, 'computed call', make some, call-span)
+          back make llvm-operand, bind(register, '0'), bind(ir-type, 'i64')
+    case conditional
+      back emit-llvm-conditional(context, branches, 0, otherwise)
+    case record
+      # Tagged ADT variant allocation via stack `alloca` + GEP field stores.
+      fork test, context.module-state.variants.has(name)
+        hold
+          save variant, context.module-state.variants.get(name)
+          save record-register, fresh-register(context, 'adt')
+          emit-line(context, '  {record-register} = alloca {variant.struct-type}')
+          save tag-pointer, fresh-register(context, 'tag.ptr')
+          emit-line(context, '  {tag-pointer} = getelementptr inbounds {variant.struct-type}, ptr {record-register}, i32 0, i32 0')
+          emit-line(context, '  store i32 {variant.tag}, ptr {tag-pointer}')
+          save position, 0
+          walk variant.fields
+            take field-layout
+            save field-pointer, fresh-register(context, 'field.ptr')
+            emit-line(context, '  {field-pointer} = getelementptr inbounds {variant.struct-type}, ptr {record-register}, i32 0, i32 {field-layout.slot-index}')
+            sift lookup-record-field-expression(fields, positional, field-layout.name, position)
+              case some
+                link field-expression
+                save evaluated, emit-llvm-expression(context, field-expression)
+                emit-line(context, '  store {evaluated.ir-type} {evaluated.register}, ptr {field-pointer}')
+              case none
+                emit-line(context, '  store {field-layout.ir-type} {default-llvm-literal(field-layout.ir-type)}, ptr {field-pointer}')
+            save position, add(position, 1)
+          back make llvm-operand, bind(register, record-register), bind(ir-type, 'ptr')
+      # Flat record allocation via `alloca` + GEP field stores.
+      fork test, context.module-state.records.has(name)
+        hold
+          save layout, context.module-state.records.get(name)
+          save record-register, fresh-register(context, 'rec')
+          emit-line(context, '  {record-register} = alloca {layout.struct-type}')
+          save position, 0
+          walk layout.fields
+            take field-layout
+            save field-pointer, fresh-register(context, 'field.ptr')
+            emit-line(context, '  {field-pointer} = getelementptr inbounds {layout.struct-type}, ptr {record-register}, i32 0, i32 {field-layout.slot-index}')
+            sift lookup-record-field-expression(fields, positional, field-layout.name, position)
+              case some
+                link field-expression
+                save evaluated, emit-llvm-expression(context, field-expression)
+                emit-line(context, '  store {evaluated.ir-type} {evaluated.register}, ptr {field-pointer}')
+              case none
+                emit-line(context, '  store {field-layout.ir-type} {default-llvm-literal(field-layout.ir-type)}, ptr {field-pointer}')
+            save position, add(position, 1)
+          back make llvm-operand, bind(register, record-register), bind(ir-type, 'ptr')
+      record-llvm-gap(context.module-state, 'unknown record "{name}"', make some, span)
+      back make llvm-operand, bind(register, 'null'), bind(ir-type, 'ptr')
+    case member
+      sift index
+        case some
+          record-llvm-gap(context.module-state, 'dynamic member index', make some, span)
+          back make llvm-operand, bind(register, '0'), bind(ir-type, 'i64')
+        case none
+          save idle, 0
+      sift resolve-member-field(target, name, context.module-state)
+        case some
+          link resolved
+          save receiver, emit-llvm-expression(context, target)
+          save field-pointer, fresh-register(context, 'gep')
+          emit-line(context, '  {field-pointer} = getelementptr inbounds {resolved.struct-type}, ptr {receiver.register}, i32 0, i32 {resolved.field-layout.slot-index}')
+          save loaded, fresh-register(context, 'field')
+          emit-line(context, '  {loaded} = load {resolved.field-layout.ir-type}, ptr {field-pointer}')
+          back make llvm-operand, bind(register, loaded), bind(ir-type, resolved.field-layout.ir-type)
+        case none
+          record-llvm-gap(context.module-state, 'member "{name}"', make some, span)
+          back make llvm-operand, bind(register, '0'), bind(ir-type, 'i64')
+    case await
+      record-llvm-gap(context.module-state, 'await', make some, span)
+      back make llvm-operand, bind(register, '0'), bind(ir-type, 'i64')
+    case string
+      record-llvm-gap(context.module-state, 'string', make some, span)
+      back make llvm-operand, bind(register, '0'), bind(ir-type, 'i64')
+    case template
+      record-llvm-gap(context.module-state, 'template', make some, span)
+      back make llvm-operand, bind(register, '0'), bind(ir-type, 'i64')
+    case array
+      record-llvm-gap(context.module-state, 'array', make some, span)
+      back make llvm-operand, bind(register, '0'), bind(ir-type, 'i64')
+    case map
+      record-llvm-gap(context.module-state, 'map', make some, span)
+      back make llvm-operand, bind(register, '0'), bind(ir-type, 'i64')
+    case closure
+      record-llvm-gap(context.module-state, 'closure', make some, span)
+      back make llvm-operand, bind(register, '0'), bind(ir-type, 'i64')
+    case hole
+      record-llvm-gap(context.module-state, 'hole', make some, span)
+      back make llvm-operand, bind(register, '0'), bind(ir-type, 'i64')
+
+# ---- Statement emission ----
+task lookup-llvm-loop
+  take context, like llvm-function-context
+  take label, like text
+
+  like maybe, like llvm-loop-labels
+
+  mark private
+
+  save index, subtract(context.loops.length, 1)
+
+  walk test
+    hook test, is-minimum(index, 0)
+    hook hold
+      save entry, get(context.loops, index)
+      fork test, or(is-equal(label, ''), is-equal(entry.label, label))
+        hold
+          back make some, entry
+      save index, subtract(index, 1)
+  back make none
+
+task emit-llvm-if-branches
+  take context, like llvm-function-context
+  take branches, like list, like statement-branch
+  take index, like number
+  take otherwise, like maybe, like list, like statement
+  take end-label, like text
+
+  mark private
+
+  fork test, is-minimum(index, branches.length)
+    hold
+      sift otherwise
+        case some
+          link fallback-body
+          emit-llvm-statements(context, fallback-body)
+        case none
+          save idle, 0
+      fork test, not(context.terminated)
+        hold
+          emit-line(context, '  br label %{end-label}')
+          save context.terminated, true
+      back
+  save branch, get(branches, index)
+  save condition-operand, emit-llvm-expression(context, branch.cond)
+  save then-label, fresh-label(context, 'if.then')
+  save next-label, fresh-label(context, 'if.else')
+  emit-line(context, '  br i1 {condition-operand.register}, label %{then-label}, label %{next-label}')
+  save context.terminated, true
+  start-block(context, then-label)
+  emit-llvm-statements(context, branch.body)
+  fork test, not(context.terminated)
+    hold
+      emit-line(context, '  br label %{end-label}')
+      save context.terminated, true
+  start-block(context, next-label)
+  emit-llvm-if-branches(context, branches, add(index, 1), otherwise, end-label)
+
+task emit-llvm-statement
+  take context, like llvm-function-context
+  take current, like statement
+
+  mark private
+
+  fork test, context.terminated
+    hold
+      back
+  sift current
+    case let
+      save evaluated, emit-llvm-expression(context, init)
+      save local-type, evaluated.ir-type
+      sift type
+        case some
+          save local-type, lower-llvm-type(type, context.module-state)
+        case none
+          save local-type, evaluated.ir-type
+      fork test, is-equal(local-type, 'void')
+        hold
+          save local-type, 'i64'
+      save slot-register, fresh-register(context, '{llvm-identifier(name)}.addr')
+      emit-line(context, '  {slot-register} = alloca {local-type}')
+      emit-line(context, '  store {local-type} {evaluated.register}, ptr {slot-register}')
+      save local-binding
+        make llvm-local-binding
+          bind name, name
+          bind slot-register, slot-register
+          bind ir-type, local-type
+      context.locals.set(name, local-binding)
+    case assign
+      sift target
+        case variable
+          link target-name
+          fork test, context.locals.has(target-name)
+            hold
+              save binding, context.locals.get(target-name)
+              save right-value, emit-llvm-expression(context, value)
+              sift op
+                case set
+                  emit-line(context, '  store {binding.ir-type} {right-value.register}, ptr {binding.slot-register}')
+                case add
+                  save loaded, fresh-register(context, 'cur')
+                  emit-line(context, '  {loaded} = load {binding.ir-type}, ptr {binding.slot-register}')
+                  save current-operand, make llvm-operand, bind(register, loaded), bind(ir-type, binding.ir-type)
+                  save add-operator, make plus
+                  save updated, emit-binary-instruction(context, add-operator, current-operand, right-value)
+                  emit-line(context, '  store {binding.ir-type} {updated.register}, ptr {binding.slot-register}')
+                case subtract
+                  save loaded, fresh-register(context, 'cur')
+                  emit-line(context, '  {loaded} = load {binding.ir-type}, ptr {binding.slot-register}')
+                  save current-operand, make llvm-operand, bind(register, loaded), bind(ir-type, binding.ir-type)
+                  save subtract-operator, make minus
+                  save updated, emit-binary-instruction(context, subtract-operator, current-operand, right-value)
+                  emit-line(context, '  store {binding.ir-type} {updated.register}, ptr {binding.slot-register}')
+                case multiply
+                  save loaded, fresh-register(context, 'cur')
+                  emit-line(context, '  {loaded} = load {binding.ir-type}, ptr {binding.slot-register}')
+                  save current-operand, make llvm-operand, bind(register, loaded), bind(ir-type, binding.ir-type)
+                  save multiply-operator, make times
+                  save updated, emit-binary-instruction(context, multiply-operator, current-operand, right-value)
+                  emit-line(context, '  store {binding.ir-type} {updated.register}, ptr {binding.slot-register}')
+                case divide
+                  save loaded, fresh-register(context, 'cur')
+                  emit-line(context, '  {loaded} = load {binding.ir-type}, ptr {binding.slot-register}')
+                  save current-operand, make llvm-operand, bind(register, loaded), bind(ir-type, binding.ir-type)
+                  save divide-operator, make divide
+                  save updated, emit-binary-instruction(context, divide-operator, current-operand, right-value)
+                  emit-line(context, '  store {binding.ir-type} {updated.register}, ptr {binding.slot-register}')
+            miss
+              record-llvm-gap(context.module-state, 'assign external "{target-name}"', make some, span)
+        miss
+          record-llvm-gap(context.module-state, 'assign non-variable target', make some, span)
+    case expression
+      emit-llvm-expression(context, expr)
+    case if
+      save end-label, fresh-label(context, 'if.end')
+      emit-llvm-if-branches(context, branches, 0, otherwise, end-label)
+      start-block(context, end-label)
+    case while
+      save condition-label, fresh-label(context, 'while.cond')
+      save body-label, fresh-label(context, 'while.body')
+      save end-label, fresh-label(context, 'while.end')
+      push context.loops
+        make llvm-loop-labels
+          bind label, label
+          bind continue-label, condition-label
+          bind break-label, end-label
+      emit-line(context, '  br label %{condition-label}')
+      start-block(context, condition-label)
+      save condition-operand, emit-llvm-expression(context, cond)
+      emit-line(context, '  br i1 {condition-operand.register}, label %{body-label}, label %{end-label}')
+      start-block(context, body-label)
+      emit-llvm-statements(context, body)
+      fork test, not(context.terminated)
+        hold
+          emit-line(context, '  br label %{condition-label}')
+      context.loops.pop()
+      start-block(context, end-label)
+    case break
+      sift lookup-llvm-loop(context, label)
+        case some
+          link loop-target
+          emit-line(context, '  br label %{loop-target.break-label}')
+          save context.terminated, true
+        case none
+          record-llvm-gap(context.module-state, 'break outside loop', make some, span)
+    case continue
+      sift lookup-llvm-loop(context, label)
+        case some
+          link loop-target
+          emit-line(context, '  br label %{loop-target.continue-label}')
+          save context.terminated, true
+        case none
+          record-llvm-gap(context.module-state, 'continue outside loop', make some, span)
+    case match
+      save subject-operand, emit-llvm-expression(context, subject)
+      save struct-type, resolve-subject-struct(subject, cases, context.module-state)
+      save tag-pointer, fresh-register(context, 'match.tag.ptr')
+      save tag-register, fresh-register(context, 'match.tag')
+      emit-line(context, '  {tag-pointer} = getelementptr inbounds {struct-type}, ptr {subject-operand.register}, i32 0, i32 0')
+      emit-line(context, '  {tag-register} = load i32, ptr {tag-pointer}')
+      save default-label, fresh-label(context, 'match.default')
+      save end-label, fresh-label(context, 'match.end')
+      save arm-labels, make list
+      save switch-entries, make list
+      save arm-index, 0
+      walk cases
+        take arm
+        save arm-label, fresh-label(context, 'match.arm')
+        push(arm-labels, arm-label)
+        save tag-value, arm-index
+        fork test, context.module-state.variants.has(arm.label)
+          hold
+            save tag-value, context.module-state.variants.get(arm.label).tag
+        push(switch-entries, '    i32 {tag-value}, label %{arm-label}')
+        save arm-index, add(arm-index, 1)
+      emit-line(context, '  switch i32 {tag-register}, label %{default-label} [')
+      walk switch-entries
+        take entry-line
+        emit-line(context, entry-line)
+      emit-line(context, '  ]')
+      save context.terminated, true
+      save position, 0
+      walk cases
+        take arm
+        save arm-label, get(arm-labels, position)
+        start-block(context, arm-label)
+        fork test, context.module-state.variants.has(arm.label)
+          hold
+            save variant, context.module-state.variants.get(arm.label)
+            save field-index, 0
+            walk variant.fields
+              take field-layout
+              save bind-name, field-layout.name
+              fork test, is-below(field-index, arm.binds.length)
+                hold
+                  save bind-name, get(arm.binds, field-index)
+              save field-pointer, fresh-register(context, 'bind.ptr')
+              save field-value, fresh-register(context, 'bind.val')
+              save slot-register, fresh-register(context, '{llvm-identifier(bind-name)}.addr')
+              emit-line(context, '  {field-pointer} = getelementptr inbounds {variant.struct-type}, ptr {subject-operand.register}, i32 0, i32 {field-layout.slot-index}')
+              emit-line(context, '  {field-value} = load {field-layout.ir-type}, ptr {field-pointer}')
+              emit-line(context, '  {slot-register} = alloca {field-layout.ir-type}')
+              emit-line(context, '  store {field-layout.ir-type} {field-value}, ptr {slot-register}')
+              save field-binding
+                make llvm-local-binding
+                  bind name, bind-name
+                  bind slot-register, slot-register
+                  bind ir-type, field-layout.ir-type
+              context.locals.set(bind-name, field-binding)
+              save field-index, add(field-index, 1)
+        emit-llvm-statements(context, arm.body)
+        fork test, not(context.terminated)
+          hold
+            emit-line(context, '  br label %{end-label}')
+            save context.terminated, true
+        save position, add(position, 1)
+      start-block(context, default-label)
+      sift otherwise
+        case some
+          link fallback-body
+          emit-llvm-statements(context, fallback-body)
+        case none
+          save idle, 0
+      fork test, not(context.terminated)
+        hold
+          emit-line(context, '  br label %{end-label}')
+          save context.terminated, true
+      start-block(context, end-label)
+    case return
+      sift value
+        case some
+          link returned
+          save evaluated, emit-llvm-expression(context, returned)
+          fork test, is-equal(context.result-type, 'void')
+            hold
+              emit-line(context, '  ret void')
+            miss
+              emit-line(context, '  ret {context.result-type} {evaluated.register}')
+        case none
+          fork test, is-equal(context.result-type, 'void')
+            hold
+              emit-line(context, '  ret void')
+            miss
+              emit-line(context, '  ret {context.result-type} {default-llvm-literal(context.result-type)}')
+      save context.terminated, true
+    case hold
+      save idle, 0
+    miss
+      save at, statement-span(current)
+      record-llvm-gap(context.module-state, current.form, make some, at)
+
+task emit-llvm-statements
+  take context, like llvm-function-context
+  take statements, like list, like statement
+
+  mark private
+
+  walk statements
+    take current
+    emit-llvm-statement(context, current)
+
+# Emit standalone SSA LLVM IR (`.ll`) for `input`.
+task emit-llvm-ir
+  take input, like list, like statement
+  take gaps, like list, like fragment-gap
+    fall make list
+
+  like text
+
+  save program, monomorphize(input)
+  save state
+    make llvm-module-state
+      bind gaps, gaps
+      bind unsupported, make list
+      bind records, make hash
+      bind record-order, make list
+      bind variants, make hash
+      bind functions, make hash
+  register-llvm-records(program, state)
+  register-llvm-functions(program, state)
+
+  save definitions, make list
+
+  # Emit struct type declarations first.
+  walk state.record-order
+    take record-name
+    save layout, state.records.get(record-name)
+    save body-types, join(layout.slot-types, ', ')
+    push(definitions, '{layout.struct-type} = type \{ {body-types} \}')
+
+  # Emit every synchronous monomorphic function.
+  walk program
+    take current
+    sift current
+      case function
+        fork test, not(async)
+          hold
+            save signature, state.functions.get(name)
+            save context
+              make llvm-function-context
+                bind module-state, state
+                bind current-name, name
+                bind result-type, signature.result-type
+                bind locals, make hash
+                bind lines, make list
+                bind register-counter, 0
+                bind label-counter, 0
+                bind current-block, 'entry'
+                bind terminated, false
+                bind loops, make list
+            save header-parameters, make list
+            save parameter-index, 0
+            walk signature.parameter-names
+              take parameter-name
+              save parameter-type, get(signature.parameter-types, parameter-index)
+              save safe-name, llvm-identifier(parameter-name)
+              push(header-parameters, '{parameter-type} %{safe-name}')
+              save parameter-index, add(parameter-index, 1)
+            save joined-parameters, join(header-parameters, ', ')
+            save function-name, llvm-identifier(signature.name)
+            emit-line(context, 'define {signature.result-type} @{function-name}({joined-parameters}) \{')
+            emit-line(context, 'entry:')
+            save slot-index, 0
+            walk signature.parameter-names
+              take parameter-name
+              save parameter-type, get(signature.parameter-types, slot-index)
+              save safe-name, llvm-identifier(parameter-name)
+              save slot-register, '%{safe-name}.addr'
+              emit-line(context, '  {slot-register} = alloca {parameter-type}')
+              emit-line(context, '  store {parameter-type} %{safe-name}, ptr {slot-register}')
+              save parameter-binding
+                make llvm-local-binding
+                  bind name, parameter-name
+                  bind slot-register, slot-register
+                  bind ir-type, parameter-type
+              context.locals.set(parameter-name, parameter-binding)
+              save slot-index, add(slot-index, 1)
+            emit-llvm-statements(context, body)
+            fork test, not(context.terminated)
+              hold
+                fork test, is-equal(signature.result-type, 'void')
+                  hold
+                    emit-line(context, '  ret void')
+                  miss
+                    emit-line(context, '  ret {signature.result-type} {default-llvm-literal(signature.result-type)}')
+            emit-line(context, '\}')
+            push(definitions, join(context.lines, '\n'))
+      case record-type
+        turn next
+      case mask
+        turn next
+      case instance
+        turn next
+      case view
+        turn next
+      miss
+        save at, statement-span(current)
+        record-llvm-gap(state, current.form, make some, at)
+
+  save banner, experimental-banner('llvm', ';')
+  save header, '; ModuleID = \'term_module\'\n'
+
+  fork test, is-above(state.unsupported.length, 0)
+    hold
+      save listed, join(state.unsupported, ', ')
+      save header
+        '; ModuleID = \'term_module\'\n; SEED-UNSUPPORTED on LLVM IR (outside the numeric/ADT fragment): {listed}\n'
+  save body-text, join(definitions, '\n\n')
+  back '{banner}{header}\n{body-text}\n'

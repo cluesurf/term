@@ -106,6 +106,15 @@ load ../parser/tree
 load ../parser/token
   find token-source
 
+load ./look-ir
+  find look-sheet
+  find look-token
+  find look-rule
+  find look-decl
+  find look-value
+  find lower-look-ir
+  find render-look-value
+
 # ── tree accessors ──
 # flatten a name / text node's chunks to a text; read the numeric value of an
 # integer / decimal node
@@ -2002,15 +2011,10 @@ task record-face-classes
               bind scope, scope
               bind state, state
 
-# compile a `.term` look sheet into a CSS stylesheet. With `restricted`, this is
-# the JIT purge: emit only the `face` rules whose class name is in `only` (matched
-# by FULL name) or marked `global`/`keep`/`safe`. Every non-`face` block (`host`,
-# `base ...`, `tone`) is always emitted (design tokens, resets, fonts, keyframes,
-# and at-rules). When `scope` is non-empty, `face` and `base style` selectors are
-# deterministically scoped under `[data-term-scope="<scope>"]` and `.name-<scope>`
-# while `:root` / `.dark` design tokens and `mark global` rules stay unscoped.
-task compile-look-css
-  take source, like token-source
+# Emit CSS directly from a pre-lowered typed `look-sheet` IR so callers sharing
+# `lower-look-ir` between CSS, native tables, and diagnostics parse and lower once.
+task compile-look-css-from-sheet
+  take sheet, like look-sheet
   take only, like list, like text
     fall make list
   take restricted, like boolean, fall false
@@ -2018,14 +2022,30 @@ task compile-look-css
 
   like text
 
-  save parsed, parse(source)
-
-  fork test, not(parsed.ok)
+  fork test, is-equal(sheet.groups.length, 0)
     hold
       back ''
-  save groups, root-groups(parsed.tree)
-  save host-tokens, collect-all-tokens(groups)
-  save blocks, emit-host-tokens(groups, host-tokens)
+  save groups, sheet.groups
+  save host-tokens, sheet.token-names
+  save root-lines, make list
+  save dark-lines, make list
+
+  walk sheet.tokens
+    take entry
+    fork test, entry.from-host
+      hold
+        fork test, is-equal(entry.scheme, 'dark')
+          hold
+            push(dark-lines, '  --{entry.name}: {entry.rendered};')
+          miss
+            push(root-lines, '  --{entry.name}: {entry.rendered};')
+  save blocks, make list
+  fork test, is-above(root-lines.length, 0)
+    hold
+      push(blocks, ':root \{\n{join(root-lines, '\n')}\n\}')
+  fork test, is-above(dark-lines.length, 0)
+    hold
+      push(blocks, '.dark \{\n{join(dark-lines, '\n')}\n\}')
 
   walk groups
     take group
@@ -2064,6 +2084,26 @@ task compile-look-css
             push(blocks, written)
   back '{join(blocks, '\n\n')}\n'
 
+# compile a `.term` look sheet into a CSS stylesheet via the shared typed `look-ir`.
+# With `restricted`, this is the JIT purge: emit only the `face` rules whose class
+# name is in `only` (matched by FULL name) or marked `global`/`keep`/`safe`. Every
+# non-`face` block (`host`, `base ...`, `tone`) is always emitted (design tokens,
+# resets, fonts, keyframes, and at-rules). When `scope` is non-empty, `face` and
+# `base style` selectors are deterministically scoped under
+# `[data-term-scope="<scope>"]` and `.name-<scope>` while `:root` / `.dark` design
+# tokens and `mark global` rules stay unscoped.
+task compile-look-css
+  take source, like token-source
+  take only, like list, like text
+    fall make list
+  take restricted, like boolean, fall false
+  take scope, like text, fall ''
+
+  like text
+
+  save sheet, lower-look-ir(source)
+  back compile-look-css-from-sheet(sheet, only, restricted, scope)
+
 # Compile a `.term` look sheet for a component module, returning its deterministic
 # scope identifier, scoped CSS, and logical-to-scoped class name map.
 task compile-look-css-scoped
@@ -2081,16 +2121,16 @@ task compile-look-css-scoped
       like text
       like text
     make hash
-  save parsed, parse(source)
+  save sheet, lower-look-ir(source)
 
-  fork test, not(parsed.ok)
+  fork test, is-equal(sheet.groups.length, 0)
     hold
       back
         make scoped-look
           bind scope, scope
           bind css, ''
           bind class-map, class-map
-  save groups, root-groups(parsed.tree)
+  save groups, sheet.groups
   save map-state, make class-map-state, bind entries, class-map
   record-face-classes
     bind groups, groups
@@ -2098,12 +2138,7 @@ task compile-look-css-scoped
     bind restricted, restricted
     bind scope, scope
     bind state, map-state
-  save css
-    compile-look-css
-      bind source, source
-      bind only, only
-      bind restricted, restricted
-      bind scope, scope
+  save css, compile-look-css-from-sheet(sheet, only, restricted, scope)
   back
     make scoped-look
       bind scope, scope
@@ -3012,29 +3047,14 @@ task validate-host-token
   validate-value-nodes(values, file, all-tokens, found)
 
 # what stops a sheet compiling: a parse error, a `tint` that is not a CSS color, or
-# a typed property/enum/unit/token
-# violation. `compile` refuses the sheet with these, so `term make` and `term boot`
-# catch mistakes before the browser
-# silently drops rules
+# a typed property/enum/unit/token violation. Delegated to the shared typed
+# `look-ir` pass so CSS and native style-table backends share unified diagnostics.
 task check-look
   take source, like token-source
 
   like list, like diagnostic
 
-  save parsed, parse(source)
-
-  fork test, not(parsed.ok)
-    hold
-      back parsed.diagnostics
-  save found, make look-findings, bind items, make list
-  save groups, root-groups(parsed.tree)
-  save all-tokens, collect-all-tokens(groups)
-
-  walk groups
-    take group
-    visit-tints(group, source.file, found.items)
-    validate-rule-block(group, source.file, all-tokens, found)
-  back found.items
+  back lower-look-ir(source).diagnostics
 
 task visit-tints
   take one, like node
