@@ -4,16 +4,16 @@
 
 ## Unit Tests, Walked Cases, and CLI Self-Testing (`term test`)
 
-`term test` searches `code/`, declared `test <dir>` folders in `deck.tree` (`test/` by default), and `deck ./<path>` workspace members for files containing `test`, `hold`, or `rule` blocks (skipping `draft.tree` directories and `mark draft` files). Any zero-argument task in a test file returning `boolean` also runs as a test.
+`term test` searches `code/`, declared `test <dir>` folders in `deck.term` (`test/` by default), and `deck ./<path>` workspace members for files containing `test`, `hold`, or `rule` blocks (skipping `draft.term` directories and `mark draft` files). Any zero-argument task in a test file returning `boolean` also runs as a test.
 
-```tree
+```term
 load @term/base/text
   find split
 load @term/base/list
   find length
 
-test <split preserves empty fields>
-  save parts, split(<a,,b>, <,>)
+test 'split preserves empty fields'
+  save parts, split('a,,b', ',')
   want hold, is-equal length(parts), 3
   want miss, is-equal length(parts), 2
 ```
@@ -21,22 +21,22 @@ test <split preserves empty fields>
 Assertions and test flow helpers inside `test` blocks:
 - `want hold, <bool>` requires `true`, while `want miss, <bool>` requires `false`. Failures on `is-equal`, `is-unequal`, `is-above`, `is-below`, `is-minimum`, and `is-maximum` print `left ..., right ...` on Node (native `--environment` runs report the failing line only).
 - `want hold, and(...)` evaluates clauses short-circuit in order and identifies the first failing part (`part i of n`).
-- `skip <text>` halts a single test cleanly without failing the suite (`○` glyph when all tests in a file skip, and `Every test was skipped` if the entire suite skips). Check optional binaries first with `find-tool(<cargo>)` (`@term/base/process/tool`) or `has-variable`:
+- `skip <text>` halts a single test cleanly without failing the suite (`○` glyph when all tests in a file skip, and `Every test was skipped` if the entire suite skips). Check optional binaries first with `find-tool('cargo')` (`@term/base/process/tool`) or `has-variable`:
 
-```tree
+```term
 load @term/base/process/tool
   find find-tool
 
-test <native cargo build>
-  fork test, is-equal(find-tool(<cargo>), <>)
+test 'native cargo build'
+  fork test, is-equal(find-tool('cargo'), '')
     hold
-      skip <cargo is not installed>
-  want hold, is-equal(build-with(<cargo>), 0)
+      skip 'cargo is not installed'
+  want hold, is-equal(build-with('cargo'), 0)
 ```
 - Walked corpora bind a single `take <item>, like <type>` with `walk <list>` underneath (`walk tree-files(<dir>)` from `@term/test/corpus`), running one isolated test case per item (filterable via `--case <phrase>`).
 - Self-test the exact `term` CLI binary under test via `@term/test/self`, which reads runner-injected `TERM_TEST_SELF`, `TERM_TEST_SELF_ENTRY`, and `TERM_TEST_REPORT`:
 
-```tree
+```term
 load @term/test/corpus
   find tree-files
 load @term/test/self
@@ -44,10 +44,10 @@ load @term/test/self
 load @term/base/file
   find read, name read-file
 
-test <every fixture checks cleanly>
+test 'every fixture checks cleanly'
   take file, like text
-    walk tree-files(<test/fixture>)
-  save ran, run-self(make list, <check>, file)
+    walk tree-files('test/fixture')
+  save ran, run-self(make list, 'check', file)
   want hold, is-equal(ran.code, 0)
 ```
 
@@ -55,23 +55,23 @@ Use `run-self(args, dir?, limit_ms?, env?)`, `run-self-with-input(args, stdin, d
 
 ## Snapshots (`want snapshot` and `--update`)
 
-`want snapshot, <text>` checks string output against `<file>.snapshot.tree` beside the test (indexed by case label inside walked tests). Generate or refresh snapshot stores on Node with `term test --update`, then verify all native backends against the same golden store:
+`want snapshot, <text>` checks string output against `<file>.snapshot.term` beside the test (indexed by case label inside walked tests). Generate or refresh snapshot stores on Node with `term test --update`, then verify all native backends against the same golden store:
 
-```tree
+```term
 task render
   take title, like text
   like text
-  back <\<h1\>{title}\</h1\>>
+  back '<h1>{title}</h1>'
 
-test <renders heading>
-  want snapshot, render(<Hello>)
+test 'renders heading'
+  want snapshot, render('Hello')
 ```
 
-The stored `test/page.snapshot.tree` data file records one list entry per test phrase:
+The stored `test/page.snapshot.term` data file records one list entry per test phrase:
 
-```tree
-list <renders heading>
-  <\<h1\>Hello\</h1\>>
+```term
+list 'renders heading'
+  '<h1>Hello</h1>'
 ```
 
 ```sh
@@ -83,8 +83,8 @@ term test --environment rust
 
 Adding `take <param>, like <type>` lines at the top of a `test` without `walk` runs 100 deterministic seeded inputs (`number`, `text`, `boolean`, and nested `list`s, though not `form`, `hash`, `float`, or async calls inside the body) and shrinks failing counterexamples toward zero or empty (`at n 10`):
 
-```tree
-test <addition commutes for numbers>
+```term
+test 'addition commutes for numbers'
   take a, like number
   take b, like number
   want hold, is-equal add(a, b), add(b, a)
@@ -92,7 +92,7 @@ test <addition commutes for numbers>
 
 For universal arithmetic and equality properties verified statically at compile time (and checked across `term test`, `term build`, and `term prove`), declare a `rule` with `seat`, optional `have` preconditions, and `show` / `show miss`:
 
-```tree
+```term
 task double
   take n, like integer
   like integer
@@ -105,7 +105,7 @@ rule double-is-sum
 
 Proven laws produce a silent pass (`proofs checked`), small counterexamples refute with `unproven`, and unreached branches or nonlinear expressions fail closed with `unchecked-hold` without falling back to random sampling. Place deliberately false control files under `test/case/` with header `# ... Expected: N.` so `term test` verifies that the prover emits exact `N` proof refusals with zero unrelated diagnostics:
 
-```tree
+```term
 # Expected: 2.
 rule double-is-one-more
   seat n, like integer
@@ -120,9 +120,9 @@ rule double-is-at-least-n
 
 | flag | purpose |
 | --- | --- |
-| `[filter]` | Substring filter matching file paths/text, or explicit `.tree` path (exits `2` if missing or testless) |
+| `[filter]` | Substring filter matching file paths/text, or explicit `.term` path (exits `2` if missing or testless) |
 | `--case <phrase>` | Case-insensitive filter over test phrases/names (exits `2` if zero match) |
-| `--update` | Write `want snapshot` outputs into `.snapshot.tree` stores (Node) |
+| `--update` | Write `want snapshot` outputs into `.snapshot.term` stores (Node) |
 | `--environment <env>` (`--env`) | Execute suite on `node` (default), `rust`, `swift`, or `kotlin` in isolated child processes |
 | `--watch` (`-w`) | Re-run affected test files on save (`--merged` or native `--environment` re-runs all) |
 | `--merged` | Compile each test file whole instead of sharing compiled units |
@@ -145,8 +145,8 @@ Supported flags are `[glob]`, `--runs <N>` (default `3000`), `--seeds <N>` (defa
 Any zero-argument task named `time-<name>` is benchmarked automatically on Node (10 warmups then 100 timed calls) reporting `mean`, `median`, `ops/sec`, and `cv`. Both a `> 5%` mean shift and Welch's t-test (`t > 2`) are required before `--compare` reports an improvement (`↓`) or regression (`↑`).
 
 ```sh
-term benchmark --file code/bench.tree --save main
-term benchmark --file code/bench.tree --compare main --fail-on-regression 20
+term benchmark --file code/bench.term --save main
+term benchmark --file code/bench.term --compare main --fail-on-regression 20
 term benchmark compare demo --target rust --runs 10 --quick --check
 ```
 
@@ -156,7 +156,7 @@ CPU and heap profiling on Node runs via `term profile <file> [--cpu] [--memory] 
 
 ## Formatting and Linting (`term format`, `term lint`)
 
-Run `term format [paths...] [--check] [--list]` (`fmt` alias) to apply two-space indents, 84-column wraps, and single blank lines between top-level blocks and inside tasks between `take`, `like`, and body, checking both AST round-trip equality and milled meaning (`milled-meaning.tree`) before rewriting files (`--check` exits `1` when unformatted, and `--list` prints canonical output to stdout).
+Run `term format [paths...] [--check] [--list]` (`fmt` alias) to apply two-space indents, 84-column wraps, and single blank lines between top-level blocks and inside tasks between `take`, `like`, and body, checking both AST round-trip equality and milled meaning (`milled-meaning.term`) before rewriting files (`--check` exits `1` when unformatted, and `--list` prints canonical output to stdout).
 
 Run `term lint [paths...] [--fix]` for catalog rules `L001` through `L055` (`L004` `prefer-host-for-constant`, `L012` `no-identical-branches`, `L054` redundant `wait`, etc.), four raw-line rules (`L019` >84 chars, `L020` tabs, `L029` trailing spaces, `L030` >2 blank lines), and four manifest/import rules (`L050` `code` version key, `L051` `bear ./dir`, `L052` ambiguous `load`, `L055` inert manifest key). Silence one finding per line with `# lint off <Lxxx>`.
 
@@ -167,7 +167,7 @@ Run `term lint [paths...] [--fix]` for catalog rules `L001` through `L055` (`L00
 Place `hole` in any expression slot where the value is pending. Compilation emits `typed-hole` (JSON `code: 54`, lookup `0036`) with the inferred type and up to 12 matching in-scope bindings or tasks. Fast single-file type checking with project import resolution runs via `term check`:
 
 ```sh
-term check code/app.tree --fix --format json
+term check code/app.term --fix --format json
 ```
 
 The JSON payload uses 0-based lines and columns (`{ok, diagnostics: [{code, name, severity, message, hint, file, span, fixes: [{title, sure, edits}]}], applied?, refused?}`). Passing `--fix` applies `sure: true` edits (`note-private`, `note-metadata`) up to 4 rounds while leaving guesses (`sure: false`) for the caller. Use `term check view [path] [--find]` to validate sandboxed `view`-role documents.

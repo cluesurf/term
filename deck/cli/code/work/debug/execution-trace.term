@@ -1,0 +1,1296 @@
+# Deterministic time-travel and causal execution trace store for `term debug`.
+#
+# Records bounded execution events (`enter`, `exit`, `read`, `write`, `branch`,
+# `halt`, `checkpoint`), supports backward stepping, reverse-continue to prior
+# breakpoints or halts, arbitrary event navigation, backward value provenance
+# (`why-value`), transitive causal slicing (`causal-slice`), named checkpoints,
+# cursor-driven frame/variable projection, and JSONL persistence.
+#
+# Pure Term across Node and native backends with zero docks or host-only binds.
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/boolean
+  find not
+
+load @term/base/float
+  find to-decimal
+  find to-number
+
+load @term/base/text
+  find split
+  find trim
+  find ends-with
+
+load @term/base/path
+  find file-name, name path-file-name
+  find normalize-path
+
+load @term/base/json
+  find parse, name json-parse
+  find stringify, name json-stringify
+  find make-object, name json-object
+  find make-array, name json-array
+  find get-field, name json-field
+  find set-field, name json-set
+  find push-item, name json-push
+  find from-text, name json-text
+  find from-number, name json-from-number
+  find is-null, name json-is-null
+  find is-object, name json-is-object
+  find is-array, name json-is-array
+  find is-text, name json-is-text
+  find is-boolean, name json-is-boolean
+  find as-text, name json-as-text
+  find as-number, name json-as-number
+  find array-size, name json-array-size
+  find array-item, name json-array-item
+
+# ---- Public Forms ----
+form execution-event
+  link event-id, like number
+  link logical-time, like number
+  link kind, like text
+  link file, like text
+  link line, like number
+  link column, like number
+  link frame-id, like number
+  link task-name, like text
+  link variable, like text
+  link old-value, like text
+  link new-value, like text
+  link caused-by, like list, like number
+
+form trace-checkpoint
+  link checkpoint-id, like number
+  link label, like text
+  link cursor, like number
+  link event-id, like number
+  link logical-time, like number
+
+form execution-trace
+  mark shared
+  link events, like list, like execution-event
+  link cursor, like number
+  link next-event-id, like number
+  link next-logical-time, like number
+  link next-checkpoint-id, like number
+  link maximum-events, like number
+  link dropped-events, like number
+  link checkpoints, like list, like trace-checkpoint
+
+form trace-breakpoint
+  link file, like text
+  link line, like number
+
+form trace-navigation-result
+  link moved, like boolean
+  link cursor, like number
+  link reason, like text
+  link event, like maybe, like execution-event
+
+form trace-frame
+  link frame-id, like number
+  link task-name, like text
+  link file, like text
+  link line, like number
+  link column, like number
+
+form trace-variable
+  link name, like text
+  link value, like text
+  link frame-id, like number
+  link last-event-id, like number
+  link last-line, like number
+
+form value-provenance-step
+  link event-id, like number
+  link logical-time, like number
+  link kind, like text
+  link file, like text
+  link line, like number
+  link task-name, like text
+  link variable, like text
+  link old-value, like text
+  link new-value, like text
+  link caused-by, like list, like number
+
+form timeline-summary
+  link total-events, like number
+  link cursor, like number
+  link current-event-id, like number
+  link current-logical-time, like number
+  link dropped-events, like number
+  link enter-count, like number
+  link exit-count, like number
+  link read-count, like number
+  link write-count, like number
+  link branch-count, like number
+  link halt-count, like number
+  link checkpoint-count, like number
+  link checkpoints, like list, like trace-checkpoint
+
+# ---- Private Helpers ----
+task is-json-numeric
+  take value, like dynamic
+
+  like boolean
+
+  mark private
+
+  fork test, or(json-is-null(value), json-is-text(value))
+    hold
+      back false
+  fork test
+    or(json-is-boolean(value), or(json-is-array(value), json-is-object(value)))
+    hold
+      back false
+  back true
+
+task read-json-text
+  take object, like dynamic
+  take key, like text
+  take fallback, like text
+
+  like text
+
+  mark private
+
+  save value, json-field(object, key)
+
+  fork test, json-is-text(value)
+    hold
+      back json-as-text(value)
+  back fallback
+
+task read-json-number
+  take object, like dynamic
+  take key, like text
+  take fallback, like number
+
+  like number
+
+  mark private
+
+  save value, json-field(object, key)
+
+  fork test, is-json-numeric(value)
+    hold
+      back to-number(json-as-number(value))
+  back fallback
+
+task read-json-number-list
+  take object, like dynamic
+  take key, like text
+
+  like list, like number
+
+  mark private
+
+  save result, make list
+  save array, json-field(object, key)
+
+  fork test, not(json-is-array(array))
+    hold
+      back result
+  save total, json-array-size(array)
+  save index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      save item, json-array-item(array, index)
+      fork test, is-json-numeric(item)
+        hold
+          push(result, to-number(json-as-number(item)))
+      save index, add(index, 1)
+  back result
+
+task trace-file-matches
+  take left-path, like text
+  take right-path, like text
+
+  like boolean
+
+  mark private
+
+  fork test, or(is-equal(left-path, ''), is-equal(right-path, ''))
+    hold
+      back false
+  save left-clean, normalize-path(left-path)
+  save right-clean, normalize-path(right-path)
+
+  fork test, is-equal(left-clean, right-clean)
+    hold
+      back true
+  fork test, ends-with(right-clean, '/{left-clean}')
+    hold
+      back true
+  fork test, ends-with(left-clean, '/{right-clean}')
+    hold
+      back true
+  back is-equal(path-file-name(left-clean), path-file-name(right-clean))
+
+task matches-any-breakpoint
+  take event, like execution-event
+  take breakpoints, like list, like trace-breakpoint
+
+  like boolean
+
+  mark private
+
+  walk breakpoints
+    take breakpoint
+    fork test
+      and is-equal(event.line, breakpoint.line)
+        trace-file-matches(event.file, breakpoint.file)
+      hold
+        back true
+  back false
+
+task copy-number-list
+  take numbers, like list, like number
+
+  like list, like number
+
+  mark private
+
+  save copy, make list
+
+  walk numbers
+    take item
+    push(copy, item)
+  back copy
+
+task find-event-index
+  take trace, like execution-trace
+  take target-event-id, like number
+
+  like number
+
+  mark private
+
+  save index, 0
+  save total, trace.events.length
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      save event, get(trace.events, index)
+      fork test, is-equal(event.event-id, target-event-id)
+        hold
+          back index
+      save index, add(index, 1)
+  back -1
+
+task make-provenance-step
+  take event, like execution-event
+
+  like value-provenance-step
+
+  mark private
+
+  back
+    make value-provenance-step
+      bind event-id, event.event-id
+      bind logical-time, event.logical-time
+      bind kind, event.kind
+      bind file, event.file
+      bind line, event.line
+      bind task-name, event.task-name
+      bind variable, event.variable
+      bind old-value, event.old-value
+      bind new-value, event.new-value
+      bind caused-by, copy-number-list(event.caused-by)
+
+# ---- Construction & Recording ----
+# Create a fresh bounded deterministic execution trace store.
+task make-execution-trace
+  take maximum-events, like number, fall 10000
+
+  like execution-trace
+
+  save capacity, maximum-events
+
+  fork test, is-below(capacity, 1)
+    hold
+      save capacity, 1
+  back
+    make execution-trace
+      bind events, make list
+      bind cursor, -1
+      bind next-event-id, 1
+      bind next-logical-time, 1
+      bind next-checkpoint-id, 1
+      bind maximum-events, capacity
+      bind dropped-events, 0
+      bind checkpoints, make list
+
+# Return the execution event at the current cursor, or none when empty.
+task current-trace-event
+  take trace, like execution-trace
+
+  like maybe, like execution-event
+
+  fork test
+    or(is-below(trace.cursor, 0), not(is-below(trace.cursor, trace.events.length)))
+    hold
+      back make none
+  save found, get(trace.events, trace.cursor)
+  back make some, found
+
+# Record one deterministic execution event and advance the cursor to it.
+task record-trace-event
+  take trace, like execution-trace
+  take kind, like text
+  take file, like text
+  take line, like number
+  take column, like number
+  take frame-id, like number
+  take task-name, like text
+  take variable, like text
+  take old-value, like text
+  take new-value, like text
+  take caused-by, like list, like number
+
+  like execution-event
+
+  save assigned-id, trace.next-event-id
+  save assigned-time, trace.next-logical-time
+  save trace.next-event-id, add(assigned-id, 1)
+  save trace.next-logical-time, add(assigned-time, 1)
+
+  save created
+    make execution-event
+      bind event-id, assigned-id
+      bind logical-time, assigned-time
+      bind kind, kind
+      bind file, file
+      bind line, line
+      bind column, column
+      bind frame-id, frame-id
+      bind task-name, task-name
+      bind variable, variable
+      bind old-value, old-value
+      bind new-value, new-value
+      bind caused-by, copy-number-list(caused-by)
+  push(trace.events, created)
+
+  # Keep the event ring deterministically bounded.
+  fork test, is-above(trace.events.length, trace.maximum-events)
+    hold
+      save overflow, subtract(trace.events.length, trace.maximum-events)
+      save trimmed, make list
+      save index, overflow
+      save total, trace.events.length
+      walk test
+        hook test, is-below(index, total)
+        hook hold
+          push(trimmed, get(trace.events, index))
+          save index, add(index, 1)
+      save trace.events, trimmed
+      save trace.dropped-events, add(trace.dropped-events, overflow)
+      save updated-checkpoints, make list
+      walk trace.checkpoints
+        take checkpoint
+        save shifted, subtract(checkpoint.cursor, overflow)
+        fork test, is-below(shifted, 0)
+          hold
+            save shifted, 0
+        push updated-checkpoints
+          make trace-checkpoint
+            bind checkpoint-id, checkpoint.checkpoint-id
+            bind label, checkpoint.label
+            bind cursor, shifted
+            bind event-id, checkpoint.event-id
+            bind logical-time, checkpoint.logical-time
+      save trace.checkpoints, updated-checkpoints
+  save trace.cursor, subtract(trace.events.length, 1)
+  back created
+
+# ---- Time-Travel Navigation ----
+# Step forward by `steps` events along the recorded trace.
+task step-forward
+  take trace, like execution-trace
+  take steps, like number, fall 1
+
+  like trace-navigation-result
+
+  fork test, is-equal(trace.events.length, 0)
+    hold
+      back
+        make trace-navigation-result
+          bind moved, false
+          bind cursor, -1
+          bind reason, 'boundary'
+          bind event, make none
+  save delta, steps
+
+  fork test, is-below(delta, 1)
+    hold
+      save delta, 1
+  save last-index, subtract(trace.events.length, 1)
+  save target, add(trace.cursor, delta)
+
+  fork test, is-above(target, last-index)
+    hold
+      save target, last-index
+  save did-move, is-unequal(target, trace.cursor)
+  save trace.cursor, target
+  save reason, 'boundary'
+
+  fork test, did-move
+    hold
+      save reason, 'step'
+  back
+    make trace-navigation-result
+      bind moved, did-move
+      bind cursor, trace.cursor
+      bind reason, reason
+      bind event, current-trace-event(trace)
+
+# Step backward by `steps` events along the recorded trace.
+task step-back
+  take trace, like execution-trace
+  take steps, like number, fall 1
+
+  like trace-navigation-result
+
+  fork test, is-equal(trace.events.length, 0)
+    hold
+      back
+        make trace-navigation-result
+          bind moved, false
+          bind cursor, -1
+          bind reason, 'boundary'
+          bind event, make none
+  save delta, steps
+
+  fork test, is-below(delta, 1)
+    hold
+      save delta, 1
+  save target, subtract(trace.cursor, delta)
+
+  fork test, is-below(target, 0)
+    hold
+      save target, 0
+  save did-move, is-unequal(target, trace.cursor)
+  save trace.cursor, target
+  save reason, 'boundary'
+
+  fork test, did-move
+    hold
+      save reason, 'step'
+  back
+    make trace-navigation-result
+      bind moved, did-move
+      bind cursor, trace.cursor
+      bind reason, reason
+      bind event, current-trace-event(trace)
+
+# Reverse-continue backward from the cursor to the nearest prior breakpoint or halt event.
+task reverse-continue
+  take trace, like execution-trace
+  take breakpoints, like list, like trace-breakpoint
+
+  like trace-navigation-result
+
+  fork test, or(is-equal(trace.events.length, 0), is-maximum(trace.cursor, 0))
+    hold
+      back
+        make trace-navigation-result
+          bind moved, false
+          bind cursor, trace.cursor
+          bind reason, 'boundary'
+          bind event, current-trace-event(trace)
+  save offset, 1
+  save limit, trace.cursor
+
+  walk test
+    hook test, is-maximum(offset, limit)
+    hook hold
+      save candidate-index, subtract(trace.cursor, offset)
+      save event, get(trace.events, candidate-index)
+      fork test, matches-any-breakpoint(event, breakpoints)
+        hold
+          save trace.cursor, candidate-index
+          back
+            make trace-navigation-result
+              bind moved, true
+              bind cursor, candidate-index
+              bind reason, 'breakpoint'
+              bind event, make some, event
+      fork test, is-equal(event.kind, 'halt')
+        hold
+          save trace.cursor, candidate-index
+          back
+            make trace-navigation-result
+              bind moved, true
+              bind cursor, candidate-index
+              bind reason, 'halt'
+              bind event, make some, event
+      save offset, add(offset, 1)
+  save trace.cursor, 0
+  back
+    make trace-navigation-result
+      bind moved, true
+      bind cursor, 0
+      bind reason, 'entry'
+      bind event, current-trace-event(trace)
+
+# Move the trace cursor directly to the event with `target-event-id`.
+task goto-event
+  take trace, like execution-trace
+  take target-event-id, like number
+
+  like trace-navigation-result
+
+  save found-index, find-event-index(trace, target-event-id)
+
+  fork test, is-below(found-index, 0)
+    hold
+      back
+        make trace-navigation-result
+          bind moved, false
+          bind cursor, trace.cursor
+          bind reason, 'missing'
+          bind event, current-trace-event(trace)
+  save trace.cursor, found-index
+  back
+    make trace-navigation-result
+      bind moved, true
+      bind cursor, found-index
+      bind reason, 'goto'
+      bind event, current-trace-event(trace)
+
+# List all recorded events matching a source file and 1-based line for DAP `gotoTargets`.
+task goto-line-targets
+  take trace, like execution-trace
+  take file, like text
+  take line, like number
+
+  like list, like execution-event
+
+  save matches, make list
+
+  walk trace.events
+    take event
+    fork test
+      and(is-equal(event.line, line), trace-file-matches(event.file, file))
+      hold
+        push(matches, event)
+  back matches
+
+# ---- Checkpoints ----
+# Capture a named checkpoint at the current trace cursor.
+task create-checkpoint
+  take trace, like execution-trace
+  take label, like text
+
+  like trace-checkpoint
+
+  save checkpoint-id, trace.next-checkpoint-id
+  save trace.next-checkpoint-id, add(checkpoint-id, 1)
+  save chosen-label, label
+
+  fork test, is-equal(trim(chosen-label), '')
+    hold
+      save chosen-label, 'checkpoint-{checkpoint-id}'
+  save event-id, 0
+  save logical-time, 0
+
+  sift current-trace-event(trace)
+    case some
+      link current
+      save event-id, current.event-id
+      save logical-time, current.logical-time
+    case none
+      save event-id, 0
+  save created
+    make trace-checkpoint
+      bind checkpoint-id, checkpoint-id
+      bind label, chosen-label
+      bind cursor, trace.cursor
+      bind event-id, event-id
+      bind logical-time, logical-time
+  push(trace.checkpoints, created)
+  back created
+
+# Restore the trace cursor to a previously created checkpoint by id.
+task restore-checkpoint
+  take trace, like execution-trace
+  take checkpoint-id, like number
+
+  like trace-navigation-result
+
+  walk trace.checkpoints
+    take checkpoint
+    fork test, is-equal(checkpoint.checkpoint-id, checkpoint-id)
+      hold
+        fork test, is-above(checkpoint.event-id, 0)
+          hold
+            save located, find-event-index(trace, checkpoint.event-id)
+            fork test, not(is-below(located, 0))
+              hold
+                save trace.cursor, located
+                back
+                  make trace-navigation-result
+                    bind moved, true
+                    bind cursor, located
+                    bind reason, 'checkpoint'
+                    bind event, current-trace-event(trace)
+        save target-cursor, checkpoint.cursor
+        fork test, is-equal(trace.events.length, 0)
+          hold
+            save trace.cursor, -1
+            back
+              make trace-navigation-result
+                bind moved, false
+                bind cursor, -1
+                bind reason, 'checkpoint'
+                bind event, make none
+        fork test, is-below(target-cursor, 0)
+          hold
+            save target-cursor, 0
+        save last-index, subtract(trace.events.length, 1)
+        fork test, is-above(target-cursor, last-index)
+          hold
+            save target-cursor, last-index
+        save trace.cursor, target-cursor
+        back
+          make trace-navigation-result
+            bind moved, true
+            bind cursor, target-cursor
+            bind reason, 'checkpoint'
+            bind event, current-trace-event(trace)
+  back
+    make trace-navigation-result
+      bind moved, false
+      bind cursor, trace.cursor
+      bind reason, 'missing'
+      bind event, current-trace-event(trace)
+
+# ---- Causal Provenance & Slicing ----
+# Compute the chronological backward provenance chain explaining how `variable-name`
+# obtained its value at the current cursor (both prior writes and causal predecessors).
+task why-value
+  take trace, like execution-trace
+  take variable-name, like text
+  take frame-id, like number, fall 0
+
+  like list, like value-provenance-step
+
+  save empty, make list
+
+  fork test
+    or is-equal(trace.events.length, 0)
+      or(is-below(trace.cursor, 0), is-equal(variable-name, ''))
+    hold
+      back empty
+  save limit, trace.cursor
+
+  fork test, not(is-below(limit, trace.events.length))
+    hold
+      save limit, subtract(trace.events.length, 1)
+  save needed, make hash
+  save found-write, false
+  save reverse-steps, make list
+  save step, 0
+
+  walk test
+    hook test, is-maximum(step, limit)
+    hook hold
+      save index, subtract(limit, step)
+      save event, get(trace.events, index)
+      save id-key, '{event.event-id}'
+      save matches-frame, or(is-equal(frame-id, 0), is-equal(event.frame-id, frame-id))
+      save is-target-write
+        and is-equal(event.kind, 'write')
+          and(is-equal(event.variable, variable-name), matches-frame)
+      save include-event, or(is-target-write, needed.has(id-key))
+      fork test, include-event
+        hold
+          fork test, is-target-write
+            hold
+              save found-write, true
+          push(reverse-steps, make-provenance-step(event))
+          walk event.caused-by
+            take parent-id
+            save parent-key, '{parent-id}'
+            save needed.{parent-key}, true
+      save step, add(step, 1)
+  fork test, not(found-write)
+    hold
+      back empty
+  save ordered, make list
+  save total, reverse-steps.length
+  save position, 0
+
+  walk test
+    hook test, is-below(position, total)
+    hook hold
+      save source-index, subtract(subtract(total, 1), position)
+      push(ordered, get(reverse-steps, source-index))
+      save position, add(position, 1)
+  back ordered
+
+# Compute the chronological transitive causal slice leading to `target-event-id`
+# (or the nearest halt/current event at or before cursor when `target-event-id <= 0`).
+task causal-slice
+  take trace, like execution-trace
+  take target-event-id, like number, fall 0
+
+  like list, like execution-event
+
+  save empty, make list
+
+  fork test, is-equal(trace.events.length, 0)
+    hold
+      back empty
+  save target-index, -1
+
+  fork test, is-above(target-event-id, 0)
+    hold
+      save target-index, find-event-index(trace, target-event-id)
+    miss
+      save limit, trace.cursor
+      fork test, is-below(limit, 0)
+        hold
+          save limit, subtract(trace.events.length, 1)
+      fork test, not(is-below(limit, trace.events.length))
+        hold
+          save limit, subtract(trace.events.length, 1)
+      save scan, 0
+      walk test
+        hook test, is-maximum(scan, limit)
+        hook hold
+          save candidate-index, subtract(limit, scan)
+          save event, get(trace.events, candidate-index)
+          fork test, and(is-below(target-index, 0), is-equal(event.kind, 'halt'))
+            hold
+              save target-index, candidate-index
+          save scan, add(scan, 1)
+      fork test, is-below(target-index, 0)
+        hold
+          save target-index, limit
+  fork test, is-below(target-index, 0)
+    hold
+      back empty
+  save root-event, get(trace.events, target-index)
+  save needed, make hash
+  save root-key, '{root-event.event-id}'
+  save needed.{root-key}, true
+  save reverse-events, make list
+  save step, 0
+
+  walk test
+    hook test, is-maximum(step, target-index)
+    hook hold
+      save index, subtract(target-index, step)
+      save event, get(trace.events, index)
+      save id-key, '{event.event-id}'
+      fork test, needed.has(id-key)
+        hold
+          push(reverse-events, event)
+          walk event.caused-by
+            take parent-id
+            save parent-key, '{parent-id}'
+            save needed.{parent-key}, true
+      save step, add(step, 1)
+  save ordered, make list
+  save total, reverse-events.length
+  save position, 0
+
+  walk test
+    hook test, is-below(position, total)
+    hook hold
+      save source-index, subtract(subtract(total, 1), position)
+      push(ordered, get(reverse-events, source-index))
+      save position, add(position, 1)
+  back ordered
+
+# ---- Timeline Summary & Cursor Projections ----
+# Summarize the recorded timeline counts, cursor position, and checkpoints.
+task build-timeline-summary
+  take trace, like execution-trace
+
+  like timeline-summary
+
+  save enter-count, 0
+  save exit-count, 0
+  save read-count, 0
+  save write-count, 0
+  save branch-count, 0
+  save halt-count, 0
+  save checkpoint-count, 0
+
+  walk trace.events
+    take event
+    fork test, is-equal(event.kind, 'enter')
+      hold
+        save enter-count, add(enter-count, 1)
+    fork test, is-equal(event.kind, 'exit')
+      hold
+        save exit-count, add(exit-count, 1)
+    fork test, is-equal(event.kind, 'read')
+      hold
+        save read-count, add(read-count, 1)
+    fork test, is-equal(event.kind, 'write')
+      hold
+        save write-count, add(write-count, 1)
+    fork test, is-equal(event.kind, 'branch')
+      hold
+        save branch-count, add(branch-count, 1)
+    fork test, is-equal(event.kind, 'halt')
+      hold
+        save halt-count, add(halt-count, 1)
+    fork test, is-equal(event.kind, 'checkpoint')
+      hold
+        save checkpoint-count, add(checkpoint-count, 1)
+  save current-event-id, 0
+  save current-logical-time, 0
+
+  sift current-trace-event(trace)
+    case some
+      link current
+      save current-event-id, current.event-id
+      save current-logical-time, current.logical-time
+    case none
+      save current-event-id, 0
+  back
+    make timeline-summary
+      bind total-events, trace.events.length
+      bind cursor, trace.cursor
+      bind current-event-id, current-event-id
+      bind current-logical-time, current-logical-time
+      bind dropped-events, trace.dropped-events
+      bind enter-count, enter-count
+      bind exit-count, exit-count
+      bind read-count, read-count
+      bind write-count, write-count
+      bind branch-count, branch-count
+      bind halt-count, halt-count
+      bind checkpoint-count, checkpoint-count
+      bind checkpoints, trace.checkpoints
+
+# Project the active call stack at the current trace cursor, innermost frame first.
+task project-trace-frames
+  take trace, like execution-trace
+
+  like list, like trace-frame
+
+  save stack, make list
+
+  fork test, or(is-equal(trace.events.length, 0), is-below(trace.cursor, 0))
+    hold
+      back stack
+  save limit, trace.cursor
+
+  fork test, not(is-below(limit, trace.events.length))
+    hold
+      save limit, subtract(trace.events.length, 1)
+  save index, 0
+
+  walk test
+    hook test, is-maximum(index, limit)
+    hook hold
+      save event, get(trace.events, index)
+      fork test, is-equal(event.kind, 'enter')
+        hold
+          push stack
+            make trace-frame
+              bind frame-id, event.frame-id
+              bind task-name, event.task-name
+              bind file, event.file
+              bind line, event.line
+              bind column, event.column
+        miss
+          fork test, is-equal(event.kind, 'exit')
+            hold
+              save kept, make list
+              save removed, false
+              save stack-index, 0
+              save stack-total, stack.length
+              walk test
+                hook test, is-below(stack-index, stack-total)
+                hook hold
+                  save existing, get(stack, stack-index)
+                  save is-match
+                    and not(removed)
+                      is-equal(existing.frame-id, event.frame-id)
+                  fork test, is-match
+                    hold
+                      save removed, true
+                    miss
+                      push(kept, existing)
+                  save stack-index, add(stack-index, 1)
+              save stack, kept
+            miss
+              save updated, make list
+              save touched, false
+              walk stack
+                take existing
+                fork test, is-equal(existing.frame-id, event.frame-id)
+                  hold
+                    save touched, true
+                    save resolved-name, existing.task-name
+                    fork test, is-unequal(event.task-name, '')
+                      hold
+                        save resolved-name, event.task-name
+                    push updated
+                      make trace-frame
+                        bind frame-id, existing.frame-id
+                        bind task-name, resolved-name
+                        bind file, event.file
+                        bind line, event.line
+                        bind column, event.column
+                  miss
+                    push(updated, existing)
+              fork test, not(touched)
+                hold
+                  save fallback-name, event.task-name
+                  fork test, is-equal(fallback-name, '')
+                    hold
+                      save fallback-name, 'main'
+                  push updated
+                    make trace-frame
+                      bind frame-id, event.frame-id
+                      bind task-name, fallback-name
+                      bind file, event.file
+                      bind line, event.line
+                      bind column, event.column
+              save stack, updated
+      save index, add(index, 1)
+  # Return innermost frame first (standard DAP stack order).
+  save ordered, make list
+  save total, stack.length
+  save position, 0
+
+  walk test
+    hook test, is-below(position, total)
+    hook hold
+      save source-index, subtract(subtract(total, 1), position)
+      push(ordered, get(stack, source-index))
+      save position, add(position, 1)
+  back ordered
+
+# Project live variable bindings for `frame-id` (or all frames when `frame-id == 0`)
+# at the current trace cursor.
+task project-trace-variables
+  take trace, like execution-trace
+  take frame-id, like number, fall 0
+
+  like list, like trace-variable
+
+  save variables, make list
+
+  fork test, or(is-equal(trace.events.length, 0), is-below(trace.cursor, 0))
+    hold
+      back variables
+  save limit, trace.cursor
+
+  fork test, not(is-below(limit, trace.events.length))
+    hold
+      save limit, subtract(trace.events.length, 1)
+  save index, 0
+
+  walk test
+    hook test, is-maximum(index, limit)
+    hook hold
+      save event, get(trace.events, index)
+      fork test, is-equal(event.kind, 'exit')
+        hold
+          save remaining, make list
+          walk variables
+            take binding
+            fork test, is-unequal(binding.frame-id, event.frame-id)
+              hold
+                push(remaining, binding)
+          save variables, remaining
+      fork test
+        and is-equal(event.kind, 'write')
+          and is-unequal(event.variable, '')
+            or(is-equal(frame-id, 0), is-equal(event.frame-id, frame-id))
+        hold
+          save replaced, false
+          save refreshed, make list
+          walk variables
+            take binding
+            fork test
+              and is-equal(binding.name, event.variable)
+                is-equal(binding.frame-id, event.frame-id)
+              hold
+                save replaced, true
+                push refreshed
+                  make trace-variable
+                    bind name, event.variable
+                    bind value, event.new-value
+                    bind frame-id, event.frame-id
+                    bind last-event-id, event.event-id
+                    bind last-line, event.line
+              miss
+                push(refreshed, binding)
+          fork test, not(replaced)
+            hold
+              push refreshed
+                make trace-variable
+                  bind name, event.variable
+                  bind value, event.new-value
+                  bind frame-id, event.frame-id
+                  bind last-event-id, event.event-id
+                  bind last-line, event.line
+          save variables, refreshed
+      save index, add(index, 1)
+  back variables
+
+# ---- JSONL Codec ----
+task encode-event-json
+  take event, like execution-event
+
+  like text
+
+  mark private
+
+  save object, json-object()
+  save object, json-set(object, 'recordKind', json-text('event'))
+  save object
+    json-set(object, 'eventId', json-from-number(to-decimal(event.event-id)))
+  save object
+    json-set object
+      'logicalTime'
+      json-from-number(to-decimal(event.logical-time))
+  save object, json-set(object, 'kind', json-text(event.kind))
+  save object, json-set(object, 'file', json-text(event.file))
+  save object, json-set(object, 'line', json-from-number(to-decimal(event.line)))
+  save object
+    json-set(object, 'column', json-from-number(to-decimal(event.column)))
+  save object
+    json-set(object, 'frameId', json-from-number(to-decimal(event.frame-id)))
+  save object, json-set(object, 'taskName', json-text(event.task-name))
+  save object, json-set(object, 'variable', json-text(event.variable))
+  save object, json-set(object, 'oldValue', json-text(event.old-value))
+  save object, json-set(object, 'newValue', json-text(event.new-value))
+  save parents, json-array()
+
+  walk event.caused-by
+    take parent-id
+    save parents, json-push(parents, json-from-number(to-decimal(parent-id)))
+  save object, json-set(object, 'causedBy', parents)
+  back json-stringify(object)
+
+task encode-checkpoint-json
+  take checkpoint, like trace-checkpoint
+
+  like text
+
+  mark private
+
+  save object, json-object()
+  save object, json-set(object, 'recordKind', json-text('checkpoint'))
+  save object
+    json-set object
+      'checkpointId'
+      json-from-number(to-decimal(checkpoint.checkpoint-id))
+  save object, json-set(object, 'label', json-text(checkpoint.label))
+  save object
+    json-set(object, 'cursor', json-from-number(to-decimal(checkpoint.cursor)))
+  save object
+    json-set object
+      'eventId'
+      json-from-number(to-decimal(checkpoint.event-id))
+  save object
+    json-set object
+      'logicalTime'
+      json-from-number(to-decimal(checkpoint.logical-time))
+  back json-stringify(object)
+
+# Serialize an execution trace (events and checkpoints) to deterministic JSONL.
+task encode-trace-jsonl
+  take trace, like execution-trace
+
+  like text
+
+  save lines, make list
+
+  walk trace.events
+    take event
+    push(lines, encode-event-json(event))
+  walk trace.checkpoints
+    take checkpoint
+    push(lines, encode-checkpoint-json(checkpoint))
+  fork test, is-equal(lines.length, 0)
+    hold
+      back ''
+  back '{lines.join('\n')}\n'
+
+# Deserialize a JSONL execution trace string into an `execution-trace`.
+task decode-trace-jsonl
+  take jsonl-text, like text
+  take maximum-events, like number, fall 10000
+
+  like execution-trace
+
+  save trace, make-execution-trace(maximum-events)
+  save lines, split(jsonl-text, '\n')
+
+  walk lines
+    take raw-line
+    save cleaned, trim(raw-line)
+    fork test, is-equal(cleaned, '')
+      hold
+        turn next
+    save parsed, json-object()
+    save parsed-ok, false
+    fork
+      mark unsafe
+      save candidate, json-parse(cleaned)
+      fork test, json-is-object(candidate)
+        hold
+          save parsed, candidate
+          save parsed-ok, true
+    halt take
+      take problem
+      save parsed-ok, false
+    fork test, not(parsed-ok)
+      hold
+        turn next
+    save record-kind
+      read-json-text
+        bind object, parsed
+        bind key, 'recordKind'
+        bind fallback, 'event'
+    fork test, is-equal(record-kind, 'checkpoint')
+      hold
+        save checkpoint-id
+          read-json-number
+            bind object, parsed
+            bind key, 'checkpointId'
+            bind fallback, trace.next-checkpoint-id
+        save label
+          read-json-text
+            bind object, parsed
+            bind key, 'label'
+            bind fallback, 'checkpoint-{checkpoint-id}'
+        save cursor
+          read-json-number
+            bind object, parsed
+            bind key, 'cursor'
+            bind fallback, 0
+        save event-id
+          read-json-number
+            bind object, parsed
+            bind key, 'eventId'
+            bind fallback, 0
+        save logical-time
+          read-json-number
+            bind object, parsed
+            bind key, 'logicalTime'
+            bind fallback, 0
+        push trace.checkpoints
+          make trace-checkpoint
+            bind checkpoint-id, checkpoint-id
+            bind label, label
+            bind cursor, cursor
+            bind event-id, event-id
+            bind logical-time, logical-time
+        fork test, not(is-below(checkpoint-id, trace.next-checkpoint-id))
+          hold
+            save trace.next-checkpoint-id, add(checkpoint-id, 1)
+        turn next
+    save event-id
+      read-json-number
+        bind object, parsed
+        bind key, 'eventId'
+        bind fallback, trace.next-event-id
+    save logical-time
+      read-json-number
+        bind object, parsed
+        bind key, 'logicalTime'
+        bind fallback, trace.next-logical-time
+    save kind
+      read-json-text
+        bind object, parsed
+        bind key, 'kind'
+        bind fallback, 'step'
+    save file
+      read-json-text
+        bind object, parsed
+        bind key, 'file'
+        bind fallback, ''
+    save line
+      read-json-number
+        bind object, parsed
+        bind key, 'line'
+        bind fallback, 1
+    save column
+      read-json-number
+        bind object, parsed
+        bind key, 'column'
+        bind fallback, 1
+    save frame-id
+      read-json-number
+        bind object, parsed
+        bind key, 'frameId'
+        bind fallback, 1
+    save task-name
+      read-json-text
+        bind object, parsed
+        bind key, 'taskName'
+        bind fallback, ''
+    save variable
+      read-json-text
+        bind object, parsed
+        bind key, 'variable'
+        bind fallback, ''
+    save old-value
+      read-json-text
+        bind object, parsed
+        bind key, 'oldValue'
+        bind fallback, ''
+    save new-value
+      read-json-text
+        bind object, parsed
+        bind key, 'newValue'
+        bind fallback, ''
+    save caused-by, read-json-number-list(parsed, 'causedBy')
+    push trace.events
+      make execution-event
+        bind event-id, event-id
+        bind logical-time, logical-time
+        bind kind, kind
+        bind file, file
+        bind line, line
+        bind column, column
+        bind frame-id, frame-id
+        bind task-name, task-name
+        bind variable, variable
+        bind old-value, old-value
+        bind new-value, new-value
+        bind caused-by, caused-by
+    fork test, not(is-below(event-id, trace.next-event-id))
+      hold
+        save trace.next-event-id, add(event-id, 1)
+    fork test, not(is-below(logical-time, trace.next-logical-time))
+      hold
+        save trace.next-logical-time, add(logical-time, 1)
+  fork test, is-above(trace.events.length, trace.maximum-events)
+    hold
+      save overflow, subtract(trace.events.length, trace.maximum-events)
+      save trimmed, make list
+      save index, overflow
+      save total, trace.events.length
+      walk test
+        hook test, is-below(index, total)
+        hook hold
+          push(trimmed, get(trace.events, index))
+          save index, add(index, 1)
+      save trace.events, trimmed
+      save trace.dropped-events, overflow
+  fork test, is-above(trace.events.length, 0)
+    hold
+      save trace.cursor, subtract(trace.events.length, 1)
+  back trace

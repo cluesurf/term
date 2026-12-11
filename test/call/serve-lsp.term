@@ -1,0 +1,490 @@
+note 'native pure-Term LSP server: framing, lifecycle, diagnostics, hover, definition, symbols, completion, formatting, inlay hints, semantic tokens, code actions, proof state, and shutdown'
+
+load @term/cli/work/serve/lsp
+  find make-native-lsp
+  find handle-lsp-message
+  find encode-lsp-message
+  find make-lsp-reader
+  find feed-lsp-bytes
+
+load @term/base/bytes
+  find from-text, name bytes-from-text
+  find slice, name cut-bytes
+  find length, name byte-count
+
+load @term/base/json
+  find parse, name json-parse
+  find stringify, name json-stringify
+  find make-object, name json-object
+  find make-array, name json-array
+  find set-field, name json-set
+  find push-item, name json-push
+  find from-text, name json-text
+  find from-number, name json-number
+  find from-boolean, name json-boolean
+  find get-field, name json-field
+  find is-null, name json-is-null
+  find is-object, name json-is-object
+  find is-array, name json-is-array
+  find is-text, name json-is-text
+  find is-boolean, name json-is-boolean
+  find as-text, name json-as-text
+  find as-number, name json-as-number
+  find as-boolean, name json-as-boolean
+  find array-size, name json-array-size
+  find array-item, name json-array-item
+
+load @term/base/float
+  find to-decimal
+  find to-number
+
+load @term/base/list
+  find contains
+
+load @term/base/text
+  find contains, name text-contains
+  find starts-with
+
+load @term/base/path
+  find join, name path-join
+
+load @term/base/file/blocking
+  find write-path
+
+load @term/base/file/directory
+  find make, name make-directory
+
+load @term/base/test/temp
+  find temp-folder
+
+task build-request
+  take request-id, like number
+  take method, like text
+  take parameters, like dynamic
+
+  like text
+
+  save packet, json-object()
+  save packet, json-set(packet, 'jsonrpc', json-text('2.0'))
+  save packet, json-set(packet, 'id', json-number(to-decimal(request-id)))
+  save packet, json-set(packet, 'method', json-text(method))
+  save packet, json-set(packet, 'params', parameters)
+  back json-stringify(packet)
+
+task build-notification
+  take method, like text
+  take parameters, like dynamic
+
+  like text
+
+  save packet, json-object()
+  save packet, json-set(packet, 'jsonrpc', json-text('2.0'))
+  save packet, json-set(packet, 'method', json-text(method))
+  save packet, json-set(packet, 'params', parameters)
+  back json-stringify(packet)
+
+task document-identifier
+  take uri, like text
+
+  like dynamic
+
+  save item, json-object()
+  back json-set(item, 'uri', json-text(uri))
+
+task position-object
+  take line, like number
+  take character, like number
+
+  like dynamic
+
+  save point, json-object()
+  save point, json-set(point, 'line', json-number(to-decimal(line)))
+  back json-set(point, 'character', json-number(to-decimal(character)))
+
+task range-object
+  take start-line, like number
+  take start-character, like number
+  take end-line, like number
+  take end-character, like number
+
+  like dynamic
+
+  save bounds, json-object()
+  save bounds, json-set(bounds, 'start', position-object(start-line, start-character))
+  back json-set(bounds, 'end', position-object(end-line, end-character))
+
+task open-document-parameters
+  take uri, like text
+  take content, like text
+  take version, like number
+
+  like dynamic
+
+  save text-document, json-object()
+  save text-document, json-set(text-document, 'uri', json-text(uri))
+  save text-document, json-set(text-document, 'languageId', json-text('term'))
+  save text-document, json-set(text-document, 'version', json-number(to-decimal(version)))
+  save text-document, json-set(text-document, 'text', json-text(content))
+  save parameters, json-object()
+  back json-set(parameters, 'textDocument', text-document)
+
+task cursor-parameters
+  take uri, like text
+  take line, like number
+  take character, like number
+
+  like dynamic
+
+  save parameters, json-object()
+  save parameters, json-set(parameters, 'textDocument', document-identifier(uri))
+  back json-set(parameters, 'position', position-object(line, character))
+
+task make-fixture-workspace
+  like text
+
+  save workspace, temp-folder('term-lsp-')
+  make-directory(path-join(workspace, 'code'))
+  save manifest
+    text
+      deck @local/lsp-fixture
+        mark '0.1.0'
+  write-path(path-join(workspace, 'deck.term'), manifest)
+  back workspace
+
+task sample-module-source
+  like text
+
+  back
+    text
+      # Double a number cleanly.
+      task double-number
+        take value, like number
+
+        like number
+
+        back add(value, value)
+
+      form point
+        link horizontal, like number
+        link vertical, like number
+
+      task compute-sum
+        take origin, like point
+
+        like number
+
+        save doubled, double-number(origin.horizontal)
+        back add(doubled, origin.vertical)
+
+      rule double-at-least-self
+        seat value, like natural-number
+        show hold, is-minimum(add(value, value), value)
+
+# ---- 1. Framing ----
+
+test 'Content-Length framing encodes and reassembles split chunks'
+  save payload, '{"jsonrpc":"2.0","id":1,"method":"shutdown"}'
+  save framed, encode-lsp-message(payload)
+  save all-bytes, bytes-from-text(framed)
+  save head-chunk
+    cut-bytes
+      bind value, all-bytes
+      bind start, 0
+      bind end, 12
+  save tail-chunk
+    cut-bytes
+      bind value, all-bytes
+      bind start, 12
+      bind end, byte-count(all-bytes)
+  save reader, make-lsp-reader()
+  save first-batch, feed-lsp-bytes(reader, head-chunk)
+  save second-batch, feed-lsp-bytes(reader, tail-chunk)
+  want hold
+    and is-equal(first-batch.length, 0)
+      and is-equal(second-batch.length, 1)
+        and is-equal(second-batch.0, payload)
+          starts-with(framed, 'Content-Length: ')
+
+# ---- 2. Lifecycle ----
+
+test 'initialize exposes LSP capabilities and initialized emits no response'
+  save workspace, make-fixture-workspace()
+  save server, make-native-lsp(workspace)
+  save initialize-parameters, json-object()
+  save initialize-parameters, json-set(initialize-parameters, 'rootPath', json-text(workspace))
+  save replies, handle-lsp-message(server, build-request(1, 'initialize', initialize-parameters))
+  save parsed, json-parse(replies.0)
+  save result, json-field(parsed, 'result')
+  save capabilities, json-field(result, 'capabilities')
+  save server-notice, json-field(result, 'serverInfo')
+  save initialized-replies, handle-lsp-message(server, build-notification('initialized', json-object()))
+  want hold
+    and is-equal(replies.length, 1)
+      and is-equal(initialized-replies.length, 0)
+        and is-equal(json-as-text(json-field(capabilities, 'positionEncoding')), 'utf-16')
+          and json-as-boolean(json-field(capabilities, 'hoverProvider'))
+            and json-as-boolean(json-field(capabilities, 'definitionProvider'))
+              and json-as-boolean(json-field(capabilities, 'documentSymbolProvider'))
+                and json-as-boolean(json-field(capabilities, 'documentFormattingProvider'))
+                  and json-as-boolean(json-field(capabilities, 'inlayHintProvider'))
+                    and json-is-object(json-field(capabilities, 'semanticTokensProvider'))
+                      is-equal(json-as-text(json-field(server-notice, 'name')), 'term')
+
+# ---- 3. Diagnostics, didOpen, didChange, didClose ----
+
+test 'didOpen publishes diagnostics and pull diagnostics reports unknown names'
+  save workspace, make-fixture-workspace()
+  save server, make-native-lsp(workspace)
+  save file-path, path-join(workspace, 'code/broken.term')
+  save uri, 'file://{file-path}'
+  save broken-source
+    text
+      task broken
+        like number
+        back read missing-name
+  save open-replies
+    handle-lsp-message(server, build-notification('textDocument/didOpen', open-document-parameters(uri, broken-source, 1)))
+  save notification, json-parse(open-replies.0)
+  save published-items, json-field(json-field(notification, 'params'), 'diagnostics')
+  save pull-parameters, json-object()
+  save pull-parameters, json-set(pull-parameters, 'textDocument', document-identifier(uri))
+  save pull-replies, handle-lsp-message(server, build-request(2, 'textDocument/diagnostic', pull-parameters))
+  save pull-result, json-field(json-parse(pull-replies.0), 'result')
+  save pull-items, json-field(pull-result, 'items')
+  save close-parameters, json-object()
+  save close-parameters, json-set(close-parameters, 'textDocument', document-identifier(uri))
+  save close-replies, handle-lsp-message(server, build-notification('textDocument/didClose', close-parameters))
+  save cleared, json-field(json-field(json-parse(close-replies.0), 'params'), 'diagnostics')
+  want hold
+    and is-equal(json-as-text(json-field(notification, 'method')), 'textDocument/publishDiagnostics')
+      and is-above(json-array-size(published-items), 0)
+        and is-equal(json-as-text(json-field(pull-result, 'kind')), 'full')
+          and is-above(json-array-size(pull-items), 0)
+            is-equal(json-array-size(cleared), 0)
+
+# ---- 4. Hover, Definition, DocumentSymbol ----
+
+test 'hover, definition, and documentSymbol resolve declarations and documentation comments'
+  save workspace, make-fixture-workspace()
+  save server, make-native-lsp(workspace)
+  save file-path, path-join(workspace, 'code/sample.term')
+  save uri, 'file://{file-path}'
+  handle-lsp-message(server, build-notification('textDocument/didOpen', open-document-parameters(uri, sample-module-source(), 1)))
+
+  # Line 17: `  save doubled, double-number(origin.horizontal)` -> hover & definition on `double-number`
+  save hover-replies, handle-lsp-message(server, build-request(10, 'textDocument/hover', cursor-parameters(uri, 17, 18)))
+  save hover-value, json-as-text(json-field(json-field(json-field(json-parse(hover-replies.0), 'result'), 'contents'), 'value'))
+
+  save definition-replies, handle-lsp-message(server, build-request(11, 'textDocument/definition', cursor-parameters(uri, 17, 18)))
+  save definition-result, json-field(json-parse(definition-replies.0), 'result')
+  save definition-line, to-number(json-as-number(json-field(json-field(json-field(definition-result, 'range'), 'start'), 'line')))
+
+  save symbol-parameters, json-object()
+  save symbol-parameters, json-set(symbol-parameters, 'textDocument', document-identifier(uri))
+  save symbol-replies, handle-lsp-message(server, build-request(12, 'textDocument/documentSymbol', symbol-parameters))
+  save symbols, json-field(json-parse(symbol-replies.0), 'result')
+  save symbol-names, make list
+  save index, 0
+  save count, json-array-size(symbols)
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      symbol-names.push(json-as-text(json-field(json-array-item(symbols, index), 'name')))
+      save index, add(index, 1)
+  want hold
+    and text-contains(hover-value, 'task double-number')
+      and text-contains(hover-value, 'Double a number cleanly.')
+        and is-equal(definition-line, 1)
+          and contains(symbol-names, 'double-number')
+            and contains(symbol-names, 'point')
+              and contains(symbol-names, 'compute-sum')
+                contains(symbol-names, 'double-at-least-self')
+
+# ---- 5. Completion ----
+
+test 'completion offers local symbols, top-level tasks, and member fields'
+  save workspace, make-fixture-workspace()
+  save server, make-native-lsp(workspace)
+  save file-path, path-join(workspace, 'code/complete.term')
+  save uri, 'file://{file-path}'
+  handle-lsp-message(server, build-notification('textDocument/didOpen', open-document-parameters(uri, sample-module-source(), 1)))
+
+  # Member completion on `origin.horizontal` at column 35 (after `origin.`)
+  save member-replies, handle-lsp-message(server, build-request(20, 'textDocument/completion', cursor-parameters(uri, 17, 37)))
+  save member-items, json-field(json-field(json-parse(member-replies.0), 'result'), 'items')
+  save member-labels, make list
+  save index, 0
+  walk test
+    hook test, is-below(index, json-array-size(member-items))
+    hook hold
+      member-labels.push(json-as-text(json-field(json-array-item(member-items, index), 'label')))
+      save index, add(index, 1)
+
+  # Top-level + local completion on `double-number` prefix at line 17 column 20
+  save general-replies, handle-lsp-message(server, build-request(21, 'textDocument/completion', cursor-parameters(uri, 17, 20)))
+  save general-items, json-field(json-field(json-parse(general-replies.0), 'result'), 'items')
+  save general-labels, make list
+  save general-index, 0
+  walk test
+    hook test, is-below(general-index, json-array-size(general-items))
+    hook hold
+      general-labels.push(json-as-text(json-field(json-array-item(general-items, general-index), 'label')))
+      save general-index, add(general-index, 1)
+  want hold
+    and contains(member-labels, 'horizontal')
+      contains(general-labels, 'double-number')
+
+# ---- 6. Formatting ----
+
+test 'formatting returns canonical text edit for unformatted source'
+  save workspace, make-fixture-workspace()
+  save server, make-native-lsp(workspace)
+  save file-path, path-join(workspace, 'code/messy.term')
+  save uri, 'file://{file-path}'
+  save messy-source
+    text
+      task add-pair
+        take first,   like number
+        take second, like number
+        like number
+        back add(first, second)
+  handle-lsp-message(server, build-notification('textDocument/didOpen', open-document-parameters(uri, messy-source, 1)))
+  save format-parameters, json-object()
+  save format-parameters, json-set(format-parameters, 'textDocument', document-identifier(uri))
+  save format-replies, handle-lsp-message(server, build-request(30, 'textDocument/formatting', format-parameters))
+  save edits, json-field(json-parse(format-replies.0), 'result')
+  save formatted-text, json-as-text(json-field(json-array-item(edits, 0), 'newText'))
+  want hold
+    and is-equal(json-array-size(edits), 1)
+      text-contains(formatted-text, 'take first, like number')
+
+# ---- 7. Inlay Hints Configuration Toggle ----
+
+test 'inlayHint respects workspace/didChangeConfiguration inlayHints.types toggle'
+  save workspace, make-fixture-workspace()
+  save server, make-native-lsp(workspace)
+  save file-path, path-join(workspace, 'code/inlay.term')
+  save uri, 'file://{file-path}'
+  save inlay-source
+    text
+      task demo
+        like number
+        save total, 42
+        back total
+  handle-lsp-message(server, build-notification('textDocument/didOpen', open-document-parameters(uri, inlay-source, 1)))
+  save hint-parameters, json-object()
+  save hint-parameters, json-set(hint-parameters, 'textDocument', document-identifier(uri))
+  save hint-parameters, json-set(hint-parameters, 'range', range-object(0, 0, 10, 0))
+
+  # Disabled by default
+  save before-replies, handle-lsp-message(server, build-request(40, 'textDocument/inlayHint', hint-parameters))
+  save before-hints, json-field(json-parse(before-replies.0), 'result')
+
+  # Enable via workspace/didChangeConfiguration
+  save inlay-configuration, json-object()
+  save inlay-configuration, json-set(inlay-configuration, 'types', json-boolean(true))
+  save term-configuration, json-object()
+  save term-configuration, json-set(term-configuration, 'inlayHints', inlay-configuration)
+  save settings-wrapper, json-object()
+  save settings-wrapper, json-set(settings-wrapper, 'term', term-configuration)
+  save configuration-parameters, json-object()
+  save configuration-parameters, json-set(configuration-parameters, 'settings', settings-wrapper)
+  handle-lsp-message(server, build-notification('workspace/didChangeConfiguration', configuration-parameters))
+
+  save after-replies, handle-lsp-message(server, build-request(41, 'textDocument/inlayHint', hint-parameters))
+  save after-hints, json-field(json-parse(after-replies.0), 'result')
+  save found-number-hint, false
+  save index, 0
+  walk test
+    hook test, is-below(index, json-array-size(after-hints))
+    hook hold
+      save label, json-as-text(json-field(json-array-item(after-hints, index), 'label'))
+      fork test, is-equal(label, ': number')
+        hold
+          save found-number-hint, true
+      save index, add(index, 1)
+  want hold
+    and is-equal(json-array-size(before-hints), 0)
+      found-number-hint
+
+# ---- 8. Semantic Tokens ----
+
+test 'semanticTokens/full emits 5-integer delta-encoded declaration tokens'
+  save workspace, make-fixture-workspace()
+  save server, make-native-lsp(workspace)
+  save file-path, path-join(workspace, 'code/tokens.term')
+  save uri, 'file://{file-path}'
+  handle-lsp-message(server, build-notification('textDocument/didOpen', open-document-parameters(uri, sample-module-source(), 1)))
+  save token-parameters, json-object()
+  save token-parameters, json-set(token-parameters, 'textDocument', document-identifier(uri))
+  save token-replies, handle-lsp-message(server, build-request(50, 'textDocument/semanticTokens/full', token-parameters))
+  save data, json-field(json-field(json-parse(token-replies.0), 'result'), 'data')
+  save size, json-array-size(data)
+  save remainder, subtract(size, multiply(to-number(to-decimal(divide(size, 5))), 5))
+  want hold
+    and is-above(size, 0)
+      is-equal(remainder, 0)
+
+# ---- 9. Code Actions and Proof State ----
+
+test 'codeAction offers quickfix for misspelled variable and term/proofState reports rule status'
+  save workspace, make-fixture-workspace()
+  save server, make-native-lsp(workspace)
+
+  # Code action for typo in identifier
+  save typo-path, path-join(workspace, 'code/typo.term')
+  save typo-uri, 'file://{typo-path}'
+  save typo-source
+    text
+      task read-count
+        take total, like number
+        like number
+        back totl
+  handle-lsp-message(server, build-notification('textDocument/didOpen', open-document-parameters(typo-uri, typo-source, 1)))
+  save action-parameters, json-object()
+  save action-parameters, json-set(action-parameters, 'textDocument', document-identifier(typo-uri))
+  save action-parameters, json-set(action-parameters, 'range', range-object(0, 0, 5, 0))
+  save action-replies, handle-lsp-message(server, build-request(60, 'textDocument/codeAction', action-parameters))
+  save actions, json-field(json-parse(action-replies.0), 'result')
+
+  # Proof state for sample module containing one rule
+  save proof-path, path-join(workspace, 'code/proofs.term')
+  save proof-uri, 'file://{proof-path}'
+  handle-lsp-message(server, build-notification('textDocument/didOpen', open-document-parameters(proof-uri, sample-module-source(), 1)))
+  save proof-parameters, json-object()
+  save proof-parameters, json-set(proof-parameters, 'textDocument', document-identifier(proof-uri))
+  save proof-replies, handle-lsp-message(server, build-request(61, 'term/proofState', proof-parameters))
+  save proof-result, json-field(json-parse(proof-replies.0), 'result')
+  save total-rules, to-number(json-as-number(json-field(proof-result, 'total')))
+  save solved-rules, to-number(json-as-number(json-field(proof-result, 'solved')))
+  want hold
+    and is-above(json-array-size(actions), 0)
+      and is-equal(total-rules, 1)
+        is-equal(solved-rules, 1)
+
+# ---- 10. Cancellation, Shutdown, and Exit ----
+
+test 'cancelRequest cancels matching id, shutdown rejects later requests, and exit marks exited'
+  save workspace, make-fixture-workspace()
+  save server, make-native-lsp(workspace)
+
+  save cancel-parameters, json-object()
+  save cancel-parameters, json-set(cancel-parameters, 'id', json-number(77))
+  handle-lsp-message(server, build-notification('$/cancelRequest', cancel-parameters))
+  save cancelled-replies, handle-lsp-message(server, build-request(77, 'textDocument/hover', cursor-parameters('file:///none.term', 0, 0)))
+  save cancelled-code, to-number(json-as-number(json-field(json-field(json-parse(cancelled-replies.0), 'error'), 'code')))
+
+  save shutdown-replies, handle-lsp-message(server, build-request(80, 'shutdown', json-object()))
+  save shutdown-result, json-field(json-parse(shutdown-replies.0), 'result')
+
+  save after-shutdown-replies, handle-lsp-message(server, build-request(81, 'initialize', json-object()))
+  save after-shutdown-code
+    to-number(json-as-number(json-field(json-field(json-parse(after-shutdown-replies.0), 'error'), 'code')))
+
+  save exit-replies, handle-lsp-message(server, build-notification('exit', json-object()))
+  want hold
+    and is-equal(cancelled-code, -32800)
+      and json-is-null(shutdown-result)
+        and is-equal(after-shutdown-code, -32600)
+          and is-equal(exit-replies.length, 0)
+            server.exited

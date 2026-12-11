@@ -2,7 +2,7 @@
 
 Term runs two static checkers in sequence before emitting code: a **surface inference checker** that solves types, enforces nominal masks, tracks exceptions, and checks single-use ownership, followed by a **dependent type kernel** that verifies proof terms and type-level indices.
 
-## Core types and built-ins
+## Base types and built-ins
 
 | Type | Meaning | TS | Rust | Swift | Kotlin |
 | --- | --- | --- | --- | --- | --- |
@@ -24,7 +24,7 @@ take headers
     like text
 ```
 
-Under `mark concise` in `role.tree`, `list T` shortens `like list, like T`.
+Under `mark concise` in `role.term`, `list T` shortens `like list, like T`.
 
 ### Numeric types and ranges
 
@@ -50,7 +50,7 @@ Strict compiler switches:
 
 ### Parametric generics (`head`)
 
-```tree
+```term
 form chain
   head t
   case chain-end
@@ -69,7 +69,7 @@ task identity
 - A recursive generic `form` referencing itself must supply its type arguments (`like chain t`, never bare `like chain`).
 - First-class task signatures nest under `like task`:
 
-```tree
+```term
 take visit
   like task
     take item, like number
@@ -78,7 +78,7 @@ take visit
 
 ## Algebraic forms and equality
 
-```tree
+```term
 form token
   mark tag, name kind
   case word
@@ -88,7 +88,7 @@ form token
 
 form user-error
   like absence
-    bind note, <User missing>
+    bind note, 'User missing'
     link user-id, like text
 ```
 
@@ -101,7 +101,7 @@ form user-error
 
 Masks are nominal typeclasses/traits (structural shape matching is rejected).
 
-```tree
+```term
 mask scorer
   task score
     take self
@@ -142,7 +142,7 @@ task double-score
 
 Term has no `null`. Use `need false` on a form field when omitted fields default to empty values, or use `@term/base/maybe` and `@term/base/result`:
 
-```tree
+```term
 load @term/base/maybe
   find maybe
 
@@ -165,12 +165,12 @@ form maybe-example
 - **`like unknown`**: accepts any Term value. Containers remain invariant (`list number` cannot pass as `list unknown`). By default, scalar `unknown` flows unchecked across typed seams unless `TERM_UNKNOWN_SEAM=1` is set to require narrowing first.
 - **Narrowing `unknown`**: use `fork test` with `is-number`, `is-float`, `is-text`, or `is-boolean`, or `sift` with concrete arms (`case number`, `case text`, `case point`, `case list` with `like T` + `link name`, `case hash` with `like K` + `like V` + `link name`) and a mandatory `miss` arm (`unknown` stays unnarrowed inside `miss`). Form variants with `case` or generics with `head` cannot be `sift` arms on `unknown`. Note TS narrows records structurally by field shape whereas Rust/Swift/Kotlin check nominal types.
 - **`like dynamic`**: unchecked FFI boundary type (`any` on TS/Swift/Kotlin, `Rc<dyn Any>` on Rust). Bypasses `TERM_UNKNOWN_SEAM=1`.
-- **Opaque handles (`dock type`)**: `dock type` / `load <any>, name socket-handle` exposes `socket-handle` as an opaque nominal type in Term while storing the host dynamic value at runtime.
+- **Opaque handles (`dock type`)**: `dock type` / `load 'any', name socket-handle` exposes `socket-handle` as an opaque nominal type in Term while storing the host dynamic value at runtime.
 - Both `unknown` and `dynamic` are declined by the dependent proof kernel.
 
 ## Ownership (`mark sole`) and encapsulation (`mark hide`)
 
-```tree
+```term
 form permit
   mark hide
   mark sole
@@ -196,7 +196,7 @@ After surface checking passes, the dependent elaborator and normalization-by-eva
 
 ### Indexed families and type erasure example
 
-```tree
+```term
 form nat
   case zero
   case succ

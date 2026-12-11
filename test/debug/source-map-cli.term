@@ -1,0 +1,182 @@
+note 'CLI --source-map emission: emit-program emits ECMA-426 .ts.map + sourceMappingURL and maps lines back in dap-server'
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/boolean
+  find not
+
+load @term/base/float
+  find to-number
+
+load @term/base/text
+  find contains
+
+load @term/base/path
+  find join, name path-join
+
+load @term/base/environment/path
+  find known-directory
+
+load @term/base/file/blocking
+  find exists, name path-exists
+  find read, name read-file-text
+  find write-path, name write-file-text
+
+load @term/base/file/create
+  find make-folder
+
+load @term/base/file/remove
+  find remove-all
+
+load @term/base/json
+  find parse, name parse-json
+  find get-field
+  find as-text
+  find as-number
+  find as-boolean
+  find array-size
+  find array-item
+
+load @term/base/process/current
+  find read, name current-process
+
+load ../../deck/cli/code/work/context/emission
+  find emit-program
+  find program-emit
+
+load ../../deck/cli/code/work/debug/dap-server
+  find generated-frame
+  find make-dap-session
+  find register-source-map-json
+  find set-generated-frames
+  find handle-dap-request
+
+task sample-term-program
+  like text
+
+  save lines, make list
+  lines.push 'task add-pair'
+  lines.push '  take left, like number'
+  lines.push '  take right, like number'
+  lines.push '  like number'
+  lines.push '  back add(left, right)'
+  lines.push ''
+  lines.push 'task triple-sum'
+  lines.push '  take value, like number'
+  lines.push '  like number'
+  lines.push '  back add-pair(value, add-pair(value, value))'
+  back '{lines.join('\n')}\n'
+
+test 'emit-program with source-map: true produces valid ECMA-426 JSON, sourceMappingURL, and DAP reverse mapping'
+  save process-info, current-process()
+  save scratch-root
+    path-join(known-directory('temporary'), 'term-source-map-cli-{process-info.id}')
+  save code-folder, path-join(scratch-root, 'code')
+  save host-folder, path-join(scratch-root, 'host')
+  make-folder(code-folder)
+  make-folder(host-folder)
+  save source-file, path-join(code-folder, 'math.term')
+  save output-file, path-join(host-folder, 'math.ts')
+  save map-file, '{output-file}.map'
+  write-file-text(source-file, sample-term-program())
+
+  save emitted
+    emit-program
+      make program-emit
+        bind root, scratch-root
+        bind file, 'code/math.term'
+        bind target, 'node'
+        bind units, false
+        bind source-map, true
+        bind output-file, output-file
+  want hold, emitted.ok
+  want hold, contains(emitted.source, '//# sourceMappingURL=math.ts.map')
+  save map-json, ''
+  sift emitted.source-map-json
+    case some
+      link raw-map
+      save map-json, raw-map
+    case none
+      save map-json, ''
+  want hold, is-unequal(map-json, '')
+  # Write sibling .ts and .ts.map and validate ECMA-426 v3 schema
+  write-file-text(output-file, emitted.source)
+  write-file-text(map-file, map-json)
+  want hold, path-exists(output-file)
+  want hold, path-exists(map-file)
+  save map-object, parse-json(read-file-text(map-file))
+  want hold, is-equal(to-number(as-number(get-field(map-object, 'version'))), 3)
+  want hold, is-equal(as-text(get-field(map-object, 'file')), 'math.ts')
+  want hold, is-above(array-size(get-field(map-object, 'sources')), 0)
+  want hold, is-unequal(as-text(get-field(map-object, 'mappings')), '')
+
+  # Load .ts.map into dap-server and verify bidirectional breakpoint + stackTrace mapping back to math.term
+  save session, make-dap-session()
+  want hold, register-source-map-json(session, read-file-text(map-file))
+  save bp-reply
+    handle-dap-request session
+      '\{"seq":1,"type":"request","command":"setBreakpoints","arguments":\{"source":\{"path":"code/math.term"\},"breakpoints":[\{"line":1\},\{"line":7\}]\}\}'
+  save bp-array, get-field(get-field(parse-json(bp-reply.response), 'body'), 'breakpoints')
+  want hold, is-equal(array-size(bp-array), 2)
+  save bp-first, array-item(bp-array, 0)
+  save bp-second, array-item(bp-array, 1)
+  want hold, as-boolean(get-field(bp-first, 'verified'))
+  want hold, as-boolean(get-field(bp-second, 'verified'))
+  save first-generated-line, to-number(as-number(get-field(bp-first, 'generatedLine')))
+  save second-generated-line, to-number(as-number(get-field(bp-second, 'generatedLine')))
+  want hold, is-above(first-generated-line, 0)
+  want hold, is-above(second-generated-line, first-generated-line)
+
+  save frames, make list
+  push frames
+    make generated-frame
+      bind id, 1
+      bind name, 'addPair'
+      bind generated-file, 'math.ts'
+      bind generated-line, first-generated-line
+      bind generated-column, 1
+  push frames
+    make generated-frame
+      bind id, 2
+      bind name, 'tripleSum'
+      bind generated-file, 'math.ts'
+      bind generated-line, second-generated-line
+      bind generated-column, 1
+  set-generated-frames(session, frames)
+  save stack-reply
+    handle-dap-request session
+      '\{"seq":2,"type":"request","command":"stackTrace","arguments":\{"threadId":1\}\}'
+  save stack-frames, get-field(get-field(parse-json(stack-reply.response), 'body'), 'stackFrames')
+  want hold, is-equal(array-size(stack-frames), 2)
+  save top-frame, array-item(stack-frames, 0)
+  want hold, is-equal(as-text(get-field(top-frame, 'name')), 'add-pair')
+  want hold, contains(as-text(get-field(get-field(top-frame, 'source'), 'path')), 'math.term')
+  want hold, is-equal(to-number(as-number(get-field(top-frame, 'line'))), 1)
+  save caller-frame, array-item(stack-frames, 1)
+  want hold, is-equal(as-text(get-field(caller-frame, 'name')), 'triple-sum')
+  want hold, is-equal(to-number(as-number(get-field(caller-frame, 'line'))), 7)
+
+  # Verify source-map: false omits sourceMappingURL and map JSON
+  save plain-emitted
+    emit-program
+      make program-emit
+        bind root, scratch-root
+        bind file, 'code/math.term'
+        bind target, 'node'
+        bind units, false
+        bind source-map, false
+  want hold, plain-emitted.ok
+  want hold, not(contains(plain-emitted.source, '//# sourceMappingURL='))
+  save has-plain-map, false
+  sift plain-emitted.source-map-json
+    case some
+      save has-plain-map, true
+    case none
+      save has-plain-map, false
+  want hold, not(has-plain-map)
+  remove-all(scratch-root)

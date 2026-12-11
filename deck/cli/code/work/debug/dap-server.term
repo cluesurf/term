@@ -42,11 +42,16 @@ load @term/base/text/unicode
 
 load @term/base/path
   find file-name, name path-file-name
+  find directory, name path-directory
   find normalize-path
 
 load @term/base/file/blocking
   find exists, name path-exists
   find read, name read-file-text
+  find write-path, name write-file-text
+
+load @term/base/file/create
+  find make-folder, name create-folder
 
 load @term/base/json
   find parse, name json-parse
@@ -83,6 +88,34 @@ load @term/base/process/input
 load @term/base/process/child
   find start, name start-child
   find stop, name stop-child
+
+load ./execution-trace
+  find execution-event
+  find trace-checkpoint
+  find execution-trace
+  find trace-breakpoint
+  find trace-navigation-result
+  find trace-frame
+  find trace-variable
+  find value-provenance-step
+  find timeline-summary
+  find make-execution-trace
+  find current-trace-event
+  find record-trace-event
+  find step-forward
+  find step-back
+  find reverse-continue
+  find goto-event
+  find goto-line-targets
+  find create-checkpoint
+  find restore-checkpoint
+  find why-value
+  find causal-slice
+  find build-timeline-summary
+  find project-trace-frames
+  find project-trace-variables
+  find encode-trace-jsonl
+  find decode-trace-jsonl
 
 # ---- Public Forms ----
 form dap-frame-result
@@ -199,6 +232,10 @@ form dap-session
   link scopes, like list, like dap-scope
   link scope-vars, like list, like dap-scope-vars
   link child-process, like maybe, like child
+  link record-trace, like boolean
+  link trace-file, like text
+  link trace-active, like boolean
+  link trace, like execution-trace
 
 # ---- 1. DAP Content-Length Wire Framing ----
 task is-header-space
@@ -990,6 +1027,103 @@ task make-dap-session
       bind scopes, make list
       bind scope-vars, make list
       bind child-process, make none
+      bind record-trace, false
+      bind trace-file, ''
+      bind trace-active, false
+      bind trace, make-execution-trace(10000)
+
+# Load a JSONL execution trace into the DAP session and activate trace projection.
+task load-dap-trace-jsonl
+  take session, like dap-session
+  take jsonl-text, like text
+
+  like number
+
+  save loaded, decode-trace-jsonl(jsonl-text, session.trace.maximum-events)
+  save session.trace, loaded
+
+  fork test, is-above(loaded.events.length, 0)
+    hold
+      save session.trace-active, true
+  back loaded.events.length
+
+# Load an execution trace from a JSONL file on disk into the DAP session.
+task load-dap-trace-file
+  take session, like dap-session
+  take file-path, like text
+
+  like boolean
+
+  fork test, or(is-equal(file-path, ''), not(path-exists(file-path)))
+    hold
+      back false
+  save loaded, false
+
+  fork
+    mark unsafe
+    save raw, read-file-text(file-path)
+    save count, load-dap-trace-jsonl(session, raw)
+    save loaded, is-above(count, 0)
+  halt take
+    take problem
+    save loaded, false
+  back loaded
+
+# Persist the session's recorded execution trace as JSONL to `file-path`.
+task save-dap-trace-file
+  take session, like dap-session
+  take file-path, like text
+
+  like boolean
+
+  fork test, is-equal(file-path, '')
+    hold
+      back false
+  save saved, false
+
+  fork
+    mark unsafe
+    save folder, path-directory(file-path)
+    fork test, is-unequal(folder, '')
+      hold
+        create-folder(folder)
+    save saved, write-file-text(file-path, encode-trace-jsonl(session.trace))
+  halt take
+    take problem
+    save saved, false
+  back saved
+
+# Record one execution event directly into the session's trace and activate trace projection.
+task record-dap-event
+  take session, like dap-session
+  take kind, like text
+  take file, like text
+  take line, like number
+  take column, like number
+  take frame-id, like number
+  take task-name, like text
+  take variable, like text
+  take old-value, like text
+  take new-value, like text
+  take caused-by, like list, like number
+
+  like execution-event
+
+  save recorded
+    record-trace-event
+      bind trace, session.trace
+      bind kind, kind
+      bind file, file
+      bind line, line
+      bind column, column
+      bind frame-id, frame-id
+      bind task-name, task-name
+      bind variable, variable
+      bind old-value, old-value
+      bind new-value, new-value
+      bind caused-by, caused-by
+  save session.trace-active, true
+  back recorded
 
 # Register a pre-parsed Source Map v3 index into the DAP session.
 task register-source-map
@@ -1229,6 +1363,8 @@ task handle-initialize
   save caps, json-set(caps, 'supportsTerminateRequest', json-boolean(true))
   save caps, json-set(caps, 'supportsConditionalBreakpoints', json-boolean(true))
   save caps, json-set(caps, 'supportsLogPoints', json-boolean(true))
+  save caps, json-set(caps, 'supportsStepBack', json-boolean(true))
+  save caps, json-set(caps, 'supportsGotoTargetsRequest', json-boolean(true))
 
   save resp
     make-dap-response
@@ -1286,13 +1422,37 @@ task handle-launch
       bind obj, args-obj
       bind key, 'sourceMapJson'
       bind fallback, ''
+  save record-trace
+    opt-json-boolean
+      bind obj, args-obj
+      bind key, 'recordTrace'
+      bind fallback, session.record-trace
+  save trace-file-path
+    opt-json-text
+      bind obj, args-obj
+      bind key, 'traceFile'
+      bind fallback, session.trace-file
+  save trace-jsonl
+    opt-json-text
+      bind obj, args-obj
+      bind key, 'traceJsonl'
+      bind fallback, ''
   save prog-args, opt-json-text-list(args-obj, 'args')
   save session.program, program
   save session.target, target
   save session.cwd, cwd
   save session.program-args, prog-args
   save session.stop-on-entry, stop-entry
+  save session.record-trace, record-trace
+  save session.trace-file, trace-file-path
   save session.launched, true
+  fork test, is-unequal(trace-jsonl, '')
+    hold
+      load-dap-trace-jsonl(session, trace-jsonl)
+    miss
+      fork test, is-unequal(trace-file-path, '')
+        hold
+          load-dap-trace-file(session, trace-file-path)
 
   fork test, stop-entry
     hold
@@ -1663,49 +1823,107 @@ task handle-stack-trace
         hold
           save end-idx, wanted-end
   save out-frames, json-array()
-  save idx, start-frame
-
-  walk test
-    hook test, is-below(idx, end-idx)
-    hook hold
-      save frame, get(session.frames, idx)
-      save mapped
-        lookup-tree-for-generated
-          bind session, session
-          bind gen-file, frame.generated-file
-          bind gen-line, frame.generated-line
-          bind gen-col, frame.generated-column
-      save out-file, frame.generated-file
-      save out-line, frame.generated-line
-      save out-col, frame.generated-column
-      save out-name, frame.name
-      sift mapped
-        case some
-          link loc
-          save out-file, loc.file
-          save out-line, loc.line
-          save out-col, loc.column
-          sift loc.name
+  save trace-projected
+    and session.trace-active
+      and(is-above(session.trace.events.length, 0), not(is-below(session.trace.cursor, 0)))
+  fork test, trace-projected
+    hold
+      save trace-frames, project-trace-frames(session.trace)
+      save total, trace-frames.length
+      save end-idx, total
+      fork test, is-above(levels, 0)
+        hold
+          save wanted-end, add(start-frame, levels)
+          fork test, is-below(wanted-end, end-idx)
+            hold
+              save end-idx, wanted-end
+      save idx, start-frame
+      walk test
+        hook test, is-below(idx, end-idx)
+        hook hold
+          save frame, get(trace-frames, idx)
+          save out-file, frame.file
+          save out-line, frame.line
+          save out-col, frame.column
+          save out-name, frame.task-name
+          fork test, is-above(session.source-maps.length, 0)
+            hold
+              save mapped
+                lookup-tree-for-generated
+                  bind session, session
+                  bind gen-file, frame.file
+                  bind gen-line, frame.line
+                  bind gen-col, frame.column
+              sift mapped
+                case some
+                  link loc
+                  save out-file, loc.file
+                  save out-line, loc.line
+                  save out-col, loc.column
+                  sift loc.name
+                    case some
+                      link term-sym
+                      fork test, is-unequal(term-sym, '')
+                        hold
+                          save out-name, term-sym
+                    case none
+                      save out-name, frame.task-name
+                case none
+                  save out-name, frame.task-name
+          save src, json-object()
+          save src, json-set(src, 'name', json-text(path-file-name(out-file)))
+          save src, json-set(src, 'path', json-text(out-file))
+          save f-obj, json-object()
+          save f-obj, json-set(f-obj, 'id', json-from-number(to-decimal(frame.frame-id)))
+          save f-obj, json-set(f-obj, 'name', json-text(out-name))
+          save f-obj, json-set(f-obj, 'source', src)
+          save f-obj, json-set(f-obj, 'line', json-from-number(to-decimal(out-line)))
+          save f-obj, json-set(f-obj, 'column', json-from-number(to-decimal(out-col)))
+          save out-frames, json-push(out-frames, f-obj)
+          save idx, add(idx, 1)
+    miss
+      save idx, start-frame
+      walk test
+        hook test, is-below(idx, end-idx)
+        hook hold
+          save frame, get(session.frames, idx)
+          save mapped
+            lookup-tree-for-generated
+              bind session, session
+              bind gen-file, frame.generated-file
+              bind gen-line, frame.generated-line
+              bind gen-col, frame.generated-column
+          save out-file, frame.generated-file
+          save out-line, frame.generated-line
+          save out-col, frame.generated-column
+          save out-name, frame.name
+          sift mapped
             case some
-              link term-sym
-              fork test, is-unequal(term-sym, '')
-                hold
-                  save out-name, term-sym
+              link loc
+              save out-file, loc.file
+              save out-line, loc.line
+              save out-col, loc.column
+              sift loc.name
+                case some
+                  link term-sym
+                  fork test, is-unequal(term-sym, '')
+                    hold
+                      save out-name, term-sym
+                case none
+                  save out-name, frame.name
             case none
               save out-name, frame.name
-        case none
-          save out-name, frame.name
-      save src, json-object()
-      save src, json-set(src, 'name', json-text(path-file-name(out-file)))
-      save src, json-set(src, 'path', json-text(out-file))
-      save f-obj, json-object()
-      save f-obj, json-set(f-obj, 'id', json-from-number(to-decimal(frame.id)))
-      save f-obj, json-set(f-obj, 'name', json-text(out-name))
-      save f-obj, json-set(f-obj, 'source', src)
-      save f-obj, json-set(f-obj, 'line', json-from-number(to-decimal(out-line)))
-      save f-obj, json-set(f-obj, 'column', json-from-number(to-decimal(out-col)))
-      save out-frames, json-push(out-frames, f-obj)
-      save idx, add(idx, 1)
+          save src, json-object()
+          save src, json-set(src, 'name', json-text(path-file-name(out-file)))
+          save src, json-set(src, 'path', json-text(out-file))
+          save f-obj, json-object()
+          save f-obj, json-set(f-obj, 'id', json-from-number(to-decimal(frame.id)))
+          save f-obj, json-set(f-obj, 'name', json-text(out-name))
+          save f-obj, json-set(f-obj, 'source', src)
+          save f-obj, json-set(f-obj, 'line', json-from-number(to-decimal(out-line)))
+          save f-obj, json-set(f-obj, 'column', json-from-number(to-decimal(out-col)))
+          save out-frames, json-push(out-frames, f-obj)
+          save idx, add(idx, 1)
   save body, json-object()
   save body, json-set(body, 'stackFrames', out-frames)
   save body, json-set(body, 'totalFrames', json-from-number(to-decimal(total)))
@@ -1756,10 +1974,16 @@ task handle-scopes
         save found, add(found, 1)
   fork test, is-equal(found, 0)
     hold
+      save trace-ref, 0
+      fork test
+        and session.trace-active
+          and(is-above(session.trace.events.length, 0), not(is-below(session.trace.cursor, 0)))
+        hold
+          save trace-ref, add(100000, frame-id)
       save locals, json-object()
       save locals, json-set(locals, 'name', json-text('Locals'))
       save locals
-        json-set(locals, 'variablesReference', json-from-number(to-decimal(0)))
+        json-set(locals, 'variablesReference', json-from-number(to-decimal(trace-ref)))
       save locals, json-set(locals, 'expensive', json-boolean(false))
       save arr, json-push(arr, locals)
   save body, json-object()
@@ -1795,21 +2019,38 @@ task handle-variables
       bind fallback, 0
   save arr, json-array()
 
-  walk session.scope-vars
-    take entry
-    fork test, is-equal(entry.variables-reference, var-ref)
-      hold
-        walk entry.items
-          take v
-          save v-obj, json-object()
-          save v-obj, json-set(v-obj, 'name', json-text(v.name))
-          save v-obj, json-set(v-obj, 'value', json-text(v.value))
-          save v-obj, json-set(v-obj, 'type', json-text(v.kind))
-          save v-obj
-            json-set v-obj
-              'variablesReference'
-              json-from-number(to-decimal(v.variables-reference))
-          save arr, json-push(arr, v-obj)
+  fork test
+    and session.trace-active
+      and(not(is-below(var-ref, 100000)), is-above(session.trace.events.length, 0))
+    hold
+      save target-frame-id, subtract(var-ref, 100000)
+      walk project-trace-variables(session.trace, target-frame-id)
+        take binding
+        save v-obj, json-object()
+        save v-obj, json-set(v-obj, 'name', json-text(binding.name))
+        save v-obj, json-set(v-obj, 'value', json-text(binding.value))
+        save v-obj, json-set(v-obj, 'type', json-text('value'))
+        save v-obj
+          json-set(v-obj, 'variablesReference', json-from-number(to-decimal(0)))
+        save v-obj
+          json-set(v-obj, 'lastEventId', json-from-number(to-decimal(binding.last-event-id)))
+        save arr, json-push(arr, v-obj)
+    miss
+      walk session.scope-vars
+        take entry
+        fork test, is-equal(entry.variables-reference, var-ref)
+          hold
+            walk entry.items
+              take v
+              save v-obj, json-object()
+              save v-obj, json-set(v-obj, 'name', json-text(v.name))
+              save v-obj, json-set(v-obj, 'value', json-text(v.value))
+              save v-obj, json-set(v-obj, 'type', json-text(v.kind))
+              save v-obj
+                json-set v-obj
+                  'variablesReference'
+                  json-from-number(to-decimal(v.variables-reference))
+              save arr, json-push(arr, v-obj)
   save body, json-object()
   save body, json-set(body, 'variables', arr)
 
@@ -1890,6 +2131,9 @@ task handle-step
   save session.last-step-command, command
   save session.last-step-granularity, granularity
   save session.state, 'paused'
+  fork test, and(session.trace-active, is-above(session.trace.events.length, 0))
+    hold
+      step-forward(session.trace, 1)
 
   save resp
     make-dap-response
@@ -1933,15 +2177,29 @@ task handle-evaluate
   save result-type, 'unknown'
   save result-ref, 0
 
+  save found-var, false
+
   walk session.scope-vars
     take entry
     walk entry.items
       take v
       fork test, is-equal(v.name, expr)
         hold
+          save found-var, true
           save result-val, v.value
           save result-type, v.kind
           save result-ref, v.variables-reference
+  fork test
+    and not(found-var)
+      and(session.trace-active, is-above(session.trace.events.length, 0))
+    hold
+      walk project-trace-variables(session.trace, 0)
+        take binding
+        fork test, is-equal(binding.name, expr)
+          hold
+            save result-val, binding.value
+            save result-type, 'value'
+            save result-ref, 0
   save body, json-object()
   save body, json-set(body, 'result', json-text(result-val))
   save body, json-set(body, 'type', json-text(result-type))
@@ -1972,6 +2230,11 @@ task handle-terminate
 
   save session.terminated, true
   save session.state, 'terminated'
+  fork test
+    and session.record-trace
+      and(is-unequal(session.trace-file, ''), is-above(session.trace.events.length, 0))
+    hold
+      save-dap-trace-file(session, session.trace-file)
 
   save resp
     make-dap-response
@@ -2000,6 +2263,11 @@ task handle-disconnect
 
   save session.disconnected, true
   save session.state, 'terminated'
+  fork test
+    and session.record-trace
+      and(is-unequal(session.trace-file, ''), is-above(session.trace.events.length, 0))
+    hold
+      save-dap-trace-file(session, session.trace-file)
 
   save resp
     make-dap-response
@@ -2014,6 +2282,701 @@ task handle-disconnect
       bind response, resp
       bind events, make list
       bind should-exit, true
+
+# ---- 5b. Time-Travel & Causal DAP Request Handlers ----
+task opt-json-number-list
+  take object, like dynamic
+  take key, like text
+
+  like list, like number
+
+  mark private
+
+  save out, make list
+  save array, json-field(object, key)
+
+  fork test, not(json-is-array(array))
+    hold
+      back out
+  save total, json-array-size(array)
+  save index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      save item, json-array-item(array, index)
+      fork test, is-json-number(item)
+        hold
+          push(out, to-number(json-as-number(item)))
+      save index, add(index, 1)
+  back out
+
+task serialize-trace-event
+  take event, like execution-event
+
+  like dynamic
+
+  mark private
+
+  save object, json-object()
+  save object
+    json-set(object, 'eventId', json-from-number(to-decimal(event.event-id)))
+  save object
+    json-set object
+      'logicalTime'
+      json-from-number(to-decimal(event.logical-time))
+  save object, json-set(object, 'kind', json-text(event.kind))
+  save object, json-set(object, 'file', json-text(event.file))
+  save object, json-set(object, 'line', json-from-number(to-decimal(event.line)))
+  save object
+    json-set(object, 'column', json-from-number(to-decimal(event.column)))
+  save object
+    json-set(object, 'frameId', json-from-number(to-decimal(event.frame-id)))
+  save object, json-set(object, 'taskName', json-text(event.task-name))
+  save object, json-set(object, 'variable', json-text(event.variable))
+  save object, json-set(object, 'oldValue', json-text(event.old-value))
+  save object, json-set(object, 'newValue', json-text(event.new-value))
+  save parents, json-array()
+
+  walk event.caused-by
+    take parent-id
+    save parents, json-push(parents, json-from-number(to-decimal(parent-id)))
+  save object, json-set(object, 'causedBy', parents)
+  back object
+
+task serialize-navigation-body
+  take navigation, like trace-navigation-result
+
+  like dynamic
+
+  mark private
+
+  save body, json-object()
+  save body, json-set(body, 'moved', json-boolean(navigation.moved))
+  save body
+    json-set(body, 'cursor', json-from-number(to-decimal(navigation.cursor)))
+  save body, json-set(body, 'reason', json-text(navigation.reason))
+  save event-id, 0
+  save logical-time, 0
+
+  sift navigation.event
+    case some
+      link active
+      save event-id, active.event-id
+      save logical-time, active.logical-time
+      save body, json-set(body, 'event', serialize-trace-event(active))
+    case none
+      save event-id, 0
+  save body
+    json-set(body, 'eventId', json-from-number(to-decimal(event-id)))
+  save body
+    json-set(body, 'logicalTime', json-from-number(to-decimal(logical-time)))
+  back body
+
+task handle-step-back
+  take session, like dap-session
+  take request-sequence, like number
+  take arguments-object, like dynamic
+
+  like dap-reply
+
+  mark private
+
+  save thread-id
+    opt-json-number
+      bind obj, arguments-object
+      bind key, 'threadId'
+      bind fallback, 1
+  save steps
+    opt-json-number
+      bind obj, arguments-object
+      bind key, 'steps'
+      bind fallback, 1
+  save navigation, step-back(session.trace, steps)
+  save session.trace-active, true
+  save session.last-step-command, 'stepBack'
+  save session.state, 'paused'
+  save body, serialize-navigation-body(navigation)
+
+  save response
+    make-dap-response
+      bind session, session
+      bind request-seq, request-sequence
+      bind command, 'stepBack'
+      bind success, true
+      bind body, body
+      bind message, ''
+  save stopped-body, json-object()
+  save stopped-body, json-set(stopped-body, 'reason', json-text('step'))
+  save stopped-body
+    json-set(stopped-body, 'threadId', json-from-number(to-decimal(thread-id)))
+  save stopped-body, json-set(stopped-body, 'allThreadsStopped', json-boolean(true))
+  save events, make list
+  push(events, make-dap-event(session, 'stopped', stopped-body))
+
+  back
+    make dap-reply
+      bind response, response
+      bind events, events
+      bind should-exit, false
+
+task handle-reverse-continue
+  take session, like dap-session
+  take request-sequence, like number
+  take arguments-object, like dynamic
+
+  like dap-reply
+
+  mark private
+
+  save thread-id
+    opt-json-number
+      bind obj, arguments-object
+      bind key, 'threadId'
+      bind fallback, 1
+  save trace-breakpoints, make list
+
+  walk session.breakpoints
+    take breakpoint
+    push trace-breakpoints
+      make trace-breakpoint
+        bind file, breakpoint.source-file
+        bind line, breakpoint.source-line
+  save navigation, reverse-continue(session.trace, trace-breakpoints)
+  save session.trace-active, true
+  save session.last-step-command, 'reverseContinue'
+  save session.state, 'paused'
+  save body, serialize-navigation-body(navigation)
+
+  save response
+    make-dap-response
+      bind session, session
+      bind request-seq, request-sequence
+      bind command, 'reverseContinue'
+      bind success, true
+      bind body, body
+      bind message, ''
+  save stop-reason, navigation.reason
+
+  fork test, is-equal(stop-reason, 'boundary')
+    hold
+      save stop-reason, 'entry'
+  save stopped-body, json-object()
+  save stopped-body, json-set(stopped-body, 'reason', json-text(stop-reason))
+  save stopped-body
+    json-set(stopped-body, 'threadId', json-from-number(to-decimal(thread-id)))
+  save stopped-body, json-set(stopped-body, 'allThreadsStopped', json-boolean(true))
+  save events, make list
+  push(events, make-dap-event(session, 'stopped', stopped-body))
+
+  back
+    make dap-reply
+      bind response, response
+      bind events, events
+      bind should-exit, false
+
+task handle-goto-targets
+  take session, like dap-session
+  take request-sequence, like number
+  take arguments-object, like dynamic
+
+  like dap-reply
+
+  mark private
+
+  save source-object, json-field(arguments-object, 'source')
+  save target-file, ''
+
+  fork test, json-is-object(source-object)
+    hold
+      save target-file
+        opt-json-text
+          bind obj, source-object
+          bind key, 'path'
+          bind fallback, ''
+      fork test, is-equal(target-file, '')
+        hold
+          save target-file
+            opt-json-text
+              bind obj, source-object
+              bind key, 'name'
+              bind fallback, ''
+  save target-line
+    opt-json-number
+      bind obj, arguments-object
+      bind key, 'line'
+      bind fallback, 1
+  save matches, goto-line-targets(session.trace, target-file, target-line)
+  save targets, json-array()
+
+  walk matches
+    take event
+    save item, json-object()
+    save item
+      json-set(item, 'id', json-from-number(to-decimal(event.event-id)))
+    save label, '{event.kind} #{event.event-id} ({event.task-name})'
+    save item, json-set(item, 'label', json-text(label))
+    save item, json-set(item, 'line', json-from-number(to-decimal(event.line)))
+    save item
+      json-set(item, 'column', json-from-number(to-decimal(event.column)))
+    save targets, json-push(targets, item)
+  save body, json-object()
+  save body, json-set(body, 'targets', targets)
+
+  save response
+    make-dap-response
+      bind session, session
+      bind request-seq, request-sequence
+      bind command, 'gotoTargets'
+      bind success, true
+      bind body, body
+      bind message, ''
+  back
+    make dap-reply
+      bind response, response
+      bind events, make list
+      bind should-exit, false
+
+task handle-goto
+  take session, like dap-session
+  take request-sequence, like number
+  take arguments-object, like dynamic
+
+  like dap-reply
+
+  mark private
+
+  save thread-id
+    opt-json-number
+      bind obj, arguments-object
+      bind key, 'threadId'
+      bind fallback, 1
+  save target-id
+    opt-json-number
+      bind obj, arguments-object
+      bind key, 'targetId'
+      bind fallback, 0
+  save navigation, goto-event(session.trace, target-id)
+  save body, serialize-navigation-body(navigation)
+  save events, make list
+
+  fork test, navigation.moved
+    hold
+      save session.trace-active, true
+      save session.last-step-command, 'goto'
+      save session.state, 'paused'
+      save stopped-body, json-object()
+      save stopped-body, json-set(stopped-body, 'reason', json-text('goto'))
+      save stopped-body
+        json-set(stopped-body, 'threadId', json-from-number(to-decimal(thread-id)))
+      save stopped-body, json-set(stopped-body, 'allThreadsStopped', json-boolean(true))
+      push(events, make-dap-event(session, 'stopped', stopped-body))
+  save message, ''
+
+  fork test, not(navigation.moved)
+    hold
+      save message, 'No recorded trace event with id {target-id}'
+  save response
+    make-dap-response
+      bind session, session
+      bind request-seq, request-sequence
+      bind command, 'goto'
+      bind success, navigation.moved
+      bind body, body
+      bind message, message
+  back
+    make dap-reply
+      bind response, response
+      bind events, events
+      bind should-exit, false
+
+task handle-record-event
+  take session, like dap-session
+  take request-sequence, like number
+  take arguments-object, like dynamic
+
+  like dap-reply
+
+  mark private
+
+  save kind
+    opt-json-text
+      bind obj, arguments-object
+      bind key, 'kind'
+      bind fallback, 'step'
+  save file
+    opt-json-text
+      bind obj, arguments-object
+      bind key, 'file'
+      bind fallback, session.program
+  save line
+    opt-json-number
+      bind obj, arguments-object
+      bind key, 'line'
+      bind fallback, 1
+  save column
+    opt-json-number
+      bind obj, arguments-object
+      bind key, 'column'
+      bind fallback, 1
+  save frame-id
+    opt-json-number
+      bind obj, arguments-object
+      bind key, 'frameId'
+      bind fallback, 1
+  save task-name
+    opt-json-text
+      bind obj, arguments-object
+      bind key, 'taskName'
+      bind fallback, ''
+  save variable
+    opt-json-text
+      bind obj, arguments-object
+      bind key, 'variable'
+      bind fallback, ''
+  save old-value
+    opt-json-text
+      bind obj, arguments-object
+      bind key, 'oldValue'
+      bind fallback, ''
+  save new-value
+    opt-json-text
+      bind obj, arguments-object
+      bind key, 'newValue'
+      bind fallback, ''
+  save caused-by, opt-json-number-list(arguments-object, 'causedBy')
+
+  save recorded
+    record-dap-event
+      bind session, session
+      bind kind, kind
+      bind file, file
+      bind line, line
+      bind column, column
+      bind frame-id, frame-id
+      bind task-name, task-name
+      bind variable, variable
+      bind old-value, old-value
+      bind new-value, new-value
+      bind caused-by, caused-by
+  save body, json-object()
+  save body
+    json-set(body, 'eventId', json-from-number(to-decimal(recorded.event-id)))
+  save body
+    json-set body
+      'logicalTime'
+      json-from-number(to-decimal(recorded.logical-time))
+  save body
+    json-set(body, 'cursor', json-from-number(to-decimal(session.trace.cursor)))
+  save body, json-set(body, 'event', serialize-trace-event(recorded))
+
+  save response
+    make-dap-response
+      bind session, session
+      bind request-seq, request-sequence
+      bind command, 'term/recordEvent'
+      bind success, true
+      bind body, body
+      bind message, ''
+  back
+    make dap-reply
+      bind response, response
+      bind events, make list
+      bind should-exit, false
+
+task handle-timeline
+  take session, like dap-session
+  take request-sequence, like number
+
+  like dap-reply
+
+  mark private
+
+  save summary, build-timeline-summary(session.trace)
+  save counts, json-object()
+  save counts
+    json-set(counts, 'enter', json-from-number(to-decimal(summary.enter-count)))
+  save counts
+    json-set(counts, 'exit', json-from-number(to-decimal(summary.exit-count)))
+  save counts
+    json-set(counts, 'read', json-from-number(to-decimal(summary.read-count)))
+  save counts
+    json-set(counts, 'write', json-from-number(to-decimal(summary.write-count)))
+  save counts
+    json-set(counts, 'branch', json-from-number(to-decimal(summary.branch-count)))
+  save counts
+    json-set(counts, 'halt', json-from-number(to-decimal(summary.halt-count)))
+  save counts
+    json-set counts
+      'checkpoint'
+      json-from-number(to-decimal(summary.checkpoint-count))
+  save checkpoint-array, json-array()
+
+  walk summary.checkpoints
+    take checkpoint
+    save item, json-object()
+    save item
+      json-set item
+        'checkpointId'
+        json-from-number(to-decimal(checkpoint.checkpoint-id))
+    save item, json-set(item, 'label', json-text(checkpoint.label))
+    save item
+      json-set(item, 'cursor', json-from-number(to-decimal(checkpoint.cursor)))
+    save item
+      json-set(item, 'eventId', json-from-number(to-decimal(checkpoint.event-id)))
+    save item
+      json-set item
+        'logicalTime'
+        json-from-number(to-decimal(checkpoint.logical-time))
+    save checkpoint-array, json-push(checkpoint-array, item)
+  save event-array, json-array()
+
+  walk session.trace.events
+    take event
+    save event-array, json-push(event-array, serialize-trace-event(event))
+  save body, json-object()
+  save body
+    json-set body
+      'totalEvents'
+      json-from-number(to-decimal(summary.total-events))
+  save body
+    json-set(body, 'cursor', json-from-number(to-decimal(summary.cursor)))
+  save body
+    json-set body
+      'currentEventId'
+      json-from-number(to-decimal(summary.current-event-id))
+  save body
+    json-set body
+      'currentLogicalTime'
+      json-from-number(to-decimal(summary.current-logical-time))
+  save body
+    json-set body
+      'droppedEvents'
+      json-from-number(to-decimal(summary.dropped-events))
+  save body, json-set(body, 'counts', counts)
+  save body, json-set(body, 'checkpoints', checkpoint-array)
+  save body, json-set(body, 'events', event-array)
+
+  save response
+    make-dap-response
+      bind session, session
+      bind request-seq, request-sequence
+      bind command, 'term/timeline'
+      bind success, true
+      bind body, body
+      bind message, ''
+  back
+    make dap-reply
+      bind response, response
+      bind events, make list
+      bind should-exit, false
+
+task handle-why-value
+  take session, like dap-session
+  take request-sequence, like number
+  take arguments-object, like dynamic
+
+  like dap-reply
+
+  mark private
+
+  save variable
+    opt-json-text
+      bind obj, arguments-object
+      bind key, 'variable'
+      bind fallback, ''
+  save frame-id
+    opt-json-number
+      bind obj, arguments-object
+      bind key, 'frameId'
+      bind fallback, 0
+  save steps, why-value(session.trace, variable, frame-id)
+  save step-array, json-array()
+
+  walk steps
+    take step
+    save item, json-object()
+    save item
+      json-set(item, 'eventId', json-from-number(to-decimal(step.event-id)))
+    save item
+      json-set item
+        'logicalTime'
+        json-from-number(to-decimal(step.logical-time))
+    save item, json-set(item, 'kind', json-text(step.kind))
+    save item, json-set(item, 'file', json-text(step.file))
+    save item, json-set(item, 'line', json-from-number(to-decimal(step.line)))
+    save item, json-set(item, 'taskName', json-text(step.task-name))
+    save item, json-set(item, 'variable', json-text(step.variable))
+    save item, json-set(item, 'oldValue', json-text(step.old-value))
+    save item, json-set(item, 'newValue', json-text(step.new-value))
+    save parents, json-array()
+    walk step.caused-by
+      take parent-id
+      save parents, json-push(parents, json-from-number(to-decimal(parent-id)))
+    save item, json-set(item, 'causedBy', parents)
+    save step-array, json-push(step-array, item)
+  save body, json-object()
+  save body, json-set(body, 'variable', json-text(variable))
+  save body
+    json-set(body, 'cursor', json-from-number(to-decimal(session.trace.cursor)))
+  save body, json-set(body, 'steps', step-array)
+
+  save response
+    make-dap-response
+      bind session, session
+      bind request-seq, request-sequence
+      bind command, 'term/whyValue'
+      bind success, true
+      bind body, body
+      bind message, ''
+  back
+    make dap-reply
+      bind response, response
+      bind events, make list
+      bind should-exit, false
+
+task handle-causal-slice
+  take session, like dap-session
+  take request-sequence, like number
+  take arguments-object, like dynamic
+
+  like dap-reply
+
+  mark private
+
+  save target-event-id
+    opt-json-number
+      bind obj, arguments-object
+      bind key, 'eventId'
+      bind fallback, 0
+  save sliced, causal-slice(session.trace, target-event-id)
+  save event-array, json-array()
+
+  walk sliced
+    take event
+    save event-array, json-push(event-array, serialize-trace-event(event))
+  save resolved-target, target-event-id
+
+  fork test, and(is-maximum(resolved-target, 0), is-above(sliced.length, 0))
+    hold
+      save last-event, get(sliced, subtract(sliced.length, 1))
+      save resolved-target, last-event.event-id
+  save body, json-object()
+  save body
+    json-set body
+      'targetEventId'
+      json-from-number(to-decimal(resolved-target))
+  save body, json-set(body, 'events', event-array)
+
+  save response
+    make-dap-response
+      bind session, session
+      bind request-seq, request-sequence
+      bind command, 'term/causalSlice'
+      bind success, true
+      bind body, body
+      bind message, ''
+  back
+    make dap-reply
+      bind response, response
+      bind events, make list
+      bind should-exit, false
+
+task handle-checkpoint
+  take session, like dap-session
+  take request-sequence, like number
+  take arguments-object, like dynamic
+
+  like dap-reply
+
+  mark private
+
+  save label
+    opt-json-text
+      bind obj, arguments-object
+      bind key, 'label'
+      bind fallback, ''
+  save checkpoint, create-checkpoint(session.trace, label)
+  save body, json-object()
+  save body
+    json-set body
+      'checkpointId'
+      json-from-number(to-decimal(checkpoint.checkpoint-id))
+  save body, json-set(body, 'label', json-text(checkpoint.label))
+  save body
+    json-set(body, 'cursor', json-from-number(to-decimal(checkpoint.cursor)))
+  save body
+    json-set(body, 'eventId', json-from-number(to-decimal(checkpoint.event-id)))
+  save body
+    json-set body
+      'logicalTime'
+      json-from-number(to-decimal(checkpoint.logical-time))
+  save response
+    make-dap-response
+      bind session, session
+      bind request-seq, request-sequence
+      bind command, 'term/checkpoint'
+      bind success, true
+      bind body, body
+      bind message, ''
+  back
+    make dap-reply
+      bind response, response
+      bind events, make list
+      bind should-exit, false
+
+task handle-restore-checkpoint
+  take session, like dap-session
+  take request-sequence, like number
+  take arguments-object, like dynamic
+
+  like dap-reply
+
+  mark private
+
+  save thread-id
+    opt-json-number
+      bind obj, arguments-object
+      bind key, 'threadId'
+      bind fallback, 1
+  save checkpoint-id
+    opt-json-number
+      bind obj, arguments-object
+      bind key, 'checkpointId'
+      bind fallback, 0
+  save navigation, restore-checkpoint(session.trace, checkpoint-id)
+  save body, serialize-navigation-body(navigation)
+  save events, make list
+
+  fork test, navigation.moved
+    hold
+      save session.trace-active, true
+      save session.last-step-command, 'term/restoreCheckpoint'
+      save session.state, 'paused'
+      save stopped-body, json-object()
+      save stopped-body, json-set(stopped-body, 'reason', json-text('goto'))
+      save stopped-body
+        json-set(stopped-body, 'threadId', json-from-number(to-decimal(thread-id)))
+      save stopped-body, json-set(stopped-body, 'allThreadsStopped', json-boolean(true))
+      push(events, make-dap-event(session, 'stopped', stopped-body))
+  save message, ''
+
+  fork test, not(navigation.moved)
+    hold
+      save message, 'No recorded checkpoint with id {checkpoint-id}'
+  save response
+    make-dap-response
+      bind session, session
+      bind request-seq, request-sequence
+      bind command, 'term/restoreCheckpoint'
+      bind success, navigation.moved
+      bind body, body
+      bind message, message
+  back
+    make dap-reply
+      bind response, response
+      bind events, events
+      bind should-exit, false
 
 # Route one incoming DAP JSON request against `session`, returning the serialized
 # DAP response and any emitted events.
@@ -2106,6 +3069,36 @@ task handle-dap-request
   fork test, is-equal(command, 'evaluate')
     hold
       back handle-evaluate(session, req-seq, args-obj)
+  fork test, is-equal(command, 'stepBack')
+    hold
+      back handle-step-back(session, req-seq, args-obj)
+  fork test, is-equal(command, 'reverseContinue')
+    hold
+      back handle-reverse-continue(session, req-seq, args-obj)
+  fork test, is-equal(command, 'gotoTargets')
+    hold
+      back handle-goto-targets(session, req-seq, args-obj)
+  fork test, is-equal(command, 'goto')
+    hold
+      back handle-goto(session, req-seq, args-obj)
+  fork test, is-equal(command, 'term/recordEvent')
+    hold
+      back handle-record-event(session, req-seq, args-obj)
+  fork test, is-equal(command, 'term/timeline')
+    hold
+      back handle-timeline(session, req-seq)
+  fork test, is-equal(command, 'term/whyValue')
+    hold
+      back handle-why-value(session, req-seq, args-obj)
+  fork test, is-equal(command, 'term/causalSlice')
+    hold
+      back handle-causal-slice(session, req-seq, args-obj)
+  fork test, is-equal(command, 'term/checkpoint')
+    hold
+      back handle-checkpoint(session, req-seq, args-obj)
+  fork test, is-equal(command, 'term/restoreCheckpoint')
+    hold
+      back handle-restore-checkpoint(session, req-seq, args-obj)
   fork test, is-equal(command, 'terminate')
     hold
       back handle-terminate(session, req-seq)

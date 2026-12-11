@@ -11,7 +11,22 @@ load @term/base/list
 
 load @term/base/text
   find contains
+  find ends-with
+  find substring
+  find char-count
   find to-lower-case
+
+load @term/base/path
+  find join, name path-join
+  find directory, name path-directory
+  find file-name, name path-file-name
+
+load @term/base/file/blocking
+  find exists, name path-exists
+  find write-path, name write-file-text
+
+load @term/base/file/create
+  find make-folder, name create-folder
 
 load @term/base/console
   find log
@@ -126,8 +141,14 @@ load @term/cli/work/bind/npm-dts
 load @term/cli/work/debug/dap-server
   find make-dap-session
   find run-dap-stdio
+  find load-dap-trace-file
+  find register-source-map-json
   find build-v8-inspect-command
   find build-lldb-dap-command
+
+load @term/cli/work/context/emission
+  find emit-program
+  find program-emit
 
 load @term/cli/work/output/printer
   find count
@@ -1065,13 +1086,95 @@ task bind-npm-verb
     log-fail format-error error
     app-verbs-exit(1)
 
-# `term debug [file] [--dap] [--target <node|rust>]`: start stdio DAP server or
-# print V8/LLDB launch command
+task debug-source-stem
+  take file-path, like text
+
+  like text
+
+  mark private
+
+  save name, path-file-name(file-path)
+
+  fork test
+    and or(ends-with(name, '.term'), ends-with(name, '.tree'))
+      is-above(char-count(name), 5)
+    hold
+      back substring(name, 0, subtract(char-count(name), 5))
+  back name
+
+form debug-prepared-artifact
+  link ok, like boolean
+  link output-path, like text
+  link source-map-path, like text
+  link source-map-json, like text
+  link error-message, like text
+
+task prepare-debug-artifact
+  take root, like text
+  take file-path, like text
+
+  like debug-prepared-artifact
+
+  mark private
+
+  save debug-folder, path-join(path-join(root, 'host'), '.debug')
+  save stem, debug-source-stem(file-path)
+  save output-path, path-join(debug-folder, '{stem}.ts')
+  save map-path, '{output-path}.map'
+
+  save emitted
+    emit-program
+      make program-emit
+        bind root, root
+        bind file, file-path
+        bind target, 'node'
+        bind units, false
+        bind source-map, true
+        bind output-file, output-path
+  fork test, not(emitted.ok)
+    hold
+      save reason, 'Failed to emit debug artifact for {file-path}'
+      fork test, is-above(emitted.errors.length, 0)
+        hold
+          save reason, emitted.errors.0
+      back
+        make debug-prepared-artifact
+          bind ok, false
+          bind output-path, ''
+          bind source-map-path, ''
+          bind source-map-json, ''
+          bind error-message, reason
+  create-folder(debug-folder)
+  write-file-text(output-path, emitted.source)
+  save map-text, ''
+
+  sift emitted.source-map-json
+    case some
+      link raw-map
+      save map-text, raw-map
+      fork test, is-unequal(raw-map, '')
+        hold
+          write-file-text(map-path, raw-map)
+    case none
+      save map-text, ''
+  back
+    make debug-prepared-artifact
+      bind ok, true
+      bind output-path, output-path
+      bind source-map-path, map-path
+      bind source-map-json, map-text
+      bind error-message, ''
+
+# `term debug [file] [--dap] [--target <node|rust>] [--source-map] [--record] [--trace-file <path>]`:
+# start stdio DAP server or emit source-mapped artifact and print V8/LLDB launch command
 task debug-verb
   mark async
   take file, like maybe, like text
   take dap, like boolean
   take target, like maybe, like text
+  take source-map, like boolean, fall false
+  take record, like boolean, fall false
+  take trace-file, like maybe, like text, fall make none
 
   like void
 
@@ -1081,16 +1184,37 @@ task debug-verb
     hold
       save target-text, 'node'
   save file-text, unwrap-text(file)
+  save trace-path, unwrap-text(trace-file)
   save root, call project-root
+  save is-term-source, or(ends-with(file-text, '.term'), ends-with(file-text, '.tree'))
 
   fork test, dap
     hold
       save session, make-dap-session()
       save session.target, target-text
       save session.cwd, root
+      save session.record-trace, record
+      fork test, is-unequal(trace-path, '')
+        hold
+          save session.trace-file, trace-path
+          fork test, path-exists(trace-path)
+            hold
+              load-dap-trace-file(session, trace-path)
       fork test, is-unequal(file-text, '')
         hold
-          save session.program, file-text
+          fork test, and(is-equal(target-text, 'node'), is-term-source)
+            hold
+              save prepared, prepare-debug-artifact(root, file-text)
+              fork test, prepared.ok
+                hold
+                  save session.program, prepared.output-path
+                  fork test, is-unequal(prepared.source-map-json, '')
+                    hold
+                      register-source-map-json(session, prepared.source-map-json)
+                miss
+                  save session.program, file-text
+            miss
+              save session.program, file-text
       fork
         mark unsafe
         run-dap-stdio(session)
@@ -1101,10 +1225,11 @@ task debug-verb
       back
   fork test, is-equal(file-text, '')
     hold
-      log 'Usage: term debug [file.term] [--dap] [--target node|rust]'
+      log 'Usage: term debug [file.term] [--dap] [--target node|rust] [--source-map] [--record] [--trace-file <path>]'
       log ''
       log '  term debug --dap                 Start the Debug Adapter Protocol (DAP) server over stdio for VS Code'
-      log '  term debug app.term              Print the V8 Inspector launch command with source maps enabled'
+      log '  term debug --dap --record        Start DAP with deterministic time-travel trace recording enabled'
+      log '  term debug app.term              Emit .ts + .ts.map and print V8 Inspector launch command with source maps'
       log '  term debug app.term -t rust      Print the lldb-dap launch configuration for a native Rust build'
       back
   fork test, is-equal(target-text, 'rust')
@@ -1115,9 +1240,30 @@ task debug-verb
       log 'Launch: {spec.launch-json}'
       log 'Editor DAP: term debug --dap --target rust'
       back
-  save v8-args, build-v8-inspect-command(file-text, make list)
+  save launch-entry, file-text
+
+  fork test, or(is-term-source, source-map)
+    hold
+      save prepared, prepare-debug-artifact(root, file-text)
+      fork test, not(prepared.ok)
+        hold
+          log-fail prepared.error-message
+          app-verbs-exit(1)
+          back
+      save launch-entry, prepared.output-path
+      log 'Emitted: {prepared.output-path}'
+      fork test, is-unequal(prepared.source-map-json, '')
+        hold
+          log 'Source map: {prepared.source-map-path}'
+  save v8-args, build-v8-inspect-command(launch-entry, make list)
   log 'Target: node (V8 Inspector)'
   log 'Command: node {join(v8-args, ' ')}'
+  fork test, record
+    hold
+      log 'Trace recording: enabled (pass --dap --record to stream time-travel events)'
+  fork test, is-unequal(trace-path, '')
+    hold
+      log 'Trace file: {trace-path}'
   log 'Editor DAP: term debug --dap'
 
 # `term complete [bash|zsh|fish]`: print shell completions for bash, zsh, or fish

@@ -28,7 +28,7 @@ An **unannotated single-expression accessor** does not fail inside its own body.
 - **Effect**: the accessor body assumes its lifted parameter obligations, and every caller proves those obligations with call arguments substituted.
 - **Contrast with `have`**: adding ANY `have` line turns lifting off. The body itself is checked under its `have` assumptions, and callers prove the declared `have` rather than raw internal body expressions.
 
-```tree
+```term
 # Accessor lifting active: fails only at unsafe call sites
 task first
   take xs, like list, like number
@@ -46,7 +46,7 @@ task safe-last
 
 ### Contracts (`have`, `must`, `down`)
 
-```tree
+```term
 task bounded-sum
   take n, like integer
   have is-minimum n, 0
@@ -75,7 +75,7 @@ All `have`, `must`, and `down` lines are erased before backend emission. Calls a
 
 ## Theorems, witnesses, and axioms (`rule`)
 
-```tree
+```term
 rule square-at-least-double
   seat n, like integer
   have n-min, is-minimum n, 2
@@ -137,7 +137,7 @@ Each entry in `hold.json` keys an obligation by `"(file, task, kind, ordinal)"`,
 
 Servers and event loops that run until process exit declare `mark roam` on the `task`:
 
-```tree
+```term
 task serve
   mark roam
   like void
@@ -149,27 +149,27 @@ task serve
 
 `term prove` skips termination obligations on `mark roam` tasks and records them under `marked roam` in the `trust` report.
 
-## Project law report (`laws.tree` and `--cross`)
+## Project law report (`laws.term` and `--cross`)
 
-Place `laws.tree` at the project root to verify named invariants with `term prove --report`:
+Place `laws.term` at the project root to verify named invariants with `term prove --report`:
 
-```tree
+```term
 list law
   mesh
-    host name, <no-forged-permit>
-    host hide, <permit>
+    host name, 'no-forged-permit'
+    host hide, 'permit'
   mesh
-    host name, <no-crash>
+    host name, 'no-crash'
     host tier, 0
 ```
 
-Supported checks: `rule`, `hide`, `sole`, `private`, and `tier 0`. Missing `laws.tree` or any failing law fails `--report`. Passing `--cross` verifies emission across all four backends (TS, Rust, Swift, Kotlin) without invoking native compilers.
+Supported checks: `rule`, `hide`, `sole`, `private`, and `tier 0`. Missing `laws.term` or any failing law fails `--report`. Passing `--cross` verifies emission across all four backends (TS, Rust, Swift, Kotlin) without invoking native compilers.
 
 ## Lean 4 export (`term prove --lean`)
 
 A **claim** is a `rule` with no `show` line whose proof is a pure terminating `task` (or inline `back <term>`) constructing a value of that dependent type (such as `equal` proofs from `@term/base/proof/equal`, using `sift` convoy elaboration or manual convoy helpers).
 
-```tree
+```term
 load @term/base/proof/equal
   find equal
 

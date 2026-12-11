@@ -86,7 +86,7 @@ Related modules (`mark stable`) cover `@term/base/log` (`info`, `warn`, `error`,
 
 | module | exports and signatures |
 | --- | --- |
-| `@term/base/network/http` | `mark stable`. Async `request(method, url, body, header?, timeout?) -> http-response` (`status`, `body`, `headers` with lower-case keys), `fetch(url, header?, timeout?) -> http-response`, `post(url, body, header?, timeout?) -> http-response`. Streaming `open-exchange(method, url, body: bytes, header?, timeout?, redirect?) -> http-exchange` (`redirect` is `<follow>`, `<manual>`, or `<refuse>`), `read-exchange(exchange, limit) -> bytes`, `read-exchange-part(exchange, size, timeout?) -> bytes`, `cancel-exchange(exchange)`. Raises `timeout`, `outage`, `excess`, `refusal`, `absence`, `exclusion` |
+| `@term/base/network/http` | `mark stable`. Async `request(method, url, body, header?, timeout?) -> http-response` (`status`, `body`, `headers` with lower-case keys), `fetch(url, header?, timeout?) -> http-response`, `post(url, body, header?, timeout?) -> http-response`. Streaming `open-exchange(method, url, body: bytes, header?, timeout?, redirect?) -> http-exchange` (`redirect` is `'follow'`, `'manual'`, or `'refuse'`), `read-exchange(exchange, limit) -> bytes`, `read-exchange-part(exchange, size, timeout?) -> bytes`, `cancel-exchange(exchange)`. Raises `timeout`, `outage`, `excess`, `refusal`, `absence`, `exclusion` |
 | `@term/base/network/server` | `mark stable`. `form server` (`dock`, `host`, `port`). Async `start(port: size, host?, handler, secure?, certificate?, key?) -> server`, async `stop(server) -> void`, blocking `serve(port: size, host?, handler, secure?, certificate?, key?) -> void`. SSE streaming uses `open-stream(request) -> event-stream`, `send-event(stream, name, data)`, `end-stream(stream)`, async `stream-ended(stream)` |
 | `@term/base/network/server/request` | `mark unstable`. `form request` (`method`, `url`, `path`, `query`, `headers`, `body`, `dock`), `read(request) -> text` |
 | `@term/base/network/server/response` | `mark unstable`. `form response`, `form header`, `form event-stream`, `make-ok(body)`, `make-bytes(data, status?)`, `make-stream(stream)`, `make-status(status)`, `make(status?, body?)`, `with-header(response, name, value)`, `with-content-type(response, kind)` |
@@ -150,7 +150,7 @@ All four concurrency modules are `mark stable` and run cooperatively on every ba
 
 ### File Read, JSON Field Access, and Exception Guard
 
-```tree
+```term
 load @term/base/file
   find read, name read-file
 load @term/base/json
@@ -162,16 +162,16 @@ load @term/base/console
 task boot
   fork
     mark unsafe
-    save doc, parse(read-file(<config.json>))
-    log field-text(doc, <name>)
+    save doc, parse(read-file('config.json'))
+    log field-text(doc, 'name')
   halt take
     take problem
-    log <{problem.form}: {problem.note}>
+    log '{problem.form}: {problem.note}'
 ```
 
 ### Exact Decimals and Cooperative Concurrent Fetch
 
-```tree
+```term
 load @term/base/decimal
   find make-big-decimal
   find decimal-divide
@@ -191,13 +191,13 @@ task fetch-pair
     spawn
       task job-a
         like text
-        back get-body(<https://example.com/a>)
+        back get-body('https://example.com/a')
   save b
     spawn
       task job-b
         like text
-        back get-body(<https://example.com/b>)
-  save unit, decimal-divide(make-big-decimal(<10.00>), make-big-decimal(<3>), 4, make(half-even))
+        back get-body('https://example.com/b')
+  save unit, decimal-divide(make-big-decimal('10.00'), make-big-decimal('3'), 4, make(half-even))
   back wait-all(make list, a, b)
 
 task get-body
