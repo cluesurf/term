@@ -1,0 +1,120 @@
+note 'Gate 5: compile-time literal-origin SQL and shell command injection guard (`injection/sql-dynamic`, `injection/shell-dynamic`, and `mark unsafe` opt-out)'
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find parse
+
+load @term/compiler/compile/minting
+  find mill
+
+load @term/compiler/compile/node
+  find statement
+
+load @term/compiler/check/literal-origin
+  find check-literal-origin
+
+task mill-code
+  take source-text, like text
+  take file-name, like text
+
+  like list, like statement
+
+  save source
+    make token-source
+      bind file, file-name
+      bind text, source-text
+  save parsed, parse(source)
+
+  fork test, not(parsed.ok)
+    hold
+      halt 'parse failed for {file-name}'
+  save milled, mill(parsed.tree, file-name, make none, true)
+
+  fork test, is-above(milled.diagnostics.length, 0)
+    hold
+      halt 'mill failed for {file-name}'
+  back milled.program
+
+test 'static parameterized SQL and literal process argv pass with zero diagnostics'
+  save source-text
+    text
+      task safe-queries
+        take database, like dynamic
+        take parameters, like list, like dynamic
+        exec-sql(database, 'SELECT * FROM items WHERE id = ?', parameters)
+        query-all(database, 'SELECT name FROM items ORDER BY id', parameters)
+        pg-query-one(database, 'SELECT id FROM users WHERE email = $1', parameters)
+        database.query('SELECT 1')
+        run-wait('git', make(list, 'status'))
+        run('/bin/sh', make(list, '-c', 'echo static-ok'))
+
+  save program, mill-code(source-text, 'safe.term')
+  save diagnostics, check-literal-origin(program, 'safe.term')
+  want hold, is-equal(diagnostics.length, 0)
+
+test 'dynamic interpolated, concatenated, and local-tainted SQL queries are rejected with injection/sql-dynamic'
+  save source-text
+    text
+      task unsafe-sql
+        take database, like dynamic
+        take user-id, like text
+        take parameters, like list, like dynamic
+        exec-sql(database, 'SELECT * FROM users WHERE id = \{user-id\}', parameters)
+        save built, 'DELETE FROM users WHERE id = \{user-id\}'
+        query-one(database, built, parameters)
+        pg-query-all(database, user-id, parameters)
+        database.query('SELECT * FROM accounts WHERE name = \{user-id\}')
+
+  save program, mill-code(source-text, 'unsafe-sql.term')
+  save diagnostics, check-literal-origin(program, 'unsafe-sql.term')
+  want hold, is-equal(diagnostics.length, 4)
+
+  walk diagnostics
+    take item
+    want hold, is-equal(item.name, 'injection/sql-dynamic')
+
+test 'dynamic command binaries and dynamic shell -c strings are rejected with injection/shell-dynamic'
+  save source-text
+    text
+      task unsafe-shell
+        take target, like text
+        take tool-name, like text
+        run('sh -c \{target\}', make list)
+        save dynamic-binary, '/usr/bin/\{tool-name\}'
+        run-wait(dynamic-binary, make list)
+        run('/bin/sh', make(list, '-c', 'rm -rf \{target\}'))
+        save arguments, make list
+        arguments.push('-c')
+        arguments.push('echo \{target\}')
+        start-child('bash', arguments)
+
+  save program, mill-code(source-text, 'unsafe-shell.term')
+  save diagnostics, check-literal-origin(program, 'unsafe-shell.term')
+  want hold, is-equal(diagnostics.length, 4)
+
+  walk diagnostics
+    take item
+    want hold, is-equal(item.name, 'injection/shell-dynamic')
+
+test 'tasks marked mark unsafe cleanly opt out of literal-origin injection diagnostics'
+  save source-text
+    text
+      task intentional-dynamic-runner
+        mark unsafe
+        take database, like dynamic
+        take query-tail, like text
+        take parameters, like list, like dynamic
+        exec-sql(database, 'SELECT * FROM items \{query-tail\}', parameters)
+        run('/bin/sh', make(list, '-c', 'echo \{query-tail\}'))
+
+  save program, mill-code(source-text, 'unsafe-optout.term')
+  save diagnostics, check-literal-origin(program, 'unsafe-optout.term')
+  want hold, is-equal(diagnostics.length, 0)

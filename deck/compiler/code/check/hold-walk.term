@@ -94,6 +94,27 @@ load ../term/hash
 load ./certificate
   find linear
   find inequality
+  find step
+  find refutation
+
+load ./cert-tcb
+  find replay-artifact
+  find sparse-row
+  find sparse-entry
+  find replay-step
+  find farkas-multiplier
+  find integer-domain-value
+  find verify-replay-artifact-exact
+
+load @term/base/integer/big
+  find big-integer
+  find big-from-number
+
+load @term/base/float
+  find is-finite
+  find truncate
+  find absolute
+  find to-number
 
 load ./eliminate
   find at-least
@@ -408,6 +429,9 @@ form hold-program
   # the checker's switches: `widths` decides whether width-typed values are facts
   # and owed
   link switches, like checker-switches
+  # optional collector for exact BigInt `cert-tcb` replay artifacts produced during this walk
+  link replay-artifacts, like maybe, like list, like replay-artifact
+    need false
 
 # what a rule that did not hold was asked, whether it is false, and what to try
 form told
@@ -5244,3 +5268,265 @@ task check-task
               bind trace, traced
           remember-holds(state, key, delta)
     miss save nothing, 0
+
+# ---- exact BigInt replay-artifact extraction for `deck.proof` ----
+form replay-flatten-state
+  mark shared
+  link steps, like list, like replay-step
+  link next-index, like number
+  link valid, like boolean
+
+task float-to-exact-big
+  take value, like float
+
+  like maybe, like big-integer
+
+  mark private
+
+  fork test
+    and is-finite(value)
+      and(is-equal(truncate(value), value), is-maximum(absolute(value), 9007199254740991.0))
+    hold
+      save exact-value, big-from-number(to-number(value))
+      back make some, exact-value
+  back make none
+
+task inequality-to-sparse-row
+  take item, like inequality
+
+  like maybe, like sparse-row
+
+  mark private
+
+  save constant-big, float-to-exact-big(item.linear.constant)
+
+  sift constant-big
+    case none
+      back make none
+    case some
+      link exact-constant
+      save terms-map
+        like hash
+          like text
+          like big-integer
+        make hash
+      walk item.linear.terms.keys()
+        take variable-name
+        save coeff-big, float-to-exact-big(item.linear.terms.get(variable-name))
+        sift coeff-big
+          case none
+            back make none
+          case some
+            link exact-coeff
+            save terms-map.{variable-name}, exact-coeff
+      save row-constant, exact-constant
+      fork test, item.strict
+        hold
+          save row-constant, big-from-number(add(to-number(item.linear.constant), 1))
+      back
+        make some
+          make sparse-row
+            bind terms, terms-map
+            bind constant, row-constant
+            bind strict, false
+            bind domain, integer-domain-value()
+
+task flatten-certificate-step
+  take current, like step
+  take state, like replay-flatten-state
+
+  like number
+
+  mark private
+
+  fork test, not(state.valid)
+    hold
+      back -1
+  sift current
+    case input
+      link at, name input-index
+      back input-index
+    case sum
+      link first, name first-step
+      link second, name second-step
+      link a, name first-weight-float
+      link b, name second-weight-float
+      save first-index, flatten-certificate-step(first-step, state)
+      save second-index, flatten-certificate-step(second-step, state)
+      sift float-to-exact-big(first-weight-float)
+        case none
+          save state.valid, false
+          back -1
+        case some
+          link first-weight
+          sift float-to-exact-big(second-weight-float)
+            case none
+              save state.valid, false
+              back -1
+            case some
+              link second-weight
+              save multipliers, like list, like farkas-multiplier
+                make list
+              push
+                multipliers
+                make farkas-multiplier
+                  bind row-index, first-index
+                  bind weight, first-weight
+              push
+                multipliers
+                make farkas-multiplier
+                  bind row-index, second-index
+                  bind weight, second-weight
+              push(state.steps, make replay-step.farkas-combine, bind multipliers, multipliers)
+              save derived-index, state.next-index
+              save state.next-index, add(state.next-index, 1)
+              back derived-index
+    case cut
+      link of, name inner-step
+      link g, name divisor-float
+      save inner-index, flatten-certificate-step(inner-step, state)
+      sift float-to-exact-big(divisor-float)
+        case none
+          save state.valid, false
+          back -1
+        case some
+          link exact-divisor
+          push
+            state.steps
+            make replay-step.gomory-cut-step
+              bind source-index, inner-index
+              bind divisor, exact-divisor
+          save derived-index, state.next-index
+          save state.next-index, add(state.next-index, 1)
+          back derived-index
+    case split
+      link terms, name split-terms
+      link bound, name split-bound-float
+      link low, name low-step
+      link high, name high-step
+      sift float-to-exact-big(split-bound-float)
+        case none
+          save state.valid, false
+          back -1
+        case some
+          link exact-bound
+          save entries, like list, like sparse-entry
+            make list
+          walk split-terms.keys()
+            take variable-name
+            sift float-to-exact-big(split-terms.get(variable-name))
+              case none
+                save state.valid, false
+                back -1
+              case some
+                link exact-coeff
+                push
+                  entries
+                  make sparse-entry
+                    bind variable, variable-name
+                    bind coefficient, exact-coeff
+          save low-state
+            make replay-flatten-state
+              bind steps, make list
+              bind next-index, add(state.next-index, 1)
+              bind valid, true
+          save low-ignored, flatten-certificate-step(low-step, low-state)
+          save high-state
+            make replay-flatten-state
+              bind steps, make list
+              bind next-index, add(state.next-index, 1)
+              bind valid, true
+          save high-ignored, flatten-certificate-step(high-step, high-state)
+          fork test, or(not(low-state.valid), not(high-state.valid))
+            hold
+              save state.valid, false
+              back -1
+          push
+            state.steps
+            make replay-step.integer-split-refutation
+              bind terms, entries
+              bind bound, exact-bound
+              bind low-steps, low-state.steps
+              bind high-steps, high-state.steps
+          save derived-index, state.next-index
+          save state.next-index, add(state.next-index, 1)
+          back derived-index
+
+# Build and self-verify an exact BigInt `cert-tcb` `replay-artifact` from linear
+# integer assumptions and a non-strict goal, returning `none` if uncertified.
+task collect-replay-artifact-for
+  take assumptions, like list, like inequality
+  take goal, like inequality
+  take interface-digest, like text
+
+  like maybe, like replay-artifact
+
+  fork test, or(goal.strict, is-equal(interface-digest, ''))
+    hold
+      back make none
+  save hypotheses, like list, like sparse-row
+    make list
+
+  walk assumptions
+    take assumption
+    sift inequality-to-sparse-row(assumption)
+      case none
+        back make none
+      case some
+        link row
+        push(hypotheses, row)
+  sift inequality-to-sparse-row(goal)
+    case none
+      back make none
+    case some
+      link goal-row
+      save negated-terms, make hash
+      walk goal.linear.terms.keys()
+        take variable-name
+        save negated-terms.{variable-name}, multiply(goal.linear.terms.get(variable-name), -1.0)
+      save negated-goal
+        make inequality
+          bind linear
+            make linear
+              bind terms, negated-terms
+              bind constant, multiply(goal.linear.constant, -1.0)
+          bind strict, true
+      save system, like list, like inequality
+        make list
+      walk assumptions
+        take assumption
+        push(system, assumption)
+      push(system, negated-goal)
+      save proof, refutation(system)
+      fork test, not(proof.found)
+        hold
+          back make none
+      save flatten
+        make replay-flatten-state
+          bind steps, make list
+          bind next-index, system.length
+          bind valid, true
+      save final-index, flatten-certificate-step(proof.step, flatten)
+      fork test, or(not(flatten.valid), is-below(final-index, 0))
+        hold
+          back make none
+      fork test, is-equal(flatten.steps.length, 0)
+        hold
+          save trivial-multipliers, like list, like farkas-multiplier
+            make list
+          push
+            trivial-multipliers
+            make farkas-multiplier
+              bind row-index, final-index
+              bind weight, big-from-number(1)
+          push(flatten.steps, make replay-step.farkas-combine, bind multipliers, trivial-multipliers)
+      save artifact
+        make replay-artifact
+          bind interface-digest, interface-digest
+          bind hypotheses, hypotheses
+          bind goal, goal-row
+          bind certificate-steps, flatten.steps
+      fork test, verify-replay-artifact-exact(artifact, interface-digest)
+        hold
+          back make some, artifact
+      back make none

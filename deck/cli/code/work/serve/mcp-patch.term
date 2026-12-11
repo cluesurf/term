@@ -1,0 +1,776 @@
+# Surgical symbol-level patching for MCP tools (`term_patch`, `term_speculate`, `term_context`).
+#
+# Locates top-level declarations using Term's concrete syntax tree (`parser/tree`),
+# computes SHA-256 content hashes over exact UTF-16 slices (including leading attached
+# comments), verifies `expected_hash` fail-closed, re-parses after splicing, and proves
+# via trivia-free `declaration-cst-hashes` that no unexpected sibling symbol changed.
+load @term/base/list
+  find list
+  find get
+  find join
+  find contains
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/boolean
+  find not
+
+load @term/base/text
+  find starts-with
+  find ends-with
+  find split
+  find trim
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find node
+  find root-node
+  find comment
+  find parse
+  find declaration-cst-hash
+  find declaration-cst-hashes
+
+load @term/compiler/parser/diagnostic
+  find diagnostic
+
+load @term/compiler/fixing
+  find units-of
+  find js-slice
+
+# ---- Public Forms ----
+
+# Exact source location and hashes of one top-level symbol declaration.
+form symbol-span
+  link kind, like text
+  link name, like text
+  link start-offset, like number
+  link end-offset, like number
+  link line, like number
+  link end-line, like number
+  link slice, like text
+  link symbol-hash, like text
+  link cst-hash, like text
+  link signature, like text
+
+# Structural CST scope verification summary comparing declarations before and after patching.
+form patch-edit-scope
+  link target, like text
+  link changed-symbols, like list, like text
+  link untouched-count, like number
+  link scope-clean, like boolean
+
+# Fail-closed result of attempting one symbol-level replacement.
+form symbol-patch-result
+  link ok, like boolean
+  link error-code, like text
+  link error, like text
+  link expected-hash, like text
+  link actual-hash, like text
+  link previous-hash, like text
+  link new-hash, like text
+  link patched-source, like text
+  link parse-diagnostics, like list, like diagnostic
+  link edit-scope, like patch-edit-scope
+
+# Compact per-symbol descriptor returned by `list-file-symbols` for `term_context`.
+form file-symbol-entry
+  link kind, like text
+  link name, like text
+  link line, like number
+  link end-line, like number
+  link symbol-hash, like text
+  link cst-hash, like text
+  link signature, like text
+
+# ---- Private UTF-16 Line & CST Span Helpers ----
+
+task utf16-line-starts
+  take units, like list, like number
+
+  like list, like number
+
+  mark private
+
+  save starts, make list
+  starts.push(0)
+  save index, 0
+
+  walk test
+    hook test, is-below(index, units.length)
+    hook hold
+      fork test, is-equal(get(units, index), 10)
+        hold
+          starts.push(add(index, 1))
+      save index, add(index, 1)
+  back starts
+
+task line-start-offset
+  take starts, like list, like number
+  take line-index, like number
+
+  like number
+
+  mark private
+
+  fork test, is-below(line-index, 0)
+    hold
+      back 0
+  fork test, is-below(line-index, starts.length)
+    hold
+      back get(starts, line-index)
+  fork test, is-above(starts.length, 0)
+    hold
+      back get(starts, subtract(starts.length, 1))
+  back 0
+
+task line-end-offset-with-break
+  take starts, like list, like number
+  take total-units, like number
+  take line-index, like number
+
+  like number
+
+  mark private
+
+  save next-line, add(line-index, 1)
+
+  fork test, is-below(next-line, starts.length)
+    hold
+      back get(starts, next-line)
+  back total-units
+
+task minimum-line
+  take first, like number
+  take second, like number
+
+  like number
+
+  mark private
+
+  fork test, is-below(first, 0)
+    hold
+      back second
+  fork test, is-below(second, 0)
+    hold
+      back first
+  fork test, is-below(first, second)
+    hold
+      back first
+  back second
+
+task maximum-line
+  take first, like number
+  take second, like number
+
+  like number
+
+  mark private
+
+  fork test, is-above(first, second)
+    hold
+      back first
+  back second
+
+task comments-minimum-line
+  take attached, like maybe, like list, like comment
+  take current, like number
+
+  like number
+
+  mark private
+
+  save best, current
+
+  sift attached
+    case some
+      link items
+      walk items
+        take item, like comment
+        save best, minimum-line(best, item.span.start.line)
+    case none
+      save best, best
+  back best
+
+task comments-maximum-line
+  take attached, like maybe, like list, like comment
+  take current, like number
+
+  like number
+
+  mark private
+
+  save best, current
+
+  sift attached
+    case some
+      link items
+      walk items
+        take item, like comment
+        save best, maximum-line(best, item.span.end.line)
+    case none
+      save best, best
+  back best
+
+task node-minimum-line
+  take given, like node
+  take current, like number
+
+  like number
+
+  mark private
+  mark roam
+
+  save best, current
+
+  sift given
+    case group
+      save best, comments-minimum-line(comments, best)
+      walk nodes
+        take child
+        save best, node-minimum-line(child, best)
+    case name
+      walk parts
+        take part
+        save best, node-minimum-line(part, best)
+    case text
+      save best, comments-minimum-line(comments, best)
+      walk parts
+        take part
+        save best, node-minimum-line(part, best)
+    case interpolation
+      sift group
+        case some
+          link inner
+          save best, node-minimum-line(inner, best)
+        case none
+          save best, best
+    case chunk
+      save best, minimum-line(best, span.start.line)
+    case integer
+      save best, comments-minimum-line(comments, best)
+      save best, minimum-line(best, span.start.line)
+    case decimal
+      save best, comments-minimum-line(comments, best)
+      save best, minimum-line(best, span.start.line)
+    case radix
+      save best, comments-minimum-line(comments, best)
+      save best, minimum-line(best, span.start.line)
+  back best
+
+task node-maximum-line
+  take given, like node
+  take current, like number
+
+  like number
+
+  mark private
+  mark roam
+
+  save best, current
+
+  sift given
+    case group
+      save best, comments-maximum-line(comments, best)
+      walk nodes
+        take child
+        save best, node-maximum-line(child, best)
+    case name
+      walk parts
+        take part
+        save best, node-maximum-line(part, best)
+    case text
+      save best, comments-maximum-line(comments, best)
+      walk parts
+        take part
+        save best, node-maximum-line(part, best)
+    case interpolation
+      sift group
+        case some
+          link inner
+          save best, node-maximum-line(inner, best)
+        case none
+          save best, best
+    case chunk
+      save best, maximum-line(best, span.end.line)
+    case integer
+      save best, comments-maximum-line(comments, best)
+      save best, maximum-line(best, span.end.line)
+    case decimal
+      save best, comments-maximum-line(comments, best)
+      save best, maximum-line(best, span.end.line)
+    case radix
+      save best, comments-maximum-line(comments, best)
+      save best, maximum-line(best, span.end.line)
+  back best
+
+task build-declaration-signature
+  take slice-text, like text
+  take head-word, like text
+  take symbol-name, like text
+
+  like text
+
+  mark private
+
+  save parts, make list
+  save lines, split(slice-text, '\n')
+  save saw-header, false
+
+  walk lines
+    take raw-line
+    save cleaned, trim(raw-line)
+    fork test, or(is-equal(cleaned, ''), starts-with(cleaned, '#'))
+      hold
+        turn next
+    fork test, not(saw-header)
+      hold
+        save saw-header, true
+        parts.push(cleaned)
+      miss
+        save is-signature-line
+          or starts-with(raw-line, '  take ')
+            or starts-with(raw-line, '  like ')
+              or starts-with(raw-line, '  halt ')
+                or starts-with(raw-line, '  link ')
+                  or starts-with(raw-line, '  case ')
+                    or starts-with(raw-line, '  seat ')
+                      or is-equal(cleaned, 'mark async')
+                        is-equal(cleaned, 'mark private')
+        fork test, and(is-signature-line, is-below(parts.length, 8))
+          hold
+            parts.push(cleaned)
+  fork test, is-equal(parts.length, 0)
+    hold
+      back '{head-word} {symbol-name}'
+  back join(parts, ' | ')
+
+task build-symbol-span
+  take units, like list, like number
+  take starts, like list, like number
+  take entry, like declaration-cst-hash
+  take target-node, like node
+
+  like symbol-span
+
+  mark private
+
+  save start-line, node-minimum-line(target-node, -1)
+  save end-line, node-maximum-line(target-node, start-line)
+
+  fork test, is-below(start-line, 0)
+    hold
+      save start-line, 0
+  fork test, is-below(end-line, start-line)
+    hold
+      save end-line, start-line
+
+  save start-offset, line-start-offset(starts, start-line)
+  save end-offset, line-end-offset-with-break(starts, units.length, end-line)
+  save slice-text, js-slice(units, start-offset, end-offset)
+  save hash-value, digest-sha256-text(slice-text)
+  save signature-text, build-declaration-signature(slice-text, entry.head, entry.name)
+
+  back
+    make symbol-span
+      bind kind, entry.head
+      bind name, entry.name
+      bind start-offset, start-offset
+      bind end-offset, end-offset
+      bind line, add(start-line, 1)
+      bind end-line, add(end-line, 1)
+      bind slice, slice-text
+      bind symbol-hash, hash-value
+      bind cst-hash, entry.hash
+      bind signature, signature-text
+
+task root-top-nodes
+  take tree, like root-node
+
+  like list, like node
+
+  mark private
+
+  sift tree
+    case root
+      back nodes
+
+task declaration-label
+  take entry, like declaration-cst-hash
+
+  like text
+
+  mark private
+
+  fork test, is-unequal(entry.name, '')
+    hold
+      back entry.name
+  back entry.head
+
+task build-declaration-key-list
+  take entries, like list, like declaration-cst-hash
+
+  like list, like text
+
+  mark private
+
+  save counts
+    like hash
+      like text
+      like number
+    make hash
+  save keys, make list
+
+  walk entries
+    take entry
+    save base-key, '{entry.head}:{entry.name}'
+    save seen-count, 0
+    fork test, counts.has(base-key)
+      hold
+        save seen-count, counts.get(base-key)
+    save next-count, add(seen-count, 1)
+    save counts.{base-key}, next-count
+    fork test, is-equal(next-count, 1)
+      hold
+        keys.push(base-key)
+      miss
+        keys.push('{base-key}#{next-count}')
+  back keys
+
+task empty-edit-scope
+  take target, like text
+
+  like patch-edit-scope
+
+  mark private
+
+  back
+    make patch-edit-scope
+      bind target, target
+      bind changed-symbols, make list
+      bind untouched-count, 0
+      bind scope-clean, false
+
+# ---- Public API ----
+
+# Locate a top-level declaration by `symbol` (and optional `kind` such as `task`, `form`,
+# `rule`, `mask`, `host`), extending its UTF-16 slice to leading attached comments and
+# trailing line break, and computing its SHA-256 `symbol-hash`.
+task find-symbol-span
+  take source-text, like text
+  take symbol, like text
+  take kind, like text, fall ''
+
+  like maybe, like symbol-span
+
+  save parsed, parse(make(token-source, bind(file, '<patch>'), bind text, source-text))
+
+  fork test, not(parsed.ok)
+    hold
+      back make none
+  save top-nodes, root-top-nodes(parsed.tree)
+  save entries, declaration-cst-hashes(parsed.tree)
+  save units, units-of(source-text)
+  save starts, utf16-line-starts(units)
+
+  walk entries
+    take entry
+    save matches-name, is-equal(entry.name, symbol)
+    save matches-kind, or(is-equal(kind, ''), is-equal(entry.head, kind))
+    fork test, and(matches-name, and(matches-kind, is-below(entry.index, top-nodes.length)))
+      hold
+        save target-node, get(top-nodes, entry.index)
+        save found-span, build-symbol-span(units, starts, entry, target-node)
+        back make some, found-span
+  back make none
+
+# Apply a symbol-scoped replacement guarded by SHA-256 `expected-hash`, syntax re-parse,
+# and trivia-free CST scope verification ensuring no unexpected sibling declarations changed.
+task apply-symbol-patch
+  take source-text, like text
+  take symbol, like text
+  take replacement, like text
+  take expected-hash, like text
+  take kind, like text, fall ''
+  take require-hash, like boolean, fall true
+
+  like symbol-patch-result
+
+  save before-parsed, parse(make(token-source, bind(file, '<patch>'), bind text, source-text))
+
+  fork test, not(before-parsed.ok)
+    hold
+      back
+        make symbol-patch-result
+          bind ok, false
+          bind error-code, 'parse_error'
+          bind error, 'source file has syntax errors before patching'
+          bind expected-hash, expected-hash
+          bind actual-hash, ''
+          bind previous-hash, ''
+          bind new-hash, ''
+          bind patched-source, source-text
+          bind parse-diagnostics, before-parsed.diagnostics
+          bind edit-scope, empty-edit-scope(symbol)
+
+  save top-nodes, root-top-nodes(before-parsed.tree)
+  save before-entries, declaration-cst-hashes(before-parsed.tree)
+  save before-keys, build-declaration-key-list(before-entries)
+  save units, units-of(source-text)
+  save starts, utf16-line-starts(units)
+
+  save matched-index, -1
+  save position, 0
+
+  walk before-entries
+    take entry
+    save matches-name, is-equal(entry.name, symbol)
+    save matches-kind, or(is-equal(kind, ''), is-equal(entry.head, kind))
+    fork test
+      and is-below(matched-index, 0)
+        and(matches-name, and(matches-kind, is-below(entry.index, top-nodes.length)))
+      hold
+        save matched-index, position
+    save position, add(position, 1)
+
+  fork test, is-below(matched-index, 0)
+    hold
+      back
+        make symbol-patch-result
+          bind ok, false
+          bind error-code, 'symbol_not_found'
+          bind error, 'top-level symbol "{symbol}" not found'
+          bind expected-hash, expected-hash
+          bind actual-hash, ''
+          bind previous-hash, ''
+          bind new-hash, ''
+          bind patched-source, source-text
+          bind parse-diagnostics, make list
+          bind edit-scope, empty-edit-scope(symbol)
+
+  save target-entry, get(before-entries, matched-index)
+  save target-key, get(before-keys, matched-index)
+  save target-node, get(top-nodes, target-entry.index)
+  save located, build-symbol-span(units, starts, target-entry, target-node)
+
+  fork test, and(require-hash, is-unequal(located.symbol-hash, expected-hash))
+    hold
+      back
+        make symbol-patch-result
+          bind ok, false
+          bind error-code, 'hash_mismatch'
+          bind error
+            'symbol hash mismatch for "{symbol}": expected {expected-hash}, actual {located.symbol-hash}'
+          bind expected-hash, expected-hash
+          bind actual-hash, located.symbol-hash
+          bind previous-hash, located.symbol-hash
+          bind new-hash, ''
+          bind patched-source, source-text
+          bind parse-diagnostics, make list
+          bind edit-scope, empty-edit-scope(symbol)
+
+  save normalized-replacement, replacement
+
+  fork test
+    and ends-with(located.slice, '\n')
+      and(is-unequal(normalized-replacement, ''), not(ends-with(normalized-replacement, '\n')))
+    hold
+      save normalized-replacement, '{normalized-replacement}\n'
+
+  save prefix, js-slice(units, 0, located.start-offset)
+  save suffix, js-slice(units, located.end-offset, units.length)
+  save candidate-source, '{prefix}{normalized-replacement}{suffix}'
+
+  save after-parsed
+    parse(make(token-source, bind(file, '<patch>'), bind text, candidate-source))
+
+  fork test, not(after-parsed.ok)
+    hold
+      back
+        make symbol-patch-result
+          bind ok, false
+          bind error-code, 'syntax_error'
+          bind error, 'patched source failed syntax check'
+          bind expected-hash, expected-hash
+          bind actual-hash, located.symbol-hash
+          bind previous-hash, located.symbol-hash
+          bind new-hash, ''
+          bind patched-source, candidate-source
+          bind parse-diagnostics, after-parsed.diagnostics
+          bind edit-scope, empty-edit-scope(symbol)
+
+  save after-entries, declaration-cst-hashes(after-parsed.tree)
+  save after-keys, build-declaration-key-list(after-entries)
+
+  save before-hash-map
+    like hash
+      like text
+      like text
+    make hash
+  save before-label-map
+    like hash
+      like text
+      like text
+    make hash
+  save before-index, 0
+
+  walk before-entries
+    take entry
+    save key, get(before-keys, before-index)
+    save before-hash-map.{key}, entry.hash
+    save before-label-map.{key}, declaration-label(entry)
+    save before-index, add(before-index, 1)
+
+  save after-hash-map
+    like hash
+      like text
+      like text
+    make hash
+  save after-label-map
+    like hash
+      like text
+      like text
+    make hash
+  save after-index, 0
+
+  walk after-entries
+    take entry
+    save key, get(after-keys, after-index)
+    save after-hash-map.{key}, entry.hash
+    save after-label-map.{key}, declaration-label(entry)
+    save after-index, add(after-index, 1)
+
+  save changed-symbols, make list
+  save unexpected-symbols, make list
+  save untouched-count, 0
+
+  walk before-keys
+    take key
+    save label, before-label-map.get(key)
+    fork test, after-hash-map.has(key)
+      hold
+        fork test, is-equal(before-hash-map.get(key), after-hash-map.get(key))
+          hold
+            save untouched-count, add(untouched-count, 1)
+          miss
+            fork test, not(contains(changed-symbols, label))
+              hold
+                changed-symbols.push(label)
+            fork test, is-unequal(key, target-key)
+              hold
+                fork test, not(contains(unexpected-symbols, label))
+                  hold
+                    unexpected-symbols.push(label)
+      miss
+        fork test, not(contains(changed-symbols, label))
+          hold
+            changed-symbols.push(label)
+        fork test, is-unequal(key, target-key)
+          hold
+            fork test, not(contains(unexpected-symbols, label))
+              hold
+                unexpected-symbols.push(label)
+
+  walk after-keys
+    take key
+    fork test, not(before-hash-map.has(key))
+      hold
+        save label, after-label-map.get(key)
+        fork test, not(contains(changed-symbols, label))
+          hold
+            changed-symbols.push(label)
+        fork test, is-unequal(key, target-key)
+          hold
+            fork test, not(contains(unexpected-symbols, label))
+              hold
+                unexpected-symbols.push(label)
+
+  save scope-clean, is-equal(unexpected-symbols.length, 0)
+  save scope
+    make patch-edit-scope
+      bind target, symbol
+      bind changed-symbols, changed-symbols
+      bind untouched-count, untouched-count
+      bind scope-clean, scope-clean
+
+  fork test, not(scope-clean)
+    hold
+      save unexpected-list, join(unexpected-symbols, ', ')
+      back
+        make symbol-patch-result
+          bind ok, false
+          bind error-code, 'scope_violation'
+          bind error
+            'patch modified unexpected sibling declaration(s): {unexpected-list}'
+          bind expected-hash, expected-hash
+          bind actual-hash, located.symbol-hash
+          bind previous-hash, located.symbol-hash
+          bind new-hash, ''
+          bind patched-source, candidate-source
+          bind parse-diagnostics, make list
+          bind edit-scope, scope
+
+  save next-hash, digest-sha256-text(normalized-replacement)
+
+  sift find-symbol-span(candidate-source, symbol, located.kind)
+    case some
+      link updated
+      save next-hash, updated.symbol-hash
+    case none
+      save next-hash, next-hash
+
+  back
+    make symbol-patch-result
+      bind ok, true
+      bind error-code, ''
+      bind error, ''
+      bind expected-hash, expected-hash
+      bind actual-hash, located.symbol-hash
+      bind previous-hash, located.symbol-hash
+      bind new-hash, next-hash
+      bind patched-source, candidate-source
+      bind parse-diagnostics, make list
+      bind edit-scope, scope
+
+# List every top-level declaration in `source-text` with ready-to-patch `symbol-hash`,
+# trivia-free `cst-hash`, line range, and compact signature for `term_context`.
+task list-file-symbols
+  take source-text, like text
+
+  like list, like file-symbol-entry
+
+  save output, make list
+  save parsed, parse(make(token-source, bind(file, '<context>'), bind text, source-text))
+
+  fork test, not(parsed.ok)
+    hold
+      back output
+  save top-nodes, root-top-nodes(parsed.tree)
+  save entries, declaration-cst-hashes(parsed.tree)
+  save units, units-of(source-text)
+  save starts, utf16-line-starts(units)
+
+  walk entries
+    take entry
+    save skip-directive
+      or is-equal(entry.head, 'load')
+        or(is-equal(entry.head, 'note'), is-equal(entry.name, ''))
+    fork test, and(not(skip-directive), is-below(entry.index, top-nodes.length))
+      hold
+        save target-node, get(top-nodes, entry.index)
+        save located, build-symbol-span(units, starts, entry, target-node)
+        output.push
+          make file-symbol-entry
+            bind kind, located.kind
+            bind name, located.name
+            bind line, located.line
+            bind end-line, located.end-line
+            bind symbol-hash, located.symbol-hash
+            bind cst-hash, located.cst-hash
+            bind signature, located.signature
+  back output

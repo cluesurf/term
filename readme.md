@@ -70,7 +70,7 @@ Manage multiple versions side by side per project:
 
 ```sh
 term --version          # print the active release version
-term use 3.4.0          # pin the project's toolchain (or --local / -g)
+term use 3.5.0          # pin the project's toolchain (or --local / -g)
 term upgrade            # upgrade to the newest verified release (or --check)
 term show versions      # list installed releases and active pins
 ```
@@ -506,6 +506,17 @@ Development commands from the repository root:
 | test one package | `pnpm --dir deck/<name> exec node "$PWD/host/line.js" test` |
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for coding conventions and pull request rules.
+
+## Built for humans and coding agents
+
+Term is designed so both human engineers and coding agents write, check, patch, and verify one readable source language without giving up native target ecosystems:
+
+- **One concise default syntax (`1,591` `o200k_base` tokens across the 15-task [`case/token-bench/`](./case/token-bench) suite, matching TypeScript at `1,598` and below Rust at `1,688`)**: explicit verbose spelling remains available via `mark base` inside `role code`.
+- **Single-file language spec embedded in the binary**: `term teach --print` prints the complete concise authoring spec (`term teach <topic> --print` for `syntax`, `proofs`, `dsl`, `stdlib`, `mcp`, or `cli`), and `term show grammar --format gbnf` exports a GBNF grammar for local constrained decoding.
+- **Compiler-verified auto-repair (`term check --fix --format json`)**: a seven-tier repair-safety verifier re-checks candidate edits in memory across 28 deterministic `sure` fixes while refusing behavioral rewrites and proof waivers from auto-apply.
+- **11-tool native MCP server (`term serve mcp`)**: `term_check`, `term_test`, `term_prove`, `term_inspect`, `term_diff`, `term_format`, `term_fix`, `term_patch` (SHA-256 + CST scope guard), `term_speculate` (zero-disk-write diagnostic, proof, and capability deltas), `term_context` (token-budgeted slices with patch hashes), and `term_run` (sandboxed execution with JSONL call traces).
+- **Task capability rows, replayable proofs, and deterministic worlds**: enforce `mark pure` and `need <capability>` (including `model`), compile-time SQL/shell literal-origin guards, replayable `deck.proof` sidecar bundles (`term prove --emit-proof`, `term verify --replay-only`, `term prove --lock-specs`), deterministic test worlds (`term test --deterministic`), and hash-chained record/replay cassettes (`term run --record`, `term replay --diff`).
+- **Reproducible 60-task benchmark harness**: [`case/agent-bench/`](./case/agent-bench) defines 60 graded tasks across `spec-given`, `spec-from-nl`, `iterative-repair`, and `verified-systems` with TypeScript and Rust reference baselines.
 
 ## Guides
 
