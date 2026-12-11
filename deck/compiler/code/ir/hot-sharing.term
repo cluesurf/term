@@ -29,6 +29,10 @@ load ../compile/node
   find statement
   find type
 
+load ./reuse
+  find analyze-ast-reuse
+  find reuse-slot-arities
+
 form sharing-classification
   mark text
   case unshared
@@ -570,6 +574,47 @@ task scan-expression
         read-counts.set(key, maximum-counts.get(key))
     miss save idle, 0
 
+task scan-assign-target
+  take node, like expression
+  take read-counts
+    like hash
+      like text
+      like number
+  take local-bindings
+    like hash
+      like text
+      like boolean
+  take loop-bindings
+    like hash
+      like text
+      like boolean
+  take inside-loop, like boolean
+  take inside-concurrent, like boolean
+  take state, like sharing-scan-state
+
+  mark private
+
+  save node-type, expression-type(node)
+
+  fork test, inside-concurrent
+    hold
+      mark-named-forms-hot(node-type, 'concurrent-escape', state)
+  sift node
+    case variable
+      fork test, and(state.module-bindings.has(name), not(local-bindings.has(name)))
+        hold
+          mark-maybe-type-hot(node-type, 'module-global', state)
+    case member
+      scan-assign-target(target, read-counts, local-bindings, loop-bindings, inside-loop, inside-concurrent, state)
+      sift index
+        case some
+          link index-expression
+          scan-expression(index-expression, read-counts, local-bindings, loop-bindings, inside-loop, inside-concurrent, state)
+        case none
+          save idle, 0
+    miss
+      scan-expression(node, read-counts, local-bindings, loop-bindings, inside-loop, inside-concurrent, state)
+
 task scan-closure-expression
   take node, like expression
   take inner-counts
@@ -671,6 +716,55 @@ task scan-closure-expression
     miss
       scan-expression(node, inner-counts, inner-locals, loop-bindings, inside-loop, inside-concurrent, state)
 
+task scan-closure-assign-target
+  take node, like expression
+  take inner-counts
+    like hash
+      like text
+      like number
+  take inner-locals
+    like hash
+      like text
+      like boolean
+  take outer-locals
+    like hash
+      like text
+      like boolean
+  take loop-bindings
+    like hash
+      like text
+      like boolean
+  take inside-loop, like boolean
+  take inside-concurrent, like boolean
+  take state, like sharing-scan-state
+
+  mark private
+
+  save node-type, expression-type(node)
+
+  fork test, inside-concurrent
+    hold
+      mark-named-forms-hot(node-type, 'concurrent-escape', state)
+  sift node
+    case variable
+      fork test, and(outer-locals.has(name), not(inner-locals.has(name)))
+        hold
+          mark-maybe-type-hot(node-type, 'closure-capture', state)
+          back
+      fork test, and(state.module-bindings.has(name), not(inner-locals.has(name)))
+        hold
+          mark-maybe-type-hot(node-type, 'module-global', state)
+    case member
+      scan-closure-assign-target(target, inner-counts, inner-locals, outer-locals, loop-bindings, inside-loop, inside-concurrent, state)
+      sift index
+        case some
+          link index-expression
+          scan-closure-expression(index-expression, inner-counts, inner-locals, outer-locals, loop-bindings, inside-loop, inside-concurrent, state)
+        case none
+          save idle, 0
+    miss
+      scan-closure-expression(node, inner-counts, inner-locals, outer-locals, loop-bindings, inside-loop, inside-concurrent, state)
+
 task scan-closure-statements
   take statements, like list, like statement
   take inner-counts
@@ -706,7 +800,7 @@ task scan-closure-statements
           hold
             loop-bindings.set(name, true)
       case assign
-        scan-closure-expression(target, inner-counts, inner-locals, outer-locals, loop-bindings, inside-loop, inside-concurrent, state)
+        scan-closure-assign-target(target, inner-counts, inner-locals, outer-locals, loop-bindings, inside-loop, inside-concurrent, state)
         scan-closure-expression(value, inner-counts, inner-locals, outer-locals, loop-bindings, inside-loop, inside-concurrent, state)
       case expression
         scan-closure-expression(expr, inner-counts, inner-locals, outer-locals, loop-bindings, inside-loop, inside-concurrent, state)
@@ -812,7 +906,7 @@ task scan-statement
         hold
           loop-bindings.set(name, true)
     case assign
-      scan-expression(target, read-counts, local-bindings, loop-bindings, inside-loop, inside-concurrent, state)
+      scan-assign-target(target, read-counts, local-bindings, loop-bindings, inside-loop, inside-concurrent, state)
       scan-expression(value, read-counts, local-bindings, loop-bindings, inside-loop, inside-concurrent, state)
     case expression
       scan-expression(expr, read-counts, local-bindings, loop-bindings, inside-loop, inside-concurrent, state)
@@ -1096,3 +1190,86 @@ task unshared-form-names
 
   save report, analyze-form-sharing(program)
   back report.unshared
+
+# Unified backend-neutral ownership tier for every declared form:
+# - `unshared-owned`: strictly single-owner, never aliased; emit plain stack/owned values with zero RC.
+# - `reusable-linear`: recursive single-owner variant eligible for Perceus FBIP in-place cell reuse.
+# - `shared-counted`: aliased, captured, concurrent, or transitive container; requires reference counting.
+form ownership-tier
+  mark text
+  case unshared-owned
+    text 'unshared-owned'
+  case reusable-linear
+    text 'reusable-linear'
+  case shared-counted
+    text 'shared-counted'
+
+form form-ownership-entry
+  link name, like text
+  link classification, like sharing-classification
+  link reusable, like boolean
+  link tier, like ownership-tier
+  link slot-arity, like number
+  link reason, like text
+
+form form-ownership-table
+  link entries, like list, like form-ownership-entry
+  link unshared, like list, like text
+  link reusable, like list, like text
+  link hot-shared, like list, like text
+  link by-form
+    like hash
+      like text
+      like form-ownership-entry
+
+# Combine hot-sharing inference, AST recursive reuse analysis, and slot arities into
+# one backend-neutral ownership table ready for Rust, Swift, Kotlin, WASM, and LLVM emitters.
+task form-ownership-summary
+  take program, like list, like statement
+
+  like form-ownership-table
+
+  save sharing, analyze-form-sharing(program)
+  save reuse-report, analyze-ast-reuse(program)
+  save slot-arities, reuse-slot-arities(program)
+  save entries, make list
+  save by-form, make hash
+
+  walk sharing.entries
+    take entry
+    save is-reusable, has-text-item(reuse-report.reusable, entry.name)
+    save width, 0
+    fork test, slot-arities.has(entry.name)
+      hold
+        save width, slot-arities.get(entry.name)
+    save tier, make shared-counted
+    sift entry.classification
+      case unshared
+        fork test, is-reusable
+          hold
+            save tier, make reusable-linear
+          miss
+            save tier, make unshared-owned
+      case hot-shared
+        fork test, is-reusable
+          hold
+            save tier, make reusable-linear
+          miss
+            save tier, make shared-counted
+    save combined
+      make form-ownership-entry
+        bind name, entry.name
+        bind classification, entry.classification
+        bind reusable, is-reusable
+        bind tier, tier
+        bind slot-arity, width
+        bind reason, entry.reason
+    push(entries, combined)
+    by-form.set(entry.name, combined)
+  back
+    make form-ownership-table
+      bind entries, entries
+      bind unshared, sharing.unshared
+      bind reusable, reuse-report.reusable
+      bind hot-shared, sharing.hot-shared
+      bind by-form, by-form
