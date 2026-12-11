@@ -1,0 +1,2384 @@
+# Kernel-Verified Controlled-English Round-Trip Verifier.
+#
+# Verifies plain-English renderings of Term theorems, claims, axioms, and contracts:
+#   1. Deterministic Controlled-English parse-back (unique complete parse, structural
+#      IR equality, and canonical text equality; rejects whitespace anomalies and
+#      grammar ambiguity).
+#   2. Closed `kernel-term` lowering and `judging.term` `convert` round-trip check.
+#   3. Exact-arithmetic refusal check on both original and parsed IR.
+#   4. Opaque-self glossary verification (abstracting the defined constant so the
+#      kernel cannot unfold it and rejecting trivial `c(x) = c(x)` tautologies).
+#   5. Negative-control mutation verification (asserting mutated English fails).
+#   6. SHA-256 rule-card and statement digests via `@term/base/cryptography/digest`.
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find rune-count
+  find rune-at
+  find substring
+  find index-of
+  find starts-with
+  find ends-with
+  find contains
+  find replace-all
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
+load ../compile/node
+  find statement
+
+load ./judging
+  find level
+  find kernel-term
+  find kernel-value
+  find judge-state
+  find new-state
+  find evaluate
+  find convert
+
+load ./law-statement-ir
+  find type-ir
+  find binder-ir
+  find binding-clause-ir
+  find term-ir
+  find proposition-ir
+  find statement-ir
+  find extract-statements-ir
+  find audit-exact-arithmetic
+  find statement-ir-equal
+
+load ./law-english-reading
+  find render-statement-english
+
+# ---- Verification records ----
+form rule-card
+  link identifier, like text
+  link english-template, like text
+  link kernel-template, like text
+  link digest, like text
+
+form negative-control-result
+  link label, like text
+  link mutated-english, like text
+  link rejected, like boolean
+  link reason, like text
+
+form english-verification
+  link name, like text
+  link kind, like text
+  link ok, like boolean
+  link english, like text
+  link reason, like text
+  link digest, like text
+  link opaque-symbols, like list, like text
+  link parse-count, like number
+  link kernel-matched, like boolean
+  link negative-control-passed, like boolean
+
+# ---- Text & delimiter scanning utilities (paren-depth aware) ----
+task has-irregular-whitespace
+  take source, like text
+
+  like boolean
+
+  mark private
+
+  save length, rune-count(source)
+
+  fork test, is-equal(length, 0)
+    hold
+      back true
+  fork test, or(starts-with(source, ' '), ends-with(source, ' '))
+    hold
+      back true
+  fork test, contains(source, '  ')
+    hold
+      back true
+  fork test, or(contains(source, '\t'), or(contains(source, '\n'), contains(source, '\r')))
+    hold
+      back true
+  back false
+
+task is-identifier-rune
+  take character, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(rune-count(character), 0)
+    hold
+      back false
+  fork test, or(is-equal(character, '_'), is-equal(character, '-'))
+    hold
+      back true
+  back
+    or
+      or(contains('abcdefghijklmnopqrstuvwxyz', character), contains('ABCDEFGHIJKLMNOPQRSTUVWXYZ', character))
+      contains('0123456789', character)
+
+task is-valid-identifier
+  take candidate, like text
+
+  like boolean
+
+  mark private
+
+  save length, rune-count(candidate)
+
+  fork test, is-equal(length, 0)
+    hold
+      back false
+  save first, rune-at(candidate, 0)
+
+  fork test, contains('0123456789-', first)
+    hold
+      back false
+  save index, 0
+
+  walk test
+    hook test, is-below(index, length)
+    hook hold
+      fork test, not(is-identifier-rune(rune-at(candidate, index)))
+        hold
+          back false
+      save index, add(index, 1)
+  back true
+
+task is-integer-digits
+  take candidate, like text
+
+  like boolean
+
+  mark private
+
+  save length, rune-count(candidate)
+
+  fork test, is-equal(length, 0)
+    hold
+      back false
+  save index, 0
+
+  fork test, is-equal(rune-at(candidate, 0), '-')
+    hold
+      fork test, is-equal(length, 1)
+        hold
+          back false
+      save index, 1
+  walk test
+    hook test, is-below(index, length)
+    hook hold
+      fork test, not(contains('0123456789', rune-at(candidate, index)))
+        hold
+          back false
+      save index, add(index, 1)
+  back true
+
+task is-float-digits
+  take candidate, like text
+
+  like boolean
+
+  mark private
+
+  save dot-index, index-of(candidate, '.', 0)
+
+  fork test, is-below(dot-index, 1)
+    hold
+      back false
+  save left, substring(candidate, 0, dot-index)
+  save right, substring(candidate, add(dot-index, 1))
+
+  fork test, is-equal(rune-count(right), 0)
+    hold
+      back false
+  fork test, contains(right, '.')
+    hold
+      back false
+  back and(is-integer-digits(left), is-integer-digits(right))
+
+task is-wrapped-in-parens
+  take source, like text
+
+  like boolean
+
+  mark private
+
+  save length, rune-count(source)
+
+  fork test, or(is-below(length, 2), not(and(starts-with(source, '('), ends-with(source, ')'))))
+    hold
+      back false
+  save depth, 0
+  save in-quote, false
+  save index, 0
+
+  walk test
+    hook test, is-below(index, length)
+    hook hold
+      save character, rune-at(source, index)
+      fork test, is-equal(character, '"')
+        hold
+          save in-quote, not(in-quote)
+        miss
+          fork test, not(in-quote)
+            hold
+              fork test, is-equal(character, '(')
+                hold
+                  save depth, add(depth, 1)
+              fork test, is-equal(character, ')')
+                hold
+                  save depth, subtract(depth, 1)
+                  fork test, and(is-equal(depth, 0), is-below(index, subtract(length, 1)))
+                    hold
+                      back false
+      save index, add(index, 1)
+  back is-equal(depth, 0)
+
+task find-at-depth-zero
+  take source, like text
+  take needle, like text
+  take start, like number
+
+  like number
+
+  mark private
+
+  save source-length, rune-count(source)
+  save needle-length, rune-count(needle)
+
+  fork test, is-equal(needle-length, 0)
+    hold
+      back -1
+  save depth, 0
+  save in-quote, false
+  save index, 0
+
+  walk test
+    hook test, is-maximum(add(index, needle-length), source-length)
+    hook hold
+      fork test
+        and is-minimum(index, start)
+          and(and(is-equal(depth, 0), not(in-quote)), is-equal(substring(source, index, add(index, needle-length)), needle))
+        hold
+          back index
+      save character, rune-at(source, index)
+      fork test, is-equal(character, '"')
+        hold
+          save in-quote, not(in-quote)
+        miss
+          fork test, not(in-quote)
+            hold
+              fork test, is-equal(character, '(')
+                hold
+                  save depth, add(depth, 1)
+              fork test, is-equal(character, ')')
+                hold
+                  save depth, subtract(depth, 1)
+      save index, add(index, 1)
+  back -1
+
+task all-positions-at-depth-zero
+  take source, like text
+  take needle, like text
+
+  like list, like number
+
+  mark private
+
+  save positions, make list
+  save cursor, 0
+  save needle-length, rune-count(needle)
+
+  walk test
+    hook test, true
+    hook hold
+      save found, find-at-depth-zero(source, needle, cursor)
+      fork test, is-below(found, 0)
+        hold
+          halt
+      positions.push(found)
+      save cursor, add(found, needle-length)
+  back positions
+
+task split-at-depth-zero
+  take source, like text
+  take separator, like text
+
+  like list, like text
+
+  mark private
+
+  save parts, make list
+  save positions, all-positions-at-depth-zero(source, separator)
+  save separator-length, rune-count(separator)
+  save cursor, 0
+
+  walk positions
+    take cut
+    parts.push(substring(source, cursor, cut))
+    save cursor, add(cut, separator-length)
+  parts.push(substring(source, cursor))
+  back parts
+
+# ---- Controlled-English Parser: Types ----
+task parse-ir-type
+  take source, like text
+
+  like list, like type-ir
+
+  mark private
+
+  save results, make list
+
+  fork test, is-equal(source, 'integer')
+    hold
+      results.push(make type-ir.primitive, bind(name, 'integer'), bind(width, ''))
+      back results
+  fork test, is-equal(source, 'natural number')
+    hold
+      results.push(make type-ir.primitive, bind(name, 'natural'), bind(width, ''))
+      back results
+  fork test, is-equal(source, 'decimal')
+    hold
+      results.push(make type-ir.primitive, bind(name, 'float'), bind(width, ''))
+      back results
+  fork test, is-equal(source, 'truth value')
+    hold
+      results.push(make type-ir.primitive, bind(name, 'boolean'), bind(width, ''))
+      back results
+  fork test, is-equal(source, 'text')
+    hold
+      results.push(make type-ir.primitive, bind(name, 'text'), bind(width, ''))
+      back results
+  fork test, is-equal(source, 'nothing')
+    hold
+      results.push(make type-ir.primitive, bind(name, 'unit'), bind(width, ''))
+      back results
+  fork test, is-equal(source, 'bytes')
+    hold
+      results.push(make type-ir.primitive, bind(name, 'bytes'), bind(width, ''))
+      back results
+  fork test, is-equal(source, 'never')
+    hold
+      results.push(make type-ir.primitive, bind(name, 'never'), bind(width, ''))
+      back results
+  fork test, is-equal(source, 'value')
+    hold
+      results.push(make type-ir.primitive, bind(name, 'unknown'), bind(width, ''))
+      back results
+  fork test, starts-with(source, 'type ')
+    hold
+      save variable-name, substring(source, 5)
+      fork test, is-valid-identifier(variable-name)
+        hold
+          results.push(make type-ir.type-variable, bind(name, variable-name))
+      back results
+  fork test, and(starts-with(source, 'list of ('), ends-with(source, ')'))
+    hold
+      save inner, substring(source, 9, subtract(rune-count(source), 1))
+      walk parse-ir-type(inner)
+        take element-type
+        results.push(make type-ir.list-type, bind(element, element-type))
+      back results
+  fork test, and(starts-with(source, 'property on ('), ends-with(source, ')'))
+    hold
+      save inner, substring(source, 13, subtract(rune-count(source), 1))
+      walk parse-ir-type(inner)
+        take domain-type
+        results.push(make type-ir.property-type, bind(domain, domain-type))
+      back results
+  fork test, and(starts-with(source, 'map from ('), ends-with(source, ')'))
+    hold
+      save remainder, substring(source, 9)
+      save separator-position, find-at-depth-zero(remainder, ' to ', 0)
+      fork test, is-above(separator-position, 0)
+        hold
+          save key-part, substring(remainder, 0, separator-position)
+          save value-part, substring(remainder, add(separator-position, 4))
+          fork test, and(is-wrapped-in-parens(key-part), is-wrapped-in-parens(value-part))
+            hold
+              save key-inner, substring(key-part, 1, subtract(rune-count(key-part), 1))
+              save value-inner, substring(value-part, 1, subtract(rune-count(value-part), 1))
+              walk parse-ir-type(key-inner)
+                take key-type
+                walk parse-ir-type(value-inner)
+                  take value-type
+                  results.push(make type-ir.map-type, bind(key, key-type), bind(value, value-type))
+      back results
+  fork test, and(starts-with(source, 'function from ('), ends-with(source, ')'))
+    hold
+      save remainder, substring(source, 14)
+      save separator-position, find-at-depth-zero(remainder, ' to ', 0)
+      fork test, is-above(separator-position, 0)
+        hold
+          save parameters-part, substring(remainder, 0, separator-position)
+          save result-part, substring(remainder, add(separator-position, 4))
+          fork test, and(is-wrapped-in-parens(parameters-part), is-wrapped-in-parens(result-part))
+            hold
+              save parameters-inner, substring(parameters-part, 1, subtract(rune-count(parameters-part), 1))
+              save result-inner, substring(result-part, 1, subtract(rune-count(result-part), 1))
+              save parameter-lists, parse-ir-type-list(parameters-inner)
+              walk parameter-lists
+                take parameter-list
+                walk parse-ir-type(result-inner)
+                  take result-type
+                  results.push(make type-ir.function-type, bind(parameters, parameter-list), bind(result, result-type))
+      back results
+  fork test, starts-with(source, 'form ')
+    hold
+      save after-form, substring(source, 5)
+      save of-position, find-at-depth-zero(after-form, ' of ', 0)
+      fork test, is-below(of-position, 0)
+        hold
+          fork test, is-valid-identifier(after-form)
+            hold
+              results.push(make type-ir.named-type, bind(name, after-form), bind(type-arguments, make(list)), bind(value-arguments, make(list)))
+          back results
+      save named-label, substring(after-form, 0, of-position)
+      save arguments-remainder, substring(after-form, add(of-position, 4))
+      save at-position, find-at-depth-zero(arguments-remainder, ' at ', 0)
+      fork test, and(is-valid-identifier(named-label), is-above(at-position, 0))
+        hold
+          save types-part, substring(arguments-remainder, 0, at-position)
+          save values-part, substring(arguments-remainder, add(at-position, 4))
+          fork test, and(is-wrapped-in-parens(types-part), is-wrapped-in-parens(values-part))
+            hold
+              save types-inner, substring(types-part, 1, subtract(rune-count(types-part), 1))
+              save values-inner, substring(values-part, 1, subtract(rune-count(values-part), 1))
+              walk parse-ir-type-list(types-inner)
+                take type-arguments
+                walk parse-ir-term-list(values-inner)
+                  take value-arguments
+                  results.push(make type-ir.named-type, bind(name, named-label), bind(type-arguments, type-arguments), bind(value-arguments, value-arguments))
+      back results
+  back results
+
+task parse-ir-type-list
+  take source, like text
+
+  like list, like list, like type-ir
+
+  mark private
+
+  save output, make list
+
+  fork test, is-equal(source, '')
+    hold
+      output.push(make(list))
+      back output
+  save segments, split-at-depth-zero(source, ', ')
+  save accumulated, make list
+  accumulated.push(make(list))
+
+  walk segments
+    take segment
+    save parsed-segment, parse-ir-type(segment)
+    save next-accumulated, make list
+    walk accumulated
+      take prefix
+      walk parsed-segment
+        take item
+        save extended, make list
+        walk prefix
+          take existing
+          extended.push(existing)
+        extended.push(item)
+        next-accumulated.push(extended)
+    save accumulated, next-accumulated
+  back accumulated
+
+# ---- Controlled-English Parser: Terms ----
+task parse-ir-term-list
+  take source, like text
+
+  like list, like list, like term-ir
+
+  mark private
+
+  save output, make list
+
+  fork test, is-equal(source, '')
+    hold
+      output.push(make(list))
+      back output
+  save segments, split-at-depth-zero(source, ', ')
+  save accumulated, make list
+  accumulated.push(make(list))
+
+  walk segments
+    take segment
+    save parsed-segment, parse-ir-term(segment)
+    save next-accumulated, make list
+    walk accumulated
+      take prefix
+      walk parsed-segment
+        take item
+        save extended, make list
+        walk prefix
+          take existing
+          extended.push(existing)
+        extended.push(item)
+        next-accumulated.push(extended)
+    save accumulated, next-accumulated
+  back accumulated
+
+task parse-ir-term-tight
+  take source, like text
+
+  like list, like term-ir
+
+  mark private
+
+  fork test, is-wrapped-in-parens(source)
+    hold
+      back parse-ir-term(substring(source, 1, subtract(rune-count(source), 1)))
+  back parse-ir-term(source)
+
+task try-binary-term-split
+  take source, like text
+  take operator-phrase, like text
+  take operator-name, like text
+
+  like list, like term-ir
+
+  mark private
+
+  save output, make list
+  save needle, ' {operator-phrase} '
+  save positions, all-positions-at-depth-zero(source, needle)
+  save needle-length, rune-count(needle)
+
+  walk positions
+    take cut
+    save left-text, substring(source, 0, cut)
+    save right-text, substring(source, add(cut, needle-length))
+    walk parse-ir-term-tight(left-text)
+      take left-term
+      walk parse-ir-term-tight(right-text)
+        take right-term
+        output.push(make term-ir.binary-term, bind(operator, operator-name), bind(left, left-term), bind(right, right-term))
+  back output
+
+task parse-ir-term
+  take source, like text
+
+  like list, like term-ir
+
+  mark private
+
+  save results, make list
+
+  fork test, is-equal(rune-count(source), 0)
+    hold
+      back results
+  fork test, is-wrapped-in-parens(source)
+    hold
+      back parse-ir-term(substring(source, 1, subtract(rune-count(source), 1)))
+  # 1. Binary infix operators (collect ALL depth-0 splits so ambiguity produces >1 parse)
+  save operators, make list
+  operators.push('plus|plus')
+  operators.push('minus|minus')
+  operators.push('times|times')
+  operators.push('to the power of|power')
+  operators.push('followed by|append')
+  operators.push('after|compose')
+  operators.push('applied to|apply')
+  operators.push('divided by|divide')
+  operators.push('modulo|remainder')
+  operators.push('monus|monus')
+  walk operators
+    take specification
+    save bar, index-of(specification, '|', 0)
+    save phrase, substring(specification, 0, bar)
+    save operator-name, substring(specification, add(bar, 1))
+    walk try-binary-term-split(source, phrase, operator-name)
+      take parsed-binary
+      results.push(parsed-binary)
+
+  fork test, is-above(results.length, 0)
+    hold
+      back results
+  # 2. Fixed literals and prefix forms
+  fork test, is-equal(source, 'true')
+    hold
+      results.push(make term-ir.boolean-literal, bind(value, true))
+      back results
+  fork test, is-equal(source, 'false')
+    hold
+      results.push(make term-ir.boolean-literal, bind(value, false))
+      back results
+  fork test, is-equal(source, 'nothing')
+    hold
+      results.push(make term-ir.unit-literal)
+      back results
+  fork test, is-equal(source, 'the empty list')
+    hold
+      results.push(make term-ir.list-term, bind(items, make(list)))
+      back results
+  fork test, and(starts-with(source, 'the list ('), ends-with(source, ')'))
+    hold
+      save inner, substring(source, 10, subtract(rune-count(source), 1))
+      walk parse-ir-term-list(inner)
+        take items
+        results.push(make term-ir.list-term, bind(items, items))
+      back results
+  fork test, starts-with(source, 'the negative of ')
+    hold
+      save inner, substring(source, 16)
+      walk parse-ir-term-tight(inner)
+        take operand
+        results.push(make term-ir.unary-term, bind(operator, 'negate'), bind(operand, operand))
+      back results
+  fork test, starts-with(source, 'the negation of ')
+    hold
+      save inner, substring(source, 16)
+      walk parse-ir-term-tight(inner)
+        take operand
+        results.push(make term-ir.unary-term, bind(operator, 'not'), bind(operand, operand))
+      back results
+  fork test, starts-with(source, 'the field ')
+    hold
+      save after-field, substring(source, 10)
+      save of-position, find-at-depth-zero(after-field, ' of ', 0)
+      fork test, is-above(of-position, 0)
+        hold
+          save field-name, substring(after-field, 0, of-position)
+          save target-text, substring(after-field, add(of-position, 4))
+          fork test, is-valid-identifier(field-name)
+            hold
+              walk parse-ir-term-tight(target-text)
+                take target-term
+                results.push(make term-ir.member-term, bind(target, target-term), bind(field, field-name))
+      back results
+  fork test, starts-with(source, 'decimal ')
+    hold
+      save digits, substring(source, 8)
+      fork test, or(is-integer-digits(digits), is-float-digits(digits))
+        hold
+          results.push(make term-ir.float-literal, bind(digits, digits))
+      back results
+  fork test, starts-with(source, 'record ')
+    hold
+      save after-record, substring(source, 7)
+      fork test, ends-with(after-record, '()')
+        hold
+          save record-name, substring(after-record, 0, subtract(rune-count(after-record), 2))
+          fork test, is-valid-identifier(record-name)
+            hold
+              results.push(make term-ir.record-term, bind(name, record-name), bind(arguments, make(list)))
+          back results
+      save open-position, index-of(after-record, ' (', 0)
+      fork test, and(is-above(open-position, 0), ends-with(after-record, ')'))
+        hold
+          save record-name, substring(after-record, 0, open-position)
+          save inner, substring(after-record, add(open-position, 2), subtract(rune-count(after-record), 1))
+          fork test, is-valid-identifier(record-name)
+            hold
+              walk parse-ir-term-list(inner)
+                take arguments
+                results.push(make term-ir.record-term, bind(name, record-name), bind(arguments, arguments))
+      back results
+  fork test, and(starts-with(source, '"'), and(ends-with(source, '"'), is-minimum(rune-count(source), 2)))
+    hold
+      save inner, substring(source, 1, subtract(rune-count(source), 1))
+      fork test, not(contains(inner, '"'))
+        hold
+          results.push(make term-ir.text-literal, bind(value, inner))
+      back results
+  fork test, ends-with(source, '()')
+    hold
+      save callee-name, substring(source, 0, subtract(rune-count(source), 2))
+      fork test, is-valid-identifier(callee-name)
+        hold
+          results.push(make term-ir.call-term, bind(callee, callee-name), bind(arguments, make(list)))
+      back results
+  save call-of-position, find-at-depth-zero(source, ' of (', 0)
+  fork test, and(is-above(call-of-position, 0), ends-with(source, ')'))
+    hold
+      save callee-name, substring(source, 0, call-of-position)
+      save inner, substring(source, add(call-of-position, 5), subtract(rune-count(source), 1))
+      fork test, is-valid-identifier(callee-name)
+        hold
+          walk parse-ir-term-list(inner)
+            take arguments
+            results.push(make term-ir.call-term, bind(callee, callee-name), bind(arguments, arguments))
+      back results
+  fork test, is-integer-digits(source)
+    hold
+      results.push(make term-ir.integer-literal, bind(digits, source))
+      back results
+  fork test, is-float-digits(source)
+    hold
+      results.push(make term-ir.float-literal, bind(digits, source))
+      back results
+  fork test, is-valid-identifier(source)
+    hold
+      results.push(make term-ir.variable, bind(name, source))
+      back results
+  back results
+
+# ---- Controlled-English Parser: Binders ----
+form parsed-binder-entry
+  case type-parameter-entry
+    link name, like text
+  case value-binder-entry
+    link binder, like binder-ir
+
+task parse-ir-binder-entry
+  take source, like text
+
+  like list, like parsed-binder-entry
+
+  mark private
+
+  save results, make list
+
+  fork test, starts-with(source, 'every type ')
+    hold
+      save type-name, substring(source, 11)
+      fork test, is-valid-identifier(type-name)
+        hold
+          results.push(make parsed-binder-entry.type-parameter-entry, bind(name, type-name))
+      back results
+  fork test, starts-with(source, 'every integer ')
+    hold
+      save binder-name, substring(source, 14)
+      fork test, is-valid-identifier(binder-name)
+        hold
+          results.push
+            make parsed-binder-entry.value-binder-entry
+              bind binder
+                make binder-ir
+                  bind name, binder-name
+                  bind binder-type, make type-ir.primitive, bind(name, 'integer'), bind(width, '')
+                  bind natural, false
+                  bind width, ''
+      back results
+  fork test, starts-with(source, 'every natural number ')
+    hold
+      save binder-name, substring(source, 21)
+      fork test, is-valid-identifier(binder-name)
+        hold
+          results.push
+            make parsed-binder-entry.value-binder-entry
+              bind binder
+                make binder-ir
+                  bind name, binder-name
+                  bind binder-type, make type-ir.primitive, bind(name, 'natural'), bind(width, '')
+                  bind natural, true
+                  bind width, ''
+      back results
+  fork test, starts-with(source, 'every decimal ')
+    hold
+      save binder-name, substring(source, 14)
+      fork test, is-valid-identifier(binder-name)
+        hold
+          results.push
+            make parsed-binder-entry.value-binder-entry
+              bind binder
+                make binder-ir
+                  bind name, binder-name
+                  bind binder-type, make type-ir.primitive, bind(name, 'float'), bind(width, '')
+                  bind natural, false
+                  bind width, ''
+      back results
+  fork test, starts-with(source, 'every truth value ')
+    hold
+      save binder-name, substring(source, 18)
+      fork test, is-valid-identifier(binder-name)
+        hold
+          results.push
+            make parsed-binder-entry.value-binder-entry
+              bind binder
+                make binder-ir
+                  bind name, binder-name
+                  bind binder-type, make type-ir.primitive, bind(name, 'boolean'), bind(width, '')
+                  bind natural, false
+                  bind width, ''
+      back results
+  fork test, starts-with(source, 'every text ')
+    hold
+      save binder-name, substring(source, 11)
+      fork test, is-valid-identifier(binder-name)
+        hold
+          results.push
+            make parsed-binder-entry.value-binder-entry
+              bind binder
+                make binder-ir
+                  bind name, binder-name
+                  bind binder-type, make type-ir.primitive, bind(name, 'text'), bind(width, '')
+                  bind natural, false
+                  bind width, ''
+      back results
+  fork test, starts-with(source, 'every nothing ')
+    hold
+      save binder-name, substring(source, 14)
+      fork test, is-valid-identifier(binder-name)
+        hold
+          results.push
+            make parsed-binder-entry.value-binder-entry
+              bind binder
+                make binder-ir
+                  bind name, binder-name
+                  bind binder-type, make type-ir.primitive, bind(name, 'unit'), bind(width, '')
+                  bind natural, false
+                  bind width, ''
+      back results
+  fork test, starts-with(source, 'every bytes ')
+    hold
+      save binder-name, substring(source, 12)
+      fork test, is-valid-identifier(binder-name)
+        hold
+          results.push
+            make parsed-binder-entry.value-binder-entry
+              bind binder
+                make binder-ir
+                  bind name, binder-name
+                  bind binder-type, make type-ir.primitive, bind(name, 'bytes'), bind(width, '')
+                  bind natural, false
+                  bind width, ''
+      back results
+  fork test, starts-with(source, 'every impossible value ')
+    hold
+      save binder-name, substring(source, 23)
+      fork test, is-valid-identifier(binder-name)
+        hold
+          results.push
+            make parsed-binder-entry.value-binder-entry
+              bind binder
+                make binder-ir
+                  bind name, binder-name
+                  bind binder-type, make type-ir.primitive, bind(name, 'never'), bind(width, '')
+                  bind natural, false
+                  bind width, ''
+      back results
+  fork test, starts-with(source, 'every property ')
+    hold
+      save after-prefix, substring(source, 15)
+      save on-position, find-at-depth-zero(after-prefix, ' on (', 0)
+      fork test, and(is-above(on-position, 0), ends-with(after-prefix, ')'))
+        hold
+          save binder-name, substring(after-prefix, 0, on-position)
+          save domain-inner, substring(after-prefix, add(on-position, 5), subtract(rune-count(after-prefix), 1))
+          fork test, is-valid-identifier(binder-name)
+            hold
+              walk parse-ir-type(domain-inner)
+                take domain-type
+                results.push
+                  make parsed-binder-entry.value-binder-entry
+                    bind binder
+                      make binder-ir
+                        bind name, binder-name
+                        bind binder-type, make type-ir.property-type, bind(domain, domain-type)
+                        bind natural, false
+                        bind width, ''
+      back results
+  fork test, starts-with(source, 'every function ')
+    hold
+      save after-prefix, substring(source, 15)
+      save from-position, find-at-depth-zero(after-prefix, ' from ', 0)
+      fork test, is-above(from-position, 0)
+        hold
+          save binder-name, substring(after-prefix, 0, from-position)
+          save remainder, substring(after-prefix, add(from-position, 6))
+          save to-position, find-at-depth-zero(remainder, ' to ', 0)
+          fork test, and(is-valid-identifier(binder-name), is-above(to-position, 0))
+            hold
+              save parameters-part, substring(remainder, 0, to-position)
+              save result-part, substring(remainder, add(to-position, 4))
+              fork test, and(is-wrapped-in-parens(parameters-part), is-wrapped-in-parens(result-part))
+                hold
+                  save parameters-inner, substring(parameters-part, 1, subtract(rune-count(parameters-part), 1))
+                  save result-inner, substring(result-part, 1, subtract(rune-count(result-part), 1))
+                  walk parse-ir-type-list(parameters-inner)
+                    take parameter-list
+                    walk parse-ir-type(result-inner)
+                      take result-type
+                      results.push
+                        make parsed-binder-entry.value-binder-entry
+                          bind binder
+                            make binder-ir
+                              bind name, binder-name
+                              bind binder-type, make type-ir.function-type, bind(parameters, parameter-list), bind(result, result-type)
+                              bind natural, false
+                              bind width, ''
+      back results
+  fork test, starts-with(source, 'every list ')
+    hold
+      save after-prefix, substring(source, 11)
+      save of-position, find-at-depth-zero(after-prefix, ' of (', 0)
+      fork test, and(is-above(of-position, 0), ends-with(after-prefix, ')'))
+        hold
+          save binder-name, substring(after-prefix, 0, of-position)
+          save element-inner, substring(after-prefix, add(of-position, 5), subtract(rune-count(after-prefix), 1))
+          fork test, is-valid-identifier(binder-name)
+            hold
+              walk parse-ir-type(element-inner)
+                take element-type
+                results.push
+                  make parsed-binder-entry.value-binder-entry
+                    bind binder
+                      make binder-ir
+                        bind name, binder-name
+                        bind binder-type, make type-ir.list-type, bind(element, element-type)
+                        bind natural, false
+                        bind width, ''
+      back results
+  fork test, starts-with(source, 'every map ')
+    hold
+      save after-prefix, substring(source, 10)
+      save from-position, find-at-depth-zero(after-prefix, ' from ', 0)
+      fork test, is-above(from-position, 0)
+        hold
+          save binder-name, substring(after-prefix, 0, from-position)
+          save remainder, substring(after-prefix, add(from-position, 6))
+          save to-position, find-at-depth-zero(remainder, ' to ', 0)
+          fork test, and(is-valid-identifier(binder-name), is-above(to-position, 0))
+            hold
+              save key-part, substring(remainder, 0, to-position)
+              save value-part, substring(remainder, add(to-position, 4))
+              fork test, and(is-wrapped-in-parens(key-part), is-wrapped-in-parens(value-part))
+                hold
+                  save key-inner, substring(key-part, 1, subtract(rune-count(key-part), 1))
+                  save value-inner, substring(value-part, 1, subtract(rune-count(value-part), 1))
+                  walk parse-ir-type(key-inner)
+                    take key-type
+                    walk parse-ir-type(value-inner)
+                      take value-type
+                      results.push
+                        make parsed-binder-entry.value-binder-entry
+                          bind binder
+                            make binder-ir
+                              bind name, binder-name
+                              bind binder-type, make type-ir.map-type, bind(key, key-type), bind(value, value-type)
+                              bind natural, false
+                              bind width, ''
+      back results
+  fork test, starts-with(source, 'every value ')
+    hold
+      save after-prefix, substring(source, 12)
+      save of-type-position, find-at-depth-zero(after-prefix, ' of type ', 0)
+      fork test, is-above(of-type-position, 0)
+        hold
+          save binder-name, substring(after-prefix, 0, of-type-position)
+          save variable-name, substring(after-prefix, add(of-type-position, 9))
+          fork test, and(is-valid-identifier(binder-name), is-valid-identifier(variable-name))
+            hold
+              results.push
+                make parsed-binder-entry.value-binder-entry
+                  bind binder
+                    make binder-ir
+                      bind name, binder-name
+                      bind binder-type, make type-ir.type-variable, bind(name, variable-name)
+                      bind natural, false
+                      bind width, ''
+          back results
+      save of-form-position, find-at-depth-zero(after-prefix, ' of form ', 0)
+      fork test, is-above(of-form-position, 0)
+        hold
+          save binder-name, substring(after-prefix, 0, of-form-position)
+          save form-text, substring(after-prefix, add(of-form-position, 4))
+          fork test, is-valid-identifier(binder-name)
+            hold
+              walk parse-ir-type(form-text)
+                take named-form-type
+                results.push
+                  make parsed-binder-entry.value-binder-entry
+                    bind binder
+                      make binder-ir
+                        bind name, binder-name
+                        bind binder-type, named-form-type
+                        bind natural, false
+                        bind width, ''
+          back results
+      fork test, is-valid-identifier(after-prefix)
+        hold
+          results.push
+            make parsed-binder-entry.value-binder-entry
+              bind binder
+                make binder-ir
+                  bind name, after-prefix
+                  bind binder-type, make type-ir.primitive, bind(name, 'unknown'), bind(width, '')
+                  bind natural, false
+                  bind width, ''
+      back results
+  back results
+
+# ---- Controlled-English Parser: Propositions ----
+task try-relation-split
+  take source, like text
+  take relation-phrase, like text
+  take operator-name, like text
+
+  like list, like proposition-ir
+
+  mark private
+
+  save output, make list
+  save needle, ' {relation-phrase} '
+  save positions, all-positions-at-depth-zero(source, needle)
+  save needle-length, rune-count(needle)
+
+  walk positions
+    take cut
+    save left-text, substring(source, 0, cut)
+    save right-text, substring(source, add(cut, needle-length))
+    walk parse-ir-term(left-text)
+      take left-term
+      walk parse-ir-term(right-text)
+        take right-term
+        output.push(make proposition-ir.relation, bind(operator, operator-name), bind(left, left-term), bind(right, right-term))
+  back output
+
+task parse-ir-proposition
+  take source, like text
+
+  like list, like proposition-ir
+
+  mark private
+
+  save results, make list
+
+  fork test, is-equal(rune-count(source), 0)
+    hold
+      back results
+  fork test, is-wrapped-in-parens(source)
+    hold
+      back parse-ir-proposition(substring(source, 1, subtract(rune-count(source), 1)))
+  # 1. Logic connectives
+  fork test, starts-with(source, 'both ')
+    hold
+      save remainder, substring(source, 5)
+      save separator-position, find-at-depth-zero(remainder, ' and ', 0)
+      fork test, is-above(separator-position, 0)
+        hold
+          save left-part, substring(remainder, 0, separator-position)
+          save right-part, substring(remainder, add(separator-position, 5))
+          fork test, and(is-wrapped-in-parens(left-part), is-wrapped-in-parens(right-part))
+            hold
+              walk parse-ir-proposition(substring(left-part, 1, subtract(rune-count(left-part), 1)))
+                take left-proposition
+                walk parse-ir-proposition(substring(right-part, 1, subtract(rune-count(right-part), 1)))
+                  take right-proposition
+                  results.push(make proposition-ir.logic-binary, bind(operator, 'both'), bind(left, left-proposition), bind(right, right-proposition))
+      back results
+  fork test, starts-with(source, 'either ')
+    hold
+      save remainder, substring(source, 7)
+      save separator-position, find-at-depth-zero(remainder, ' or ', 0)
+      fork test, is-above(separator-position, 0)
+        hold
+          save left-part, substring(remainder, 0, separator-position)
+          save right-part, substring(remainder, add(separator-position, 4))
+          fork test, and(is-wrapped-in-parens(left-part), is-wrapped-in-parens(right-part))
+            hold
+              walk parse-ir-proposition(substring(left-part, 1, subtract(rune-count(left-part), 1)))
+                take left-proposition
+                walk parse-ir-proposition(substring(right-part, 1, subtract(rune-count(right-part), 1)))
+                  take right-proposition
+                  results.push(make proposition-ir.logic-binary, bind(operator, 'either'), bind(left, left-proposition), bind(right, right-proposition))
+      back results
+  fork test, starts-with(source, 'exactly one of ')
+    hold
+      save remainder, substring(source, 15)
+      save separator-position, find-at-depth-zero(remainder, ' and ', 0)
+      fork test, is-above(separator-position, 0)
+        hold
+          save left-part, substring(remainder, 0, separator-position)
+          save right-part, substring(remainder, add(separator-position, 5))
+          fork test, and(is-wrapped-in-parens(left-part), is-wrapped-in-parens(right-part))
+            hold
+              walk parse-ir-proposition(substring(left-part, 1, subtract(rune-count(left-part), 1)))
+                take left-proposition
+                walk parse-ir-proposition(substring(right-part, 1, subtract(rune-count(right-part), 1)))
+                  take right-proposition
+                  results.push(make proposition-ir.logic-binary, bind(operator, 'xor'), bind(left, left-proposition), bind(right, right-proposition))
+      back results
+  fork test, and(starts-with(source, 'it is not true that ('), ends-with(source, ')'))
+    hold
+      save inner, substring(source, 21, subtract(rune-count(source), 1))
+      walk parse-ir-proposition(inner)
+        take inner-proposition
+        results.push(make proposition-ir.logic-not, bind(inner, inner-proposition))
+      back results
+  save implies-position, find-at-depth-zero(source, ' implies ', 0)
+  fork test, is-above(implies-position, 0)
+    hold
+      save left-part, substring(source, 0, implies-position)
+      save right-part, substring(source, add(implies-position, 9))
+      fork test, and(is-wrapped-in-parens(left-part), is-wrapped-in-parens(right-part))
+        hold
+          walk parse-ir-proposition(substring(left-part, 1, subtract(rune-count(left-part), 1)))
+            take left-proposition
+            walk parse-ir-proposition(substring(right-part, 1, subtract(rune-count(right-part), 1)))
+              take right-proposition
+              results.push(make proposition-ir.logic-binary, bind(operator, 'implies'), bind(left, left-proposition), bind(right, right-proposition))
+      back results
+  save iff-position, find-at-depth-zero(source, ' if and only if ', 0)
+  fork test, is-above(iff-position, 0)
+    hold
+      save left-part, substring(source, 0, iff-position)
+      save right-part, substring(source, add(iff-position, 16))
+      fork test, and(is-wrapped-in-parens(left-part), is-wrapped-in-parens(right-part))
+        hold
+          walk parse-ir-proposition(substring(left-part, 1, subtract(rune-count(left-part), 1)))
+            take left-proposition
+            walk parse-ir-proposition(substring(right-part, 1, subtract(rune-count(right-part), 1)))
+              take right-proposition
+              results.push(make proposition-ir.logic-binary, bind(operator, 'iff'), bind(left, left-proposition), bind(right, right-proposition))
+      back results
+  # 2. Universal proposition
+  fork test, and(starts-with(source, 'for '), ends-with(source, ')'))
+    hold
+      save after-for, substring(source, 4)
+      save body-cut, find-at-depth-zero(after-for, ', (', 0)
+      fork test, is-above(body-cut, 0)
+        hold
+          save binders-text, substring(after-for, 0, body-cut)
+          save body-text, substring(after-for, add(body-cut, 3), subtract(rune-count(after-for), 1))
+          save raw-binders, split-at-depth-zero(binders-text, ', ')
+          save parsed-binders, make list
+          save all-ok, true
+          walk raw-binders
+            take raw-binder
+            save entries, parse-ir-binder-entry(raw-binder)
+            fork test, is-unequal(entries.length, 1)
+              hold
+                save all-ok, false
+              miss
+                sift get(entries, 0)
+                  case value-binder-entry
+                    link binder-value
+                    parsed-binders.push(binder-value)
+                  case type-parameter-entry
+                    save all-ok, false
+          fork test, all-ok
+            hold
+              walk parse-ir-proposition(body-text)
+                take body-proposition
+                results.push(make proposition-ir.universal-proposition, bind(binders, parsed-binders), bind(body, body-proposition))
+      back results
+  # 3. Inhabitation & boolean truth wrapper
+  fork test, starts-with(source, 'there is a value of ')
+    hold
+      save type-text, substring(source, 20)
+      walk parse-ir-type(type-text)
+        take target-type
+        results.push(make proposition-ir.inhabited, bind(target-type, target-type))
+      back results
+  fork test, and(starts-with(source, 'the truth of ('), ends-with(source, ')'))
+    hold
+      save term-text, substring(source, 14, subtract(rune-count(source), 1))
+      walk parse-ir-term(term-text)
+        take term-value
+        results.push(make proposition-ir.value-proposition, bind(value, term-value))
+      back results
+  # 4. Predicates
+  fork test, ends-with(source, ' holds')
+    hold
+      save predicate-name, substring(source, 0, subtract(rune-count(source), 6))
+      fork test, is-valid-identifier(predicate-name)
+        hold
+          results.push(make proposition-ir.predicate, bind(name, predicate-name), bind(arguments, make(list)))
+      back results
+  save holds-of-position, find-at-depth-zero(source, ' holds of (', 0)
+  fork test, and(is-above(holds-of-position, 0), ends-with(source, ')'))
+    hold
+      save predicate-name, substring(source, 0, holds-of-position)
+      save arguments-inner, substring(source, add(holds-of-position, 11), subtract(rune-count(source), 1))
+      fork test, is-valid-identifier(predicate-name)
+        hold
+          walk parse-ir-term-list(arguments-inner)
+            take argument-terms
+            results.push(make proposition-ir.predicate, bind(name, predicate-name), bind(arguments, argument-terms))
+      back results
+  # 5. Relations (check all 6 so ambiguity is never masked)
+  save relations, make list
+  relations.push('equals|equal')
+  relations.push('does not equal|unequal')
+  relations.push('is less than|below')
+  relations.push('is at most|at-most')
+  relations.push('is greater than|above')
+  relations.push('is at least|at-least')
+  walk relations
+    take specification
+    save bar, index-of(specification, '|', 0)
+    save phrase, substring(specification, 0, bar)
+    save operator-name, substring(specification, add(bar, 1))
+    walk try-relation-split(source, phrase, operator-name)
+      take parsed-relation
+      results.push(parsed-relation)
+  back results
+
+# ---- Controlled-English Parser: Full Statement ----
+task parse-statement-english
+  take source, like text
+  take statement-name, like text
+  take default-kind, like text
+
+  like list, like statement-ir
+
+  save results, make list
+
+  fork test, has-irregular-whitespace(source)
+    hold
+      back results
+  fork test, not(ends-with(source, '.'))
+    hold
+      back results
+  save body, substring(source, 0, subtract(rune-count(source), 1))
+  save kind, default-kind
+
+  fork test, starts-with(body, 'Assumed without proof: ')
+    hold
+      save kind, 'axiom'
+      save body, substring(body, 23)
+    miss
+      fork test, starts-with(body, 'Precondition: ')
+        hold
+          save kind, 'contract-have'
+          save body, substring(body, 14)
+        miss
+          fork test, starts-with(body, 'Postcondition: ')
+            hold
+              save kind, 'contract-must'
+              save body, substring(body, 15)
+            miss
+              fork test, starts-with(body, 'Termination measure: ')
+                hold
+                  save kind, 'contract-down'
+                  save body, substring(body, 21)
+                miss
+                  fork test, starts-with(body, 'For ')
+                    hold
+                      save body, 'for {substring(body, 4)}'
+                    miss
+                      fork test, starts-with(body, 'Where ')
+                        hold
+                          save body, 'where {substring(body, 6)}'
+                        miss
+                          fork test, starts-with(body, 'If ')
+                            hold
+                              save body, 'if {substring(body, 3)}'
+                            miss
+                              fork test, starts-with(body, 'It holds that ')
+                                hold
+                                  save body, 'it holds that {substring(body, 14)}'
+  save type-parameters, make list
+  save binders, make list
+  save bindings, make list
+  save hypotheses, make list
+  save cursor-text, body
+  save had-clause, false
+
+  # 1. Optional quantifier clause `for every ..., ...`
+  fork test, starts-with(cursor-text, 'for ')
+    hold
+      save had-clause, true
+      save after-for, substring(cursor-text, 4)
+      save segments, split-at-depth-zero(after-for, ', ')
+      save consumed, 0
+      walk segments
+        take segment
+        fork test, starts-with(segment, 'every ')
+          hold
+            save parsed-entries, parse-ir-binder-entry(segment)
+            fork test, is-unequal(parsed-entries.length, 1)
+              hold
+                back results
+            sift get(parsed-entries, 0)
+              case type-parameter-entry
+                link type-name
+                type-parameters.push(type-name)
+              case value-binder-entry
+                link binder-value
+                binders.push(binder-value)
+            save consumed, add(consumed, 1)
+          miss
+            halt
+      fork test, or(is-equal(consumed, 0), is-minimum(consumed, segments.length))
+        hold
+          back results
+      save rest-segments, make list
+      save index, consumed
+      walk test
+        hook test, is-below(index, segments.length)
+        hook hold
+          rest-segments.push(get(segments, index))
+          save index, add(index, 1)
+      save cursor-text, rest-segments.join(', ')
+  # 2. Optional `where <name> is <term>, ` clauses
+  walk test
+    hook test, starts-with(cursor-text, 'where ')
+    hook hold
+      save had-clause, true
+      save comma-position, find-at-depth-zero(cursor-text, ', ', 0)
+      fork test, is-below(comma-position, 0)
+        hold
+          back results
+      save clause-text, substring(cursor-text, 6, comma-position)
+      save is-position, find-at-depth-zero(clause-text, ' is ', 0)
+      fork test, is-below(is-position, 1)
+        hold
+          back results
+      save binding-name, substring(clause-text, 0, is-position)
+      save value-text, substring(clause-text, add(is-position, 4))
+      fork test, not(is-valid-identifier(binding-name))
+        hold
+          back results
+      save parsed-values, parse-ir-term(value-text)
+      fork test, is-unequal(parsed-values.length, 1)
+        hold
+          back results
+      bindings.push(make binding-clause-ir, bind(name, binding-name), bind(value, get(parsed-values, 0)))
+      save cursor-text, substring(cursor-text, add(comma-position, 2))
+  # 3. Optional `if <h1 and h2>, then ` clause
+  fork test, starts-with(cursor-text, 'if ')
+    hold
+      save had-clause, true
+      save then-position, find-at-depth-zero(cursor-text, ', then ', 0)
+      fork test, is-below(then-position, 0)
+        hold
+          back results
+      save hypotheses-text, substring(cursor-text, 3, then-position)
+      save raw-hypotheses, split-at-depth-zero(hypotheses-text, ' and ')
+      walk raw-hypotheses
+        take raw-hypothesis
+        save parsed-hypotheses, parse-ir-proposition(raw-hypothesis)
+        fork test, is-unequal(parsed-hypotheses.length, 1)
+          hold
+            back results
+        hypotheses.push(get(parsed-hypotheses, 0))
+      save cursor-text, substring(cursor-text, add(then-position, 7))
+  # 4. Bare wrapper `it holds that ` when no prefix clause appeared
+  fork test, not(had-clause)
+    hold
+      fork test, not(starts-with(cursor-text, 'it holds that '))
+        hold
+          back results
+      save cursor-text, substring(cursor-text, 14)
+  # 5. Parse conclusion (preserving every valid parse to surface ambiguity)
+  walk parse-ir-proposition(cursor-text)
+    take conclusion
+    results.push
+      make statement-ir
+        bind name, statement-name
+        bind kind, kind
+        bind type-parameters, type-parameters
+        bind binders, binders
+        bind bindings, bindings
+        bind hypotheses, hypotheses
+        bind conclusion, conclusion
+        bind opaque-symbols, make(list)
+        bind refused, ''
+  back results
+
+# ---- Lower Statement IR to Closed `judging.term` `kernel-term` ----
+task zero-universe-level
+  like level
+
+  mark private
+
+  back
+    make level
+      bind constant, 0
+      bind vars, make hash
+      bind imaxes, make list
+
+task de-bruijn-index-of
+  take scope, like list, like text
+  take name, like text
+
+  like number
+
+  mark private
+
+  save index, subtract(scope.length, 1)
+  save distance, 0
+
+  walk test
+    hook test, is-minimum(index, 0)
+    hook hold
+      fork test, is-equal(get(scope, index), name)
+        hold
+          back distance
+      save index, subtract(index, 1)
+      save distance, add(distance, 1)
+  back -1
+
+task push-scope
+  take scope, like list, like text
+  take name, like text
+
+  like list, like text
+
+  mark private
+
+  save next-scope, make list
+
+  walk scope
+    take item
+    next-scope.push(item)
+  next-scope.push(name)
+  back next-scope
+
+task apply-kernel-chain
+  take head, like kernel-term
+  take arguments, like list, like kernel-term
+
+  like kernel-term
+
+  mark private
+
+  save current, head
+
+  walk arguments
+    take argument
+    save current, make kernel-term.app, bind(fun, current), bind(arg, argument)
+  back current
+
+task lower-type-ir-to-kernel
+  take scope, like list, like text
+  take target, like type-ir
+
+  like kernel-term
+
+  mark private
+
+  sift target
+    case primitive
+      link type-name
+      link type-width
+      fork test, is-unequal(type-width, '')
+        hold
+          back make kernel-term.const, bind(name, 'type:{type-name}:{type-width}')
+      back make kernel-term.const, bind(name, 'type:{type-name}')
+    case type-variable
+      link variable-name
+      save distance, de-bruijn-index-of(scope, variable-name)
+      fork test, is-minimum(distance, 0)
+        hold
+          back make kernel-term.var, bind(index, distance)
+      back make kernel-term.const, bind(name, 'tvar:{variable-name}')
+    case list-type
+      link element
+      back
+        make kernel-term.app
+          bind fun, make kernel-term.const, bind(name, 'type:list')
+          bind arg, lower-type-ir-to-kernel(scope, element)
+    case map-type
+      link key
+      link value
+      save applied-key
+        make kernel-term.app
+          bind fun, make kernel-term.const, bind(name, 'type:map')
+          bind arg, lower-type-ir-to-kernel(scope, key)
+      back
+        make kernel-term.app
+          bind fun, applied-key
+          bind arg, lower-type-ir-to-kernel(scope, value)
+    case property-type
+      link domain
+      back
+        make kernel-term.pi
+          bind mult, 'many'
+          bind domain, lower-type-ir-to-kernel(scope, domain)
+          bind codomain, make kernel-term.type, bind(level, zero-universe-level())
+    case function-type
+      link parameters
+      link result
+      save inner-scope, scope
+      save lowered-parameters, make list
+      walk parameters
+        take parameter
+        lowered-parameters.push(lower-type-ir-to-kernel(inner-scope, parameter))
+        save inner-scope, push-scope(inner-scope, '_param')
+      save current, lower-type-ir-to-kernel(inner-scope, result)
+      save index, subtract(lowered-parameters.length, 1)
+      walk test
+        hook test, is-minimum(index, 0)
+        hook hold
+          save current
+            make kernel-term.pi
+              bind mult, 'many'
+              bind domain, get(lowered-parameters, index)
+              bind codomain, current
+          save index, subtract(index, 1)
+      back current
+    case named-type
+      link named-label
+      link type-arguments
+      link value-arguments
+      save arguments, make list
+      walk type-arguments
+        take type-argument
+        arguments.push(lower-type-ir-to-kernel(scope, type-argument))
+      walk value-arguments
+        take value-argument
+        arguments.push(lower-term-ir-to-kernel(scope, value-argument))
+      back apply-kernel-chain(make(kernel-term.const, bind(name, 'form:{named-label}')), arguments)
+
+task lower-term-ir-to-kernel
+  take scope, like list, like text
+  take target, like term-ir
+
+  like kernel-term
+
+  mark private
+
+  sift target
+    case variable
+      link variable-name
+      save distance, de-bruijn-index-of(scope, variable-name)
+      fork test, is-minimum(distance, 0)
+        hold
+          back make kernel-term.var, bind(index, distance)
+      back make kernel-term.const, bind(name, 'sym:{variable-name}')
+    case integer-literal
+      link digits
+      back make kernel-term.const, bind(name, 'int:{digits}')
+    case float-literal
+      link digits
+      back make kernel-term.const, bind(name, 'float:{digits}')
+    case boolean-literal
+      link value
+      fork test, value
+        hold
+          back make kernel-term.const, bind(name, 'bool:true')
+      back make kernel-term.const, bind(name, 'bool:false')
+    case text-literal
+      link value
+      back make kernel-term.const, bind(name, 'text:{value}')
+    case unit-literal
+      back make kernel-term.const, bind(name, 'unit:nothing')
+    case unary-term
+      link operator
+      link operand
+      back
+        make kernel-term.app
+          bind fun, make kernel-term.const, bind(name, 'unop:{operator}')
+          bind arg, lower-term-ir-to-kernel(scope, operand)
+    case binary-term
+      link operator
+      link left
+      link right
+      save arguments, make list
+      arguments.push(lower-term-ir-to-kernel(scope, left))
+      arguments.push(lower-term-ir-to-kernel(scope, right))
+      back apply-kernel-chain(make(kernel-term.const, bind(name, 'binop:{operator}')), arguments)
+    case member-term
+      link inner-target
+      link field
+      back
+        make kernel-term.app
+          bind fun, make kernel-term.const, bind(name, 'field:{field}')
+          bind arg, lower-term-ir-to-kernel(scope, inner-target)
+    case call-term
+      link callee
+      link arguments
+      save lowered-arguments, make list
+      walk arguments
+        take argument
+        lowered-arguments.push(lower-term-ir-to-kernel(scope, argument))
+      save distance, de-bruijn-index-of(scope, callee)
+      save head, make kernel-term.const, bind(name, 'fn:{callee}')
+      fork test, is-minimum(distance, 0)
+        hold
+          save head, make kernel-term.var, bind(index, distance)
+      back apply-kernel-chain(head, lowered-arguments)
+    case list-term
+      link items
+      save lowered-items, make list
+      walk items
+        take item
+        lowered-items.push(lower-term-ir-to-kernel(scope, item))
+      back apply-kernel-chain(make(kernel-term.const, bind(name, 'list:{items.length}')), lowered-items)
+    case record-term
+      link record-name
+      link arguments
+      save lowered-arguments, make list
+      walk arguments
+        take argument
+        lowered-arguments.push(lower-term-ir-to-kernel(scope, argument))
+      back apply-kernel-chain(make(kernel-term.const, bind(name, 'record:{record-name}')), lowered-arguments)
+
+task lower-proposition-ir-to-kernel
+  take scope, like list, like text
+  take target, like proposition-ir
+
+  like kernel-term
+
+  mark private
+
+  sift target
+    case relation
+      link operator
+      link left
+      link right
+      fork test, is-equal(operator, 'equal')
+        hold
+          back
+            make kernel-term.id
+              bind type, make kernel-term.const, bind(name, 'type:value')
+              bind left, lower-term-ir-to-kernel(scope, left)
+              bind right, lower-term-ir-to-kernel(scope, right)
+      save arguments, make list
+      arguments.push(lower-term-ir-to-kernel(scope, left))
+      arguments.push(lower-term-ir-to-kernel(scope, right))
+      back apply-kernel-chain(make(kernel-term.const, bind(name, 'rel:{operator}')), arguments)
+    case logic-binary
+      link operator
+      link left
+      link right
+      save left-kernel, lower-proposition-ir-to-kernel(scope, left)
+      fork test, is-equal(operator, 'implies')
+        hold
+          save shifted-scope, push-scope(scope, '_implies')
+          back
+            make kernel-term.pi
+              bind mult, 'many'
+              bind domain, left-kernel
+              bind codomain, lower-proposition-ir-to-kernel(shifted-scope, right)
+      fork test, is-equal(operator, 'both')
+        hold
+          save shifted-scope, push-scope(scope, '_both')
+          back
+            make kernel-term.sigma
+              bind mult, 'many'
+              bind domain, left-kernel
+              bind codomain, lower-proposition-ir-to-kernel(shifted-scope, right)
+      save arguments, make list
+      arguments.push(left-kernel)
+      arguments.push(lower-proposition-ir-to-kernel(scope, right))
+      back apply-kernel-chain(make(kernel-term.const, bind(name, 'logic:{operator}')), arguments)
+    case logic-not
+      link inner
+      back
+        make kernel-term.pi
+          bind mult, 'many'
+          bind domain, lower-proposition-ir-to-kernel(scope, inner)
+          bind codomain, make kernel-term.const, bind(name, 'type:never')
+    case predicate
+      link predicate-name
+      link arguments
+      save lowered-arguments, make list
+      walk arguments
+        take argument
+        lowered-arguments.push(lower-term-ir-to-kernel(scope, argument))
+      save distance, de-bruijn-index-of(scope, predicate-name)
+      save head, make kernel-term.const, bind(name, 'pred:{predicate-name}')
+      fork test, is-minimum(distance, 0)
+        hold
+          save head, make kernel-term.var, bind(index, distance)
+      back apply-kernel-chain(head, lowered-arguments)
+    case universal-proposition
+      link inner-binders
+      link body
+      save inner-scope, scope
+      save domains, make list
+      walk inner-binders
+        take binder
+        domains.push(lower-type-ir-to-kernel(inner-scope, binder.binder-type))
+        save inner-scope, push-scope(inner-scope, binder.name)
+      save current, lower-proposition-ir-to-kernel(inner-scope, body)
+      save index, subtract(domains.length, 1)
+      walk test
+        hook test, is-minimum(index, 0)
+        hook hold
+          save current
+            make kernel-term.pi
+              bind mult, 'many'
+              bind domain, get(domains, index)
+              bind codomain, current
+          save index, subtract(index, 1)
+      back current
+    case inhabited
+      link target-type
+      back lower-type-ir-to-kernel(scope, target-type)
+    case value-proposition
+      link value
+      back
+        make kernel-term.app
+          bind fun, make kernel-term.const, bind(name, 'prop:truth')
+          bind arg, lower-term-ir-to-kernel(scope, value)
+
+task lower-statement-to-kernel
+  take statement, like statement-ir
+
+  like kernel-term
+
+  save scope, make list
+  save domains, make list
+
+  walk statement.type-parameters
+    take type-name
+    domains.push(make kernel-term.type, bind(level, zero-universe-level()))
+    save scope, push-scope(scope, type-name)
+  walk statement.binders
+    take binder
+    domains.push(lower-type-ir-to-kernel(scope, binder.binder-type))
+    save scope, push-scope(scope, binder.name)
+  walk statement.bindings
+    take clause
+    save value-kernel, lower-term-ir-to-kernel(scope, clause.value)
+    domains.push(make kernel-term.app, bind(fun, make kernel-term.const, bind(name, 'where:value')), bind(arg, value-kernel))
+    save scope, push-scope(scope, clause.name)
+  walk statement.hypotheses
+    take hypothesis
+    domains.push(lower-proposition-ir-to-kernel(scope, hypothesis))
+    save scope, push-scope(scope, '_hypothesis')
+  save body, lower-proposition-ir-to-kernel(scope, statement.conclusion)
+  save current
+    make kernel-term.app
+      bind fun, make kernel-term.const, bind(name, 'kind:{statement.kind}')
+      bind arg, body
+  save index, subtract(domains.length, 1)
+
+  walk test
+    hook test, is-minimum(index, 0)
+    hook hold
+      save current
+        make kernel-term.pi
+          bind mult, 'many'
+          bind domain, get(domains, index)
+          bind codomain, current
+      save index, subtract(index, 1)
+  back current
+
+task is-closed-kernel-term
+  take term, like kernel-term
+  take depth, like number
+
+  like boolean
+
+  sift term
+    case var
+      link index
+      back and(is-minimum(index, 0), is-below(index, depth))
+    case meta
+      back false
+    case const
+      back true
+    case type
+      back true
+    case prop
+      back true
+    case sort
+      back true
+    case pi
+      link mult
+      link domain
+      link codomain
+      back and(is-closed-kernel-term(domain, depth), is-closed-kernel-term(codomain, add(depth, 1)))
+    case lam
+      link body
+      back is-closed-kernel-term(body, add(depth, 1))
+    case app
+      link fun
+      link argument
+      back and(is-closed-kernel-term(fun, depth), is-closed-kernel-term(argument, depth))
+    case ann
+      link inner-term
+      link inner-type
+      back and(is-closed-kernel-term(inner-term, depth), is-closed-kernel-term(inner-type, depth))
+    case id
+      link inner-type
+      link left
+      link right
+      back
+        and is-closed-kernel-term(inner-type, depth)
+          and(is-closed-kernel-term(left, depth), is-closed-kernel-term(right, depth))
+    case refl
+      link inner-type
+      link value
+      back and(is-closed-kernel-term(inner-type, depth), is-closed-kernel-term(value, depth))
+    case j
+      link proof
+      link motive
+      link base
+      back
+        and is-closed-kernel-term(proof, depth)
+          and(is-closed-kernel-term(motive, depth), is-closed-kernel-term(base, depth))
+    case sigma
+      link mult
+      link domain
+      link codomain
+      back and(is-closed-kernel-term(domain, depth), is-closed-kernel-term(codomain, add(depth, 1)))
+    case pair
+      link first
+      link second
+      back and(is-closed-kernel-term(first, depth), is-closed-kernel-term(second, depth))
+    case fst
+      link pair-term
+      back is-closed-kernel-term(pair-term, depth)
+    case snd
+      link pair-term
+      back is-closed-kernel-term(pair-term, depth)
+    case self
+      link body
+      back is-closed-kernel-term(body, add(depth, 1))
+
+task verify-kernel-roundtrip
+  take expected, like statement-ir
+  take candidate, like statement-ir
+
+  like boolean
+
+  save expected-term, lower-statement-to-kernel(expected)
+  save candidate-term, lower-statement-to-kernel(candidate)
+
+  fork test, or(not(is-closed-kernel-term(expected-term, 0)), not(is-closed-kernel-term(candidate-term, 0)))
+    hold
+      back false
+  save state, new-state()
+  save empty-environment, like list, like kernel-value
+    make list
+  save expected-value, evaluate(state, empty-environment, expected-term)
+  save candidate-value, evaluate(state, empty-environment, candidate-term)
+  back convert(state, 0, expected-value, candidate-value)
+
+# ---- Opaque-self glossary abstraction (`withOpaque`) ----
+task abstract-opaque-symbol
+  take term, like kernel-term
+  take symbol-name, like text
+  take depth, like number
+
+  like kernel-term
+
+  mark private
+
+  sift term
+    case var
+      link index
+      fork test, is-minimum(index, depth)
+        hold
+          back make kernel-term.var, bind(index, add(index, 1))
+      back term
+    case const
+      link const-name
+      fork test
+        or
+          or(is-equal(const-name, 'fn:{symbol-name}'), is-equal(const-name, 'pred:{symbol-name}'))
+          or(is-equal(const-name, 'sym:{symbol-name}'), is-equal(const-name, 'form:{symbol-name}'))
+        hold
+          back make kernel-term.var, bind(index, depth)
+      back term
+    case pi
+      link mult
+      link domain
+      link codomain
+      back
+        make kernel-term.pi
+          bind mult, mult
+          bind domain, abstract-opaque-symbol(domain, symbol-name, depth)
+          bind codomain, abstract-opaque-symbol(codomain, symbol-name, add(depth, 1))
+    case sigma
+      link mult
+      link domain
+      link codomain
+      back
+        make kernel-term.sigma
+          bind mult, mult
+          bind domain, abstract-opaque-symbol(domain, symbol-name, depth)
+          bind codomain, abstract-opaque-symbol(codomain, symbol-name, add(depth, 1))
+    case lam
+      link body
+      link name
+      back make kernel-term.lam, bind(body, abstract-opaque-symbol(body, symbol-name, add(depth, 1))), bind(name, name)
+    case app
+      link fun
+      link argument
+      back
+        make kernel-term.app
+          bind fun, abstract-opaque-symbol(fun, symbol-name, depth)
+          bind arg, abstract-opaque-symbol(argument, symbol-name, depth)
+    case id
+      link inner-type
+      link left
+      link right
+      back
+        make kernel-term.id
+          bind type, abstract-opaque-symbol(inner-type, symbol-name, depth)
+          bind left, abstract-opaque-symbol(left, symbol-name, depth)
+          bind right, abstract-opaque-symbol(right, symbol-name, depth)
+    miss back term
+
+task is-trivial-opaque-tautology
+  take statement, like statement-ir
+  take symbol-name, like text
+
+  like boolean
+
+  mark private
+
+  sift statement.conclusion
+    case relation
+      link operator
+      link left
+      link right
+      fork test, is-equal(operator, 'equal')
+        hold
+          save scope, make list
+          walk statement.type-parameters
+            take type-name
+            save scope, push-scope(scope, type-name)
+          walk statement.binders
+            take binder
+            save scope, push-scope(scope, binder.name)
+          save left-kernel, abstract-opaque-symbol(lower-term-ir-to-kernel(scope, left), symbol-name, scope.length)
+          save right-kernel, abstract-opaque-symbol(lower-term-ir-to-kernel(scope, right), symbol-name, scope.length)
+          save wrap-left
+            make kernel-term.pi
+              bind mult, 'many'
+              bind domain, make kernel-term.type, bind(level, zero-universe-level())
+              bind codomain, left-kernel
+          save wrap-right
+            make kernel-term.pi
+              bind mult, 'many'
+              bind domain, make kernel-term.type, bind(level, zero-universe-level())
+              bind codomain, right-kernel
+          save index, subtract(scope.length, 1)
+          walk test
+            hook test, is-minimum(index, 0)
+            hook hold
+              save wrap-left, make kernel-term.lam, bind(body, wrap-left)
+              save wrap-right, make kernel-term.lam, bind(body, wrap-right)
+              save index, subtract(index, 1)
+          save state, new-state()
+          save empty-environment, like list, like kernel-value
+            make list
+          back convert(state, 0, evaluate(state, empty-environment, wrap-left), evaluate(state, empty-environment, wrap-right))
+      back false
+    miss back false
+
+task verify-opaque-glossary
+  take symbol-name, like text
+  take declared, like statement-ir
+  take rendered-english, like text
+
+  like english-verification
+
+  save digest, digest-sha256-text('glossary|{symbol-name}|{rendered-english}')
+  save arithmetic-reason, audit-exact-arithmetic(declared)
+
+  fork test, is-unequal(arithmetic-reason, '')
+    hold
+      back
+        make english-verification
+          bind name, symbol-name
+          bind kind, 'glossary'
+          bind ok, false
+          bind english, rendered-english
+          bind reason, arithmetic-reason
+          bind digest, digest
+          bind opaque-symbols, declared.opaque-symbols
+          bind parse-count, 0
+          bind kernel-matched, false
+          bind negative-control-passed, false
+  save parses, parse-statement-english(rendered-english, declared.name, declared.kind)
+
+  fork test, is-unequal(parses.length, 1)
+    hold
+      back
+        make english-verification
+          bind name, symbol-name
+          bind kind, 'glossary'
+          bind ok, false
+          bind english, rendered-english
+          bind reason, 'glossary English did not parse uniquely ({parses.length} parses)'
+          bind digest, digest
+          bind opaque-symbols, declared.opaque-symbols
+          bind parse-count, parses.length
+          bind kernel-matched, false
+          bind negative-control-passed, false
+  save parsed, get(parses, 0)
+
+  fork test, is-trivial-opaque-tautology(parsed, symbol-name)
+    hold
+      back
+        make english-verification
+          bind name, symbol-name
+          bind kind, 'glossary'
+          bind ok, false
+          bind english, rendered-english
+          bind reason, 'opaque-self glossary rejected trivial tautology on "{symbol-name}"'
+          bind digest, digest
+          bind opaque-symbols, declared.opaque-symbols
+          bind parse-count, 1
+          bind kernel-matched, false
+          bind negative-control-passed, false
+  save opaque-declared
+    make kernel-term.pi
+      bind mult, 'many'
+      bind domain, make kernel-term.type, bind(level, zero-universe-level())
+      bind codomain, abstract-opaque-symbol(lower-statement-to-kernel(declared), symbol-name, 0)
+  save opaque-parsed
+    make kernel-term.pi
+      bind mult, 'many'
+      bind domain, make kernel-term.type, bind(level, zero-universe-level())
+      bind codomain, abstract-opaque-symbol(lower-statement-to-kernel(parsed), symbol-name, 0)
+  save state, new-state()
+  save empty-environment, like list, like kernel-value
+    make list
+  save matched, convert(state, 0, evaluate(state, empty-environment, opaque-declared), evaluate(state, empty-environment, opaque-parsed))
+
+  fork test, not(matched)
+    hold
+      back
+        make english-verification
+          bind name, symbol-name
+          bind kind, 'glossary'
+          bind ok, false
+          bind english, rendered-english
+          bind reason, 'opaque-self kernel conversion mismatch for "{symbol-name}"'
+          bind digest, digest
+          bind opaque-symbols, declared.opaque-symbols
+          bind parse-count, 1
+          bind kernel-matched, false
+          bind negative-control-passed, false
+  back
+    make english-verification
+      bind name, symbol-name
+      bind kind, 'glossary'
+      bind ok, true
+      bind english, rendered-english
+      bind reason, ''
+      bind digest, digest
+      bind opaque-symbols, declared.opaque-symbols
+      bind parse-count, 1
+      bind kernel-matched, true
+      bind negative-control-passed, true
+
+# ---- Negative controls ----
+task verify-negative-control
+  take original, like statement-ir
+  take label, like text
+  take mutated-english, like text
+
+  like negative-control-result
+
+  save parses, parse-statement-english(mutated-english, original.name, original.kind)
+
+  fork test, is-unequal(parses.length, 1)
+    hold
+      back
+        make negative-control-result
+          bind label, label
+          bind mutated-english, mutated-english
+          bind rejected, true
+          bind reason, 'rejected at parse-back ({parses.length} parses)'
+  save parsed, get(parses, 0)
+
+  fork test, not(statement-ir-equal(original, parsed))
+    hold
+      save kernel-matches, verify-kernel-roundtrip(original, parsed)
+      fork test, not(kernel-matches)
+        hold
+          back
+            make negative-control-result
+              bind label, label
+              bind mutated-english, mutated-english
+              bind rejected, true
+              bind reason, 'rejected by structural IR and kernel convert mismatch'
+      back
+        make negative-control-result
+          bind label, label
+          bind mutated-english, mutated-english
+          bind rejected, false
+          bind reason, 'kernel falsely accepted mutated English'
+  back
+    make negative-control-result
+      bind label, label
+      bind mutated-english, mutated-english
+      bind rejected, false
+      bind reason, 'mutated English parsed identically to original'
+
+task run-builtin-negative-controls
+  take original, like statement-ir
+  take rendered, like text
+
+  like list, like negative-control-result
+
+  save controls, make list
+
+  fork test, contains(rendered, ' equals ')
+    hold
+      save mutated, replace-all(rendered, ' equals ', ' does not equal ')
+      controls.push(verify-negative-control(original, 'flip-equals', mutated))
+  fork test, contains(rendered, ' does not equal ')
+    hold
+      save mutated, replace-all(rendered, ' does not equal ', ' equals ')
+      controls.push(verify-negative-control(original, 'flip-unequal', mutated))
+  fork test, contains(rendered, ' is less than ')
+    hold
+      save mutated, replace-all(rendered, ' is less than ', ' is at most ')
+      controls.push(verify-negative-control(original, 'flip-below', mutated))
+  fork test, contains(rendered, ' is at most ')
+    hold
+      save mutated, replace-all(rendered, ' is at most ', ' is less than ')
+      controls.push(verify-negative-control(original, 'flip-at-most', mutated))
+  fork test, contains(rendered, ' is greater than ')
+    hold
+      save mutated, replace-all(rendered, ' is greater than ', ' is at least ')
+      controls.push(verify-negative-control(original, 'flip-above', mutated))
+  fork test, contains(rendered, ' is at least ')
+    hold
+      save mutated, replace-all(rendered, ' is at least ', ' is greater than ')
+      controls.push(verify-negative-control(original, 'flip-at-least', mutated))
+  fork test, contains(rendered, ' plus ')
+    hold
+      save mutated, replace-all(rendered, ' plus ', ' minus ')
+      controls.push(verify-negative-control(original, 'flip-plus', mutated))
+  fork test, contains(rendered, ' minus ')
+    hold
+      save mutated, replace-all(rendered, ' minus ', ' plus ')
+      controls.push(verify-negative-control(original, 'flip-minus', mutated))
+  back controls
+
+# ---- Rule cards with SHA-256 digests ----
+task make-rule-card
+  take identifier, like text
+  take english-template, like text
+  take kernel-template, like text
+
+  like rule-card
+
+  mark private
+
+  save digest, digest-sha256-text('{identifier}|{english-template}|{kernel-template}')
+  back
+    make rule-card
+      bind identifier, identifier
+      bind english-template, english-template
+      bind kernel-template, kernel-template
+      bind digest, digest
+
+task build-rule-cards
+  like list, like rule-card
+
+  save cards, make list
+  cards.push(make-rule-card('statement.quantifier', 'For every <type> <name>, <body...>.', 'pi(domain, codomain)'))
+  cards.push(make-rule-card('statement.where', 'where <name> is <term>, <body...>', 'pi(where:value(term), codomain)'))
+  cards.push(make-rule-card('statement.hypotheses', 'if <h1 and ...>, then <conclusion>', 'pi(h1, ... conclusion)'))
+  cards.push(make-rule-card('statement.axiom', 'Assumed without proof: <body...>.', 'app(const(kind:axiom), body)'))
+  cards.push(make-rule-card('statement.contract-have', 'Precondition: <body...>.', 'app(const(kind:contract-have), body)'))
+  cards.push(make-rule-card('statement.contract-must', 'Postcondition: <body...>.', 'app(const(kind:contract-must), body)'))
+  cards.push(make-rule-card('statement.contract-down', 'Termination measure: <body...>.', 'app(const(kind:contract-down), body)'))
+  cards.push(make-rule-card('proposition.equal', '<left> equals <right>', 'id(type:value, left, right)'))
+  cards.push(make-rule-card('proposition.unequal', '<left> does not equal <right>', 'app(app(const(rel:unequal), left), right)'))
+  cards.push(make-rule-card('proposition.below', '<left> is less than <right>', 'app(app(const(rel:below), left), right)'))
+  cards.push(make-rule-card('proposition.at-most', '<left> is at most <right>', 'app(app(const(rel:at-most), left), right)'))
+  cards.push(make-rule-card('proposition.above', '<left> is greater than <right>', 'app(app(const(rel:above), left), right)'))
+  cards.push(make-rule-card('proposition.at-least', '<left> is at least <right>', 'app(app(const(rel:at-least), left), right)'))
+  cards.push(make-rule-card('proposition.both', 'both (<left>) and (<right>)', 'sigma(left, right)'))
+  cards.push(make-rule-card('proposition.either', 'either (<left>) or (<right>)', 'app(app(const(logic:either), left), right)'))
+  cards.push(make-rule-card('proposition.implies', '(<left>) implies (<right>)', 'pi(left, right)'))
+  cards.push(make-rule-card('proposition.iff', '(<left>) if and only if (<right>)', 'app(app(const(logic:iff), left), right)'))
+  cards.push(make-rule-card('proposition.not', 'it is not true that (<inner>)', 'pi(inner, const(type:never))'))
+  cards.push(make-rule-card('proposition.predicate', '<name> holds of (<args>)', 'app(const(pred:<name>), args...)'))
+  cards.push(make-rule-card('proposition.inhabited', 'there is a value of <type>', 'lower(type)'))
+  cards.push(make-rule-card('term.binary', '<left> <operator> <right>', 'app(app(const(binop:<operator>), left), right)'))
+  cards.push(make-rule-card('term.member', 'the field <field> of <target>', 'app(const(field:<field>), target)'))
+  cards.push(make-rule-card('term.call', '<callee> of (<args>)', 'app(const(fn:<callee>), args...)'))
+  back cards
+
+task rule-cards-digest
+  take cards, like list, like rule-card
+
+  like text
+
+  save parts, make list
+
+  walk cards
+    take card
+    parts.push('{card.identifier}:{card.digest}')
+  back digest-sha256-text(parts.join('\n'))
+
+# ---- Top-level statement verification ----
+task verify-statement-english
+  take statement, like statement-ir
+
+  like english-verification
+
+  save refusal, statement.refused
+
+  fork test, is-equal(refusal, '')
+    hold
+      save refusal, audit-exact-arithmetic(statement)
+  fork test, is-unequal(refusal, '')
+    hold
+      back
+        make english-verification
+          bind name, statement.name
+          bind kind, statement.kind
+          bind ok, false
+          bind english, ''
+          bind reason, refusal
+          bind digest, ''
+          bind opaque-symbols, statement.opaque-symbols
+          bind parse-count, 0
+          bind kernel-matched, false
+          bind negative-control-passed, false
+  save rendered, render-statement-english(statement)
+  save digest, digest-sha256-text('{statement.name}|{statement.kind}|{rendered}')
+
+  fork test, is-equal(rendered, '')
+    hold
+      back
+        make english-verification
+          bind name, statement.name
+          bind kind, statement.kind
+          bind ok, false
+          bind english, ''
+          bind reason, 'statement could not be rendered to Controlled English'
+          bind digest, ''
+          bind opaque-symbols, statement.opaque-symbols
+          bind parse-count, 0
+          bind kernel-matched, false
+          bind negative-control-passed, false
+  save parses, parse-statement-english(rendered, statement.name, statement.kind)
+
+  fork test, is-equal(parses.length, 0)
+    hold
+      back
+        make english-verification
+          bind name, statement.name
+          bind kind, statement.kind
+          bind ok, false
+          bind english, rendered
+          bind reason, 'parse-back failed for rendered English'
+          bind digest, digest
+          bind opaque-symbols, statement.opaque-symbols
+          bind parse-count, 0
+          bind kernel-matched, false
+          bind negative-control-passed, false
+  fork test, is-above(parses.length, 1)
+    hold
+      back
+        make english-verification
+          bind name, statement.name
+          bind kind, statement.kind
+          bind ok, false
+          bind english, rendered
+          bind reason, 'ambiguous English parse ({parses.length} parses)'
+          bind digest, digest
+          bind opaque-symbols, statement.opaque-symbols
+          bind parse-count, parses.length
+          bind kernel-matched, false
+          bind negative-control-passed, false
+  save parsed, get(parses, 0)
+  save parsed-arithmetic-refusal, audit-exact-arithmetic(parsed)
+
+  fork test, is-unequal(parsed-arithmetic-refusal, '')
+    hold
+      back
+        make english-verification
+          bind name, statement.name
+          bind kind, statement.kind
+          bind ok, false
+          bind english, rendered
+          bind reason, parsed-arithmetic-refusal
+          bind digest, digest
+          bind opaque-symbols, statement.opaque-symbols
+          bind parse-count, 1
+          bind kernel-matched, false
+          bind negative-control-passed, false
+  fork test, not(statement-ir-equal(statement, parsed))
+    hold
+      back
+        make english-verification
+          bind name, statement.name
+          bind kind, statement.kind
+          bind ok, false
+          bind english, rendered
+          bind reason, 'parsed statement IR disagrees structurally with source IR'
+          bind digest, digest
+          bind opaque-symbols, statement.opaque-symbols
+          bind parse-count, 1
+          bind kernel-matched, false
+          bind negative-control-passed, false
+  save canonical, render-statement-english(parsed)
+
+  fork test, is-unequal(canonical, rendered)
+    hold
+      back
+        make english-verification
+          bind name, statement.name
+          bind kind, statement.kind
+          bind ok, false
+          bind english, rendered
+          bind reason, 'canonical re-render mismatch'
+          bind digest, digest
+          bind opaque-symbols, statement.opaque-symbols
+          bind parse-count, 1
+          bind kernel-matched, false
+          bind negative-control-passed, false
+  save kernel-matched, verify-kernel-roundtrip(statement, parsed)
+
+  fork test, not(kernel-matched)
+    hold
+      back
+        make english-verification
+          bind name, statement.name
+          bind kind, statement.kind
+          bind ok, false
+          bind english, rendered
+          bind reason, 'judging kernel convert failed on lowered statement round-trip'
+          bind digest, digest
+          bind opaque-symbols, statement.opaque-symbols
+          bind parse-count, 1
+          bind kernel-matched, false
+          bind negative-control-passed, false
+  save controls, run-builtin-negative-controls(statement, rendered)
+  save controls-passed, true
+
+  walk controls
+    take control
+    fork test, not(control.rejected)
+      hold
+        save controls-passed, false
+  fork test, not(controls-passed)
+    hold
+      back
+        make english-verification
+          bind name, statement.name
+          bind kind, statement.kind
+          bind ok, false
+          bind english, rendered
+          bind reason, 'negative-control mutation was not rejected by kernel check'
+          bind digest, digest
+          bind opaque-symbols, statement.opaque-symbols
+          bind parse-count, 1
+          bind kernel-matched, true
+          bind negative-control-passed, false
+  back
+    make english-verification
+      bind name, statement.name
+      bind kind, statement.kind
+      bind ok, true
+      bind english, rendered
+      bind reason, ''
+      bind digest, digest
+      bind opaque-symbols, statement.opaque-symbols
+      bind parse-count, 1
+      bind kernel-matched, true
+      bind negative-control-passed, true
+
+task verify-program-english
+  take program, like list, like statement
+
+  like list, like english-verification
+
+  save results, make list
+
+  walk extract-statements-ir(program)
+    take statement
+    results.push(verify-statement-english(statement))
+  back results

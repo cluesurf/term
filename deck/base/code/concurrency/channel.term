@@ -1,0 +1,145 @@
+# Typed split channels and bounded backpressure channels built cleanly over
+# `@term/base/channel` (portable across Node, Rust, Swift, and Kotlin with zero new
+# native shims).
+#
+# - `split-channel` separates a typed channel into a `sender t` and `receiver t`
+#   so producer and consumer capabilities are explicit in signatures.
+# - `bounded-channel t` enforces capacity backpressure using a token permit channel
+#   so `send` waits once `capacity` messages are buffered until `receive` drains one.
+mark stable
+
+load @term/base/channel
+  find channel
+  find make-channel
+
+load @term/base/exception
+  find outage
+
+# Write-only endpoint of a typed channel carrying messages of type `t`.
+form sender
+  head t
+  link inner, like channel t
+  # Send a message into the channel.
+  task send
+    mark async
+    take self
+    take item, like t
+
+    like void
+
+    call self.inner.send, read(item), wait true
+  # Close the underlying channel.
+  task close
+    mark async
+    take self
+
+    like void
+
+    call self.inner.close, wait true
+
+# Read-only endpoint of a typed channel carrying messages of type `t`.
+form receiver
+  head t
+  link inner, like channel t
+  # Receive the next buffered message, waiting if none is queued yet.
+  task receive
+    mark async
+    take self
+
+    like t
+
+    send back, call self.inner.receive, wait true
+  # Close the underlying channel.
+  task close
+    mark async
+    take self
+
+    like void
+
+    call self.inner.close, wait true
+
+# Paired `sender t` and `receiver t` endpoints returned by `split-channel`.
+form channel-pair
+  head t
+  link sender, like sender t
+  link receiver, like receiver t
+
+# Create a fresh typed channel split into explicit `sender t` and `receiver t` ends.
+task split-channel
+  head t
+
+  like channel-pair t
+
+  save backing, call make-channel
+  save send-end, make sender, bind inner, read backing
+  save receive-end, make receiver, bind inner, read backing
+
+  send back
+    make channel-pair
+      bind sender, read send-end
+      bind receiver, read receive-end
+
+# A typed channel with fixed buffer capacity `capacity >= 1`. `send` waits for a
+# permit token before enqueuing and `receive` returns a permit token after dequeuing.
+form bounded-channel
+  head t
+  link items, like channel t
+  link permits, like channel boolean
+  link capacity, like number
+  # Send `item`, waiting when `capacity` messages are already buffered.
+  task send
+    mark async
+    take self
+    take item, like t
+
+    like void
+
+    call self.permits.receive, wait true
+    call self.items.send, read(item), wait true
+  # Receive the next message and release one buffer slot permit.
+  task receive
+    mark async
+    take self
+
+    like t
+
+    save item, call self.items.receive, wait true
+    call self.permits.send, true, wait true
+    send back, read item
+  # Close both the item queue and the permit queue.
+  task close
+    mark async
+    take self
+
+    like void
+
+    call self.items.close, wait true
+    call self.permits.close, wait true
+
+# Create a typed bounded channel holding at most `capacity` buffered items before
+# `send` applies backpressure.
+task make-bounded-channel
+  mark async
+  head t
+  take capacity, like number
+
+  like bounded-channel t
+
+  fork test
+    hook test, call is-below, read(capacity), code 1
+    hook hold
+      halt outage, bind thing, text 'bounded-channel'
+  save items, call make-channel
+  save permits, call make-channel
+  save filled, code 0
+
+  walk test
+    hook test, call is-below, read(filled), read capacity
+    hook hold
+      call permits.send, true, wait true
+      save filled, call add, read(filled), code 1
+  send back
+    make bounded-channel
+      bind items, read items
+      bind permits, read permits
+      bind capacity, read capacity
