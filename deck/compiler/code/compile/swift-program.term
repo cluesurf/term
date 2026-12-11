@@ -134,6 +134,13 @@ load ./places
   find scope-of
   find private-forms-of
   find value-places
+  find record-reuse
+
+load ../ir/hot-sharing
+  find analyze-form-sharing
+
+load ../ir/reuse
+  find analyze-ast-reuse
 
 load ../check/effects
   find raise-sets-of
@@ -2104,6 +2111,7 @@ task node-reuse-of
     like hash
       like text
       like boolean
+  take reusable-forms, like list, like text
 
   like swift-node-reuse
 
@@ -2295,6 +2303,18 @@ task node-reuse-of
                     save consumed.{subject-row}, true
               save answer.consumed, consumed
       miss save idle, 0
+  # register every AST-proven reusable recursive candidate as a node class so
+  # single-owner recursive forms use final class storage and iterative deinit
+  # even when constructed and transformed across separate tasks
+  walk reusable-forms
+    take form-name
+    fork test, candidates.has(form-name)
+      hold
+        save classes, answer.classes
+        fork test, not(classes.has(form-name))
+          hold
+            save classes.{form-name}, candidates.get(form-name)
+            save answer.classes, classes
   back answer
 
 # ---- what each task reads ----
@@ -2445,7 +2465,9 @@ task emit-swift
   # the enums that must be `indirect` because they can contain themselves, and the
   # node classes they reuse
   save recursive, recursive-enums(program)
-  save reuse, node-reuse-of(program, recursive)
+  save ast-reuse, analyze-ast-reuse(program)
+  save sharing, analyze-form-sharing(program)
+  save reuse, node-reuse-of(program, recursive, ast-reuse.reusable)
   save node-classes, reuse.classes
   save node-cases, make hash
 
@@ -2657,7 +2679,22 @@ task emit-swift
     save row-at, add(row-at, 1)
   save scope, scope-of(walked, ids)
   save private, private-forms-of(scope, lend, fresh)
-  save owned-all, owned-fields(program, fresh, lend, flags-of(private.forms))
+  save reuse-records, record-reuse(scope)
+  save slot-private, flags-of(private.forms)
+
+  walk sharing.unshared
+    take unshared-name
+    fork test
+      and(struct-forms.has(unshared-name), not(exception-flags.has(unshared-name)))
+      hold
+        save slot-private.{unshared-name}, true
+  walk reuse-records.forms
+    take reused-name
+    fork test
+      and(struct-forms.has(reused-name), not(exception-flags.has(reused-name)))
+      hold
+        save slot-private.{reused-name}, true
+  save owned-all, owned-fields(program, fresh, lend, slot-private)
 
   # every `+`, `-` and `*` the interval fact bounds inside the safe integers, with
   # the counted steps
@@ -4090,7 +4127,7 @@ task swift-stop-text
 
   back
     role swift
-      func termStop(_ message: String) -> Never { FileHandle.standardError.write(Data((message + "\n").utf8)); exit(1) }
+      func termStop(_ message: String) -> Never { FileHandle.standardError.write(Data((message + "\n").utf8)); fatalError(message) }
       @inline(__always) func termAdd<T: FixedWidthInteger>(_ a: T, _ b: T) -> T { let (r, o) = a.addingReportingOverflow(b); if o { termStop(a < 0 ? "shortage: a number past \(T.min)" : "excess: a number past \(T.max)") }; return r }
       @inline(__always) func termSubtract<T: FixedWidthInteger>(_ a: T, _ b: T) -> T { let (r, o) = a.subtractingReportingOverflow(b); if o { termStop(b > 0 ? "shortage: a number past \(T.min)" : "excess: a number past \(T.max)") }; return r }
       @inline(__always) func termMultiply<T: FixedWidthInteger>(_ a: T, _ b: T) -> T { let (r, o) = a.multipliedReportingOverflow(by: b); if o { termStop((a < 0) != (b < 0) ? "shortage: a number past \(T.min)" : "excess: a number past \(T.max)") }; return r }
@@ -4193,7 +4230,15 @@ task swift-exception-text
       @inline(__always) func termCallAsync<T>(_ site: String, _ body: () async throws -> T) async rethrows -> T { do { return try await body() } catch let raised as TermException { throw raised.at(site) } }
       func termEnd<T>(_ site: String, _ body: () throws -> T) -> T { do { return try body() } catch { termUnhandled(termException(error).at(site)) } }
       func termEndAsync<T>(_ site: String, _ body: () async throws -> T) async -> T { do { return try await body() } catch { termUnhandled(termException(error).at(site)) } }
-      func termUnhandled(_ thrown: Any) -> Never { let raised = termException(thrown); var text = raised.form + ": " + raised.note + "\n"; for frame in raised.flow { text += "  at " + frame + "\n" }; FileHandle.standardError.write(Data(text.utf8)); exit(1) }
+      func termUnhandled(_ thrown: Any) -> Never {
+          let raised = termException(thrown)
+          var text = raised.form + ": " + raised.note + "\n"
+          for frame in raised.flow {
+              text += "  at " + frame + "\n"
+          }
+          FileHandle.standardError.write(Data(text.utf8))
+          exit(1)
+      }
 
 # the reference wrapper for maps, insertion-ordered, and the key rule
 task swift-map-text

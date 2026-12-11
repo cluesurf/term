@@ -38,7 +38,15 @@
 # lists, which the stdlib's `trim-end` leaves out in part (it keeps U+FEFF)
 load @term/base/list
   find list
+  find get
   find join
+  find sort
+
+load @term/base/hash
+  find hash
+
+load @term/base/ordering
+  find from-texts
 
 load @term/base/text
   find starts-with
@@ -46,6 +54,8 @@ load @term/base/text
   find split
   find substring
   find char-code-at
+  find contains
+  find index-of
 
 load @term/base/text/unicode
   find rune-to-text
@@ -65,6 +75,7 @@ load ../fixing
 
 load ./unit-split
   find split-units
+  find unit-text
 
 load ./rust-assemble
   find has-rust-runtime-block
@@ -109,6 +120,33 @@ form rust-workspace-files
   link runtime-lib, like text
   link main, like text
   link src-files, like list, like file-text
+
+# directed dependency edge between two emitted module units: `from` depends on `to`
+form module-edge
+  link from, like text
+  link to, like text
+
+# one strongly connected component (SCC) library crate inside a multi-crate Cargo workspace
+form rust-scc-crate
+  link name, like text
+  link path, like text
+  link modules, like list, like text
+  link dependencies, like list, like text
+  link manifest, like text
+  link source, like text
+
+# multi-crate Cargo workspace payload: root `[workspace]` Cargo.toml, optional
+# `term_runtime` library crate, acyclic per-SCC library crates, thin entry crate,
+# and flat relative file list ready to write to disk
+form rust-multi-crate-layout
+  link uses-runtime-crate, like boolean
+  link workspace-manifest, like text
+  link runtime-manifest, like text
+  link runtime-lib, like text
+  link crates, like list, like rust-scc-crate
+  link main-manifest, like text
+  link main-source, like text
+  link files, like list, like file-text
 
 task list-emit-targets
   like list, like text
@@ -355,6 +393,800 @@ task rust-workspace-from-units
       bind runtime-lib, rt-lib
       bind main, 'main.rs'
       bind src-files, src-files
+
+# ---- true multi-crate incremental Rust workspace emit ----
+form tarjan-state
+  mark shared
+  link next-index, like number
+  link index-map
+    like hash
+      like text
+      like number
+  link lowlink-map
+    like hash
+      like text
+      like number
+  link on-stack
+    like hash
+      like text
+      like boolean
+  link stack, like list, like text
+  link components, like list, like list, like text
+  link adjacency
+    like hash
+      like text
+      like list, like text
+
+task ascii-lower-unit
+  take unit, like number
+
+  like text
+
+  mark private
+
+  fork test, and(is-minimum(unit, 65), is-maximum(unit, 90))
+    hold
+      back rune-to-text(add(unit, 32))
+  back rune-to-text(unit)
+
+task ascii-lower-text
+  take value, like text
+
+  like text
+
+  mark private
+
+  save pieces, make list
+
+  walk units-of(value)
+    take unit
+    push(pieces, ascii-lower-unit(unit))
+  back join(pieces, '')
+
+task is-rust-identifier-start
+  take code, like number
+
+  like boolean
+
+  mark private
+
+  back
+    or
+      or(and(is-minimum(code, 65), is-maximum(code, 90)), and(is-minimum(code, 97), is-maximum(code, 122)))
+      is-equal(code, 95)
+
+task is-rust-identifier-part
+  take code, like number
+
+  like boolean
+
+  mark private
+
+  back or(is-rust-identifier-start(code), and(is-minimum(code, 48), is-maximum(code, 57)))
+
+task has-text-entry
+  take items, like list, like text
+  take target, like text
+
+  like boolean
+
+  mark private
+
+  walk items
+    take item
+    fork test, is-equal(item, target)
+      hold
+        back true
+  back false
+
+task leading-identifier
+  take text-after, like text
+
+  like text
+
+  mark private
+
+  save size, text-after.length
+  save at, 0
+
+  walk test
+    hook test, and(is-below(at, size), is-equal(char-code-at(text-after, at), 32))
+    hook hold
+      save at, add(at, 1)
+  fork test, or(is-minimum(at, size), not(is-rust-identifier-start(char-code-at(text-after, at))))
+    hold
+      back ''
+  save start, at
+  save at, add(at, 1)
+
+  walk test
+    hook test, and(is-below(at, size), is-rust-identifier-part(char-code-at(text-after, at)))
+    hook hold
+      save at, add(at, 1)
+  back substring(text-after, start, at)
+
+task declared-symbol-on-line
+  take line, like text
+
+  like text
+
+  mark private
+
+  save trimmed, line
+
+  fork test, starts-with(trimmed, 'pub ')
+    hold
+      save trimmed, substring(trimmed, 4, trimmed.length)
+  fork test, starts-with(trimmed, 'async fn ')
+    hold
+      back leading-identifier(substring(trimmed, 9, trimmed.length))
+  fork test, starts-with(trimmed, 'fn ')
+    hold
+      back leading-identifier(substring(trimmed, 3, trimmed.length))
+  fork test, starts-with(trimmed, 'struct ')
+    hold
+      back leading-identifier(substring(trimmed, 7, trimmed.length))
+  fork test, starts-with(trimmed, 'enum ')
+    hold
+      back leading-identifier(substring(trimmed, 5, trimmed.length))
+  fork test, starts-with(trimmed, 'trait ')
+    hold
+      back leading-identifier(substring(trimmed, 6, trimmed.length))
+  fork test, starts-with(trimmed, 'type ')
+    hold
+      back leading-identifier(substring(trimmed, 5, trimmed.length))
+  fork test, starts-with(trimmed, 'static ')
+    hold
+      back leading-identifier(substring(trimmed, 7, trimmed.length))
+  fork test, starts-with(trimmed, 'const ')
+    hold
+      back leading-identifier(substring(trimmed, 6, trimmed.length))
+  back ''
+
+task extract-declared-rust-symbols
+  take source, like text
+
+  like list, like text
+
+  mark private
+
+  save symbols, make list
+
+  walk split(source, '\n')
+    take line
+    save symbol, declared-symbol-on-line(line)
+    fork test, and(is-unequal(symbol, ''), not(has-text-entry(symbols, symbol)))
+      hold
+        push(symbols, symbol)
+  back symbols
+
+# extract identifier tokens from Rust source outside string literals and `//` comments
+task scan-rust-identifiers
+  take source, like text
+
+  like list, like text
+
+  mark private
+
+  save found, make list
+  save seen, make hash
+  save size, source.length
+  save at, 0
+  save in-string, false
+  save in-comment, false
+  save escaped, false
+
+  walk test
+    hook test, is-below(at, size)
+    hook hold
+      save code, char-code-at(source, at)
+      fork test, in-comment
+        hold
+          fork test, is-equal(code, 10)
+            hold
+              save in-comment, false
+          save at, add(at, 1)
+          turn next
+      fork test, in-string
+        hold
+          fork test, escaped
+            hold
+              save escaped, false
+            miss
+              fork test, is-equal(code, 92)
+                hold
+                  save escaped, true
+                miss
+                  fork test, is-equal(code, 34)
+                    hold
+                      save in-string, false
+          save at, add(at, 1)
+          turn next
+      fork test
+        and(is-equal(code, 47), and(is-below(add(at, 1), size), is-equal(char-code-at(source, add(at, 1)), 47)))
+        hold
+          save in-comment, true
+          save at, add(at, 2)
+          turn next
+      fork test, is-equal(code, 34)
+        hold
+          save in-string, true
+          save at, add(at, 1)
+          turn next
+      fork test, is-rust-identifier-start(code)
+        hold
+          save start, at
+          save at, add(at, 1)
+          walk test
+            hook test, and(is-below(at, size), is-rust-identifier-part(char-code-at(source, at)))
+            hook hold
+              save at, add(at, 1)
+          save ident, substring(source, start, at)
+          fork test, not(seen.has(ident))
+            hold
+              seen.set(ident, true)
+              push(found, ident)
+          turn next
+      save at, add(at, 1)
+  back found
+
+# infer directed module dependency edges directly from emitted Rust unit code
+task infer-module-edges
+  take units, like list, like unit-text
+
+  like list, like module-edge
+
+  mark private
+
+  save owner-of, make hash
+
+  walk units
+    take unit
+    walk extract-declared-rust-symbols(unit.text)
+      take symbol
+      fork test, not(owner-of.has(symbol))
+        hold
+          owner-of.set(symbol, unit.file)
+  save edges, make list
+  save seen-edges, make hash
+
+  walk units
+    take unit
+    walk scan-rust-identifiers(unit.text)
+      take ident
+      fork test, owner-of.has(ident)
+        hold
+          save target-file, owner-of.get(ident)
+          fork test, is-unequal(target-file, unit.file)
+            hold
+              save edge-key, '{unit.file}->{target-file}'
+              fork test, not(seen-edges.has(edge-key))
+                hold
+                  seen-edges.set(edge-key, true)
+                  push edges
+                    make module-edge
+                      bind from, unit.file
+                      bind to, target-file
+  back edges
+
+task tarjan-visit
+  take node, like text
+  take state, like tarjan-state
+
+  like void
+
+  mark private
+
+  save current-index, state.next-index
+  save state.next-index, add(current-index, 1)
+  state.index-map.set(node, current-index)
+  state.lowlink-map.set(node, current-index)
+  push(state.stack, node)
+  state.on-stack.set(node, true)
+
+  fork test, state.adjacency.has(node)
+    hold
+      walk state.adjacency.get(node)
+        take neighbor
+        fork test, not(state.index-map.has(neighbor))
+          hold
+            tarjan-visit(neighbor, state)
+            save neighbor-low, state.lowlink-map.get(neighbor)
+            save node-low, state.lowlink-map.get(node)
+            fork test, is-below(neighbor-low, node-low)
+              hold
+                state.lowlink-map.set(node, neighbor-low)
+          miss
+            fork test, and(state.on-stack.has(neighbor), state.on-stack.get(neighbor))
+              hold
+                save neighbor-index, state.index-map.get(neighbor)
+                save node-low, state.lowlink-map.get(node)
+                fork test, is-below(neighbor-index, node-low)
+                  hold
+                    state.lowlink-map.set(node, neighbor-index)
+  fork test, is-equal(state.lowlink-map.get(node), state.index-map.get(node))
+    hold
+      save component, make list
+      save popping, true
+      walk test
+        hook test, and(popping, is-above(state.stack.length, 0))
+        hook hold
+          save member, state.stack.pop()
+          state.on-stack.set(member, false)
+          push(component, member)
+          fork test, is-equal(member, node)
+            hold
+              save popping, false
+      push(state.components, sort(component, from-texts))
+
+# Tarjan strongly connected components in reverse topological order (dependencies first)
+task tarjan-condense-modules
+  take nodes, like list, like text
+  take edges, like list, like module-edge
+
+  like list, like list, like text
+
+  save sorted-nodes, sort(nodes, from-texts)
+  save known, make hash
+
+  walk sorted-nodes
+    take node
+    known.set(node, true)
+  save adjacency, make hash
+
+  walk sorted-nodes
+    take node
+    save empty-neighbors, make list
+    adjacency.set(node, empty-neighbors)
+  walk edges
+    take edge
+    fork test
+      and(known.has(edge.from), and(known.has(edge.to), is-unequal(edge.from, edge.to)))
+      hold
+        save neighbors, adjacency.get(edge.from)
+        fork test, not(has-text-entry(neighbors, edge.to))
+          hold
+            push(neighbors, edge.to)
+            adjacency.set(edge.from, neighbors)
+  walk sorted-nodes
+    take node
+    adjacency.set(node, sort(adjacency.get(node), from-texts))
+  save state
+    make tarjan-state
+      bind next-index, 0
+      bind index-map, make hash
+      bind lowlink-map, make hash
+      bind on-stack, make hash
+      bind stack, make list
+      bind components, make list
+      bind adjacency, adjacency
+
+  walk sorted-nodes
+    take node
+    fork test, not(state.index-map.has(node))
+      hold
+        tarjan-visit(node, state)
+  back state.components
+
+task scc-crate-name
+  take modules, like list, like text
+
+  like text
+
+  mark private
+
+  fork test, is-equal(modules.length, 1)
+    hold
+      back 'u_{ascii-lower-text(unit-name(get(modules, 0)))}'
+  back 'u_{ascii-lower-text(unit-name(join(modules, '|')))}'
+
+task count-braces-delta
+  take line, like text
+
+  like number
+
+  mark private
+
+  save delta, 0
+  save in-string, false
+  save escaped, false
+  save size, line.length
+  save at, 0
+
+  walk test
+    hook test, is-below(at, size)
+    hook hold
+      save code, char-code-at(line, at)
+      fork test, in-string
+        hold
+          fork test, escaped
+            hold
+              save escaped, false
+            miss
+              fork test, is-equal(code, 92)
+                hold
+                  save escaped, true
+                miss
+                  fork test, is-equal(code, 34)
+                    hold
+                      save in-string, false
+          save at, add(at, 1)
+          turn next
+      fork test
+        and(is-equal(code, 47), and(is-below(add(at, 1), size), is-equal(char-code-at(line, add(at, 1)), 47)))
+        hold
+          halt
+      fork test, is-equal(code, 34)
+        hold
+          save in-string, true
+          save at, add(at, 1)
+          turn next
+      fork test, is-equal(code, 123)
+        hold
+          save delta, add(delta, 1)
+      fork test, is-equal(code, 125)
+        hold
+          save delta, subtract(delta, 1)
+      save at, add(at, 1)
+  back delta
+
+task promote-inline-struct-fields
+  take line, like text
+
+  like text
+
+  mark private
+
+  save open-brace, index-of(line, '\{', 0)
+
+  fork test, is-below(open-brace, 0)
+    hold
+      back line
+  save close-brace, index-of(line, '\}', add(open-brace, 1))
+
+  fork test, is-maximum(close-brace, open-brace)
+    hold
+      back line
+  save prefix, substring(line, 0, add(open-brace, 1))
+  save inner, substring(line, add(open-brace, 1), close-brace)
+  save suffix, substring(line, close-brace, line.length)
+  save promoted, make list
+
+  walk split(inner, ',')
+    take segment
+    save start, 0
+    walk test
+      hook test, and(is-below(start, segment.length), is-equal(char-code-at(segment, start), 32))
+      hook hold
+        save start, add(start, 1)
+    save head, substring(segment, 0, start)
+    save rest, substring(segment, start, segment.length)
+    fork test, and(contains(rest, ':'), not(starts-with(rest, 'pub ')))
+      hold
+        push(promoted, '{head}pub {rest}')
+      miss
+        push(promoted, segment)
+  back '{prefix}{join(promoted, ',')}{suffix}'
+
+task is-promotable-top-level
+  take line, like text
+
+  like boolean
+
+  mark private
+
+  fork test, starts-with(line, 'pub ')
+    hold
+      back false
+  back
+    or
+      or
+        or(starts-with(line, 'fn '), starts-with(line, 'async fn '))
+        or(starts-with(line, 'struct '), starts-with(line, 'enum '))
+      or
+        or(starts-with(line, 'trait '), starts-with(line, 'type '))
+        or(starts-with(line, 'static '), or(starts-with(line, 'const '), or(starts-with(line, 'mod '), starts-with(line, 'use '))))
+
+# promote top-level Rust items and struct fields to `pub` so downstream SCC crates
+# and the entry binary crate can import them cleanly via `pub use <crate>::*;`
+task promote-rust-visibility
+  take source, like text
+
+  like text
+
+  save out-lines, make list
+  save brace-depth, 0
+  save in-struct, false
+
+  walk split(source, '\n')
+    take line
+    save emitted, line
+    fork test, is-equal(brace-depth, 0)
+      hold
+        fork test, is-promotable-top-level(line)
+          hold
+            save emitted, 'pub {line}'
+        fork test, or(starts-with(emitted, 'pub struct '), starts-with(emitted, 'struct '))
+          hold
+            save delta, count-braces-delta(emitted)
+            fork test, is-above(delta, 0)
+              hold
+                save in-struct, true
+              miss
+                fork test, contains(emitted, '\{')
+                  hold
+                    save emitted, promote-inline-struct-fields(emitted)
+      miss
+        fork test, and(in-struct, is-equal(brace-depth, 1))
+          hold
+            save lead, 0
+            walk test
+              hook test, and(is-below(lead, line.length), is-equal(char-code-at(line, lead), 32))
+              hook hold
+                save lead, add(lead, 1)
+            save trimmed, substring(line, lead, line.length)
+            fork test
+              and
+                and(is-above(lead, 0), contains(trimmed, ':'))
+                and
+                  not(starts-with(trimmed, 'pub '))
+                  and(not(starts-with(trimmed, '//')), and(not(starts-with(trimmed, '#')), not(starts-with(trimmed, '\}'))))
+              hold
+                save indent, substring(line, 0, lead)
+                save emitted, '{indent}pub {trimmed}'
+    push(out-lines, emitted)
+    save brace-depth, add(brace-depth, count-braces-delta(emitted))
+    fork test, is-maximum(brace-depth, 0)
+      hold
+        save brace-depth, 0
+        save in-struct, false
+  back join(out-lines, '\n')
+
+task rust-scc-crate-manifest
+  take crate-name, like text
+  take uses-runtime, like boolean
+  take dependencies, like list, like text
+
+  like text
+
+  mark private
+
+  save lines, make list
+  push(lines, '[package]')
+  push(lines, 'name = "{crate-name}"')
+  push(lines, 'version = "0.1.0"')
+  push(lines, 'edition = "2021"')
+  push(lines, '')
+  push(lines, '[lib]')
+  push(lines, 'path = "src/lib.rs"')
+
+  fork test, or(uses-runtime, is-above(dependencies.length, 0))
+    hold
+      push(lines, '')
+      push(lines, '[dependencies]')
+      fork test, uses-runtime
+        hold
+          push(lines, 'term_runtime = \{ path = "../../term_runtime" \}')
+      walk dependencies
+        take dependency
+        push(lines, '{dependency} = \{ path = "../{dependency}" \}')
+  back '{join(lines, '\n')}\n'
+
+task rust-scc-crate-source
+  take uses-runtime, like boolean
+  take dependencies, like list, like text
+  take module-sources, like list, like text
+
+  like text
+
+  mark private
+
+  save lines, make list
+  push lines
+    '#!\[allow(dead_code, unused_imports, unused_variables, non_snake_case, non_camel_case_types, clippy::all)\]'
+  save imports, make list
+
+  fork test, uses-runtime
+    hold
+      push(imports, 'pub use term_runtime::*;')
+  walk dependencies
+    take dependency
+    push(imports, 'pub use {dependency}::*;')
+  fork test, is-above(imports.length, 0)
+    hold
+      push(lines, '')
+      walk imports
+        take import-line
+        push(lines, import-line)
+  walk module-sources
+    take module-source
+    save cleaned, js-trim-end(promote-rust-visibility(module-source))
+    fork test, is-unequal(cleaned, '')
+      hold
+        push(lines, '')
+        push(lines, cleaned)
+  back '{join(lines, '\n')}\n'
+
+task rust-workspace-root-manifest
+  take package-name, like text
+  take uses-runtime, like boolean
+  take crates, like list, like rust-scc-crate
+
+  like text
+
+  mark private
+
+  save lines, make list
+  push(lines, '[workspace]')
+  push(lines, 'members = [')
+
+  fork test, uses-runtime
+    hold
+      push(lines, '  "term_runtime",')
+  walk crates
+    take crate
+    push(lines, '  "{crate.path}",')
+  push(lines, ']')
+  push(lines, 'resolver = "2"')
+  push(lines, '')
+  push(lines, '[package]')
+  push(lines, 'name = "{package-name}"')
+  push(lines, 'version = "0.1.0"')
+  push(lines, 'edition = "2021"')
+  push(lines, '')
+  push(lines, '[[bin]]')
+  push(lines, 'name = "{package-name}"')
+  push(lines, 'path = "src/main.rs"')
+
+  fork test, or(uses-runtime, is-above(crates.length, 0))
+    hold
+      push(lines, '')
+      push(lines, '[dependencies]')
+      fork test, uses-runtime
+        hold
+          push(lines, 'term_runtime = \{ path = "term_runtime" \}')
+      walk crates
+        take crate
+        push(lines, '{crate.name} = \{ path = "{crate.path}" \}')
+  back '{join(lines, '\n')}\n'
+
+# Partition a unit-marked Rust emit into a true multi-crate Cargo workspace:
+# `term_runtime` library crate + acyclic per-SCC library crates (Tarjan condensation)
+# + thin `src/main.rs` entry crate + root `[workspace]` `Cargo.toml`, so editing a
+# single leaf module leaves all upstream SCC crates byte-identical and un-recompiled.
+task rust-multi-crate-workspace
+  take marked-source, like text
+  take edges, like list, like module-edge
+    fall make list
+  take package-name, like text
+    fall 'term_app'
+  take main-suffix, like text
+    fall ''
+
+  like rust-multi-crate-layout
+
+  save cut, split-units(marked-source)
+  save uses-runtime, has-rust-runtime-block(cut.shared)
+  save unit-sources, make hash
+  save module-files, make list
+
+  walk cut.units
+    take unit
+    unit-sources.set(unit.file, unit.text)
+    push(module-files, unit.file)
+  save resolved-edges, edges
+
+  fork test, and(is-equal(edges.length, 0), is-above(cut.units.length, 1))
+    hold
+      save resolved-edges, infer-module-edges(cut.units)
+  save components, tarjan-condense-modules(module-files, resolved-edges)
+  save module-to-crate, make hash
+  save component-names, make list
+
+  walk components
+    take component
+    save crate-name, scc-crate-name(component)
+    push(component-names, crate-name)
+    walk component
+      take module-file
+      module-to-crate.set(module-file, crate-name)
+  save crate-edges, make hash
+
+  walk component-names
+    take crate-name
+    save empty-deps, make list
+    crate-edges.set(crate-name, empty-deps)
+  walk resolved-edges
+    take edge
+    fork test, and(module-to-crate.has(edge.from), module-to-crate.has(edge.to))
+      hold
+        save from-crate, module-to-crate.get(edge.from)
+        save to-crate, module-to-crate.get(edge.to)
+        fork test, is-unequal(from-crate, to-crate)
+          hold
+            save deps, crate-edges.get(from-crate)
+            fork test, not(has-text-entry(deps, to-crate))
+              hold
+                push(deps, to-crate)
+                crate-edges.set(from-crate, deps)
+  save crates, make list
+  save index, 0
+
+  walk components
+    take component
+    save crate-name, get(component-names, index)
+    save dependencies, sort(crate-edges.get(crate-name), from-texts)
+    save module-sources, make list
+    walk component
+      take module-file
+      fork test, unit-sources.has(module-file)
+        hold
+          push(module-sources, unit-sources.get(module-file))
+    save manifest, rust-scc-crate-manifest(crate-name, uses-runtime, dependencies)
+    save source, rust-scc-crate-source(uses-runtime, dependencies, module-sources)
+    save crate-entry
+      make rust-scc-crate
+        bind name, crate-name
+        bind path, 'crates/{crate-name}'
+        bind modules, component
+        bind dependencies, dependencies
+        bind manifest, manifest
+        bind source, source
+    push(crates, crate-entry)
+    save index, add(index, 1)
+  save runtime-manifest, ''
+  save runtime-lib, ''
+  save main-body, cut.shared
+
+  fork test, uses-runtime
+    hold
+      save runtime-manifest, rust-runtime-crate-manifest()
+      save runtime-lib, rust-runtime-crate-source()
+      save main-body, strip-rust-runtime-for-crate(cut.shared)
+  save main-lines, make list
+  save trimmed-main, js-trim-end(main-body)
+
+  fork test, is-unequal(trimmed-main, '')
+    hold
+      push(main-lines, trimmed-main)
+  fork test, is-above(crates.length, 0)
+    hold
+      fork test, is-above(main-lines.length, 0)
+        hold
+          push(main-lines, '')
+      push(main-lines, '#[allow(unused_imports)]')
+      walk crates
+        take crate
+        push(main-lines, 'use {crate.name}::*;')
+  fork test, is-unequal(main-suffix, '')
+    hold
+      push(main-lines, '')
+      push(main-lines, js-trim-end(main-suffix))
+  save main-source, '{join(main-lines, '\n')}\n'
+  save workspace-manifest, rust-workspace-root-manifest(package-name, uses-runtime, crates)
+  save files, make list
+  push(files, make-file('Cargo.toml', workspace-manifest))
+
+  fork test, uses-runtime
+    hold
+      push(files, make-file('term_runtime/Cargo.toml', runtime-manifest))
+      push(files, make-file('term_runtime/src/lib.rs', runtime-lib))
+  walk crates
+    take crate
+    push(files, make-file('{crate.path}/Cargo.toml', crate.manifest))
+    push(files, make-file('{crate.path}/src/lib.rs', crate.source))
+  push(files, make-file('src/main.rs', main-source))
+
+  back
+    make rust-multi-crate-layout
+      bind uses-runtime-crate, uses-runtime
+      bind workspace-manifest, workspace-manifest
+      bind runtime-manifest, runtime-manifest
+      bind runtime-lib, runtime-lib
+      bind crates, crates
+      bind main-manifest, workspace-manifest
+      bind main-source, main-source
+      bind files, files
 
 # JavaScript's `trimEnd`
 task js-trim-end

@@ -93,6 +93,19 @@ load ../parser/token
 load ../parser/tree
   find parse-result
   find node
+  find cst-hash-trivia-free
+  find root-cst-hash-trivia-free
+  find declaration-cst-hashes
+
+load ./query-engine
+  find query-database
+  find query-outcome
+  find make-query-database
+  find set-query-input
+  find read-query-input
+  find query-memo
+  find sync-file-declarations
+  find query-entry-of
 
 load ../parser/words
   find head-word
@@ -558,6 +571,9 @@ form separate-run
   # `twice`: every unit this run built, held until the run's other units are built,
   # then built again and compared
   link twice-queue, like list, like twice-check
+  # Red-Green Salsa incremental query database tracking trivia-free CST hashes and
+  # backdated unit surfaces across this separate build
+  link query-database, like query-database
 
 # a carried shape or body as the run holds it: the unit it stands in, and its print
 form carried-at
@@ -1352,7 +1368,33 @@ task is-clean-answer
     case none
       back false
 
-# a file's canonical trivia-free part of the key: portable path plus canonical hash
+# Compute a file's trivia-free CST structural hash when it parses cleanly, falling
+# back to the canonical token-stream hash on parse failures, and record it in the
+# run's Red-Green Salsa query database so comment/whitespace edits backdate.
+task cst-file-hash
+  take run, like separate-run
+  take file, like text
+
+  like text
+
+  mark private
+  mark roam
+
+  save unit, get-or-default(run.by-file, file, run.source)
+  save parse-of, run.given.parsed
+  save parsed, parse-of(unit)
+  save digest, ''
+
+  fork test, parsed.ok
+    hold
+      save digest, root-cst-hash-trivia-free(parsed.tree)
+      sync-file-declarations(run.query-database, file, parsed.tree)
+    miss
+      save digest, canonical-content-hash(run.given.state.hashes, unit.text)
+  set-query-input(run.query-database, 'source-cst:{file}', digest, digest)
+  back digest
+
+# a file's canonical trivia-free part of the key: portable path plus trivia-free CST hash
 task file-part-canonical
   take run, like separate-run
   take file, like text
@@ -1360,9 +1402,9 @@ task file-part-canonical
   like text
 
   mark private
+  mark roam
 
-  save unit, get-or-default(run.by-file, file, run.source)
-  back '{portable-write(run.portable, file)}@{canonical-content-hash(run.given.state.hashes, unit.text)}'
+  back '{portable-write(run.portable, file)}@{cst-file-hash(run, file)}'
 
 # the unit's own key using canonical trivia-free hashes of its source files
 task own-key-canonical
@@ -3718,6 +3760,7 @@ task compile-separate
       bind carried-grown, 0
       bind entry-program, make none
       bind twice-queue, make list
+      bind query-database, make-query-database()
   save built, make list
   save reused, make list
 
@@ -3999,3 +4042,96 @@ task export-made
       bind exported, exported
       bind file, file
       bind type, is-type
+
+# ---- Red-Green Salsa backdating helpers for multi-revision separate builds ----
+form unit-backdate-result
+  link unit-id, like text
+  link value, like dynamic
+  link interface-hash, like text
+  link reused, like boolean
+  link backdated, like boolean
+  link changed-at, like number
+  link verified-at, like number
+
+# Register a parsed source file into `database` using its trivia-free CST hash
+# plus per-declaration CST hashes. Comment, blank-line, and line-shift edits keep
+# identical hashes and backdate cleanly without bumping `changed-at`.
+task record-source-cst
+  take database, like query-database
+  take file, like text
+  take parsed, like parse-result
+
+  like query-outcome
+
+  mark roam
+
+  save digest, root-cst-hash-trivia-free(parsed.tree)
+  sync-file-declarations(database, file, parsed.tree)
+  back set-query-input(database, 'source-cst:{file}', parsed.tree, digest)
+
+# Evaluate or reuse a compilation unit's surface through Red-Green Salsa
+# memoization. Reads each own file's `source-cst` and each upstream unit's
+# `unit-surface` inside the tracked frame: when an upstream body/comment edit
+# leaves its interface hash unchanged, Salsa backdates the upstream entry and
+# downstream units reuse their cached answer without recomputing.
+task evaluate-unit-with-backdate
+  take database, like query-database
+  take unit-id, like text
+  take files, like list, like text
+  take dependency-units, like list, like text
+  take compute-surface
+    like task
+      take state, like query-database
+      like dynamic
+  take hash-surface
+    like task
+      take computed, like dynamic
+      like text
+
+  like unit-backdate-result
+
+  mark roam
+
+  save unit-key, 'unit-surface:{unit-id}'
+  save runner
+    task
+      take state, like query-database
+
+      like dynamic
+
+      walk files
+        take file
+        read-query-input(state, 'source-cst:{file}')
+      walk dependency-units
+        take dependency
+        sift query-entry-of(state, 'unit-surface:{dependency}')
+          case some
+            link upstream
+            query-memo
+              state
+              'unit-surface:{dependency}'
+              task
+                take ignored, like query-database
+
+                like dynamic
+
+                back upstream.value
+              task
+                take ignored-value, like dynamic
+
+                like text
+
+                back upstream.value-hash
+          case none
+            save missing, 0
+      back compute-surface(state)
+  save outcome, query-memo(database, unit-key, runner, hash-surface)
+  back
+    make unit-backdate-result
+      bind unit-id, unit-id
+      bind value, outcome.value
+      bind interface-hash, outcome.value-hash
+      bind reused, outcome.reused
+      bind backdated, outcome.backdated
+      bind changed-at, outcome.changed-at
+      bind verified-at, outcome.verified-at

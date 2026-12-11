@@ -1,0 +1,408 @@
+note 'Stream and list fusion (deforestation) IR pass tests'
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/compiler/parser/diagnostic
+  find position, name source-position
+  find span
+
+load @term/compiler/compile/node
+  find assign-op
+  find binary-op
+  find closure-param
+  find expression
+  find function-param
+  find number-type
+  find statement
+  find type
+
+load @term/compiler/compile/node-walk
+  find expressions-in
+  find statements-in
+
+load @term/compiler/ir/fusion
+  find fuse-collections
+  find fuse-collections-with-report
+  find fusion-report
+  find is-pure-callback
+
+# ---- AST construction helpers ----
+task test-span
+  like span
+
+  save origin
+    make source-position
+      bind line, 1
+      bind column, 1
+  back
+    make span
+      bind start, origin
+      bind end, origin
+
+task variable-node
+  take name, like text
+
+  like expression
+
+  back
+    make expression.variable
+      bind name, name
+      bind span, test-span()
+
+task integer-node
+  take value, like number
+
+  like expression
+
+  save whole-type, number-type()
+  back
+    make expression.integer
+      bind value, value
+      bind span, test-span()
+      bind type, make some, whole-type
+
+task binary-node
+  take operator, like binary-op
+  take left, like expression
+  take right, like expression
+
+  like expression
+
+  back
+    make expression.binary
+      bind op, operator
+      bind left, left
+      bind right, right
+      bind span, test-span()
+
+task call-node
+  take callee-name, like text
+  take arguments, like list, like expression
+
+  like expression
+
+  back
+    make expression.call
+      bind callee, variable-node(callee-name)
+      bind args, arguments
+      bind span, test-span()
+
+task member-call-node
+  take receiver, like expression
+  take method-name, like text
+  take arguments, like list, like expression
+
+  like expression
+
+  back
+    make expression.call
+      bind callee
+        make expression.member
+          bind target, receiver
+          bind name, method-name
+          bind span, test-span()
+      bind args, arguments
+      bind span, test-span()
+
+task unary-closure
+  take parameter-name, like text
+  take returned, like expression
+
+  like expression
+
+  save parameters, make list
+  push parameters
+    make closure-param
+      bind name, parameter-name
+  save body, make list
+  push body
+    make statement.return
+      bind value, make some, returned
+      bind span, test-span()
+  back
+    make expression.closure
+      bind params, parameters
+      bind body, body
+      bind span, test-span()
+
+task binary-closure
+  take first-name, like text
+  take second-name, like text
+  take returned, like expression
+
+  like expression
+
+  save parameters, make list
+  push parameters
+    make closure-param
+      bind name, first-name
+  push parameters
+    make closure-param
+      bind name, second-name
+  save body, make list
+  push body
+    make statement.return
+      bind value, make some, returned
+      bind span, test-span()
+  back
+    make expression.closure
+      bind params, parameters
+      bind body, body
+      bind span, test-span()
+
+task wrap-in-function
+  take function-name, like text
+  take parameter-name, like text
+  take body, like list, like statement
+
+  like list, like statement
+
+  save parameters, make list
+  push parameters
+    make function-param
+      bind name, parameter-name
+  save program, make list
+  push program
+    make statement.function
+      bind name, function-name
+      bind params, parameters
+      bind body, body
+      bind generics, make list
+      bind span, test-span()
+  back program
+
+task count-for-each-loops
+  take program, like list, like statement
+
+  like number
+
+  save total, 0
+
+  walk statements-in(program)
+    take current
+    sift current
+      case for-each
+        save total, add(total, 1)
+      miss save idle, 0
+  back total
+
+task count-break-statements
+  take program, like list, like statement
+
+  like number
+
+  save total, 0
+
+  walk statements-in(program)
+    take current
+    sift current
+      case break
+        save total, add(total, 1)
+      miss save idle, 0
+  back total
+
+task is-pipeline-name
+  take name, like text
+
+  like boolean
+
+  fork test, or(is-equal(name, 'map'), is-equal(name, 'filter'))
+    hold
+      back true
+  fork test, or(is-equal(name, 'fold'), is-equal(name, 'reduce'))
+    hold
+      back true
+  fork test, or(is-equal(name, 'take'), is-equal(name, 'drop'))
+    hold
+      back true
+  back is-equal(name, 'flat-map')
+
+task count-pipeline-calls
+  take program, like list, like statement
+
+  like number
+
+  save total, 0
+
+  walk expressions-in(program)
+    take current
+    sift current
+      case call
+        sift callee
+          case variable
+            link called-name
+            fork test, is-pipeline-name(called-name)
+              hold
+                save total, add(total, 1)
+          case member
+            link receiver
+            link method-name
+            fork test, is-pipeline-name(method-name)
+              hold
+                save total, add(total, 1)
+          miss save idle, 0
+      miss save idle, 0
+  back total
+
+# ---- 1. map -> filter -> fold ----
+test 'map -> filter -> fold fuses into a single accumulator loop with zero intermediate lists'
+  save times-op, make times
+  save above-op, make above
+  save plus-op, make plus
+  save double-callback, unary-closure('x', binary-node(times-op, variable-node('x'), integer-node(2)))
+  save keep-callback, unary-closure('y', binary-node(above-op, variable-node('y'), integer-node(4)))
+  save sum-callback, binary-closure('total', 'item', binary-node(plus-op, variable-node('total'), variable-node('item')))
+
+  save map-args, make list
+  push(map-args, variable-node('numbers'))
+  push(map-args, double-callback)
+  save mapped, call-node('map', map-args)
+
+  save filter-args, make list
+  push(filter-args, mapped)
+  push(filter-args, keep-callback)
+  save filtered, call-node('filter', filter-args)
+
+  save fold-args, make list
+  push(fold-args, filtered)
+  push(fold-args, integer-node(0))
+  push(fold-args, sum-callback)
+  save folded, call-node('fold', fold-args)
+
+  save body, make list
+  push body
+    make statement.return
+      bind value, make some, folded
+      bind span, test-span()
+  save program, wrap-in-function('sum-doubled-large', 'numbers', body)
+  save report, fuse-collections-with-report(program)
+
+  want hold, is-equal(report.fused-count, 1)
+  want hold, is-equal(report.skipped-impure-count, 0)
+  want hold, is-equal(report.eliminated-stages, 2)
+  want hold, is-equal(count-for-each-loops(report.program), 1)
+  want hold, is-equal(count-pipeline-calls(report.program), 0)
+
+# ---- 2. map -> map ----
+test 'map -> map fuses into a single-pass loop with zero intermediate map calls'
+  save plus-op, make plus
+  save times-op, make times
+  save increment-callback, unary-closure('x', binary-node(plus-op, variable-node('x'), integer-node(1)))
+  save triple-callback, unary-closure('y', binary-node(times-op, variable-node('y'), integer-node(3)))
+
+  save first-args, make list
+  push(first-args, increment-callback)
+  save mapped-once, member-call-node(variable-node('items'), 'map', first-args)
+
+  save second-args, make list
+  push(second-args, triple-callback)
+  save mapped-twice, member-call-node(mapped-once, 'map', second-args)
+
+  save body, make list
+  push body
+    make statement.return
+      bind value, make some, mapped-twice
+      bind span, test-span()
+  save program, wrap-in-function('shift-and-scale', 'items', body)
+  save fused, fuse-collections(program)
+
+  want hold, is-equal(count-for-each-loops(fused), 1)
+  want hold, is-equal(count-pipeline-calls(fused), 0)
+
+# ---- 3. filter -> take -> reduce ----
+test 'filter -> take -> reduce fuses into one loop with break guard and zero intermediate lists'
+  save above-op, make above
+  save plus-op, make plus
+  save positive-callback, unary-closure('x', binary-node(above-op, variable-node('x'), integer-node(0)))
+  save add-callback, binary-closure('accumulator', 'item', binary-node(plus-op, variable-node('accumulator'), variable-node('item')))
+
+  save filter-args, make list
+  push(filter-args, positive-callback)
+  save filtered, member-call-node(variable-node('values'), 'filter', filter-args)
+
+  save take-args, make list
+  push(take-args, integer-node(5))
+  save taken, member-call-node(filtered, 'take', take-args)
+
+  save reduce-args, make list
+  push(reduce-args, add-callback)
+  push(reduce-args, integer-node(0))
+  save reduced, member-call-node(taken, 'reduce', reduce-args)
+
+  save body, make list
+  push body
+    make statement.let
+      bind name, 'answer'
+      bind init, reduced
+      bind mutable, false
+      bind span, test-span()
+  save answer-expression, variable-node('answer')
+  push body
+    make statement.return
+      bind value, make some, answer-expression
+      bind span, test-span()
+  save program, wrap-in-function('sum-first-five-positive', 'values', body)
+  save report, fuse-collections-with-report(program)
+
+  want hold, is-equal(report.fused-count, 1)
+  want hold, is-equal(report.eliminated-stages, 2)
+  want hold, is-equal(count-for-each-loops(report.program), 1)
+  want hold, is-equal(count-break-statements(report.program), 1)
+  want hold, is-equal(count-pipeline-calls(report.program), 0)
+
+# ---- 4. impure callback refusal ----
+test 'impure callback mutating an outer binding or performing IO refuses fusion'
+  save plus-op, make plus
+  save set-op, make assign-op.add
+  save impure-body, make list
+  push impure-body
+    make statement.assign
+      bind target, variable-node('external-counter')
+      bind op, set-op
+      bind value, integer-node(1)
+      bind span, test-span()
+  save next-value, binary-node(plus-op, variable-node('x'), integer-node(1))
+  push impure-body
+    make statement.return
+      bind value, make some, next-value
+      bind span, test-span()
+  save closure-parameters, make list
+  push closure-parameters
+    make closure-param
+      bind name, 'x'
+  save impure-callback
+    make expression.closure
+      bind params, closure-parameters
+      bind body, impure-body
+      bind span, test-span()
+
+  save empty-functions, make hash
+  want hold, not(is-pure-callback(impure-callback, empty-functions))
+
+  save map-args, make list
+  push(map-args, variable-node('values'))
+  push(map-args, impure-callback)
+  save mapped, call-node('map', map-args)
+
+  save take-args, make list
+  push(take-args, mapped)
+  push(take-args, integer-node(2))
+  save taken, call-node('take', take-args)
+
+  save body, make list
+  push body
+    make statement.return
+      bind value, make some, taken
+      bind span, test-span()
+  save program, wrap-in-function('impure-pipeline', 'values', body)
+  save report, fuse-collections-with-report(program)
+
+  want hold, is-equal(report.fused-count, 0)
+  want hold, is-equal(report.skipped-impure-count, 1)
+  want hold, is-equal(count-for-each-loops(report.program), 0)
+  want hold, is-equal(count-pipeline-calls(report.program), 2)

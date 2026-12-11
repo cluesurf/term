@@ -29,6 +29,10 @@
 load @term/base/list
   find list
   find get
+  find join
+
+load @term/base/hash
+  find hash
 
 load @term/base/maybe
   find maybe
@@ -47,12 +51,15 @@ load ../parser/diagnostic
   find span
 
 load ./node
+  find chunk-part
   find closure-param
   find expression
   find function-param
   find statement
   find statement-branch
+  find template-part
   find type
+  find value-part
   find view-node
   find catch-clause
 
@@ -589,6 +596,11 @@ form lowering
       like type
   # the view's own name, a part of each of its walks' keys
   link view-name, like text
+  # Single-Graph Full-Stack Islands: whether to emit `data-term-island` and
+  # `data-term-props` hydration boundary attributes on the interactive root element
+  link emit-islands, like boolean
+  link is-island, like boolean
+  link island-marked, like boolean
 
 # a render runtime name, and what the build called it once names were split by file
 # (check/disambiguate.tree
@@ -1154,7 +1166,7 @@ task build-node
             let-of(made-ref, call-of(names.element, one-arg(text-of('seed-part', at)), at), at)
           push(out.items, statement-of(component-call(node, made-ref, state), at))
           back made-ref
-      fork test, is-static-subtree(node, state)
+      fork test, and(is-static-subtree(node, state), not(and(state.emit-islands, and(state.is-island, not(state.island-marked)))))
         hold
           save static-html, serialize-static-subtree(node)
           push out.items
@@ -1162,6 +1174,13 @@ task build-node
           back made-ref
       push out.items
         let-of(made-ref, call-of(names.element, one-arg(text-of(name, at)), at), at)
+      fork test, and(state.emit-islands, and(state.is-island, not(state.island-marked)))
+        hold
+          save state.island-marked, true
+          push out.items
+            attribute-statement(made-ref, 'data-term-island', text-of(state.view-name, at), at, names)
+          push out.items
+            attribute-statement(made-ref, 'data-term-props', island-props-expression(state.params, at), at, names)
       walk attributes
         take attribute
         # a handler is a function: a single expression is wrapped in one, and a body
@@ -1510,6 +1529,8 @@ task lower-view
     like hash
       like text
       like type
+  take emit-islands, like boolean, fall false
+  take is-island, like boolean, fall false
 
   like statement
 
@@ -1527,6 +1548,9 @@ task lower-view
           bind append, bound-append
           bind item-types, item-types
           bind view-name, name
+          bind emit-islands, emit-islands
+          bind is-island, is-island
+          bind island-marked, false
       save slotted, has-slot(body)
       sift component-of(state, name)
         case some
@@ -1613,6 +1637,7 @@ task lower-views-typed
     like hash
       like text
       like type
+  take emit-islands, like boolean, fall false
 
   like list, like statement
 
@@ -1644,6 +1669,15 @@ task lower-views-typed
   fork test, is-equal(components.length, 0)
     hold
       back program
+  save island-flags, make hash
+  fork test, emit-islands
+    hold
+      save classified, classify-view-islands(program)
+      walk classified.entries
+        take entry
+        fork test, entry.interactive
+          hold
+            save island-flags.{entry.name}, true
   # the last definition of a name answers, as a map keyed by name kept it
   save registry, make list
   save at, subtract(components.length, 1)
@@ -1679,6 +1713,299 @@ task lower-views-typed
     take one
     sift one
       case view
-        push(out, lower-view(one, registry, bound-names, bound-append, item-types))
+        save island-view, island-flags.has(name)
+        push(out, lower-view(one, registry, bound-names, bound-append, item-types, emit-islands, island-view))
       miss push(out, one)
   back out
+
+# ---- Single-Graph Full-Stack Islands classification and manifest ----
+# One classified view in the program: pure static (ships zero client JS) versus
+# interactive island (signals, event handlers, or reactive calls).
+form island-entry
+  link name, like text
+  link interactive, like boolean
+  link has-events, like boolean
+  link has-signals, like boolean
+  link has-calls, like boolean
+  link props, like list, like text
+  link reasons, like list, like text
+
+# Program-wide island manifest emitted alongside lowered views so static-only
+# pages ship zero client hydration JavaScript.
+form island-manifest
+  link entries, like list, like island-entry
+  link islands, like list, like text
+  link static-views, like list, like text
+  link zero-client-js, like boolean
+
+# Combined output of island-aware view lowering: lowered statements plus manifest.
+form island-lower-result
+  link program, like list, like statement
+  link manifest, like island-manifest
+
+form island-scan
+  mark shared
+  link has-events, like boolean
+  link has-signals, like boolean
+  link has-calls, like boolean
+  link reasons, like list, like text
+
+host reactive-signal-words
+  'signal make-signal create-signal derived make-derived memo make-memo effect make-effect watch on-mount on-cleanup write-signal read-signal batch untrack device-trait'
+
+task is-reactive-callee
+  take callee-name, like text
+
+  like boolean
+
+  mark private
+
+  walk split(reactive-signal-words, ' ')
+    take word
+    fork test, is-equal(word, callee-name)
+      hold
+        back true
+  back false
+
+task add-island-reason
+  take scan, like island-scan
+  take reason, like text
+
+  like void
+
+  mark private
+
+  walk scan.reasons
+    take existing
+    fork test, is-equal(existing, reason)
+      hold
+        back
+  push(scan.reasons, reason)
+
+task scan-expression-signals
+  take expr, like expression
+  take scan, like island-scan
+
+  like void
+
+  mark private
+  mark roam
+
+  sift expr
+    case call
+      sift callee
+        case variable
+          fork test, is-reactive-callee(name)
+            hold
+              save scan.has-signals, true
+              add-island-reason(scan, 'signal:{name}')
+        miss 0
+      scan-expression-signals(callee, scan)
+      walk args
+        take argument
+        scan-expression-signals(argument, scan)
+    case binary
+      scan-expression-signals(left, scan)
+      scan-expression-signals(right, scan)
+    case unary
+      scan-expression-signals(operand, scan)
+    case member
+      scan-expression-signals(target, scan)
+      sift index
+        case some
+          link key-expr
+          scan-expression-signals(key-expr, scan)
+        case none
+          0
+    case array
+      walk items
+        take element
+        scan-expression-signals(element, scan)
+    case template
+      walk parts
+        take part
+        sift part
+          case value
+            link inner-expr
+            scan-expression-signals(inner-expr, scan)
+          miss 0
+    case closure
+      walk body
+        take line
+        sift line
+          case expression
+            scan-expression-signals(expr, scan)
+          case let
+            scan-expression-signals(init, scan)
+          case return
+            sift value
+              case some
+                link inner
+                scan-expression-signals(inner, scan)
+              case none
+                0
+          miss 0
+    miss 0
+
+task scan-view-nodes-interactivity
+  take nodes, like list, like view-node
+  take scan, like island-scan
+
+  like void
+
+  mark private
+  mark roam
+
+  walk nodes
+    take item
+    sift item
+      case element
+        walk attributes
+          take attribute
+          fork test, attribute.event
+            hold
+              save scan.has-events, true
+              add-island-reason(scan, 'event:{attribute.name}')
+          scan-expression-signals(attribute.value, scan)
+        walk props
+          take prop
+          scan-expression-signals(prop.value, scan)
+        scan-view-nodes-interactivity(children, scan)
+      case save
+        scan-expression-signals(read(value), scan)
+      case call
+        save scan.has-calls, true
+        add-island-reason(scan, 'call')
+        scan-expression-signals(value, scan)
+      case read
+        scan-expression-signals(read(value), scan)
+      case fork
+        walk branches
+          take branch
+          scan-expression-signals(branch.cond, scan)
+          scan-view-nodes-interactivity(branch.body, scan)
+        save rest, make list
+        walk otherwise
+          take other
+          push(rest, other)
+        scan-view-nodes-interactivity(rest, scan)
+      case walk
+        scan-expression-signals(iterable, scan)
+        scan-view-nodes-interactivity(body, scan)
+      miss 0
+
+# Build the serialized `data-term-props` hydration boundary attribute expression
+# from the island's props (all parameters after the leading `host` view).
+task island-props-expression
+  take params, like list, like closure-param
+  take at, like span
+
+  like expression
+
+  mark private
+
+  save prop-names, make list
+  save index, 1
+
+  walk test
+    hook test, is-below(index, params.length)
+    hook hold
+      push(prop-names, get(params, index).name)
+      save index, add(index, 1)
+  fork test, is-equal(prop-names.length, 0)
+    hold
+      back text-of('\{\}', at)
+  save parts, make list
+  push(parts, chunk-part('\{'))
+  save prop-index, 0
+
+  walk prop-names
+    take prop-name
+    save prefix, ''
+    fork test, is-above(prop-index, 0)
+      hold
+        save prefix, ','
+    push(parts, chunk-part('{prefix}"{prop-name}":"'))
+    push(parts, value-part(variable-of(prop-name, at)))
+    push(parts, chunk-part('"'))
+    save prop-index, add(prop-index, 1)
+  push(parts, chunk-part('\}'))
+  back
+    make expression.template
+      bind parts, parts
+      bind span, at
+
+# Classify every top-level `view` in `program` into pure static views versus
+# interactive islands (views carrying event handlers, reactive signals, or
+# imperative reactive calls) and produce an `island-manifest`.
+task classify-view-islands
+  take program, like list, like statement
+
+  like island-manifest
+
+  mark roam
+
+  save entries, make list
+  save islands, make list
+  save static-views, make list
+
+  walk program
+    take one
+    sift one
+      case view
+        save scan
+          make island-scan
+            bind has-events, false
+            bind has-signals, false
+            bind has-calls, false
+            bind reasons, make list
+        scan-view-nodes-interactivity(body, scan)
+        save prop-names, make list
+        save index, 1
+        walk test
+          hook test, is-below(index, params.length)
+          hook hold
+            push(prop-names, get(params, index).name)
+            save index, add(index, 1)
+        save interactive, or(scan.has-events, or(scan.has-signals, scan.has-calls))
+        save entry
+          make island-entry
+            bind name, name
+            bind interactive, interactive
+            bind has-events, scan.has-events
+            bind has-signals, scan.has-signals
+            bind has-calls, scan.has-calls
+            bind props, prop-names
+            bind reasons, scan.reasons
+        push(entries, entry)
+        fork test, interactive
+          hold
+            push(islands, name)
+          miss
+            push(static-views, name)
+      miss turn next
+  back
+    make island-manifest
+      bind entries, entries
+      bind islands, islands
+      bind static-views, static-views
+      bind zero-client-js, is-equal(islands.length, 0)
+
+# Lower views with Single-Graph Full-Stack Islands enabled: attaches
+# `data-term-island="<view>"` and `data-term-props` hydration boundary attributes
+# to every interactive root island and returns the `island-manifest`.
+task lower-views-islands
+  take program, like list, like statement
+  take bound, like list, like runtime-bound
+
+  like island-lower-result
+
+  mark roam
+
+  save manifest, classify-view-islands(program)
+  save no-types, make hash
+  save lowered, lower-views-typed(program, bound, no-types, true)
+  back
+    make island-lower-result
+      bind program, lowered
+      bind manifest, manifest

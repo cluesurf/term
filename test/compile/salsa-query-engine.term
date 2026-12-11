@@ -1,0 +1,249 @@
+note 'Red-Green Salsa query engine, trivia-free CST hashes, incremental parse-remembered reuse, and backdated separate units'
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/text
+  find replace, name text-replace
+
+load ../../deck/compiler/code/parser/token
+  find token-source
+
+load ../../deck/compiler/code/parser/tree
+  find parse
+  find cst-hash-trivia-free
+  find root-cst-hash-trivia-free
+  find declaration-cst-hashes
+
+load ../../deck/compiler/code/compile/loading
+  find source
+
+load ../../deck/compiler/code/compile/loading-parses
+  find fresh-parse-memo
+  find parse-remembered
+
+load ../../deck/compiler/code/compile/query-engine
+  find query-database
+  find make-query-database
+  find set-query-input
+  find read-query-input
+  find query-memo
+  find memo-decl-signature
+  find memo-decl-body
+  find read-decl-cst
+  find sync-file-declarations
+
+load ../../deck/compiler/code/compile/separate-units
+  find record-source-cst
+  find evaluate-unit-with-backdate
+
+host base-source
+  text
+    task alpha
+      take x, like number
+      like number
+      back add(x, 1)
+
+    task beta
+      take y, like number
+      like number
+      back multiply(y, 2)
+
+host commented-and-shifted-source
+  text
+    # leading file comment that shifts every line number
+
+
+    # comment above alpha
+    task alpha
+      take x, like number
+      like number
+      back add(x, 1)
+
+
+    # comment above beta
+    task beta
+      take y, like number
+      like number
+      back multiply(y, 2)
+
+host edited-beta-source
+  text
+    task alpha
+      take x, like number
+      like number
+      back add(x, 1)
+
+    task beta
+      take y, like number
+      like number
+      back multiply(y, 99)
+
+host parsed-base
+  parse
+    make token-source
+      bind file, 'mod.term'
+      bind text, base-source
+
+host parsed-shifted
+  parse
+    make token-source
+      bind file, 'mod.term'
+      bind text, commented-and-shifted-source
+
+host parsed-edited
+  parse
+    make token-source
+      bind file, 'mod.term'
+      bind text, edited-beta-source
+
+test 'root-cst-hash-trivia-free ignores comments, blank lines, and line shifts'
+  want hold, parsed-base.ok
+  want hold, parsed-shifted.ok
+  want hold, is-equal(root-cst-hash-trivia-free(parsed-base.tree), root-cst-hash-trivia-free(parsed-shifted.tree))
+
+test 'root-cst-hash-trivia-free changes when semantic code changes'
+  want hold, parsed-edited.ok
+  want hold, is-unequal(root-cst-hash-trivia-free(parsed-base.tree), root-cst-hash-trivia-free(parsed-edited.tree))
+
+test 'declaration-cst-hashes isolates edited declaration from unchanged sibling'
+  save base-decls, declaration-cst-hashes(parsed-base.tree)
+  save edited-decls, declaration-cst-hashes(parsed-edited.tree)
+  want hold, is-equal(base-decls.length, 2)
+  want hold, is-equal(edited-decls.length, 2)
+  want hold, is-equal(get(base-decls, 0).name, 'alpha')
+  want hold, is-equal(get(base-decls, 1).name, 'beta')
+  want hold, is-equal(get(base-decls, 0).hash, get(edited-decls, 0).hash)
+  want hold, is-unequal(get(base-decls, 1).hash, get(edited-decls, 1).hash)
+
+test 'parse-remembered reuses unchanged column-0 declaration subtrees incrementally'
+  save memo, fresh-parse-memo(16)
+  save first
+    parse-remembered memo
+      make source
+        bind file, 'mod.term'
+        bind text, base-source
+  want hold, first.ok
+  want hold, is-equal(memo.reused-blocks, 0)
+  want hold, is-equal(memo.parsed-blocks, 2)
+
+  save second
+    parse-remembered memo
+      make source
+        bind file, 'mod.term'
+        bind text, edited-beta-source
+  want hold, second.ok
+  want hold, is-equal(memo.reused-blocks, 1)
+  want hold, is-equal(memo.parsed-blocks, 3)
+
+form compute-counter
+  mark shared
+  link upstream-runs, like number
+  link downstream-runs, like number
+
+test 'Red-Green Salsa backdating skips downstream recomputation on body-only and comment edits'
+  save database, make-query-database()
+  save counter
+    make compute-counter
+      bind upstream-runs, 0
+      bind downstream-runs, 0
+
+  # Revision 2: register initial upstream source
+  save init-input, record-source-cst(database, 'lib.term', parsed-base)
+  want hold, not(init-input.backdated)
+
+  save run-upstream
+    task
+      take state, like query-database
+
+      like dynamic
+
+      save counter.upstream-runs, add(counter.upstream-runs, 1)
+      # Public signature surface only depends on exported names/types, not body literals
+      back 'sig:alpha(number)->number;beta(number)->number'
+
+  save run-downstream
+    task
+      take state, like query-database
+
+      like dynamic
+
+      save counter.downstream-runs, add(counter.downstream-runs, 1)
+      back 'app-compiled-against-lib'
+
+  save hash-text-value
+    task
+      take computed, like dynamic
+
+      like text
+
+      back '{computed}'
+
+  save files-lib, make list
+  push(files-lib, 'lib.term')
+  save no-deps, make list
+  save deps-app, make list
+  push(deps-app, 'lib')
+
+  save up-1, evaluate-unit-with-backdate(database, 'lib', files-lib, no-deps, run-upstream, hash-text-value)
+  save down-1, evaluate-unit-with-backdate(database, 'app', make(list), deps-app, run-downstream, hash-text-value)
+  want hold, not(up-1.reused)
+  want hold, not(down-1.reused)
+  want hold, is-equal(counter.upstream-runs, 1)
+  want hold, is-equal(counter.downstream-runs, 1)
+
+  # Comment/whitespace edit: trivia-free CST input itself backdates, so neither unit recomputes
+  save comment-input, record-source-cst(database, 'lib.term', parsed-shifted)
+  want hold, comment-input.backdated
+  save up-2, evaluate-unit-with-backdate(database, 'lib', files-lib, no-deps, run-upstream, hash-text-value)
+  save down-2, evaluate-unit-with-backdate(database, 'app', make(list), deps-app, run-downstream, hash-text-value)
+  want hold, up-2.reused
+  want hold, down-2.reused
+  want hold, is-equal(counter.upstream-runs, 1)
+  want hold, is-equal(counter.downstream-runs, 1)
+
+  # Body-only semantic edit in lib.term: upstream recomputes and backdates its unchanged surface,
+  # so downstream `app` stays GREEN and never recomputes!
+  save edit-input, record-source-cst(database, 'lib.term', parsed-edited)
+  want hold, not(edit-input.backdated)
+  save up-3, evaluate-unit-with-backdate(database, 'lib', files-lib, no-deps, run-upstream, hash-text-value)
+  want hold, up-3.backdated
+  want hold, is-equal(up-3.changed-at, up-1.changed-at)
+  want hold, is-equal(counter.upstream-runs, 2)
+
+  save down-3, evaluate-unit-with-backdate(database, 'app', make(list), deps-app, run-downstream, hash-text-value)
+  want hold, down-3.reused
+  want hold, is-equal(counter.downstream-runs, 1)
+
+test 'Salsa query cycle guard detects cyclic query dependency without infinite recursion'
+  save database, make-query-database()
+  save cycle-result
+    query-memo database, 'cycle-a'
+      task
+        take state, like query-database
+
+        like dynamic
+
+        save nested
+          query-memo state, 'cycle-a'
+            task
+              take inner, like query-database
+
+              like dynamic
+
+              back 'unreachable'
+            task
+              take value, like dynamic
+
+              like text
+
+              back '{value}'
+        back nested.cycle-detected
+      task
+        take value, like dynamic
+
+        like text
+
+        back '{value}'
+  want hold, is-equal(cycle-result.value, true)

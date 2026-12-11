@@ -80,6 +80,7 @@ load ./node
   find dock-route
   find dock-send
   find expression
+  find form-field
   find function-param
   find match-case
   find statement
@@ -1292,11 +1293,282 @@ task rpc-url-expression
           call-of '__route-concat', two(expr, piece), at
   back expr
 
+# Derived typed signature for a route's server action (`task post`/`patch`/`delete`).
+form action-signature
+  link payload-type, like type
+  link result-type, like type
+  link payload-form, like text
+  link result-form, like text
+
+task is-route-path-param
+  take route-path, like text
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  walk split(route-path, '/')
+    take segment
+    fork test, and(starts-with(segment, ':'), is-equal(substring(segment, 1), name))
+      hold
+        back true
+  back false
+
+task is-infrastructure-param-type
+  take given, like type
+
+  like boolean
+
+  mark private
+
+  sift given
+    case named
+      back or(is-equal(name, 'request'), or(is-equal(name, 'route-params'), is-equal(name, 'response')))
+    case map
+      back true
+    miss back false
+
+task is-concrete-action-type
+  take given, like type
+
+  like boolean
+
+  mark private
+
+  sift given
+    case dynamic
+      back false
+    case unknown
+      back false
+    case unit
+      back false
+    case named
+      back not(or(is-equal(name, 'response'), is-equal(name, 'route-response')))
+    miss back true
+
+task form-name-of-type
+  take given, like type
+  take forms
+    like hash
+      like text
+      like statement
+
+  like text
+
+  mark private
+
+  sift given
+    case named
+      fork test, forms.has(name)
+        hold
+          back name
+      back ''
+    miss back ''
+
+# Derive the typed payload and return types for a route action from its lifted
+# `answer-<method>-<path>` function signature, falling back to `type.dynamic`
+# when the handler is absent or untyped.
+task derive-action-signature
+  take program, like list, like statement
+  take route-path, like text
+  take method-name, like text
+
+  like action-signature
+
+  save forms, make hash
+  save expected-handler, handler-name(method-name, route-path)
+  save payload-type, make type.dynamic
+  save result-type, make type.dynamic
+  save found-payload, false
+
+  walk program
+    take one
+    sift one
+      case record-type
+        save forms.{name}, one
+      miss 0
+
+  walk program
+    take one
+    sift one
+      case function
+        fork test, is-equal(name, expected-handler)
+          hold
+            walk params
+              take param
+              fork test, found-payload
+                hold
+                  turn next
+              fork test
+                or is-equal(param.name, 'request')
+                  or(is-equal(param.name, 'params'), is-route-path-param(route-path, param.name))
+                hold
+                  turn next
+              sift param.type
+                case some
+                  link param-type
+                  fork test, and(is-concrete-action-type(param-type), not(is-infrastructure-param-type(param-type)))
+                    hold
+                      save payload-type, param-type
+                      save found-payload, true
+                case none
+                  0
+            sift result
+              case some
+                link return-type
+                fork test, is-concrete-action-type(return-type)
+                  hold
+                    save result-type, return-type
+              case none
+                0
+      miss 0
+
+  save payload-form, form-name-of-type(payload-type, forms)
+  save result-form, form-name-of-type(result-type, forms)
+  back
+    make action-signature
+      bind payload-type, payload-type
+      bind result-type, result-type
+      bind payload-form, payload-form
+      bind result-form, result-form
+
+task is-maybe-type
+  take given, like type
+
+  like boolean
+
+  mark private
+
+  sift given
+    case named
+      back is-equal(name, 'maybe')
+    miss back false
+
+# Emit a JavaScript runtime validation predicate expression for a `type` value
+# bound to `value-expr`, covering primitives, `list`/`array`, `maybe`, and records.
+task js-wire-type-predicate
+  take given, like type
+  take value-expr, like text
+
+  like text
+
+  mark private
+  mark roam
+
+  sift given
+    case string
+      back '(typeof {value-expr} === \'string\')'
+    case number
+      back '(typeof {value-expr} === \'number\' || typeof {value-expr} === \'bigint\')'
+    case float
+      back '(typeof {value-expr} === \'number\')'
+    case boolean
+      back '(typeof {value-expr} === \'boolean\')'
+    case array
+      save inner, js-wire-type-predicate(element, '__item')
+      back '(Array.isArray({value-expr}) && {value-expr}.every((__item: any) => {inner}))'
+    case named
+      fork test, is-equal(name, 'list')
+        hold
+          fork test, is-above(args.length, 0)
+            hold
+              save inner, js-wire-type-predicate(get(args, 0), '__item')
+              back '(Array.isArray({value-expr}) && {value-expr}.every((__item: any) => {inner}))'
+          back 'Array.isArray({value-expr})'
+      fork test, is-equal(name, 'maybe')
+        hold
+          fork test, is-above(args.length, 0)
+            hold
+              save inner, js-wire-type-predicate(get(args, 0), '__inner')
+              save direct, js-wire-type-predicate(get(args, 0), value-expr)
+              back '({value-expr} === null || {value-expr} === undefined || (typeof {value-expr} === \'object\' && {value-expr}.tag === \'none\') || (typeof {value-expr} === \'object\' && {value-expr}.tag === \'some\' && ((__inner: any) => {inner})({value-expr}.value)) || {direct})'
+          back 'true'
+      back '({value-expr} !== null && typeof {value-expr} === \'object\')'
+    miss back 'true'
+
+# Build the JS field-validation statements for every field on `form-name`.
+task js-form-field-checks
+  take form-name, like text
+  take fields, like list, like form-field
+  take object-expr, like text
+
+  like text
+
+  mark private
+  mark roam
+
+  save checks, make list
+  push(checks, 'if ({object-expr} === null || typeof {object-expr} !== \'object\' || Array.isArray({object-expr})) throw new Error(\'expected object for {form-name}\');')
+
+  walk fields
+    take field
+    save field-read, '{object-expr}[\'{field.name}\']'
+    save optional-field, or(field.optional, is-maybe-type(field.type))
+    save predicate, js-wire-type-predicate(field.type, '__v')
+    fork test, optional-field
+      hold
+        push(checks, '\{ const __v = {field-read}; if (__v !== undefined && __v !== null && !({predicate})) throw new Error(\'invalid field {form-name}.{field.name}\'); \}')
+      miss
+        push(checks, '\{ const __v = {field-read}; if (__v === undefined || __v === null) throw new Error(\'missing required field {form-name}.{field.name}\'); if (!({predicate})) throw new Error(\'invalid field {form-name}.{field.name}\'); \}')
+  back join(checks, ' ')
+
+# Emit compile-time wire codecs (`__route-encode-<form>` and `__route-decode-<form>`)
+# for a declared `statement.record-type`, validating required fields and
+# primitive / list / maybe shapes across the client-server wire boundary.
+task build-form-wire-codecs
+  take form-statement, like statement
+  take at, like span
+
+  like list, like statement
+
+  mark roam
+
+  save out, make list
+
+  sift form-statement
+    case record-type
+      save form-type, make type.named, bind name, name
+      save encode-checks, js-form-field-checks(name, fields, '__val')
+      save decode-checks, js-form-field-checks(name, fields, '__obj')
+
+      save encode-params, make list
+      push(encode-params, make-bind-param('value', form-type))
+      push out
+        make-route-bind '__route-encode-{name}'
+          encode-params
+          make type.string
+          false
+          '((__val: any) => \{ {encode-checks} return JSON.stringify(__val, (_k, v) => v instanceof Map ? \{ __term_map: Array.from(v.entries()) \} : typeof v === \'bigint\' ? \{ __term_bigint: v.toString() \} : v); \})($value)'
+          'panic!("wire codec __route-encode-{name} is only supported on TypeScript/JS targets")'
+          'fatalError("wire codec __route-encode-{name} is only supported on TypeScript/JS targets")'
+          'throw UnsupportedOperationException("wire codec __route-encode-{name} is only supported on TypeScript/JS targets")'
+          at
+
+      save decode-params, make list
+      push(decode-params, make-bind-param('raw', make type.dynamic))
+      push out
+        make-route-bind '__route-decode-{name}'
+          decode-params
+          form-type
+          false
+          '((__raw: any) => \{ const __obj = (__raw && typeof __raw === \'object\' && \'data\' in __raw && \'ok\' in __raw) ? __raw.data : __raw; {decode-checks} return __obj; \})($raw)'
+          'panic!("wire codec __route-decode-{name} is only supported on TypeScript/JS targets")'
+          'fatalError("wire codec __route-decode-{name} is only supported on TypeScript/JS targets")'
+          'throw UnsupportedOperationException("wire codec __route-decode-{name} is only supported on TypeScript/JS targets")'
+          at
+    miss 0
+  back out
+
 # Generate one thin typed client RPC stub (`action-<method>-<path>`) for browser
 # code to invoke a server-only route action without importing server modules.
+# Derives typed payload and return types from the route's `task post`/`patch`/
+# `delete` signature and routes named form payloads/results through generated
+# compile-time wire codecs (`__route-encode-<form>` / `__route-decode-<form>`).
 task build-rpc-stub
   take route-path, like text
   take method-name, like text
+  take signature, like action-signature
   take at, like span
 
   like statement
@@ -1310,7 +1582,7 @@ task build-rpc-stub
     fork test, and(starts-with(segment, ':'), is-above(segment.length, 1))
       hold
         push(params, parameter(substring(segment, 1), make type.string))
-  push(params, parameter('payload', make type.dynamic))
+  push(params, parameter('payload', signature.payload-type))
   save default-csrf, text-value('', at)
   push params
     make function-param
@@ -1318,13 +1590,25 @@ task build-rpc-stub
       bind type, make some, make type.string
       bind optional, true
       bind fallback, make some, default-csrf
+  save encoded-payload
+    call-of '__route-encode-data', one-value(variable('payload', at)), at
+  fork test, is-unequal(signature.payload-form, '')
+    hold
+      save encoded-payload
+        call-of '__route-encode-{signature.payload-form}', one-value(variable('payload', at)), at
   save args, make list
   push(args, text-value(http-method-of(method-name), at))
   push(args, rpc-url-expression(route-path, at))
-  push(args, call-of('__route-encode-data', one-value(variable('payload', at)), at))
+  push(args, encoded-payload)
   push(args, variable('csrf-token', at))
+  save rpc-call, awaited(call-of('__route-rpc-call', args, at), at)
+  save result-expr, rpc-call
+  fork test, is-unequal(signature.result-form, '')
+    hold
+      save result-expr
+        call-of '__route-decode-{signature.result-form}', one-value(rpc-call), at
   save body, make list
-  push(body, return-value(awaited(call-of('__route-rpc-call', args, at), at), at))
+  push(body, return-value(result-expr, at))
   save generics, make list
 
   back
@@ -1332,7 +1616,7 @@ task build-rpc-stub
       bind name, action-stub-name(method-name, route-path)
       bind params, params
       bind body, body
-      bind result, make some, make type.dynamic
+      bind result, make some, signature.result-type
       bind generics, generics
       bind async, true
       bind span, at
@@ -1379,6 +1663,23 @@ task lower-routes
       like text
       like boolean
     make hash
+  save record-forms
+    like hash
+      like text
+      like statement
+    make hash
+  walk program
+    take one
+    sift one
+      case record-type
+        save record-forms.{name}, one
+      miss 0
+  save codec-forms-seen
+    like hash
+      like text
+      like boolean
+    make hash
+  save wire-codecs, make list
   save rpc-stubs, make list
 
   walk routes
@@ -1458,7 +1759,20 @@ task lower-routes
           fork test, contains(route.path, '/:')
             hold
               save has-rpc-param, true
-          push(rpc-stubs, build-rpc-stub(route.path, action-name, at))
+          save signature, derive-action-signature(program, route.path, action-name)
+          fork test, and(is-unequal(signature.payload-form, ''), not(codec-forms-seen.has(signature.payload-form)))
+            hold
+              save codec-forms-seen.{signature.payload-form}, true
+              walk build-form-wire-codecs(record-forms.get(signature.payload-form), at)
+                take codec
+                push(wire-codecs, codec)
+          fork test, and(is-unequal(signature.result-form, ''), not(codec-forms-seen.has(signature.result-form)))
+            hold
+              save codec-forms-seen.{signature.result-form}, true
+              walk build-form-wire-codecs(record-forms.get(signature.result-form), at)
+                take codec
+                push(wire-codecs, codec)
+          push(rpc-stubs, build-rpc-stub(route.path, action-name, signature, at))
         push(branches, branch-of(route, at, env, async-fns))
       miss turn next
   # the types the dispatcher and the boot are checked at, so every backend emits
@@ -1645,6 +1959,9 @@ task lower-routes
       walk browser-rpc-binds(has-rpc-param, at)
         take helper
         push(out, helper)
+      walk wire-codecs
+        take codec
+        push(out, codec)
       walk rpc-stubs
         take stub
         push(out, stub)
