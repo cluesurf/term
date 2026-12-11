@@ -1,0 +1,170 @@
+# Structured cancellation scopes: spawn child tasks inside a `task-group` managed by
+# `with-scope` so every child finishes or is cancelled before the scope returns.
+# On the first child failure (or if the scope body raises), every remaining sibling
+# task is cancelled immediately before the failure surfaces. Built cleanly over
+# `@term/base/task` and the existing cross-backend `job` shim (zero new native shims).
+mark stable
+
+load @term/base/boolean
+  find or
+
+load @term/base/exception
+  find outage
+
+load @term/base/list
+  find list
+
+load @term/base/task
+  find handle
+  find spawn
+
+load @term/base/native/{platform}/job
+  find job-handle
+  find job-settle
+  find job-settle-group
+  find job-state
+  find job-rethrow
+  find job-cancel
+
+# A structured concurrency scope tracking spawned child tasks.
+form task-group
+  mark shared
+  link docks, like list, like job-handle
+  link closed, like boolean
+    fall false
+  link cancelled, like boolean
+    fall false
+
+# Create an empty `task-group`. Prefer `with-scope` so every spawned child is
+# settled or cancelled before the enclosing scope exits.
+task make-task-group
+  like task-group
+
+  save docks, make list
+
+  send back
+    make task-group
+      bind docks, read docks
+      bind closed, false
+      bind cancelled, false
+
+# Cancel every task registered in `group` and prevent further spawns into it.
+task cancel-group
+  take group, like task-group
+
+  like void
+
+  save group.cancelled, true
+  save group.closed, true
+  walk list, read group.docks
+    hook next
+      take site, name dock
+      call job-cancel, read dock
+
+# Whether `group` has been cancelled.
+task group-cancelled
+  take group, like task-group
+
+  like boolean
+
+  send back, read group.cancelled
+
+# Whether `group` has been closed (settled or cancelled).
+task group-closed
+  take group, like task-group
+
+  like boolean
+
+  send back, read group.closed
+
+# How many child tasks have been spawned into `group`.
+task group-count
+  take group, like task-group
+
+  like number
+
+  send back, read group.docks.length
+
+# Spawn `job` inside `group` and return its typed `handle r`. Refuses with `outage`
+# when `group` has already been cancelled or closed.
+task group-spawn
+  head r
+  take group, like task-group
+
+  take job
+    like task
+      mark async
+      like r
+
+  like handle r
+
+  fork test
+    hook test, call or, read(group.closed), read group.cancelled
+    hook hold
+      halt outage, bind thing, text 'task-group'
+  save started, call spawn, read job
+  call group.docks.push, read started.dock
+  send back, read started
+
+# Wait for every child task in `group` to finish. If any child raises or is
+# cancelled, immediately cancel all remaining siblings before surfacing that failure.
+task settle-group
+  mark async
+  take group, like task-group
+
+  like void
+
+  fork test
+    hook test, call is-above, read(group.docks.length), code 0
+    hook hold
+      call job-settle-group, read(group.docks), wait true
+      walk list, read group.docks
+        hook next
+          take site, name dock
+          save state, call job-state, read dock
+          fork test
+            hook test
+              call or
+                call is-equal, read(state), text 'failed'
+                call is-equal, read(state), text 'cancelled'
+            hook hold
+              call cancel-group, read group
+              fork test
+                hook test, call is-equal, read(state), text 'failed'
+                hook hold
+                  call job-rethrow, read dock
+              halt outage, bind thing, text 'task'
+      walk list, read group.docks
+        hook next
+          take site, name dock
+          call job-settle, read(dock), wait true
+  save group.closed, true
+
+# Run `body` with a fresh `task-group`. Before `with-scope` returns:
+# 1. If `body` raises, every spawned child is cancelled and the exception re-raises.
+# 2. Otherwise every child is settled via `settle-group`, cancelling all siblings on
+#    the first child failure before re-raising it.
+# 3. On exit `group` is closed so no orphan task can outlive the scope.
+task with-scope
+  mark async
+  head r
+
+  take body
+    like task
+      mark async
+      take group, like task-group
+      like r
+
+  like r
+
+  save group, call make-task-group
+
+  fork
+    mark unsafe
+    save answer, call body, read(group), wait true
+    call settle-group, read(group), wait true
+    send back, read answer
+  halt take
+    take problem
+    call cancel-group, read group
+    halt kink, read problem

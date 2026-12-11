@@ -89,6 +89,14 @@ form search-table
       like text
       like mask-meta
   link instances, like list, like instance-meta
+  link instances-by-mask
+    like hash
+      like text
+      like list, like number
+  link instances-by-head
+    like hash
+      like text
+      like list, like number
   link children-of
     like hash
       like text
@@ -250,6 +258,163 @@ task is-open-type
       back is-open-type(result)
     miss back false
 
+task canonical-target-head
+  take target-name, like text
+
+  like text
+
+  mark private
+
+  fork test, is-equal(target-name, 'integer')
+    hold
+      back 'number'
+  fork test, is-equal(target-name, 'string')
+    hold
+      back 'text'
+  fork test, is-equal(target-name, 'void')
+    hold
+      back 'unit'
+  back target-name
+
+task canonical-goal-head
+  take given-type, like type
+
+  like maybe, like text
+
+  mark private
+
+  sift given-type
+    case number
+      back make some, 'number'
+    case float
+      back make some, 'float'
+    case string
+      back make some, 'text'
+    case boolean
+      back make some, 'boolean'
+    case unit
+      back make some, 'unit'
+    case bytes
+      back make some, 'bytes'
+    case array
+      back make some, 'list'
+    case map
+      back make some, 'hash'
+    case named
+      link name
+      back make some, bind value, canonical-target-head(name)
+    miss back make none
+
+task instance-is-head-wildcard
+  take masks
+    like hash
+      like text
+      like mask-meta
+  take entry, like instance-meta
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(param-mode-from-masks(masks, entry.mask, 0), 'out')
+    hold
+      back true
+  fork test, is-unequal(entry.target-args.length, 0)
+    hold
+      back false
+  walk entry.generics
+    take parameter
+    fork test, is-equal(parameter.name, entry.target)
+      hold
+        back true
+  back false
+
+task merge-ascending-indices
+  take left, like list, like number
+  take right, like list, like number
+
+  like list, like number
+
+  mark private
+
+  fork test, is-equal(left.length, 0)
+    hold
+      back right
+  fork test, is-equal(right.length, 0)
+    hold
+      back left
+  save merged, make list
+  save left-index, 0
+  save right-index, 0
+
+  walk test
+    hook test, and(is-below(left-index, left.length), is-below(right-index, right.length))
+    hook hold
+      save left-value, get(left, left-index)
+      save right-value, get(right, right-index)
+      fork test, is-below(left-value, right-value)
+        hold
+          push(merged, left-value)
+          save left-index, add(left-index, 1)
+        miss
+          fork test, is-below(right-value, left-value)
+            hold
+              push(merged, right-value)
+              save right-index, add(right-index, 1)
+            miss
+              push(merged, left-value)
+              save left-index, add(left-index, 1)
+              save right-index, add(right-index, 1)
+  walk test
+    hook test, is-below(left-index, left.length)
+    hook hold
+      push(merged, get(left, left-index))
+      save left-index, add(left-index, 1)
+  walk test
+    hook test, is-below(right-index, right.length)
+    hook hold
+      push(merged, get(right, right-index))
+      save right-index, add(right-index, 1)
+  back merged
+
+task candidate-instance-indices
+  take table, like search-table
+  take goal, like instance-goal
+
+  like list, like number
+
+  mark private
+
+  save empty, make list
+
+  fork test, or(is-equal(goal.args.length, 0), not(table.instances-by-mask.has(goal.mask)))
+    hold
+      back empty
+  save mode-zero, param-mode-at(table, goal.mask, 0)
+  save first-argument, get(goal.args, 0)
+
+  fork test
+    or is-equal(mode-zero, 'out')
+      and(is-equal(mode-zero, 'semi-out'), is-open-type(first-argument))
+    hold
+      back table.instances-by-mask.get(goal.mask)
+  save wildcard-key, '{goal.mask}|*'
+  save wildcard-indices, empty
+
+  fork test, table.instances-by-head.has(wildcard-key)
+    hold
+      save wildcard-indices, table.instances-by-head.get(wildcard-key)
+  sift canonical-goal-head(first-argument)
+    case some
+      link head-name
+      save head-key, '{goal.mask}|{head-name}'
+      fork test, table.instances-by-head.has(head-key)
+        hold
+          back merge-ascending-indices(table.instances-by-head.get(head-key), wildcard-indices)
+      back wildcard-indices
+    case none
+      back wildcard-indices
+
 # ---- table construction ----
 task build-search-table
   take program, like list, like statement
@@ -368,10 +533,32 @@ task build-search-table
       hold
         push(next-list, inst)
     save sorted, next-list
+  save instances-by-mask, make hash
+  save instances-by-head, make hash
+
+  walk sorted
+    take entry
+    take sorted-index
+    fork test, not(instances-by-mask.has(entry.mask))
+      hold
+        save mask-bucket, make list
+        save instances-by-mask.{entry.mask}, mask-bucket
+    push(instances-by-mask.get(entry.mask), sorted-index)
+    save head-key, '{entry.mask}|{canonical-target-head(entry.target)}'
+    fork test, instance-is-head-wildcard(masks, entry)
+      hold
+        save head-key, '{entry.mask}|*'
+    fork test, not(instances-by-head.has(head-key))
+      hold
+        save head-bucket, make list
+        save instances-by-head.{head-key}, head-bucket
+    push(instances-by-head.get(head-key), sorted-index)
   back
     make search-table
       bind masks, masks
       bind instances, sorted
+      bind instances-by-mask, instances-by-mask
+      bind instances-by-head, instances-by-head
       bind children-of, children-of
       bind cache, make hash
       bind active, make hash
@@ -1391,8 +1578,8 @@ task resolve-at-depth-tracked
       back make-outcome(table.cache.get(key), false, false)
   save table.active.{key}, true
 
-  # Step 3: global instances in descending priority order (refusing ambiguous
-  # equal-priority overlaps)
+  # Step 3: indexed global instances for `(goal.mask, head-type | wildcard)` in
+  # exact descending priority + specificity + declaration order
   save best-found, false
   save best-priority, 0
   save best-inst, make none
@@ -1401,9 +1588,11 @@ task resolve-at-depth-tracked
   save ambiguous, false
   save any-incomplete, false
   save any-used-local, false
+  save candidates, candidate-instance-indices(table, goal)
 
-  walk table.instances
-    take inst
+  walk candidates
+    take candidate-index
+    save inst, get(table.instances, candidate-index)
     fork test, is-unequal(inst.mask, goal.mask)
       hold
         turn next
