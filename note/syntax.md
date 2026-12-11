@@ -68,7 +68,7 @@ role code
 Zsh-style glob operators supported in `role.term` and `glob(...)`:
 
 - `*` matches zero or more non-slash characters within a path segment
-- `**` matches across path segments; `**/` matches zero or more directory levels
+- `**` matches across path segments, and `**/` matches zero or more directory levels
 - `?` matches one non-slash character
 - `[abc]`, `[a-z]`, `[!abc]` match (or exclude) a single non-slash character class
 - `(foo|bar)` matches alternatives and nests recursively `(a|(b|c))`, with wildcards inside `(*test|spec*)` and optional postfix quantifiers `?`, `*`, `+`

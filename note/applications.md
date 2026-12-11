@@ -8,7 +8,7 @@ Choose `@term/base/network/server` for portable low-level HTTP across Node, Rust
 
 Declare commands with `hook`, positional arguments with `slot`, and named flags with `take`. Above any `hook`, `slot`, or `take`, `#` comments become `--help` output. Arguments arrive at `task <fn>` in the exact declaration order of `slot` and `take` lines.
 
-```tree
+```term
 load @term/base/console
   find log
 
@@ -28,26 +28,26 @@ task greet
   take name, like text
   take loud, like boolean
 
-  log <hello, {name}>
+  log 'hello, {name}'
   fork test, loud
     hold
-      log <HELLO, {name}>
+      log 'HELLO, {name}'
 ```
 
 Modifier reference for `slot` and `take`:
 - `like text|number|float|boolean` sets parsing type (booleans accept `--flag` and `--no-<flag>`).
 - `like list, like text` collects remaining positional words (only on `slot` / rest args).
 - `need true` makes the slot or flag required (missing exits `2`).
-- `bind <val>` sets a default (`bind <moon>`, `bind 3000`, `bind code false`).
+- `bind <val>` sets a default (`bind 'moon'`, `bind 3000`, `bind code false`).
 - `code <char>` sets a single-letter short flag (`-l`), `name <alias>` adds a long alias, `pick <choice>` restricts allowed values, `note <text>` overrides `#` help text, and `mark pass` forwards trailing arguments verbatim.
 
-Wrap subcommands inside a root `hook <app>` whose `take` declarations act as global flags before or after any subcommand. Run with `term run code/line.tree -- greet ada -l`. Emit standalone Node (`run.mjs`, `app.mjs`, `dock.mjs`) via `term run code/line.tree --output host/line`, or compile a native binary via `term build --emit rust --compile code/line.tree`. `hook` CLI lowering supports Node and Rust only (not Swift or Kotlin).
+Wrap subcommands inside a root `hook <app>` whose `take` declarations act as global flags before or after any subcommand. Run with `term run code/line.term -- greet ada -l`. Emit standalone Node (`run.mjs`, `app.mjs`, `dock.mjs`) via `term run code/line.term --output host/line`, or compile a native binary via `term build --emit rust --compile code/line.term`. `hook` CLI lowering supports Node and Rust only (not Swift or Kotlin).
 
 ## Low-Level Portable HTTP Server (`@term/base/network/server`)
 
 `@term/base/network/server` abstracts Node `http`, Rust `hyper`, Swift `Hummingbird`, and Kotlin `Ktor` behind one API (`mark stable`), with server-sent events via `open-stream`, `send-event`, `end-stream`, and `stream-ended`.
 
-```tree
+```term
 load @term/base/network/server
   find serve
 load @term/base/network/server/request
@@ -62,22 +62,22 @@ task handle
   take req, like request
   like response
 
-  fork test, is-equal req.path, </health>
+  fork test, is-equal req.path, '/health'
     hold
-      back with-content-type(make-ok(<{"ok":true}>), <application/json>)
+      back with-content-type(make-ok('{"ok":true}'), 'application/json')
   back make-status(404)
 
 task boot
-  serve 4901, <0.0.0.0>, handle
+  serve 4901, '0.0.0.0', handle
 ```
 
 Whereas `@term/application/http/http` uses `hash text text`, `@term/base/network/server/response` stores ordered `list header` records (preserving duplicate headers such as `set-cookie`) via `make-ok`, `make-bytes`, `make-stream`, `make-status`, `with-header`, and `with-content-type`. Use `start(port, host?, handler, secure?, cert?, key?)` and `stop(server)` for non-blocking test lifecycles on port `0`.
 
 ## Full-Stack SSR Web Apps and REST APIs (`@term/application`)
 
-Declarative `hook /path` tables compile into a unified `route(host, request)` and `boot(url, port)` shared between Node SSR (`term run`), browser client routing (`term run --environment browser`), and Cloudflare Workers (`term bundle`). Write route paths bare (never `</about>`), using `:param` for segments and `**` for catch-all tails (literal > `:param` > `**`).
+Declarative `hook /path` tables compile into a unified `route(host, request)` and `boot(url, port)` shared between Node SSR (`term run`), browser client routing (`term run --environment browser`), and Cloudflare Workers (`term bundle`). Write route paths bare (never `'/about'`), using `:param` for segments and `**` for catch-all tails (literal > `:param` > `**`).
 
-```tree
+```term
 load @term/application/dom/dom
   find view
 load @term/application/view/native/{platform}/host
@@ -91,21 +91,21 @@ form book-input
 
 view shelf
   take host, like view
-  view h1, <Shelf>
+  view h1, 'Shelf'
   view form
-    bind method, <post>
+    bind method, 'post'
     view input
-      bind name, <title>
-    view button, <Add>
+      bind name, 'title'
+    view button, 'Add'
 
 hook /
-  seed title, <Shelf>
+  seed title, 'Shelf'
   view shelf
   task post
     take request
     take params
     save posted, fill(read-body(request), like book-input)
-    back redirect(</>)
+    back redirect('/')
 
 hook /books/:title
   view shelf
@@ -152,7 +152,7 @@ Inside `view <name>` (`take host, like view`), create raw HTML tags via `view <t
 
 One `view` definition renders natively with no WebView or JS engine by replacing `page-body()` with `open-root(title, width, height)` and `run-app()` from `@term/application/dom/native/toolkit/dom`:
 
-```tree
+```term
 load @term/application/view/reactive
   find make-signal
   find read-signal
@@ -169,10 +169,10 @@ view counter
   view button
     hook click
       write-signal count, add(read-signal(count), 1)
-    read <{read-signal(count)}>
+    read '{read-signal(count)}'
 
 task main
-  save root, open-root(<Counter>, 400, 300)
+  save root, open-root('Counter', 400, 300)
   counter root
   run-app()
 ```
@@ -183,7 +183,7 @@ Native and WebView packaging targets:
 - `--target uikit` generates an Xcode project under `host/uikit/` (supports embedded `view swiftui` slots), and `term package --target uikit [--team <id>] [--link <https-url>]` builds signed `.xcarchive` / `.ipa` + OTA install HTML.
 - `--environment macos --compile` builds an AppKit binary, while `--environment android` targets Android Views.
 - `@term/application/dom/native/terminal/app` exposes `run-terminal(root)` and screen-reader `run-terminal-lines(root)` for raw-mode diffed Terminal TUIs on Node or Rust (`--emit rust --compile`).
-- WebView casks (`cask.tree` + `face/base.tree`, `@term/native/cask`) build with `--target macos|ios|android|linux|windows`, live-reload with `--url http://127.0.0.1:4100`, bundle installers with `term package --target macos --dmg [--sign <id>]`, sign OTA web updates via `term release <dir>`, and isolate host capabilities (`file`, `environment`, `process`, `network`, `db`) via `scope.tree` and generated `dispatch.tree` allowlists (`serve`).
+- WebView casks (`cask.term` + `face/base.term`, `@term/native/cask`) build with `--target macos|ios|android|linux|windows`, live-reload with `--url http://127.0.0.1:4100`, bundle installers with `term package --target macos --dmg [--sign <id>]`, sign OTA web updates via `term release <dir>`, and isolate host capabilities (`file`, `environment`, `process`, `network`, `db`) via `scope.term` and generated `dispatch.term` allowlists (`serve`).
 
 Database access shares `@term/application/base/postgres` (`connect`, `query`, `run`, `field`, `release`, all `mark async`). On Node it uses `pg.Pool`, and elsewhere it opens embedded SQLite (`$1`..`$9` rewritten to `?` once outside string literals). Swift and Rust SQLite shims log errors without raising, and desktop `--target compose` JVM lacks Android's `android.database.sqlite`. Twenty cross-platform device modules live under `@term/application/view/*` (`permission`, `camera`, `microphone`, `audio`, `download`, `files`, `contacts`, `calendar`, `photos`, `torch`, `location`, `clipboard`, `vibration`, `notification`, `open`, `battery`, `network`, `motion`, `secret`, `biometric`) plus reactive `device-trait(name)` in `@term/application/view/device`, returning closed plain-text statuses (`unavailable` where unsupported) and auto-generating manifest grants.
 

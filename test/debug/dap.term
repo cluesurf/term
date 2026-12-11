@@ -72,7 +72,15 @@ load ../../deck/cli/code/work/debug/dap-server
   find register-source-map-json
   find set-generated-frames
   find set-scope-variables
+  find load-dap-trace-jsonl
   find handle-dap-request
+
+load ../../deck/cli/code/work/debug/execution-trace
+  find make-execution-trace
+  find record-trace-event
+  find create-checkpoint
+  find encode-trace-jsonl
+  find decode-trace-jsonl
 
 # ---- Shared Sample Compilation Fixture ----
 host sample-tree-source
@@ -578,3 +586,163 @@ test 'V8 Inspector and lldb-dap command builders wrap native debuggers cleanly'
   want hold, as-boolean(get-field(parse-json(r-rust.response), 'success'))
   want hold, is-equal(rust-session.target, 'rust')
   want hold, is-equal(get(rust-session.launch-command, 0), 'lldb-dap')
+
+# ---- 5. Time-Travel & Causal Debugging Tests ----
+test 'DAP time-travel supports stepBack, reverseContinue, goto, whyValue, causalSlice, checkpoints, and JSONL round-trip'
+  save session, make-dap-session()
+  save init-reply
+    handle-dap-request session
+      '\{"seq":1,"type":"request","command":"initialize","arguments":\{"adapterID":"term"\}\}'
+  save init-body, get-field(parse-json(init-reply.response), 'body')
+  want hold, as-boolean(get-field(init-body, 'supportsStepBack'))
+  want hold, as-boolean(get-field(init-body, 'supportsGotoTargetsRequest'))
+  # Record deterministic multi-frame execution trace with causal dependencies
+  save record-1
+    handle-dap-request session
+      '\{"seq":2,"type":"request","command":"term/recordEvent","arguments":\{"kind":"enter","file":"code/calc.term","line":1,"column":1,"frameId":1,"taskName":"compute-total"\}\}'
+  want hold, as-boolean(get-field(parse-json(record-1.response), 'success'))
+  save record-2
+    handle-dap-request session
+      '\{"seq":3,"type":"request","command":"term/recordEvent","arguments":\{"kind":"write","file":"code/calc.term","line":2,"column":3,"frameId":1,"taskName":"compute-total","variable":"base-price","oldValue":"","newValue":"100","causedBy":[1]\}\}'
+  want hold, is-equal(to-number(as-number(get-field(get-field(parse-json(record-2.response), 'body'), 'eventId'))), 2)
+  # Unrelated write (must be excluded from causal slice of halt)
+  save record-3
+    handle-dap-request session
+      '\{"seq":4,"type":"request","command":"term/recordEvent","arguments":\{"kind":"write","file":"code/calc.term","line":3,"column":3,"frameId":1,"taskName":"compute-total","variable":"debug-tag","oldValue":"","newValue":"alpha","causedBy":[]\}\}'
+  want hold, is-equal(to-number(as-number(get-field(get-field(parse-json(record-3.response), 'body'), 'eventId'))), 3)
+  # Enter inner frame and derive discount from base-price (event 2)
+  save record-4
+    handle-dap-request session
+      '\{"seq":5,"type":"request","command":"term/recordEvent","arguments":\{"kind":"enter","file":"code/calc.term","line":10,"column":1,"frameId":2,"taskName":"apply-discount","causedBy":[2]\}\}'
+  want hold, as-boolean(get-field(parse-json(record-4.response), 'success'))
+  save record-5
+    handle-dap-request session
+      '\{"seq":6,"type":"request","command":"term/recordEvent","arguments":\{"kind":"write","file":"code/calc.term","line":12,"column":3,"frameId":2,"taskName":"apply-discount","variable":"divisor","oldValue":"","newValue":"2","causedBy":[2]\}\}'
+  want hold, as-boolean(get-field(parse-json(record-5.response), 'success'))
+  # Create checkpoint while divisor is 2
+  save cp-reply
+    handle-dap-request session
+      '\{"seq":7,"type":"request","command":"term/checkpoint","arguments":\{"label":"valid-divisor"\}\}'
+  save cp-body, get-field(parse-json(cp-reply.response), 'body')
+  save cp-id, to-number(as-number(get-field(cp-body, 'checkpointId')))
+  want hold, is-equal(cp-id, 1)
+  want hold, is-equal(as-text(get-field(cp-body, 'label')), 'valid-divisor')
+  # Overwrite divisor to 0 and halt
+  save record-6
+    handle-dap-request session
+      '\{"seq":8,"type":"request","command":"term/recordEvent","arguments":\{"kind":"write","file":"code/calc.term","line":15,"column":3,"frameId":2,"taskName":"apply-discount","variable":"divisor","oldValue":"2","newValue":"0","causedBy":[5]\}\}'
+  want hold, as-boolean(get-field(parse-json(record-6.response), 'success'))
+  save record-7
+    handle-dap-request session
+      '\{"seq":9,"type":"request","command":"term/recordEvent","arguments":\{"kind":"halt","file":"code/calc.term","line":16,"column":3,"frameId":2,"taskName":"apply-discount","variable":"divisor","oldValue":"0","newValue":"division-by-zero","causedBy":[6]\}\}'
+  want hold, as-boolean(get-field(parse-json(record-7.response), 'success'))
+  # Timeline summary
+  save timeline-reply
+    handle-dap-request session
+      '\{"seq":10,"type":"request","command":"term/timeline"\}'
+  save timeline-body, get-field(parse-json(timeline-reply.response), 'body')
+  want hold, is-equal(to-number(as-number(get-field(timeline-body, 'totalEvents'))), 7)
+  want hold, is-equal(to-number(as-number(get-field(timeline-body, 'cursor'))), 6)
+  save counts, get-field(timeline-body, 'counts')
+  want hold, is-equal(to-number(as-number(get-field(counts, 'enter'))), 2)
+  want hold, is-equal(to-number(as-number(get-field(counts, 'write'))), 4)
+  want hold, is-equal(to-number(as-number(get-field(counts, 'halt'))), 1)
+  # Cursor-driven stackTrace, scopes, and variables at halt (divisor == "0")
+  save stack-reply
+    handle-dap-request session
+      '\{"seq":11,"type":"request","command":"stackTrace","arguments":\{"threadId":1\}\}'
+  save stack-frames, get-field(get-field(parse-json(stack-reply.response), 'body'), 'stackFrames')
+  want hold, is-equal(array-size(stack-frames), 2)
+  want hold, is-equal(as-text(get-field(array-item(stack-frames, 0), 'name')), 'apply-discount')
+  want hold, is-equal(as-text(get-field(array-item(stack-frames, 1), 'name')), 'compute-total')
+  save scopes-reply
+    handle-dap-request session
+      '\{"seq":12,"type":"request","command":"scopes","arguments":\{"frameId":2\}\}'
+  save scope-ref
+    to-number
+      as-number
+        get-field
+          array-item(get-field(get-field(parse-json(scopes-reply.response), 'body'), 'scopes'), 0)
+          'variablesReference'
+  save vars-now
+    handle-dap-request session
+      '\{"seq":13,"type":"request","command":"variables","arguments":\{"variablesReference":{scope-ref}\}\}'
+  save vars-now-arr, get-field(get-field(parse-json(vars-now.response), 'body'), 'variables')
+  want hold, is-equal(array-size(vars-now-arr), 1)
+  want hold, is-equal(as-text(get-field(array-item(vars-now-arr, 0), 'name')), 'divisor')
+  want hold, is-equal(as-text(get-field(array-item(vars-now-arr, 0), 'value')), '0')
+  # whyValue explains divisor provenance: event 1 -> 2 -> 5 -> 6
+  save why-reply
+    handle-dap-request session
+      '\{"seq":14,"type":"request","command":"term/whyValue","arguments":\{"variable":"divisor","frameId":2\}\}'
+  save why-steps, get-field(get-field(parse-json(why-reply.response), 'body'), 'steps')
+  want hold, is-equal(array-size(why-steps), 4)
+  want hold, is-equal(to-number(as-number(get-field(array-item(why-steps, 0), 'eventId'))), 1)
+  want hold, is-equal(to-number(as-number(get-field(array-item(why-steps, 1), 'eventId'))), 2)
+  want hold, is-equal(to-number(as-number(get-field(array-item(why-steps, 2), 'eventId'))), 5)
+  want hold, is-equal(to-number(as-number(get-field(array-item(why-steps, 3), 'eventId'))), 6)
+  # causalSlice from halt includes [1, 2, 5, 6, 7] and excludes unrelated event 3 (debug-tag)
+  save slice-reply
+    handle-dap-request session
+      '\{"seq":15,"type":"request","command":"term/causalSlice","arguments":\{\}\}'
+  save slice-body, get-field(parse-json(slice-reply.response), 'body')
+  want hold, is-equal(to-number(as-number(get-field(slice-body, 'targetEventId'))), 7)
+  save slice-events, get-field(slice-body, 'events')
+  want hold, is-equal(array-size(slice-events), 5)
+  want hold, is-equal(to-number(as-number(get-field(array-item(slice-events, 0), 'eventId'))), 1)
+  want hold, is-equal(to-number(as-number(get-field(array-item(slice-events, 1), 'eventId'))), 2)
+  want hold, is-equal(to-number(as-number(get-field(array-item(slice-events, 2), 'eventId'))), 5)
+  want hold, is-equal(to-number(as-number(get-field(array-item(slice-events, 3), 'eventId'))), 6)
+  want hold, is-equal(to-number(as-number(get-field(array-item(slice-events, 4), 'eventId'))), 7)
+  # stepBack 2 events -> cursor moves from 6 to 4 (event 5, where divisor == "2")
+  save back-reply
+    handle-dap-request session
+      '\{"seq":16,"type":"request","command":"stepBack","arguments":\{"threadId":1,"steps":2\}\}'
+  save back-body, get-field(parse-json(back-reply.response), 'body')
+  want hold, as-boolean(get-field(back-body, 'moved'))
+  want hold, is-equal(to-number(as-number(get-field(back-body, 'eventId'))), 5)
+  save vars-past
+    handle-dap-request session
+      '\{"seq":17,"type":"request","command":"variables","arguments":\{"variablesReference":{scope-ref}\}\}'
+  save vars-past-arr, get-field(get-field(parse-json(vars-past.response), 'body'), 'variables')
+  want hold, is-equal(as-text(get-field(array-item(vars-past-arr, 0), 'value')), '2')
+  # gotoTargets on line 15 and goto event 6
+  save targets-reply
+    handle-dap-request session
+      '\{"seq":18,"type":"request","command":"gotoTargets","arguments":\{"source":\{"path":"code/calc.term"\},"line":15\}\}'
+  save targets-arr, get-field(get-field(parse-json(targets-reply.response), 'body'), 'targets')
+  want hold, is-equal(array-size(targets-arr), 1)
+  save target-id, to-number(as-number(get-field(array-item(targets-arr, 0), 'id')))
+  want hold, is-equal(target-id, 6)
+  save goto-reply
+    handle-dap-request session
+      '\{"seq":19,"type":"request","command":"goto","arguments":\{"threadId":1,"targetId":{target-id}\}\}'
+  want hold, as-boolean(get-field(parse-json(goto-reply.response), 'success'))
+  want hold, is-equal(to-number(as-number(get-field(get-field(parse-json(goto-reply.response), 'body'), 'eventId'))), 6)
+  # reverseContinue back to breakpoint on line 2 (event 2)
+  handle-dap-request session
+    '\{"seq":20,"type":"request","command":"setBreakpoints","arguments":\{"source":\{"path":"code/calc.term"\},"breakpoints":[\{"line":2\}]\}\}'
+  save rev-reply
+    handle-dap-request session
+      '\{"seq":21,"type":"request","command":"reverseContinue","arguments":\{"threadId":1\}\}'
+  save rev-body, get-field(parse-json(rev-reply.response), 'body')
+  want hold, as-boolean(get-field(rev-body, 'moved'))
+  want hold, is-equal(as-text(get-field(rev-body, 'reason')), 'breakpoint')
+  want hold, is-equal(to-number(as-number(get-field(rev-body, 'eventId'))), 2)
+  # restoreCheckpoint back to checkpoint 1 (event 5)
+  save restore-reply
+    handle-dap-request session
+      '\{"seq":22,"type":"request","command":"term/restoreCheckpoint","arguments":\{"threadId":1,"checkpointId":{cp-id}\}\}'
+  save restore-body, get-field(parse-json(restore-reply.response), 'body')
+  want hold, as-boolean(get-field(restore-body, 'moved'))
+  want hold, is-equal(to-number(as-number(get-field(restore-body, 'eventId'))), 5)
+  # JSONL round-trip preserves all events, causal links, and checkpoints
+  save jsonl-text, encode-trace-jsonl(session.trace)
+  save restored-trace, decode-trace-jsonl(jsonl-text, 10000)
+  want hold, is-equal(restored-trace.events.length, 7)
+  want hold, is-equal(restored-trace.checkpoints.length, 1)
+  want hold, is-equal(get(restored-trace.checkpoints, 0).label, 'valid-divisor')
+  save replay-session, make-dap-session()
+  save loaded-count, load-dap-trace-jsonl(replay-session, jsonl-text)
+  want hold, is-equal(loaded-count, 7)
+  want hold, replay-session.trace-active

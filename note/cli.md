@@ -93,7 +93,7 @@ boot
 
 ## Global flags
 
-Accepted by every `term` command (minimal quiet output by default; pass `-v` / `--verbose` for detailed step traces and framed child logs):
+Accepted by every `term` command (minimal quiet output by default, or pass `-v` / `--verbose` for detailed step traces and framed child logs):
 
 | Flag | Short / Alias | Values / Default | Purpose |
 | --- | --- | --- | --- |
@@ -121,13 +121,13 @@ Accepted by every `term` command (minimal quiet output by default; pass `-v` / `
 | Command | Hidden Aliases | Key Flags & Purpose |
 | --- | --- | --- |
 | `term create [name]` | `init`, `new` | Scaffold project (`deck.term`, `code/boot.term`, `test/boot.term`, `.gitignore`) without overwriting existing files |
-| `term run [mode] [entry]` | `r` | Compile and run (pure raw stdout/stderr for one-shot scripts; pass `-v` for framed trace; `--port`/`-p`, `--environment`/`-e`, `--remote`, `--output`/`-o`, `--source-map`, `--sandbox`) |
+| `term run [mode] [entry]` | `r` | Compile and run (pure raw stdout/stderr for one-shot scripts, or pass `-v` for framed trace). Supports `--port`/`-p`, `--environment`/`-e`, `--remote`, `--output`/`-o`, `--source-map`, `--sandbox` |
 | `term develop` | `dev` | Long-lived HTTP compiler worker or hot-reloading native app dev loop (`--target`, `--page`, `--entry`, `--port`) |
 | `term stop` | | Stop running `term run` / `term develop` processes (`--port`/`-p` comma list, else all) |
 | `term serve mcp` | | Start the Model Context Protocol (MCP) server over stdio for coding agents |
 | `term serve language` | | Start the Language Server Protocol (LSP) server over stdio for editor diagnostics, hover, goto-definition, completion, and formatting |
-| `term interact` | `repl` | Start interactive evaluation shell (`help`, `defs`, `clear`, `exit`/`quit`; supports inline `host`/`save`/`task`/`form`) |
-| `term build [file]` | `b` | Compile project (default separate compilation to `host/code/` + `host/deck/` with single-line summary; `-v` verbose). `--merged`, `--watch`/`-w`, `--source-map`, `--explain`, `--trees`, `--emit <node\|rust\|swift\|kotlin\|wgsl\|hvm\|llvm\|wasm>`, `--output`/`-o`, `--units`, `--environment`/`-e`, `--compile`, `--run`, `--main`, `--target <macos\|ios\|android\|linux\|windows\|compose\|compose-android\|uikit\|expo>`, `--page`, `--entry`, `--url`, `--sign`, `--team`, `--link` |
+| `term interact` | `repl` | Start interactive evaluation shell (`help`, `defs`, `clear`, `exit`/`quit`, supporting inline `host`/`save`/`task`/`form`) |
+| `term build [file]` | `b` | Compile project (default separate compilation to `host/code/` + `host/deck/` with single-line summary, or `-v` verbose). `--merged`, `--watch`/`-w`, `--source-map`, `--explain`, `--trees`, `--emit <node\|rust\|swift\|kotlin\|wgsl\|hvm\|llvm\|wasm>`, `--output`/`-o`, `--units`, `--environment`/`-e`, `--compile`, `--run`, `--main`, `--target <macos\|ios\|android\|linux\|windows\|compose\|compose-android\|uikit\|expo>`, `--page`, `--entry`, `--url`, `--sign`, `--team`, `--link` |
 | `term bundle [entry]` | | Bundle SSR app into deployable target (`--target cloudflare`) |
 | `term package` | `pack` | Package native app (`--target` required, `--entry`, `--page`, `--team`, `--link`, `--sign`, `--dmg`, `--output`) |
 | `term release <directory>` | | Build and sign OTA updates for native cask apps (`--channel`, `--target`, `--page`, `--sign`) |
@@ -137,7 +137,7 @@ Accepted by every `term` command (minimal quiet output by default; pass `-v` / `
 
 | Command | Hidden Aliases | Key Flags & Purpose |
 | --- | --- | --- |
-| `term check <file>` | `c` | Type-check one file with project imports and roles (dependency warnings hidden by default; `--all` shows all). `--fix` applies `sure: true` fixes (up to 4 rounds), `--sandbox <pure\|plugin\|strict>` / `--allow <cap>` / `--audit-capabilities` enforce compile-time sandbox gates, `--format json` outputs diagnostics + edits |
+| `term check <file>` | `c` | Type-check one file with project imports and roles (dependency warnings hidden by default, or pass `--all` to show all). `--fix` applies `sure: true` fixes (up to 4 rounds), `--sandbox <pure\|plugin\|strict>` / `--allow <cap>` / `--audit-capabilities` enforce compile-time sandbox gates, `--format json` outputs diagnostics + edits |
 | `term check view [path]` | | Validate sandboxed `view` documents (`--find` outputs extracted query manifest) |
 | `term format [paths...]` | `fmt` | Format `.term` files in place (`--check` read-only exit 1 if unformatted, `--list` stdout) |
 | `term lint [paths...]` | | Style, unused bindings, and manifest lints (`--fix` applies safe edits) |
@@ -156,7 +156,7 @@ Accepted by every `term` command (minimal quiet output by default; pass `-v` / `
 | --- | --- | --- |
 | `term install [target]` | `i`, `add` | With no args, install `lock.term` deps into `link/` (`--clean`, `--offline`). With `@scope/pkg [ver]`, add to `deck.term` and install (`-g` installs CLI globally). With `<semver>` (e.g. `3.5.0`), install that Term toolchain release without switching active launcher |
 | `term remove <target>` | `rm`, `uninstall` | Remove a dependency (`@scope/pkg`, `--dry-run`, `-g`) or an unused installed Term toolchain release (`<semver>`) |
-| `term upgrade [target]` | `up`, `update` | Upgrade Term to the newest verified release (or upgrade a `@scope/pkg` dependency; pass `--check` for dry-run check) |
+| `term upgrade [target]` | `up`, `update` | Upgrade Term to the newest verified release (or upgrade a `@scope/pkg` dependency, passing `--check` for a dry-run check) |
 | `term link [path]` | | Symlink local deck for development |
 | `term unlink [path]` | | Remove local symlink |
 | `term audit` | | Advisory + integrity audit (`--code` static scan, `--sarif <path>`, `--format <human\|json\|sarif>`, `--fix`) |

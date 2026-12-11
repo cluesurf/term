@@ -106,8 +106,14 @@ load @term/base/bytes
   find length, name bytes-length
 
 load @term/base/json
+  find parse, name json-parse
   find from-text, name json-text
   find stringify, name json-stringify
+  find get-field, name json-field
+  find set-field, name json-set
+  find is-object, name json-is-object
+  find is-text, name json-is-text
+  find as-text, name json-as-text
 
 load @term/compiler/compile/target-source
   find list-emit-targets
@@ -179,6 +185,10 @@ load @term/compiler/compile/program-entry
   find compile-result
   find compile-text
   find emit-typescript
+
+load @term/compiler/compile/program-emit
+  find typescript-options
+  find emit-typescript-with-map
 
 # the native build: the native lane's port of native-build.ts
 # (work/native/building.tree), where it was docked until
@@ -269,6 +279,9 @@ form emitted
   # term-self-host-001-1572)
   link warnings, like list, like problem-entry
     need false
+  # ECMA-426 Source Map v3 JSON when emitted with --source-map
+  link source-map-json, like maybe, like text
+    need false
 
 # what the native builds are asked
 form native-ask
@@ -301,6 +314,7 @@ form emit-call-ask
   link run, like boolean
   link main, like maybe, like text
   link profile, like text, fall ''
+  link source-map, like boolean, fall false
 
 # what `emit-program` is asked (work/native/project.tree asks it for each program of
 # a project)
@@ -309,6 +323,8 @@ form program-emit
   link file, like text
   link target, like text
   link units, like boolean, fall false
+  link source-map, like boolean, fall false
+  link output-file, like text, fall ''
 
 # an option's text, the empty text when the line did not name it
 task given
@@ -728,6 +744,40 @@ task main-source
         back get(one, 1)
   back ''
 
+# Shift ECMA-426 source map generated lines forward when a runtime prelude is prepended.
+task shift-source-map-lines
+  take map-json, like text
+  take extra-lines, like number
+
+  like text
+
+  mark private
+
+  fork test, not(is-above(extra-lines, 0))
+    hold
+      back map-json
+  save parsed, json-parse(map-json)
+
+  fork test, not(json-is-object(parsed))
+    hold
+      back map-json
+  save raw-mappings, json-field(parsed, 'mappings')
+
+  fork test, not(json-is-text(raw-mappings))
+    hold
+      back map-json
+  save prefix-parts, make list
+  save index, 0
+
+  walk test
+    hook test, is-below(index, extra-lines)
+    hook hold
+      push(prefix-parts, ';')
+      save index, add(index, 1)
+  save shifted, '{join(prefix-parts, '')}{json-as-text(raw-mappings)}'
+  save updated, json-set(parsed, 'mappings', json-text(shifted))
+  back json-stringify(updated)
+
 # the source text, or every diagnostic rendered. `problems` carries the same
 # diagnostics whole, with the text their
 # spans point into, for the command to draw as Problem items
@@ -786,10 +836,33 @@ task emit-program
           bind errors, make list
           bind warnings, warnings
   save ts-source, ''
+  save source-map-json, like maybe, like text
+    make none
 
   fork test, is-equal(env, 'node')
     hold
-      save ts-source, emit-typescript(result)
+      fork test, input.source-map
+        hold
+          sift result.pending
+            case some
+              link pending
+              save generated-name, '{stem-of(file)}.ts'
+              fork test, is-unequal(input.output-file, '')
+                hold
+                  save generated-name, file-name(input.output-file)
+              save options
+                make typescript-options
+                  bind env, make some, 'node'
+                  bind source-map, make some, true
+                  bind generated-file, make some, generated-name
+                  bind map-url, make some, '{generated-name}.map'
+              save built-ts, emit-typescript-with-map(pending, options)
+              save ts-source, built-ts.code
+              save source-map-json, built-ts.map-json
+            case none
+              save ts-source, emit-typescript(result)
+        miss
+          save ts-source, emit-typescript(result)
   save source
     emit-target
       bind program, program
@@ -801,8 +874,22 @@ task emit-program
       bind emit-swift, emit-swift-one
       bind emit-kotlin, emit-kotlin-one
       bind hoist-imports, hoist-kotlin-imports
+  fork test, is-equal(env, 'node')
+    hold
+      sift source-map-json
+        case some
+          link raw-map
+          save delta
+            subtract(split(source, '\n').length, split(ts-source, '\n').length)
+          fork test, is-above(delta, 0)
+            hold
+              save shifted-map, shift-source-map-lines(raw-map, delta)
+              save source-map-json, make some, shifted-map
+        case none
+          save source-map-json, make none
   save made, emitted-text(source)
   save made.warnings, warnings
+  save made.source-map-json, source-map-json
   back made
 
 # the warnings of the entry's own file, each with the entry's text: a module of the
@@ -1321,6 +1408,7 @@ task write-source
   take out, like maybe, like text
   take root, like text
   take started, like number
+  take source-map-json, like maybe, like text, fall make none
 
   like void
 
@@ -1340,6 +1428,16 @@ task write-source
       write-at(at, source)
       save fields, make list
       push(fields, location(show-path(at, root)))
+      sift source-map-json
+        case some
+          link map-text
+          fork test, is-unequal(map-text, '')
+            hold
+              save map-path, '{at}.map'
+              write-at(map-path, map-text)
+              push(fields, field('source-map', show-path(map-path, root)))
+        case none
+          save nothing, 0
       save item, item-of('done', 'step', 'emit', subject, fields, no-facts())
       save item.duration, subtract(now(), started)
       save item.bytes, bytes-length(text-bytes(source))
@@ -1396,7 +1494,13 @@ task call-fragment
     hold
       fail-refused(emitted, input.root)
   report-warnings(emitted, input.root)
-  write-source(ended(emitted.source), target, input.out, input.root, started)
+  write-source
+    bind source, ended(emitted.source)
+    bind subject, target
+    bind out, input.out
+    bind root, input.root
+    bind started, started
+    bind source-map-json, make none
 
 # LLVM IR and WebAssembly, through the program's Rust (call/code/native-build.ts
 # `buildThroughRust`)
@@ -1606,7 +1710,13 @@ task call-native
 
   save emitted
     emit-program
-      make(program-emit, bind(root, input.root), bind(file, given(input.file)), bind(target, target), bind units, input.units)
+      make program-emit
+        bind root, input.root
+        bind file, given(input.file)
+        bind target, target
+        bind units, input.units
+        bind source-map, input.source-map
+        bind output-file, given(input.out)
   # a check error refuses: every problem drawn, nothing written, exit 1
   fork test, not(emitted.ok)
     hold
@@ -1627,7 +1737,13 @@ task call-native
         hold
           build-native(source, input, started)
         miss
-          write-source(source, target, input.out, input.root, started)
+          write-source
+            bind source, source
+            bind subject, target
+            bind out, input.out
+            bind root, input.root
+            bind started, started
+            bind source-map-json, emitted.source-map-json
 
 # `--units` combined with `--compile` / `--run`: write each module file via
 # write-if-changed and compile incrementally with the target toolchain
