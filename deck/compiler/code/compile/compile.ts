@@ -215,8 +215,8 @@ export type CompileOptions = {
   // the role a project's `role.tree` gives a file (`host` for data, `code` for a program), overriding the content
   // rule below. Undefined or null means no role names the file, so its content decides. See deck/package/code/role.ts
   roleOf?: (file: string) => string | null | undefined
-  // whether a file's role rule carries `mark lean`: its bare heads are calls and its property heads are named
-  // arguments. Off for every file no marked rule matches, which is almost all of them. See note/project/term/mill/lean.md
+  // whether a file uses the concise syntax surface (default `true`, opted out via `mark base` on the file's role rule):
+  // its bare heads are calls and its property heads are named arguments. See note/project/term/mill/lean.md
   // and deck/cli/code/role-of.ts.
   leanOf?: (file: string) => boolean | undefined
   // which implementation of a task to build, for this target (ir/twin.ts): the reference, a twin by label, or a size
@@ -374,7 +374,7 @@ function requestOf(
     resolver: none,
     deckOf: deckTask(deckOf),
     roleOf: (file: string) => options?.roleOf?.(file) ?? '',
-    leanOf: (file: string) => options?.leanOf?.(file) ?? false,
+    leanOf: (file: string) => options?.leanOf?.(file) ?? true,
     // the mark of a file's deck, from the same lookup, as givenOf reads it: only a console's lowering asks (item 1173)
     markOf: (file: string) => deckOf?.(file)?.mark ?? '',
     library: options?.library === true,
@@ -651,7 +651,7 @@ export function sideFile(
   const answer = sideFilePort(
     source,
     file => options?.roleOf?.(file) ?? '',
-    file => options?.leanOf?.(file) ?? false,
+    file => options?.leanOf?.(file) ?? true,
     options?.resolve !== undefined,
     resolverTask(options?.resolve),
   )
@@ -734,7 +734,7 @@ function readingOf(options?: CompileOptions): CompileReading {
     walked: options?.walked ?? new Map(),
     keepsWalked: options?.walked !== undefined,
     roleOf: file => options?.roleOf?.(file) ?? '',
-    leanOf: file => options?.leanOf?.(file) ?? false,
+    leanOf: file => options?.leanOf?.(file) ?? true,
     hasEnv: options?.env !== undefined,
     env: options?.env ?? '',
     modules: options?.modules !== undefined,
@@ -763,7 +763,7 @@ function readingOf(options?: CompileOptions): CompileReading {
         templateKey,
         cache,
         role: options?.roleOf?.(unit.file) ?? undefined,
-        lean: options?.leanOf?.(unit.file) ?? false,
+        lean: options?.leanOf?.(unit.file) ?? true,
       }) as DriverMilled,
   } as CompileReading
 }
