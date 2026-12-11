@@ -136,7 +136,7 @@ Ranked by token ROI, compiler simplicity, zero ambiguity risk, and fidelity to T
 | Term `base` (verbose) | 2,689 | `1.68x` | `1.59x` | `1.14x` | baseline |
 | Term Round 1 (baseline 3.5.0) | 2,065 | `1.29x` | `1.22x` | `0.88x` | -23.2% |
 | Term Round 2 (idiomatic 3.5.0, live) | 1,791 | `1.12x` | `1.06x` | `0.76x` | -33.4% |
-| Term Round 3 (P1 + P2 + P3 only) | 1,636 | `1.02x` | `0.97x` | `0.70x` | -39.2% |
+| Term Round 3 (P1 + P2 + P3 only) | 1,654 | `1.04x` | `0.98x` | `0.70x` | -38.5% |
 | Term Round 3 (P1 to P5 recommended) | **1,599** | **`1.00x`** | **`0.95x`** | **`0.68x`** | **-40.5%** |
 
-Shipping just the top three small, low-risk proposals (**P1 + P3 + P2**, roughly ~70 lines of compiler code total) brings Term from `1,791` down to `1,636` tokens (`1.02x` TypeScript, already beating Rust `1,688` by `3.1%`), and adding **P4 + P5** reaches exact parity with TypeScript (`1,599` vs `1,598`) with static erased proofs included.
+Shipping just the top three small, low-risk proposals (**P1 + P3 + P2**, roughly ~70 lines of compiler code total) brings Term from `1,791` down to `1,654` tokens (`1.04x` TypeScript, already beating Rust `1,688` by `2.0%`), and adding **P4 + P5** reaches exact parity with TypeScript (`1,599` vs `1,598`) with static erased proofs included.
