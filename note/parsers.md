@@ -1,19 +1,19 @@
 # Term Parsers, Dialects, and Cursors
 
-Choose between compiler dialects (`role.tree` and built-in mills over `.tree` ASTs), `@term/grammar` runtime parsers (compiled `mine.tree` grammars or interpreted PEG `note` / `latex`), hand-written `@term/grammar/feed` text/byte cursors, and structured data serialization (`tree/code` and `term convert`).
+Choose between compiler dialects (`role.term` and built-in mills over `.term` ASTs), `@term/grammar` runtime parsers (compiled `mine.term` grammars or interpreted PEG `note` / `latex`), hand-written `@term/grammar/feed` text/byte cursors, and structured data serialization (`tree/code` and `term convert`).
 
-## Dialect Routing (`role.tree`)
+## Dialect Routing (`role.term`)
 
-Place `role.tree` beside `deck.tree` (or at `base/role.tree`, or wherever `deck.tree` specifies `role <path>`). Rules evaluate top to bottom (first match wins) and scope strictly per package.
+Place `role.term` beside `deck.term` (or at `base/role.term`, or wherever `deck.term` specifies `role <path>`). Rules evaluate top to bottom (first match wins) and scope strictly per package.
 
-```tree
+```term
 role host
   mark concise
-  take @/code/data/**/*.tree
+  take @/code/data/**/*.term
 
 role code
-  take @/code/**/*.tree
-    miss @/code/data/**/*.tree
+  take @/code/**/*.term
+    miss @/code/data/**/*.term
 ```
 
 Seven valid roles (`book` currently reads as `code`):
@@ -25,14 +25,14 @@ Seven valid roles (`book` currently reads as `code`):
 | `view` | Sandboxed documents (only top-level `load`, `host`, `find`, `view`, never functions) |
 | `site` | Code whose top-level `hook /path` entries define URL routes |
 | `call` | Code whose top-level `hook <cmd>` entries define CLI commands |
-| `mill` | Dialect `mine.tree` and `mint.tree` definitions checked without codegen |
+| `mill` | Dialect `mine.term` and `mint.term` definitions checked without codegen |
 | `book` | Documentation files (currently parsed as `code`) |
 
-Each rule accepts `take <glob>` (`@` means package root), `miss <glob>` under `take`, and `mark concise`. Under `role host / mark concise`, omit leading `host` keywords on records. Under `role code / mark concise`, form constructions and calls accept bare field labels instead of `make ... / bind ...`, except eight built-in literal or structure head words (`text`, `code`, `read`, `make`, `bind`, `link`, `wait`, `hook`) where explicit `bind` disambiguates fields such as `bind text, <value>`. Unrecognized role names fail build immediately. Because `term convert` does not yet consult `role.tree`, concise data files fail convert with `"..." is not data` while `term build` succeeds.
+Each rule accepts `take <glob>` (`@` means package root), `miss <glob>` under `take`, and `mark concise`. Under `role host / mark concise`, omit leading `host` keywords on records. Under `role code / mark concise`, form constructions and calls accept bare field labels instead of `make ... / bind ...`, except eight built-in literal or structure head words (`text`, `code`, `read`, `make`, `bind`, `link`, `wait`, `hook`) where explicit `bind` disambiguates fields such as `bind text, '<value>'`. Unrecognized role names fail build immediately. Because `term convert` does not yet consult `role.term`, concise data files fail convert with `"..." is not data` while `term build` succeeds.
 
 Inline math/unit scopes work inside ordinary `code` via `role note, <expr>`, balanced `role note(...)`, an indented `role note` block, or by importing `note` directly:
 
-```tree
+```term
 load @term/grammar/text/note
   find note
 
@@ -45,11 +45,11 @@ task check-rate
 
 Unregistered unit symbols (such as `20mb/s`) fail at compile time with `` `mb` is not a registered unit ``.
 
-## Build-Time Mills (`mine.tree`, `mint.tree`, `base.tree` under `role mill`)
+## Build-Time Mills (`mine.term`, `mint.term`, `base.term` under `role mill`)
 
-Build-time mills inspect the `.tree` AST (after `tree`/`fuse` expansion, never raw characters) and construct compiler AST forms. Mills are currently built into the compiler binary (third-party packages cannot register custom mills yet), and `role mill` type-checks grammar references without code generation:
+Build-time mills inspect the `.term` AST (after `tree`/`fuse` expansion, never raw characters) and construct compiler AST forms. Mills are currently built into the compiler binary (third-party packages cannot register custom mills yet), and `role mill` type-checks grammar references without code generation:
 
-```tree
+```term
 mine role
   mine term, term role
     mine term
@@ -77,13 +77,13 @@ mill role
 ```
 
 Mill syntax reminders:
-- Spaces nest tree children (`time made <a>` builds three nested levels), whereas commas pop one indentation level.
+- Spaces nest tree children (`time made 'a'` builds three nested levels), whereas commas pop one indentation level.
 - `mine` keywords are `mine term, term <w>`, `mine term`, `mine text`, `mine code`, `mine path`, `mine list`, `mine any`, `mine maybe`, `mine form, like <rule>`, `mine node`, and `site <var>`.
 - `mint` keywords are `mint <rule>, like <form>`, `case <site>`, `case <site>, mint <subrule>`, and `hook make / make <form> / bind ...`. Duplicate rule names within one role are rejected.
 
-## `@term/grammar` Shipped Readers and Compiled `mine.tree` Grammars
+## `@term/grammar` Shipped Readers and Compiled `mine.term` Grammars
 
-Link `@term/grammar` in `deck.tree` to use shipped pure-Term readers or compile feed grammars.
+Link `@term/grammar` in `deck.term` to use shipped pure-Term readers or compile feed grammars.
 
 | format | import path | capabilities |
 | --- | --- | --- |
@@ -97,11 +97,11 @@ Link `@term/grammar` in `deck.tree` to use shipped pure-Term readers or compile 
 | PDF 1.7 | `@term/grammar/blob/pdf/1.7/object/code`, `.../code` | Objects read/write, content operators write |
 | OpenType tables | `@term/grammar/blob/font/otf/table/<t>/code` | `read-otf-<t>-table` / `write-otf-<t>-table` for `head`, `hhea`, `maxp`, `os2`, `cmap`, `loca`, `glyf` + `shared/code` (`read-u16`, `read-u32`, `write-u16`, `write-u32`) |
 
-### Compiling a Feed Grammar (`mine.tree` outside `role mill`)
+### Compiling a Feed Grammar (`mine.term` outside `role mill`)
 
-Any file named `mine.tree` outside `role mill` containing `feed-rule` declarations compiles into `@term/grammar/feed` `.tree` tasks (`mine version` compiles to `read-version`). The compiler infers the substrate automatically from rule words (`byte`, `int`, `bytes` -> `feed-cursor`, whereas `char`, `text`, `range` -> `text-cursor`). Grammar rules using neither fail the build.
+Any file named `mine.term` outside `role mill` containing `feed-rule` declarations compiles into `@term/grammar/feed` `.term` tasks (`mine version` compiles to `read-version`). The compiler infers the substrate automatically from rule words (`byte`, `int`, `bytes` -> `feed-cursor`, whereas `char`, `text`, `range` -> `text-cursor`). Grammar rules using neither fail the build.
 
-```tree
+```term
 load ./code
   find version-number
   find digits-text
@@ -109,7 +109,7 @@ load ./code
 mine version
   mine form, form digits
     send major
-  mine char, <.>
+  mine char, '.'
   mine form, form digits
     send minor
   mine value
@@ -120,16 +120,16 @@ mine version
 mine digits
   mine list
     mine range
-      bind base, <0>
-      bind head, <9>
+      bind base, '0'
+      bind head, '9'
 ```
 
 Critical execution rules for `@term/grammar` grammars:
-- Compiled `mine.tree` parsers dispatch `mine any` deterministically on **1-character `first-of` lookahead without backtracking**. By contrast, the interpreted packrat PEG engine (`mine-text.tree`, used by `@term/grammar/text/note/read`) tries ordered choices with memoization.
-- Compiled `mine.tree` grammars accept **only `mine byte`** inside `mine until`.
+- Compiled `mine.term` parsers dispatch `mine any` deterministically on **1-character `first-of` lookahead without backtracking**. By contrast, the interpreted packrat PEG engine (`mine-text.term`, used by `@term/grammar/text/note/read`) tries ordered choices with memoization.
+- Compiled `mine.term` grammars accept **only `mine byte`** inside `mine until`.
 - Runtime feed grammars invoke other rules with `mine form, form <rule>` (not `like`) and bind captures with `send <name>` (not `site`).
 - Additional feed-grammar constructs include `mine value` (Term expression, defaulting to the last `send`), `mine list` (optional `bind count, read <n>`), `mine mark` (`bind width`), `mine maybe` (optional `test` guard), `mine not` (zero-width negative lookahead), `mine char` / `mine text` / `mine range` (`bind base`, `bind head`), `bind <name>` over bare `mine text` (span capture), `check <op>` (`bind start`, `bind front` -> `maybe`), `mine let, name <v>`, and `start <param>`.
-- Compiled `mine.tree` outputs directly into `host/<path>.ts`, and Term modules cannot import `read-*` from a `mine.tree` directly yet (call from host code or write cursor tasks directly). No `mine case`, `mine skip`, `mine bits`, or `mint` writer codegen exists yet, and `mine at` is dropped.
+- Compiled `mine.term` outputs directly into `host/<path>.ts`, and Term modules cannot import `read-*` from a `mine.term` directly yet (call from host code or write cursor tasks directly). No `mine case`, `mine skip`, `mine bits`, or `mint` writer codegen exists yet, and `mine at` is dropped.
 
 ## Hand-Written Text and Binary Cursors (`@term/grammar/feed`)
 
@@ -137,9 +137,9 @@ All `@term/grammar` readers share mutable cursor structs storing their position 
 
 ### Text Cursors
 
-Construct text cursors with `make-text-cursor(input: text)` or `make-streaming-text-cursor(pull: task () -> maybe text)` (which drops consumed prefixes past `65536` characters). Read and inspect via `peek-text-cursor(c) -> text` (`<>` at EOF), `peek-text-cursor-code(c) -> number` (Unicode code point, `-1` at EOF), `read-text-cursor(c) -> text`, `is-text-cursor-at-end(c) -> boolean`, and `get-text-cursor-position(c) -> number` (Unicode code-point offset on every backend).
+Construct text cursors with `make-text-cursor(input: text)` or `make-streaming-text-cursor(pull: task () -> maybe text)` (which drops consumed prefixes past `65536` characters). Read and inspect via `peek-text-cursor(c) -> text` (`''` at EOF), `peek-text-cursor-code(c) -> number` (Unicode code point, `-1` at EOF), `read-text-cursor(c) -> text`, `is-text-cursor-at-end(c) -> boolean`, and `get-text-cursor-position(c) -> number` (Unicode code-point offset on every backend).
 
-```tree
+```term
 save start, get-text-cursor-position(cursor)
 save value, 0
 walk test
@@ -152,18 +152,18 @@ walk test
     save value, add(multiply(value, 10), digit)
 fork test, is-equal get-text-cursor-position(cursor), start
   hold
-    halt <expected a digit at {start}>
+    halt 'expected a digit at {start}'
 ```
 
 ### Binary Cursors and Writers (`list u8`)
 
-Create byte cursors with `make-cursor(bytes: list u8)` or `make-streaming-cursor(pull: task () -> maybe (list u8))` (which compacts consumed prefixes past `65536` bytes, raising `failure` on `seek` or `remaining`). Core cursor tasks are `read-byte`, `peek-byte`, `read-bytes(cursor, len)`, `skip(cursor, count)`, `seek(cursor, offset, base?) -> prior`, `remaining(cursor) -> number`, and `at-end(cursor) -> boolean`.
+Create byte cursors with `make-cursor(bytes: list u8)` or `make-streaming-cursor(pull: task () -> maybe (list u8))` (which compacts consumed prefixes past `65536` bytes, raising `failure` on `seek` or `remaining`). Base cursor tasks are `read-byte`, `peek-byte`, `read-bytes(cursor, len)`, `skip(cursor, count)`, `seek(cursor, offset, base?) -> prior`, `remaining(cursor) -> number`, and `at-end(cursor) -> boolean`.
 
 Read fixed-width integers via `read-int(cursor, width, make big|little, make signed|unsigned) -> number`, which folds bytes by `256` multiplication instead of 32-bit JS bit shifts so wide integers match across all backends. Build raw byte buffers with `make-writer()`, `write-byte(w, b)`, `write-bytes(w, bs)`, `write-int(w, value, width, make big|little)` (using floored `/ 256` division to preserve two's complement), and `to-bytes(w) -> list u8`.
 
 Format switches use `fork test` + `is-equal` (never `sift` on raw numbers, because `sift` matches `form` cases only). Unknown binary layouts should return explicit fallback variants (such as `otf-cmap-format-unsupported`) rather than halting.
 
-```tree
+```term
 save platform-id, read-u16(cursor)
 save encoding-id, read-u16(cursor)
 save offset, read-u32(cursor)
@@ -176,11 +176,11 @@ seek cursor, prior
 
 ## Structured Data, `tree/code`, and `term convert`
 
-Data files permit five heads (`host`, `list`, `mesh`, `tree`, `fuse`) and six literals (integer, decimal, `<text>`, `true`, `false`, `void`). Duplicate keys outside `fuse` overrides fail.
+Data files permit five heads (`host`, `list`, `mesh`, `tree`, `fuse`) and six literals (integer, decimal, `'text'`, `true`, `false`, `void`). Duplicate keys outside `fuse` overrides fail.
 
 | flag or option | behavior |
 | --- | --- |
-| `term convert [file]` | Auto-detects `tree/code` header and `.json` extension (reads stdin by default) and prints long `.tree` data |
+| `term convert [file]` | Auto-detects `tree/code` header and `.json` extension (reads stdin by default) and prints long `.term` data (also reads legacy `.tree` data files) |
 | `--json`, `--keep` | Emits JSON converting `kebab-case` keys to `snake_case` (`--keep` preserves exact spellings) |
 | `--pack`, `--lines` | Writes/reads compact one-line entries (`h(k,v)`, `l(k,...)`, `m(h(...))` for record streams) |
 | `--tree`, `--trees` | `--tree` forces JSON input from non-`.json` paths or stdin while `--trees` preserves unexpanded `tree`/`fuse` |
