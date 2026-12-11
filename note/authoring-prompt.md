@@ -1,6 +1,6 @@
-# Term 3.4 Authoring Prompt
+# Term 3.5 Authoring Prompt
 
-Use this reference when writing or editing modern Term 3.4+ code. Every construct below compiles on TypeScript, Rust, Swift, and Kotlin from a single `.term` source.
+Use this reference when writing or editing modern Term 3.5 code. Every construct below compiles on TypeScript, Rust, Swift, and Kotlin from a single `.term` source.
 
 ## Project layout
 
