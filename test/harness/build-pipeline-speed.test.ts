@@ -46,7 +46,9 @@ function sha256(content: Buffer | string): string {
 }
 
 function withTempDirectory(prefix: string, callback: (directory: string) => void | Promise<void>): Promise<void> {
-  const directory = realpathSync(mkdtempSync(path.join(os.tmpdir(), prefix)))
+  const scratchRoot = path.join(REPO_ROOT, 'tmp')
+  mkdirSync(scratchRoot, { recursive: true })
+  const directory = realpathSync(mkdtempSync(path.join(scratchRoot, prefix)))
   return Promise.resolve()
     .then(() => callback(directory))
     .finally(() => {
@@ -512,13 +514,8 @@ addTest('port-build.term compiled live via stage0 runs stat-before-hash, per-kin
         given.add(key)
         return readFileSync(shimPath, 'utf8')
       })
-      // Append an explicit export block for our new helpers (stage0 strips unused bindings unless referenced)
       const harnessPath = path.join(workspace, 'port-build-check.ts')
-      const harnessSource = [
-        prelude || '',
-        result.typescript,
-        'export { unitNamespaceFor }',
-      ].join('\n')
+      const harnessSource = `${prelude ? `${prelude}\n` : ''}${result.typescript}`
       writeFileSync(harnessPath, harnessSource)
       const mod = await import(pathToFileURL(harnessPath).href)
       assert.equal(typeof mod.unitNamespaceFor, 'function')
