@@ -223,6 +223,21 @@ function collectTermClosure(entryFile) {
 }
 
 function resolveCompiler() {
+  const explicitNative = (process.env.TERM_NATIVE_BIN ?? '').trim()
+  if (explicitNative !== '') {
+    const resolved = isAbsolute(explicitNative) ? explicitNative : resolve(ROOT, explicitNative)
+    if (!existsSync(resolved)) {
+      throw new Error(`bundle-release: TERM_NATIVE_BIN does not exist: ${resolved}`)
+    }
+    return {
+      kind: 'native',
+      command: resolved,
+      prefixArgs: [],
+      binaryPath: resolved,
+      digest: sha256File(resolved),
+    }
+  }
+
   const explicitLine = (process.env.TERM_LINE_JS ?? '').trim()
   if (explicitLine !== '') {
     const resolved = isAbsolute(explicitLine) ? explicitLine : resolve(ROOT, explicitLine)
@@ -241,10 +256,21 @@ function resolveCompiler() {
   const nativeCandidate = join(ROOT, 'host', 'native', process.platform === 'win32' ? 'term.exe' : 'term')
   const nativeManifest = readJsonOrUndefined(join(ROOT, 'host', 'native', 'artifact-manifest.json'))
   const dockPath = join(ROOT, 'host', 'dock.mjs')
-  if (existsSync(nativeCandidate) && existsSync(dockPath) && nativeManifest?.schema === 1) {
+  const strict = process.env.TERM_VERIFY_STRICT === '1'
+  if (existsSync(nativeCandidate) && existsSync(dockPath)) {
     const actualNativeHash = sha256File(nativeCandidate)
-    const expectedNativeHash = nativeManifest?.outputHashes?.['host/native/term'] ?? ''
-    if (!expectedNativeHash || expectedNativeHash === actualNativeHash) {
+    if (nativeManifest?.schema === 1) {
+      const expectedNativeHash = nativeManifest?.outputHashes?.['host/native/term'] ?? ''
+      if (!expectedNativeHash || expectedNativeHash === actualNativeHash) {
+        return {
+          kind: 'native',
+          command: nativeCandidate,
+          prefixArgs: [],
+          binaryPath: nativeCandidate,
+          digest: actualNativeHash,
+        }
+      }
+    } else if (!strict) {
       return {
         kind: 'native',
         command: nativeCandidate,
@@ -267,7 +293,7 @@ function resolveCompiler() {
   }
 
   throw new Error(
-    `bundle-release: no Term CLI found at ${localLine} or ${nativeCandidate}. Run \`pnpm run make:cli\` first or set TERM_LINE_JS.`,
+    `bundle-release: no Term CLI found at ${localLine} or ${nativeCandidate}. Run \`pnpm run make:cli\` first or set TERM_NATIVE_BIN / TERM_LINE_JS.`,
   )
 }
 

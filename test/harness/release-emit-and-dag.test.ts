@@ -61,28 +61,40 @@ async function loadStage0(): Promise<any> {
   return import(pathToFileURL(bundle).href)
 }
 
-async function compileTermFile(
+async function compileTermSource(
   stage0: any,
-  relativeFile: string,
+  virtualFile: string,
+  sourceText: string,
   workspaceDir: string,
-  extraCheckTokens: string[] = [],
+  options?: {
+    checkTokens?: string[]
+    stubModules?: Record<string, string>
+  },
 ): Promise<any> {
-  const fullPath = path.join(REPO_ROOT, relativeFile)
   process.env.TERM_STDLIB = path.join(REPO_ROOT, 'deck', 'base')
+  const baseResolve = stage0.projectResolver(REPO_ROOT)
+  const stubs = options?.stubModules ?? {}
+  const resolve = (spec: string, from: string, how: any) => {
+    if (Object.prototype.hasOwnProperty.call(stubs, spec)) {
+      const stubFile = path.join(workspaceDir, `stub_${spec.replace(/[^A-Za-z0-9_-]+/g, '_')}.term`)
+      return { file: stubFile, text: stubs[spec]! }
+    }
+    return baseResolve(spec, from, how)
+  }
   const result = stage0.compile(
-    { file: fullPath, text: readFileSync(fullPath, 'utf8') },
-    { resolve: stage0.projectResolver(REPO_ROOT), leanOf: stage0.projectLeanOf(REPO_ROOT) },
+    { file: virtualFile, text: sourceText },
+    { resolve, leanOf: stage0.projectLeanOf(REPO_ROOT) },
   )
   assert.equal(
     result.ok,
     true,
-    `${relativeFile} failed stage0 compile: ${(result.diagnostics ?? []).slice(0, 3).map((d: any) => d.message).join('; ')}`,
+    `${virtualFile} failed stage0 compile: ${(result.diagnostics ?? []).slice(0, 3).map((d: any) => d.message).join('; ')}`,
   )
-  for (const token of extraCheckTokens) {
+  for (const token of options?.checkTokens ?? []) {
     assert.equal(
       result.typescript.includes(token),
       false,
-      `${relativeFile} emitted unsubstituted bind hole ${token}`,
+      `${virtualFile} emitted unsubstituted bind hole ${token}`,
     )
   }
   const given = new Set<string>()
@@ -94,8 +106,8 @@ async function compileTermFile(
     given.add(key)
     return readFileSync(shimPath, 'utf8')
   })
-  const baseName = relativeFile.replace(/[^A-Za-z0-9_-]+/g, '_')
-  const outFile = path.join(workspaceDir, `${baseName}.ts`)
+  const baseName = path.basename(virtualFile).replace(/[^A-Za-z0-9_-]+/g, '_')
+  const outFile = path.join(workspaceDir, `${baseName}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.ts`)
   writeFileSync(outFile, `${prelude ? `${prelude}\n` : ''}${result.typescript}`)
   return import(pathToFileURL(outFile).href)
 }
@@ -108,13 +120,52 @@ test('port-build.term critical-path queue schedules heavy/deep chains first, sup
     process.env.TERM_TEST_REPORT = '1'
     delete process.env.TERM_TASK_PROGRAM
     try {
-      const mod = await compileTermFile(stage0, 'task/port-build.term', workspace, [
-        '{total}',
-        '{deps}',
-        '{weights}',
-        '{on-ready}',
-        '{telemetry}',
-      ])
+      const probeSource = [
+        'load ./port-build',
+        '  find make-unified-dag-queue',
+        '  find summarize-dag-telemetry',
+        '  find merge-manifest-timings',
+        '  find create-dag-telemetry',
+        '',
+        'task create-queue',
+        '  take total, like number',
+        '  take deps, like dynamic',
+        '  take weights, like dynamic',
+        '  take on-ready, like dynamic',
+        '  like dynamic',
+        '  back make-unified-dag-queue(total, deps, weights, on-ready)',
+        '',
+        'task make-telemetry',
+        '  take total, like number',
+        '  take names, like dynamic',
+        '  take bytes, like dynamic',
+        '  like dynamic',
+        '  back create-dag-telemetry(total, names, bytes)',
+        '',
+        'task summarize',
+        '  take names, like dynamic',
+        '  take deps, like dynamic',
+        '  take telemetry, like dynamic',
+        '  take jobs, like number',
+        '  like dynamic',
+        '  back summarize-dag-telemetry(names, deps, telemetry, jobs)',
+        '',
+        'task merge-timings',
+        '  take previous, like dynamic',
+        '  take names, like dynamic',
+        '  take telemetry, like dynamic',
+        '  like dynamic',
+        '  back merge-manifest-timings(previous, names, telemetry)',
+        '',
+      ].join('\n')
+
+      const mod = await compileTermSource(
+        stage0,
+        path.join(REPO_ROOT, 'task', '__probe-dag-cp.term'),
+        probeSource,
+        workspace,
+        { checkTokens: ['{total}', '{deps}', '{weights}', '{on-ready}', '{telemetry}'] },
+      )
 
       // Graph:
       //   0 (light-root-A, w=10)
@@ -131,7 +182,7 @@ test('port-build.term critical-path queue schedules heavy/deep chains first, sup
       ]
       const weights = [10, 10, 50, 200, 600000, 20]
       const readyLog: number[] = []
-      const queue = mod.makeUnifiedDagQueue(6, deps, weights, (idx: number) => readyLog.push(idx))
+      const queue = mod.createQueue(6, deps, weights, (idx: number) => readyLog.push(idx))
 
       // Critical weights:
       //   cp[4] = 600000
@@ -167,7 +218,7 @@ test('port-build.term critical-path queue schedules heavy/deep chains first, sup
 
       // Simulated 3-worker execution: verify every dependency finishes strictly before its dependent,
       // every node runs exactly once, and heavy node 2 starts in wave 0 immediately.
-      const multiQueue = mod.makeUnifiedDagQueue(6, deps, weights)
+      const multiQueue = mod.createQueue(6, deps, weights, undefined)
       const finishedAt = new Map<number, number>()
       const startedAt = new Map<number, number>()
       const inFlight: Array<{ node: number; doneAt: number }> = []
@@ -200,7 +251,7 @@ test('port-build.term critical-path queue schedules heavy/deep chains first, sup
         }
       }
 
-      // W/L/M telemetry summary calculation
+      // Live createDagTelemetry smoke + W/L/M telemetry summary calculation
       const names = [
         'deck/base/a.term',
         'deck/base/b.term',
@@ -209,6 +260,12 @@ test('port-build.term critical-path queue schedules heavy/deep chains first, sup
         'deck/compiler/rust-emit.term',
         'deck/cli/leaf.term',
       ]
+      const liveTel = mod.makeTelemetry(6, names, [100, 100, 500, 2000, 60000, 200])
+      liveTel.markReady(0)
+      liveTel.markStart(0)
+      liveTel.markFinish(0)
+      assert.ok(liveTel.events[0].durationMs > 0)
+
       const fakeTelemetry = {
         events: names.map((name, index) => ({
           index,
@@ -221,7 +278,7 @@ test('port-build.term critical-path queue schedules heavy/deep chains first, sup
         })),
         wallMs: () => clock,
       }
-      const summary = mod.summarizeDagTelemetry(names, queue.deps, fakeTelemetry, 3)
+      const summary = mod.summarize(names, queue.deps, fakeTelemetry, 3)
       // Total work W = 10 + 10 + 50 + 200 + 600 + 20 = 890
       assert.equal(summary.workMs, 890)
       // Critical path L = 50 + 200 + 600 = 850
@@ -234,7 +291,7 @@ test('port-build.term critical-path queue schedules heavy/deep chains first, sup
       ])
       assert.match(summary.lines[0], /term port-build --timings: W=890ms L=850ms M=850ms/)
 
-      const merged = mod.mergeManifestTimings({ 'old/entry.term': 12 }, names, fakeTelemetry)
+      const merged = mod.mergeTimings({ 'old/entry.term': 12 }, names, fakeTelemetry)
       assert.equal(merged['deck/compiler/rust-emit.term'], 600)
       assert.equal(merged['old/entry.term'], 12)
     } finally {
@@ -546,7 +603,69 @@ test('native-build.ts isolates EMIT_STAGE, checks freshness, scans crates/**/*.r
 test('building.term unlocks self-contained multi-crate workspace in emit-only mode and honors TERM_RUST_SINGLE_CRATE=1', async () => {
   await withTempDirectory('term-building-emit-only-', async workspace => {
     const stage0 = await loadStage0()
-    const mod = await compileTermFile(stage0, 'deck/cli/code/work/native/building.term', workspace)
+    const buildingStubs: Record<string, string> = {
+      '@term/compiler/compile/kotlin-program': 'task hoist-kotlin-imports\n  take source, like text\n  like text\n  back source\n',
+      '@term/cli/work/build/project-search': [
+        'load @term/base/maybe',
+        '  find maybe',
+        'task running-stdlib-base',
+        '  like maybe, like text',
+        '  back make none',
+      ].join('\n'),
+      '@term/cli/work/output/printer': 'task raised-message\n  take problem, like dynamic\n  like text\n  back \'\'\n',
+      '../cask/toolchain': [
+        'load @term/base/list',
+        '  find list',
+        'task swift-flags',
+        '  like list, like text',
+        '  back make list',
+        'task stack-flags',
+        '  take script-name, like text',
+        '  like text',
+        '  back \'\'',
+      ].join('\n'),
+      '../bundle/bundling': [
+        'load @term/base/list',
+        '  find list',
+        'form bundle-note',
+        '  link kind, like text',
+        '  link text, like text',
+        'form bundle-ask',
+        '  link entries, like list, like text',
+        '  link bundle, like boolean, fall false',
+        '  link platform, like text, fall \'\'',
+        '  link format, like text, fall \'\'',
+        '  link outfile, like text, fall \'\'',
+        'form bundle-answer',
+        '  link ok, like boolean',
+        '  link notes, like list, like bundle-note',
+        'task bundle-options',
+        '  take entries, like list, like text',
+        '  like bundle-ask',
+        '  back',
+        '    make bundle-ask',
+        '      bind entries, entries',
+        'task build-bundle',
+        '  take asked, like bundle-ask',
+        '  like bundle-answer',
+        '  back',
+        '    make bundle-answer',
+        '      bind ok, true',
+        '      bind notes, make list',
+        'task notes-said',
+        '  take notes, like list, like bundle-note',
+        '  like text',
+        '  back \'\'',
+      ].join('\n'),
+    }
+    const buildingFile = path.join(REPO_ROOT, 'deck', 'cli', 'code', 'work', 'native', 'building.term')
+    const mod = await compileTermSource(
+      stage0,
+      buildingFile,
+      readFileSync(buildingFile, 'utf8'),
+      workspace,
+      { stubModules: buildingStubs },
+    )
 
     const baseUnit = 'struct BaseVal { x: i64 }\nfn get_base() -> i64 { BaseVal { x: 42 }.x }\n'
     const leafUnit = 'fn run() -> i64 { get_base() + 1 }\n'
@@ -589,7 +708,7 @@ test('building.term unlocks self-contained multi-crate workspace in emit-only mo
       delete process.env.TERM_RUST_SINGLE_CRATE
 
       const multiOut = path.join(workspace, 'multi-out')
-      const resMulti = mod.buildNativeTyped({
+      const resMulti = await mod.buildNativeTyped({
         source: '',
         target: 'rust',
         folder: multiOut,
@@ -616,7 +735,7 @@ test('building.term unlocks self-contained multi-crate workspace in emit-only mo
       // Escape hatch: TERM_RUST_SINGLE_CRATE=1 emits single crate without crates/
       process.env.TERM_RUST_SINGLE_CRATE = '1'
       const singleOut = path.join(workspace, 'single-out')
-      const resSingle = mod.buildNativeTyped({
+      const resSingle = await mod.buildNativeTyped({
         source: '',
         target: 'rust',
         folder: singleOut,
@@ -650,14 +769,66 @@ test('building.term unlocks self-contained multi-crate workspace in emit-only mo
 test('release-linux.term and release-windows.term parameterize Cargo jobs/codegen-units/opt-level, enable --timings, and copy multi-crate workspaces', async () => {
   await withTempDirectory('term-ec2-tuning-', async workspace => {
     const stage0 = await loadStage0()
-    const linuxMod = await compileTermFile(stage0, 'task/release-linux.term', workspace, [
-      '{from}',
-      '{into}',
-    ])
-    const winMod = await compileTermFile(stage0, 'task/release-windows.term', workspace, [
-      '{from}',
-      '{into}',
-    ])
+    const releasePackStub = [
+      'form packed-payload',
+      '  link digest, like text',
+      '  link bytes, like number',
+      'task pack-payload',
+      '  take stage, like text',
+      '  take out, like text',
+      '  like packed-payload',
+      '  back',
+      '    make packed-payload',
+      '      bind digest, \'\'',
+      '      bind bytes, 0',
+    ].join('\n')
+
+    const linuxProbe = [
+      'load ./release-linux',
+      '  find resolve-linux-cargo-tuning',
+      '  find build-script',
+      '  find prepare-crate-upload',
+      'task linux-script',
+      '  take bin-name, like text',
+      '  like text',
+      '  back build-script(bin-name, resolve-linux-cargo-tuning())',
+      'task linux-upload',
+      '  take from, like text',
+      '  take into, like text',
+      '  like void',
+      '  prepare-crate-upload(from, into)',
+    ].join('\n')
+
+    const winProbe = [
+      'load ./release-windows',
+      '  find resolve-windows-cargo-tuning',
+      '  find build-command',
+      '  find prepare-crate-upload',
+      'task win-command',
+      '  take remote, like text',
+      '  like text',
+      '  back build-command(remote, resolve-windows-cargo-tuning())',
+      'task win-upload',
+      '  take from, like text',
+      '  take into, like text',
+      '  like void',
+      '  prepare-crate-upload(from, into)',
+    ].join('\n')
+
+    const linuxMod = await compileTermSource(
+      stage0,
+      path.join(REPO_ROOT, 'task', '__probe-linux.term'),
+      linuxProbe,
+      workspace,
+      { checkTokens: ['{from}', '{into}'], stubModules: { './release-pack': releasePackStub } },
+    )
+    const winMod = await compileTermSource(
+      stage0,
+      path.join(REPO_ROOT, 'task', '__probe-windows.term'),
+      winProbe,
+      workspace,
+      { checkTokens: ['{from}', '{into}'], stubModules: { './release-pack': releasePackStub } },
+    )
 
     const savedEnv = {
       jobs: process.env.TERM_EC2_CARGO_JOBS,
@@ -673,14 +844,14 @@ test('release-linux.term and release-windows.term parameterize Cargo jobs/codege
       delete process.env.TERM_EC2_OPT_LEVEL
       delete process.env.TERM_EC2_CARGO_TIMINGS
 
-      const linuxAuto = linuxMod.buildScript('term', linuxMod.resolveLinuxCargoTuning())
+      const linuxAuto = linuxMod.linuxScript('term')
       assert.equal(linuxAuto.includes('CARGO_BUILD_JOBS=2'), false, 'Linux must not hardcode CARGO_BUILD_JOBS=2')
       assert.match(linuxAuto, /nproc/)
       assert.match(linuxAuto, /CARGO_BUILD_JOBS="\$cargo_jobs"/)
       assert.match(linuxAuto, /CARGO_PROFILE_RELEASE_CODEGEN_UNITS="\$cargo_cgu"/)
       assert.match(linuxAuto, /--timings/)
 
-      const winAuto = winMod.buildCommand('term-release', winMod.resolveWindowsCargoTuning())
+      const winAuto = winMod.winCommand('term-release')
       assert.equal(winAuto.includes('CARGO_BUILD_JOBS=4&&'), false, 'Windows must not hardcode CARGO_BUILD_JOBS=4')
       assert.match(winAuto, /CARGO_BUILD_JOBS=%NUMBER_OF_PROCESSORS%/)
       assert.match(winAuto, /CARGO_PROFILE_RELEASE_CODEGEN_UNITS=%NUMBER_OF_PROCESSORS%/)
@@ -692,13 +863,13 @@ test('release-linux.term and release-windows.term parameterize Cargo jobs/codege
       process.env.TERM_EC2_OPT_LEVEL = '3'
       process.env.TERM_EC2_CARGO_TIMINGS = '0'
 
-      const linuxCustom = linuxMod.buildScript('term', linuxMod.resolveLinuxCargoTuning())
+      const linuxCustom = linuxMod.linuxScript('term')
       assert.match(linuxCustom, /cargo_jobs="12"/)
       assert.match(linuxCustom, /cargo_cgu="16"/)
       assert.match(linuxCustom, /CARGO_PROFILE_RELEASE_OPT_LEVEL=3/)
       assert.equal(linuxCustom.includes('--timings'), false)
 
-      const winCustom = winMod.buildCommand('term-release', winMod.resolveWindowsCargoTuning())
+      const winCustom = winMod.winCommand('term-release')
       assert.match(winCustom, /set "CARGO_BUILD_JOBS=12"/)
       assert.match(winCustom, /set "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16"/)
       assert.match(winCustom, /set "CARGO_PROFILE_RELEASE_OPT_LEVEL=3"/)
@@ -720,8 +891,8 @@ test('release-linux.term and release-windows.term parameterize Cargo jobs/codege
 
       const linuxDst = path.join(workspace, 'ws-linux-dst')
       const winDst = path.join(workspace, 'ws-win-dst')
-      linuxMod.prepareCrateUpload(srcWs, linuxDst)
-      winMod.prepareCrateUpload(srcWs, winDst)
+      linuxMod.linuxUpload(srcWs, linuxDst)
+      winMod.winUpload(srcWs, winDst)
 
       for (const dst of [linuxDst, winDst]) {
         assert.equal(existsSync(path.join(dst, 'term_runtime', 'src', 'lib.rs')), true)

@@ -54,6 +54,26 @@ function sha256Prefixed(content: Buffer | string): string {
   return `sha256:${sha256Hex(content)}`
 }
 
+function resolveNativeBin(): string {
+  const localNative = path.join(REPO_ROOT, 'host', 'native', process.platform === 'win32' ? 'term.exe' : 'term')
+  if (existsSync(localNative)) {
+    return localNative
+  }
+  const siblingNative = path.resolve(
+    REPO_ROOT,
+    '..',
+    '..',
+    'term',
+    'host',
+    'native',
+    process.platform === 'win32' ? 'term.exe' : 'term',
+  )
+  if (existsSync(siblingNative)) {
+    return siblingNative
+  }
+  return ''
+}
+
 function resolveLineJs(): string {
   const localLine = path.join(REPO_ROOT, 'host', 'line.js')
   if (existsSync(localLine)) {
@@ -82,12 +102,15 @@ function withTempDirectory(prefix: string, callback: (directory: string) => void
 }
 
 function ensureBundledDriver(): { elapsedMs: number; stdout: string } {
+  const nativeBin = resolveNativeBin()
   const lineJs = resolveLineJs()
   const environment: NodeJS.ProcessEnv = {
     ...process.env,
     TERM_ROOT: REPO_ROOT,
   }
-  if (lineJs !== '' && !existsSync(path.join(REPO_ROOT, 'host', 'line.js'))) {
+  if (nativeBin !== '') {
+    environment.TERM_NATIVE_BIN = nativeBin
+  } else if (lineJs !== '' && !existsSync(path.join(REPO_ROOT, 'host', 'line.js'))) {
     environment.TERM_LINE_JS = lineJs
   }
   const started = performance.now()
