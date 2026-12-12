@@ -17,6 +17,11 @@ load @term/base/list
   find get
   find join
   find drop-first
+  find sort
+  find contains, name list-contains
+
+load @term/base/ordering
+  find from-texts
 
 load @term/base/hash
   find hash
@@ -28,10 +33,27 @@ load @term/base/hash
 load @term/base/text
   find split
   find to-lower-case
-
-load @term/base/text/string
+  find to-upper-case
   find starts-with
-  find replace
+  find ends-with
+  find index-of
+  find substring
+  find replace-all
+  find trim
+  find rune-count
+
+load @term/base/text/unicode
+  find to-runes
+  find from-runes
+
+load @term/base/url/percent
+  find percent-decode
+  find utf-8-decode
+
+load @term/base/bytes
+  find from-text
+  find to-text
+  find length, name bytes-length
 
 load @term/base/log/event
   find log-error
@@ -43,16 +65,15 @@ load ./logging
   find make-http-log-error
 
 # one repeated or extra response header pair (used for multi-value headers such as
-# multiple `Set-Cookie` lines)
+# multiple `Set-Cookie` lines and ordered `query-pairs`)
 form header-pair
   link name, like text
   link value, like text
 
-# `headers` by lower-case name and `query` the decoded query string, both filled by
-# the transport, and empty in a
-# request built without them. A request had neither until 2026-10-04, so a handler
-# could not read `Authorization` or
-# `?page=2` (guides: applications/web/routes)
+# `headers` by lower-case name, `query` the compatibility last-value map,
+# `query-pairs` the ordered multi-value query list preserving repeated keys
+# (`?tag=a&tag=b`), and `body-bytes` the raw wire bytes (preventing lossy UTF-8
+# decoding on binary/multipart payloads).
 form request
   link method, like text
   link path, like text
@@ -67,16 +88,317 @@ form request
       like text
       like text
     fall make hash
+  link query-pairs, like list, like header-pair
+    fall make list
+  link body-bytes, like bytes
+    fall from-text('')
+
+# Configurable wire and decoded body size limits enforced before buffering
+# incoming request bodies and while parsing multipart payloads.
+form body-limits
+  link maximum-wire-bytes, like number
+  link maximum-decoded-bytes, like number
+  link maximum-part-count, like number
+  link maximum-part-bytes, like number
+  link maximum-header-bytes, like number
+
+form body-limit-state
+  mark shared
+  link current, like body-limits
+
+# Default request body limits: 16 MiB wire body, 64 MiB decoded tree/code body,
+# 128 multipart parts, 16 MiB per part, and 16 KiB per part header block.
+task default-body-limits
+  like body-limits
+
+  back
+    make body-limits
+      bind maximum-wire-bytes, 16777216
+      bind maximum-decoded-bytes, 67108864
+      bind maximum-part-count, 128
+      bind maximum-part-bytes, 16777216
+      bind maximum-header-bytes, 16384
+
+host active-body-limits
+  make body-limit-state
+    bind current, default-body-limits()
+
+# Override active HTTP transport body size limits.
+task configure-body-limits
+  take limits, like body-limits
+  like void
+
+  save active-body-limits.current, limits
+
+# Read active HTTP transport body size limits.
+task current-body-limits
+  like body-limits
+
+  back active-body-limits.current
+
+# Restore default HTTP transport body size limits.
+task reset-body-limits
+  like void
+
+  save active-body-limits.current, default-body-limits()
+
+# Decode a single application/x-www-form-urlencoded component (`+` -> space,
+# then UTF-8 percent-decode; invalid `%` sequences stay literal per WHATWG URL).
+task decode-urlencoded-component
+  take source, like text
+  like text
+
+  save spaced
+    call replace-all
+      bind value, source
+      bind search, '+'
+      bind replacement, ' '
+  save decoded-bytes, percent-decode(to-runes(spaced))
+
+  back from-runes(utf-8-decode(decoded-bytes))
+
+# Parse an `application/x-www-form-urlencoded` or query string into ordered
+# decoded `header-pair` entries, preserving repeated keys and empty values.
+task parse-urlencoded-pairs
+  take source, like text
+  like list, like header-pair
+
+  save out, like list, like header-pair
+    make list
+
+  fork test
+    hook test, is-equal(source, '')
+    hold
+      back out
+
+  walk split(source, '&')
+    take site, name pair
+    fork test
+      hook test, is-equal(pair, '')
+      hold
+        turn next
+
+    save equals-at, index-of(pair, '=')
+
+    fork test
+      hook test, is-minimum(equals-at, 0)
+      hold
+        save raw-key
+          call substring
+            bind value, pair
+            bind start-index, 0
+            bind end-index, equals-at
+        save raw-value
+          call substring
+            bind value, pair
+            bind start-index, add(equals-at, 1)
+            bind end-index, rune-count(pair)
+        call push
+          bind list, out
+          bind item
+            make header-pair
+              bind name, decode-urlencoded-component(raw-key)
+              bind value, decode-urlencoded-component(raw-value)
+      miss
+        call push
+          bind list, out
+          bind item
+            make header-pair
+              bind name, decode-urlencoded-component(pair)
+              bind value, ''
+
+  back out
+
+# Parse a raw URL query string (stripping an optional leading `?`) into ordered
+# decoded `header-pair` entries.
+task parse-query-pairs
+  take raw-query, like text
+  like list, like header-pair
+
+  fork test
+    hook test, starts-with(raw-query, '?')
+    hold
+      back
+        parse-urlencoded-pairs
+          call substring
+            bind value, raw-query
+            bind start-index, 1
+            bind end-index, rune-count(raw-query)
+
+  back parse-urlencoded-pairs(raw-query)
+
+# Build a compatibility last-value-wins scalar hash from ordered decoded pairs.
+task pairs-to-hash
+  take pairs, like list, like header-pair
+  like hash
+    like text
+    like text
+
+  save out
+    like hash
+      like text
+      like text
+    make hash
+
+  walk pairs
+    take site, name pair
+    set(out, pair.name, pair.value)
+
+  back out
+
+# Return all values matching `name` from an ordered pair list in wire order.
+task pair-values
+  take pairs, like list, like header-pair
+  take name, like text
+  like list, like text
+
+  save out, like list, like text
+    make list
+
+  walk pairs
+    take site, name pair
+    fork test
+      hook test, is-equal(pair.name, read name)
+      hold
+        call push
+          bind list, out
+          bind item, pair.value
+
+  back out
+
+# Return all decoded query values matching `name` in wire order (falling back to
+# `req.query` for manually constructed requests without `query-pairs`).
+task query-values
+  take req, like request
+  take name, like text
+  like list, like text
+
+  fork test
+    hook test, is-above(length(req.query-pairs), 0)
+    hold
+      back pair-values(req.query-pairs, read name)
+
+  save out, like list, like text
+    make list
+
+  fork test
+    hook test, has(req.query, read name)
+    hold
+      call push
+        bind list, out
+        bind item, get-or-default(req.query, read(name), '')
+
+  back out
+
+# Return the first decoded query value matching `name`, or `none`.
+task query-one
+  take req, like request
+  take name, like text
+  like maybe, like text
+
+  save values, query-values(req, read name)
+
+  fork test
+    hook test, is-above(length(values), 0)
+    hold
+      back make some, bind value, get(values, 0)
+
+  back make none
+
+# Return the last decoded query value matching `name`, or `none`.
+task query-last
+  take req, like request
+  take name, like text
+  like maybe, like text
+
+  save values, query-values(req, read name)
+  save count, length(values)
+
+  fork test
+    hook test, is-above(count, 0)
+    hold
+      back make some, bind value, get(values, subtract(count, 1))
+
+  back make none
+
+# Whether a request `Content-Type` represents UTF-8 text (JSON, forms, plain text,
+# XML, GraphQL, or absent) rather than raw binary/multipart bytes.
+task is-text-content-type
+  take content-type, like text
+  like boolean
+
+  save parts, split(to-lower-case(content-type), ';')
+  save media, trim(get(parts, 0))
+
+  fork test
+    hook test, is-equal(media, '')
+    hold
+      back true
+  fork test
+    hook test, starts-with(media, 'text/')
+    hold
+      back true
+  fork test
+    hook test
+      or is-equal(media, 'application/json')
+        or is-equal(media, 'application/x-www-form-urlencoded')
+          or is-equal(media, 'application/xml')
+            or is-equal(media, 'application/javascript')
+              is-equal(media, 'application/graphql')
+    hold
+      back true
+  fork test
+    hook test, or(ends-with(media, '+json'), ends-with(media, '+xml'))
+    hold
+      back true
+
+  back false
+
+# Return the raw wire bytes of `req`, falling back to UTF-8 encoding `req.body`
+# when a request was constructed in memory with only text.
+task request-body-bytes
+  take req, like request
+  like bytes
+
+  fork test
+    hook test, is-above(bytes-length(req.body-bytes), 0)
+    hold
+      back req.body-bytes
+
+  back from-text(req.body)
+
+# Return the UTF-8 text view of `req`, lazily decoding `req.body-bytes` when the
+# transport skipped eager decoding on a binary request.
+task request-body-text
+  take req, like request
+  like text
+
+  fork test
+    hook test, is-unequal(req.body, '')
+    hold
+      back req.body
+  fork test
+    hook test, is-above(bytes-length(req.body-bytes), 0)
+    hold
+      back to-text(req.body-bytes)
+
+  back ''
 
 # Live chunked writer handed to a streaming response producer. Transports wire
-# `write`, `flush`, `close`, and `on-close` directly onto Node `ServerResponse`,
-# Cloudflare `ReadableStream`, or Rust `hyper` streaming bodies.
+# `write`, `write-async` (backpressure-aware), `flush`, `close`, and `on-close`
+# directly onto Node `ServerResponse`, Cloudflare `ReadableStream`, or Rust
+# `hyper` streaming bodies.
 form stream-writer
   mark shared
   link write
     like task
       take chunk, like text
       like void
+  link write-async
+    like task
+      mark async
+      take chunk, like text
+      like boolean
   link flush
     like task
       like void
@@ -104,13 +426,31 @@ form stream-producer
       like void
       halt exception
 
-# In-memory chunk collector for driving and verifying streaming responses and
-# client-disconnect cleanup deterministically across every backend.
+# Typed upstream fetch instruction replacing the legacy `status == 1` proxy
+# sentinel. Transports stream the upstream body, preserve upstream status and safe
+# end-to-end metadata headers (`Content-Type`, `ETag`, `Cache-Control`, etc.),
+# and map timeouts/outages cleanly to 504/502.
+form upstream-fetch
+  link url, like text
+  link method, like text
+    fall text 'GET'
+  link timeout-milliseconds, like number
+    fall 30000
+
+# In-memory chunk collector for driving and verifying streaming responses,
+# backpressure budgets, and client-disconnect cleanup deterministically across
+# every backend.
 form buffer-stream
   mark shared
   link chunks, like list, like text
   link flush-count, like number
   link closed, like boolean
+  link maximum-bytes, like number
+    fall 0
+  link buffered-bytes, like number
+    fall 0
+  link overflowed, like boolean
+    fall false
   link close-handlers
     like list
       like task
@@ -120,7 +460,9 @@ form buffer-stream
 # `headers` are written onto the wire as given, none when left out. `extra-headers`
 # holds additional header pairs appended after `headers`, preserving repeated
 # header names such as multiple `Set-Cookie` headers. `stream`, when `some`,
-# streams response chunks live instead of buffering `body`.
+# streams response chunks live instead of buffering `body`. `upstream`, when
+# `some`, proxies the response from an upstream URL while preserving status and
+# safe end-to-end headers.
 form response
   link status, like u16
   link body, like text
@@ -132,6 +474,8 @@ form response
   link extra-headers, like list, like header-pair
     fall make list
   link stream, like maybe, like stream-producer
+    fall make none
+  link upstream, like maybe, like upstream-fetch
     fall make none
 
 # a registered route: a method, a path pattern (`/users/:id`, `/files/**`), and its
@@ -230,7 +574,7 @@ task param-name-of
   take segment, like text
   like text
 
-  save bare, replace(replace(segment, ':', ''), '*', '')
+  save bare, replace-all(replace-all(segment, ':', ''), '*', '')
 
   fork test
     hook test, is-equal(bare, '')
@@ -391,11 +735,188 @@ task route-server
 
   back make server, bind root, root
 
+# Structured single-pass trie lookup outcome distinguishing a matched handler,
+# a matched path whose registered methods exclude the requested verb (`405`),
+# and an unmatched path (`404`).
+form route-lookup
+  case matched
+    link handler, like handler-data
+  case method-not-allowed
+    link allowed, like list, like text
+  case not-found
+
+# Record every HTTP method registered at `node` into `allowed` without duplicates.
+task record-allowed-methods
+  mark private
+  take node, like node
+  take allowed, like list, like text
+  like void
+
+  walk keys(node.handlers)
+    take site, name registered
+    fork test
+      hook test, not(list-contains(allowed, registered))
+      hold
+        call push
+          bind list, allowed
+          bind item, registered
+
+# Format a sorted, deduplicated `Allow` header value (including `HEAD` whenever
+# `GET` is allowed).
+task format-allow-header
+  take allowed, like list, like text
+  like text
+
+  save methods, like list, like text
+    make list
+
+  walk allowed
+    take site, name verb
+    fork test
+      hook test, not(list-contains(methods, verb))
+      hold
+        call push
+          bind list, methods
+          bind item, verb
+    fork test
+      hook test, and(is-equal(verb, 'GET'), not(list-contains(methods, 'HEAD')))
+      hold
+        call push
+          bind list, methods
+          bind item, 'HEAD'
+
+  back join(sort(methods, from-texts), ', ')
+
+# Single-pass trie lookup for `method` along `segments`, accumulating allowed
+# methods from any terminal nodes matching the path when `method` is absent.
+task lookup-node-exact
+  mark private
+  mark roam
+  take node, like node
+  take method, like text
+  take segments, like list, like text
+  take index, like number
+  take allowed, like list, like text
+  like maybe, like handler-data
+
+  fork test
+    hook test, is-minimum(index, segments.length)
+    hold
+      save direct, get(node.handlers, method)
+
+      sift direct
+        case some
+          link found
+          back make some, bind value, found
+        case none
+          record-allowed-methods(node, allowed)
+          back make none
+    miss
+      save segment, get(segments, index)
+      save next, add(index, 1)
+      save static-child, get(node.static, segment)
+
+      # 1. static child (most specific)
+      sift static-child
+        case some
+          link child
+          save via, lookup-node-exact(child, method, segments, read(next), allowed)
+
+          sift via
+            case some
+              link matched-handler
+              back make some, bind value, matched-handler
+            case none
+              code 0
+        case none
+          code 0
+      # 2. :param child
+      fork test
+        hook test, is-above(length(node.param), 0)
+        hold
+          save via, lookup-node-exact(get(node.param, 0), method, segments, read(next), allowed)
+
+          sift via
+            case some
+              link matched-handler
+              back make some, bind value, matched-handler
+            case none
+              code 0
+      # 3. catch-all (least specific)
+      fork test
+        hook test, is-above(length(node.wildcard), 0)
+        hold
+          host wild-node, like node
+            get(node.wildcard, 0)
+          save wild-found, get(wild-node.handlers, method)
+
+          sift wild-found
+            case some
+              link matched-handler
+              back make some, bind value, matched-handler
+            case none
+              record-allowed-methods(wild-node, allowed)
+
+      back make none
+
+# Look up `method` and `segments` in the trie in a single traversal, returning
+# `matched`, `method-not-allowed(allowed)`, or `not-found`. Resolves explicit
+# `HEAD` before falling back to `GET` only on method miss.
+task lookup-node
+  mark roam
+  take node, like node
+  take method, like text
+  take segments, like list, like text
+  take index, like number
+  like route-lookup
+
+  save allowed, like list, like text
+    make list
+  save direct, lookup-node-exact(node, method, segments, index, allowed)
+
+  sift direct
+    case some
+      link found
+      back make matched, bind handler, found
+    case none
+      fork test
+        hook test, and(is-equal(method, 'HEAD'), list-contains(allowed, 'GET'))
+        hold
+          save scratch, like list, like text
+            make list
+          save get-fallback, lookup-node-exact(node, 'GET', segments, index, scratch)
+
+          sift get-fallback
+            case some
+              link found
+              back make matched, bind handler, found
+            case none
+              code 0
+      fork test
+        hook test, is-above(length(allowed), 0)
+        hold
+          back make method-not-allowed, bind allowed, allowed
+
+      back make not-found
+
+# Look up `method` and `path` against `server` in a single trie lookup, returning
+# `matched`, `method-not-allowed(allowed)`, or `not-found`.
+task lookup-route
+  mark roam
+  take server, like server
+  take method, like text
+  take path, like text
+  like route-lookup
+
+  save segments, split(path, '/')
+  back lookup-node(server.root, to-upper-case(trim(method)), segments, 0)
+
 # look up a path in the trie: try the static child, then the `:param` child, then
 # the catch-all. Recursive, so it
 # backtracks (a failed static branch falls through to param / wildcard). Returns the
 # matched handler-data, if any.
 task find-node
+  mark roam
   take node, like node
   take method, like text
   take segments, like list, like text
@@ -403,50 +924,9 @@ task find-node
   take index, like number
   like maybe, like handler-data
 
-  fork test
-    hook test, is-minimum(index, segments.length)
-    hold
-      back get(node.handlers, method)
-    miss
-      save segment, get(segments, index)
-      save next, add(index, 1)
-      save static-child, get(node.static, segment)
-
-      # 1. static child (most specific): if it leads to a match, return it;
-      # otherwise fall through to param/wildcard
-      fork case, static-child
-        case some
-          save via, find-node(static-child.value, method, segments, read next)
-
-          fork case, via
-            case some
-              back via
-            case none
-              code 0
-        case none
-          code 0
-      # 2. :param child (narrowing works on a variable subject, so bind the maybe
-      # first)
-      fork test
-        hook test, is-above(length(node.param), 0)
-        hold
-          save via, find-node(get(node.param, 0), method, segments, read next)
-
-          fork case, via
-            case some
-              back via
-            case none
-              code 0
-      # 3. catch-all (least specific): consumes the remaining path
-      fork test
-        hook test, is-above(length(node.wildcard), 0)
-        hold
-          host wild-node, like node
-            get(node.wildcard, 0)
-          back get(wild-node.handlers, method)
-
-      # nothing matched at this node
-      back make none
+  save scratch, like list, like text
+    make list
+  back lookup-node-exact(node, method, segments, index, scratch)
 
 # fill the params hash from the matched handler's specs: a normal slot binds one
 # segment, a catch-all binds the joined
@@ -481,20 +961,25 @@ form dispatch-outcome
   link failure, like maybe, like log-error
 
 # Match `request` in the trie and run its handler without creating a request
-# logging scope. Used by async transports (`serve`) that manage their own async
-# request logging and context boundary.
+# logging scope. Resolves explicit `HEAD` before falling back to `GET` only on
+# method miss. When `report-method-not-allowed` is true, returns 405 with an
+# `Allow` header on method mismatch instead of 404.
 task dispatch-route-outcome
   mark private
+  mark roam
   take server, like server
   take request, like request
+  take report-method-not-allowed, like boolean
+    fall false
   like dispatch-outcome
 
   save segments, split(request.path, '/')
-  save found, find-node(server.root, request.method, segments, 0)
+  save lookup, lookup-node(server.root, to-upper-case(trim(request.method)), segments, 0)
 
-  fork case, found
-    case some
-      save params, bind-params(found.value.params, segments, make hash)
+  sift lookup
+    case matched
+      link handler
+      save params, bind-params(handler.params, segments, make hash)
       # a handler's raise has no caller above the transport to go to, so it is
       # answered here, as a 500. The answer
       # is held in a local and sent after the guard (a guard whose body and handler
@@ -508,7 +993,7 @@ task dispatch-route-outcome
 
       fork
         mark unsafe
-        save answered, found.value.handle(request, params)
+        save answered, handler.handle(request, params)
 
       halt take
         take problem
@@ -521,7 +1006,30 @@ task dispatch-route-outcome
         make dispatch-outcome
           bind answer, answered
           bind failure, failure
-    case none
+    case method-not-allowed
+      link allowed
+      fork test
+        hook test, report-method-not-allowed
+        hold
+          save headers, make hash
+          set(headers, 'Allow', format-allow-header(allowed))
+          back
+            make dispatch-outcome
+              bind answer
+                make response
+                  bind status, 405
+                  bind body, 'method not allowed'
+                  bind headers, headers
+              bind failure, no-log-error()
+
+      back
+        make dispatch-outcome
+          bind answer
+            make response
+              bind status, 404
+              bind body, 'not found'
+          bind failure, no-log-error()
+    case not-found
       back
         make dispatch-outcome
           bind answer
@@ -530,25 +1038,60 @@ task dispatch-route-outcome
               bind body, 'not found'
           bind failure, no-log-error()
 
-# Match and invoke a route handler without opening a request logging scope.
-task dispatch-route
+# Match and invoke a route handler without opening a request logging scope,
+# returning 405 + `Allow` on method mismatch and 404 when no path matches.
+task dispatch-route-strict
+  mark roam
   take server, like server
   take request, like request
   like response
 
-  save outcome, dispatch-route-outcome(server, request)
+  save outcome, dispatch-route-outcome(server, request, true)
+  back outcome.answer
+
+# Match and invoke a route handler without opening a request logging scope.
+# Transports use `dispatch-route` so 405 + `Allow` and explicit `HEAD` resolution
+# apply consistently across Node, Cloudflare Workers, and Rust.
+task dispatch-route
+  mark roam
+  take server, like server
+  take request, like request
+  like response
+
+  save outcome, dispatch-route-outcome(server, request, true)
   back outcome.answer
 
 # Find the matching handler and call it with the request + bound params inside
 # an automatic HTTP request context and standardized `@term/base/log` access
 # log; 404 when nothing matches. O(path-depth).
 task handle-request
+  mark roam
   take server, like server
   take request, like request
   like response
 
   save request-scope, begin-http-request-scope(request.headers)
-  save outcome, dispatch-route-outcome(server, request)
+  save outcome, dispatch-route-outcome(server, request, false)
+
+  end-http-request-scope request-scope
+    request.method
+    request.path
+    outcome.answer.status
+    request.headers
+    outcome.failure
+
+  back outcome.answer
+
+# Like `handle-request`, returning 405 with an `Allow` header when the path
+# matches another method.
+task handle-request-strict
+  mark roam
+  take server, like server
+  take request, like request
+  like response
+
+  save request-scope, begin-http-request-scope(request.headers)
+  save outcome, dispatch-route-outcome(server, request, true)
 
   end-http-request-scope request-scope
     request.method
