@@ -98,3 +98,21 @@ export function reachFrom(known: Map<string, Record>, roots: string[]): string[]
   for (const name of roots) reach(name)
   return reached
 }
+
+// canonical root forms covered by node-json and node-normalize
+export const normalizeRoots = ['expression', 'statement', 'view-node', 'type', 'twin'] as const
+
+// ordered TypeScript property names for each declared record and variant
+export function recordFieldOrder(known: Map<string, Record>, name: string): Map<string, string[]> {
+  const record = known.get(name)
+  if (!record) throw new Error(`no form ${name}`)
+  const order = new Map<string, string[]>()
+  if (record.variants.length === 0) {
+    order.set(record.name, record.fields.map(field => camel(field.name)))
+  } else {
+    for (const variant of record.variants) {
+      order.set(variant.name, [record.tag, ...variant.fields.map(field => camel(field.name))])
+    }
+  }
+  return order
+}

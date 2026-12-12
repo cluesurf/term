@@ -1,0 +1,680 @@
+# In-memory AST normalizer and fast structural cloner replacing `JSON.parse(JSON.stringify(...))`
+# and `structuredClone(...)` on the normal compilation path.
+#
+# Preserves exact `entry-stored-form` parity:
+# - omits own properties whose value is `undefined` (matching disk-deserialized JSON)
+# - breaks shared object and array identity by allocating fresh containers
+# - keeps `BigInt` values directly in memory with zero string encoding or reviver work
+# - normalizes non-finite numbers (`NaN`, `Infinity`, `-Infinity`) to `null` and `-0` to `0`
+# - supports `TERM_VERIFY_IMMUTABLE=1` deep-freeze verification on cached AST units
+
+load @term/base/list
+  find list
+
+load ./node
+  find expression
+  find statement
+  find twin
+  find type
+
+load ./unit-mill
+  find unit-milled
+
+# ---- core host normalizers and cloners ----
+
+# Normalize an AST value in memory with exact JSON-round-trip semantics while
+# keeping native BigInt values intact (zero JSON string serialization/parsing).
+bind normalize-json-host-value
+  take value, like dynamic
+  like dynamic
+  case node
+    role typescript
+      ((rootValue: any) => {
+        const normalize = (current: any): any => {
+          if (current === null) {
+            return null
+          }
+          const kind = typeof current
+          if (kind === 'string' || kind === 'boolean' || kind === 'bigint') {
+            return current
+          }
+          if (kind === 'number') {
+            if (!Number.isFinite(current)) {
+              return null
+            }
+            return Object.is(current, -0) ? 0 : current
+          }
+          if (kind !== 'object') {
+            return undefined
+          }
+          if (Array.isArray(current)) {
+            const length = current.length
+            const copy = new Array(length)
+            for (let index = 0; index < length; index += 1) {
+              const element = normalize(current[index])
+              copy[index] = element === undefined ? null : element
+            }
+            return copy
+          }
+          const copy: Record<string, any> = {}
+          const keys = Object.keys(current)
+          for (let index = 0; index < keys.length; index += 1) {
+            const key = keys[index]
+            const member = current[key]
+            if (member === undefined) {
+              continue
+            }
+            const memberKind = typeof member
+            if (memberKind === 'function' || memberKind === 'symbol') {
+              continue
+            }
+            const normalized = normalize(member)
+            if (normalized === undefined) {
+              continue
+            }
+            if (key === '__proto__') {
+              Object.defineProperty(copy, key, {
+                value: normalized,
+                enumerable: true,
+                writable: true,
+                configurable: true,
+              })
+            } else {
+              copy[key] = normalized
+            }
+          }
+          return copy
+        }
+        return normalize(rootValue)
+      })({value})
+  case browser
+    role typescript
+      ((rootValue: any) => {
+        const normalize = (current: any): any => {
+          if (current === null) {
+            return null
+          }
+          const kind = typeof current
+          if (kind === 'string' || kind === 'boolean' || kind === 'bigint') {
+            return current
+          }
+          if (kind === 'number') {
+            if (!Number.isFinite(current)) {
+              return null
+            }
+            return Object.is(current, -0) ? 0 : current
+          }
+          if (kind !== 'object') {
+            return undefined
+          }
+          if (Array.isArray(current)) {
+            const length = current.length
+            const copy = new Array(length)
+            for (let index = 0; index < length; index += 1) {
+              const element = normalize(current[index])
+              copy[index] = element === undefined ? null : element
+            }
+            return copy
+          }
+          const copy: Record<string, any> = {}
+          const keys = Object.keys(current)
+          for (let index = 0; index < keys.length; index += 1) {
+            const key = keys[index]
+            const member = current[key]
+            if (member === undefined) {
+              continue
+            }
+            const memberKind = typeof member
+            if (memberKind === 'function' || memberKind === 'symbol') {
+              continue
+            }
+            const normalized = normalize(member)
+            if (normalized === undefined) {
+              continue
+            }
+            if (key === '__proto__') {
+              Object.defineProperty(copy, key, {
+                value: normalized,
+                enumerable: true,
+                writable: true,
+                configurable: true,
+              })
+            } else {
+              copy[key] = normalized
+            }
+          }
+          return copy
+        }
+        return normalize(rootValue)
+      })({value})
+  case rust
+    role rust
+      ({value})
+  case swift
+    role swift
+      ({value})
+  case kotlin
+    role kotlin
+      ({value})
+
+# Fast structural AST deep clone replacing `structuredClone` on plain AST trees,
+# arrays, maps, sets, and BigInts. Produces fresh mutable copies even when the
+# input was frozen under `TERM_VERIFY_IMMUTABLE=1`.
+bind clone-ast-host-value
+  take value, like dynamic
+  like dynamic
+  case node
+    role typescript
+      ((rootValue: any) => {
+        const cloneNode = (current: any): any => {
+          if (current === null || typeof current !== 'object') {
+            return current
+          }
+          if (Array.isArray(current)) {
+            const length = current.length
+            const copy = new Array(length)
+            for (let index = 0; index < length; index += 1) {
+              copy[index] = cloneNode(current[index])
+            }
+            return copy
+          }
+          const prototype = Object.getPrototypeOf(current)
+          if (prototype === Object.prototype || prototype === null) {
+            const copy: Record<string, any> = {}
+            const keys = Object.keys(current)
+            for (let index = 0; index < keys.length; index += 1) {
+              const key = keys[index]
+              const cloned = cloneNode(current[key])
+              if (key === '__proto__') {
+                Object.defineProperty(copy, key, {
+                  value: cloned,
+                  enumerable: true,
+                  writable: true,
+                  configurable: true,
+                })
+              } else {
+                copy[key] = cloned
+              }
+            }
+            return copy
+          }
+          if (prototype === Map.prototype) {
+            const copy = new Map()
+            for (const [entryKey, entryValue] of current) {
+              copy.set(cloneNode(entryKey), cloneNode(entryValue))
+            }
+            return copy
+          }
+          if (prototype === Set.prototype) {
+            const copy = new Set()
+            for (const member of current) {
+              copy.add(cloneNode(member))
+            }
+            return copy
+          }
+          return structuredClone(current)
+        }
+        return cloneNode(rootValue)
+      })({value})
+  case browser
+    role typescript
+      ((rootValue: any) => {
+        const cloneNode = (current: any): any => {
+          if (current === null || typeof current !== 'object') {
+            return current
+          }
+          if (Array.isArray(current)) {
+            const length = current.length
+            const copy = new Array(length)
+            for (let index = 0; index < length; index += 1) {
+              copy[index] = cloneNode(current[index])
+            }
+            return copy
+          }
+          const prototype = Object.getPrototypeOf(current)
+          if (prototype === Object.prototype || prototype === null) {
+            const copy: Record<string, any> = {}
+            const keys = Object.keys(current)
+            for (let index = 0; index < keys.length; index += 1) {
+              const key = keys[index]
+              const cloned = cloneNode(current[key])
+              if (key === '__proto__') {
+                Object.defineProperty(copy, key, {
+                  value: cloned,
+                  enumerable: true,
+                  writable: true,
+                  configurable: true,
+                })
+              } else {
+                copy[key] = cloned
+              }
+            }
+            return copy
+          }
+          if (prototype === Map.prototype) {
+            const copy = new Map()
+            for (const [entryKey, entryValue] of current) {
+              copy.set(cloneNode(entryKey), cloneNode(entryValue))
+            }
+            return copy
+          }
+          if (prototype === Set.prototype) {
+            const copy = new Set()
+            for (const member of current) {
+              copy.add(cloneNode(member))
+            }
+            return copy
+          }
+          return structuredClone(current)
+        }
+        return cloneNode(rootValue)
+      })({value})
+  case rust
+    role rust
+      ({value})
+  case swift
+    role swift
+      ({value})
+  case kotlin
+    role kotlin
+      ({value})
+
+task normalize-dynamic-value
+  take input, like dynamic
+
+  like dynamic
+
+  mark private
+
+  back normalize-json-host-value(input)
+
+task clone-dynamic-value
+  take input, like dynamic
+
+  like dynamic
+
+  mark private
+
+  back clone-ast-host-value(input)
+
+# Clone a cached `unit-milled` value without `structuredClone`. Failed units
+# (`ok == false`) are returned uncloned.
+bind clone-unit-milled-host
+  take unit, like dynamic
+  take cloner
+    like task
+      take input, like dynamic
+      like dynamic
+  like dynamic
+  case node
+    role typescript
+      ((unitValue: any) => {
+        if (!unitValue || !unitValue.ok) {
+          return unitValue
+        }
+        const copied: Record<string, any> = {
+          ok: true,
+          program: ({cloner})(unitValue.program),
+        }
+        if (unitValue.twins) {
+          copied.twins = ({cloner})(unitValue.twins)
+        }
+        return copied
+      })({unit})
+  case browser
+    role typescript
+      ((unitValue: any) => {
+        if (!unitValue || !unitValue.ok) {
+          return unitValue
+        }
+        const copied: Record<string, any> = {
+          ok: true,
+          program: ({cloner})(unitValue.program),
+        }
+        if (unitValue.twins) {
+          copied.twins = ({cloner})(unitValue.twins)
+        }
+        return copied
+      })({unit})
+  case rust
+    role rust
+      (if let Some(unit_value) = ({unit}).downcast_ref::<UnitMilled>() {
+        if unit_value.ok {
+          std::rc::Rc::new(UnitMilled {
+            ok: true,
+            program: std::rc::Rc::new(std::cell::RefCell::new(unit_value.program.borrow().clone())),
+            twins: std::rc::Rc::new(std::cell::RefCell::new(unit_value.twins.borrow().clone())),
+            diagnostics: unit_value.diagnostics.clone(),
+          }) as std::rc::Rc<dyn std::any::Any>
+        } else {
+          ({unit}).clone()
+        }
+      } else {
+        ({unit}).clone()
+      })
+  case swift
+    role swift
+      ({unit})
+  case kotlin
+    role kotlin
+      ({unit})
+
+task clone-unit-milled-value
+  take unit, like dynamic
+
+  like dynamic
+
+  back clone-unit-milled-host(unit, clone-dynamic-value)
+
+# ---- TERM_VERIFY_IMMUTABLE=1 dev freeze gate ----
+
+# Whether `TERM_VERIFY_IMMUTABLE=1` is active on the current process.
+bind verify-immutable-enabled
+  like boolean
+  case node
+    role typescript
+      (typeof process !== 'undefined' && Boolean(process.env && process.env.TERM_VERIFY_IMMUTABLE === '1'))
+  case browser
+    role typescript
+      false
+  case rust
+    role rust
+      false
+  case swift
+    role swift
+      false
+  case kotlin
+    role kotlin
+      false
+
+# Recursively freeze objects and arrays in place so any downstream mutation
+# throws immediately with a stack trace.
+bind freeze-immutable-value
+  take value, like dynamic
+  like dynamic
+  case node
+    role typescript
+      ((rootValue: any) => {
+        const freezeNode = (current: any): any => {
+          if (current === null || typeof current !== 'object') {
+            return current
+          }
+          if (Object.isFrozen(current)) {
+            return current
+          }
+          Object.freeze(current)
+          if (Array.isArray(current)) {
+            for (let index = 0; index < current.length; index += 1) {
+              freezeNode(current[index])
+            }
+            return current
+          }
+          const keys = Object.keys(current)
+          for (let index = 0; index < keys.length; index += 1) {
+            freezeNode(current[keys[index]])
+          }
+          return current
+        }
+        return freezeNode(rootValue)
+      })({value})
+  case browser
+    role typescript
+      ((rootValue: any) => {
+        const freezeNode = (current: any): any => {
+          if (current === null || typeof current !== 'object') {
+            return current
+          }
+          if (Object.isFrozen(current)) {
+            return current
+          }
+          Object.freeze(current)
+          if (Array.isArray(current)) {
+            for (let index = 0; index < current.length; index += 1) {
+              freezeNode(current[index])
+            }
+            return current
+          }
+          const keys = Object.keys(current)
+          for (let index = 0; index < keys.length; index += 1) {
+            freezeNode(current[keys[index]])
+          }
+          return current
+        }
+        return freezeNode(rootValue)
+      })({value})
+  case rust
+    role rust
+      ({value})
+  case swift
+    role swift
+      ({value})
+  case kotlin
+    role kotlin
+      ({value})
+
+# Deep-freeze `value` only when `TERM_VERIFY_IMMUTABLE=1` is enabled.
+task freeze-if-verify-immutable
+  take value, like dynamic
+
+  like dynamic
+
+  fork test, verify-immutable-enabled()
+    hold
+      back freeze-immutable-value(value)
+  back value
+
+# ---- zero-boxing typed dispatch helpers ----
+
+bind apply-unit-milled
+  take value, like unit-milled
+  take transform
+    like task
+      take input, like dynamic
+      like dynamic
+  like unit-milled
+  case node
+    role typescript
+      (({transform})({value}))
+  case browser
+    role typescript
+      (({transform})({value}))
+  case rust
+    role rust
+      ({value})
+  case swift
+    role swift
+      ({value})
+  case kotlin
+    role kotlin
+      ({value})
+
+bind apply-statement-list
+  take value, like list, like statement
+  take transform
+    like task
+      take input, like dynamic
+      like dynamic
+  like list, like statement
+  case node
+    role typescript
+      (({transform})({value}))
+  case browser
+    role typescript
+      (({transform})({value}))
+  case rust
+    role rust
+      ({value})
+  case swift
+    role swift
+      ({value})
+  case kotlin
+    role kotlin
+      ({value})
+
+bind apply-statement
+  take value, like statement
+  take transform
+    like task
+      take input, like dynamic
+      like dynamic
+  like statement
+  case node
+    role typescript
+      (({transform})({value}))
+  case browser
+    role typescript
+      (({transform})({value}))
+  case rust
+    role rust
+      ({value})
+  case swift
+    role swift
+      ({value})
+  case kotlin
+    role kotlin
+      ({value})
+
+bind apply-expression
+  take value, like expression
+  take transform
+    like task
+      take input, like dynamic
+      like dynamic
+  like expression
+  case node
+    role typescript
+      (({transform})({value}))
+  case browser
+    role typescript
+      (({transform})({value}))
+  case rust
+    role rust
+      ({value})
+  case swift
+    role swift
+      ({value})
+  case kotlin
+    role kotlin
+      ({value})
+
+bind apply-type
+  take value, like type
+  take transform
+    like task
+      take input, like dynamic
+      like dynamic
+  like type
+  case node
+    role typescript
+      (({transform})({value}))
+  case browser
+    role typescript
+      (({transform})({value}))
+  case rust
+    role rust
+      ({value})
+  case swift
+    role swift
+      ({value})
+  case kotlin
+    role kotlin
+      ({value})
+
+bind apply-twin
+  take value, like twin
+  take transform
+    like task
+      take input, like dynamic
+      like dynamic
+  like twin
+  case node
+    role typescript
+      (({transform})({value}))
+  case browser
+    role typescript
+      (({transform})({value}))
+  case rust
+    role rust
+      ({value})
+  case swift
+    role swift
+      ({value})
+  case kotlin
+    role kotlin
+      ({value})
+
+bind apply-twin-list
+  take value, like list, like twin
+  take transform
+    like task
+      take input, like dynamic
+      like dynamic
+  like list, like twin
+  case node
+    role typescript
+      (({transform})({value}))
+  case browser
+    role typescript
+      (({transform})({value}))
+  case rust
+    role rust
+      ({value})
+  case swift
+    role swift
+      ({value})
+  case kotlin
+    role kotlin
+      ({value})
+
+# ---- typed public entry points ----
+
+# Normalize a `unit-milled` in memory without JSON serialization round trips.
+task normalize-unit-milled
+  take value, like unit-milled
+
+  like unit-milled
+
+  back apply-unit-milled(value, normalize-dynamic-value)
+
+# Deep-clone a compiled program AST in memory without `structuredClone`.
+task normalize-program
+  take value, like list, like statement
+
+  like list, like statement
+
+  back apply-statement-list(value, clone-dynamic-value)
+
+task normalize-statement
+  take value, like statement
+
+  like statement
+
+  back apply-statement(value, normalize-dynamic-value)
+
+task normalize-expression
+  take value, like expression
+
+  like expression
+
+  back apply-expression(value, normalize-dynamic-value)
+
+task normalize-type
+  take value, like type
+
+  like type
+
+  back apply-type(value, normalize-dynamic-value)
+
+task normalize-twin
+  take value, like twin
+
+  like twin
+
+  back apply-twin(value, normalize-dynamic-value)
+
+task normalize-twins
+  take value, like list, like twin
+
+  like list, like twin
+
+  back apply-twin-list(value, clone-dynamic-value)
