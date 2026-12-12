@@ -1,0 +1,1317 @@
+# Canonical semantic type relations shared across unification, traits,
+# instance search, and overload selection.
+# Provides a single source of truth for:
+# - the 5-way `type-comparison` algebraic outcome (never failing open on limits)
+# - cycle-safe `normalize-type` preserving width, value-args, effects, and alias
+# - `effects-compatible` across sub-effecting, trait signatures, and invariance
+# - canonical value-index normalization and sound `compare-value-index`
+# - lossless `canonical-type-key` encoding width, bytes, value-args, and effects
+load @term/base/list
+  find list
+  find get
+  find sort
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/ordering
+  find from-texts
+
+load @term/base/text
+  find starts-with
+
+load ../compile/node
+  find binary-op
+  find expression
+  find field-value
+  find type
+  find is-error-type
+  find width-number-type
+
+load ./type-transform
+  find rebuild-named
+  find rebuild-named-with-values
+  find rebuild-function
+  find rebuild-number
+
+# 5-way algebraic verdict for type and index comparisons; resource exhaustion
+# always yields `blocked` rather than silent acceptance
+form type-comparison
+  case equal
+  case unequal
+    link reason, like text
+  case pending
+    link obligations, like list, like text
+  case blocked
+    link reason, like text
+  case invalid
+    link cause, like text
+
+# Effect comparison mode shared across unifier, traits, and mutable containers
+form effect-mode
+  case sub-effect
+  case sub-effect-defer-async
+  case trait-signature
+  case invariant
+
+task comparison-equal
+  like type-comparison
+
+  back make type-comparison.equal
+
+task comparison-unequal
+  take reason, like text
+
+  like type-comparison
+
+  back make type-comparison.unequal, bind reason, reason
+
+task comparison-pending
+  take obligations, like list, like text
+
+  like type-comparison
+
+  back make type-comparison.pending, bind obligations, obligations
+
+task comparison-blocked
+  take reason, like text
+
+  like type-comparison
+
+  back make type-comparison.blocked, bind reason, reason
+
+task comparison-invalid
+  take cause, like text
+
+  like type-comparison
+
+  back make type-comparison.invalid, bind cause, cause
+
+task comparison-is-equal
+  take verdict, like type-comparison
+
+  like boolean
+
+  sift verdict
+    case equal
+      back true
+    miss back false
+
+task comparison-is-blocked
+  take verdict, like type-comparison
+
+  like boolean
+
+  sift verdict
+    case blocked
+      back true
+    miss back false
+
+task comparison-is-pending
+  take verdict, like type-comparison
+
+  like boolean
+
+  sift verdict
+    case pending
+      back true
+    miss back false
+
+task comparison-reason
+  take verdict, like type-comparison
+
+  like text
+
+  sift verdict
+    case equal
+      back ''
+    case unequal
+      link reason
+      back reason
+    case pending
+      link obligations
+      back obligations.join('; ')
+    case blocked
+      link reason
+      back reason
+    case invalid
+      link cause
+      back cause
+
+# ---- error, gradual, and numeric width predicates ----
+# Recognizes poisoned error types both under `unknown { poisoned: true }` and
+# under a dedicated `case error` variant
+task is-poisoned-error
+  take given, like type
+
+  like boolean
+
+  back or(is-error-type(given), is-equal(given.kind, 'error'))
+
+# Gradual types (`unknown` and `dynamic`), strictly excluding poisoned errors
+task is-gradual-type
+  take given, like type
+
+  like boolean
+
+  fork test, is-poisoned-error(given)
+    hold
+      back false
+  back or(is-equal(given.kind, 'unknown'), is-equal(given.kind, 'dynamic'))
+
+task number-width-of
+  take given, like type
+
+  like text
+
+  sift given
+    case number
+      link width
+      back width
+    miss back ''
+
+task is-width-word
+  take word, like text
+
+  like boolean
+
+  fork test
+    or is-equal(word, 'u8')
+      or(is-equal(word, 'u16'), or(is-equal(word, 'u32'), is-equal(word, 'u64')))
+    hold
+      back true
+  fork test
+    or is-equal(word, 'i8')
+      or(is-equal(word, 'i16'), or(is-equal(word, 'i32'), is-equal(word, 'i64')))
+    hold
+      back true
+  back false
+
+task is-primitive-width-clash
+  take left, like type
+  take right, like type
+
+  like boolean
+
+  fork test, and(is-equal(left.kind, 'number'), is-equal(right.kind, 'number'))
+    hold
+      back is-unequal(number-width-of(left), number-width-of(right))
+  back false
+
+# ---- cycle-safe normalization preserving width, value-args, effects, alias ----
+task normalize-type-seen
+  take given, like type
+  take aliases
+    like hash
+      like text
+      like type
+  take seen
+    like hash
+      like text
+      like boolean
+
+  like type
+
+  mark private
+  mark roam
+
+  sift given
+    case number
+      back rebuild-number(given)
+    case named
+      link name, name type-name
+      link args, name type-arguments
+      link value-args, name type-values
+      fork test
+        and
+          is-equal(type-arguments.length, 0)
+          and
+            is-equal(type-values.length, 0)
+            and(aliases.has(type-name), not(seen.has(type-name)))
+        hold
+          save seen.{type-name}, true
+          save unfolded, normalize-type-seen(aliases.get(type-name), aliases, seen)
+          seen.remove(type-name)
+          back unfolded
+      fork test, and(is-equal(type-arguments.length, 0), is-equal(type-values.length, 0))
+        hold
+          fork test
+            or is-equal(type-name, 'number')
+              or(is-equal(type-name, 'integer'), is-equal(type-name, 'size'))
+            hold
+              back make type.number
+          fork test, is-width-word(type-name)
+            hold
+              back width-number-type(type-name)
+          fork test
+            or is-equal(type-name, 'float')
+              or(is-equal(type-name, 'f32'), is-equal(type-name, 'f64'))
+            hold
+              back make type.float
+          fork test, or(is-equal(type-name, 'text'), is-equal(type-name, 'string'))
+            hold
+              back make type.string
+          fork test, is-equal(type-name, 'boolean')
+            hold
+              back make type.boolean
+          fork test, or(is-equal(type-name, 'unit'), is-equal(type-name, 'void'))
+            hold
+              back make type.unit
+          fork test, is-equal(type-name, 'bytes')
+            hold
+              back make type.bytes
+          back given
+      fork test
+        and is-equal(type-name, 'list')
+          and(is-equal(type-arguments.length, 1), is-equal(type-values.length, 0))
+        hold
+          back
+            make type.array
+              bind element, normalize-type-seen(get(type-arguments, 0), aliases, seen)
+      fork test
+        and is-equal(type-name, 'hash')
+          and(is-equal(type-arguments.length, 2), is-equal(type-values.length, 0))
+        hold
+          back
+            make type.map
+              bind key, normalize-type-seen(get(type-arguments, 0), aliases, seen)
+              bind value, normalize-type-seen(get(type-arguments, 1), aliases, seen)
+      save normalized-arguments, make list
+      walk type-arguments
+        take argument
+        push(normalized-arguments, normalize-type-seen(argument, aliases, seen))
+      back rebuild-named(given, type-name, normalized-arguments)
+    case array
+      link element, name element-type
+      back make type.array, bind element, normalize-type-seen(element-type, aliases, seen)
+    case map
+      link key, name key-type
+      link value, name value-type
+      back
+        make type.map
+          bind key, normalize-type-seen(key-type, aliases, seen)
+          bind value, normalize-type-seen(value-type, aliases, seen)
+    case function
+      link params, name function-parameters
+      link result, name function-result
+      save normalized-parameters, make list
+      walk function-parameters
+        take parameter
+        push(normalized-parameters, normalize-type-seen(parameter, aliases, seen))
+      save normalized-result, normalize-type-seen(function-result, aliases, seen)
+      back rebuild-function(given, normalized-parameters, normalized-result)
+    miss back given
+
+task normalize-type
+  take given, like type
+  take aliases
+    like hash
+      like text
+      like type
+
+  like type
+
+  save seen, make hash
+  back normalize-type-seen(given, aliases, seen)
+
+task normalize-type-no-aliases
+  take given, like type
+
+  like type
+
+  save empty-aliases, make hash
+  back normalize-type(given, empty-aliases)
+
+# ---- canonical function effect compatibility ----
+task has-effect-entry
+  take entries, like list, like text
+  take target, like text
+
+  like boolean
+
+  walk entries
+    take entry
+    fork test, is-equal(entry, target)
+      hold
+        back true
+  back false
+
+task allows-raise-effect
+  take entries, like list, like text
+
+  like boolean
+
+  walk entries
+    take entry
+    fork test, or(is-equal(entry, 'throw'), starts-with(entry, 'halt '))
+      hold
+        back true
+  back false
+
+task has-slot-halt-effect
+  take entries, like list, like text
+
+  like boolean
+
+  walk entries
+    take entry
+    fork test, starts-with(entry, 'halt ')
+      hold
+        back true
+  back false
+
+# Deduplicated, canonically sorted effect list for exact comparison and type keys
+task sorted-canonical-effects
+  take entries, like list, like text
+
+  like list, like text
+
+  save unique, make list
+  walk entries
+    take entry
+    fork test, not(has-effect-entry(unique, entry))
+      hold
+        push(unique, entry)
+  back sort(unique, from-texts)
+
+# Check whether an explicit `halt <form>` in `actual` is permitted by `wanted`
+# under strict trait-signature effect validation
+task halt-effect-permitted
+  take halt-entry, like text
+  take wanted-effects, like list, like text
+
+  like boolean
+
+  mark private
+
+  fork test, has-effect-entry(wanted-effects, halt-entry)
+    hold
+      back true
+  fork test, has-effect-entry(wanted-effects, 'halt kink')
+    hold
+      back true
+  # bare `throw` (without narrower explicit `halt <form>` clauses) allows any raise
+  fork test
+    and
+      has-effect-entry(wanted-effects, 'throw')
+      not(has-slot-halt-effect(wanted-effects))
+    hold
+      back true
+  back false
+
+task effects-compatible
+  take actual-effects, like list, like text
+  take wanted-effects, like list, like text
+  take mode, like effect-mode
+
+  like type-comparison
+
+  sift mode
+    case invariant
+      save left-sorted, sorted-canonical-effects(actual-effects)
+      save right-sorted, sorted-canonical-effects(wanted-effects)
+      fork test, is-unequal(left-sorted.length, right-sorted.length)
+        hold
+          back comparison-unequal('mutable container requires identical function effects')
+      save position-index, 0
+      walk test
+        hook test, is-below(position-index, left-sorted.length)
+        hook hold
+          fork test
+            is-unequal(get(left-sorted, position-index), get(right-sorted, position-index))
+            hold
+              back comparison-unequal('mutable container requires identical function effects')
+          save position-index, add(position-index, 1)
+      back comparison-equal()
+    case trait-signature
+      fork test, is-equal(actual-effects.length, 0)
+        hold
+          back comparison-equal()
+      save actual-async, has-effect-entry(actual-effects, 'async')
+      save wanted-async, has-effect-entry(wanted-effects, 'async')
+      fork test, and(actual-async, not(wanted-async))
+        hold
+          back comparison-unequal('async function cannot satisfy synchronous trait signature')
+      save actual-has-halts, has-slot-halt-effect(actual-effects)
+      save actual-bare-throw, and(has-effect-entry(actual-effects, 'throw'), not(actual-has-halts))
+      fork test, and(actual-bare-throw, not(allows-raise-effect(wanted-effects)))
+        hold
+          back comparison-unequal('raising function cannot satisfy non-raising trait signature')
+      walk actual-effects
+        take effect-name
+        fork test, starts-with(effect-name, 'halt ')
+          hold
+            fork test, not(halt-effect-permitted(effect-name, wanted-effects))
+              hold
+                back comparison-unequal('function raises "{effect-name}", which is not permitted by trait signature')
+        save other-effect
+          and
+            is-unequal(effect-name, 'async')
+            and
+              is-unequal(effect-name, 'throw')
+              not(starts-with(effect-name, 'halt '))
+        fork test, and(other-effect, not(has-effect-entry(wanted-effects, effect-name)))
+          hold
+            back comparison-unequal('function effect "{effect-name}" is not permitted by trait signature')
+      back comparison-equal()
+    case sub-effect
+      back effects-sub-check(actual-effects, wanted-effects, false)
+    case sub-effect-defer-async
+      back effects-sub-check(actual-effects, wanted-effects, true)
+
+task effects-sub-check
+  take actual-effects, like list, like text
+  take wanted-effects, like list, like text
+  take defer-top-async, like boolean
+
+  like type-comparison
+
+  mark private
+
+  fork test, is-equal(actual-effects.length, 0)
+    hold
+      back comparison-equal()
+  save actual-async, has-effect-entry(actual-effects, 'async')
+  save wanted-async, has-effect-entry(wanted-effects, 'async')
+  fork test, and(actual-async, not(wanted-async))
+    hold
+      fork test, not(defer-top-async)
+        hold
+          back comparison-unequal('async function cannot stand where synchronous function is expected')
+  save actual-throw
+    and
+      has-effect-entry(actual-effects, 'throw')
+      not(has-slot-halt-effect(actual-effects))
+  fork test, and(actual-throw, not(allows-raise-effect(wanted-effects)))
+    hold
+      back comparison-unequal('raising function cannot stand where pure function is expected')
+  walk actual-effects
+    take effect-name
+    save checked-effect
+      and
+        is-unequal(effect-name, 'async')
+        and
+          is-unequal(effect-name, 'throw')
+          not(starts-with(effect-name, 'halt '))
+    fork test, and(checked-effect, not(has-effect-entry(wanted-effects, effect-name)))
+      hold
+        back comparison-unequal('function effect "{effect-name}" is not allowed here')
+  back comparison-equal()
+
+# ---- canonical value-index folding, printing, and sound comparison ----
+# Represents either an exact integer constant or an affine variable form `var + offset`
+form linear-index
+  case constant
+    link value, like number
+  case affine
+    link variable-name, like text
+    link offset, like number
+
+task fold-linear-index
+  take node, like expression
+
+  like maybe, like linear-index
+
+  mark private
+  mark roam
+
+  sift node
+    case integer
+      back make some, make linear-index.constant, bind value, value
+    case variable
+      back make some, make linear-index.affine, bind variable-name, name, bind offset, 0
+    case unary
+      sift op
+        case negate
+          sift fold-linear-index(operand)
+            case some
+              link inner
+              sift inner
+                case constant
+                  link inner-value
+                  back make some, make linear-index.constant, bind value, subtract(0, inner-value)
+                case affine
+                  back make none
+            case none
+              back make none
+        case not
+          back make none
+    case binary
+      sift fold-linear-index(left)
+        case some
+          link left-linear
+          sift fold-linear-index(right)
+            case some
+              link right-linear
+              back combine-linear-binary(op, left-linear, right-linear)
+            case none
+              back make none
+        case none
+          back make none
+    case call
+      link callee, name call-callee
+      link args, name call-arguments
+      fork test, is-unequal(call-arguments.length, 2)
+        hold
+          back make none
+      sift call-callee
+        case variable
+          link name, name function-name
+          sift fold-linear-index(get(call-arguments, 0))
+            case some
+              link left-linear
+              sift fold-linear-index(get(call-arguments, 1))
+                case some
+                  link right-linear
+                  back combine-linear-call(function-name, left-linear, right-linear)
+                case none
+                  back make none
+            case none
+              back make none
+        miss back make none
+    miss back make none
+
+task combine-linear-binary
+  take operator, like binary-op
+  take left-linear, like linear-index
+  take right-linear, like linear-index
+
+  like maybe, like linear-index
+
+  mark private
+
+  sift operator
+    case plus
+      back combine-linear-op('+', left-linear, right-linear)
+    case minus
+      back combine-linear-op('-', left-linear, right-linear)
+    case times
+      back combine-linear-op('*', left-linear, right-linear)
+    case remainder
+      back combine-linear-op('%', left-linear, right-linear)
+    miss back make none
+
+task combine-linear-op
+  take operator-text, like text
+  take left-linear, like linear-index
+  take right-linear, like linear-index
+
+  like maybe, like linear-index
+
+  mark private
+
+  sift left-linear
+    case constant
+      link left-number
+      sift right-linear
+        case constant
+          link right-number
+          fork test, is-equal(operator-text, '+')
+            hold
+              back make some, make linear-index.constant, bind value, add(left-number, right-number)
+          fork test, is-equal(operator-text, '-')
+            hold
+              back make some, make linear-index.constant, bind value, subtract(left-number, right-number)
+          fork test, is-equal(operator-text, '*')
+            hold
+              back make some, make linear-index.constant, bind value, multiply(left-number, right-number)
+          fork test, and(is-equal(operator-text, '%'), is-unequal(right-number, 0))
+            hold
+              back make some, make linear-index.constant, bind value, modulo(left-number, right-number)
+          back make none
+        case affine
+          link variable-name, name right-var
+          link offset, name right-offset
+          fork test, is-equal(operator-text, '+')
+            hold
+              back
+                make some
+                  make linear-index.affine
+                    bind variable-name, right-var
+                    bind offset, add(left-number, right-offset)
+          fork test, and(is-equal(operator-text, '*'), is-equal(left-number, 0))
+            hold
+              back make some, make linear-index.constant, bind value, 0
+          fork test, and(is-equal(operator-text, '*'), is-equal(left-number, 1))
+            hold
+              back make some, right-linear
+          back make none
+    case affine
+      link variable-name, name left-var
+      link offset, name left-offset
+      sift right-linear
+        case constant
+          link right-number
+          fork test, is-equal(operator-text, '+')
+            hold
+              back
+                make some
+                  make linear-index.affine
+                    bind variable-name, left-var
+                    bind offset, add(left-offset, right-number)
+          fork test, is-equal(operator-text, '-')
+            hold
+              back
+                make some
+                  make linear-index.affine
+                    bind variable-name, left-var
+                    bind offset, subtract(left-offset, right-number)
+          fork test, and(is-equal(operator-text, '*'), is-equal(right-number, 0))
+            hold
+              back make some, make linear-index.constant, bind value, 0
+          fork test, and(is-equal(operator-text, '*'), is-equal(right-number, 1))
+            hold
+              back make some, left-linear
+          back make none
+        case affine
+          link variable-name, name right-var
+          link offset, name right-offset
+          fork test, and(is-equal(operator-text, '-'), is-equal(left-var, right-var))
+            hold
+              back make some, make linear-index.constant, bind value, subtract(left-offset, right-offset)
+          back make none
+
+task combine-linear-call
+  take function-name, like text
+  take left-linear, like linear-index
+  take right-linear, like linear-index
+
+  like maybe, like linear-index
+
+  mark private
+
+  fork test, is-equal(function-name, 'add')
+    hold
+      back combine-linear-op('+', left-linear, right-linear)
+  fork test, is-equal(function-name, 'subtract')
+    hold
+      back combine-linear-op('-', left-linear, right-linear)
+  fork test, is-equal(function-name, 'multiply')
+    hold
+      back combine-linear-op('*', left-linear, right-linear)
+  fork test, is-equal(function-name, 'modulo')
+    hold
+      back combine-linear-op('%', left-linear, right-linear)
+  back make none
+
+task fold-boolean-index
+  take node, like expression
+
+  like maybe, like boolean
+
+  mark private
+  mark roam
+
+  sift node
+    case boolean
+      back make some, bind value, value
+    case unary
+      sift op
+        case not
+          sift fold-boolean-index(operand)
+            case some
+              link folded
+              back make some, bind value, not(folded)
+            case none
+              back make none
+        case negate
+          back make none
+    miss back make none
+
+task is-concrete-value-index
+  take node, like expression
+
+  like boolean
+
+  mark private
+
+  sift node
+    case integer
+      back true
+    case float
+      back true
+    case boolean
+      back true
+    case string
+      back true
+    case unit
+      back true
+    case record
+      back true
+    miss back false
+
+task linear-index-key
+  take given, like linear-index
+
+  like text
+
+  mark private
+
+  sift given
+    case constant
+      link value
+      back 'int:{value}'
+    case affine
+      link variable-name
+      link offset
+      fork test, is-equal(offset, 0)
+        hold
+          back 'var:{variable-name}'
+      back 'lin:{variable-name}+{offset}'
+
+# Canonical printer for a dependent value-index expression (normalizes folded
+# constants and simple affine variable offsets so `2 + 1` == `3`, `n + 0` == `n`,
+# and `1 + n` == `n + 1`)
+task canonical-value-index-key
+  take node, like expression
+
+  like text
+
+  mark roam
+
+  sift fold-linear-index(node)
+    case some
+      link folded-linear
+      back linear-index-key(folded-linear)
+    case none
+      save no-linear, 0
+  sift fold-boolean-index(node)
+    case some
+      link folded-boolean
+      fork test, folded-boolean
+        hold
+          back 'bool:true'
+      back 'bool:false'
+    case none
+      save no-boolean, 0
+  sift node
+    case integer
+      back 'int:{value}'
+    case float
+      back 'float:{value}'
+    case boolean
+      fork test, value
+        hold
+          back 'bool:true'
+      back 'bool:false'
+    case string
+      back 'str:{value}'
+    case unit
+      back 'unit'
+    case variable
+      back 'var:{name}'
+    case unary
+      back 'un({op},{canonical-value-index-key(operand)})'
+    case binary
+      back 'bin({op},{canonical-value-index-key(left)},{canonical-value-index-key(right)})'
+    case call
+      link callee, name call-callee
+      link args, name call-arguments
+      save parts, make list
+      walk call-arguments
+        take argument-item
+        push(parts, canonical-value-index-key(argument-item))
+      save joined, parts.join(',')
+      back 'call({canonical-value-index-key(call-callee)};{joined})'
+    case member
+      link target, name member-target
+      link name, name member-name
+      back 'mem({canonical-value-index-key(member-target)}.{member-name})'
+    case record
+      link name, name record-name
+      link fields, name record-fields
+      link positional, name record-positional
+      save parts, make list
+      walk record-positional
+        take item
+        push(parts, canonical-value-index-key(item))
+      walk record-fields
+        take field
+        push(parts, '{field.name}={canonical-value-index-key(field.value)}')
+      save joined, parts.join(',')
+      back 'rec:{record-name}({joined})'
+    miss back 'expr:other'
+
+# Sound value-index comparator:
+# - canonically equal forms -> `equal`
+# - provably distinct constants, distinct offsets on same variable (`n + 1` vs `n + 2`),
+#   or mismatched constructor heads -> `unequal`
+# - unproven symbolic equalities (`n` vs `3`, `n` vs `m`) -> `pending` (NEVER `equal`!)
+task compare-value-index
+  take left-expression, like expression
+  take right-expression, like expression
+
+  like type-comparison
+
+  mark roam
+
+  save left-key, canonical-value-index-key(left-expression)
+  save right-key, canonical-value-index-key(right-expression)
+  fork test, is-equal(left-key, right-key)
+    hold
+      back comparison-equal()
+
+  save left-linear, fold-linear-index(left-expression)
+  save right-linear, fold-linear-index(right-expression)
+  sift left-linear
+    case some
+      link left-lin
+      sift right-linear
+        case some
+          link right-lin
+          sift left-lin
+            case constant
+              link left-number
+              sift right-lin
+                case constant
+                  link right-number
+                  fork test, is-equal(left-number, right-number)
+                    hold
+                      back comparison-equal()
+                  back comparison-unequal('value index {left-number} does not equal {right-number}')
+                case affine
+                  save obligations, make list
+                  push(obligations, '{left-key} == {right-key}')
+                  back comparison-pending(obligations)
+            case affine
+              link variable-name, name left-var
+              link offset, name left-offset
+              sift right-lin
+                case constant
+                  save obligations, make list
+                  push(obligations, '{left-key} == {right-key}')
+                  back comparison-pending(obligations)
+                case affine
+                  link variable-name, name right-var
+                  link offset, name right-offset
+                  fork test, is-equal(left-var, right-var)
+                    hold
+                      fork test, is-equal(left-offset, right-offset)
+                        hold
+                          back comparison-equal()
+                      back comparison-unequal('symbolic value index {left-key} cannot equal {right-key}')
+                  save obligations, make list
+                  push(obligations, '{left-key} == {right-key}')
+                  back comparison-pending(obligations)
+        case none
+          sift left-lin
+            case constant
+              fork test, is-concrete-value-index(right-expression)
+                hold
+                  back comparison-unequal('concrete value index {left-key} does not match {right-key}')
+            case affine
+              save keep-symbolic, 0
+    case none
+      sift right-linear
+        case some
+          link right-lin
+          sift right-lin
+            case constant
+              fork test, is-concrete-value-index(left-expression)
+                hold
+                  back comparison-unequal('concrete value index {left-key} does not match {right-key}')
+            case affine
+              save keep-symbolic, 0
+        case none
+          save skip-linear, 0
+
+  save left-boolean, fold-boolean-index(left-expression)
+  save right-boolean, fold-boolean-index(right-expression)
+  sift left-boolean
+    case some
+      link left-flag
+      sift right-boolean
+        case some
+          link right-flag
+          fork test, is-equal(left-flag, right-flag)
+            hold
+              back comparison-equal()
+          back comparison-unequal('boolean value indices do not match')
+        case none
+          fork test, is-concrete-value-index(right-expression)
+            hold
+              back comparison-unequal('boolean value index does not match {right-key}')
+    case none
+      sift right-boolean
+        case some
+          fork test, is-concrete-value-index(left-expression)
+            hold
+              back comparison-unequal('value index {left-key} does not match boolean index')
+        case none
+          save skip-boolean, 0
+
+  sift left-expression
+    case record
+      link name, name left-name
+      link fields, name left-fields
+      link positional, name left-positional
+      sift right-expression
+        case record
+          link name, name right-name
+          link fields, name right-fields
+          link positional, name right-positional
+          fork test, is-unequal(left-name, right-name)
+            hold
+              back comparison-unequal('value index constructor "{left-name}" does not match "{right-name}"')
+          save pending-obligations, make list
+          save left-position-list, make list
+          walk left-positional
+            take item
+            push(left-position-list, item)
+          save right-position-list, make list
+          walk right-positional
+            take item
+            push(right-position-list, item)
+          fork test
+            and
+              is-above(left-position-list.length, 0)
+              is-above(right-position-list.length, 0)
+            hold
+              fork test, is-unequal(left-position-list.length, right-position-list.length)
+                hold
+                  back comparison-unequal('constructor "{left-name}" argument count mismatch')
+              walk left-position-list
+                take left-item
+                take item-index
+                save sub-verdict, compare-value-index(left-item, get(right-position-list, item-index))
+                sift sub-verdict
+                  case equal
+                    save matched-item, 0
+                  case pending
+                    link obligations
+                    walk obligations
+                      take obligation-text
+                      push(pending-obligations, obligation-text)
+                  miss back sub-verdict
+          fork test
+            and
+              is-above(left-fields.length, 0)
+              is-above(right-fields.length, 0)
+            hold
+              walk left-fields
+                take left-field
+                walk right-fields
+                  take right-field
+                  fork test, is-equal(left-field.name, right-field.name)
+                    hold
+                      save sub-verdict, compare-value-index(left-field.value, right-field.value)
+                      sift sub-verdict
+                        case equal
+                          save matched-field, 0
+                        case pending
+                          link obligations
+                          walk obligations
+                            take obligation-text
+                            push(pending-obligations, obligation-text)
+                        miss back sub-verdict
+          fork test
+            and
+              is-above(left-fields.length, 0)
+              is-equal(right-fields.length, 0)
+            hold
+              fork test, is-equal(left-fields.length, right-position-list.length)
+                hold
+                  walk left-fields
+                    take left-field
+                    take item-index
+                    save sub-verdict, compare-value-index(left-field.value, get(right-position-list, item-index))
+                    sift sub-verdict
+                      case equal
+                        save matched-field, 0
+                      case pending
+                        link obligations
+                        walk obligations
+                          take obligation-text
+                          push(pending-obligations, obligation-text)
+                      miss back sub-verdict
+          fork test
+            and
+              is-equal(left-fields.length, 0)
+              is-above(right-fields.length, 0)
+            hold
+              fork test, is-equal(left-position-list.length, right-fields.length)
+                hold
+                  walk right-fields
+                    take right-field
+                    take item-index
+                    save sub-verdict, compare-value-index(get(left-position-list, item-index), right-field.value)
+                    sift sub-verdict
+                      case equal
+                        save matched-field, 0
+                      case pending
+                        link obligations
+                        walk obligations
+                          take obligation-text
+                          push(pending-obligations, obligation-text)
+                      miss back sub-verdict
+          fork test, is-above(pending-obligations.length, 0)
+            hold
+              back comparison-pending(pending-obligations)
+          back comparison-equal()
+        miss
+          fork test, is-concrete-value-index(right-expression)
+            hold
+              back comparison-unequal('value index {left-key} does not match {right-key}')
+    miss
+      fork test
+        and(is-concrete-value-index(left-expression), is-concrete-value-index(right-expression))
+        hold
+          back comparison-unequal('value index {left-key} does not match {right-key}')
+
+  save symbolic-obligations, make list
+  push(symbolic-obligations, '{left-key} == {right-key}')
+  back comparison-pending(symbolic-obligations)
+
+# Compare two lists of dependent `value-args`, refusing mixed presence and
+# surfacing unproven symbolic index mismatches as `pending`
+task value-args-compare
+  take left-values, like list, like expression
+  take right-values, like list, like expression
+
+  like type-comparison
+
+  fork test, and(is-equal(left-values.length, 0), is-equal(right-values.length, 0))
+    hold
+      back comparison-equal()
+  fork test, is-unequal(left-values.length, right-values.length)
+    hold
+      back comparison-unequal('value-index argument count mismatch ({left-values.length} vs {right-values.length})')
+  save pending-obligations, make list
+  save position-index, 0
+  walk test
+    hook test, is-below(position-index, left-values.length)
+    hook hold
+      save verdict
+        compare-value-index
+          get(left-values, position-index)
+          get(right-values, position-index)
+      sift verdict
+        case equal
+          save matched-value, 0
+        case pending
+          link obligations
+          walk obligations
+            take obligation-text
+            push(pending-obligations, obligation-text)
+        miss back verdict
+      save position-index, add(position-index, 1)
+  fork test, is-above(pending-obligations.length, 0)
+    hold
+      back comparison-pending(pending-obligations)
+  back comparison-equal()
+
+# ---- lossless canonical type key (A3) ----
+# Injective over all semantic fields of `type`: width, bytes, value-args, effects,
+# and poisoned error types
+task canonical-type-key
+  take given, like type
+
+  like text
+
+  mark roam
+
+  fork test, is-poisoned-error(given)
+    hold
+      back '!error'
+  sift given
+    case number
+      link width
+      fork test, is-unequal(width, '')
+        hold
+          back width
+      back 'number'
+    case float
+      back 'float'
+    case string
+      back 'text'
+    case boolean
+      back 'boolean'
+    case unit
+      back 'unit'
+    case bytes
+      back 'bytes'
+    case unknown
+      back 'unknown'
+    case dynamic
+      back 'dynamic'
+    case variable
+      link id
+      back '?{id}'
+    case array
+      link element
+      back 'list({canonical-type-key(element)})'
+    case map
+      link key
+      link value
+      back 'hash({canonical-type-key(key)},{canonical-type-key(value)})'
+    case named
+      link name
+      link args
+      link value-args
+      save out, name
+      fork test, is-above(args.length, 0)
+        hold
+          save type-parts, make list
+          walk args
+            take argument-type
+            push(type-parts, canonical-type-key(argument-type))
+          save joined-types, type-parts.join(',')
+          save out, '{out}({joined-types})'
+      fork test, is-above(value-args.length, 0)
+        hold
+          save value-parts, make list
+          walk value-args
+            take value-expression
+            push(value-parts, canonical-value-index-key(value-expression))
+          save joined-values, value-parts.join(',')
+          save out, '{out}[{joined-values}]'
+      back out
+    case function
+      link params
+      link result
+      link effects
+      save param-parts, make list
+      walk params
+        take parameter-type
+        push(param-parts, canonical-type-key(parameter-type))
+      save joined-params, param-parts.join(',')
+      save base-key, 'fn({joined-params})->{canonical-type-key(result)}'
+      save effect-list, make list
+      walk effects
+        take effect-name
+        push(effect-list, effect-name)
+      save canonical-effects, sorted-canonical-effects(effect-list)
+      fork test, is-above(canonical-effects.length, 0)
+        hold
+          save joined-effects, canonical-effects.join(',')
+          back '{base-key}!{joined-effects}'
+      back base-key
+    miss back '!other({given.kind})'
+
+# ---- value-index expression substitution (A10 constructor/call propagation) ----
+task substitute-value-expression
+  take node, like expression
+  take bindings
+    like hash
+      like text
+      like expression
+
+  like expression
+
+  mark roam
+
+  sift node
+    case variable
+      link name, name variable-name
+      fork test, bindings.has(variable-name)
+        hold
+          back bindings.get(variable-name)
+      back node
+    case unary
+      link op, name unary-operator
+      link operand, name unary-operand
+      link span, name unary-span
+      back
+        make expression.unary
+          bind op, unary-operator
+          bind operand, substitute-value-expression(unary-operand, bindings)
+          bind span, unary-span
+    case binary
+      link op, name binary-operator
+      link left, name binary-left
+      link right, name binary-right
+      link span, name binary-span
+      back
+        make expression.binary
+          bind op, binary-operator
+          bind left, substitute-value-expression(binary-left, bindings)
+          bind right, substitute-value-expression(binary-right, bindings)
+          bind span, binary-span
+    case call
+      link callee, name call-callee
+      link args, name call-arguments
+      link span, name call-span
+      save substituted-arguments, make list
+      walk call-arguments
+        take argument-item
+        push(substituted-arguments, substitute-value-expression(argument-item, bindings))
+      back
+        make expression.call
+          bind callee, substitute-value-expression(call-callee, bindings)
+          bind args, substituted-arguments
+          bind span, call-span
+    case record
+      link name, name record-name
+      link fields, name record-fields
+      link span, name record-span
+      link positional, name record-positional
+      save substituted-fields, make list
+      walk record-fields
+        take field-item
+        push substituted-fields
+          make field-value
+            bind name, field-item.name
+            bind value, substitute-value-expression(field-item.value, bindings)
+      save substituted-positional, make list
+      walk record-positional
+        take position-item
+        push(substituted-positional, substitute-value-expression(position-item, bindings))
+      save rebuilt
+        make expression.record
+          bind name, record-name
+          bind fields, substituted-fields
+          bind span, record-span
+      sift rebuilt
+        case record
+          fork test, is-above(substituted-positional.length, 0)
+            hold
+              save rebuilt.positional, substituted-positional
+        miss save rebuilt, rebuilt
+      back rebuilt
+    miss back node
+
+task substitute-type-value-args
+  take given, like type
+  take bindings
+    like hash
+      like text
+      like expression
+
+  like type
+
+  mark roam
+
+  sift given
+    case named
+      link name, name named-text
+      link args, name named-arguments
+      link value-args, name named-values
+      save next-arguments, make list
+      walk named-arguments
+        take argument-type
+        push(next-arguments, substitute-type-value-args(argument-type, bindings))
+      save next-values, make list
+      walk named-values
+        take value-expression
+        push(next-values, substitute-value-expression(value-expression, bindings))
+      back rebuild-named-with-values(given, named-text, next-arguments, next-values)
+    case array
+      link element, name element-type
+      back make type.array, bind element, substitute-type-value-args(element-type, bindings)
+    case map
+      link key, name key-type
+      link value, name value-type
+      back
+        make type.map
+          bind key, substitute-type-value-args(key-type, bindings)
+          bind value, substitute-type-value-args(value-type, bindings)
+    case function
+      link params, name function-parameters
+      link result, name function-result
+      save next-parameters, make list
+      walk function-parameters
+        take parameter-type
+        push(next-parameters, substitute-type-value-args(parameter-type, bindings))
+      save next-result, substitute-type-value-args(function-result, bindings)
+      back rebuild-function(given, next-parameters, next-result)
+    miss back given

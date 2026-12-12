@@ -1,29 +1,12 @@
-# The unification substitution: the mutable core of type inference, extracted as an
-# atomic, testable component (the
-# first step of modularizing the checker out of one large closure). It owns the
-# type-variable bindings, mints fresh
-# variables, follows bindings (union-find with path compression), runs the occurs
-# check, and unifies two types.
-# `origin` records where a variable was solved, for hover / diagnostics. Pure of
-# diagnostics: unifying answers a
-# boolean, the caller decides how to report a failure. See
-# note/seed/plan/compilation-performance.md (Tier 2).
-#
-# Ported from check/substitution.ts (self-hosting, 2026-10-05). The class is a `mark
-# shared` record, one reference
-# every step writes through (D1), and its methods are tasks over it. A unify that
-# records where a variable was solved
-# is `unify-types-at`, with the span, where the original took the span as an
-# optional argument.
+# The unification substitution: the mutable base of type inference, extracted as an
+# atomic, testable component with a mutation-trail transaction log for O(changed)
+# snapshot and rollback, mutable-container invariance, and sound value-index checks.
 load @term/base/list
   find list
   find get
 
 load @term/base/maybe
   find maybe
-
-load @term/base/text
-  find starts-with
 
 load ../parser/diagnostic
   find span
@@ -33,10 +16,43 @@ load ../compile/node
   find expression
   find type
 
+load ./type-relations
+  find type-comparison
+  find effect-mode
+  find comparison-is-equal
+  find is-poisoned-error
+  find is-gradual-type
+  find is-primitive-width-clash
+  find effects-compatible
+  find value-args-compare
+
 # where a variable was solved: the span and the type it unified to
 form solved
   link span, like span
   link type, like type
+
+# one reversible mutation recorded during a speculative unification snapshot
+form trail-entry
+  case binding-written
+    link id, like number
+    link previous, like maybe, like type
+  case origin-written
+    link id, like number
+    link previous, like maybe, like solved
+  case met-dynamic-written
+    link id, like number
+    link previous, like maybe, like type
+  case level-written
+    link id, like number
+    link previous, like maybe, like number
+  case rigid-written
+    link id, like number
+    link existed, like boolean
+
+# a checkpoint capturing the trail depth and fresh-variable counter
+form substitution-snapshot
+  link trail-index, like number
+  link saved-next, like number
 
 form substitution
   mark shared
@@ -51,25 +67,38 @@ form substitution
       like number
       like solved
   # whether a list's element width is invariant: the `widths` field of the checker's
-  # switches (check/checker-switches.tree,
-  # TERM_WIDTH_RANGES), written once by check/inferring-state.tree when it makes its
-  # substitution, and off until then
+  # switches (check/checker-switches.term, TERM_WIDTH_RANGES)
   link widths, like boolean
   # the variables that stand for a signature's own `head` generics, which are
-  # settled types inside its body: a list of t
-  # is not a list of unknown (decision 011 of term/compiler)
+  # settled types inside its body: a list of t is not a list of unknown
   link rigid
     like hash
       like number
       like boolean
   # the variables a unify met against `dynamic` while they were unbound, each with
-  # that `dynamic`. A loose word binds
-  # nothing, so such a variable may stay free to the end, and then `settle-dynamic`
-  # gives it this type
+  # that `dynamic`
   link met-dynamic
     like hash
       like number
       like type
+  # transactional undo trail active whenever `snapshot-depth > 0`
+  link trail, like list, like trail-entry
+  link snapshot-depth, like number
+  # lexical binding depth for level-based generalization
+  link level, like number
+  link levels
+    like hash
+      like number
+      like number
+  # `mark shared` form names whose generic type parameters must be invariant
+  link shared-forms
+    like hash
+      like text
+      like boolean
+  # true only inside kernel-verified `rule`/`theorem`/`axiom` bodies where symbolic
+  # dependent value-index obligations are discharged by the dependent proof kernel
+  link defer-symbolic-indices, like boolean
+  link pending-index-obligations, like list, like text
 
 # a fresh substitution, its width switch off. The checker sets it from the switch
 # record it is handed
@@ -84,6 +113,202 @@ task new-substitution
       bind widths, false
       bind rigid, make hash
       bind met-dynamic, make hash
+      bind trail, make list
+      bind snapshot-depth, 0
+      bind level, 0
+      bind levels, make hash
+      bind shared-forms, make hash
+      bind defer-symbolic-indices, false
+      bind pending-index-obligations, make list
+
+# ---- trail-recorded mutation helpers ----
+task write-binding
+  take sub, like substitution
+  take id, like number
+  take value, like type
+
+  mark private
+
+  fork test, is-above(sub.snapshot-depth, 0)
+    hold
+      save previous, make none
+      fork test, sub.bindings.has(id)
+        hold
+          save previous, make some, sub.bindings.get(id)
+      push sub.trail
+        make trail-entry.binding-written
+          bind id, id
+          bind previous, previous
+  save sub.bindings.{id}, value
+
+task write-origin
+  take sub, like substitution
+  take id, like number
+  take value, like solved
+
+  mark private
+
+  fork test, is-above(sub.snapshot-depth, 0)
+    hold
+      save previous, make none
+      fork test, sub.origin.has(id)
+        hold
+          save previous, make some, sub.origin.get(id)
+      push sub.trail
+        make trail-entry.origin-written
+          bind id, id
+          bind previous, previous
+  save sub.origin.{id}, value
+
+task write-met-dynamic
+  take sub, like substitution
+  take id, like number
+  take value, like type
+
+  mark private
+
+  fork test, is-above(sub.snapshot-depth, 0)
+    hold
+      save previous, make none
+      fork test, sub.met-dynamic.has(id)
+        hold
+          save previous, make some, sub.met-dynamic.get(id)
+      push sub.trail
+        make trail-entry.met-dynamic-written
+          bind id, id
+          bind previous, previous
+  save sub.met-dynamic.{id}, value
+
+task write-level
+  take sub, like substitution
+  take id, like number
+  take value, like number
+
+  mark private
+
+  fork test, is-above(sub.snapshot-depth, 0)
+    hold
+      save previous, make none
+      fork test, sub.levels.has(id)
+        hold
+          save previous, make some, sub.levels.get(id)
+      push sub.trail
+        make trail-entry.level-written
+          bind id, id
+          bind previous, previous
+  save sub.levels.{id}, value
+
+task mark-rigid
+  take sub, like substitution
+  take id, like number
+
+  fork test, is-above(sub.snapshot-depth, 0)
+    hold
+      push sub.trail
+        make trail-entry.rigid-written
+          bind id, id
+          bind existed, sub.rigid.has(id)
+  save sub.rigid.{id}, true
+
+task enter-level
+  take sub, like substitution
+
+  save sub.level, add(sub.level, 1)
+
+task leave-level
+  take sub, like substitution
+
+  fork test, is-above(sub.level, 0)
+    hold
+      save sub.level, subtract(sub.level, 1)
+
+# ---- transactional snapshot / commit / rollback (A4) ----
+task snapshot-substitution
+  take sub, like substitution
+
+  like substitution-snapshot
+
+  save sub.snapshot-depth, add(sub.snapshot-depth, 1)
+  back
+    make substitution-snapshot
+      bind trail-index, sub.trail.length
+      bind saved-next, sub.next
+
+task commit-substitution
+  take sub, like substitution
+  take snapshot, like substitution-snapshot
+
+  fork test, is-above(sub.snapshot-depth, 0)
+    hold
+      save sub.snapshot-depth, subtract(sub.snapshot-depth, 1)
+  fork test, is-equal(sub.snapshot-depth, 0)
+    hold
+      save sub.trail, make list
+  save kept-index, snapshot.trail-index
+  save kept-index, kept-index
+
+task rollback-substitution
+  take sub, like substitution
+  take snapshot, like substitution-snapshot
+
+  mark roam
+
+  walk test
+    hook test, is-above(sub.trail.length, snapshot.trail-index)
+    hook hold
+      save entry, sub.trail.pop()
+      sift entry
+        case binding-written
+          link id
+          link previous
+          sift previous
+            case some
+              link old-type
+              save sub.bindings.{id}, old-type
+            case none
+              sub.bindings.remove(id)
+        case origin-written
+          link id
+          link previous
+          sift previous
+            case some
+              link old-solved
+              save sub.origin.{id}, old-solved
+            case none
+              sub.origin.remove(id)
+        case met-dynamic-written
+          link id
+          link previous
+          sift previous
+            case some
+              link old-dynamic
+              save sub.met-dynamic.{id}, old-dynamic
+            case none
+              sub.met-dynamic.remove(id)
+        case level-written
+          link id
+          link previous
+          sift previous
+            case some
+              link old-level
+              save sub.levels.{id}, old-level
+            case none
+              sub.levels.remove(id)
+        case rigid-written
+          link id
+          link existed
+          fork test, existed
+            hold
+              save sub.rigid.{id}, true
+            miss
+              sub.rigid.remove(id)
+  save sub.next, snapshot.saved-next
+  fork test, is-above(sub.snapshot-depth, 0)
+    hold
+      save sub.snapshot-depth, subtract(sub.snapshot-depth, 1)
+  fork test, is-equal(sub.snapshot-depth, 0)
+    hold
+      save sub.trail, make list
 
 # a brand-new, unbound type variable
 task fresh-type
@@ -93,6 +318,7 @@ task fresh-type
 
   save id, sub.next
   save sub.next, add(id, 1)
+  write-level(sub, id, sub.level)
   back make type.variable, bind id, id
 
 # a variable's id, or -1 for any other type
@@ -109,12 +335,15 @@ task variable-id
     miss back -1
 
 # follow variable bindings to the current best type, compressing the path so later
-# lookups are O(1)
+# lookups are O(1). Skips mutating path compression while inside a speculative
+# snapshot so rollback leaves `sub.bindings` byte-for-byte identical.
 task resolve-type
   take sub, like substitution
   take given, like type
 
   like type
+
+  mark roam
 
   save chain, make list
   save current, given
@@ -132,9 +361,11 @@ task resolve-type
               push(chain, bound)
               save current, sub.bindings.get(bound)
               save going, true
-  walk chain
-    take link-id
-    save sub.bindings.{link-id}, current
+  fork test, is-equal(sub.snapshot-depth, 0)
+    hold
+      walk chain
+        take link-id
+        save sub.bindings.{link-id}, current
   back current
 
 # does variable `id` appear within `type`? (prevents building an infinite type)
@@ -145,38 +376,46 @@ task occurs-in
 
   like boolean
 
-  save t, resolve-type(sub, given)
+  mark roam
 
-  sift t
-    case variable
-      link other
-      back is-equal(other, id)
-    case function
-      walk params
-        take param
-        fork test, occurs-in(sub, id, param)
-          hold
-            back true
-      back occurs-in(sub, id, result)
-    case array
-      back occurs-in(sub, id, element)
-    case map
-      back or(occurs-in(sub, id, key), occurs-in(sub, id, value))
-    case named
-      walk args
-        take arg
-        fork test, occurs-in(sub, id, arg)
-          hold
-            back true
-      back false
-    miss back false
+  save stack, make list
+  push(stack, given)
+  save steps, 0
+  save budget, 10000
 
-# unify two types, binding variables as needed. Answers whether they are compatible.
-# `unknown` is gradual (unifies
-# with anything), and so is `dynamic`: it is the host's `any` at the FFI boundary,
-# where values are unchecked by
-# construction, so it is consistent with every type in both directions. Recurses
-# structurally.
+  walk test
+    hook test, is-above(stack.length, 0)
+    hook hold
+      # fail closed if budget exceeded so cyclic bindings are never accepted
+      fork test, is-above(steps, budget)
+        hold
+          back true
+      save steps, add(steps, 1)
+      save current, resolve-type(sub, stack.pop())
+      sift current
+        case variable
+          link other
+          fork test, is-equal(other, id)
+            hold
+              back true
+        case function
+          walk params
+            take param
+            push(stack, param)
+          push(stack, result)
+        case array
+          push(stack, element)
+        case map
+          push(stack, key)
+          push(stack, value)
+        case named
+          walk args
+            take arg
+            push(stack, arg)
+        miss save steps, steps
+  back false
+
+# unify two types atomically, rolling back every mutation if unification fails
 task unify-types
   take sub, like substitution
   take a, like type
@@ -184,10 +423,18 @@ task unify-types
 
   like boolean
 
-  back unify-with(sub, a, b, false, nowhere(), false)
+  mark roam
 
-# the same, recording `at` as where a variable this solves was solved, for
-# diagnostics
+  save snap, snapshot-substitution(sub)
+  save ok, unify-with(sub, a, b, false, nowhere(), false, false)
+  fork test, ok
+    hold
+      commit-substitution(sub, snap)
+      back true
+  rollback-substitution(sub, snap)
+  back false
+
+# atomic unification recording `at` as where a variable this solves was solved
 task unify-types-at
   take sub, like substitution
   take a, like type
@@ -196,7 +443,54 @@ task unify-types-at
 
   like boolean
 
-  back unify-with(sub, a, b, true, at, false)
+  mark roam
+
+  save snap, snapshot-substitution(sub)
+  save ok, unify-with(sub, a, b, true, at, false, false)
+  fork test, ok
+    hold
+      commit-substitution(sub, snap)
+      back true
+  rollback-substitution(sub, snap)
+  back false
+
+# atomic deep structural unification (never coerces `number` <-> `float`)
+task unify-types-deep
+  take sub, like substitution
+  take a, like type
+  take b, like type
+
+  like boolean
+
+  mark roam
+
+  save snap, snapshot-substitution(sub)
+  save ok, unify-with(sub, a, b, false, nowhere(), true, false)
+  fork test, ok
+    hold
+      commit-substitution(sub, snap)
+      back true
+  rollback-substitution(sub, snap)
+  back false
+
+# atomic invariant structural unification (exact effects, exact widths, no widening)
+task unify-types-invariant
+  take sub, like substitution
+  take a, like type
+  take b, like type
+
+  like boolean
+
+  mark roam
+
+  save snap, snapshot-substitution(sub)
+  save ok, unify-with(sub, a, b, false, nowhere(), true, true)
+  fork test, ok
+    hold
+      commit-substitution(sub, snap)
+      back true
+  rollback-substitution(sub, snap)
+  back false
 
 # nested structural unification (inside containers, function types, and generic
 # forms): never coerces `number` <-> `float`
@@ -208,8 +502,23 @@ task unify-deep
   like boolean
 
   mark private
+  mark roam
 
-  back unify-with(sub, a, b, false, nowhere(), true)
+  back unify-with(sub, a, b, false, nowhere(), true, false)
+
+# invariant structural unification (inside mutable `list`, `hash`, `mark shared`,
+# and reference containers): requires identical function effects and widths
+task unify-invariant
+  take sub, like substitution
+  take a, like type
+  take b, like type
+
+  like boolean
+
+  mark private
+  mark roam
+
+  back unify-with(sub, a, b, false, nowhere(), true, true)
 
 task nowhere
   like span
@@ -232,7 +541,7 @@ task is-loose
 
   mark private
 
-  back or(is-equal(given.kind, 'unknown'), is-equal(given.kind, 'dynamic'))
+  back is-gradual-type(given)
 
 task is-numeric
   take given, like type
@@ -243,6 +552,26 @@ task is-numeric
 
   back or(is-equal(given.kind, 'number'), is-equal(given.kind, 'float'))
 
+task is-mutable-form-name
+  take sub, like substitution
+  take form-name, like text
+
+  like boolean
+
+  mark private
+
+  fork test, sub.shared-forms.has(form-name)
+    hold
+      back true
+  fork test
+    or is-equal(form-name, 'cell')
+      or is-equal(form-name, 'ref')
+        or is-equal(form-name, 'signal')
+          or(is-equal(form-name, 'channel'), is-equal(form-name, 'mutex'))
+    hold
+      back true
+  back false
+
 task unify-with
   take sub, like substitution
   take a, like type
@@ -250,25 +579,28 @@ task unify-with
   take recorded, like boolean
   take at, like span
   take deep, like boolean
+  take invariant, like boolean
 
   like boolean
 
   mark private
+  mark roam
 
   save x, resolve-type(sub, a)
   save y, resolve-type(sub, b)
 
+  # poisoned error types suppress cascade diagnostics without binding flexible
+  # inference variables or polluting `met-dynamic`
+  fork test, or(is-poisoned-error(x), is-poisoned-error(y))
+    hold
+      back true
   fork test, or(is-loose(x), is-loose(y))
     hold
       note-met-dynamic(sub, x, y)
       note-met-dynamic(sub, y, x)
       back true
   # `number` and `float` unify ONLY at top-level numeric expressions (not nested
-  # inside containers, functions, or
-  # generic forms), so arithmetic and comparison can mix a whole number with a
-  # fractional constant without forging
-  # broken `list<number>` <-> `list<float>` or `fn(number)` <-> `fn(float)` types on
-  # Rust, Swift, and Kotlin.
+  # inside containers, functions, or generic forms)
   fork test, and(not(deep), and(is-numeric(x), is-numeric(y)))
     hold
       back true
@@ -283,9 +615,8 @@ task unify-with
             hold
               back true
           # rigid generic variables (a signature's own `head t`) never unify with
-          # each other and are never bound;
-          # a flexible inference variable may unify to a rigid generic, never the
-          # reverse
+          # each other and are never bound; a flexible inference variable may unify
+          # to a rigid generic, never the reverse
           save x-rigid, sub.rigid.has(x-id)
           save y-rigid, sub.rigid.has(y-id)
           fork test, and(x-rigid, y-rigid)
@@ -293,32 +624,28 @@ task unify-with
               back false
           fork test, x-rigid
             hold
-              save sub.bindings.{y-id}, x
+              write-binding(sub, y-id, x)
               back true
           fork test, y-rigid
             hold
-              save sub.bindings.{x-id}, y
+              write-binding(sub, x-id, y)
               back true
-          # bind the younger variable to the older one: a callee's freshly
-          # instantiated metavariable must never solve
-          # an enclosing signature's generic, or later instantiations of that
-          # signature resolve through the stale
-          # binding and every call site shares one variable (the
-          # forwarding-bounded-generic bug)
+          # bind the younger variable to the older one so a callee's fresh
+          # metavariable never solves an enclosing signature's generic
           fork test, is-above(y-id, x-id)
             hold
-              save sub.bindings.{y-id}, x
+              write-binding(sub, y-id, x)
             miss
-              save sub.bindings.{x-id}, y
+              write-binding(sub, x-id, y)
           back true
       back bind-variable(sub, x-id, y, recorded, at)
   fork test, is-minimum(y-id, 0)
     hold
       back bind-variable(sub, y-id, x, recorded, at)
-  back unify-shapes(sub, x, y, recorded, deep)
+  back unify-shapes(sub, x, y, recorded, deep, invariant)
 
 # an unbound variable `given` met `other`, a `dynamic`: noted, the first `dynamic`
-# kept (term-self-host-001-1806)
+# kept
 task note-met-dynamic
   take sub, like substitution
   take given, like type
@@ -334,28 +661,18 @@ task note-met-dynamic
   fork test, or(is-below(id, 0), sub.met-dynamic.has(id))
     hold
       back
-  save sub.met-dynamic.{id}, other
+  write-met-dynamic(sub, id, other)
 
-# A VARIABLE WHOSE ONLY CONSTRAINT WAS `dynamic` IS `dynamic`
-# (term-self-host-001-1806). A loose word fits a value
-# without pinning it, so a local first saved `make none` and later `make(some,
-# claim)` with `claim` a dynamic kept
-# `maybe ?a` with `?a` free to the end. TypeScript and the checker took it, and each
-# native backend spelled `?a` as it
-# spells a type argument nothing constrains (Rust `Maybe<()>`, Swift `Maybe<Never>`,
-# as 0522 and 0529 made them), then
-# refused the `some` of an `Rc<dyn Any>` or an `Any`. Run once every body is checked
-# and before the final zonk: each
-# variable noted by `note-met-dynamic` and still free (its whole chain resolved) is
-# bound to that `dynamic`, unless
-# `kept` holds it (a signature's own variable, which stays a generic) or it stands
-# for a signature's generic
+# A variable whose only constraint was `dynamic` settles to `dynamic` once all
+# bodies finish checking
 task settle-dynamic
   take sub, like substitution
   take kept
     like hash
       like number
       like boolean
+
+  mark roam
 
   walk sub.met-dynamic.keys()
     take id
@@ -364,25 +681,9 @@ task settle-dynamic
     fork test
       and(is-minimum(root, 0), and(not(kept.has(root)), not(sub.rigid.has(root))))
       hold
-        save sub.bindings.{root}, sub.met-dynamic.get(id)
+        write-binding(sub, root, sub.met-dynamic.get(id))
 
-# the width word of a number type, or none
-task number-width
-  take given, like type
-
-  like text
-
-  mark private
-
-  sift given
-    case number
-      link width
-      back width
-    miss back ''
-
-# two list elements that are both numbers and carry different widths (a plain number
-# is the empty width): the pair a
-# list's invariance refuses, in either direction
+# two list elements that are both numbers and carry different widths
 task is-width-clash
   take sub, like substitution
   take a, like type
@@ -390,19 +691,13 @@ task is-width-clash
 
   like boolean
 
+  mark roam
+
   save x, resolve-type(sub, a)
   save y, resolve-type(sub, b)
+  back is-primitive-width-clash(x, y)
 
-  fork test, and(is-equal(x.kind, 'number'), is-equal(y.kind, 'number'))
-    hold
-      back is-unequal(number-width(x), number-width(y))
-  back false
-
-# one side `unknown` or `dynamic`, the other settled, as elements of a container:
-# the pair a container's invariance refuses
-# in either direction (decision 011 of term/compiler). Two loose words meet, and a
-# variable not yet pinned is no clash. A
-# signature's own generic is settled
+# one side `unknown` or `dynamic`, the other settled, as elements of a container
 task is-loose-clash
   take sub, like substitution
   take a, like type
@@ -411,6 +706,7 @@ task is-loose-clash
   like boolean
 
   mark private
+  mark roam
 
   save x, resolve-type(sub, a)
   save y, resolve-type(sub, b)
@@ -432,7 +728,7 @@ task is-settled
 
   mark private
 
-  fork test, is-loose(given)
+  fork test, or(is-loose(given), is-poisoned-error(given))
     hold
       back false
   save id, variable-id(given)
@@ -442,11 +738,6 @@ task is-settled
       back true
   back sub.rigid.has(id)
 
-# the same pair, met by the unifier: answers whether it is refused. An element not
-# yet pinned takes the loose word here, so
-# the list is a list of boxes from now on and later pushes box (decision 011, rule
-# 2). Unifying the two elements alone
-# binds nothing, since a loose word fits a value without pinning it
 task refuses-loose-element
   take sub, like substitution
   take a, like type
@@ -455,6 +746,7 @@ task refuses-loose-element
   like boolean
 
   mark private
+  mark roam
 
   save x, resolve-type(sub, a)
   save y, resolve-type(sub, b)
@@ -467,10 +759,10 @@ task refuses-loose-element
 
   fork test, and(is-loose(x), is-minimum(y-id, 0))
     hold
-      save sub.bindings.{y-id}, x
+      write-binding(sub, y-id, x)
   fork test, and(is-loose(y), is-minimum(x-id, 0))
     hold
-      save sub.bindings.{x-id}, y
+      write-binding(sub, x-id, y)
   back false
 
 # whether a list, a hash or a form's type arguments, at any depth, hold such a pair
@@ -480,6 +772,8 @@ task holds-loose-clash
   take b, like type
 
   like boolean
+
+  mark roam
 
   save x, resolve-type(sub, a)
   save y, resolve-type(sub, b)
@@ -514,10 +808,14 @@ task holds-loose-clash
     case named
       link name, name x-name
       link args, name x-args
+      link value-args, name x-values
+      link alias, name x-alias
       sift y
         case named
           link name, name y-name
           link args, name y-args
+          link value-args, name y-values
+          link alias, name y-alias
           fork test
             or(is-unequal(x-name, y-name), is-unequal(x-args.length, y-args.length))
             hold
@@ -544,6 +842,7 @@ task bind-variable
   like boolean
 
   mark private
+  mark roam
 
   # a signature's own `head` generic is rigid inside its body and cannot unify with
   # a concrete type
@@ -553,11 +852,11 @@ task bind-variable
   fork test, occurs-in(sub, id, to)
     hold
       back false
-  save sub.bindings.{id}, to
+  write-binding(sub, id, to)
 
   fork test, recorded
     hold
-      save sub.origin.{id}
+      write-origin sub, id
         make solved
           bind span, at
           bind type, to
@@ -570,29 +869,28 @@ task unify-shapes
   take y, like type
   take recorded, like boolean
   take deep, like boolean
+  take invariant, like boolean
 
   like boolean
 
   mark private
+  mark roam
 
   sift x
     case function
       link params, name x-params
       link result, name x-result
       link effects, name x-effects
+      link param-names, name x-param-names
       sift y
         case function
           link params, name y-params
           link result, name y-result
           link effects, name y-effects
+          link param-names, name y-param-names
           fork test, is-unequal(x-params.length, y-params.length)
             hold
               back false
-          # verify effect compatibility: an async or effectful function must not
-          # silently unify where a synchronous or pure function is required
-          # (while allowing pure -> raising and sync -> async sub-effecting).
-          # Top-level recorded `expect-type` calls defer top-level `async -> sync`
-          # to `async-into-sync` so its specialized diagnostic wording stays intact.
           save actual-effects, make list
           walk x-effects
             take effect-name
@@ -601,13 +899,16 @@ task unify-shapes
           walk y-effects
             take effect-name
             push(wanted-effects, effect-name)
-          save defer-top-async, and(recorded, not(deep))
+          save effect-relation, make effect-mode.sub-effect
+          fork test, invariant
+            hold
+              save effect-relation, make effect-mode.invariant
+            miss
+              fork test, and(recorded, not(deep))
+                hold
+                  save effect-relation, make effect-mode.sub-effect-defer-async
           fork test
-            not
-              function-effects-compatible
-                actual-effects
-                wanted-effects
-                defer-top-async
+            not(comparison-is-equal(effects-compatible(actual-effects, wanted-effects, effect-relation)))
             hold
               back false
           walk x-params
@@ -619,16 +920,25 @@ task unify-shapes
                 fork test, is-width-clash(sub, param, y-param)
                   hold
                     back false
-            # contravariant parameter unification so a callback slot expecting
-            # sync cannot be satisfied by one that requires async
-            fork test, not(unify-deep(sub, y-param, param))
+            fork test, invariant
               hold
-                back false
+                fork test, not(unify-invariant(sub, param, y-param))
+                  hold
+                    back false
+              miss
+                # contravariant parameter unification so a callback slot expecting
+                # sync cannot be satisfied by one that requires async
+                fork test, not(unify-deep(sub, y-param, param))
+                  hold
+                    back false
           fork test, sub.widths
             hold
               fork test, is-width-clash(sub, x-result, y-result)
                 hold
                   back false
+          fork test, invariant
+            hold
+              back unify-invariant(sub, x-result, y-result)
           back unify-deep(sub, x-result, y-result)
         miss back false
     case array
@@ -636,21 +946,17 @@ task unify-shapes
       sift y
         case array
           link y-element
-          # a list's element width is invariant (D12): a list of number is not a
-          # list of u8 in either direction, since
-          # a callee could write a value outside the width into the one it was
-          # handed
+          # a mutable list is strictly invariant in width, looseness, and nested
+          # function effects (A5)
           fork test, sub.widths
             hold
               fork test, is-width-clash(sub, x-element, y-element)
                 hold
                   back false
-          # and so is a loose element (decision 011 of term/compiler): a
-          # `Vec<String>` is not a list of boxes
           fork test, refuses-loose-element(sub, x-element, y-element)
             hold
               back false
-          back unify-deep(sub, x-element, y-element)
+          back unify-invariant(sub, x-element, y-element)
         miss back false
     case map
       link key, name x-key
@@ -659,8 +965,8 @@ task unify-shapes
         case map
           link key, name y-key
           link value, name y-value
-          # map keys and values are width-invariant under `widths`, matching list
-          # invariance
+          # a mutable hash is strictly invariant in key and value widths,
+          # looseness, and nested function effects (A5)
           fork test, sub.widths
             hold
               fork test
@@ -674,23 +980,24 @@ task unify-shapes
           fork test, refuses-loose-element(sub, x-value, y-value)
             hold
               back false
-          back and(unify-deep(sub, x-key, y-key), unify-deep(sub, x-value, y-value))
+          back and(unify-invariant(sub, x-key, y-key), unify-invariant(sub, x-value, y-value))
         miss back false
     case named
       link name, name x-name
       link args, name x-args
       link value-args, name x-value-args
+      link alias, name x-alias
       sift y
         case named
           link name, name y-name
           link args, name y-args
           link value-args, name y-value-args
+          link alias, name y-alias
           fork test, is-unequal(x-name, y-name)
             hold
               back false
-          # compare dependent value-index arguments whenever both sides carry them
-          # so distinct concrete indices (`vec(number, 3)` vs `vec(number, 4)` or
-          # `vecnat(zero)` vs `vecnat(succ(zero))`) never unify during `term check`
+          # A10: sound value-index comparison (refuses mixed presence, distinct
+          # concrete indices, and unproven symbolic mismatches outside kernel proofs)
           save left-values, make list
           walk x-value-args
             take value-expression
@@ -699,28 +1006,37 @@ task unify-shapes
           walk y-value-args
             take value-expression
             push(right-values, value-expression)
-          fork test, and(is-above(left-values.length, 0), is-above(right-values.length, 0))
-            hold
-              fork test, is-unequal(left-values.length, right-values.length)
+          save index-verdict, value-args-compare(left-values, right-values)
+          sift index-verdict
+            case equal
+              save index-verdict, index-verdict
+            case pending
+              link obligations
+              fork test, not(sub.defer-symbolic-indices)
                 hold
                   back false
-              walk left-values
-                take left-expression
-                take value-index
-                save right-expression, get(right-values, value-index)
-                fork test, not(value-index-compatible(left-expression, right-expression))
-                  hold
-                    back false
-          # one side unparameterized: gradual; two different non-zero arities are a
-          # mismatch
+              walk obligations
+                take obligation-text
+                push(sub.pending-index-obligations, obligation-text)
+            miss
+              # inside kernel-verified proofs only, allow 0-vs-non-0 constructor
+              # index deferral to the dependent proof kernel; otherwise fail closed
+              fork test
+                not
+                  and sub.defer-symbolic-indices
+                    or(is-equal(left-values.length, 0), is-equal(right-values.length, 0))
+                hold
+                  back false
+          # A10: strict type-argument arity (0-arg bypass closed; bare declared
+          # forms are seeded with fresh variables by `type-seed.term`)
           fork test, is-unequal(x-args.length, y-args.length)
             hold
-              back or(is-equal(x-args.length, 0), is-equal(y-args.length, 0))
-          # copied by a walk, so the type's own list is only read
+              back false
           save ys, make list
           walk y-args
             take y-arg
             push(ys, y-arg)
+          save require-invariant, or(invariant, is-mutable-form-name(sub, x-name))
           walk x-args
             take arg
             take index
@@ -733,401 +1049,19 @@ task unify-shapes
             fork test, refuses-loose-element(sub, arg, y-arg)
               hold
                 back false
-            fork test, not(unify-deep(sub, arg, y-arg))
+            fork test, require-invariant
               hold
-                back false
-          back true
-        miss back false
-    miss back is-equal(x.kind, y.kind)
-
-# check whether a text list contains a specific entry
-task has-effect-entry
-  take entries, like list, like text
-  take target, like text
-
-  like boolean
-
-  mark private
-
-  walk entries
-    take entry
-    fork test, is-equal(entry, target)
-      hold
-        back true
-  back false
-
-# check whether a wanted effect list permits raising (`throw` or any `halt ...`)
-task allows-raise-effect
-  take entries, like list, like text
-
-  like boolean
-
-  mark private
-
-  walk entries
-    take entry
-    fork test, or(is-equal(entry, 'throw'), starts-with(entry, 'halt '))
-      hold
-        back true
-  back false
-
-# check whether an effect list carries explicit Term `halt <form>` / `halt kink`
-# slot raise clauses, whose soundness is enforced authoritatively by `effects.term`
-# (`check-slot-raises` and job-raise tracking) and `supervise.term`
-task has-slot-halt-effect
-  take entries, like list, like text
-
-  like boolean
-
-  mark private
-
-  walk entries
-    take entry
-    fork test, starts-with(entry, 'halt ')
-      hold
-        back true
-  back false
-
-# check whether `actual-effects` can safely stand where `wanted-effects` is expected:
-# allows sync -> async and pure -> raising sub-effecting, refuses async -> sync
-# (unless deferred to top-level `async-into-sync`) and bare `throw` -> pure while
-# letting explicit `halt <form>` / `halt kink` slot raises flow to `check-slot-raises`
-task function-effects-compatible
-  take actual-effects, like list, like text
-  take wanted-effects, like list, like text
-  take defer-top-async, like boolean
-
-  like boolean
-
-  mark private
-
-  fork test, is-equal(actual-effects.length, 0)
-    hold
-      back true
-  save actual-async, has-effect-entry(actual-effects, 'async')
-  save wanted-async, has-effect-entry(wanted-effects, 'async')
-  fork test, and(actual-async, not(wanted-async))
-    hold
-      fork test, not(defer-top-async)
-        hold
-          back false
-  save actual-throw
-    and
-      has-effect-entry(actual-effects, 'throw')
-      not(has-slot-halt-effect(actual-effects))
-  fork test, and(actual-throw, not(allows-raise-effect(wanted-effects)))
-    hold
-      back false
-  walk actual-effects
-    take effect-name
-    save checked-effect
-      and
-        is-unequal(effect-name, 'async')
-        and
-          is-unequal(effect-name, 'throw')
-          not(starts-with(effect-name, 'halt '))
-    fork test, and(checked-effect, not(has-effect-entry(wanted-effects, effect-name)))
-      hold
-        back false
-  back true
-
-# fold a constant integer value-index expression when possible
-task fold-integer-index
-  take node, like expression
-
-  like maybe, like number
-
-  mark private
-  mark roam
-
-  sift node
-    case integer
-      back make some, bind value, value
-    case unary
-      sift op
-        case negate
-          sift fold-integer-index(operand)
-            case some
-              link folded
-              back make some, bind value, subtract(0, folded)
-            case none
-              back make none
-        miss back make none
-    case binary
-      sift fold-integer-index(left)
-        case some
-          link left-number
-          sift fold-integer-index(right)
-            case some
-              link right-number
-              sift op
-                case plus
-                  back make some, bind value, add(left-number, right-number)
-                case minus
-                  back make some, bind value, subtract(left-number, right-number)
-                case times
-                  back make some, bind value, multiply(left-number, right-number)
-                case remainder
-                  fork test, is-unequal(right-number, 0)
-                    hold
-                      back make some, bind value, modulo(left-number, right-number)
-                  back make none
-                miss back make none
-            case none
-              back make none
-        case none
-          back make none
-    case call
-      link callee, name call-callee
-      link args, name call-arguments
-      fork test, is-unequal(call-arguments.length, 2)
-        hold
-          back make none
-      sift call-callee
-        case variable
-          link name, name function-name
-          save first-folded, fold-integer-index(get(call-arguments, 0))
-          save second-folded, fold-integer-index(get(call-arguments, 1))
-          sift first-folded
-            case some
-              link left-number
-              sift second-folded
-                case some
-                  link right-number
-                  fork test, is-equal(function-name, 'add')
-                    hold
-                      back make some, bind value, add(left-number, right-number)
-                  fork test, is-equal(function-name, 'subtract')
-                    hold
-                      back make some, bind value, subtract(left-number, right-number)
-                  fork test, is-equal(function-name, 'multiply')
-                    hold
-                      back make some, bind value, multiply(left-number, right-number)
-                  back make none
-                case none
-                  back make none
-            case none
-              back make none
-        miss back make none
-    miss back make none
-
-# fold a constant boolean value-index expression when possible
-task fold-boolean-index
-  take node, like expression
-
-  like maybe, like boolean
-
-  mark private
-  mark roam
-
-  sift node
-    case boolean
-      back make some, bind value, value
-    case unary
-      sift op
-        case not
-          sift fold-boolean-index(operand)
-            case some
-              link folded
-              back make some, bind value, not(folded)
-            case none
-              back make none
-        miss back make none
-    miss back make none
-
-# whether an expression is a concrete literal or constructor head (not symbolic)
-task is-concrete-value-index
-  take node, like expression
-
-  like boolean
-
-  mark private
-
-  sift node
-    case integer
-      back true
-    case float
-      back true
-    case boolean
-      back true
-    case string
-      back true
-    case unit
-      back true
-    case record
-      back true
-    miss back false
-
-# check whether two dependent value-index expressions are compatible in HM:
-# rejects distinct constant values and mismatched constructor heads/arguments,
-# while allowing symbolic variables so dependent refinement in the kernel can
-# still unify refined index variables
-task value-index-compatible
-  take left-expression, like expression
-  take right-expression, like expression
-
-  like boolean
-
-  mark private
-  mark roam
-
-  # 1. constant integer folding (covers literals and constant arithmetic)
-  save left-integer, fold-integer-index(left-expression)
-  save right-integer, fold-integer-index(right-expression)
-  sift left-integer
-    case some
-      link left-number
-      sift right-integer
-        case some
-          link right-number
-          back is-equal(left-number, right-number)
-        case none
-          fork test, is-concrete-value-index(right-expression)
-            hold
-              back false
-          back true
-    case none
-      sift right-integer
-        case some
-          fork test, is-concrete-value-index(left-expression)
-            hold
-              back false
-          back true
-        case none
-          save skip-integer, 0
-
-  # 2. constant boolean folding
-  save left-boolean, fold-boolean-index(left-expression)
-  save right-boolean, fold-boolean-index(right-expression)
-  sift left-boolean
-    case some
-      link left-flag
-      sift right-boolean
-        case some
-          link right-flag
-          back is-equal(left-flag, right-flag)
-        case none
-          fork test, is-concrete-value-index(right-expression)
-            hold
-              back false
-          back true
-    case none
-      sift right-boolean
-        case some
-          fork test, is-concrete-value-index(left-expression)
-            hold
-              back false
-          back true
-        case none
-          save skip-boolean, 0
-
-  # 3. structural comparison on literals and constructor records
-  sift left-expression
-    case float
-      link value, name left-value
-      sift right-expression
-        case float
-          link value, name right-value
-          back is-equal(left-value, right-value)
-        miss
-          back not(is-concrete-value-index(right-expression))
-    case string
-      link value, name left-value
-      sift right-expression
-        case string
-          link value, name right-value
-          back is-equal(left-value, right-value)
-        miss
-          back not(is-concrete-value-index(right-expression))
-    case unit
-      sift right-expression
-        case unit
-          back true
-        miss
-          back not(is-concrete-value-index(right-expression))
-    case record
-      link name, name left-name
-      link fields, name left-fields
-      link span, name left-span
-      link type, name left-type
-      link positional, name left-positional
-      sift right-expression
-        case record
-          link name, name right-name
-          link fields, name right-fields
-          link span, name right-span
-          link type, name right-type
-          link positional, name right-positional
-          fork test, is-unequal(left-name, right-name)
-            hold
-              back false
-          save left-position-list, make list
-          walk left-positional
-            take item
-            push(left-position-list, item)
-          save right-position-list, make list
-          walk right-positional
-            take item
-            push(right-position-list, item)
-          fork test
-            and
-              is-above(left-position-list.length, 0)
-              is-above(right-position-list.length, 0)
-            hold
-              fork test, is-unequal(left-position-list.length, right-position-list.length)
-                hold
-                  back false
-              walk left-position-list
-                take left-item
-                take item-index
-                save right-item, get(right-position-list, item-index)
-                fork test, not(value-index-compatible(left-item, right-item))
+                fork test, not(unify-invariant(sub, arg, y-arg))
                   hold
                     back false
-          fork test
-            and
-              is-above(left-fields.length, 0)
-              is-above(right-fields.length, 0)
-            hold
-              walk left-fields
-                take left-field
-                walk right-fields
-                  take right-field
-                  fork test, is-equal(left-field.name, right-field.name)
-                    hold
-                      fork test
-                        not(value-index-compatible(left-field.value, right-field.value))
-                        hold
-                          back false
-          fork test
-            and
-              is-above(left-fields.length, 0)
-              is-equal(right-fields.length, 0)
-            hold
-              fork test, is-equal(left-fields.length, right-position-list.length)
-                hold
-                  walk left-fields
-                    take left-field
-                    take item-index
-                    save right-item, get(right-position-list, item-index)
-                    fork test, not(value-index-compatible(left-field.value, right-item))
-                      hold
-                        back false
-          fork test
-            and
-              is-equal(left-fields.length, 0)
-              is-above(right-fields.length, 0)
-            hold
-              fork test, is-equal(left-position-list.length, right-fields.length)
-                hold
-                  walk right-fields
-                    take right-field
-                    take item-index
-                    save left-item, get(left-position-list, item-index)
-                    fork test, not(value-index-compatible(left-item, right-field.value))
-                      hold
-                        back false
+              miss
+                fork test, not(unify-deep(sub, arg, y-arg))
+                  hold
+                    back false
           back true
-        miss
-          back not(is-concrete-value-index(right-expression))
-    miss back true
+        miss back false
+    miss
+      fork test, and(invariant, is-primitive-width-clash(x, y))
+        hold
+          back false
+      back is-equal(x.kind, y.kind)

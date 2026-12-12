@@ -32,7 +32,16 @@ Under `mark concise` in `role.term`, `list T` shortens `like list, like T`.
 - **`natural-number`**: compiles as `number` at runtime, carries `n >= 0` in the proof layer, and uses saturating/truncating natural subtraction (`max(0, a - b)`) so numeric ring unfolding skips tasks taking `natural-number`.
 - **`float` (`f32`, `f64`)**: 64-bit IEEE-754 floating point, unchecked for overflow. Exact nearest-even rounding is guaranteed across all four backends for `add`, `subtract`, `multiply`, `divide`, and `square-root`. `number` widens directionally to `float`, while passing `float` where `number` is expected is refused (convert via `to-number` in `@term/base/float`).
 - **`decimal`**: `like decimal` is refused by the compiler (`decimal` is not a built-in scalar type). Load `big-decimal` from `@term/base/decimal` for exact base-10 arithmetic backed by `@term/base/integer/big`.
-- **Fixed-width integers (`u8`, `u16`, `u32`, `u64`, `u128`, `i8`, `i16`, `i32`, `i64`, `i128`)**: compile to `number` at runtime (`u64` caps at `i64::MAX`, `9223372036854775807`, `u128`/`i128` carry no range checks). Literal out-of-range arguments fail at compile time. Setting `TERM_WIDTH_RANGES=1` checks computed values in `term prove` for `u8`-`u32`, `i8`-`i32`, and `u64 >= 0`. Runtime checked/wrapping/saturating conversions live in `@term/base/integer/unsigned` and `@term/base/integer/signed` (`to-u8`, `i32-checked-add`, etc.).
+- **Fixed-width integers (`u8`, `u16`, `u32`, `u64`, `u128`, `i8`, `i16`, `i32`, `i64`, `i128`)**: compile to `number` at runtime (`i64`/`Int`/`Long` on native targets, 53-bit safe integer on JavaScript targets). Compile-time literal checking enforces both the mathematical width bounds AND the honest runtime-representable bounds of the target (`runtime-width-limit-of` in `checker-switches.term`) so checked programs never silently truncate or wrap `u64`, `u128`, or `i128` at runtime. `TERM_WIDTH_RANGES` defaults **ON** (`TERM_WIDTH_RANGES=0` opts out), keeping container element widths invariant (`list<u8>` is incompatible with `list<number>`) and generating tier-0 proof obligations for computed values. Runtime checked/wrapping/saturating conversions live in `@term/base/integer/unsigned` and `@term/base/integer/signed`, and full arbitrary-precision or 128-bit values live in `@term/base/integer/big` and `@term/base/integer/128`.
+
+| Type | Mathematical range | Native runtime `number` cap | JS/TS runtime `number` cap | Literal validation | Overflow behavior |
+| --- | --- | --- | --- | --- | --- |
+| `u8` / `u16` / `u32` | `0..255` / `65535` / `4294967295` | Exact | Exact | Compile-time error outside range | Checked halt |
+| `i8` / `i16` / `i32` | `-128..127` / `-32768..32767` / `-2^31..2^31-1` | Exact | Exact | Compile-time error outside range | Checked halt |
+| `i64` | `-2^63..2^63-1` | Exact (`i64`/`Int`/`Long`) | `±(2^53 - 1)` | Compile-time error past target cap | Checked halt |
+| `u64` | `0..2^64-1` (`18446744073709551615`) | Capped at `0..2^63-1` (`i64::MAX`) | Capped at `0..2^53-1` | Compile-time error `< 0` or past runtime cap (use `big-integer` above cap) | Checked halt |
+| `u128` / `i128` | `0..2^128-1` / `-2^127..2^127-1` | Capped at signed `i64` when written as `number` | Capped at `±(2^53 - 1)` | Compile-time error outside runtime cap (use `@term/base/integer/128` / `big-integer`) | Checked halt |
+| `big-integer` | Unbounded | Exact arbitrary precision | Exact arbitrary precision | Exact decimal strings (`make-big-integer`) | Unbounded |
 
 ## Inference and generics
 
@@ -45,8 +54,17 @@ Term infers four things automatically:
 
 Strict compiler switches:
 
+- `TERM_WIDTH_RANGES=0`: opts out of the default-ON width-range tier-0 obligations and container element width invariance.
+- `TERM_INFER_AMBIGUOUS=0`: disables the default-ON refusal when two in-scope overloads match a call equally.
 - `TERM_INFER_STRICT=1`: rejects unannotated parameters on uncalled tasks (without it, emitters fall back per target, which can differ between TS `number` and Rust `<T>`).
-- `TERM_INFER_AMBIGUOUS=0`: disables the default refusal when two in-scope overloads match a call equally.
+- `TERM_UNKNOWN_SEAM=1` / `TERM_STRICT_UNKNOWN=1`: requires narrowing `unknown` (recursively across nested containers and contravariant function inputs) before flowing into settled types.
+- `TERM_STRICT_TERMINATION=1`: upgrades non-termination checks to strict mode.
+
+### Pattern exhaustiveness and `guard-strict`
+
+- Value-returning `sift` matches require unconditional exhaustiveness over every variant of the matched form (including nested constructors such as `maybe<maybe<number>>`, reporting exact missing witnesses like `some(none)`).
+- Under `guard-strict` semantics, guarded arms never count toward unconditional variant coverage unless proven exhaustive, and arms shadowed by earlier unconditional patterns or wildcards (`miss`) are flagged as unreachable.
+- Flow-sensitive branch narrowings are invalidated on direct assignments, mutating calls touching the narrowed path, and impure writes that may alias `mark shared` records.
 
 ### Parametric generics (`head`)
 
