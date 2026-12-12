@@ -129,7 +129,7 @@ Everything Term keeps lives under `.base/@term/code/`, built in one place (`proj
 - Grep or glob the whole repository without scoping to a folder.
 - Trust `term check` alone. Only `term build` proves a whole module graph compiles.
 - Use `take` inside a `load`, or `find X as Y`.
-- Use `term` for strings, or legacy `.tree` extensions for new modules.
+- Use `term` for strings, or any manifest/module extension other than `.term`.
 - Name a task with a module prefix.
 - Add user docs to this repository. User docs go to the `term.surf` site.
 - Commit an absolute path, a home path into one machine, or a path that climbs out of the root (`pnpm term:self-contained` fails on one, and any fake root a test needs goes in `task/term/self-contained.allow`).

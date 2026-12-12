@@ -77,11 +77,64 @@ term show versions      # list installed releases and active pins
 
 See [Install](https://term.surf/guides/basics/install) for full `apt`, `dnf`, and Windows steps.
 
+## Built for humans and coding agents
+
+Term is designed so human engineers and coding agents write, preview, patch, and prove one readable source language without giving up native target ecosystems.
+
+### Two-minute agent walkthrough
+
+Take a division task whose contract requires a strictly positive denominator (`code/safe-divide.term`):
+
+```term
+task safe-divide
+  take numerator, denominator, like number
+  have is-above(denominator, 0)
+  like number
+  back divide(numerator, denominator)
+```
+
+A caller must establish `denominator > 0` before calling `safe-divide`. Accepting a negative denominator avoids division by zero, yet still violates the contract. From a clean shell, a coding agent runs the full loop without reading the repository:
+
+```sh
+term teach --print                               # print the single-file concise authoring spec
+term check code/safe-divide.term --format json   # structured diagnostics and verified sure fixes
+term prove code/safe-divide.term                 # check bounds, divisors, termination, and contracts
+term serve mcp                                   # start the 11-tool stdio MCP server
+```
+
+Over `term serve mcp`, an agent runs a four-step guarded edit cycle:
+
+1. **`term_context`** returns the target declaration, signatures, contracts, and a SHA-256 hash of the symbol slice within a token budget.
+2. **`term_speculate`** previews a proposed replacement without rewriting source files and reports diagnostic, proof-obligation, capability, and signature deltas.
+3. **`term_patch`** verifies the expected SHA-256 hash, checks concrete syntax scope against neighboring declarations, and gates disk writes on a passing type check.
+4. **`term_prove`** verifies bounds, divisors, termination, and human-owned `--lock-specs` invariants (`case/verified-eval/` separates immutable `spec.term` and `law.term` from agent-editable `proof.term`).
+
+What ships in the toolchain for agents:
+
+- **Concise default syntax**: across 15 selected reference examples in [`case/token-bench/`](./case/token-bench), the measured third Term variant counts `1,591` `o200k_base` tokens (`1,591` `cl100k_base`) versus `1,598` for TypeScript (`1,592` `cl100k_base`) and `1,688` for Rust (`1,673` `cl100k_base`). Term is shorter on 6 of the 15 tasks (measuring reference source length separately from prompts, diagnostics, and repairs). Verbose explicit spelling remains available via `mark base` inside `role code`.
+- **Embedded authoring spec and grammar**: `term teach --print` prints the complete concise authoring spec (`term teach <topic> --print` for `syntax`, `proofs`, `dsl`, `stdlib`, `mcp`, or `cli`), and `term show grammar --format gbnf` exports a GBNF grammar for local constrained decoding.
+- **Compiler-verified auto-repair (`term check --fix --format json`)**: a seven-tier repair-safety verifier re-checks candidate edits in memory across deterministic `sure` fixes while refusing behavioral rewrites and proof waivers from auto-apply.
+- **11-tool native MCP server (`term serve mcp`)**: `term_check`, `term_test`, `term_prove`, `term_inspect`, `term_diff`, `term_format`, `term_fix`, `term_patch` (SHA-256, CST scope, and type-check write guard), `term_speculate` (preview without rewriting source files), `term_context` (budgeted slices with patch hashes), and `term_run` (sandboxed execution with JSONL call traces).
+- **Capabilities, replayable proofs, and deterministic worlds**: enforce `mark pure` and `need <capability>` (including `model`), compile-time SQL/shell literal-origin guards, replayable `deck.proof` sidecar bundles (`term prove --emit-proof`, `term verify --replay-only`, `term prove --lock-specs`), deterministic test worlds (`term test --deterministic`), and hash-chained record/replay cassettes (`term run --record`, `term replay --diff`).
+- **Reproducible 60-task benchmark harness**: [`case/agent-bench/`](./case/agent-bench) defines 60 graded tasks across `spec-given`, `spec-from-nl`, `iterative-repair`, and `verified-systems` with TypeScript and Rust baselines on the 15 `spec-from-nl` control tasks.
+
+### Runtime and OS confinement requirements
+
+The standalone native `term` CLI runs `check`, `prove`, `format`, `teach`, `build`, `inspect`, `diff`, and the read-only/patching MCP tools with zero Node.js required. Executing emitted JavaScript/TypeScript or running OS-confined processes via `term_run` and `term run --sandbox` depends on the target runtime and host confinement provider:
+
+| command or tool | runtime dependency | OS confinement provider | when provider is absent |
+| --- | --- | --- | --- |
+| `term check`, `prove`, `build`, `teach`, `format`, `term_context`, `term_speculate`, `term_patch` | standalone native `term` binary (no Node.js) | compile-time capability and sandbox checks only | not applicable |
+| `term run` / `term_run` (`node` target, macOS) | Node.js 22.3+ | macOS Seatbelt (`/usr/bin/sandbox-exec`) | fails closed (never runs unconfined) |
+| `term run` / `term_run` (`node` target, Linux) | Node.js 22.3+ | Bubblewrap (`bwrap --unshare-all --clearenv`) | fails closed (never runs unconfined) |
+| `term run --sandbox=wasm` | `wasmtime` | Wasmtime WASI capability sandbox | fails closed (never runs unconfined) |
+| `term run --sandbox` (other OS) | target runtime | unsupported | fails closed with actionable error |
+
 ## One source for four platforms
 
 Shipping an app across a server, a browser, iOS, and Android normally means maintaining four separate codebases whose types and edge cases drift apart one fix at a time. In Term you write the data shape and logic once. Here `form` defines a data type with named variants (a tagged union), `link` declares a field, `task` defines a function with `take` parameters and a standalone `like` return type, `sift` matches each variant, and `back` returns the result:
 
-```tree
+```term
 form shape
   case square
     link side, like number
@@ -196,7 +249,7 @@ Xcode's `swiftc` builds the Swift directly, `kotlinc` (with Android build tools 
 
 A unit test checks a program on the inputs someone thought to write. `term prove` checks whether any input at all can make a list read fall out of bounds, divide by zero, or fail to terminate a loop. Here `items.0` reads index 0 of `items`, and `save` binds a local variable:
 
-```tree
+```term
 task first
   take items, like list, like number
 
@@ -229,7 +282,7 @@ task newest
 
 Give `scores` two numbers and run `term prove` again:
 
-```tree
+```term
 task first
   take items, like list, like number
 
@@ -303,7 +356,7 @@ hello/
 
 `deck.term` declares the package metadata, entry point, and dependencies (see [case/note](./case/note) for a full runnable todo app with tests and proofs, or [Project layout](https://term.surf/guides/basics/project) for workspaces, custom dialects, and manifest fields):
 
-```tree
+```term
 deck hello
   mark '0.0.1'
   boot ./code/boot
@@ -311,7 +364,7 @@ deck hello
 
 A program starts at `task boot` inside `code/boot.term` (text literals sit inside `'...'` with `{name}` interpolation, and `mark async` lets `boot` run asynchronous work):
 
-```tree
+```term
 load @term/base/console
   find log
 
@@ -340,7 +393,7 @@ Passing a number where `text` is expected stops the build with a stable error co
 ```
 ✗ check Argument: expected text, found number type-mismatch
   file code/boot.term:14:13
-  13 │   log <hello from term>
+  13 │   log 'hello from term'
   14 │   log greet(36)
      │             ━━
   next make the value match the expected type, or adjust the annotation
@@ -356,14 +409,14 @@ Every `.term` file parses into the same indentation Tree using three layout rule
 
 For example, `take name, like text` parses to the exact same tree as:
 
-```tree
+```term
 take
   name
   like
     text
 ```
 
-Text literals sit inside `<...>` with `{x}` interpolation (or `<<...>>` for raw text with no escapes), `#` starts a comment, `a.b` walks into a record field, method, or list index (while `/` stays for import paths, file paths, globs, URL routes, and math division), and arithmetic and comparisons are ordinary calls (`add(a, b)`, `is-above(a, 10)`) with no infix operators like `+` or `>`.
+Text literals sit inside `'...'` with `{x}` interpolation (indented `text` blocks handle multi-line strings, and indented `role <language>` blocks hold verbatim raw text with zero escaping), `#` starts a comment, `a.b` walks into a record field, method, or list index (while `/` stays for import paths, file paths, globs, URL routes, and math division), and arithmetic and comparisons are ordinary calls (`add(a, b)`, `is-above(a, 10)`) with no infix operators like `+` or `>`.
 
 Translating familiar concepts from TypeScript, Rust, or Python:
 
@@ -372,10 +425,10 @@ Translating familiar concepts from TypeScript, Rust, or Python:
 | function and return | `task`, `take`, `back` | `task double` / `take n, like number` / `back add(n, n)` |
 | variable and constant | `save`, `host` | `save total, 0` / `host tax, 2` |
 | struct or tagged union | `form` with `link` or `case` | `form user` / `link name, like text` |
-| construct and match | `make`, `bind`, `sift` | `make user` / `bind name, <ada>` / `sift s` |
+| construct and match | `make`, `bind`, `sift` | `make user` / `bind name, 'ada'` / `sift s` |
 | branch (if / then / else-if / else) | `fork test`, `hold`, `hook test`, `miss` | `fork test, is-above(n, 0)` |
 | loop | `walk`, `walk size`, `walk test` | `walk items` / `take x` |
-| throw and try/catch | `halt`, `fork` + `mark unsafe` + `halt take` | `halt absence, bind thing, <id>` |
+| throw and try/catch | `halt`, `fork` + `mark unsafe` + `halt take` | `halt absence, bind thing, 'id'` |
 | import | `load`, `find` | `load @term/base/list` / `find length` |
 | generics and traits | `head`, `mask`, `wear`, `need` | `head t, need scorer` |
 | async and spawn | `mark async`, `tick` | `tick write-log(line)` |
@@ -383,7 +436,7 @@ Translating familiar concepts from TypeScript, Rust, or Python:
 | proofs and contracts | `rule` (theorem), `have` (precondition), `must` (guarantee), `show` (claim) | `have is-above(n, 0)` |
 | compile-time templates | `tree`, `fuse` | `fuse is-tag, green, 1` |
 
-Term has two equivalent spellings of one language. **Lean** (Term's compact spelling, shown above and unrelated to the Lean 4 proof assistant) drops words the parser can infer (`text`, `code`, `read`, `call`), while **Base** writes every tree node explicitly (`save sum, code 0`, `send back, read sum`). Both compile to identical output. See [Syntax](https://term.surf/guides/language/syntax).
+Concise spelling (shown above) is the default everywhere in Term. Explicit **Base** spelling (`mark base` inside `role code`) writes every tree node verbosely (`save sum, code 0`, `send back, read sum`). Both compile to identical output. See [Syntax](https://term.surf/guides/language/syntax).
 
 ## How the compiler works
 
@@ -506,17 +559,6 @@ Development commands from the repository root:
 | test one package | `pnpm --dir deck/<name> exec node "$PWD/host/line.js" test` |
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for coding conventions and pull request rules.
-
-## Built for humans and coding agents
-
-Term is designed so both human engineers and coding agents write, check, patch, and verify one readable source language without giving up native target ecosystems:
-
-- **One concise default syntax (`1,591` `o200k_base` tokens across the 15-task [`case/token-bench/`](./case/token-bench) suite, matching TypeScript at `1,598` and below Rust at `1,688`)**: explicit verbose spelling remains available via `mark base` inside `role code`.
-- **Single-file language spec embedded in the binary**: `term teach --print` prints the complete concise authoring spec (`term teach <topic> --print` for `syntax`, `proofs`, `dsl`, `stdlib`, `mcp`, or `cli`), and `term show grammar --format gbnf` exports a GBNF grammar for local constrained decoding.
-- **Compiler-verified auto-repair (`term check --fix --format json`)**: a seven-tier repair-safety verifier re-checks candidate edits in memory across 28 deterministic `sure` fixes while refusing behavioral rewrites and proof waivers from auto-apply.
-- **11-tool native MCP server (`term serve mcp`)**: `term_check`, `term_test`, `term_prove`, `term_inspect`, `term_diff`, `term_format`, `term_fix`, `term_patch` (SHA-256 + CST scope guard), `term_speculate` (zero-disk-write diagnostic, proof, and capability deltas), `term_context` (token-budgeted slices with patch hashes), and `term_run` (sandboxed execution with JSONL call traces).
-- **Task capability rows, replayable proofs, and deterministic worlds**: enforce `mark pure` and `need <capability>` (including `model`), compile-time SQL/shell literal-origin guards, replayable `deck.proof` sidecar bundles (`term prove --emit-proof`, `term verify --replay-only`, `term prove --lock-specs`), deterministic test worlds (`term test --deterministic`), and hash-chained record/replay cassettes (`term run --record`, `term replay --diff`).
-- **Reproducible 60-task benchmark harness**: [`case/agent-bench/`](./case/agent-bench) defines 60 graded tasks across `spec-given`, `spec-from-nl`, `iterative-repair`, and `verified-systems` with TypeScript and Rust reference baselines.
 
 ## Guides
 
