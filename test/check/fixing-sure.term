@@ -1,0 +1,957 @@
+note 'Gate 4A verification: concise-default repair-verify, safety lattice, proof-waiver refusal, and all 28 deterministic sure auto-fixes'
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains, name text-contains
+
+load @term/compiler/parser/diagnostic
+  find position
+  find span
+  find edit
+  find fix
+  find diagnostic
+  find diagnose
+  find diagnostic-input
+
+load @term/compiler/compile/program-entry
+  find default-lean
+
+load @term/compiler/fixing
+  find fixable
+  find fixes-of
+  find apply-fixes
+  find verified-fixes-of
+
+load @term/compiler/check/repair-verify
+  find repair-safety
+  find repair-safety-rank
+  find repair-safety-allows-automatic
+  find classify-repair-safety
+  find check-source-in-memory
+  find check-source-with-request
+  find verify-repair-for-diagnostic
+  find verify-repair-in-project
+  find verify-repair-by-recheck
+
+task no-exports
+  take name, like text
+
+  like list, like text
+
+  back make list
+
+task single-base-export
+  take name, like text
+
+  like list, like text
+
+  save out, make list
+  fork test, is-equal(name, 'split')
+    hold
+      push(out, '@term/base/text')
+  back out
+
+task ambiguous-base-export
+  take name, like text
+
+  like list, like text
+
+  save out, make list
+  push(out, '@term/base/list')
+  push(out, '@term/base/path')
+  back out
+
+task local-export
+  take name, like text
+
+  like list, like text
+
+  save out, make list
+  push(out, './helper')
+  back out
+
+task span-at
+  take start-line, like number
+  take start-column, like number
+  take end-line, like number
+  take end-column, like number
+
+  like span
+
+  back
+    make span
+      bind start
+        make position
+          bind line, start-line
+          bind column, start-column
+      bind end
+        make position
+          bind line, end-line
+          bind column, end-column
+
+task all-diagnostics
+  take file, like text
+  take source-text, like text
+
+  like list, like diagnostic
+
+  save result, check-source-in-memory(file, source-text)
+  save out, make list
+  walk result.diagnostics
+    take item
+    push(out, item)
+  walk result.warnings
+    take warning
+    push(out, warning)
+  back out
+
+task find-diagnostic
+  take diagnostics, like list, like diagnostic
+  take target-name, like text
+
+  like maybe, like diagnostic
+
+  walk diagnostics
+    take item
+    fork test, is-equal(item.name, target-name)
+      hold
+        back make some, item
+  back make none
+
+task sure-fixes-only
+  take offered, like list, like fix
+
+  like list, like fix
+
+  save kept, make list
+  walk offered
+    take one
+    fork test, one.sure
+      hold
+        push(kept, one)
+  back kept
+
+# Compile source, find target diagnostic, assert deterministic sure fix exists,
+# verify via real compiler re-check, and confirm final source compiles with 0 errors.
+task prove-sure-fix-clean
+  take file, like text
+  take source-text, like text
+  take expected-name, like text
+
+  like boolean
+
+  save baseline, all-diagnostics(file, source-text)
+  sift find-diagnostic(baseline, expected-name)
+    case none
+      back false
+    case some
+      link found
+      save offered, sure-fixes-only(fixes-of(found, source-text, false, no-exports))
+      fork test, is-equal(offered.length, 0)
+        hold
+          back false
+      save first-fix, get(offered, 0)
+      save outcome, verify-repair-for-diagnostic(file, source-text, found, first-fix)
+      fork test, not(and(outcome.verified, and(outcome.sure, outcome.eliminated-target)))
+        hold
+          back false
+      fork test, is-above(outcome.introduced-count, 0)
+        hold
+          back false
+      save final-check, check-source-in-memory(file, outcome.candidate-text)
+      back final-check.ok
+
+# ---- 1. Repair verifier concise-default, project API, safety lattice & catalog ----
+
+test 'check-source-in-memory uses concise default syntax and check-source-with-request compiles cleanly'
+  save source-text
+    text
+      form point
+        link x, like number
+        link y, like number
+
+      task sum-point
+        take item, like point
+        like number
+        back add(item.x, item.y)
+
+  save direct, check-source-in-memory('concise.term', source-text)
+  save explicit
+    check-source-with-request
+      bind file, 'concise.term'
+      bind source-text, source-text
+      bind resolver, make none
+      bind lean-of, default-lean
+  want hold, direct.ok
+  want hold, is-equal(direct.diagnostics.length, 0)
+  want hold, explicit.ok
+  want hold, is-equal(explicit.diagnostics.length, 0)
+
+test 'verify-repair-in-project verifies a deterministic sure fix with explicit resolver and lean-of'
+  save source-text
+    text
+      task helper
+        take value, like number
+        like number
+        note private
+        back value
+
+      task caller
+        take value, like number
+        like number
+        back helper(value)
+
+  save baseline, all-diagnostics('project.term', source-text)
+  save verified, false
+  sift find-diagnostic(baseline, 'note-private')
+    case some
+      link found
+      save offered, sure-fixes-only(fixes-of(found, source-text, false, no-exports))
+      fork test, is-above(offered.length, 0)
+        hold
+          save outcome
+            verify-repair-in-project
+              bind file, 'project.term'
+              bind source-text, source-text
+              bind candidate-fix, get(offered, 0)
+              bind target-diagnostic, found
+              bind resolver, make none
+              bind lean-of, default-lean
+          save verified, and(outcome.verified, and(outcome.sure, outcome.eliminated-target))
+    case none
+      save verified, false
+  want hold, verified
+
+test 'classify-repair-safety classifies all new sure diagnostics in tiers 1-4 and blocks proof waivers'
+  save empty-fix
+    make fix
+      bind title, 'noop'
+      bind sure, true
+      bind edits, make list
+
+  want hold, repair-safety-allows-automatic(classify-repair-safety('unexpected-node', empty-fix))
+  want hold, repair-safety-allows-automatic(classify-repair-safety('syntax-error', empty-fix))
+  want hold, repair-safety-allows-automatic(classify-repair-safety('raise-bound', empty-fix))
+  want hold, repair-safety-allows-automatic(classify-repair-safety('sole-unearned', empty-fix))
+  want hold, repair-safety-allows-automatic(classify-repair-safety('missing-wait', empty-fix))
+  want hold, repair-safety-allows-automatic(classify-repair-safety('effect-error', empty-fix))
+  want hold, repair-safety-allows-automatic(classify-repair-safety('async-argument', empty-fix))
+  want hold, repair-safety-allows-automatic(classify-repair-safety('type-mismatch', empty-fix))
+  want hold, repair-safety-allows-automatic(classify-repair-safety('keyword-import', empty-fix))
+  want hold, repair-safety-allows-automatic(classify-repair-safety('stale-tell', empty-fix))
+  want hold, repair-safety-allows-automatic(classify-repair-safety('dead-restart', empty-fix))
+  want hold, repair-safety-allows-automatic(classify-repair-safety('thin-catch-all', empty-fix))
+  want hold, repair-safety-allows-automatic(classify-repair-safety('stray-save', empty-fix))
+  want hold, repair-safety-allows-automatic(classify-repair-safety('unused-binding', empty-fix))
+  want hold, repair-safety-allows-automatic(classify-repair-safety('redundant-mark-lean', empty-fix))
+  want hold, not(repair-safety-allows-automatic(classify-repair-safety('duplicate-definition', empty-fix)))
+
+  save axiom-edits, make list
+  push axiom-edits
+    make edit
+      bind span, span-at(0, 0, 0, 0)
+      bind text, 'axiom bad'
+      bind was, ''
+  save axiom-fix
+    make fix
+      bind title, 'waive with axiom'
+      bind sure, true
+      bind edits, axiom-edits
+  want hold, is-equal(to-text(classify-repair-safety('syntax-error', axiom-fix)), 'proof-waiver')
+
+  save roam-edits, make list
+  push roam-edits
+    make edit
+      bind span, span-at(0, 0, 0, 0)
+      bind text, '  mark roam'
+      bind was, ''
+  save roam-fix
+    make fix
+      bind title, 'waive with roam'
+      bind sure, true
+      bind edits, roam-edits
+  want hold, is-equal(to-text(classify-repair-safety('syntax-error', roam-fix)), 'proof-waiver')
+
+test 'fixable catalog registers all deterministic sure diagnostics and keeps skeletons as guess'
+  save catalog, fixable()
+  want hold, is-equal(to-text(catalog.get('note-private')), 'sure')
+  want hold, is-equal(to-text(catalog.get('note-metadata')), 'sure')
+  want hold, is-equal(to-text(catalog.get('unknown-arm-field')), 'sure')
+  want hold, is-equal(to-text(catalog.get('bare-value-word')), 'sure')
+  want hold, is-equal(to-text(catalog.get('syntax-error')), 'sure')
+  want hold, is-equal(to-text(catalog.get('unexpected-node')), 'sure')
+  want hold, is-equal(to-text(catalog.get('type-mismatch')), 'sure')
+  want hold, is-equal(to-text(catalog.get('unknown-name')), 'sure')
+  want hold, is-equal(to-text(catalog.get('sole-unearned')), 'sure')
+  want hold, is-equal(to-text(catalog.get('missing-wait')), 'sure')
+  want hold, is-equal(to-text(catalog.get('effect-error')), 'sure')
+  want hold, is-equal(to-text(catalog.get('async-argument')), 'sure')
+  want hold, is-equal(to-text(catalog.get('raise-bound')), 'sure')
+  want hold, is-equal(to-text(catalog.get('stale-tell')), 'sure')
+  want hold, is-equal(to-text(catalog.get('dead-restart')), 'sure')
+  want hold, is-equal(to-text(catalog.get('thin-catch-all')), 'sure')
+  want hold, is-equal(to-text(catalog.get('stray-save')), 'sure')
+  want hold, is-equal(to-text(catalog.get('unused-binding')), 'sure')
+  want hold, is-equal(to-text(catalog.get('keyword-import')), 'sure')
+  want hold, is-equal(to-text(catalog.get('redundant-mark-lean')), 'sure')
+  want hold, is-equal(to-text(catalog.get('non-exhaustive')), 'guess')
+  want hold, is-equal(to-text(catalog.get('incomplete-instance')), 'guess')
+  want hold, is-equal(to-text(catalog.get('typed-hole')), 'guess')
+
+# ---- 2. Deterministic sure fixes 1-28 ----
+
+test 'fix 1 (note-private) and fix 2 (note-metadata) verify clean'
+  save private-source
+    text
+      task hidden
+        like number
+        note private
+        back 1
+
+      task caller
+        like number
+        back hidden()
+  want hold, prove-sure-fix-clean('fix1.term', private-source, 'note-private')
+
+  save metadata-source
+    text
+      task delayed
+        note async
+        like number
+        back 1
+  want hold, prove-sure-fix-clean('fix2.term', metadata-source, 'note-metadata')
+
+test 'fix 3 (unknown-arm-field) and fix 4 (bare-value-word) verify clean'
+  save arm-source
+    text
+      form pair
+        case both
+          link left, like number
+          link right, like number
+
+      task read-left
+        take value, like pair
+        like number
+        sift value
+          case both
+            link lft
+            link right
+            back add(lft, right)
+  save arm-diags, all-diagnostics('fix3.term', arm-source)
+  save arm-ok, false
+  sift find-diagnostic(arm-diags, 'unknown-arm-field')
+    case some
+      link found
+      save offered, sure-fixes-only(fixes-of(found, arm-source, false, no-exports))
+      fork test, is-above(offered.length, 0)
+        hold
+          save applied, apply-fixes(arm-source, offered)
+          save arm-ok, and(is-equal(applied.refused.length, 0), text-contains(applied.text, 'link left'))
+    case none
+      save arm-ok, false
+  want hold, arm-ok
+
+  save bare-source
+    text
+      task check-bare
+        like text
+        save out, text
+        back out
+  save bare-diags, all-diagnostics('fix4.term', bare-source)
+  save bare-ok, false
+  sift find-diagnostic(bare-diags, 'bare-value-word')
+    case some
+      link found
+      save offered, sure-fixes-only(fixes-of(found, bare-source, false, no-exports))
+      fork test, is-above(offered.length, 0)
+        hold
+          save applied, apply-fixes(bare-source, offered)
+          save bare-ok, and(is-equal(applied.refused.length, 0), text-contains(applied.text, 'read text'))
+    case none
+      save bare-ok, false
+  want hold, bare-ok
+
+test 'fix 5 (legacy a/b member access -> a.b) verifies clean'
+  save source-text
+    text
+      form box
+        link value, like number
+
+      task unwrap
+        take item, like box
+        like number
+        back item/value
+  want hold, prove-sure-fix-clean('fix5.term', source-text, 'unexpected-node')
+
+test 'fix 6 (find x as y -> find x, name y) applies cleanly as sure'
+  save source-text
+    text
+      load @term/base/text
+        find split as split-text
+
+      task noop
+        like number
+        back 0
+  save diags, all-diagnostics('fix6.term', source-text)
+  save fixed, false
+  sift find-diagnostic(diags, 'unexpected-node')
+    case some
+      link found
+      save offered, sure-fixes-only(fixes-of(found, source-text, false, no-exports))
+      fork test, is-above(offered.length, 0)
+        hold
+          save applied, apply-fixes(source-text, offered)
+          save fixed
+            and is-equal(applied.refused.length, 0)
+              and(text-contains(applied.text, 'find split, name split-text'), not(text-contains(applied.text, ' as ')))
+    case none
+      save fixed, false
+  want hold, fixed
+
+test 'fix 7 (like hash, like K, like V -> indented siblings) verifies clean'
+  save return-source
+    text
+      task empty-counts
+        like hash, like text, like number
+        back make hash
+  want hold, prove-sure-fix-clean('fix7-return.term', return-source, 'unexpected-node')
+
+  save param-source
+    text
+      task read-counts
+        take counts, like hash, like text, like number
+        like boolean
+        back counts.has('a')
+  want hold, prove-sure-fix-clean('fix7-param.term', param-source, 'unexpected-node')
+
+test 'fix 8 (comma-chained like T, like U on non-generic T -> indented siblings) verifies clean'
+  save source-text
+    text
+      form duo
+        head first
+        head second
+        link left, like first
+        link right, like second
+
+      task build-duo
+        take left, like text
+        take right, like number
+        like duo, like text, like number
+        back
+          make duo
+            bind left, left
+            bind right, right
+  want hold, prove-sure-fix-clean('fix8.term', source-text, 'unexpected-node')
+
+test 'fix 9 (add(a, b) on text -> template) verifies clean'
+  save source-text
+    text
+      task greet
+        take prefix, like text
+        take who, like text
+        like text
+        back add(prefix, who)
+  want hold, prove-sure-fix-clean('fix9.term', source-text, 'type-mismatch')
+
+test 'fix 10 (bind k, v inside make hash -> save k, v) verifies clean'
+  save source-text
+    text
+      task scores
+        like hash
+          like text
+          like number
+        back
+          make hash
+            bind alice, 10
+            bind bob, 20
+  want hold, prove-sure-fix-clean('fix10.term', source-text, 'unknown-name')
+
+test 'fix 11 (make find -> make hash) verifies clean'
+  save source-text
+    text
+      task table
+        like hash
+          like text
+          like number
+        back
+          make find
+            save 'one', 1
+  want hold, prove-sure-fix-clean('fix11.term', source-text, 'unexpected-node')
+
+test 'fix 12 (save k, v inside make <record> -> bind k, v) verifies clean'
+  save source-text
+    text
+      form point
+        link x, like number
+        link y, like number
+
+      task origin
+        like point
+        back
+          make point
+            save x, 0
+            bind y, 0
+  want hold, prove-sure-fix-clean('fix12.term', source-text, 'unexpected-node')
+
+test 'fix 13 (like decimal -> like float) verifies clean'
+  save source-text
+    text
+      task half-ratio
+        take ratio, like decimal
+        like float
+        back ratio
+  want hold, prove-sure-fix-clean('fix13.term', source-text, 'unknown-name')
+
+test 'fix 14 (unique @term/base/* import is sure; ambiguous, non-base, or local typo stays guess)'
+  save source-text
+    text
+      task cut-words
+        take line, like text
+        like list, like text
+        back split(line, ',')
+  save diags, all-diagnostics('fix14.term', source-text)
+  save unique-sure, false
+  save unique-inserted, false
+  save ambiguous-guess, false
+  save non-base-guess, false
+  save typo-guess, false
+
+  sift find-diagnostic(diags, 'unknown-name')
+    case some
+      link found
+      save offered-unique, fixes-of(found, source-text, true, single-base-export)
+      fork test, is-equal(offered-unique.length, 1)
+        hold
+          save unique-sure, get(offered-unique, 0).sure
+          save applied, apply-fixes(source-text, offered-unique)
+          save unique-inserted
+            and text-contains(applied.text, 'load @term/base/text')
+              text-contains(applied.text, 'find split')
+      save offered-ambiguous, fixes-of(found, source-text, true, ambiguous-base-export)
+      fork test, is-equal(offered-ambiguous.length, 2)
+        hold
+          save ambiguous-guess, and(not(get(offered-ambiguous, 0).sure), not(get(offered-ambiguous, 1).sure))
+      save offered-local, fixes-of(found, source-text, true, local-export)
+      fork test, is-equal(offered-local.length, 1)
+        hold
+          save non-base-guess, not(get(offered-local, 0).sure)
+    case none
+      save unique-sure, false
+
+  save typo-diagnostic
+    diagnose
+      make unknown-name
+      make diagnostic-input
+        bind file, 'fix14-typo.term'
+        bind span, span-at(3, 7, 3, 12)
+        bind message, make some, 'unknown name "split"'
+        bind hint, make some, 'did you mean "spilt"?'
+  save offered-typo, fixes-of(typo-diagnostic, source-text, true, single-base-export)
+  fork test, is-equal(offered-typo.length, 1)
+    hold
+      save typo-guess, not(get(offered-typo, 0).sure)
+
+  want hold, unique-sure
+  want hold, unique-inserted
+  want hold, ambiguous-guess
+  want hold, non-base-guess
+  want hold, typo-guess
+
+test 'fix 15 (sole-unearned -> insert mark sole under enclosing form) verifies clean'
+  save source-text
+    text
+      form token
+        mark sole
+        link id, like number
+
+      form envelope
+        link inner, like token
+  want hold, prove-sure-fix-clean('fix15.term', source-text, 'sole-unearned')
+
+test 'fix 16 (missing-wait -> atomic wait + mark async sure fix)'
+  save sync-source
+    text
+      task fetch-item
+        mark async
+        like text
+        back 'ok'
+
+      task load-summary
+        like text
+        save answer, fetch-item()
+        back answer
+  save diagnostic-sync
+    diagnose
+      make missing-wait
+      make diagnostic-input
+        bind file, 'fix16.term'
+        bind span, span-at(7, 15, 7, 27)
+        bind message, make some, '"fetch-item" answers a promise, and nothing waits for it'
+  save offered-sync, fixes-of(diagnostic-sync, sync-source, false, no-exports)
+  want hold, is-minimum(offered-sync.length, 2)
+  want hold, get(offered-sync, 0).sure
+  want hold, not(get(offered-sync, 1).sure)
+  save applied-sync, apply-fixes(sync-source, sure-fixes-only(offered-sync))
+  want hold, is-equal(applied-sync.refused.length, 0)
+  want hold, text-contains(applied-sync.text, 'wait fetch-item()')
+  want hold, text-contains(applied-sync.text, '  mark async')
+
+  save async-source
+    text
+      task fetch-item
+        mark async
+        like text
+        back 'ok'
+
+      task load-summary
+        mark async
+        like text
+        save answer, fetch-item()
+        back answer
+  save diagnostic-async
+    diagnose
+      make missing-wait
+      make diagnostic-input
+        bind file, 'fix16b.term'
+        bind span, span-at(8, 15, 8, 27)
+        bind message, make some, '"fetch-item" answers a promise, and nothing waits for it'
+  save offered-async, sure-fixes-only(fixes-of(diagnostic-async, async-source, false, no-exports))
+  want hold, is-equal(offered-async.length, 1)
+  want hold, is-equal(get(offered-async, 0).edits.length, 1)
+  save applied-async, apply-fixes(async-source, offered-async)
+  want hold, text-contains(applied-async.text, 'wait fetch-item()')
+
+test 'fix 17 (effect-error missing mark async inserts mark async as sure, and ignores sync-callee await)'
+  save source-text
+    text
+      task fetch-count
+        mark async
+        like number
+        back 7
+
+      task load-count
+        like number
+        back fetch-count()
+  save effect-diagnostic
+    diagnose
+      make effect-error
+      make diagnostic-input
+        bind file, 'fix17.term'
+        bind span, span-at(7, 7, 7, 20)
+        bind message, make some, '"fetch-count" is async, and this call is in a task that is not: mark the task `mark async`, or write `tick fetch-count` to start it without waiting'
+  save offered, sure-fixes-only(fixes-of(effect-diagnostic, source-text, false, no-exports))
+  want hold, is-equal(offered.length, 1)
+  save applied, apply-fixes(source-text, offered)
+  want hold, is-equal(applied.refused.length, 0)
+  want hold, text-contains(applied.text, 'task load-count\n  mark async')
+  want hold, check-source-in-memory('fix17.term', applied.text).ok
+
+  save sync-await-source
+    text
+      task plain
+        like number
+        back 42
+
+      task caller
+        mark async
+        like number
+        back
+          call plain
+            wait true
+  save sync-diags, all-diagnostics('fix17-sync.term', sync-await-source)
+  save sync-sure-count, -1
+  sift find-diagnostic(sync-diags, 'effect-error')
+    case some
+      link found
+      save sync-sure-count, sure-fixes-only(fixes-of(found, sync-await-source, false, no-exports)).length
+    case none
+      save sync-sure-count, -1
+  want hold, is-equal(sync-sure-count, 0)
+
+test 'fix 18 (async-argument inserts mark async under parameter like task, not caller) verifies clean'
+  save source-text
+    text
+      task run-callback
+        take handler
+          like task
+            like number
+        like number
+        back handler()
+
+      task async-answer
+        mark async
+        like number
+        back 42
+
+      task caller
+        mark async
+        like number
+        back run-callback(async-answer)
+  save baseline, all-diagnostics('fix18.term', source-text)
+  save fixed-correctly, false
+  sift find-diagnostic(baseline, 'async-argument')
+    case some
+      link found
+      save offered, sure-fixes-only(fixes-of(found, source-text, false, no-exports))
+      fork test, is-above(offered.length, 0)
+        hold
+          save applied, apply-fixes(source-text, offered)
+          save fixed-correctly
+            and is-equal(applied.refused.length, 0)
+              text-contains(applied.text, '    like task\n      mark async')
+    case none
+      save fixed-correctly, false
+  want hold, fixed-correctly
+
+test 'fix 19 (raise-bound missing halt) and fix 20 (raise-bound dead halt) verify clean'
+  save missing-halt-source
+    text
+      form exception
+        head props
+        link note, like text
+        link link, like props
+
+      form lack
+        like exception
+          bind note, 'Missing'
+          link detail, like text
+
+      task strict
+        take count, like number
+        like number
+        halt lack
+        fork test, is-above(count, 10)
+          hold
+            halt 'Too big'
+        back count
+  want hold, prove-sure-fix-clean('fix19.term', missing-halt-source, 'raise-bound')
+
+  save dead-halt-source
+    text
+      task calm
+        like number
+        halt failure
+        back 1
+  want hold, prove-sure-fix-clean('fix20.term', dead-halt-source, 'raise-bound')
+
+test 'fix 21 (stale-tell -> delete unused tell block) applies cleanly as sure'
+  save source-text
+    text
+      tell @demo/missing-error
+        note 'never raised'
+
+      task greet
+        like text
+        back 'hi'
+  save stale-diagnostic
+    diagnose
+      make stale-tell
+      make diagnostic-input
+        bind file, 'fix21.term'
+        bind span, span-at(0, 0, 1, 21)
+        bind message, make some, '"@demo/missing-error" is declared but nothing in this program can raise it, so this tell is stale'
+  save offered, sure-fixes-only(fixes-of(stale-diagnostic, source-text, false, no-exports))
+  want hold, is-equal(offered.length, 1)
+  save applied, apply-fixes(source-text, offered)
+  want hold, is-equal(applied.refused.length, 0)
+  want hold, not(text-contains(applied.text, 'tell @demo/missing-error'))
+  want hold, text-contains(applied.text, 'task greet')
+
+test 'fix 22 (dead-restart -> replace transient with temporary) applies cleanly as sure'
+  save source-text
+    text
+      task build-worker
+        like number
+        save spec
+          make worker
+            bind name, 'calm'
+            bind restart
+              make transient
+        back 0
+  save restart-diagnostic
+    diagnose
+      make dead-restart
+      make diagnostic-input
+        bind file, 'fix22.term'
+        bind span, span-at(3, 4, 6, 22)
+        bind message, make some, 'the transient worker "calm" can raise nothing, so it is never restarted: a transient worker restarts only when its work raises'
+  save offered, sure-fixes-only(fixes-of(restart-diagnostic, source-text, false, no-exports))
+  want hold, is-equal(offered.length, 1)
+  save applied, apply-fixes(source-text, offered)
+  want hold, is-equal(applied.refused.length, 0)
+  want hold, text-contains(applied.text, 'make temporary')
+  want hold, not(text-contains(applied.text, 'make transient'))
+
+test 'fix 23 (thin-catch-all -> replace miss with case <only>) verifies clean'
+  save source-text
+    text
+      form color
+        case red
+        case blue
+
+      task code-of
+        take tint, like color
+        like number
+        sift tint
+          case red
+            back 1
+          miss
+            back 2
+  want hold, prove-sure-fix-clean('fix23.term', source-text, 'thin-catch-all')
+
+test 'fix 24 (stray-save -> rename typo local) verifies clean'
+  save source-text
+    text
+      task add-total
+        take total, like number
+        like number
+        save totl, add(total, 1)
+        back total
+  want hold, prove-sure-fix-clean('fix24.term', source-text, 'stray-save')
+
+test 'fix 25 (unused-binding -> delete pure dead save, keep impure call save)'
+  save pure-source
+    text
+      task keep-clean
+        take value, like number
+        like number
+        save unused-number, 42
+        back value
+  want hold, prove-sure-fix-clean('fix25-pure.term', pure-source, 'unused-binding')
+
+  save impure-source
+    text
+      task side-effect
+        like number
+        back 1
+
+      task keep-impure
+        take value, like number
+        like number
+        save unused-call, side-effect()
+        back value
+  save impure-diags, all-diagnostics('fix25-impure.term', impure-source)
+  save impure-sure-count, -1
+  sift find-diagnostic(impure-diags, 'unused-binding')
+    case some
+      link found
+      save impure-sure-count, sure-fixes-only(fixes-of(found, impure-source, false, no-exports)).length
+    case none
+      save impure-sure-count, -1
+  want hold, is-equal(impure-sure-count, 0)
+
+test 'fix 26 (keyword-import -> append , name <word>-<module-tail>) applies cleanly as sure'
+  save source-text
+    text
+      load @term/base/file
+        find read
+
+      task check
+        like number
+        back 0
+  save keyword-diagnostic
+    diagnose
+      make keyword-import
+      make diagnostic-input
+        bind file, 'fix26.term'
+        bind span, span-at(1, 2, 1, 11)
+        bind message, make some, '`find read` is never reached by that name: `read(...)` is Term\'s own word, read before any import'
+  save offered, sure-fixes-only(fixes-of(keyword-diagnostic, source-text, false, no-exports))
+  want hold, is-equal(offered.length, 1)
+  save applied, apply-fixes(source-text, offered)
+  want hold, is-equal(applied.refused.length, 0)
+  want hold, text-contains(applied.text, 'find read, name read-file')
+
+test 'fix 27 (recursive generic missing type argument -> like <name> <params>) verifies clean'
+  save source-text
+    text
+      form chain
+        head item
+        case empty
+        case node
+          link value, like item
+          link rest, like chain
+  want hold, prove-sure-fix-clean('fix27.term', source-text, 'type-mismatch')
+
+test 'fix 28 (redundant-mark-lean -> remove obsolete mark lean line) applies cleanly as sure'
+  save source-text
+    text
+      role code
+        mark lean
+        take file, glob '*.term'
+  save lean-diagnostic
+    diagnose
+      make note-metadata
+      make diagnostic-input
+        bind file, 'role.term'
+        bind span, span-at(1, 2, 1, 11)
+        bind message, make some, 'redundant mark lean'
+  save raw-diagnostic
+    make diagnostic
+      bind code, lean-diagnostic.code
+      bind name, 'redundant-mark-lean'
+      bind message, 'redundant `mark lean`: concise syntax is the default'
+      bind file, 'role.term'
+      bind span, span-at(1, 2, 1, 11)
+      bind markers, lean-diagnostic.markers
+      bind severity, lean-diagnostic.severity
+  save offered, sure-fixes-only(fixes-of(raw-diagnostic, source-text, false, no-exports))
+  want hold, is-equal(offered.length, 1)
+  save applied, apply-fixes(source-text, offered)
+  want hold, is-equal(applied.refused.length, 0)
+  want hold, not(text-contains(applied.text, 'mark lean'))
+  want hold, text-contains(applied.text, 'role code')
+  want hold, text-contains(applied.text, 'take file')
+
+# ---- 3. Skeletons remain sure = false ----
+
+test 'non-exhaustive and incomplete-instance remain sure = false guesses'
+  save enum-source
+    text
+      form light
+        case red
+        case green
+
+      task label
+        take current, like light
+        like text
+        sift current
+          case red
+            back 'stop'
+  save enum-diags, all-diagnostics('skeleton1.term', enum-source)
+  save enum-stays-guess, false
+  sift find-diagnostic(enum-diags, 'non-exhaustive')
+    case some
+      link found
+      save offered, fixes-of(found, enum-source, false, no-exports)
+      save enum-stays-guess, and(is-above(offered.length, 0), not(get(offered, 0).sure))
+    case none
+      save enum-stays-guess, false
+  want hold, enum-stays-guess
+
+  save mask-source
+    text
+      mask named
+        task show-name
+          take self
+          like text
+
+      form item
+        link value, like text
+        wear named
+  save mask-diags, all-diagnostics('skeleton2.term', mask-source)
+  save mask-stays-guess, false
+  sift find-diagnostic(mask-diags, 'incomplete-instance')
+    case some
+      link found
+      save offered, fixes-of(found, mask-source, false, no-exports)
+      save mask-stays-guess, and(is-above(offered.length, 0), not(get(offered, 0).sure))
+    case none
+      save mask-stays-guess, false
+  want hold, mask-stays-guess

@@ -1,0 +1,830 @@
+# Compile-time literal-origin guard against SQL and shell command injection.
+#
+# Refuses dynamically constructed strings (template interpolation, string
+# concatenation, join/format calls, or locals tainted by them) passed into SQL
+# query sinks (`injection/sql-dynamic`) or process/shell command sinks
+# (`injection/shell-dynamic`).
+#
+# Tasks explicitly annotated with `mark unsafe` opt out of this check.
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find contains
+  find index-of
+  find substring
+  find to-lower-case
+
+load ../parser/diagnostic
+  find diagnostic
+  find marker
+  find severity
+  find span
+
+load ../compile/node
+  find statement
+  find expression
+  find template-part
+  find binary-op
+
+form origin-tracker
+  mark shared
+  link origins
+    like hash
+      like text
+      like text
+  link list-has-shell-flag
+    like hash
+      like text
+      like boolean
+  link list-has-dynamic
+    like hash
+      like text
+      like boolean
+  link diagnostics, like list, like diagnostic
+
+task span-file-text
+  take location, like span
+
+  like text
+
+  mark private
+
+  sift location.file
+    case some
+      link written
+      back written
+    case none
+      back ''
+
+task is-standard-sink-implementation
+  take file-path, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or contains(file-path, 'deck/base/code/database/')
+      or
+        contains(file-path, 'base/code/database/')
+        or
+          contains(file-path, 'deck/base/code/process/')
+          or
+            contains(file-path, 'base/code/process/')
+            contains(file-path, 'deck/application/code/base/native/')
+
+task strip-suffix-name
+  take name, like text
+
+  like text
+
+  mark private
+
+  save split-at, index-of(name, '__')
+
+  fork test, is-above(split-at, 0)
+    hold
+      back substring(name, 0, split-at)
+  back name
+
+task is-sql-direct-sink
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  save bare, strip-suffix-name(name)
+
+  back
+    or is-equal(bare, 'exec-sql')
+      or
+        is-equal(bare, 'query-all')
+        or
+          is-equal(bare, 'query-one')
+          or
+            is-equal(bare, 'pg-query-all')
+            or(is-equal(bare, 'pg-query-one'), is-equal(bare, 'pg-execute'))
+
+task is-sql-member-sink
+  take member-name, like text
+
+  like boolean
+
+  mark private
+
+  back or(is-equal(member-name, 'query'), is-equal(member-name, 'exec'))
+
+task is-process-sink
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  save bare, strip-suffix-name(name)
+
+  back
+    or is-equal(bare, 'run')
+      or
+        is-equal(bare, 'run-attached')
+        or
+          is-equal(bare, 'run-with-input')
+          or(is-equal(bare, 'run-wait'), is-equal(bare, 'start-child'))
+
+task is-shell-binary-name
+  take command, like text
+
+  like boolean
+
+  mark private
+
+  save lowered, to-lower-case(command)
+
+  back
+    or is-equal(lowered, 'sh')
+      or
+        is-equal(lowered, '/bin/sh')
+        or
+          is-equal(lowered, 'bash')
+          or
+            is-equal(lowered, '/bin/bash')
+            or
+              is-equal(lowered, 'zsh')
+              or
+                is-equal(lowered, '/bin/zsh')
+                or
+                  is-equal(lowered, 'cmd')
+                  or
+                    is-equal(lowered, 'cmd.exe')
+                    or(is-equal(lowered, 'powershell'), is-equal(lowered, 'pwsh'))
+
+task is-shell-eval-flag
+  take flag-text, like text
+
+  like boolean
+
+  mark private
+
+  save lowered, to-lower-case(flag-text)
+  back or(is-equal(lowered, '-c'), is-equal(lowered, '/c'))
+
+task is-string-builder-call
+  take callee-name, like text
+
+  like boolean
+
+  mark private
+
+  save bare, strip-suffix-name(callee-name)
+
+  back
+    or is-equal(bare, 'concat')
+      or
+        is-equal(bare, 'join')
+        or
+          is-equal(bare, 'format')
+          or(is-equal(bare, 'replace'), is-equal(bare, 'replace-all'))
+
+task variable-name-of
+  take value-expression, like expression
+
+  like text
+
+  mark private
+
+  sift value-expression
+    case variable
+      link name, name variable-name
+      back variable-name
+    miss back ''
+
+task string-literal-of
+  take value-expression, like expression
+  take tracker, like origin-tracker
+
+  like maybe, like text
+
+  mark private
+
+  sift value-expression
+    case string
+      link value, name literal-value
+      back make some, literal-value
+    case template
+      link parts, name template-parts
+      save joined, ''
+      walk template-parts
+        take part
+        sift part
+          case chunk
+            link value, name chunk-text
+            save joined, '{joined}{chunk-text}'
+          case value
+            back make none
+      back make some, joined
+    miss back make none
+
+task template-has-interpolation
+  take parts, like list, like template-part
+
+  like boolean
+
+  mark private
+
+  walk parts
+    take part
+    sift part
+      case value
+        back true
+      case chunk
+        save nothing, 0
+  back false
+
+task is-plus-operator
+  take operator, like binary-op
+
+  like boolean
+
+  mark private
+
+  sift operator
+    case plus
+      back true
+    miss back false
+
+# Classify an expression's origin as `'literal'`, `'dynamic'`, or `'variable'`.
+task classify-expression
+  take value-expression, like expression
+  take tracker, like origin-tracker
+
+  like text
+
+  mark private
+
+  sift value-expression
+    case string
+      back 'literal'
+    case template
+      link parts, name template-parts
+      fork test, template-has-interpolation(template-parts)
+        hold
+          back 'dynamic'
+      back 'literal'
+    case variable
+      link name, name variable-name
+      fork test, tracker.origins.has(variable-name)
+        hold
+          back tracker.origins.get(variable-name)
+      back 'variable'
+    case binary
+      link op, name operator
+      link left, name left-expression
+      link right, name right-expression
+      fork test, is-plus-operator(operator)
+        hold
+          save left-origin, classify-expression(left-expression, tracker)
+          save right-origin, classify-expression(right-expression, tracker)
+          fork test, and(is-equal(left-origin, 'literal'), is-equal(right-origin, 'literal'))
+            hold
+              back 'literal'
+          fork test
+            or is-equal(left-origin, 'dynamic')
+              or
+                is-equal(right-origin, 'dynamic')
+                or(is-equal(left-origin, 'literal'), is-equal(right-origin, 'literal'))
+            hold
+              back 'dynamic'
+      back 'variable'
+    case call
+      link callee, name call-callee
+      link args, name call-arguments
+      save callee-name, variable-name-of(call-callee)
+      fork test, is-string-builder-call(callee-name)
+        hold
+          save all-literal, true
+          walk call-arguments
+            take argument
+            fork test, is-unequal(classify-expression(argument, tracker), 'literal')
+              hold
+                save all-literal, false
+          fork test, all-literal
+            hold
+              back 'literal'
+          back 'dynamic'
+      back 'variable'
+    miss back 'variable'
+
+task make-injection-diagnostic
+  take diagnostic-name, like text
+  take message, like text
+  take file-name, like text
+  take location, like span
+  take hint, like text
+
+  like diagnostic
+
+  mark private
+
+  save markers, like list, like marker
+    make list
+  save one-marker, make marker, bind span, location
+  markers.push(one-marker)
+
+  back
+    make diagnostic
+      bind code, 9003
+      bind rule, make none
+      bind name, diagnostic-name
+      bind message, message
+      bind file, file-name
+      bind span, location
+      bind markers, markers
+      bind hint, hint
+      bind severity, make error
+
+task find-call-argument
+  take arguments, like list, like expression
+  take argument-names, like list, like text
+  take wanted-name, like text
+  take fallback-index, like number
+
+  like maybe, like expression
+
+  mark private
+
+  save index, 0
+
+  walk test
+    hook test, and(is-below(index, argument-names.length), is-below(index, arguments.length))
+    hook hold
+      fork test, is-equal(get(argument-names, index), wanted-name)
+        hold
+          save matched-argument, get(arguments, index)
+          back make some, matched-argument
+      save index, add(index, 1)
+  fork test, and(is-minimum(fallback-index, 0), is-below(fallback-index, arguments.length))
+    hold
+      save fallback-argument, get(arguments, fallback-index)
+      back make some, fallback-argument
+  back make none
+
+task array-items-of
+  take value-expression, like expression
+
+  like maybe, like list, like expression
+
+  mark private
+
+  sift value-expression
+    case array
+      link items, name array-items
+      back make some, array-items
+    case record
+      link name, name record-name
+      link positional, name record-positional
+      fork test, is-equal(record-name, 'list')
+        hold
+          back make some, record-positional
+      back make none
+    miss back make none
+
+task array-has-dynamic-shell-eval
+  take items, like list, like expression
+  take tracker, like origin-tracker
+
+  like boolean
+
+  mark private
+
+  save saw-eval-flag, false
+  save index, 0
+
+  walk test
+    hook test, is-below(index, items.length)
+    hook hold
+      save item, get(items, index)
+      sift string-literal-of(item, tracker)
+        case some
+          link text-value
+          fork test, is-shell-eval-flag(text-value)
+            hold
+              save saw-eval-flag, true
+              save index, add(index, 1)
+              turn next
+        case none
+          save nothing, 0
+      fork test, saw-eval-flag
+        hold
+          save item-origin, classify-expression(item, tracker)
+          fork test, is-equal(item-origin, 'dynamic')
+            hold
+              back true
+      save index, add(index, 1)
+  back false
+
+task check-call-expression
+  take callee, like expression
+  take arguments, like list, like expression
+  take argument-names, like list, like text
+  take call-span, like span
+  take file-name, like text
+  take inside-guard, like boolean
+  take tracker, like origin-tracker
+
+  like void
+
+  mark private
+
+  save direct-name, variable-name-of(callee)
+
+  fork test, is-unequal(direct-name, '')
+    hold
+      # Track `push(list-var, item)` on local command-argument lists
+      fork test, and(is-equal(strip-suffix-name(direct-name), 'push'), is-minimum(arguments.length, 2))
+        hold
+          save list-variable, variable-name-of(get(arguments, 0))
+          fork test, is-unequal(list-variable, '')
+            hold
+              save pushed-item, get(arguments, 1)
+              sift string-literal-of(pushed-item, tracker)
+                case some
+                  link pushed-text
+                  fork test, is-shell-eval-flag(pushed-text)
+                    hold
+                      save tracker.list-has-shell-flag.{list-variable}, true
+                case none
+                  save nothing, 0
+              fork test, is-equal(classify-expression(pushed-item, tracker), 'dynamic')
+                hold
+                  save tracker.list-has-dynamic.{list-variable}, true
+      # 1. Direct SQL sinks
+      fork test, is-sql-direct-sink(direct-name)
+        hold
+          save fallback-index, 1
+          fork test, is-equal(arguments.length, 1)
+            hold
+              save fallback-index, 0
+          sift find-call-argument(arguments, argument-names, 'sql', fallback-index)
+            case some
+              link sql-argument
+              save sql-origin, classify-expression(sql-argument, tracker)
+              fork test, is-unequal(sql-origin, 'literal')
+                hold
+                  tracker.diagnostics.push
+                    make-injection-diagnostic
+                      'injection/sql-dynamic'
+                      'SQL query passed to "{direct-name}" is not a compile-time literal (origin: {sql-origin})'
+                      file-name
+                      call-span
+                      'pass a static SQL string literal with `?` or `$1` placeholders and bind dynamic values through `params`, or mark the task `mark unsafe`'
+            case none
+              save nothing, 0
+      # 2. Direct process / shell sinks
+      fork test, is-process-sink(direct-name)
+        hold
+          save command-argument, find-call-argument(arguments, argument-names, 'command', 0)
+          sift command-argument
+            case none
+              save command-argument, find-call-argument(arguments, argument-names, 'program', 0)
+            case some
+              save nothing, 0
+          sift command-argument
+            case some
+              link command-expression
+              save command-origin, classify-expression(command-expression, tracker)
+              fork test, is-equal(command-origin, 'dynamic')
+                hold
+                  tracker.diagnostics.push
+                    make-injection-diagnostic
+                      'injection/shell-dynamic'
+                      'command passed to "{direct-name}" is dynamically constructed (potential command injection)'
+                      file-name
+                      call-span
+                      'pass a static executable name literal with separate argument elements, or mark the task `mark unsafe`'
+              sift string-literal-of(command-expression, tracker)
+                case some
+                  link binary-name
+                  fork test, is-shell-binary-name(binary-name)
+                    hold
+                      save arguments-parameter, find-call-argument(arguments, argument-names, 'arguments', 1)
+                      sift arguments-parameter
+                        case none
+                          save arguments-parameter, find-call-argument(arguments, argument-names, 'args', 1)
+                        case some
+                          save nothing, 0
+                      sift arguments-parameter
+                        case some
+                          link arguments-expression
+                          sift array-items-of(arguments-expression)
+                            case some
+                              link items
+                              fork test, array-has-dynamic-shell-eval(items, tracker)
+                                hold
+                                  tracker.diagnostics.push
+                                    make-injection-diagnostic
+                                      'injection/shell-dynamic'
+                                      'shell invocation "{binary-name}" evaluates a dynamically constructed `-c` / `/c` command string'
+                                      file-name
+                                      call-span
+                                      'invoke the target program directly with a literal command and separate argument list instead of interpolating a shell string, or mark the task `mark unsafe`'
+                            case none
+                              save list-name, variable-name-of(arguments-expression)
+                              fork test
+                                and not(inside-guard)
+                                  and
+                                    is-unequal(list-name, '')
+                                    and(tracker.list-has-shell-flag.has(list-name), tracker.list-has-dynamic.has(list-name))
+                                hold
+                                  tracker.diagnostics.push
+                                    make-injection-diagnostic
+                                      'injection/shell-dynamic'
+                                      'shell invocation "{binary-name}" passes dynamic `-c` / `/c` arguments in "{list-name}"'
+                                      file-name
+                                      call-span
+                                      'invoke the target program directly with a literal command and separate argument list, or mark the task `mark unsafe`'
+                        case none
+                          save nothing, 0
+                case none
+                  save nothing, 0
+            case none
+              save nothing, 0
+    miss
+      # Member calls: `<list>.push(...)`, `<db>.query(...)`, `<db>.exec(...)`
+      sift callee
+        case member
+          link target, name member-target
+          link name, name member-name
+          fork test, and(is-equal(member-name, 'push'), is-minimum(arguments.length, 1))
+            hold
+              save list-variable, variable-name-of(member-target)
+              fork test, is-unequal(list-variable, '')
+                hold
+                  save pushed-item, get(arguments, 0)
+                  sift string-literal-of(pushed-item, tracker)
+                    case some
+                      link pushed-text
+                      fork test, is-shell-eval-flag(pushed-text)
+                        hold
+                          save tracker.list-has-shell-flag.{list-variable}, true
+                    case none
+                      save nothing, 0
+                  fork test, is-equal(classify-expression(pushed-item, tracker), 'dynamic')
+                    hold
+                      save tracker.list-has-dynamic.{list-variable}, true
+          fork test, is-sql-member-sink(member-name)
+            hold
+              sift find-call-argument(arguments, argument-names, 'sql', 0)
+                case some
+                  link sql-argument
+                  save sql-origin, classify-expression(sql-argument, tracker)
+                  fork test, is-equal(sql-origin, 'dynamic')
+                    hold
+                      tracker.diagnostics.push
+                        make-injection-diagnostic
+                          'injection/sql-dynamic'
+                          'SQL query passed to ".{member-name}" is dynamically constructed (potential SQL injection)'
+                          file-name
+                          call-span
+                          'use a static SQL string literal with bound parameters instead of interpolating values, or mark the task `mark unsafe`'
+                case none
+                  save nothing, 0
+        miss save nothing, 0
+
+task walk-expression
+  take value-expression, like expression
+  take file-name, like text
+  take inside-guard, like boolean
+  take tracker, like origin-tracker
+
+  like void
+
+  mark private
+
+  sift value-expression
+    case call
+      link callee, name call-callee
+      link args, name call-arguments
+      link names, name call-names
+      link span, name call-span
+      walk-expression(call-callee, file-name, inside-guard, tracker)
+      walk call-arguments
+        take argument
+        walk-expression(argument, file-name, inside-guard, tracker)
+      check-call-expression(call-callee, call-arguments, call-names, call-span, file-name, inside-guard, tracker)
+    case binary
+      link left, name left-expression
+      link right, name right-expression
+      walk-expression(left-expression, file-name, inside-guard, tracker)
+      walk-expression(right-expression, file-name, inside-guard, tracker)
+    case unary
+      link operand, name operand-expression
+      walk-expression(operand-expression, file-name, inside-guard, tracker)
+    case template
+      link parts, name template-parts
+      walk template-parts
+        take part
+        sift part
+          case value
+            link value, name inner-expression
+            walk-expression(inner-expression, file-name, inside-guard, tracker)
+          case chunk
+            save nothing, 0
+    case array
+      link items, name array-items
+      walk array-items
+        take item
+        walk-expression(item, file-name, inside-guard, tracker)
+    case map
+      link entries, name map-entries
+      walk map-entries
+        take entry
+        walk-expression(entry.key, file-name, inside-guard, tracker)
+        walk-expression(entry.value, file-name, inside-guard, tracker)
+    case record
+      link fields, name record-fields
+      link positional, name record-positional
+      walk record-fields
+        take field
+        walk-expression(field.value, file-name, inside-guard, tracker)
+      walk record-positional
+        take item
+        walk-expression(item, file-name, inside-guard, tracker)
+    case member
+      link target, name member-target
+      link index, name member-index
+      walk-expression(member-target, file-name, inside-guard, tracker)
+      sift member-index
+        case some
+          link index-expression
+          walk-expression(index-expression, file-name, inside-guard, tracker)
+        case none
+          save nothing, 0
+    case await
+      link expr, name awaited-expression
+      walk-expression(awaited-expression, file-name, inside-guard, tracker)
+    case closure
+      link body, name closure-body
+      walk-statements(closure-body, file-name, inside-guard, tracker)
+    case conditional
+      link branches, name value-branches
+      link otherwise, name value-otherwise
+      walk value-branches
+        take branch
+        walk-expression(branch.cond, file-name, inside-guard, tracker)
+        walk-expression(branch.value, file-name, inside-guard, tracker)
+      sift value-otherwise
+        case some
+          link miss-expression
+          walk-expression(miss-expression, file-name, inside-guard, tracker)
+        case none
+          save nothing, 0
+    miss save nothing, 0
+
+task walk-statements
+  take statements, like list, like statement
+  take file-name, like text
+  take inside-guard, like boolean
+  take tracker, like origin-tracker
+
+  like void
+
+  mark private
+
+  walk statements
+    take one
+    sift one
+      case let
+        link name, name binding-name
+        link init, name initial-expression
+        walk-expression(initial-expression, file-name, inside-guard, tracker)
+        save tracker.origins.{binding-name}, classify-expression(initial-expression, tracker)
+      case assign
+        link target, name target-expression
+        link value, name value-expression
+        walk-expression(target-expression, file-name, inside-guard, tracker)
+        walk-expression(value-expression, file-name, inside-guard, tracker)
+        save target-name, variable-name-of(target-expression)
+        fork test, is-unequal(target-name, '')
+          hold
+            save tracker.origins.{target-name}, classify-expression(value-expression, tracker)
+      case expression
+        link expr, name body-expression
+        walk-expression(body-expression, file-name, inside-guard, tracker)
+      case return
+        link value, name return-value
+        sift return-value
+          case some
+            link inner-expression
+            walk-expression(inner-expression, file-name, inside-guard, tracker)
+          case none
+            save nothing, 0
+      case throw
+        link value, name throw-value
+        walk-expression(throw-value, file-name, inside-guard, tracker)
+      case if
+        link branches, name statement-branches
+        link otherwise, name statement-otherwise
+        walk statement-branches
+          take branch
+          walk-expression(branch.cond, file-name, inside-guard, tracker)
+          walk-statements(branch.body, file-name, inside-guard, tracker)
+        sift statement-otherwise
+          case some
+            link miss-body
+            walk-statements(miss-body, file-name, inside-guard, tracker)
+          case none
+            save nothing, 0
+      case while
+        link cond, name loop-condition
+        link body, name loop-body
+        walk-expression(loop-condition, file-name, inside-guard, tracker)
+        walk-statements(loop-body, file-name, inside-guard, tracker)
+      case for-each
+        link iterable, name loop-iterable
+        link body, name loop-body
+        walk-expression(loop-iterable, file-name, inside-guard, tracker)
+        walk-statements(loop-body, file-name, inside-guard, tracker)
+      case match
+        link subject, name match-subject
+        link cases, name match-cases
+        link otherwise, name match-otherwise
+        walk-expression(match-subject, file-name, inside-guard, tracker)
+        walk match-cases
+          take arm
+          walk-statements(arm.body, file-name, inside-guard, tracker)
+        sift match-otherwise
+          case some
+            link miss-body
+            walk-statements(miss-body, file-name, inside-guard, tracker)
+          case none
+            save nothing, 0
+      case guard
+        link body, name guard-body
+        link catch, name guard-catch
+        walk-statements(guard-body, file-name, true, tracker)
+        sift guard-catch
+          case some
+            link clause
+            walk-statements(clause.body, file-name, inside-guard, tracker)
+          case none
+            save nothing, 0
+      case function
+        link body, name nested-body
+        link declared-unsafe, name nested-unsafe
+        link stub, name nested-stub
+        fork test, and(not(is-equal(nested-unsafe, true)), not(is-equal(nested-stub, true)))
+          hold
+            walk-statements(nested-body, file-name, inside-guard, tracker)
+      miss save nothing, 0
+
+# Run compile-time literal-origin SQL and shell injection checks over `program`.
+# When `file` is non-empty, checks functions belonging to `file`; when `file` is
+# empty, checks every non-stub, non-`mark unsafe` function in `program`.
+task check-literal-origin
+  take program, like list, like statement
+  take file, like text
+
+  like list, like diagnostic
+
+  save diagnostics, like list, like diagnostic
+    make list
+
+  walk program
+    take one
+    sift one
+      case function
+        link body, name function-body
+        link span, name function-span
+        link stub, name function-stub
+        link declared-unsafe, name function-unsafe
+        fork test, or(is-equal(function-stub, true), is-equal(function-unsafe, true))
+          hold
+            turn next
+        save function-file, span-file-text(function-span)
+        fork test, is-equal(function-file, '')
+          hold
+            save function-file, file
+        fork test, and(is-unequal(file, ''), is-unequal(function-file, file))
+          hold
+            turn next
+        fork test, is-standard-sink-implementation(function-file)
+          hold
+            turn next
+        save tracker
+          make origin-tracker
+            bind origins, make hash
+            bind list-has-shell-flag, make hash
+            bind list-has-dynamic, make hash
+            bind diagnostics, diagnostics
+        walk-statements(function-body, function-file, false, tracker)
+      miss turn next
+  back diagnostics

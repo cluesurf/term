@@ -36,6 +36,7 @@ load @term/base/text
 load @term/base/path
   find join, name path-join
   find directory, name path-directory
+  find resolve-path
 
 load @term/base/machine
   find read-platform
@@ -249,6 +250,132 @@ task os-sandbox-policy-with-network
       bind write-roots, copy-texts(policy.write-roots)
       bind allow-net, allow-net
       bind allow-env, copy-texts(policy.allow-env)
+      bind timeout-ms, policy.timeout-ms
+      bind max-memory-mb, policy.max-memory-mb
+      bind work-dir, policy.work-dir
+      bind max-output-bytes, policy.max-output-bytes
+
+# Parsed `--allow <capability[:scope]>` grant token.
+form capability-grant
+  link token, like text
+  link scope, like text
+  link raw, like text
+
+# Parse one `--allow` capability specification such as `file/read:./data`,
+# `file/write:./out`, `net/http`, `env:API_KEY`, or `model:claude`.
+task parse-capability-allow-spec
+  take specification, like text
+
+  like capability-grant
+
+  save cleaned, trim(specification)
+  save colon, index-of(cleaned, ':')
+
+  fork test, is-above(colon, 0)
+    hold
+      save token, to-lower-case(trim(substring(cleaned, 0, colon)))
+      save scope, trim(substring(cleaned, add(colon, 1)))
+      back
+        make capability-grant
+          bind token, token
+          bind scope, scope
+          bind raw, cleaned
+  back
+    make capability-grant
+      bind token, to-lower-case(cleaned)
+      bind scope, ''
+      bind raw, cleaned
+
+task os-sandbox-policy-with-environment
+  take policy, like os-sandbox-policy
+  take extra-environment, like list, like text
+
+  like os-sandbox-policy
+
+  save merged, copy-texts(policy.allow-env)
+
+  walk extra-environment
+    take entry, like text
+    save merged, add-unique-text(merged, entry)
+  back
+    make os-sandbox-policy
+      bind mode, policy.mode
+      bind read-roots, copy-texts(policy.read-roots)
+      bind write-roots, copy-texts(policy.write-roots)
+      bind allow-net, policy.allow-net
+      bind allow-env, merged
+      bind timeout-ms, policy.timeout-ms
+      bind max-memory-mb, policy.max-memory-mb
+      bind work-dir, policy.work-dir
+      bind max-output-bytes, policy.max-output-bytes
+
+# Translate `--allow <cap[:scope]>` grants into OS sandbox read/write roots,
+# network allowance, and `TERM_ALLOWED_CAPABILITIES` environment policy.
+task os-sandbox-policy-with-capabilities
+  take policy, like os-sandbox-policy
+  take allow-capabilities, like list, like text
+  take root, like text
+
+  like os-sandbox-policy
+
+  save reads, copy-texts(policy.read-roots)
+  save writes, copy-texts(policy.write-roots)
+  save allow-net, policy.allow-net
+  save environment-entries, copy-texts(policy.allow-env)
+  save granted, like list, like text
+    make list
+
+  walk allow-capabilities
+    take specification, like text
+    save grant, parse-capability-allow-spec(specification)
+    fork test, is-equal(grant.token, '')
+      hold
+        turn next
+    save granted, add-unique-text(granted, grant.raw)
+    fork test, is-equal(grant.token, 'file/read')
+      hold
+        fork test, is-unequal(grant.scope, '')
+          hold
+            save reads, add-unique-text(reads, resolve-path(root, grant.scope))
+          miss
+            fork test, is-unequal(root, '')
+              hold
+                save reads, add-unique-text(reads, root)
+        turn next
+    fork test, is-equal(grant.token, 'file/write')
+      hold
+        fork test, is-unequal(grant.scope, '')
+          hold
+            save writes, add-unique-text(writes, resolve-path(root, grant.scope))
+          miss
+            fork test, is-unequal(root, '')
+              hold
+                save writes, add-unique-text(writes, root)
+        turn next
+    fork test
+      or is-equal(grant.token, 'net')
+        or is-equal(grant.token, 'net/*')
+          or is-equal(grant.token, 'net/http')
+            or is-equal(grant.token, 'net/tcp')
+              or(is-equal(grant.token, 'net/udp'), is-equal(grant.token, 'net/dns'))
+      hold
+        save allow-net, true
+        turn next
+    fork test, and(is-equal(grant.token, 'env'), is-unequal(grant.scope, ''))
+      hold
+        save environment-entries, add-unique-text(environment-entries, grant.scope)
+        turn next
+  fork test, is-above(granted.length, 0)
+    hold
+      save environment-entries
+        add-unique-text(environment-entries, 'TERM_ALLOWED_CAPABILITIES={join(granted, ',')}')
+  back
+    make os-sandbox-policy
+      bind mode, policy.mode
+      bind read-roots, reads
+      bind write-roots, writes
+      bind allow-net, allow-net
+      bind allow-env, environment-entries
       bind timeout-ms, policy.timeout-ms
       bind max-memory-mb, policy.max-memory-mb
       bind work-dir, policy.work-dir

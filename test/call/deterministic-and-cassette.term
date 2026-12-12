@@ -1,0 +1,288 @@
+note 'hash-chained capability cassette engine, deterministic virtual clock and SplitMix64 PRNG, and offline replay verification'
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/text
+  find contains, name text-contains
+
+load @term/base/path
+  find join, name path-join
+
+load @term/base/environment
+  find has-variable
+  find variable
+  find set-variable
+  find remove-variable
+
+load @term/base/clock
+  find now, name clock-now
+  find read-nanoseconds
+  find sleep, name clock-sleep
+
+load @term/base/random
+  find number, name random-float
+  find integer, name random-integer
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
+load @term/base/test/temp
+  find temp-folder
+
+load @term/base/file/directory
+  find make, name make-directory
+
+load @term/base/file/blocking
+  find write-path
+
+load @term/base/capability/cassette
+  find cassette-entry
+  find cassette-verdict
+  find cassette-genesis-hash
+  find cassette-entry-hash
+  find make-cassette-entry
+  find encode-cassette-jsonl
+  find decode-cassette-jsonl
+  find verify-cassette-chain
+
+load ../../deck/cli/code/work/debug/replay-command
+  find replay-meta
+  find replay-diff-report
+  find verify-cassette-directory
+  find replay-boundary-hash
+  find compare-replay-run
+
+form saved-environment
+  link had-deterministic, like boolean
+  link deterministic-value, like text
+  link had-seed, like boolean
+  link seed-value, like text
+  link had-epoch, like boolean
+  link epoch-value, like text
+
+task snapshot-environment
+  like saved-environment
+
+  save had-deterministic, has-variable('TERM_DETERMINISTIC')
+  save deterministic-value, ''
+  fork test, had-deterministic
+    hold
+      save deterministic-value, variable('TERM_DETERMINISTIC')
+  save had-seed, has-variable('TERM_SEED')
+  save seed-value, ''
+  fork test, had-seed
+    hold
+      save seed-value, variable('TERM_SEED')
+  save had-epoch, has-variable('TERM_CLOCK_EPOCH_MS')
+  save epoch-value, ''
+  fork test, had-epoch
+    hold
+      save epoch-value, variable('TERM_CLOCK_EPOCH_MS')
+  back
+    make saved-environment
+      bind had-deterministic, had-deterministic
+      bind deterministic-value, deterministic-value
+      bind had-seed, had-seed
+      bind seed-value, seed-value
+      bind had-epoch, had-epoch
+      bind epoch-value, epoch-value
+
+task restore-environment
+  take saved, like saved-environment
+
+  like void
+
+  fork test, saved.had-deterministic
+    hold
+      set-variable('TERM_DETERMINISTIC', saved.deterministic-value)
+    miss
+      remove-variable('TERM_DETERMINISTIC')
+  fork test, saved.had-seed
+    hold
+      set-variable('TERM_SEED', saved.seed-value)
+    miss
+      remove-variable('TERM_SEED')
+  fork test, saved.had-epoch
+    hold
+      set-variable('TERM_CLOCK_EPOCH_MS', saved.epoch-value)
+    miss
+      remove-variable('TERM_CLOCK_EPOCH_MS')
+
+task build-sample-cassette
+  like list, like cassette-entry
+
+  save first
+    make-cassette-entry
+      bind sequence, 0
+      bind capability, 'file/read'
+      bind operation, 'read'
+      bind input-hash, digest-sha256-text('config.json')
+      bind output-json, '{"ok":true}'
+      bind previous-hash, ''
+  save second
+    make-cassette-entry
+      bind sequence, 1
+      bind capability, 'net/http'
+      bind operation, 'get'
+      bind input-hash, digest-sha256-text('https://example.test/status')
+      bind output-json, '{"status":200}'
+      bind previous-hash, first.hash
+  save third
+    make-cassette-entry
+      bind sequence, 2
+      bind capability, 'model'
+      bind operation, 'complete'
+      bind input-hash, digest-sha256-text('prompt-1')
+      bind output-json, '{"text":"done"}'
+      bind previous-hash, second.hash
+  save entries, like list, like cassette-entry
+    make list
+  entries.push(first)
+  entries.push(second)
+  entries.push(third)
+  back entries
+
+test 'cassette chain constructs genesis link, round-trips JSONL, and passes verification'
+  save entries, build-sample-cassette()
+  save first, get(entries, 0)
+  save second, get(entries, 1)
+  save encoded, encode-cassette-jsonl(entries)
+  save decoded, decode-cassette-jsonl(encoded)
+  save verdict, verify-cassette-chain(decoded)
+
+  want hold, is-equal(first.previous-hash, cassette-genesis-hash())
+  want hold, is-equal(second.previous-hash, first.hash)
+  want hold, is-equal(decoded.length, 3)
+  want hold, verdict.ok
+  want hold, is-equal(verdict.entry-count, 3)
+  want hold, is-equal(verdict.errors.length, 0)
+
+test 'cassette verification detects tampered output payload'
+  save entries, build-sample-cassette()
+  save first, get(entries, 0)
+  save second, get(entries, 1)
+  save tampered-second
+    make cassette-entry
+      bind sequence, second.sequence
+      bind capability, second.capability
+      bind operation, second.operation
+      bind input-hash, second.input-hash
+      bind output-json, '{"status":500}'
+      bind previous-hash, second.previous-hash
+      bind hash, second.hash
+  save mutated, like list, like cassette-entry
+    make list
+  mutated.push(first)
+  mutated.push(tampered-second)
+  save verdict, verify-cassette-chain(mutated)
+
+  want hold, not(verdict.ok)
+  want hold, is-above(verdict.errors.length, 0)
+
+test 'cassette verification detects broken previous-hash chain and sequence gap'
+  save entries, build-sample-cassette()
+  save first, get(entries, 0)
+  save third, get(entries, 2)
+  save broken, like list, like cassette-entry
+    make list
+  broken.push(first)
+  broken.push(third)
+  save verdict, verify-cassette-chain(broken)
+
+  want hold, not(verdict.ok)
+  want hold, is-minimum(verdict.errors.length, 2)
+
+test 'cassette directory verifier validates written cassette and rejects tampered files'
+  save folder, temp-folder('term-cassette-test')
+  make-directory(folder)
+  save entries, build-sample-cassette()
+  save cassette-path, path-join(folder, 'cassette.jsonl')
+  save wrote, write-path(cassette-path, encode-cassette-jsonl(entries))
+  save valid-verdict, verify-cassette-directory(folder)
+
+  want hold, wrote
+  want hold, valid-verdict.ok
+  want hold, is-equal(valid-verdict.entry-count, 3)
+
+  save tampered-path, path-join(folder, 'tampered')
+  make-directory(tampered-path)
+  save missing-verdict, verify-cassette-directory(tampered-path)
+  want hold, not(missing-verdict.ok)
+
+test 'replay comparison matches identical runs and flags exit, stdout, and boundary drift'
+  save arguments, like list, like text
+    make list
+  arguments.push('hello')
+  save genesis, cassette-genesis-hash()
+  save expected-boundary
+    replay-boundary-hash
+      bind entry, 'main.term'
+      bind environment, 'node'
+      bind arguments, arguments
+      bind exit-code, 0
+      bind stdout-text, 'output-line\n'
+      bind stderr-text, ''
+      bind previous-hash, genesis
+      bind sequence, 0
+  save meta
+    make replay-meta
+      bind entry, 'main.term'
+      bind environment, 'node'
+      bind arguments, arguments
+      bind exit-code, 0
+      bind stdout-hash, digest-sha256-text('output-line\n')
+      bind stderr-hash, digest-sha256-text('')
+      bind boundary-hash, expected-boundary
+  save matching, compare-replay-run(meta, 0, 'output-line\n', expected-boundary)
+  save drifted, compare-replay-run(meta, 1, 'different\n', 'bad-boundary-hash')
+
+  want hold, matching.matches
+  want hold, matching.exit-code-match
+  want hold, matching.stdout-hash-match
+  want hold, matching.boundary-hash-match
+  want hold, is-equal(matching.differences.length, 0)
+
+  want hold, not(drifted.matches)
+  want hold, not(drifted.exit-code-match)
+  want hold, not(drifted.stdout-hash-match)
+  want hold, not(drifted.boundary-hash-match)
+  want hold, is-equal(drifted.differences.length, 3)
+
+test 'deterministic clock anchors at TERM_CLOCK_EPOCH_MS and advances virtually on sleep'
+  save saved, snapshot-environment()
+  set-variable('TERM_DETERMINISTIC', '1')
+  set-variable('TERM_CLOCK_EPOCH_MS', '1704067200000')
+  save start-milliseconds, clock-now()
+  save start-nanoseconds, read-nanoseconds()
+  clock-sleep(250)
+  save after-milliseconds, clock-now()
+  save after-nanoseconds, read-nanoseconds()
+  restore-environment(saved)
+
+  want hold, is-equal(start-milliseconds, 1704067200000)
+  want hold, is-equal(start-nanoseconds, 0)
+  want hold, is-equal(after-milliseconds, 1704067200250)
+  want hold, is-equal(after-nanoseconds, 250000000)
+
+test 'deterministic SplitMix64 PRNG repeats identically for same TERM_SEED and diverges for different seed'
+  save saved, snapshot-environment()
+  set-variable('TERM_DETERMINISTIC', '1')
+  set-variable('TERM_SEED', '42')
+  save first-float, random-float()
+  save first-integer, random-integer(1, 1000000)
+
+  set-variable('TERM_SEED', '99')
+  save other-float, random-float()
+  save other-integer, random-integer(1, 1000000)
+
+  set-variable('TERM_SEED', '42')
+  save repeat-float, random-float()
+  save repeat-integer, random-integer(1, 1000000)
+  restore-environment(saved)
+
+  want hold, is-equal(first-float, repeat-float)
+  want hold, is-equal(first-integer, repeat-integer)
+  want hold, is-unequal(first-float, other-float)
+  want hold, is-unequal(first-integer, other-integer)

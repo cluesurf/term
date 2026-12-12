@@ -52,17 +52,17 @@ Always prefer Term's declarative DSLs over imperative boilerplate:
 
 ## Build-time proofs and contracts
 
-- `have <pred>` states a precondition checked at call sites. `must <pred>` states a postcondition (referencing `back`) or loop invariant. `down <expr>` states a non-negative decreasing termination measure.
-- `rule <name>` declares a theorem with `seat` (universal variable), `have` (hypothesis), `find` (witness), and `show` (goal).
-- Verify obligations with `term prove` and re-check pure claims in Lean 4 with `term prove --lean`. All contracts and rules erase before code generation.
+- `have <pred>` states a precondition checked at call sites. `must <pred>` states a postcondition (referencing `back`) or loop invariant. `down <expr>` states a decreasing termination measure.
+- `rule <name>` declares a theorem with `seat`, `have`, `find`, and `show`.
+- Verify with `term prove` (`--lean`, `--emit-proof`, `--replay-only`, `--lock-specs`). All contracts and rules erase before codegen.
 
-## Sandboxing and agent loop
+## Capabilities, replay, and agent loop
 
-- Run `term check <file> --format json --fix` to apply verified `sure` fixes and inspect remaining structured diagnostics (`name`, `code`, `span`, `hint`, `fixes`). Write `hole` where a type or candidate name is unknown.
-- Constrain capabilities at check or run time with `--sandbox <profile>` (`pure`, `script`, `plugin`, `local`) and `--allow <capability>`.
-- Audit capability and exception drift before and after edits with `term list --json > before.json` and `term list --diff before.json --strict`.
-- Start the stdio MCP server with `term serve mcp` (`term_check`, `term_test`, `term_prove`, `term_inspect`, `term_diff`, `term_format`).
-- Print focused language specs on demand with `term teach --print` or `term teach <topic> --print` (`syntax`, `proofs`, `dsl`, `stdlib`, `mcp`, `cli`).
+- Declare task effects with `mark pure` or `need <capability>` (`file/read`, `net/http`, `model`). Constrain runs with `--sandbox <pure|script|plugin|local>`, `--allow <cap>`, `--dry-run`, `--record <dir>`, and `term replay <dir>`. Run deterministic tests with `term test --deterministic`.
+- Run `term check <file> --format json --fix` for verified `sure` fixes and structured diagnostics (`name`, `code`, `span`, `hint`, `fixes`). Write `hole` where a type or name is unknown.
+- Audit drift with `term list --json > before.json` and `term list --diff before.json --strict`. Export grammar with `term show grammar [--format gbnf|ebnf|json]`.
+- Start stdio MCP with `term serve mcp` (`term_check`, `term_fix`, `term_patch`, `term_speculate`, `term_context`, `term_run`, `term_test`, `term_prove`, `term_inspect`, `term_diff`, `term_format`).
+- Print specs with `term teach [syntax|proofs|dsl|stdlib|mcp|cli] --print`.
 
 ## Common mistakes
 

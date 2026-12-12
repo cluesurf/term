@@ -1,0 +1,581 @@
+# Grammar emitter for constrained decoding (`llama.cpp` GBNF), ISO EBNF, and
+# structured JSON, compiled directly from the baked `code` mill grammar.
+#
+# Prunes every rule unreachable from the start rule (`code`), preserves
+# deterministic rule ordering, and guarantees that every nonterminal referenced
+# on any right-hand side is defined on a left-hand side.
+load @term/base/list
+  find list
+  find get
+  find join
+
+load @term/base/hash
+  find hash
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/float
+  find to-decimal
+
+load @term/base/text
+  find replace-all
+
+load @term/base/json
+  find stringify, name json-stringify
+  find make-object
+  find set-field
+  find make-array
+  find push-item
+  find from-text
+  find from-number
+
+load ./mill-grammar
+  find baked-read-text
+
+load ./mill-grammar-text
+  find grammar-of-json
+
+load ./mill-running
+  find mine-rule
+
+# ---- reachability pruning ----
+task collect-referenced-rules
+  take rules, like list, like mine-rule
+  take out, like list, like text
+
+  like void
+
+  mark private
+
+  walk rules
+    take rule
+    sift rule
+      case term
+        link children, name term-children
+        collect-referenced-rules(term-children, out)
+      case open
+        link children, name open-children
+        collect-referenced-rules(open-children, out)
+      case maybe
+        link children, name maybe-children
+        collect-referenced-rules(maybe-children, out)
+      case list
+        link children, name list-children
+        collect-referenced-rules(list-children, out)
+      case any
+        link children, name any-children
+        collect-referenced-rules(any-children, out)
+      case form
+        link like, name target-name
+        out.push(target-name)
+      miss save out, out
+
+task reachable-rule-order
+  take mine
+    like hash
+      like text
+      like list, like mine-rule
+  take start-rule, like text
+
+  like list, like text
+
+  mark private
+
+  save visited
+    like hash
+      like text
+      like boolean
+    make hash
+  save order, like list, like text
+    make list
+
+  fork test, not(mine.has(start-rule))
+    hold
+      back order
+  save visited.{start-rule}, true
+  order.push(start-rule)
+  save cursor, 0
+
+  walk test
+    hook test, is-below(cursor, order.length)
+    hook hold
+      save current-name, get(order, cursor)
+      save cursor, add(cursor, 1)
+      save references, like list, like text
+        make list
+      collect-referenced-rules(mine.get(current-name), references)
+      walk references
+        take target-name
+        fork test, and(mine.has(target-name), not(visited.has(target-name)))
+          hold
+            save visited.{target-name}, true
+            order.push(target-name)
+  back order
+
+# ---- string escaping and deduplication ----
+task escape-double-quoted
+  take raw, like text
+
+  like text
+
+  mark private
+
+  save escaped, replace-all(raw, '\\', '\\\\')
+  save escaped, replace-all(escaped, '"', '\\"')
+  back escaped
+
+task has-text-item
+  take items, like list, like text
+  take wanted, like text
+
+  like boolean
+
+  mark private
+
+  walk items
+    take item
+    fork test, is-equal(item, wanted)
+      hold
+        back true
+  back false
+
+task add-unique-nonempty
+  take items, like list, like text
+  take value, like text
+
+  like void
+
+  mark private
+
+  fork test, and(is-unequal(value, ''), not(has-text-item(items, value)))
+    hold
+      items.push(value)
+
+# ---- GBNF translation ----
+task gbnf-sequence
+  take rules, like list, like mine-rule
+  take defined
+    like hash
+      like text
+      like boolean
+
+  like text
+
+  mark private
+
+  save parts, like list, like text
+    make list
+
+  walk rules
+    take rule
+    save rendered, gbnf-rule(rule, defined)
+    fork test, is-unequal(rendered, '')
+      hold
+        parts.push(rendered)
+  fork test, is-equal(parts.length, 0)
+    hold
+      back ''
+  fork test, is-equal(parts.length, 1)
+    hold
+      back get(parts, 0)
+  back join(parts, ' sep ')
+
+task gbnf-rule
+  take rule, like mine-rule
+  take defined
+    like hash
+      like text
+      like boolean
+
+  like text
+
+  mark private
+
+  sift rule
+    case term
+      link word, name term-word
+      link children, name term-children
+      save head-atom, 'tok-word'
+      sift term-word
+        case some
+          link literal-word
+          save head-atom, '"{escape-double-quoted(literal-word)}"'
+        case none
+          save head-atom, 'tok-word'
+      save child-body, gbnf-sequence(term-children, defined)
+      fork test, is-equal(child-body, '')
+        hold
+          back head-atom
+      back '({head-atom} sep {child-body})'
+    case text
+      back 'tok-text'
+    case code
+      back 'tok-number'
+    case path
+      back 'tok-path'
+    case node
+      back 'tok-node'
+    case word
+      back 'tok-word'
+    case open
+      link children, name open-children
+      save child-body, gbnf-sequence(open-children, defined)
+      fork test, is-equal(child-body, '')
+        hold
+          back 'tok-word'
+      back '(tok-word sep {child-body})'
+    case maybe
+      link children, name maybe-children
+      save inner, gbnf-sequence(maybe-children, defined)
+      fork test, is-equal(inner, '')
+        hold
+          back ''
+      back '({inner})?'
+    case list
+      link children, name list-children
+      save inner, gbnf-sequence(list-children, defined)
+      fork test, is-equal(inner, '')
+        hold
+          back ''
+      back '({inner} (sep {inner})*)?'
+    case any
+      link children, name any-children
+      save alternatives, like list, like text
+        make list
+      walk any-children
+        take branch
+        add-unique-nonempty(alternatives, gbnf-rule(branch, defined))
+      fork test, is-equal(alternatives.length, 0)
+        hold
+          back 'tok-node'
+      fork test, is-equal(alternatives.length, 1)
+        hold
+          back get(alternatives, 0)
+      back '({join(alternatives, ' | ')})'
+    case form
+      link like, name target-name
+      fork test, defined.has(target-name)
+        hold
+          back target-name
+      back 'tok-node'
+
+task render-gbnf
+  take mine
+    like hash
+      like text
+      like list, like mine-rule
+  take order, like list, like text
+  take start-rule, like text
+
+  like text
+
+  mark private
+
+  save defined
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk order
+    take rule-name
+    save defined.{rule-name}, true
+  save lines, like list, like text
+    make list
+  lines.push('root ::= {start-rule}')
+
+  walk order
+    take rule-name
+    save rhs, gbnf-sequence(mine.get(rule-name), defined)
+    fork test, is-equal(rhs, '')
+      hold
+        save rhs, 'tok-node'
+    lines.push('{rule-name} ::= {rhs}')
+  lines.push('ws ::= [ \\t]+')
+  lines.push('ws-opt ::= [ \\t]*')
+  lines.push('nl ::= "\\n"')
+  lines.push('sep ::= "," [ \\t]* | [ \\t]+ | "\\n" [ \\t]+')
+  lines.push('tok-word ::= [a-zA-Z_][a-zA-Z0-9_-]*')
+  lines.push('tok-path ::= [@./a-zA-Z0-9_:-]+')
+  lines.push('tok-text ::= "\'" ([^\'\\\\\\n] | "\\\\" .)* "\'"')
+  lines.push('tok-number ::= "-"? [0-9]+ ("." [0-9]+)?')
+  lines.push('tok-node ::= tok-text | tok-number | tok-path')
+  back join(lines, '\n')
+
+# ---- EBNF translation ----
+task ebnf-sequence
+  take rules, like list, like mine-rule
+  take defined
+    like hash
+      like text
+      like boolean
+
+  like text
+
+  mark private
+
+  save parts, like list, like text
+    make list
+
+  walk rules
+    take rule
+    save rendered, ebnf-rule(rule, defined)
+    fork test, is-unequal(rendered, '')
+      hold
+        parts.push(rendered)
+  fork test, is-equal(parts.length, 0)
+    hold
+      back ''
+  fork test, is-equal(parts.length, 1)
+    hold
+      back get(parts, 0)
+  back join(parts, ' , sep , ')
+
+task ebnf-rule
+  take rule, like mine-rule
+  take defined
+    like hash
+      like text
+      like boolean
+
+  like text
+
+  mark private
+
+  sift rule
+    case term
+      link word, name term-word
+      link children, name term-children
+      save head-atom, 'tok-word'
+      sift term-word
+        case some
+          link literal-word
+          save head-atom, '"{escape-double-quoted(literal-word)}"'
+        case none
+          save head-atom, 'tok-word'
+      save child-body, ebnf-sequence(term-children, defined)
+      fork test, is-equal(child-body, '')
+        hold
+          back head-atom
+      back '( {head-atom} , sep , {child-body} )'
+    case text
+      back 'tok-text'
+    case code
+      back 'tok-number'
+    case path
+      back 'tok-path'
+    case node
+      back 'tok-node'
+    case word
+      back 'tok-word'
+    case open
+      link children, name open-children
+      save child-body, ebnf-sequence(open-children, defined)
+      fork test, is-equal(child-body, '')
+        hold
+          back 'tok-word'
+      back '( tok-word , sep , {child-body} )'
+    case maybe
+      link children, name maybe-children
+      save inner, ebnf-sequence(maybe-children, defined)
+      fork test, is-equal(inner, '')
+        hold
+          back ''
+      back '[ {inner} ]'
+    case list
+      link children, name list-children
+      save inner, ebnf-sequence(list-children, defined)
+      fork test, is-equal(inner, '')
+        hold
+          back ''
+      back '\{ {inner} \}'
+    case any
+      link children, name any-children
+      save alternatives, like list, like text
+        make list
+      walk any-children
+        take branch
+        add-unique-nonempty(alternatives, ebnf-rule(branch, defined))
+      fork test, is-equal(alternatives.length, 0)
+        hold
+          back 'tok-node'
+      fork test, is-equal(alternatives.length, 1)
+        hold
+          back get(alternatives, 0)
+      back '( {join(alternatives, ' | ')} )'
+    case form
+      link like, name target-name
+      fork test, defined.has(target-name)
+        hold
+          back target-name
+      back 'tok-node'
+
+task render-ebnf
+  take mine
+    like hash
+      like text
+      like list, like mine-rule
+  take order, like list, like text
+  take start-rule, like text
+
+  like text
+
+  mark private
+
+  save defined
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk order
+    take rule-name
+    save defined.{rule-name}, true
+  save lines, like list, like text
+    make list
+  lines.push('root = {start-rule} ;')
+
+  walk order
+    take rule-name
+    save rhs, ebnf-sequence(mine.get(rule-name), defined)
+    fork test, is-equal(rhs, '')
+      hold
+        save rhs, 'tok-node'
+    lines.push('{rule-name} = {rhs} ;')
+  lines.push('sep = "," | " " | "\\t" | "\\n" ;')
+  lines.push('tok-word = ? identifier ? ;')
+  lines.push('tok-path = ? path ? ;')
+  lines.push('tok-text = ? single-quoted string ? ;')
+  lines.push('tok-number = ? number ? ;')
+  lines.push('tok-node = tok-text | tok-number | tok-path ;')
+  back join(lines, '\n')
+
+# ---- JSON translation ----
+task encode-rule-list-json
+  take rules, like list, like mine-rule
+
+  like dynamic
+
+  mark private
+
+  save array, make-array()
+
+  walk rules
+    take rule
+    save array, push-item(array, encode-rule-json(rule))
+  back array
+
+task encode-rule-json
+  take rule, like mine-rule
+
+  like dynamic
+
+  mark private
+
+  save out, make-object()
+
+  sift rule
+    case term
+      link word, name term-word
+      link children, name term-children
+      save out, set-field(out, 'kind', from-text('term'))
+      sift term-word
+        case some
+          link literal-word
+          save out, set-field(out, 'word', from-text(literal-word))
+        case none
+          save out, out
+      save out, set-field(out, 'children', encode-rule-list-json(term-children))
+      back out
+    case text
+      back set-field(out, 'kind', from-text('text'))
+    case code
+      back set-field(out, 'kind', from-text('code'))
+    case path
+      back set-field(out, 'kind', from-text('path'))
+    case node
+      back set-field(out, 'kind', from-text('node'))
+    case word
+      back set-field(out, 'kind', from-text('word'))
+    case open
+      link children, name open-children
+      save out, set-field(out, 'kind', from-text('open'))
+      back set-field(out, 'children', encode-rule-list-json(open-children))
+    case maybe
+      link children, name maybe-children
+      save out, set-field(out, 'kind', from-text('maybe'))
+      back set-field(out, 'children', encode-rule-list-json(maybe-children))
+    case list
+      link children, name list-children
+      save out, set-field(out, 'kind', from-text('list'))
+      back set-field(out, 'children', encode-rule-list-json(list-children))
+    case any
+      link children, name any-children
+      save out, set-field(out, 'kind', from-text('any'))
+      back set-field(out, 'children', encode-rule-list-json(any-children))
+    case form
+      link like, name target-name
+      save out, set-field(out, 'kind', from-text('form'))
+      back set-field(out, 'like', from-text(target-name))
+
+task render-json
+  take mine
+    like hash
+      like text
+      like list, like mine-rule
+  take order, like list, like text
+  take start-rule, like text
+
+  like text
+
+  mark private
+
+  save rules-array, make-array()
+
+  walk order
+    take rule-name
+    save entry, make-object()
+    save entry, set-field(entry, 'name', from-text(rule-name))
+    save entry, set-field(entry, 'body', encode-rule-list-json(mine.get(rule-name)))
+    save rules-array, push-item(rules-array, entry)
+  save out, make-object()
+  save out, set-field(out, 'format', from-text('term-grammar/1'))
+  save out, set-field(out, 'role', from-text(start-rule))
+  save out, set-field(out, 'root', from-text(start-rule))
+  save out, set-field(out, 'ruleCount', from-number(to-decimal(order.length)))
+  save out, set-field(out, 'rules', rules-array)
+  back json-stringify(out)
+
+# ---- public exports (Contract C) ----
+# Emit the reachable-pruned Term grammar in `gbnf`, `ebnf`, or `json` format.
+task emit-grammar
+  take format, like text
+  take role, like text
+
+  like text
+
+  save tables, grammar-of-json(baked-read-text())
+  save start-rule, role
+
+  fork test, or(is-equal(start-rule, ''), not(tables.mine.has(start-rule)))
+    hold
+      save start-rule, 'code'
+  save order, reachable-rule-order(tables.mine, start-rule)
+
+  fork test, is-equal(format, 'gbnf')
+    hold
+      back render-gbnf(tables.mine, order, start-rule)
+  fork test, is-equal(format, 'ebnf')
+    hold
+      back render-ebnf(tables.mine, order, start-rule)
+  fork test, is-equal(format, 'json')
+    hold
+      back render-json(tables.mine, order, start-rule)
+  halt 'unsupported grammar format "{format}": expected gbnf, ebnf, or json'
+
+# Emit valid `llama.cpp` GBNF directly from the baked `code` grammar (`root ::= code`).
+task emit-gbnf-from-baked
+  like text
+
+  back emit-grammar('gbnf', 'code')
