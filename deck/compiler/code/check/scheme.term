@@ -15,6 +15,9 @@ load @term/base/list
   find list
   find get
 
+load @term/base/maybe
+  find maybe
+
 load ../compile/node
   find expression
   find statement
@@ -130,22 +133,37 @@ task instantiated
       back made
     miss back r
 
+# `mark shared` accumulator so recursive collection shares one mutable list/hash
+# identically across TS, Rust, Swift, and Kotlin (D1 value semantics)
+form free-var-collector
+  mark shared
+  link items, like list, like number
+  link seen
+    like hash
+      like number
+      like boolean
+
 # the free (unbound) inference variables of a type, each once, in the order first
-# met
+# met (O(|type|) using a hash set instead of linear scans)
 task free-type-vars
   take given, like type
   take sub, like substitution
 
   like list, like number
 
-  save into, make list
-  gather-free(given, sub, into)
-  back into
+  save collector
+    make free-var-collector
+      bind items, make list
+      bind seen, make hash
+  gather-free-seen(given, sub, collector)
+  back collector.items
 
-task gather-free
+task gather-free-seen
   take given, like type
   take sub, like substitution
-  take into, like list, like number
+  take collector, like free-var-collector
+
+  like void
 
   mark private
 
@@ -153,42 +171,196 @@ task gather-free
 
   sift r
     case variable
-      fork test, not(has-number(into, id))
+      fork test, not(collector.seen.has(id))
         hold
-          push(into, id)
+          save collector.seen.{id}, true
+          push(collector.items, id)
     case array
-      gather-free(element, sub, into)
+      gather-free-seen(element, sub, collector)
     case map
-      gather-free(key, sub, into)
-      gather-free(value, sub, into)
+      gather-free-seen(key, sub, collector)
+      gather-free-seen(value, sub, collector)
     case function
       walk params
         take param
-        gather-free(param, sub, into)
-      gather-free(result, sub, into)
+        gather-free-seen(param, sub, collector)
+      gather-free-seen(result, sub, collector)
     case named
       walk args
         take arg
-        gather-free(arg, sub, into)
+        gather-free-seen(arg, sub, collector)
     miss back
 
-task has-number
-  take values, like list, like number
-  take value, like number
+# ---- A8: Level-based O(1) / O(|type|) let-generalization ----
+# Tracks lexical binding scope depth per checker session so `generalize-at-level`
+# walks only the binding's own type instead of scanning the entire environment.
+form level-table
+  mark shared
+  link current-level, like number
+  link variable-levels
+    like hash
+      like number
+      like number
 
-  like boolean
+task new-level-table
+  like level-table
+
+  save levels
+    like hash
+      like number
+      like number
+    make hash
+  back
+    make level-table
+      bind current-level, 0
+      bind variable-levels, levels
+
+task enter-scope-level
+  take levels, like level-table
+
+  like number
+
+  save levels.current-level, add(levels.current-level, 1)
+  back levels.current-level
+
+task leave-scope-level
+  take levels, like level-table
+
+  like number
+
+  fork test, is-above(levels.current-level, 0)
+    hold
+      save levels.current-level, subtract(levels.current-level, 1)
+  back levels.current-level
+
+task stamp-variable-level
+  take levels, like level-table
+  take id, like number
+  take level, like number
+
+  like void
+
+  save levels.variable-levels.{id}, level
+
+task variable-level-of
+  take levels, like level-table
+  take id, like number
+
+  like number
+
+  fork test, levels.variable-levels.has(id)
+    hold
+      back levels.variable-levels.get(id)
+  back 0
+
+# mint a fresh inference variable tagged with the current lexical scope level
+task fresh-type-at-level
+  take sub, like substitution
+  take levels, like level-table
+
+  like type
+
+  save created, fresh-type(sub)
+
+  sift created
+    case variable
+      save levels.variable-levels.{id}, levels.current-level
+    miss save ignored-var, 0
+  back created
+
+form visited-number-set
+  mark shared
+  link ids
+    like hash
+      like number
+      like boolean
+
+# lower every free variable inside `given` whose level exceeds `target-level`
+# (called when binding an outer-scope variable to a type containing inner variables
+# so inner `let` generalization never over-generalizes an escaped variable)
+task adjust-type-levels
+  take sub, like substitution
+  take levels, like level-table
+  take target-level, like number
+  take given, like type
+
+  like void
+
+  save visited
+    make visited-number-set
+      bind ids, make hash
+  adjust-levels-walk(sub, levels, target-level, given, visited)
+
+task adjust-levels-walk
+  take sub, like substitution
+  take levels, like level-table
+  take target-level, like number
+  take given, like type
+  take visited, like visited-number-set
+
+  like void
 
   mark private
 
-  walk values
-    take one
-    fork test, is-equal(one, value)
+  save r, resolve-type(sub, given)
+
+  sift r
+    case variable
+      fork test, visited.ids.has(id)
+        hold
+          back
+      save visited.ids.{id}, true
+      save existing, variable-level-of(levels, id)
+      fork test, is-above(existing, target-level)
+        hold
+          save levels.variable-levels.{id}, target-level
+    case array
+      adjust-levels-walk(sub, levels, target-level, element, visited)
+    case map
+      adjust-levels-walk(sub, levels, target-level, key, visited)
+      adjust-levels-walk(sub, levels, target-level, value, visited)
+    case function
+      walk params
+        take param
+        adjust-levels-walk(sub, levels, target-level, param, visited)
+      adjust-levels-walk(sub, levels, target-level, result, visited)
+    case named
+      walk args
+        take arg
+        adjust-levels-walk(sub, levels, target-level, arg, visited)
+    miss back
+
+# O(|type|) level-based generalization: quantifies every unbound, non-rigid
+# inference variable in `given` whose lexical level exceeds `outer-level`, with
+# zero environment traversal
+task generalize-at-level
+  take given, like type
+  take outer-level, like number
+  take sub, like substitution
+  take levels, like level-table
+
+  like list, like number
+
+  save in-type, free-type-vars(given, sub)
+
+  fork test, is-equal(in-type.length, 0)
+    hold
+      back make list
+  save out, like list, like number
+    make list
+
+  walk in-type
+    take variable-id
+    fork test, not(sub.rigid.has(variable-id))
       hold
-        back true
-  back false
+        fork test, is-above(variable-level-of(levels, variable-id), outer-level)
+          hold
+            push(out, variable-id)
+  back out
 
 # the variables free in `type` but not free anywhere in the environment: those may
-# be generalized
+# be generalized. Fast-paths concrete types (zero free variables) in O(1) without
+# walking `env`, and exits early once every candidate variable is found in `env`
 task generalize
   take given, like type
   take env
@@ -201,26 +373,60 @@ task generalize
 
   save in-type, free-type-vars(given, sub)
 
+  # O(1) fast path: concrete bindings (`number`, `text`, closed records, etc.) have
+  # zero free inference variables and never need to scan the environment
+  fork test, is-equal(in-type.length, 0)
+    hold
+      back make list
+  save wanted
+    like hash
+      like number
+      like boolean
+    make hash
+  walk in-type
+    take candidate
+    save wanted.{candidate}, true
+
   # both the binding's type and the environment's bindings gather free variables
   # inside a form's type arguments so
   # polymorphic values of generic ADTs (`maybe ?a`, `result ?a ?b`) generalize
   # cleanly while any variable held by the
   # environment stays free (decisions-2026-10.md, D10)
-  save in-env, make hash
+  save in-env
+    like hash
+      like number
+      like boolean
+    make hash
+  save remaining, in-type.length
+
   walk env.values()
     take bound
-    save quantified, make hash
+    fork test, is-equal(remaining, 0)
+      hold
+        halt
+    save quantified
+      like hash
+        like number
+        like boolean
+      make hash
     walk bound.vars
       take q
       save quantified.{q}, true
-    save found, make list
-    gather-free-deep(bound.type, sub, found)
-    walk found
+    save collector
+      make free-var-collector
+        bind items, make list
+        bind seen, make hash
+    gather-free-seen(bound.type, sub, collector)
+    walk collector.items
       take v
-      fork test, not(quantified.has(v))
+      fork test
+        and wanted.has(v)
+          and(not(quantified.has(v)), not(in-env.has(v)))
         hold
           save in-env.{v}, true
-  save out, make list
+          save remaining, subtract(remaining, 1)
+  save out, like list, like number
+    make list
 
   walk in-type
     take v
@@ -229,50 +435,71 @@ task generalize
         push(out, v)
   back out
 
-# every free variable of a type, a form's arguments included, each once
-task gather-free-deep
-  take given, like type
-  take sub, like substitution
-  take into, like list, like number
+# ---- A9: Per-checker-session value-restriction context (concurrency-safe) ----
+# Holds both `mark shared` form/variant names AND omitted non-value default field
+# initializers (`form-field.fallback`) per checker session so concurrent checks
+# never share mutable global state.
+form value-restriction-context
+  link shared-forms
+    like hash
+      like text
+      like boolean
+  link non-value-defaults
+    like hash
+      like text
+      like list, like text
+  link positional-fields
+    like hash
+      like text
+      like list, like text
 
-  mark private
+task empty-value-restriction-context
+  like value-restriction-context
 
-  save r, resolve-type(sub, given)
+  save empty-shared
+    like hash
+      like text
+      like boolean
+    make hash
+  save empty-defaults
+    like hash
+      like text
+      like list, like text
+    make hash
+  save empty-positional
+    like hash
+      like text
+      like list, like text
+    make hash
+  back
+    make value-restriction-context
+      bind shared-forms, empty-shared
+      bind non-value-defaults, empty-defaults
+      bind positional-fields, empty-positional
 
-  sift r
-    case variable
-      fork test, not(has-number(into, id))
-        hold
-          push(into, id)
-    case array
-      gather-free-deep(element, sub, into)
-    case map
-      gather-free-deep(key, sub, into)
-      gather-free-deep(value, sub, into)
-    case function
-      walk params
-        take param
-        gather-free-deep(param, sub, into)
-      gather-free-deep(result, sub, into)
-    case named
-      walk args
-        take arg
-        gather-free-deep(arg, sub, into)
-    miss back
-
-# active registry of `mark shared` form and variant names for the current
-# inference pass so `is-value-expression` refuses generalizing mutable shared
-# record allocations without changing its 1-argument surface
+# legacy compatibility holder for callers outside `scheme.term` that still invoke
+# the 1-argument `is-value-expression` / `set-shared-forms` / `restore-shared-forms`
+# shims; new checker state passes `value-restriction-context` explicitly
 form shared-form-registry
   mark shared
   link forms
     like hash
       like text
       like boolean
+  link defaults
+    like hash
+      like text
+      like list, like text
+  link positional
+    like hash
+      like text
+      like list, like text
 
 host active-shared-forms
   make shared-form-registry
     bind forms, make hash
+    bind defaults, make hash
+    bind positional, make hash
 
 # collect every `mark shared` form name (and its variant names) from `program`
 task collect-shared-forms
@@ -282,7 +509,11 @@ task collect-shared-forms
     like text
     like boolean
 
-  save forms, make hash
+  save forms
+    like hash
+      like text
+      like boolean
+    make hash
   walk program
     take statement-node
     sift statement-node
@@ -296,8 +527,123 @@ task collect-shared-forms
       miss save nothing, 0
   back forms
 
-# install `program`'s `mark shared` form names as active and return the previous
-# map so nested inference calls restore cleanly
+task list-has-text
+  take items, like list, like text
+  take target, like text
+
+  like boolean
+
+  mark private
+
+  walk items
+    take item
+    fork test, is-equal(item, target)
+      hold
+        back true
+  back false
+
+# collect the full per-program value-restriction context:
+# - `shared-forms`: every `mark shared` form and variant name
+# - `non-value-defaults`: form name -> field names whose declared `fallback`
+#   initializer is NOT a syntactic value (computed to fixed point so transitive
+#   record defaults wrapping non-value defaults are caught too)
+# - `positional-fields`: form name -> declared field names in positional slot order
+task collect-value-restriction-context
+  take program, like list, like statement
+
+  like value-restriction-context
+
+  save shared-forms, collect-shared-forms(program)
+  save positional-fields
+    like hash
+      like text
+      like list, like text
+    make hash
+  save non-value-defaults
+    like hash
+      like text
+      like list, like text
+    make hash
+  save form-count, 0
+
+  walk program
+    take statement-node
+    sift statement-node
+      case record-type
+        save form-count, add(form-count, 1)
+        save slot-names, like list, like text
+          make list
+        walk fields
+          take field
+          fork test, field.positional
+            hold
+              push(slot-names, field.name)
+        fork test, is-above(slot-names.length, 0)
+          hold
+            save positional-fields.{name}, slot-names
+      miss save nothing, 0
+
+  # fixed-point propagation over `form-field.fallback` expressions (bounded by
+  # `form-count + 1` passes so cycles terminate deterministically)
+  save pass, 0
+  save max-passes, add(form-count, 1)
+  save changed, true
+
+  walk test
+    hook test, and(changed, is-below(pass, max-passes))
+    hook hold
+      save changed, false
+      save snapshot-context
+        make value-restriction-context
+          bind shared-forms, shared-forms
+          bind non-value-defaults, non-value-defaults
+          bind positional-fields, positional-fields
+      walk program
+        take statement-node
+        sift statement-node
+          case record-type
+            walk fields
+              take field
+              sift field.fallback
+                case some
+                  link fallback-expr
+                  fork test, not(is-value-expression-in-context(fallback-expr, snapshot-context))
+                    hold
+                      save existing, like list, like text
+                        make list
+                      fork test, non-value-defaults.has(name)
+                        hold
+                          save existing, non-value-defaults.get(name)
+                      fork test, not(list-has-text(existing, field.name))
+                        hold
+                          push(existing, field.name)
+                          save non-value-defaults.{name}, existing
+                          save changed, true
+                case none
+                  save no-fallback, 0
+          miss save nothing, 0
+      save pass, add(pass, 1)
+
+  back
+    make value-restriction-context
+      bind shared-forms, shared-forms
+      bind non-value-defaults, non-value-defaults
+      bind positional-fields, positional-fields
+
+# convenience extractor returning only the `non-value-defaults` map for `program`
+task collect-non-value-default-forms
+  take program, like list, like statement
+
+  like hash
+    like text
+    like list, like text
+
+  save context, collect-value-restriction-context(program)
+  back context.non-value-defaults
+
+# install `program`'s `mark shared` form names (and non-value default table) as
+# active for legacy 1-argument `is-value-expression` callers and return the
+# previous map so nested inference calls restore cleanly
 task set-shared-forms
   take program, like list, like statement
 
@@ -306,7 +652,10 @@ task set-shared-forms
     like boolean
 
   save previous-forms, active-shared-forms.forms
-  save active-shared-forms.forms, collect-shared-forms(program)
+  save context, collect-value-restriction-context(program)
+  save active-shared-forms.forms, context.shared-forms
+  save active-shared-forms.defaults, context.non-value-defaults
+  save active-shared-forms.positional, context.positional-fields
   back previous-forms
 
 # restore a previously saved `mark shared` form table after inference completes
@@ -317,28 +666,80 @@ task restore-shared-forms
       like boolean
 
   save active-shared-forms.forms, previous-forms
+  save active-shared-forms.defaults, make hash
+  save active-shared-forms.positional, make hash
 
 # the value restriction: only a syntactic value may be generalized (so a mutable
-# reference is never over-generalized)
+# reference is never over-generalized). Reads the active legacy compatibility
+# context; prefer `is-value-expression-in-context` with per-checker state
 task is-value-expression
   take node, like expression
 
   like boolean
 
-  back is-value-expression-with-shared(node, active-shared-forms.forms)
+  save context
+    make value-restriction-context
+      bind shared-forms, active-shared-forms.forms
+      bind non-value-defaults, active-shared-forms.defaults
+      bind positional-fields, active-shared-forms.positional
+  back is-value-expression-in-context(node, context)
 
-# value-restriction check with an explicit table of `mark shared` form names:
-# rejects mutable containers (`hash`, `list`, array/map literals), `mark shared`
-# allocations, calls, and any record whose field or positional initializer is
-# itself not a syntactic value
-task is-value-expression-with-shared
-  take node, like expression
-  take shared-forms
+# check whether a record construction omits any field whose declared default
+# initializer is NOT a syntactic value
+task omits-non-value-default
+  take form-name, like text
+  take supplied-fields
     like hash
       like text
       like boolean
+  take positional-count, like number
+  take context, like value-restriction-context
 
   like boolean
+
+  mark private
+
+  fork test, or(is-equal(form-name, ''), not(context.non-value-defaults.has(form-name)))
+    hold
+      back false
+  save required-fields, context.non-value-defaults.get(form-name)
+  save slot-names, like list, like text
+    make list
+
+  fork test, context.positional-fields.has(form-name)
+    hold
+      save slot-names, context.positional-fields.get(form-name)
+
+  walk required-fields
+    take field-name
+    fork test, supplied-fields.has(field-name)
+      hold
+        turn next
+    save supplied-by-position, false
+    save index, 0
+    walk slot-names
+      take slot-name
+      fork test, and(is-below(index, positional-count), is-equal(slot-name, field-name))
+        hold
+          save supplied-by-position, true
+      save index, add(index, 1)
+    fork test, not(supplied-by-position)
+      hold
+        back true
+  back false
+
+# concurrency-safe value-restriction check against explicit per-checker context:
+# rejects mutable containers (`hash`, `list`, array/map literals), `mark shared`
+# allocations, calls, records with non-value field/positional initializers, AND
+# records that omit a field whose declared default initializer (`fall ...`) is
+# not a syntactic value
+task is-value-expression-in-context
+  take node, like expression
+  take context, like value-restriction-context
+
+  like boolean
+
+  save shared-forms, context.shared-forms
 
   sift node
     case integer
@@ -357,12 +758,6 @@ task is-value-expression-with-shared
       back true
     case hole
       back true
-    # `make hash` / `make list` build a mutable native map / array whose key and
-    # element types are fixed by later use, so the binding stays monomorphic
-    # (the value restriction). A `mark shared` record is likewise a mutable
-    # heap cell, and any record wrapping a non-value initializer (such as
-    # `make holder, bind items, make list` or a call expression) allocates
-    # mutable state or runs effects and must not be generalized.
     case record
       link name, name record-name
       link fields, name record-fields
@@ -382,30 +777,91 @@ task is-value-expression-with-shared
       fork test, and(is-unequal(record-owner, ''), shared-forms.has(record-owner))
         hold
           back false
+      save resolved-form-name, ''
       sift record-type
         case some
           link known-type
           sift known-type
             case named
               link name, name type-name
+              save resolved-form-name, type-name
               fork test, shared-forms.has(type-name)
                 hold
                   back false
             miss save nothing, 0
         case none
           save nothing, 0
+      save supplied
+        like hash
+          like text
+          like boolean
+        make hash
       walk record-fields
         take field-item
-        fork test, not(is-value-expression-with-shared(field-item.value, shared-forms))
+        save supplied.{field-item.name}, true
+        fork test, not(is-value-expression-in-context(field-item.value, context))
           hold
             back false
       walk record-positional
         take positional-item
-        fork test, not(is-value-expression-with-shared(positional-item, shared-forms))
+        fork test, not(is-value-expression-in-context(positional-item, context))
           hold
             back false
+      fork test, omits-non-value-default(record-name, supplied, record-positional.length, context)
+        hold
+          back false
+      fork test, omits-non-value-default(record-owner, supplied, record-positional.length, context)
+        hold
+          back false
+      fork test, omits-non-value-default(resolved-form-name, supplied, record-positional.length, context)
+        hold
+          back false
       back true
     miss back false
+
+# explicit shared-forms + non-value-defaults check (pure, no global state)
+task is-value-expression-with-defaults
+  take node, like expression
+  take shared-forms
+    like hash
+      like text
+      like boolean
+  take non-value-defaults
+    like hash
+      like text
+      like list, like text
+
+  like boolean
+
+  save empty-positional
+    like hash
+      like text
+      like list, like text
+    make hash
+  save context
+    make value-restriction-context
+      bind shared-forms, shared-forms
+      bind non-value-defaults, non-value-defaults
+      bind positional-fields, empty-positional
+  back is-value-expression-in-context(node, context)
+
+# backwards-compatible 2-argument value-restriction check with an explicit table
+# of `mark shared` form names (pure, no global state)
+task is-value-expression-with-shared
+  take node, like expression
+  take shared-forms
+    like hash
+      like text
+      like boolean
+
+  like boolean
+
+  save empty-defaults
+    like hash
+      like text
+      like list, like text
+    make hash
+  back is-value-expression-with-defaults(node, shared-forms, empty-defaults)
 
 # a function type of new parameters and result, keeping the effects and parameter
 # names of the one it replaces
