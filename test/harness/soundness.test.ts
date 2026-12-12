@@ -105,8 +105,11 @@ function runGateInWorkspace(
   extraArgs: string[],
   extraEnv: Record<string, string | undefined> = {},
 ): { status: number | null; stdout: string; stderr: string; combined: string } {
+  const isolatedTempDir = path.join(workspaceRoot, 'tmp', 'gate-tmpdir')
+  mkdirSync(isolatedTempDir, { recursive: true })
   const env: Record<string, string | undefined> = {
     ...process.env,
+    TMPDIR: isolatedTempDir,
     TERM_ROOT: workspaceRoot,
     TERM_LINE: path.join(workspaceRoot, 'host', 'line.js'),
     ...extraEnv,
