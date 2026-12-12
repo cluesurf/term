@@ -27,6 +27,19 @@ load ../compile/node
   find trait-bound
   find mask-parent
 
+load ./type-transform
+  find map-type-children
+
+load ./type-relations
+  find effect-mode
+  find comparison-is-equal
+  find is-poisoned-error
+  find number-width-of
+  find normalize-type-no-aliases
+  find effects-compatible
+  find value-args-compare
+  find canonical-type-key
+
 # metadata for one declared `mask`
 form mask-meta
   link name, like text
@@ -158,67 +171,14 @@ task text-in
         back true
   back false
 
-# canonical text for a type (used for memoization keys and pattern comparison)
+# canonical lossless text for a type (encodes width, bytes, value-args, effects,
+# and poisoned errors injectively for memoization keys and pattern comparison)
 task type-key
   take ty, like type
 
   like text
 
-  sift ty
-    case number
-      back 'number'
-    case float
-      back 'float'
-    case string
-      back 'text'
-    case boolean
-      back 'boolean'
-    case unit
-      back 'unit'
-    case unknown
-      back 'unknown'
-    case dynamic
-      back 'dynamic'
-    case variable
-      link id
-      back '?{id}'
-    case array
-      link element
-      back 'list({type-key(element)})'
-    case map
-      link key
-      link value
-      back 'hash({type-key(key)},{type-key(value)})'
-    case named
-      link name
-      link args
-      fork test, is-equal(args.length, 0)
-        hold
-          back name
-      save inner, ''
-      walk args
-        take a
-        take i
-        fork test, is-equal(i, 0)
-          hold
-            save inner, type-key(a)
-          miss
-            save inner, '{inner},{type-key(a)}'
-      back '{name}({inner})'
-    case function
-      link params
-      link result
-      save inner, ''
-      walk params
-        take p
-        take i
-        fork test, is-equal(i, 0)
-          hold
-            save inner, type-key(p)
-          miss
-            save inner, '{inner},{type-key(p)}'
-      back 'fn({inner})->{type-key(result)}'
-    miss back '?'
+  back canonical-type-key(ty)
 
 task is-open-type
   take ty, like type
@@ -227,6 +187,9 @@ task is-open-type
 
   mark private
 
+  fork test, is-poisoned-error(ty)
+    hold
+      back true
   sift ty
     case variable
       back true
@@ -283,8 +246,15 @@ task canonical-goal-head
 
   mark private
 
+  fork test, is-poisoned-error(given-type)
+    hold
+      back make none
   sift given-type
     case number
+      link width
+      fork test, is-unequal(width, '')
+        hold
+          back make some, width
       back make some, 'number'
     case float
       back make some, 'float'
@@ -697,16 +667,54 @@ task match-pattern
     hold
       back true
   # semiOutParam: if actual is an open metavariable, leave it to be solved after
-  # matching
+  # matching (refusing poisoned errors)
+  fork test, or(is-poisoned-error(pat), is-poisoned-error(actual))
+    hold
+      back false
   fork test, and(is-equal(mode, 'semi-out'), is-open-type(actual))
     hold
       back true
+  # never accept `unknown` as valid concrete trait evidence
+  fork test, is-equal(actual.kind, 'unknown')
+    hold
+      back false
   sift pat
+    case number
+      link width, name pat-width
+      sift actual
+        case number
+          link width, name act-width
+          back is-equal(pat-width, act-width)
+        case named
+          link name, name act-name
+          link args, name act-args
+          link value-args, name act-values
+          fork test, or(is-above(act-args.length, 0), is-above(act-values.length, 0))
+            hold
+              back false
+          fork test, is-unequal(pat-width, '')
+            hold
+              back is-equal(act-name, pat-width)
+          back or(is-equal(act-name, 'number'), or(is-equal(act-name, 'integer'), is-equal(act-name, 'size')))
+        miss back false
+    case bytes
+      sift actual
+        case bytes
+          back true
+        case named
+          link name, name act-name
+          link args, name act-args
+          back and(is-equal(act-args.length, 0), is-equal(act-name, 'bytes'))
+        miss back false
     case named
       link name, name pat-name
       link args, name pat-args
+      link value-args, name pat-values
+      link alias, name pat-alias
       # generic type parameter in pattern
-      fork test, and(is-equal(pat-args.length, 0), gen-names.has(pat-name))
+      fork test
+        and is-equal(pat-args.length, 0)
+          and(is-equal(pat-values.length, 0), gen-names.has(pat-name))
         hold
           fork test, subst.has(pat-name)
             hold
@@ -717,9 +725,24 @@ task match-pattern
         case named
           link name, name act-name
           link args, name act-args
+          link value-args, name act-values
+          link alias, name act-alias
           fork test, is-unequal(pat-name, act-name)
             hold
               back false
+          save left-values, make list
+          walk pat-values
+            take value-expression
+            push(left-values, value-expression)
+          save right-values, make list
+          walk act-values
+            take value-expression
+            push(right-values, value-expression)
+          fork test, or(is-above(left-values.length, 0), is-above(right-values.length, 0))
+            hold
+              fork test, not(comparison-is-equal(value-args-compare(left-values, right-values)))
+                hold
+                  back false
           fork test, is-equal(pat-args.length, 0)
             hold
               back true
@@ -738,9 +761,16 @@ task match-pattern
               save i, add(i, 1)
           back true
         case number
+          link width, name act-width
+          fork test, or(is-above(pat-args.length, 0), is-above(pat-values.length, 0))
+            hold
+              back false
+          fork test, is-unequal(act-width, '')
+            hold
+              back is-equal(pat-name, act-width)
           back
-            and is-equal(pat-args.length, 0)
-              or(is-equal(pat-name, 'number'), is-equal(pat-name, 'integer'))
+            or is-equal(pat-name, 'number')
+              or(is-equal(pat-name, 'integer'), is-equal(pat-name, 'size'))
         case float
           back and(is-equal(pat-args.length, 0), is-equal(pat-name, 'float'))
         case string
@@ -801,9 +831,47 @@ task match-pattern
             and match-pattern(pat-k, act-k, gen-names, subst, 'in')
               match-pattern(pat-v, act-v, gen-names, subst, 'in')
         miss back false
+    case function
+      link params, name pat-params
+      link result, name pat-result
+      link effects, name pat-effects
+      link param-names, name pat-param-names
+      sift actual
+        case function
+          link params, name act-params
+          link result, name act-result
+          link effects, name act-effects
+          link param-names, name act-param-names
+          fork test, is-unequal(pat-params.length, act-params.length)
+            hold
+              back false
+          save expected-effects, make list
+          walk pat-effects
+            take effect-name
+            push(expected-effects, effect-name)
+          save actual-effects, make list
+          walk act-effects
+            take effect-name
+            push(actual-effects, effect-name)
+          fork test
+            not(comparison-is-equal(effects-compatible(actual-effects, expected-effects, make effect-mode.invariant)))
+            hold
+              back false
+          save idx, 0
+          walk test
+            hook test, is-below(idx, pat-params.length)
+            hook hold
+              fork test
+                not(match-pattern(get(pat-params, idx), get(act-params, idx), gen-names, subst, 'in'))
+                hold
+                  back false
+              save idx, add(idx, 1)
+          back match-pattern(pat-result, act-result, gen-names, subst, 'in')
+        miss back false
     miss back is-equal(type-key(pat), type-key(actual))
 
-# instantiate a pattern type using bindings in `subst`
+# instantiate a pattern type using bindings in `subst`, preserving width,
+# value-args, effects, param-names, and alias via canonical `map-type-children`
 task instantiate-pattern
   take ty, like type
   take subst
@@ -813,43 +881,25 @@ task instantiate-pattern
 
   like type
 
+  mark roam
+
   sift ty
     case named
       link name
       link args
-      fork test, and(is-equal(args.length, 0), subst.has(name))
+      link value-args
+      fork test
+        and is-equal(args.length, 0)
+          and(is-equal(value-args.length, 0), subst.has(name))
         hold
           back subst.get(name)
-      save out-args, make list
-      walk args
-        take a
-        push(out-args, instantiate-pattern(a, subst))
-      back
-        make type.named
-          bind name, name
-          bind args, out-args
-    case array
-      link element
-      back make type.array, bind element, instantiate-pattern(element, subst)
-    case map
-      link key
-      link value
-      back
-        make type.map
-          bind key, instantiate-pattern(key, subst)
-          bind value, instantiate-pattern(value, subst)
-    case function
-      link params
-      link result
-      save out-p, make list
-      walk params
-        take p
-        push(out-p, instantiate-pattern(p, subst))
-      back
-        make type.function
-          bind params, out-p
-          bind result, instantiate-pattern(result, subst)
-    miss back ty
+    miss save ty, ty
+  back
+    map-type-children ty
+      task
+        take child, like type
+        like type
+        back instantiate-pattern(child, subst)
 
 # ---- coherence & specificity for parameterized instances ----
 task param-mode-from-masks
@@ -881,70 +931,7 @@ task normalize-head-type
 
   mark private
 
-  sift ty
-    case named
-      link name, name t-name
-      link args, name t-args
-      fork test, is-equal(t-args.length, 0)
-        hold
-          fork test, or(is-equal(t-name, 'number'), is-equal(t-name, 'integer'))
-            hold
-              back make type.number
-          fork test, is-equal(t-name, 'float')
-            hold
-              back make type.float
-          fork test, or(is-equal(t-name, 'text'), is-equal(t-name, 'string'))
-            hold
-              back make type.string
-          fork test, is-equal(t-name, 'boolean')
-            hold
-              back make type.boolean
-          fork test, or(is-equal(t-name, 'unit'), is-equal(t-name, 'void'))
-            hold
-              back make type.unit
-          fork test, is-equal(t-name, 'bytes')
-            hold
-              back make type.bytes
-          back ty
-      fork test, and(is-equal(t-name, 'list'), is-equal(t-args.length, 1))
-        hold
-          back make type.array, bind element, normalize-head-type(get(t-args, 0))
-      fork test, and(is-equal(t-name, 'hash'), is-equal(t-args.length, 2))
-        hold
-          back
-            make type.map
-              bind key, normalize-head-type(get(t-args, 0))
-              bind value, normalize-head-type(get(t-args, 1))
-      save norm-args, make list
-      walk t-args
-        take a
-        push(norm-args, normalize-head-type(a))
-      back
-        make type.named
-          bind name, t-name
-          bind args, norm-args
-    case array
-      link el
-      back make type.array, bind element, normalize-head-type(el)
-    case map
-      link key, name mk
-      link value, name mv
-      back
-        make type.map
-          bind key, normalize-head-type(mk)
-          bind value, normalize-head-type(mv)
-    case function
-      link params, name f-params
-      link result, name f-result
-      save norm-p, make list
-      walk f-params
-        take p
-        push(norm-p, normalize-head-type(p))
-      back
-        make type.function
-          bind params, norm-p
-          bind result, normalize-head-type(f-result)
-    miss back ty
+  back normalize-type-no-aliases(ty)
 
 task alpha-tag-type
   take ty, like type
@@ -957,48 +944,29 @@ task alpha-tag-type
   like type
 
   mark private
+  mark roam
 
   sift ty
     case named
       link name, name t-name
       link args, name t-args
-      fork test, and(is-equal(t-args.length, 0), gen-names.has(t-name))
+      link value-args, name t-values
+      fork test
+        and is-equal(t-args.length, 0)
+          and(is-equal(t-values.length, 0), gen-names.has(t-name))
         hold
           save empty-a, make list
           back
             make type.named
               bind name, '{prefix}{t-name}'
               bind args, empty-a
-      save out-args, make list
-      walk t-args
-        take a
-        push(out-args, alpha-tag-type(a, gen-names, prefix))
-      back
-        make type.named
-          bind name, t-name
-          bind args, out-args
-    case array
-      link el
-      back make type.array, bind element, alpha-tag-type(el, gen-names, prefix)
-    case map
-      link key, name mk
-      link value, name mv
-      back
-        make type.map
-          bind key, alpha-tag-type(mk, gen-names, prefix)
-          bind value, alpha-tag-type(mv, gen-names, prefix)
-    case function
-      link params, name f-params
-      link result, name f-result
-      save out-p, make list
-      walk f-params
-        take p
-        push(out-p, alpha-tag-type(p, gen-names, prefix))
-      back
-        make type.function
-          bind params, out-p
-          bind result, alpha-tag-type(f-result, gen-names, prefix)
-    miss back ty
+    miss save ty, ty
+  back
+    map-type-children ty
+      task
+        take child, like type
+        like type
+        back alpha-tag-type(child, gen-names, prefix)
 
 # shared mutable bindings table for head unification so recursive calls share
 # bindings under D1 value semantics
@@ -1016,12 +984,13 @@ task resolve-head-var
   like type
 
   mark private
+  mark roam
 
   save current, ty
-  save steps, 0
+  save seen, make hash
 
   walk test
-    hook test, is-below(steps, 64)
+    hook test, true
     hook hold
       save next-ty, current
       save advanced, false
@@ -1029,18 +998,24 @@ task resolve-head-var
         case named
           link name, name cur-name
           link args, name cur-args
-          fork test, and(is-equal(cur-args.length, 0), bindings.map.has(cur-name))
+          link value-args, name cur-values
+          fork test
+            and is-equal(cur-args.length, 0)
+              and
+                is-equal(cur-values.length, 0)
+                and(bindings.map.has(cur-name), not(seen.has(cur-name)))
             hold
+              save seen.{cur-name}, true
               save next-ty, bindings.map.get(cur-name)
               save advanced, true
-        miss save nothing, 0
+        miss save current, current
       fork test, not(advanced)
         hold
           back current
       save current, next-ty
-      save steps, add(steps, 1)
   back current
 
+# iterative fail-closed occurs check on head unification variables
 task head-occurs
   take var-name, like text
   take ty, like type
@@ -1049,40 +1024,51 @@ task head-occurs
   like boolean
 
   mark private
+  mark roam
 
-  save resolved, resolve-head-var(ty, bindings)
+  save stack, make list
+  push(stack, ty)
+  save steps, 0
+  save budget, 10000
 
-  sift resolved
-    case named
-      link name, name r-name
-      link args, name r-args
-      fork test, and(is-equal(r-args.length, 0), is-equal(r-name, var-name))
+  walk test
+    hook test, is-above(stack.length, 0)
+    hook hold
+      fork test, is-above(steps, budget)
         hold
           back true
-      walk r-args
-        take a
-        fork test, head-occurs(var-name, a, bindings)
-          hold
-            back true
-      back false
-    case array
-      link el
-      back head-occurs(var-name, el, bindings)
-    case map
-      link key, name mk
-      link value, name mv
-      back
-        or(head-occurs(var-name, mk, bindings), head-occurs(var-name, mv, bindings))
-    case function
-      link params, name f-params
-      link result, name f-result
-      walk f-params
-        take p
-        fork test, head-occurs(var-name, p, bindings)
-          hold
-            back true
-      back head-occurs(var-name, f-result, bindings)
-    miss back false
+      save steps, add(steps, 1)
+      save resolved, resolve-head-var(stack.pop(), bindings)
+      sift resolved
+        case named
+          link name, name r-name
+          link args, name r-args
+          link value-args, name r-values
+          fork test
+            and is-equal(r-args.length, 0)
+              and(is-equal(r-values.length, 0), is-equal(r-name, var-name))
+            hold
+              back true
+          walk r-args
+            take a
+            push(stack, a)
+        case array
+          link el
+          push(stack, el)
+        case map
+          link key, name mk
+          link value, name mv
+          push(stack, mk)
+          push(stack, mv)
+        case function
+          link params, name f-params
+          link result, name f-result
+          walk f-params
+            take p
+            push(stack, p)
+          push(stack, f-result)
+        miss save steps, steps
+  back false
 
 task head-var-name
   take ty, like type
@@ -1099,10 +1085,13 @@ task head-var-name
     case named
       link name, name t-name
       link args, name t-args
-      fork test, and(is-equal(t-args.length, 0), vars.has(t-name))
+      link value-args, name t-values
+      fork test
+        and is-equal(t-args.length, 0)
+          and(is-equal(t-values.length, 0), vars.has(t-name))
         hold
           back t-name
-    miss save nothing, 0
+    miss save ty, ty
   back ''
 
 task unify-head-types
@@ -1117,9 +1106,13 @@ task unify-head-types
   like boolean
 
   mark private
+  mark roam
 
   save x, resolve-head-var(a, bindings)
   save y, resolve-head-var(b, bindings)
+  fork test, or(is-poisoned-error(x), is-poisoned-error(y))
+    hold
+      back false
   save xv, head-var-name(x, vars)
   save yv, head-var-name(y, vars)
 
@@ -1141,19 +1134,44 @@ task unify-head-types
       save bindings.map.{yv}, x
       back true
   sift x
+    case number
+      sift y
+        case number
+          back is-equal(number-width-of(x), number-width-of(y))
+        miss back false
+    case bytes
+      sift y
+        case bytes
+          back true
+        miss back false
     case named
       link name, name x-name
       link args, name x-args
+      link value-args, name x-values
+      link alias, name x-alias
       sift y
         case named
           link name, name y-name
           link args, name y-args
+          link value-args, name y-values
+          link alias, name y-alias
           fork test, is-unequal(x-name, y-name)
+            hold
+              back false
+          save left-values, make list
+          walk x-values
+            take value-expression
+            push(left-values, value-expression)
+          save right-values, make list
+          walk y-values
+            take value-expression
+            push(right-values, value-expression)
+          fork test, not(comparison-is-equal(value-args-compare(left-values, right-values)))
             hold
               back false
           fork test, is-unequal(x-args.length, y-args.length)
             hold
-              back or(is-equal(x-args.length, 0), is-equal(y-args.length, 0))
+              back false
           save idx, 0
           walk test
             hook test, is-below(idx, x-args.length)
@@ -1187,11 +1205,27 @@ task unify-head-types
     case function
       link params, name x-params
       link result, name x-result
+      link effects, name x-effects
+      link param-names, name x-param-names
       sift y
         case function
           link params, name y-params
           link result, name y-result
+          link effects, name y-effects
+          link param-names, name y-param-names
           fork test, is-unequal(x-params.length, y-params.length)
+            hold
+              back false
+          save left-effects, make list
+          walk x-effects
+            take effect-name
+            push(left-effects, effect-name)
+          save right-effects, make list
+          walk y-effects
+            take effect-name
+            push(right-effects, effect-name)
+          fork test
+            not(comparison-is-equal(effects-compatible(left-effects, right-effects, make effect-mode.invariant)))
             hold
               back false
           save idx, 0
@@ -1544,6 +1578,12 @@ task resolve-at-depth-tracked
 
   mark private
 
+  # refuse poisoned error types as valid trait evidence (never match or cache)
+  walk goal.args
+    take goal-argument
+    fork test, is-poisoned-error(goal-argument)
+      hold
+        back make-outcome(make(none), false, false)
   # depth cap prevents runaway instantiation on non-terminating conditional
   # instances; never cached globally because it is an incomplete cutoff
   fork test, is-above(depth, 24)
@@ -1785,6 +1825,16 @@ task resolve-at-depth-tracked
       save table.cache.{key}, failed
   back make-outcome(failed, any-incomplete, any-used-local)
 
+# top-level entry point preserving incomplete/depth-limit status for callers
+task resolve-instance-outcome
+  take table, like search-table
+  take goal, like instance-goal
+  take locals, like list, like local-bound
+
+  like depth-outcome
+
+  back resolve-at-depth-tracked(table, goal, locals, 0)
+
 # top-level entry point: resolve one typeclass goal against local bounds + global
 # instances
 task resolve-instance
@@ -1794,4 +1844,4 @@ task resolve-instance
 
   like maybe, like instance-solution
 
-  back resolve-at-depth-tracked(table, goal, locals, 0).solution
+  back resolve-instance-outcome(table, goal, locals).solution

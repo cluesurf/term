@@ -42,12 +42,19 @@ load @term/compiler/fixing
 load @term/compiler/check/repair-verify
   find repair-safety
   find repair-verification
+  find combined-repair-verification
+  find repair-family-entry
   find repair-safety-rank
   find repair-safety-allows-automatic
+  find repair-safety-families
+  find automatic-repair-families
+  find automatic-repair-family-count
+  find repair-family-count-for-tier
   find classify-repair-safety
   find check-source-in-memory
   find verify-repair-by-recheck
   find verify-repair-for-diagnostic
+  find verify-combined-repairs
 
 load @term/compiler/format/layout
   find layout-options
@@ -726,3 +733,232 @@ test 'three-file case/verified-eval/ deck parses, checks, documents open boundar
   want hold, is-equal(summary.ledger.native.length, 0)
   want hold, is-equal(summary.ledger.unending.length, 0)
   want hold, is-equal(summary.ledger.roaming.length, 0)
+
+# ---- 7. AR-02: Multi-fix conflict recheck, formatter idempotence, generated sure family count ----
+test 'AR-02: conflicting pair of individually valid fixes fails combined re-check while compatible pair passes'
+  # Baseline has 1 type-mismatch: returns `number` (`value`) where `like text` is declared.
+  # Fix A changes `like text` -> `like number` (valid on its own!).
+  # Fix B changes `back value` -> `back 'done'` (also valid on its own!).
+  # Non-overlapping spans, yet applying BOTH produces `like number` + `back 'done'` (new type-mismatch!).
+  save conflicting-source
+    text
+      task format-value
+        take value, like number
+        like text
+        back value
+  save fix-a
+    single-edit-fix
+      bind title, 'Align return annotation to number'
+      bind start-line, 2
+      bind start-column, 7
+      bind end-line, 2
+      bind end-column, 11
+      bind was, 'text'
+      bind replacement, 'number'
+  save fix-b
+    single-edit-fix
+      bind title, 'Return text literal matching declared return type'
+      bind start-line, 3
+      bind start-column, 7
+      bind end-line, 3
+      bind end-column, 12
+      bind was, 'value'
+      bind replacement, '\'done\''
+
+  # Prove BOTH individual fixes pass standalone verification!
+  save solo-a, verify-repair-by-recheck(conflicting-source, fix-a)
+  save solo-b, verify-repair-by-recheck(conflicting-source, fix-b)
+  want hold, solo-a.verified
+  want hold, solo-a.sure
+  want hold, solo-b.verified
+  want hold, solo-b.sure
+
+  # Prove COMBINED batch re-check catches the semantic conflict and refuses promotion!
+  save conflict-targets, like list, like text
+    make list
+  push(conflict-targets, 'type-mismatch')
+  push(conflict-targets, 'type-mismatch')
+  save conflict-batch, like list, like fix
+    make list
+  push(conflict-batch, fix-a)
+  push(conflict-batch, fix-b)
+  save combined-conflict, verify-combined-repairs(conflicting-source, conflict-targets, conflict-batch)
+  want hold, not(combined-conflict.verified)
+  want hold, not(combined-conflict.sure)
+  want hold, is-above(combined-conflict.introduced-count, 0)
+  want hold, text-contains(combined-conflict.reason, 'introduced')
+
+  # Overlapping-span conflict is rejected cleanly before re-check
+  save overlap-a
+    single-edit-fix
+      bind title, 'Change return type to number'
+      bind start-line, 2
+      bind start-column, 7
+      bind end-line, 2
+      bind end-column, 11
+      bind was, 'text'
+      bind replacement, 'number'
+  save overlap-b
+    single-edit-fix
+      bind title, 'Change return type to float'
+      bind start-line, 2
+      bind start-column, 7
+      bind end-line, 2
+      bind end-column, 11
+      bind was, 'text'
+      bind replacement, 'float'
+  save overlap-batch, like list, like fix
+    make list
+  push(overlap-batch, overlap-a)
+  push(overlap-batch, overlap-b)
+  save combined-overlap, verify-combined-repairs(conflicting-source, conflict-targets, overlap-batch)
+  want hold, not(combined-overlap.verified)
+  want hold, not(combined-overlap.sure)
+  want hold, text-contains(combined-overlap.reason, 'overlap')
+
+  # Compatible non-conflicting pair passes combined re-check cleanly
+  save compatible-source
+    text
+      task hidden-echo
+        take value, like number
+        like number
+        note private
+        save unused-temp, 7
+        back value
+
+      task use-echo
+        take value, like number
+        like number
+        back hidden-echo(value)
+  save fix-private
+    single-edit-fix
+      bind title, 'Replace note private with mark private'
+      bind start-line, 3
+      bind start-column, 2
+      bind end-line, 3
+      bind end-column, 14
+      bind was, 'note private'
+      bind replacement, 'mark private'
+  save fix-unused
+    single-edit-fix
+      bind title, 'Remove unused binding'
+      bind start-line, 4
+      bind start-column, 2
+      bind end-line, 4
+      bind end-column, 21
+      bind was, 'save unused-temp, 7'
+      bind replacement, ''
+  save compat-targets, like list, like text
+    make list
+  push(compat-targets, 'note-private')
+  push(compat-targets, 'unused-binding')
+  save compat-batch, like list, like fix
+    make list
+  push(compat-batch, fix-private)
+  push(compat-batch, fix-unused)
+  save combined-ok, verify-combined-repairs(compatible-source, compat-targets, compat-batch)
+  want hold, combined-ok.verified
+  want hold, combined-ok.sure
+  want hold, is-equal(combined-ok.applied-count, 2)
+  want hold, is-equal(combined-ok.introduced-count, 0)
+  want hold, is-equal(combined-ok.remaining-count, 0)
+
+test 'AR-02: formatter is strictly idempotent across double-run format(format(x)) == format(x)'
+  save sample-one
+    text
+      form status
+        case ready
+          link code, like number
+        case failed
+          link reason, like text
+
+      task describe-status
+        take current, like status
+        like text
+        sift current
+          case ready
+            link code
+            back 'ok:{code}'
+          case failed
+            link reason
+            back 'err:{reason}'
+
+  save first-pass, format-checked('idem-one.term', sample-one, default-layout-options())
+  save first-refused, false
+  sift first-pass.refused
+    case some
+      save first-refused, true
+    case none
+      save first-refused, false
+  want hold, not(first-refused)
+
+  save second-pass, format-checked('idem-one.term', first-pass.text, default-layout-options())
+  save second-refused, false
+  sift second-pass.refused
+    case some
+      save second-refused, true
+    case none
+      save second-refused, false
+  want hold, not(second-refused)
+  want hold, is-equal(second-pass.text, first-pass.text)
+  want hold, verify-format-preserves-ast(sample-one, second-pass.text).equivalent
+
+  save sample-two
+    text
+      task clamp-range
+        take value, like number
+        take low, like number
+        take high, like number
+        like number
+        fork test, is-below(value, low)
+          hold
+            back low
+        fork test, is-above(value, high)
+          hold
+            back high
+        back value
+
+  save pass-a, format-checked('idem-two.term', sample-two, default-layout-options())
+  save pass-b, format-checked('idem-two.term', pass-a.text, default-layout-options())
+  want hold, is-equal(pass-b.text, pass-a.text)
+  want hold, verify-format-preserves-ast(sample-two, pass-b.text).equivalent
+
+test 'AR-02: automatic sure repair-family count is generated directly from repair-safety-families table'
+  save auto-families, automatic-repair-families()
+  save auto-count, automatic-repair-family-count()
+  want hold, is-equal(auto-count, auto-families.length)
+  want hold, is-above(auto-count, 0)
+
+  save sum-auto-tiers
+    add
+      repair-family-count-for-tier(make repair-safety.format-only)
+      add
+        repair-family-count-for-tier(make repair-safety.syntax-spelling)
+        add
+          repair-family-count-for-tier(make repair-safety.type-annotation)
+          add
+            repair-family-count-for-tier(make repair-safety.import-binding)
+            repair-family-count-for-tier(make repair-safety.semantic-local)
+  want hold, is-equal(auto-count, sum-auto-tiers)
+  want hold, is-above(repair-family-count-for-tier(make repair-safety.proof-waiver), 0)
+
+  # Key automatic families present, proof-waiver families strictly excluded
+  want hold, contains(auto-families, 'note-private')
+  want hold, contains(auto-families, 'type-mismatch')
+  want hold, contains(auto-families, 'non-exhaustive')
+  want hold, contains(auto-families, 'unused-binding')
+  want hold, contains(auto-families, 'invalid-indentation')
+  want hold, not(contains(auto-families, 'unproven'))
+  want hold, not(contains(auto-families, 'open-claim'))
+
+  # Every entry in `automatic-repair-families` classifies as automatic-eligible
+  save empty-edits, like list, like edit
+    make list
+  save noop-fix
+    make fix
+      bind title, 'noop'
+      bind sure, false
+      bind edits, empty-edits
+  walk auto-families
+    take family-name
+    want hold, repair-safety-allows-automatic(classify-repair-safety(family-name, noop-fix))

@@ -1,0 +1,711 @@
+note 'Type-system soundness extensions: A7 dedicated case error & polarity-aware unknown-seam, A8 level-based O(1) generalize, A9 value-restriction default initializers & concurrency isolation, A11 honest u64/u128/i128 semantics, and A12 nested pattern-matrix exhaustiveness, mutation-aware narrowing, and metamorphic properties'
+
+load @term/base/list
+  find list
+  find get
+  find contains
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains, name text-contains
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find parse, name parse-tree
+
+load @term/compiler/parser/diagnostic
+  find position
+  find span
+  find diagnostic
+
+load @term/compiler/compile/templates
+  find expand-templates
+
+load @term/compiler/compile/minting
+  find mill, name mill-tree
+
+load @term/compiler/compile/node
+  find type
+  find expression
+  find statement
+  find field-value
+  find number-type
+  find string-type
+  find boolean-type
+  find unit-type
+  find unknown-type
+  find dynamic-type
+  find error-type
+  find error-type-with-id
+  find is-error-type
+  find error-diagnostic-id
+
+load @term/compiler/check/alias
+  find type-alias
+
+load @term/compiler/check/substitution
+  find substitution
+  find new-substitution
+  find fresh-type
+  find unify-types
+
+load @term/compiler/check/seam
+  find unknown-seam
+  find unknown-seam-with-aliases
+  find dynamic-boundary-summary
+  find audit-dynamic-boundaries
+
+load @term/compiler/check/scheme
+  find scheme
+  find level-table
+  find new-level-table
+  find enter-scope-level
+  find leave-scope-level
+  find fresh-type-at-level
+  find variable-level-of
+  find adjust-type-levels
+  find generalize
+  find generalize-at-level
+  find value-restriction-context
+  find collect-value-restriction-context
+  find is-value-expression-in-context
+  find is-value-expression-with-defaults
+
+load @term/compiler/check/checker-switches
+  find width-limit
+  find width-limit-of
+  find runtime-width-limit-of
+  find within-width-limit
+  find within-runtime-width-limit
+  find width-runtime-capped
+
+load @term/compiler/check/literals
+  find literal-findings
+  find check-literals
+
+load @term/compiler/check/arm
+  find arm-locals-mapped
+  find unknown-arm-fields
+  find match-pattern
+  find constructor-shape
+  find pattern-type-shape
+  find pattern-matrix-report
+  find check-pattern-matrix
+  find narrowing-fact
+  find mutation-event
+  find narrowing-paths-overlap
+  find invalidate-narrowings-on-mutation
+
+task sample-span
+  like span
+
+  save pos
+    make position
+      bind line, 1
+      bind column, 1
+  back
+    make span
+      bind start, pos
+      bind end, pos
+
+task mill-program
+  take source, like text
+  take file-name, like text
+
+  like list, like statement
+
+  save parsed
+    parse-tree
+      make token-source
+        bind file, file-name
+        bind text, source
+  save no-templates, make hash
+  save no-enums, make hash
+  save no-problems, make list
+  save expanded, expand-templates(parsed.tree, no-templates, no-enums, no-problems)
+  save no-role, make none
+  save milled, mill-tree(expanded, file-name, no-role, true)
+  back milled.program
+
+task make-function-type
+  take params, like list, like type
+  take result, like type
+
+  like type
+
+  back
+    make type.function
+      bind params, params
+      bind result, result
+
+task make-named-type
+  take name, like text
+  take args, like list, like type
+
+  like type
+
+  back
+    make type.named
+      bind name, name
+      bind args, args
+
+task make-record-expr
+  take name, like text
+  take fields, like list, like field-value
+
+  like expression
+
+  back
+    make expression.record
+      bind name, name
+      bind fields, fields
+      bind span, sample-span()
+
+task has-number-item
+  take values, like list, like number
+  take wanted, like number
+
+  like boolean
+
+  walk values
+    take value
+    fork test, is-equal(value, wanted)
+      hold
+        back true
+  back false
+
+task same-number-lists
+  take left, like list, like number
+  take right, like list, like number
+
+  like boolean
+
+  fork test, is-unequal(left.length, right.length)
+    hold
+      back false
+  save index, 0
+  walk left
+    take item
+    fork test, is-unequal(item, get(right, index))
+      hold
+        back false
+    save index, add(index, 1)
+  back true
+
+task make-maybe-shape
+  take inner-shape, like pattern-type-shape
+
+  like pattern-type-shape
+
+  save none-fields, like list, like pattern-type-shape
+    make list
+  save some-fields, like list, like pattern-type-shape
+    make list
+  push(some-fields, inner-shape)
+  save ctors, like list, like constructor-shape
+    make list
+  push ctors
+    make constructor-shape
+      bind tag, 'none'
+      bind field-types, none-fields
+  push ctors
+    make constructor-shape
+      bind tag, 'some'
+      bind field-types, some-fields
+  back make pattern-type-shape.variants, bind constructors, ctors
+
+task make-ctor-pat
+  take tag, like text
+  take subs, like list, like match-pattern
+
+  like match-pattern
+
+  back
+    make match-pattern.constructor
+      bind tag, tag
+      bind subpatterns, subs
+
+# =========================================================================
+# A7: Dedicated `case error` and recursive polarity-aware `unknown-seam`
+# =========================================================================
+test 'A7: error-type is a first-class case error distinct from unknown and dynamic and suppresses seam cascades'
+  save err, error-type()
+  save err-id, error-type-with-id(42)
+  save unk, unknown-type()
+  save dyn, dynamic-type()
+
+  want hold, is-equal(err.kind, 'error')
+  want hold, is-equal(err-id.kind, 'error')
+  want hold, is-error-type(err)
+  want hold, is-error-type(err-id)
+  want hold, is-equal(error-diagnostic-id(err-id), 42)
+  want hold, is-equal(error-diagnostic-id(err), 0)
+  want hold, not(is-error-type(unk))
+  want hold, not(is-error-type(dyn))
+  want hold, is-unequal(err.kind, unk.kind)
+  want hold, is-unequal(err.kind, dyn.kind)
+
+  # `error` NEVER triggers secondary `unknown-seam` diagnostics in either direction
+  save sub, new-substitution()
+  save at, sample-span()
+  want hold, is-equal(unknown-seam(true, sub, err, number-type(), at, 'return', 'a7.term').length, 0)
+  want hold, is-equal(unknown-seam(true, sub, number-type(), err, at, 'return', 'a7.term').length, 0)
+  want hold, is-equal(unknown-seam(true, sub, dyn, number-type(), at, 'return', 'a7.term').length, 0)
+
+test 'A7: unknown-seam recurses with polarity across covariant returns, contravariant params, invariant containers, and transparent aliases'
+  save sub, new-substitution()
+  save at, sample-span()
+  save num, number-type()
+  save txt, string-type()
+  save unk, unknown-type()
+  save empty-params, like list, like type
+    make list
+
+  # 1. Covariant function result: `() -> unknown` into `() -> number` MUST fail
+  save fn-ret-unk, make-function-type(empty-params, unk)
+  save fn-ret-num, make-function-type(empty-params, num)
+  save ret-diags, unknown-seam(true, sub, fn-ret-unk, fn-ret-num, at, 'callback', 'a7.term')
+  want hold, is-equal(ret-diags.length, 1)
+
+  # 2. Contravariant function parameter: `(number) -> text` into `(unknown) -> text` MUST fail
+  save num-params, like list, like type
+    make list
+  push(num-params, num)
+  save unk-params, like list, like type
+    make list
+  push(unk-params, unk)
+  save fn-take-num, make-function-type(num-params, txt)
+  save fn-take-unk, make-function-type(unk-params, txt)
+  save contra-diags, unknown-seam(true, sub, fn-take-num, fn-take-unk, at, 'handler', 'a7.term')
+  want hold, is-equal(contra-diags.length, 1)
+
+  # 3. Positive contravariant control: `(unknown) -> text` into `(number) -> text` is SAFE
+  save safe-contra, unknown-seam(true, sub, fn-take-unk, fn-take-num, at, 'handler', 'a7.term')
+  want hold, is-equal(safe-contra.length, 0)
+
+  # 4. Invariant nested container: `list<() -> unknown>` into `list<() -> number>` MUST fail
+  save list-fn-unk, make type.array, bind element, fn-ret-unk
+  save list-fn-num, make type.array, bind element, fn-ret-num
+  save nested-list-diags, unknown-seam(true, sub, list-fn-unk, list-fn-num, at, 'callbacks', 'a7.term')
+  want hold, is-equal(nested-list-diags.length, 1)
+
+  # 5. Invariant generic form: `box<unknown>` <-> `box<number>` fails in BOTH directions
+  save unk-args, like list, like type
+    make list
+  push(unk-args, unk)
+  save num-args, like list, like type
+    make list
+  push(num-args, num)
+  save box-unk, make-named-type('box', unk-args)
+  save box-num, make-named-type('box', num-args)
+  want hold, is-equal(unknown-seam(true, sub, box-unk, box-num, at, 'box', 'a7.term').length, 1)
+  want hold, is-equal(unknown-seam(true, sub, box-num, box-unk, at, 'box', 'a7.term').length, 1)
+
+  # 6. Transparent alias unfolding: `alias producer = () -> unknown` into `() -> number` MUST fail
+  save aliases
+    like hash
+      like text
+      like type-alias
+    make hash
+  save no-alias-params, like list, like text
+    make list
+  aliases.set
+    'producer'
+    make type-alias
+      bind params, no-alias-params
+      bind type, fn-ret-unk
+  save no-type-args, like list, like type
+    make list
+  save alias-ref, make-named-type('producer', no-type-args)
+  save alias-diags
+    unknown-seam-with-aliases(true, sub, aliases, alias-ref, fn-ret-num, at, 'producer', 'a7.term')
+  want hold, is-equal(alias-diags.length, 1)
+
+  # 7. Dynamic boundary audit summary reports entered vs unvalidated flows accurately
+  save actual-flows, like list, like type
+    make list
+  push(actual-flows, dynamic-type())
+  push(actual-flows, dynamic-type())
+  push(actual-flows, num)
+  save wanted-flows, like list, like type
+    make list
+  push(wanted-flows, num)
+  push(wanted-flows, dynamic-type())
+  push(wanted-flows, num)
+  save labels, like list, like text
+    make list
+  push(labels, 'ffi-parse:10')
+  push(labels, 'ffi-pass:14')
+  push(labels, 'pure:20')
+  save summary, audit-dynamic-boundaries(sub, actual-flows, wanted-flows, labels)
+  want hold, is-equal(summary.entered-count, 2)
+  want hold, is-equal(summary.unvalidated-count, 1)
+  want hold, is-equal(summary.sites.length, 1)
+  want hold, is-equal(get(summary.sites, 0), 'ffi-parse:10')
+
+# =========================================================================
+# A8: Level-based O(1) `generalize` and differential equivalence
+# =========================================================================
+test 'A8: level-based generalize matches environment-scanning generalize and prevents escaping over-generalization'
+  save sub, new-substitution()
+  save levels, new-level-table()
+
+  # Outer scope (level 0): `outer-var` belongs to the enclosing environment
+  save outer-var, fresh-type-at-level(sub, levels)
+  save env
+    like hash
+      like text
+      like scheme
+    make hash
+  save no-quant, like list, like number
+    make list
+  env.set
+    'outer'
+    make scheme
+      bind vars, no-quant
+      bind type, outer-var
+
+  # Enter let RHS scope (level 1): mint `inner-var` and `escaped-var`
+  save inner-level, enter-scope-level(levels)
+  want hold, is-equal(inner-level, 1)
+  save inner-var, fresh-type-at-level(sub, levels)
+  save escaped-var, fresh-type-at-level(sub, levels)
+
+  # Concrete type fast-path returns empty list
+  want hold, is-equal(generalize(number-type(), env, sub).length, 0)
+  want hold, is-equal(generalize-at-level(number-type(), 0, sub, levels).length, 0)
+
+  # Function `(outer-var, inner-var) -> inner-var`: ONLY `inner-var` generalizes
+  save fn-params, like list, like type
+    make list
+  push(fn-params, outer-var)
+  push(fn-params, inner-var)
+  save fn-type, make-function-type(fn-params, inner-var)
+
+  save by-env, generalize(fn-type, env, sub)
+  save by-level, generalize-at-level(fn-type, 0, sub, levels)
+  want hold, is-equal(by-level.length, 1)
+  want hold, same-number-lists(by-env, by-level)
+
+  # Escape via level adjustment: unifying `outer-var` with `list<escaped-var>` lowers `escaped-var` to level 0
+  save list-escaped, make type.array, bind element, escaped-var
+  want hold, unify-types(sub, outer-var, list-escaped)
+  adjust-type-levels(sub, levels, 0, list-escaped)
+  sift escaped-var
+    case variable
+      want hold, is-equal(variable-level-of(levels, id), 0)
+    miss want hold, false
+
+  save escaped-by-env, generalize(escaped-var, env, sub)
+  save escaped-by-level, generalize-at-level(escaped-var, 0, sub, levels)
+  want hold, is-equal(escaped-by-env.length, 0)
+  want hold, is-equal(escaped-by-level.length, 0)
+
+  # Rigid generic at level 1 MUST NOT generalize
+  save rigid-var, fresh-type-at-level(sub, levels)
+  sift rigid-var
+    case variable
+      save sub.rigid.{id}, true
+    miss want hold, false
+  want hold, is-equal(generalize-at-level(rigid-var, 0, sub, levels).length, 0)
+
+  save back-level, leave-scope-level(levels)
+  want hold, is-equal(back-level, 0)
+
+# =========================================================================
+# A9: Value restriction default initializers & concurrency-safe context
+# =========================================================================
+test 'A9: value restriction rejects omitted non-value default initializers (including transitive) and isolates concurrent contexts'
+  save program-a-source
+    text
+      form bucket
+        link items, like list, like number, fall make list
+        link label, like text, fall 'default'
+
+      form outer-bucket
+        link inner, like bucket, fall make bucket
+
+      form pure-pair
+        link left, like number, fall 0
+        link right, like text, fall 'ok'
+
+  save program-b-source
+    text
+      form bucket
+        link count, like number, fall 1
+
+  save program-a, mill-program(program-a-source, '/pkg/code/vr-a.term')
+  save program-b, mill-program(program-b-source, '/pkg/code/vr-b.term')
+  save ctx-a, collect-value-restriction-context(program-a)
+  save ctx-b, collect-value-restriction-context(program-b)
+
+  # 1. `make bucket` omits `items` (default `make list`) -> NOT a syntactic value in ctx-a!
+  save empty-fields, like list, like field-value
+    make list
+  save bare-bucket, make-record-expr('bucket', empty-fields)
+  want hold, not(is-value-expression-in-context(bare-bucket, ctx-a))
+
+  # 2. Transitive default: `make outer-bucket` omits `inner` (default `make bucket`) -> NOT a value!
+  save bare-outer, make-record-expr('outer-bucket', empty-fields)
+  want hold, not(is-value-expression-in-context(bare-outer, ctx-a))
+
+  # 3. Explicitly supplying `items` with a syntactic value variable IS a syntactic value!
+  save supplied-fields, like list, like field-value
+    make list
+  push supplied-fields
+    make field-value
+      bind name, 'items'
+      bind value
+        make expression.variable
+          bind name, 'existing-items'
+          bind span, sample-span()
+  save supplied-bucket, make-record-expr('bucket', supplied-fields)
+  want hold, is-value-expression-in-context(supplied-bucket, ctx-a)
+
+  # 4. Pure form with pure defaults (`pure-pair`) IS a syntactic value!
+  save bare-pure, make-record-expr('pure-pair', empty-fields)
+  want hold, is-value-expression-in-context(bare-pure, ctx-a)
+
+  # 5. Concurrency isolation: in program B `bucket` has pure defaults, unaffected by ctx-a!
+  want hold, is-value-expression-in-context(bare-bucket, ctx-b)
+  want hold, not(is-value-expression-in-context(bare-bucket, ctx-a))
+
+# =========================================================================
+# A11: Honest `u64`/`u128`/`i128` semantics across native and JS targets
+# =========================================================================
+test 'A11: mathematical vs runtime width bounds keep u64, u128, and i128 honest without silent truncation'
+  # Mathematical bounds cover all 10 widths including u128 and i128
+  want hold, within-width-limit('u64', '18446744073709551615')
+  want hold, not(within-width-limit('u64', '18446744073709551616'))
+  want hold, within-width-limit('u128', '340282366920938463463374607431768211455')
+  want hold, not(within-width-limit('u128', '-1'))
+  want hold, within-width-limit('i128', '-170141183460469231731687303715884105728')
+  want hold, within-width-limit('i128', '170141183460469231731687303715884105727')
+
+  # Runtime-capped bounds honestly match i64 on native and 2^53 - 1 on JS
+  want hold, width-runtime-capped('u64', 'rust')
+  want hold, width-runtime-capped('u128', 'rust')
+  want hold, width-runtime-capped('i128', 'rust')
+  want hold, not(width-runtime-capped('i64', 'rust'))
+  want hold, width-runtime-capped('i64', 'node')
+  want hold, not(width-runtime-capped('u32', 'node'))
+
+  want hold, within-runtime-width-limit('u64', '9223372036854775807', 'rust')
+  want hold, not(within-runtime-width-limit('u64', '9223372036854775808', 'rust'))
+  want hold, not(within-runtime-width-limit('u64', '-1', 'rust'))
+  want hold, within-runtime-width-limit('u64', '9007199254740991', 'node')
+  want hold, not(within-runtime-width-limit('u64', '9007199254740992', 'node'))
+
+  # End-to-end `check-literals`: refuses u64 above i64::MAX on Rust and above 2^53-1 on Node, and refuses negative u64
+  save u64-overflow-source
+    text
+      task accept-u64
+        take count, like u64
+        like number
+        back count
+
+      task caller
+        like number
+        back accept-u64(9223372036854775808)
+  save u64-overflow-prog, mill-program(u64-overflow-source, '/pkg/code/u64-over.term')
+  save rust-overflow, check-literals(u64-overflow-prog, '/pkg/code/u64-over.term', 'rust')
+  want hold, is-above(rust-overflow.errors.length, 0)
+
+  save u64-neg-source
+    text
+      task accept-u64
+        take count, like u64
+        like number
+        back count
+
+      task caller
+        like number
+        back accept-u64(-1)
+  save u64-neg-prog, mill-program(u64-neg-source, '/pkg/code/u64-neg.term')
+  save rust-neg, check-literals(u64-neg-prog, '/pkg/code/u64-neg.term', 'rust')
+  want hold, is-above(rust-neg.errors.length, 0)
+
+  save u64-ok-source
+    text
+      task accept-u64
+        take count, like u64
+        like number
+        back count
+
+      task caller
+        like number
+        back accept-u64(9007199254740991)
+  save u64-ok-prog, mill-program(u64-ok-source, '/pkg/code/u64-ok.term')
+  save node-ok, check-literals(u64-ok-prog, '/pkg/code/u64-ok.term', 'node')
+  want hold, is-equal(node-ok.errors.length, 0)
+
+# =========================================================================
+# A12: Nested pattern-matrix exhaustiveness, narrowing, and metamorphic checks
+# =========================================================================
+test 'A12: nested pattern-matrix detects missing some(none), enforces guard-strict, and reports unreachable arms'
+  save inf, make pattern-type-shape.infinite-shape
+  save inner-maybe, make-maybe-shape(inf)
+  save nested-maybe, make-maybe-shape(inner-maybe)
+  save empty-pats, like list, like match-pattern
+    make list
+
+  # 1. Incomplete `maybe<maybe<number>>`: `none` + `some(some(_))` -> missing `some(none)`!
+  save wild-list, like list, like match-pattern
+    make list
+  push(wild-list, make match-pattern.wildcard)
+  save some-wild, make-ctor-pat('some', wild-list)
+  save some-some-arg, like list, like match-pattern
+    make list
+  push(some-some-arg, some-wild)
+  save partial-arms, like list, like match-pattern
+    make list
+  push(partial-arms, make-ctor-pat('none', empty-pats))
+  push(partial-arms, make-ctor-pat('some', some-some-arg))
+
+  save partial-report, check-pattern-matrix(partial-arms, nested-maybe)
+  want hold, not(partial-report.exhaustive)
+  want hold, contains(partial-report.missing-witnesses, 'some(none)')
+  want hold, is-equal(partial-report.unreachable-arms.length, 0)
+
+  # 2. Complete `maybe<maybe<number>>`: adding `some(none)` makes it exhaustive
+  save none-arg, like list, like match-pattern
+    make list
+  push(none-arg, make-ctor-pat('none', empty-pats))
+  save complete-arms, like list, like match-pattern
+    make list
+  push(complete-arms, make-ctor-pat('none', empty-pats))
+  push(complete-arms, make-ctor-pat('some', none-arg))
+  push(complete-arms, make-ctor-pat('some', some-some-arg))
+
+  save complete-report, check-pattern-matrix(complete-arms, nested-maybe)
+  want hold, complete-report.exhaustive
+  want hold, is-equal(complete-report.missing-witnesses.length, 0)
+  want hold, is-equal(complete-report.unreachable-arms.length, 0)
+
+  # 3. `guard-strict`: guarded `some(_)` does NOT count as unconditional coverage!
+  save guarded-arms, like list, like match-pattern
+    make list
+  push(guarded-arms, make-ctor-pat('none', empty-pats))
+  push(guarded-arms, make match-pattern.guarded, bind inner, some-wild)
+  save guarded-report, check-pattern-matrix(guarded-arms, inner-maybe)
+  want hold, not(guarded-report.exhaustive)
+  want hold, contains(guarded-report.missing-witnesses, 'some(_)')
+
+  # 4. Unreachable arms: duplicate boolean arm and arm after wildcard reported with exact indices
+  save bool-arms, like list, like match-pattern
+    make list
+  push(bool-arms, make match-pattern.literal, bind value, 'true')
+  push(bool-arms, make match-pattern.literal, bind value, 'false')
+  push(bool-arms, make match-pattern.literal, bind value, 'true')
+  push(bool-arms, make match-pattern.wildcard)
+  save bool-report, check-pattern-matrix(bool-arms, make pattern-type-shape.boolean-shape)
+  want hold, bool-report.exhaustive
+  want hold, is-equal(bool-report.unreachable-arms.length, 2)
+  want hold, has-number-item(bool-report.unreachable-arms, 2)
+  want hold, has-number-item(bool-report.unreachable-arms, 3)
+
+test 'A12: mutation-aware narrowing invalidates direct assignments, mutating calls, and shared aliases'
+  save facts, like list, like narrowing-fact
+    make list
+  push facts
+    make narrowing-fact
+      bind path, 'user.profile'
+      bind root-binding, 'user'
+      bind is-shared, false
+      bind narrowed-to, 'verified-profile'
+  push facts
+    make narrowing-fact
+      bind path, 'user.profile.email'
+      bind root-binding, 'user'
+      bind is-shared, false
+      bind narrowed-to, 'text'
+  push facts
+    make narrowing-fact
+      bind path, 'items'
+      bind root-binding, 'items'
+      bind is-shared, false
+      bind narrowed-to, 'non-empty-list'
+  push facts
+    make narrowing-fact
+      bind path, 'shared-cache.entry'
+      bind root-binding, 'shared-cache'
+      bind is-shared, true
+      bind narrowed-to, 'cached-value'
+  push facts
+    make narrowing-fact
+      bind path, 'local-count'
+      bind root-binding, 'local-count'
+      bind is-shared, false
+      bind narrowed-to, 'number'
+
+  # 1. Direct assign to `user.profile` drops `user.profile` and `user.profile.email`, keeps other 3
+  save after-assign
+    invalidate-narrowings-on-mutation(facts, make mutation-event.direct-assign, bind path, 'user.profile')
+  want hold, is-equal(after-assign.length, 3)
+
+  # 2. Mutating call `clear(items)` with impure shared write drops `items` AND `shared-cache.entry`, keeps `local-count`
+  save call-targets, like list, like text
+    make list
+  push(call-targets, 'items')
+  save after-call
+    invalidate-narrowings-on-mutation
+      after-assign
+      make mutation-event.mutating-call
+        bind target-paths, call-targets
+        bind impure-shared-write, true
+  want hold, is-equal(after-call.length, 1)
+  want hold, is-equal(get(after-call, 0).path, 'local-count')
+
+test 'A12: metamorphic invariance under alpha-renaming, declaration reordering, and unused declaration insertion'
+  save base-source
+    text
+      form record-alpha
+        link items, like list, like number, fall make list
+
+      task check-byte
+        take value, like u8
+        like number
+        back value
+
+      task use-byte
+        like number
+        back check-byte(42)
+
+  save transformed-source
+    text
+      task unused-helper
+        take extra, like number
+        like number
+        back add(extra, 1)
+
+      task use-byte
+        like number
+        back check-byte(42)
+
+      task check-byte
+        take renamed-value, like u8
+        like number
+        back renamed-value
+
+      form record-alpha
+        link items, like list, like number, fall make list
+
+  save base-prog, mill-program(base-source, '/pkg/code/meta.term')
+  save trans-prog, mill-program(transformed-source, '/pkg/code/meta.term')
+
+  save base-lit, check-literals(base-prog, '/pkg/code/meta.term', 'node')
+  save trans-lit, check-literals(trans-prog, '/pkg/code/meta.term', 'node')
+  want hold, is-equal(base-lit.errors.length, trans-lit.errors.length)
+  want hold, is-equal(base-lit.errors.length, 0)
+
+  save base-vr, collect-value-restriction-context(base-prog)
+  save trans-vr, collect-value-restriction-context(trans-prog)
+  save empty-fields, like list, like field-value
+    make list
+  save probe-record, make-record-expr('record-alpha', empty-fields)
+  want hold, is-equal(is-value-expression-in-context(probe-record, base-vr), is-value-expression-in-context(probe-record, trans-vr))
+  want hold, not(is-value-expression-in-context(probe-record, base-vr))
