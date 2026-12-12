@@ -3,11 +3,92 @@ note 'HTTP production primitives: multi-value headers, cookies, CORS, CSRF, sign
 load @term/application/http/http
   find request
   find response
+  find route
+  find server
+  find route-server
+  find lookup-route
+  find dispatch-route
+  find handle-request
+  find handle-request-strict
+  find format-allow-header
   find header-pair
   find set-header
   find append-header
   find get-header
   find all-response-headers
+  find parse-urlencoded-pairs
+  find parse-query-pairs
+  find pairs-to-hash
+  find query-values
+  find query-one
+  find query-last
+  find is-text-content-type
+  find body-limits
+  find default-body-limits
+  find configure-body-limits
+  find current-body-limits
+  find reset-body-limits
+  find make-upstream-response
+  find is-upstream-response
+
+load @term/application/http/action
+  find parse-form-pairs
+  find read-form-pairs
+  find form-values
+  find parse-form-fields
+  find decode-action-response
+  find is-json-media-type
+
+load @term/application/http/body
+  find read-form-pairs, name body-read-form-pairs
+  find read-form
+
+load @term/application/http/multipart
+  find multipart-limits
+  find default-multipart-limits
+  find parse-multipart-bytes
+  find parse-multipart-bytes-checked
+  find parse-multipart-request
+  find parse-multipart-request-checked
+  find find-part
+  find find-parts
+
+load @term/base/bytes
+  find from-text
+  find from-byte-list
+  find concat, name bytes-concat
+  find to-hex
+  find length, name bytes-length
+
+load @term/base/json
+  find is-object
+  find get-field
+  find is-boolean
+  find as-boolean
+
+load @term/base/list
+  find get, name list-get
+
+load ../../case/note/code/store
+  find load-store-checked
+  find load-store
+  find create-todo-checked
+  find update-todo-checked
+  find delete-todo-checked
+  find make-empty-patch
+
+load ../../case/note/code/model
+  find make-todo
+
+load ../../case/note/code/api
+  find build-api-server
+  find dispatch-api
+
+load @term/base/file/blocking
+  find write-path
+
+load @term/base/test/temp
+  find temp-folder
 
 load @term/application/http/cookie
   find cookie-options
@@ -589,3 +670,547 @@ test 'sqlite: sql-row get-boolean decodes boolean and SQLite 1/0 integers, retur
   want hold, is-none(row.get-boolean('empty'))
   want hold, is-none(row.get-boolean('word'))
   want hold, is-none(row.get-boolean('absent'))
+
+# ---- 8. WR-01: Multi-value query parameters and unified form decoding ----
+test 'http: WR-01 preserves ordered multi-value query-pairs and unifies form decoding'
+  save pairs, parse-query-pairs('?tag=alpha&tag=beta&tag=gamma&empty=&bare&msg=hello+world%21')
+  want hold, is-equal(length(pairs), 6)
+
+  save req
+    make request
+      bind method, 'GET'
+      bind path, '/search'
+      bind body, ''
+      bind query, pairs-to-hash(pairs)
+      bind query-pairs, pairs
+  save tags, query-values(req, 'tag')
+  want hold, is-equal(length(tags), 3)
+  want hold, is-equal(list-get(tags, 0), 'alpha')
+  want hold, is-equal(list-get(tags, 1), 'beta')
+  want hold, is-equal(list-get(tags, 2), 'gamma')
+  want hold, is-equal(unwrap-or(query-one(req, 'tag'), ''), 'alpha')
+  want hold, is-equal(unwrap-or(query-last(req, 'tag'), ''), 'gamma')
+  want hold, is-equal(unwrap-or(query-one(req, 'msg'), ''), 'hello world!')
+  want hold, is-equal(unwrap-or(query-one(req, 'empty'), 'nope'), '')
+  want hold, is-equal(unwrap-or(query-one(req, 'bare'), 'nope'), '')
+  want hold, is-none(query-one(req, 'missing'))
+
+  # Compatibility fallback when only scalar `query` map was populated
+  save compat-query, make hash
+  set(compat-query, 'page', '2')
+  save compat-req
+    make request
+      bind method, 'GET'
+      bind path, '/search'
+      bind body, ''
+      bind query, compat-query
+  want hold, is-equal(unwrap-or(query-one(compat-req, 'page'), ''), '2')
+  want hold, is-equal(length(query-values(compat-req, 'page')), 1)
+
+  # Unified form decoding preserves repeated checkboxes and matches body.term
+  save form-body, 'color=red&color=blue&note=caf%C3%A9+time'
+  save form-req
+    make request
+      bind method, 'POST'
+      bind path, '/submit'
+      bind body, form-body
+  save form-pairs, read-form-pairs(form-req)
+  save colors, form-values(form-pairs, 'color')
+  want hold, is-equal(length(colors), 2)
+  want hold, is-equal(list-get(colors, 0), 'red')
+  want hold, is-equal(list-get(colors, 1), 'blue')
+  want hold, is-equal(length(body-read-form-pairs(form-body)), 3)
+  want hold, is-equal(get-or-default(parse-form-fields(form-body), 'note', ''), 'café time')
+
+# ---- 9. WR-02: Byte-preserving request bodies, 256-byte binary multipart, and limits ----
+test 'http: WR-02 round-trips all 256 raw byte values through multipart without UTF-8 corruption and enforces limits'
+  save all-octets, like list, like number
+    make list
+  save byte-value, 0
+
+  walk test
+    hook test, is-below(byte-value, 256)
+    hook hold
+      call push
+        bind list, all-octets
+        bind item, byte-value
+      save byte-value, add(byte-value, 1)
+
+  save binary-payload, from-byte-list(all-octets)
+  save expected-hex, to-hex(binary-payload)
+  save boundary, '----TermBinaryBoundary77'
+  save head-bytes
+    from-text
+      '--{boundary}\r\nContent-Disposition: form-data; name="tag"\r\n\r\nfirst\r\n--{boundary}\r\nContent-Disposition: form-data; name="tag"\r\n\r\nsecond\r\n--{boundary}\r\nContent-Disposition: form-data; name="blob"; filename="all256.bin"\r\nContent-Type: application/octet-stream\r\n\r\n'
+  save tail-bytes, from-text('\r\n--{boundary}--\r\n')
+  save full-body, bytes-concat(bytes-concat(head-bytes, binary-payload), tail-bytes)
+
+  save headers, make hash
+  set(headers, 'content-type', 'multipart/form-data; boundary={boundary}')
+  save upload-req
+    make request
+      bind method, 'POST'
+      bind path, '/upload'
+      bind body, ''
+      bind headers, headers
+      bind body-bytes, full-body
+  save parts, parse-multipart-request(upload-req)
+  want hold, is-equal(length(parts), 3)
+
+  save tag-parts, find-parts(parts, 'tag')
+  want hold, is-equal(length(tag-parts), 2)
+  want hold, is-equal(list-get(tag-parts, 0).text, 'first')
+  want hold, is-equal(list-get(tag-parts, 1).text, 'second')
+
+  save maybe-blob, find-part(parts, 'blob')
+  want hold, is-some(maybe-blob)
+  save blob-size, 0
+  save blob-hex, ''
+  save blob-name, ''
+  sift maybe-blob
+    case some
+      link blob
+      save blob-size, bytes-length(blob.bytes)
+      save blob-hex, to-hex(blob.bytes)
+      save blob-name, unwrap-or(blob.filename, '')
+    case none
+      code 0
+  want hold, is-equal(blob-size, 256)
+  want hold, is-equal(blob-hex, expected-hex)
+  want hold, is-equal(blob-name, 'all256.bin')
+
+  # Negative: tight part-size and part-count limits reject oversized uploads
+  save tight-part-limits
+    make multipart-limits
+      bind maximum-total-bytes, 16777216
+      bind maximum-part-bytes, 128
+      bind maximum-part-count, 10
+      bind maximum-header-bytes, 4096
+  save part-limit-error, ''
+  sift parse-multipart-request-checked(upload-req, tight-part-limits)
+    case okay
+      link ignored
+      read ignored
+    case error
+      link reason
+      save part-limit-error, reason
+  want hold, contains(part-limit-error, 'part size limit')
+
+  save tight-count-limits
+    make multipart-limits
+      bind maximum-total-bytes, 16777216
+      bind maximum-part-bytes, 16777216
+      bind maximum-part-count, 2
+      bind maximum-header-bytes, 4096
+  save count-limit-error, ''
+  sift parse-multipart-request-checked(upload-req, tight-count-limits)
+    case okay
+      link ignored
+      read ignored
+    case error
+      link reason
+      save count-limit-error, reason
+  want hold, contains(count-limit-error, 'part count limit')
+
+  # Content-type classification and configurable wire limits
+  want hold, is-text-content-type('application/json; charset=utf-8')
+  want hold, is-text-content-type('application/x-www-form-urlencoded')
+  want hold, is-text-content-type('text/plain')
+  want hold, not(is-text-content-type('multipart/form-data; boundary=abc'))
+  want hold, not(is-text-content-type('application/octet-stream'))
+  want hold, not(is-text-content-type('image/png'))
+
+  save custom-limits
+    make body-limits
+      bind maximum-wire-bytes, 1024
+      bind maximum-decoded-bytes, 2048
+      bind maximum-part-count, 8
+      bind maximum-part-bytes, 512
+      bind maximum-header-bytes, 256
+  configure-body-limits(custom-limits)
+  want hold, is-equal(current-body-limits().maximum-wire-bytes, 1024)
+  reset-body-limits()
+  want hold, is-equal(current-body-limits().maximum-wire-bytes, default-body-limits().maximum-wire-bytes)
+
+# ---- 10. WR-03: invoke-action fail-closed media/JSON validation ----
+test 'action: WR-03 rejects HTML 200 and malformed JSON with protocol_mismatch and accepts valid JSON and 204'
+  want hold, is-json-media-type('application/json')
+  want hold, is-json-media-type('application/json; charset=utf-8')
+  want hold, is-json-media-type('application/problem+json')
+  want hold, not(is-json-media-type('text/html; charset=utf-8'))
+  want hold, not(is-json-media-type('text/plain'))
+  want hold, not(is-json-media-type(''))
+
+  # Positive: valid 200 JSON succeeds
+  save ok-json, decode-action-response(200, 'application/json; charset=utf-8', '\{"saved":true\}')
+  want hold, ok-json.ok
+  want hold, is-equal(ok-json.status, 200)
+  want hold, is-equal(ok-json.error, '')
+  want hold, is-object(ok-json.data)
+
+  # Positive: explicit 204 with empty body succeeds
+  save ok-204, decode-action-response(204, '', '')
+  want hold, ok-204.ok
+  want hold, is-equal(ok-204.status, 204)
+  want hold, is-equal(ok-204.error, '')
+
+  # Negative: HTML 200 login page MUST NOT confirm a mutation
+  save html-200, decode-action-response(200, 'text/html; charset=utf-8', '<html><body>Login</body></html>')
+  want hold, not(html-200.ok)
+  want hold, is-equal(html-200.status, 200)
+  want hold, contains(html-200.error, 'protocol_mismatch')
+
+  # Negative: malformed JSON on 200 fails closed
+  save bad-json-200, decode-action-response(200, 'application/json', '\{broken')
+  want hold, not(bad-json-200.ok)
+  want hold, contains(bad-json-200.error, 'protocol_mismatch')
+
+  # Negative: empty body on 200 JSON fails closed
+  save empty-200, decode-action-response(200, 'application/json', '   ')
+  want hold, not(empty-200.ok)
+  want hold, contains(empty-200.error, 'protocol_mismatch')
+
+  # Negative: 204 carrying a body fails closed
+  save non-empty-204, decode-action-response(204, 'application/json', '\{"unexpected":true\}')
+  want hold, not(non-empty-204.ok)
+  want hold, contains(non-empty-204.error, 'protocol_mismatch')
+
+  # Negative: 400 structured validation error extracts message and field issues
+  save err-400
+    decode-action-response 400
+      'application/json'
+      '\{"error":"invalid input","fields":[\{"field":"title","message":"required"\}]\}'
+  want hold, not(err-400.ok)
+  want hold, is-equal(err-400.status, 400)
+  want hold, is-equal(err-400.error, 'invalid input')
+  want hold, is-equal(length(err-400.fields), 1)
+
+# ---- 11. WR-10: Single-lookup 404/405/HEAD router resolution ----
+test 'http: WR-10 distinguishes 404 from 405 with Allow and resolves explicit HEAD before GET fallback'
+  save routes, like list, like route
+    make list
+
+  call push
+    bind list, routes
+    bind item
+      make route
+        bind method, 'GET'
+        bind path, '/items/:id'
+        bind handle
+          task on-get-item
+            take req, like request
+            take params
+              like hash
+                like text
+                like text
+            like response
+
+            read req
+            back
+              make response
+                bind status, 200
+                bind body, get-or-default(params, 'id', '')
+
+  call push
+    bind list, routes
+    bind item
+      make route
+        bind method, 'POST'
+        bind path, '/items/:id'
+        bind handle
+          task on-post-item
+            take req, like request
+            take params
+              like hash
+                like text
+                like text
+            like response
+
+            read req
+            read params
+            back
+              make response
+                bind status, 201
+                bind body, 'created'
+
+  call push
+    bind list, routes
+    bind item
+      make route
+        bind method, 'HEAD'
+        bind path, '/custom'
+        bind handle
+          task on-explicit-head
+            take req, like request
+            take params
+              like hash
+                like text
+                like text
+            like response
+
+            read req
+            read params
+            back
+              make response
+                bind status, 404
+                bind body, 'explicit-head-miss'
+
+  call push
+    bind list, routes
+    bind item
+      make route
+        bind method, 'GET'
+        bind path, '/custom'
+        bind handle
+          task on-custom-get
+            take req, like request
+            take params
+              like hash
+                like text
+                like text
+            like response
+
+            read req
+            read params
+            back
+              make response
+                bind status, 200
+                bind body, 'custom-get'
+
+  call push
+    bind list, routes
+    bind item
+      make route
+        bind method, 'POST'
+        bind path, '/only-post'
+        bind handle
+          task on-only-post
+            take req, like request
+            take params
+              like hash
+                like text
+                like text
+            like response
+
+            read req
+            read params
+            back
+              make response
+                bind status, 201
+                bind body, 'posted'
+
+  save srv, route-server(routes)
+
+  # Single-lookup structured outcomes
+  save allow-value, ''
+  sift lookup-route(srv, 'DELETE', '/items/42')
+    case method-not-allowed
+      link allowed
+      save allow-value, format-allow-header(allowed)
+    case matched
+      link ignored
+      read ignored
+    case not-found
+      code 0
+  want hold, is-equal(allow-value, 'GET, HEAD, POST')
+
+  save missing-matched, false
+  sift lookup-route(srv, 'GET', '/nowhere')
+    case not-found
+      save missing-matched, true
+    case matched
+      link ignored
+      read ignored
+    case method-not-allowed
+      link ignored
+      read ignored
+  want hold, missing-matched
+
+  # Strict dispatch returns 405 + Allow header on method mismatch, 404 on unknown path
+  save res-405
+    handle-request-strict srv
+      make request
+        bind method, 'DELETE'
+        bind path, '/items/42'
+        bind body, ''
+  want hold, is-equal(res-405.status, 405)
+  want hold, is-equal(response-header-value(res-405, 'Allow'), 'GET, HEAD, POST')
+
+  save res-404
+    handle-request-strict srv
+      make request
+        bind method, 'GET'
+        bind path, '/nowhere'
+        bind body, ''
+  want hold, is-equal(res-404.status, 404)
+
+  # Explicit HEAD returning 404 is NEVER retried as GET
+  save explicit-head
+    dispatch-route srv
+      make request
+        bind method, 'HEAD'
+        bind path, '/custom'
+        bind body, ''
+  want hold, is-equal(explicit-head.status, 404)
+  want hold, is-equal(explicit-head.body, 'explicit-head-miss')
+
+  # HEAD without explicit HEAD falls back to GET on method miss
+  save fallback-head
+    dispatch-route srv
+      make request
+        bind method, 'HEAD'
+        bind path, '/items/77'
+        bind body, ''
+  want hold, is-equal(fallback-head.status, 200)
+
+  # HEAD on a POST-only path returns 405 with Allow: POST
+  save post-only-head
+    dispatch-route srv
+      make request
+        bind method, 'HEAD'
+        bind path, '/only-post'
+        bind body, ''
+  want hold, is-equal(post-only-head.status, 405)
+  want hold, is-equal(response-header-value(post-only-head, 'Allow'), 'POST')
+
+# ---- 12. WR-13: case/note atomic checked persistence and honest load errors ----
+test 'case/note: WR-13 distinguishes missing/invalid/io-error on load and leaves memory unchanged on write failure'
+  save folder, temp-folder('note-wr13-')
+  save missing-path, '{folder}/fresh.json'
+
+  # Missing file reports `missing` cleanly
+  save missing-ok, false
+  sift load-store-checked(missing-path)
+    case missing
+      link store
+      save missing-ok, is-equal(length(store.items), 0)
+    case loaded
+      link ignored
+      read ignored
+    case invalid
+      link reason
+      read reason
+    case io-error
+      link reason
+      read reason
+  want hold, missing-ok
+
+  # Corrupted JSON reports `invalid` (and load-store raises instead of wiping)
+  save corrupt-path, '{folder}/corrupt.json'
+  want hold, write-path(corrupt-path, '\{not valid json')
+  save invalid-reason, ''
+  sift load-store-checked(corrupt-path)
+    case invalid
+      link reason
+      save invalid-reason, reason
+    case missing
+      link ignored
+      read ignored
+    case loaded
+      link ignored
+      read ignored
+    case io-error
+      link reason
+      read reason
+  want hold, contains(invalid-reason, 'invalid store json')
+
+  save load-raised, false
+  fork
+    mark unsafe
+    save bad-store, load-store(corrupt-path)
+    read bad-store
+  halt take
+    take problem
+    read problem
+    save load-raised, true
+  want hold, load-raised
+
+  # Directory path as file reports `io-error` (not silent empty store)
+  save io-error-reason, ''
+  sift load-store-checked(folder)
+    case io-error
+      link reason
+      save io-error-reason, reason
+    case missing
+      link ignored
+      read ignored
+    case loaded
+      link ignored
+      read ignored
+    case invalid
+      link reason
+      read reason
+  want hold, is-unequal(io-error-reason, '')
+
+  # Write failure leaves in-memory state unchanged and HTTP API returns 500
+  save blocker-file, '{folder}/not-a-dir'
+  want hold, write-path(blocker-file, 'occupied')
+  save unwritable-path, '{blocker-file}/nested/data.json'
+  save store, load-store(missing-path)
+  save store.path, unwritable-path
+
+  save empty-tags, like list, like text
+    make list
+  save write-err, ''
+  sift
+    create-todo-checked
+      bind store, store
+      bind title, 'Should fail to persist'
+      bind notes, ''
+      bind project, ''
+      bind item-priority, make medium
+      bind due, ''
+      bind tags, empty-tags
+    case okay
+      link ignored
+      read ignored
+    case error
+      link reason
+      save write-err, reason
+  want hold, is-unequal(write-err, '')
+
+  # Memory MUST remain untouched after failed atomic write
+  want hold, is-equal(length(store.items), 0)
+  want hold, is-equal(store.next-id, 1)
+
+  # API also surfaces 500 on persistence failure and 405 + Allow via single lookup
+  save api, build-api-server(store)
+  save post-headers, make hash
+  set(post-headers, 'content-type', 'application/json')
+  save fail-reply
+    dispatch-api api
+      make request
+        bind method, 'POST'
+        bind path, '/api/todos'
+        bind body, '\{"title":"Cannot save"\}'
+        bind headers, post-headers
+  want hold, is-some(fail-reply)
+  save fail-status, 0
+  sift fail-reply
+    case some
+      link res
+      save fail-status, res.status
+    case none
+      code 0
+  want hold, is-equal(fail-status, 500)
+  want hold, is-equal(length(store.items), 0)
+
+  save bad-method-reply
+    dispatch-api api
+      make request
+        bind method, 'PUT'
+        bind path, '/api/todos'
+        bind body, ''
+  want hold, is-some(bad-method-reply)
+  save bad-method-status, 0
+  save bad-method-allow, ''
+  sift bad-method-reply
+    case some
+      link res
+      save bad-method-status, res.status
+      save bad-method-allow, response-header-value(res, 'Allow')
+    case none
+      code 0
+  want hold, is-equal(bad-method-status, 405)
+  want hold, contains(bad-method-allow, 'GET')
+  want hold, contains(bad-method-allow, 'POST')

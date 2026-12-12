@@ -26,12 +26,19 @@ load @term/base/file/blocking
   find read, name read-file
   find exists
   find write-path
+  find rename-path
 
 load @term/base/file/create
   find make-folder
 
 load @term/base/path
   find directory
+
+load @term/base/exception
+  find failure
+
+load @term/base/result
+  find result
 
 load @term/base/json
   find parse
@@ -105,6 +112,27 @@ form json-result
     link value, like dynamic
   case bad
     link error, like text
+
+# Explicit load outcome distinguishing a loaded store, a genuinely missing file,
+# invalid/corrupted store data, and filesystem I/O errors so callers never
+# silently wipe existing data on reload.
+form store-load-result
+  case loaded
+    link store, like todo-store
+  case missing
+    link store, like todo-store
+  case invalid
+    link reason, like text
+  case io-error
+    link reason, like text
+
+form write-sequence-state
+  mark shared
+  link next, like number
+
+host store-write-sequence
+  make write-sequence-state
+    bind next, 0
 
 task make-empty-patch
   like todo-patch
@@ -490,8 +518,10 @@ task json-to-todo
       bind updated-at, updated-at
   back make some, bind value, item
 
-task store-to-json
-  take store, like todo-store
+task snapshot-to-json
+  mark private
+  take next-id, like number
+  take items, like list, like todo
 
   like dynamic
 
@@ -500,12 +530,19 @@ task store-to-json
   set-field
     bind value, root
     bind key, 'next_id'
-    bind field, from-number(to-decimal(store.next-id))
+    bind field, from-number(to-decimal(next-id))
   set-field
     bind value, root
     bind key, 'items'
-    bind field, todos-to-json(store.items)
+    bind field, todos-to-json(items)
   back root
+
+task store-to-json
+  take store, like todo-store
+
+  like dynamic
+
+  back snapshot-to-json(store.next-id, store.items)
 
 task ensure-parent-folder
   take path, like text
@@ -546,32 +583,68 @@ task format-store-json
         back stringify(doc)
   back stringify(doc)
 
+task next-temporary-store-path
+  mark private
+  take path, like text
+
+  like text
+
+  save store-write-sequence.next, add(store-write-sequence.next, 1)
+  host sequence, store-write-sequence.next
+  host stamp, now()
+  back '{path}.tmp-{stamp}-{sequence}'
+
+# Atomically persist a candidate store snapshot via temporary-file write + rename.
+# Never mutates the target file if the parent directory cannot be created or if
+# writing/renaming fails.
+task write-store-atomic
+  take path, like text
+  take next-id, like number
+  take items, like list, like todo
+
+  like result
+    like boolean
+    like text
+
+  fork test, not(ensure-parent-folder(path))
+    hold
+      back make error, bind value, 'unable to create store directory for {path}'
+  host formatted, format-store-json(snapshot-to-json(next-id, items))
+  host temporary-path, next-temporary-store-path(path)
+  fork test, not(write-path(temporary-path, '{formatted}\n'))
+    hold
+      back make error, bind value, 'failed to write temporary store file {temporary-path}'
+  fork test, not(rename-path(temporary-path, path))
+    hold
+      back make error, bind value, 'failed to atomically replace store file {path}'
+  back make okay, bind value, true
+
 task save-store
   take store, like todo-store
 
   like boolean
 
-  fork test, not(ensure-parent-folder(store.path))
-    hold
+  sift write-store-atomic(store.path, store.next-id, store.items)
+    case okay
+      link saved
+      back saved
+    case error
+      link reason
+      read reason
       back false
-  host formatted, format-store-json(store-to-json(store))
-  back write-path(store.path, '{formatted}\n')
 
-task read-file-safe
-  take path, like text
+task clone-todo-list
+  mark private
+  take source, like list, like todo
 
-  like text
+  like list, like todo
 
-  fork
-    mark unsafe
-    back read-file(path)
-  halt take
-    take problem
-    host msg, problem.note
-    fork test, is-unequal(msg, '')
-      hold
-        back ''
-  back ''
+  save out, like list, like todo
+    make list
+  walk source
+    take item
+    out.push(item)
+  back out
 
 task push-parsed-todo
   take items, like list, like todo
@@ -591,72 +664,117 @@ task push-parsed-todo
     case none
       back min-next
 
-task parse-store-contents
-  take raw, like text
-  take items, like list, like todo
-
-  like number
-
-  save next-id, 1
-
-  sift try-parse-json(raw)
-    case ok
-      link value
-      fork test, is-object(value)
-        hold
-          host saved-next
-            read-field-int
-              bind obj, value
-              bind key, 'next_id'
-              bind fallback, 1
-          fork test, is-above(saved-next, next-id)
-            hold
-              save next-id, saved-next
-          host arr, get-field(value, 'items')
-          fork test, is-array(arr)
-            hold
-              host size, array-size(arr)
-              save at, 0
-              walk test
-                hook test, is-below(at, size)
-                hook hold
-                  host elem, array-item(arr, at)
-                  save next-id
-                    push-parsed-todo
-                      bind items, items
-                      bind elem, elem
-                      bind min-next, next-id
-                  save at, add(at, 1)
-      back next-id
-    case bad
-      link error
-      fork test, is-unequal(error, '')
-        hold
-          back next-id
-      back next-id
-
-task load-store
+# Load a todo store with explicit distinction between `loaded`, `missing`,
+# `invalid` (corrupted or non-object JSON), and `io-error` (unreadable path).
+task load-store-checked
   take path, like text
 
-  like todo-store
+  like store-load-result
+
+  save raw, ''
+  save read-state, 'ok'
+  save read-note, ''
+
+  fork
+    mark unsafe
+    save raw, read-file(path)
+  halt take
+    take problem
+    fork test, is-equal(problem.form, 'absence')
+      hold
+        save read-state, 'missing'
+      miss
+        save read-state, 'io-error'
+        save read-note, problem.note
+
+  fork test, is-equal(read-state, 'missing')
+    hold
+      save empty-items, like list, like todo
+        make list
+      back
+        make missing
+          bind store
+            make todo-store
+              bind path, path
+              bind next-id, 1
+              bind items, empty-items
+  fork test, is-equal(read-state, 'io-error')
+    hold
+      back make io-error, bind reason, read-note
+  fork test, is-equal(trim(raw), '')
+    hold
+      back make invalid, bind reason, 'store file is empty'
 
   save items, like list, like todo
     make list
   save next-id, 1
 
-  fork test, exists(path)
-    hold
-      host raw, read-file-safe(path)
-      fork test, is-unequal(trim(raw), '')
+  sift try-parse-json(raw)
+    case bad
+      link parse-error
+      back make invalid, bind reason, 'invalid store json: {parse-error}'
+    case ok
+      link value
+      fork test, not(is-object(value))
         hold
-          save next-id, parse-store-contents(raw, items)
-  back
-    make todo-store
-      bind path, path
-      bind next-id, next-id
-      bind items, items
+          back make invalid, bind reason, 'store root must be a json object'
+      host saved-next
+        read-field-int
+          bind obj, value
+          bind key, 'next_id'
+          bind fallback, 1
+      fork test, is-above(saved-next, next-id)
+        hold
+          save next-id, saved-next
+      host arr, get-field(value, 'items')
+      fork test, not(is-array(arr))
+        hold
+          back make invalid, bind reason, 'store items must be a json array'
+      host size, array-size(arr)
+      save at, 0
+      walk test
+        hook test, is-below(at, size)
+        hook hold
+          host elem, array-item(arr, at)
+          save next-id
+            push-parsed-todo
+              bind items, items
+              bind elem, elem
+              bind min-next, next-id
+          save at, add(at, 1)
+      back
+        make loaded
+          bind store
+            make todo-store
+              bind path, path
+              bind next-id, next-id
+              bind items, items
 
-task create-todo
+# Load a todo store: initializes an empty store only when the file is genuinely
+# missing, and raises `failure` on invalid/corrupted JSON or I/O read errors so
+# existing persisted data is never silently overwritten.
+task load-store
+  take path, like text
+
+  like todo-store
+
+  sift load-store-checked(path)
+    case loaded
+      link store
+      back store
+    case missing
+      link store
+      back store
+    case invalid
+      link reason
+      halt failure
+        bind thing, '{path}: {reason}'
+    case io-error
+      link reason
+      halt failure
+        bind thing, '{path}: {reason}'
+
+task create-todo-checked
   take store, like todo-store
   take title, like text
   take notes, like text
@@ -665,12 +783,13 @@ task create-todo
   take due, like text
   take tags, like list, like text
 
-  like todo
+  like result
+    like todo
+    like text
 
   host stamp, now-iso()
   host id, store.next-id
-  save store.next-id, add(id, 1)
-
+  host next-id, add(id, 1)
   host item
     make-todo
       bind id, id
@@ -683,9 +802,38 @@ task create-todo
       bind tags, clone-tags(tags)
       bind created-at, stamp
       bind updated-at, stamp
-  store.items.push(item)
-  save-store(store)
-  back item
+  save candidate, clone-todo-list(store.items)
+  candidate.push(item)
+  sift write-store-atomic(store.path, next-id, candidate)
+    case okay
+      link saved
+      read saved
+      save store.next-id, next-id
+      save store.items, candidate
+      back make okay, bind value, item
+    case error
+      link reason
+      back make error, bind value, reason
+
+task create-todo
+  take store, like todo-store
+  take title, like text
+  take notes, like text
+  take project, like text
+  take item-priority, like priority
+  take due, like text
+  take tags, like list, like text
+
+  like todo
+
+  sift create-todo-checked(store, title, notes, project, item-priority, due, tags)
+    case okay
+      link created
+      back created
+    case error
+      link reason
+      halt failure
+        bind thing, '{store.path}: {reason}'
 
 task get-todo
   take store, like todo-store
@@ -763,12 +911,14 @@ task apply-todo-patch
       bind created-at, existing.created-at
       bind updated-at, stamp
 
-task update-todo
+task update-todo-checked
   take store, like todo-store
   take id, like number
   take patch, like todo-patch
 
-  like maybe, like todo
+  like result
+    like maybe, like todo
+    like text
 
   save out, like list, like todo
     make list
@@ -792,17 +942,41 @@ task update-todo
   sift updated
     case some
       link value
-      save store.items, out
-      save-store(store)
-      back make some, bind value, value
+      sift write-store-atomic(store.path, store.next-id, out)
+        case okay
+          link saved
+          read saved
+          save store.items, out
+          back make okay, bind value, make some, bind value, value
+        case error
+          link reason
+          back make error, bind value, reason
     case none
-      back make none
+      back make okay, bind value, make none
 
-task toggle-todo
+task update-todo
+  take store, like todo-store
+  take id, like number
+  take patch, like todo-patch
+
+  like maybe, like todo
+
+  sift update-todo-checked(store, id, patch)
+    case okay
+      link updated
+      back updated
+    case error
+      link reason
+      halt failure
+        bind thing, '{store.path}: {reason}'
+
+task toggle-todo-checked
   take store, like todo-store
   take id, like number
 
-  like maybe, like todo
+  like result
+    like maybe, like todo
+    like text
 
   save out, like list, like todo
     make list
@@ -833,11 +1007,46 @@ task toggle-todo
   sift toggled
     case some
       link value
-      save store.items, out
-      save-store(store)
-      back make some, bind value, value
+      sift write-store-atomic(store.path, store.next-id, out)
+        case okay
+          link saved
+          read saved
+          save store.items, out
+          back make okay, bind value, make some, bind value, value
+        case error
+          link reason
+          back make error, bind value, reason
     case none
-      back make none
+      back make okay, bind value, make none
+
+task toggle-todo
+  take store, like todo-store
+  take id, like number
+
+  like maybe, like todo
+
+  sift toggle-todo-checked(store, id)
+    case okay
+      link toggled
+      back toggled
+    case error
+      link reason
+      halt failure
+        bind thing, '{store.path}: {reason}'
+
+task archive-todo-checked
+  take store, like todo-store
+  take id, like number
+
+  like result
+    like maybe, like todo
+    like text
+
+  back
+    update-todo-checked
+      bind store, store
+      bind id, id
+      bind patch, make-status-patch(make archived)
 
 task archive-todo
   take store, like todo-store
@@ -851,11 +1060,13 @@ task archive-todo
       bind id, id
       bind patch, make-status-patch(make archived)
 
-task delete-todo
+task delete-todo-checked
   take store, like todo-store
   take id, like number
 
-  like boolean
+  like result
+    like boolean
+    like text
 
   save out, like list, like todo
     make list
@@ -870,14 +1081,38 @@ task delete-todo
         out.push(item)
   fork test, removed
     hold
-      save store.items, out
-      save-store(store)
-  back removed
+      sift write-store-atomic(store.path, store.next-id, out)
+        case okay
+          link saved
+          read saved
+          save store.items, out
+          back make okay, bind value, true
+        case error
+          link reason
+          back make error, bind value, reason
+  back make okay, bind value, false
 
-task clear-completed
+task delete-todo
+  take store, like todo-store
+  take id, like number
+
+  like boolean
+
+  sift delete-todo-checked(store, id)
+    case okay
+      link removed
+      back removed
+    case error
+      link reason
+      halt failure
+        bind thing, '{store.path}: {reason}'
+
+task clear-completed-checked
   take store, like todo-store
 
-  like number
+  like result
+    like number
+    like text
 
   save out, like list, like todo
     make list
@@ -892,9 +1127,30 @@ task clear-completed
         out.push(item)
   fork test, is-above(removed, 0)
     hold
-      save store.items, out
-      save-store(store)
-  back removed
+      sift write-store-atomic(store.path, store.next-id, out)
+        case okay
+          link saved
+          read saved
+          save store.items, out
+          back make okay, bind value, removed
+        case error
+          link reason
+          back make error, bind value, reason
+  back make okay, bind value, 0
+
+task clear-completed
+  take store, like todo-store
+
+  like number
+
+  sift clear-completed-checked(store)
+    case okay
+      link removed
+      back removed
+    case error
+      link reason
+      halt failure
+        bind thing, '{store.path}: {reason}'
 
 task list-projects
   take store, like todo-store

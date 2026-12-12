@@ -52,8 +52,8 @@ load @term/base/text
   find substring
   find contains
   find to-upper-case
-  find char-at
-  find char-count
+  find rune-at
+  find rune-count
   find trim
 
 load ../parser/diagnostic
@@ -334,7 +334,7 @@ task condition
 
   fork test, ends-with(path, '/**')
     hold
-      save bare-len, subtract(char-count(path), 3)
+      save bare-len, subtract(rune-count(path), 3)
       save bare, substring(path, 0, bare-len)
       save prefix, '{bare}/'
       fork test, is-equal(bare, '')
@@ -729,26 +729,34 @@ task branch-of
   save component, component-of(route)
 
   # `seed load, read <task>`:
-  # - On server (`node` / `cloudflare`): run `loader(path)`, encode JSON once,
-  #   answer `?_data=1` / `Accept: application/json` requests directly as JSON,
-  #   and call `set-initial-data(json)` so SSR embeds XSS-escaped `__term_data__`.
-  # - On browser (`browser` / `webview`): never call the server loader; hydrate
-  #   via `await __route-client-data(path)` (`read-initial-data()` on first mount,
-  #   falling back to `fetch(path + '?_data=1')` on SPA transitions).
-  # - On other targets (toolkit / native): call `loader(path)` directly.
+  # - On server (`node` / `cloudflare`): run `loader(route-url)`, encode once via
+  #   the unambiguous wire codec, answer versioned internal data requests
+  #   (`X-Term-Data: 1` or `?__term_data=1`) directly as JSON with
+  #   `Cache-Control: no-store` and `Vary: Accept, X-Term-Data`, and call
+  #   `set-initial-data(json)` so SSR embeds XSS-escaped `__term_data__`.
+  # - On browser (`browser` / `webview`): never call the server loader; resolve
+  #   `await __route-client-data(route-url)` BEFORE synchronous `mount-route-view`.
+  # - On Rust SSR (`rust`): emit an explicit compile-time diagnostic until Wave
+  #   4.1G adds the native Rust wire codec and data endpoint.
+  # - On other targets (toolkit / native): call `loader(route-url)` directly.
   sift directive-named(route, 'load')
     case some
       link loader
       fork test, browser-env
         hold
           save client-loaded
-            awaited(call-of('__route-client-data', one-value(variable('path', at)), at), at)
+            awaited(call-of('__route-client-data', one-value(variable('route-url', at)), at), at)
           push(body, local('data', client-loaded, at))
         miss
+          fork test, is-equal(env, 'rust')
+            hold
+              save empty-rust-args, make list
+              push body
+                expression-statement(call-of('rust-ssr-seed-load-unsupported', empty-rust-args, at), at)
           save loaded
             make expression.call
               bind callee, loader
-              bind args, one-value(variable('path', at))
+              bind args, one-value(variable('route-url', at))
               bind span, at
           save loader-name, variable-name-of(loader)
           fork test, and(is-unequal(loader-name, ''), async-fns.has(loader-name))
@@ -787,7 +795,18 @@ task branch-of
   # from the component (Remix-style):
   # `title` sets the document title; `layout` (handled below) wraps the page; every
   # other non-internal directive (`description`, `og:image`, ...) becomes a meta tag.
+  # On browser targets, wrap head writes + component draw inside synchronous
+  # `mount-route-view(host, (__mount-host) => ...)` AFTER async `seed load`
+  # completes so head mutations stage atomically, pending owners stay isolated
+  # until commit, and hydration cursors run strictly synchronously.
   save layout-name, layout-of(route)
+  save mount-body, make list
+  save render-host-name, 'host'
+
+  fork test, browser-env
+    hold
+      save render-host-name, '__mount-host'
+
   walk route.directives
     take directive
     sift directive.value
@@ -801,10 +820,10 @@ task branch-of
             turn next
         fork test, is-equal(directive.name, 'title')
           hold
-            push body
+            push mount-body
               expression-statement(call-of('set-title', one-value(given), at), at)
           miss
-            push body
+            push mount-body
               expression-statement(call-of('set-meta', two(text-value(directive.name, at), given), at), at)
       case none
         turn next
@@ -830,14 +849,32 @@ task branch-of
           bind params, thunk-params
           bind body, page-body
           bind span, at
-      push body
-        expression-statement(call-of(layout-name, two(variable('host', at), page-thunk), at), at)
+      push mount-body
+        expression-statement(call-of(layout-name, two(variable(render-host-name, at), page-thunk), at), at)
     miss
-      save page-args, one-value(variable('host', at))
+      save page-args, one-value(variable(render-host-name, at))
       walk props
         take prop
         push(page-args, prop)
-      push(body, expression-statement(call-of(component.name, page-args, at), at))
+      push(mount-body, expression-statement(call-of(component.name, page-args, at), at))
+
+  fork test, browser-env
+    hold
+      save mount-param, make closure-param, bind name, '__mount-host'
+      save mount-params, make list
+      push(mount-params, mount-param)
+      save mount-closure
+        make expression.closure
+          bind params, mount-params
+          bind body, mount-body
+          bind span, at
+      push body
+        expression-statement(call-of('mount-route-view', two(variable('host', at), mount-closure), at), at)
+    miss
+      walk mount-body
+        take stmt
+        push(body, stmt)
+
   push(body, return-drawn(at))
 
   back
@@ -1012,14 +1049,42 @@ task prefix-match-bind
       params
       make type.boolean
       false
-      '($path === $bare || $path.startsWith($prefix))'
-      '($path == $bare || ($path).starts_with($prefix.as_str()))'
-      '($path == $bare || ($path).hasPrefix($prefix))'
-      '($path == $bare || ($path).startsWith($prefix))'
+      '(\{path\} === \{bare\} || \{path\}.startsWith(\{prefix\}))'
+      '(\{path\} == \{bare\} || (\{path\}).starts_with(\{prefix\}.as_str()))'
+      '(\{path\} == \{bare\} || (\{path\}).hasPrefix(\{prefix\}))'
+      '(\{path\} == \{bare\} || (\{path\}).startsWith(\{prefix\}))'
       at
 
-# Shared Map/BigInt-preserving JSON encoder normalizing `undefined` to `'null'`
-# for both server SSR/JSON responses and browser RPC payloads.
+# Diagnostic bind emitted ONLY when Rust SSR declares `seed load` data transfer:
+# intentionally omits `case rust` so `check-bind-targets` emits a clear
+# compile-time diagnostic at the route span until Wave 4.1G adds Rust SSR data
+# transfer parity.
+task rust-unsupported-load-bind
+  take at, like span
+
+  like statement
+
+  mark private
+
+  save params, make list
+  save targets, make list
+  push(targets, make-bind-target('node', 'undefined'))
+  push(targets, make-bind-target('cloudflare', 'undefined'))
+  push(targets, make-bind-target('browser', 'undefined'))
+  push(targets, make-bind-target('swift', '()'))
+  push(targets, make-bind-target('kotlin', 'Unit'))
+  back
+    make
+      bind
+      bind name, 'rust-ssr-seed-load-unsupported'
+      bind params, params
+      bind result, make some, make type.unit
+      bind targets, targets
+      bind span, at
+
+# Shared unambiguous escaped wire encoder (`__term_wire` envelope for BigInt,
+# Map, and any user record carrying `__term_wire`) so ordinary records such as
+# `{ __term_bigint: '7' }` or `{ __term_map: [] }` round-trip untouched.
 task route-encode-data-bind
   take at, like span
 
@@ -1027,6 +1092,35 @@ task route-encode-data-bind
 
   mark private
 
+  save lines, make list
+  push(lines, '((inputValue: any): string => \{')
+  push(lines, '  const wrap = (current: any): any => \{')
+  push(lines, '    if (current === null || current === undefined) return current;')
+  push(lines, '    if (typeof current === \'bigint\') \{')
+  push(lines, '      return \{ __term_wire: \'bigint\', v: current.toString() \};')
+  push(lines, '    \}')
+  push(lines, '    if (typeof current !== \'object\') return current;')
+  push(lines, '    if (current instanceof Map) \{')
+  push(lines, '      return \{')
+  push(lines, '        __term_wire: \'map\',')
+  push(lines, '        v: Array.from(current.entries(), ([entryKey, entryVal]) => [wrap(entryKey), wrap(entryVal)]),')
+  push(lines, '      \};')
+  push(lines, '    \}')
+  push(lines, '    if (Array.isArray(current)) \{')
+  push(lines, '      return current.map((item) => wrap(item));')
+  push(lines, '    \}')
+  push(lines, '    const plain: Record<string, any> = \{\};')
+  push(lines, '    for (const key of Object.keys(current)) \{')
+  push(lines, '      plain[key] = wrap(current[key]);')
+  push(lines, '    \}')
+  push(lines, '    if (Object.prototype.hasOwnProperty.call(current, \'__term_wire\')) \{')
+  push(lines, '      return \{ __term_wire: \'record\', v: plain \};')
+  push(lines, '    \}')
+  push(lines, '    return plain;')
+  push(lines, '  \};')
+  push(lines, '  const encoded = JSON.stringify(wrap(inputValue));')
+  push(lines, '  return encoded === undefined ? \'null\' : encoded;')
+  push(lines, '\})(\{value\})')
   save encode-params, make list
   push(encode-params, make-bind-param('value', make type.dynamic))
   back
@@ -1034,14 +1128,87 @@ task route-encode-data-bind
       encode-params
       make type.string
       false
-      '((value: any) => \{ const encoded = JSON.stringify(value, (_k, v) => v instanceof Map ? \{ __term_map: Array.from(v.entries()) \} : typeof v === \'bigint\' ? \{ __term_bigint: v.toString() \} : v); return encoded === undefined ? \'null\' : encoded; \})($value)'
+      join(lines, '\n')
       'panic!("route helper __route-encode-data is only supported on TypeScript/JS targets")'
       'fatalError("route helper __route-encode-data is only supported on TypeScript/JS targets")'
       'throw UnsupportedOperationException("route helper __route-encode-data is only supported on TypeScript/JS targets")'
       at
 
-# Server-side `?_data=1` / `Accept: application/json` detection and JSON `response`
-# construction for `seed load` routes.
+# Single shared unambiguous wire decoder (and real Term function wrapper
+# `__route-wire-decode`) so `__route-client-data`, `__route-fetch-data`, and
+# `__route-rpc-call` share one decoder with zero sentinel collisions.
+task route-decode-data-helpers
+  take at, like span
+
+  like list, like statement
+
+  mark private
+
+  save out, make list
+  save lines, make list
+  push(lines, '((rawText: string): any => \{')
+  push(lines, '  const unwrap = (current: any): any => \{')
+  push(lines, '    if (current === null || typeof current !== \'object\') return current;')
+  push(lines, '    if (Array.isArray(current)) \{')
+  push(lines, '      return current.map((item) => unwrap(item));')
+  push(lines, '    \}')
+  push(lines, '    if (Object.prototype.hasOwnProperty.call(current, \'__term_wire\')) \{')
+  push(lines, '      const keys = Object.keys(current);')
+  push(lines, '      if (keys.length === 2 && Object.prototype.hasOwnProperty.call(current, \'v\')) \{')
+  push(lines, '        if (current.__term_wire === \'bigint\' && typeof current.v === \'string\') \{')
+  push(lines, '          return BigInt(current.v);')
+  push(lines, '        \}')
+  push(lines, '        if (current.__term_wire === \'map\' && Array.isArray(current.v)) \{')
+  push(lines, '          return new Map(current.v.map((pair: any) => [unwrap(pair[0]), unwrap(pair[1])]));')
+  push(lines, '        \}')
+  push(lines, '        if (current.__term_wire === \'record\' && current.v !== null && typeof current.v === \'object\' && !Array.isArray(current.v)) \{')
+  push(lines, '          const restored: Record<string, any> = \{\};')
+  push(lines, '          for (const key of Object.keys(current.v)) \{')
+  push(lines, '            restored[key] = unwrap(current.v[key]);')
+  push(lines, '          \}')
+  push(lines, '          return restored;')
+  push(lines, '        \}')
+  push(lines, '      \}')
+  push(lines, '    \}')
+  push(lines, '    const plain: Record<string, any> = \{\};')
+  push(lines, '    for (const key of Object.keys(current)) \{')
+  push(lines, '      plain[key] = unwrap(current[key]);')
+  push(lines, '    \}')
+  push(lines, '    return plain;')
+  push(lines, '  \};')
+  push(lines, '  return unwrap(JSON.parse(rawText));')
+  push(lines, '\})(\{raw\})')
+  save decode-params, make list
+  push(decode-params, make-bind-param('raw', make type.string))
+  push out
+    make-route-bind '__route-decode-data'
+      decode-params
+      make type.dynamic
+      false
+      join(lines, '\n')
+      'panic!("route helper __route-decode-data is only supported on TypeScript/JS targets")'
+      'fatalError("route helper __route-decode-data is only supported on TypeScript/JS targets")'
+      'throw UnsupportedOperationException("route helper __route-decode-data is only supported on TypeScript/JS targets")'
+      at
+  save fn-params, make list
+  push(fn-params, parameter('raw', make type.string))
+  save fn-body, make list
+  push fn-body
+    return-value(call-of('__route-decode-data', one-value(variable('raw', at)), at), at)
+  save fn-generics, make list
+  push out
+    make statement.function
+      bind name, '__route-wire-decode'
+      bind params, fn-params
+      bind body, fn-body
+      bind result, make some, make type.dynamic
+      bind generics, fn-generics
+      bind span, at
+  back out
+
+# Server-side versioned internal data-request detection (`X-Term-Data: 1` or
+# reserved query parameter `__term_data=1`) and JSON `response` construction
+# carrying `Cache-Control: no-store` and `Vary: Accept, X-Term-Data`.
 task server-load-binds
   take at, like span
 
@@ -1050,6 +1217,31 @@ task server-load-binds
   mark private
 
   save out, make list
+  save detect-lines, make list
+  push(detect-lines, '((req: any): boolean => \{')
+  push(detect-lines, '  const headers = req?.headers;')
+  push(detect-lines, '  if (headers && typeof headers.get === \'function\') \{')
+  push(detect-lines, '    const marker = String(headers.get(\'x-term-data\') ?? headers.get(\'X-Term-Data\') ?? \'\').trim();')
+  push(detect-lines, '    if (marker === \'1\') return true;')
+  push(detect-lines, '  \}')
+  push(detect-lines, '  const queryPairs = req?.queryPairs;')
+  push(detect-lines, '  if (Array.isArray(queryPairs)) \{')
+  push(detect-lines, '    for (const pair of queryPairs) \{')
+  push(detect-lines, '      if (pair && pair.name === \'__term_data\' && pair.value === \'1\') return true;')
+  push(detect-lines, '    \}')
+  push(detect-lines, '  \}')
+  push(detect-lines, '  const query = req?.query;')
+  push(detect-lines, '  if (query && typeof query.get === \'function\' && query.get(\'__term_data\') === \'1\') \{')
+  push(detect-lines, '    return true;')
+  push(detect-lines, '  \}')
+  push(detect-lines, '  const rawPath = String(req?.path ?? \'\');')
+  push(detect-lines, '  const queryAt = rawPath.indexOf(\'?\');')
+  push(detect-lines, '  if (queryAt >= 0) \{')
+  push(detect-lines, '    const search = new URLSearchParams(rawPath.slice(queryAt + 1).split(\'#\')[0] ?? \'\');')
+  push(detect-lines, '    if (search.get(\'__term_data\') === \'1\') return true;')
+  push(detect-lines, '  \}')
+  push(detect-lines, '  return false;')
+  push(detect-lines, '\})(\{request\})')
 
   save req-params, make list
   push(req-params, make-bind-param('request', make type.dynamic))
@@ -1058,11 +1250,26 @@ task server-load-binds
       req-params
       make type.boolean
       false
-      '((req: any) => \{ const q = req?.query; if (q && typeof q.get === \'function\' && q.get(\'_data\') === \'1\') return true; const rawPath = String(req?.path ?? \'\'); if (/(?:^|[?&])_data=1(?:&|$)/.test(rawPath)) return true; const h = req?.headers; if (h && typeof h.get === \'function\') \{ const acc = String(h.get(\'accept\') ?? h.get(\'Accept\') ?? \'\').toLowerCase(); if (acc.includes(\'application/json\') && !acc.includes(\'text/html\')) return true; \} return false; \})($request)'
+      join(detect-lines, '\n')
       'panic!("route helper __route-is-data-request is only supported on TypeScript/JS targets")'
       'fatalError("route helper __route-is-data-request is only supported on TypeScript/JS targets")'
       'throw UnsupportedOperationException("route helper __route-is-data-request is only supported on TypeScript/JS targets")'
       at
+
+  save reply-lines, make list
+  push(reply-lines, '(\{')
+  push(reply-lines, '  status: 200,')
+  push(reply-lines, '  body: \{body\},')
+  push(reply-lines, '  headers: new Map([')
+  push(reply-lines, '    [\'content-type\', \'application/json; charset=utf-8\'],')
+  push(reply-lines, '    [\'cache-control\', \'no-store\'],')
+  push(reply-lines, '    [\'vary\', \'Accept, X-Term-Data\'],')
+  push(reply-lines, '    [\'x-term-data\', \'1\'],')
+  push(reply-lines, '  ]),')
+  push(reply-lines, '  extraHeaders: [],')
+  push(reply-lines, '  stream: \{ tag: \'none\' \},')
+  push(reply-lines, '  upstream: \{ tag: \'none\' \},')
+  push(reply-lines, '\})')
 
   save res-params, make list
   push(res-params, make-bind-param('body', make type.string))
@@ -1071,17 +1278,16 @@ task server-load-binds
       res-params
       make type.dynamic
       false
-      '(\{ status: 200, body: $body, headers: new Map([[\'content-type\', \'application/json; charset=utf-8\'], [\'cache-control\', \'no-store\']]), extraHeaders: [], stream: \{ tag: \'none\' \} \})'
+      join(reply-lines, '\n')
       'panic!("route helper __route-json-response is only supported on TypeScript/JS targets")'
       'fatalError("route helper __route-json-response is only supported on TypeScript/JS targets")'
       'throw UnsupportedOperationException("route helper __route-json-response is only supported on TypeScript/JS targets")'
       at
   back out
 
-# Browser-side initial-data consumption + `?_data=1` JSON fetch helpers, paired
-# with a real Term `__route-client-data(path)` task calling `read-initial-data()`.
-# Consumes the `<script id="__term_data__">` DOM element directly instead of mutating
-# a process-wide `globalThis` flag so separate mounts never race.
+# Browser-side initial-data consumption + versioned `X-Term-Data: 1` /
+# `?__term_data=1` JSON fetch helpers, paired with `__route-client-data(path)`.
+# Validates route and build markers before consuming `__term_data__`.
 task browser-load-helpers
   take at, like span
 
@@ -1091,57 +1297,118 @@ task browser-load-helpers
 
   save out, make list
   save empty-params, make list
+  save ready-params, make list
+  push(ready-params, make-bind-param('route-url', make type.string))
+
+  save ready-lines, make list
+  push(ready-lines, '((expectedRoute: string): boolean => \{')
+  push(ready-lines, '  if (typeof document === \'undefined\') return false;')
+  push(ready-lines, '  const dataEl = document.getElementById(\'__term_data__\');')
+  push(ready-lines, '  if (!dataEl) return false;')
+  push(ready-lines, '  const dataRoute = typeof dataEl.getAttribute === \'function\' ? (dataEl.getAttribute(\'data-term-route\') || \'\') : \'\';')
+  push(ready-lines, '  if (dataRoute !== \'\' && expectedRoute !== \'\' && dataRoute !== expectedRoute) return false;')
+  push(ready-lines, '  const dataBuild = typeof dataEl.getAttribute === \'function\' ? (dataEl.getAttribute(\'data-term-build\') || \'\') : \'\';')
+  push(ready-lines, '  const rootEl = document.getElementById(\'term-root\');')
+  push(ready-lines, '  const rootBuild = rootEl && typeof rootEl.getAttribute === \'function\' ? (rootEl.getAttribute(\'data-term-build\') || \'\') : \'\';')
+  push(ready-lines, '  if (rootBuild !== \'\' && dataBuild !== \'\' && rootBuild !== dataBuild) return false;')
+  push(ready-lines, '  const globalBuild = (globalThis as Record<string, any>).__TERM_BUILD__;')
+  push(ready-lines, '  if (typeof globalBuild === \'string\' && globalBuild !== \'\' && dataBuild !== \'\' && globalBuild !== dataBuild) return false;')
+  push(ready-lines, '  return true;')
+  push(ready-lines, '\})(\{route-url\})')
 
   push out
     make-route-bind '__route-initial-ready'
-      empty-params
+      ready-params
       make type.boolean
       false
-      '(typeof document !== \'undefined\' && document.getElementById(\'__term_data__\') !== null)'
+      join(ready-lines, '\n')
       'panic!("route helper __route-initial-ready is only supported on browser targets")'
       'fatalError("route helper __route-initial-ready is only supported on browser targets")'
       'throw UnsupportedOperationException("route helper __route-initial-ready is only supported on browser targets")'
       at
+
+  save consume-lines, make list
+  push(consume-lines, '(() => \{')
+  push(consume-lines, '  const el = typeof document !== \'undefined\' ? document.getElementById(\'__term_data__\') : null;')
+  push(consume-lines, '  if (el) \{')
+  push(consume-lines, '    if (typeof el.remove === \'function\') el.remove();')
+  push(consume-lines, '    else el.id = \'__term_data_consumed__\';')
+  push(consume-lines, '  \}')
+  push(consume-lines, '\})()')
 
   push out
     make-route-bind '__route-consume-initial'
       empty-params
       make type.unit
       false
-      '((() => \{ const el = typeof document !== \'undefined\' ? document.getElementById(\'__term_data__\') : null; if (el) \{ if (typeof el.remove === \'function\') el.remove(); else el.id = \'__term_data_consumed__\'; \} \})())'
+      join(consume-lines, '\n')
       'panic!("route helper __route-consume-initial is only supported on browser targets")'
       'fatalError("route helper __route-consume-initial is only supported on browser targets")'
       'throw UnsupportedOperationException("route helper __route-consume-initial is only supported on browser targets")'
       at
 
-  save decode-params, make list
-  push(decode-params, make-bind-param('raw', make type.string))
-  push out
-    make-route-bind '__route-decode-data'
-      decode-params
-      make type.dynamic
-      false
-      'JSON.parse($raw, (_k, v) => v !== null && typeof v === \'object\' && !Array.isArray(v) && Array.isArray(v.__term_map) && Object.keys(v).length === 1 ? new Map(v.__term_map) : v !== null && typeof v === \'object\' && !Array.isArray(v) && typeof v.__term_bigint === \'string\' && Object.keys(v).length === 1 ? BigInt(v.__term_bigint) : v)'
-      'panic!("route helper __route-decode-data is only supported on browser targets")'
-      'fatalError("route helper __route-decode-data is only supported on browser targets")'
-      'throw UnsupportedOperationException("route helper __route-decode-data is only supported on browser targets")'
-      at
+  save fetch-lines, make list
+  push(fetch-lines, '(async (routePath: string, decodeWire: (raw: string) => any) => \{')
+  push(fetch-lines, '  const parsedUrl = new URL(routePath, \'http://term.local\');')
+  push(fetch-lines, '  parsedUrl.searchParams.set(\'__term_data\', \'1\');')
+  push(fetch-lines, '  const requestTarget = parsedUrl.pathname + parsedUrl.search;')
+  push(fetch-lines, '  const res = await fetch(requestTarget, \{')
+  push(fetch-lines, '    headers: \{')
+  push(fetch-lines, '      accept: \'application/json\',')
+  push(fetch-lines, '      \'x-term-data\': \'1\',')
+  push(fetch-lines, '    \},')
+  push(fetch-lines, '    credentials: \'same-origin\',')
+  push(fetch-lines, '  \});')
+  push(fetch-lines, '  const contentType = String(res.headers?.get?.(\'content-type\') ?? \'\').toLowerCase();')
+  push(fetch-lines, '  const media = contentType.split(\';\')[0]?.trim() ?? \'\';')
+  push(fetch-lines, '  const isJson = media === \'application/json\' || media.endsWith(\'+json\');')
+  push(fetch-lines, '  if (!res.ok) \{')
+  push(fetch-lines, '    const msg = \'route data request failed (\' + res.status + \')\';')
+  push(fetch-lines, '    throw Object.assign(new Error(msg), \{')
+  push(fetch-lines, '      name: \'TermException\',')
+  push(fetch-lines, '      host: \'@term/application\',')
+  push(fetch-lines, '      form: \'route-data-error\',')
+  push(fetch-lines, '      note: msg,')
+  push(fetch-lines, '      code: String(res.status),')
+  push(fetch-lines, '      time: Date.now(),')
+  push(fetch-lines, '      link: \{ status: res.status, path: routePath, contentType \},')
+  push(fetch-lines, '    \});')
+  push(fetch-lines, '  \}')
+  push(fetch-lines, '  if (res.status === 204) return null;')
+  push(fetch-lines, '  if (!isJson) \{')
+  push(fetch-lines, '    const msg = \'protocol_mismatch: expected application/json route data response (got \' + (contentType || \'none\') + \')\';')
+  push(fetch-lines, '    throw Object.assign(new Error(msg), \{')
+  push(fetch-lines, '      name: \'TermException\',')
+  push(fetch-lines, '      host: \'@term/application\',')
+  push(fetch-lines, '      form: \'route-data-error\',')
+  push(fetch-lines, '      note: msg,')
+  push(fetch-lines, '      code: \'protocol_mismatch\',')
+  push(fetch-lines, '      time: Date.now(),')
+  push(fetch-lines, '      link: \{ status: res.status, path: routePath, contentType \},')
+  push(fetch-lines, '    \});')
+  push(fetch-lines, '  \}')
+  push(fetch-lines, '  const raw = await res.text();')
+  push(fetch-lines, '  if (!raw) return null;')
+  push(fetch-lines, '  return decodeWire(raw);')
+  push(fetch-lines, '\})(\{path\}, \{decode\})')
 
   save fetch-params, make list
   push(fetch-params, make-bind-param('path', make type.string))
+  push(fetch-params, make-bind-param('decode', make type.dynamic))
   push out
     make-route-bind '__route-fetch-data'
       fetch-params
       make type.dynamic
       true
-      '(async (path: string) => \{ const sep = path.includes(\'?\') ? \'&\' : \'?\'; const res = await fetch(path + sep + \'_data=1\', \{ headers: \{ accept: \'application/json\' \}, credentials: \'same-origin\' \}); const ct = String(res.headers?.get?.(\'content-type\') ?? \'\').toLowerCase(); if (!res.ok) \{ const msg = \'route data request failed (\' + res.status + \')\'; throw Object.assign(new Error(msg), \{ name: \'TermException\', host: \'@term/application\', form: \'route-data-error\', note: msg, code: String(res.status), time: Date.now(), link: \{ status: res.status, path, contentType: ct \} \}); \} if (res.status === 204) return null; if (!ct.includes(\'application/json\')) \{ const msg = \'expected application/json route data response (got \' + (ct || \'none\') + \')\'; throw Object.assign(new Error(msg), \{ name: \'TermException\', host: \'@term/application\', form: \'route-data-error\', note: msg, code: String(res.status), time: Date.now(), link: \{ status: res.status, path, contentType: ct \} \}); \} const raw = await res.text(); if (!raw) return null; return JSON.parse(raw, (_k, v) => v !== null && typeof v === \'object\' && !Array.isArray(v) && Array.isArray(v.__term_map) && Object.keys(v).length === 1 ? new Map(v.__term_map) : v !== null && typeof v === \'object\' && !Array.isArray(v) && typeof v.__term_bigint === \'string\' && Object.keys(v).length === 1 ? BigInt(v.__term_bigint) : v); \})($path)'
+      join(fetch-lines, '\n')
       'panic!("route helper __route-fetch-data is only supported on browser targets")'
       'fatalError("route helper __route-fetch-data is only supported on browser targets")'
       'throw UnsupportedOperationException("route helper __route-fetch-data is only supported on browser targets")'
       at
 
-  # Real Term task calling `read-initial-data()` on first mount and falling back
-  # to `__route-fetch-data(path)` (`?_data=1`) on subsequent SPA transitions.
+  # Real Term task calling `read-initial-data-for(path)` on validated initial
+  # mount and falling back to `__route-fetch-data(path, __route-wire-decode)` on
+  # SPA transitions or route/build mismatch.
   save no-args, make list
   save some-binds, make list
   push(some-binds, 'raw')
@@ -1149,7 +1416,7 @@ task browser-load-helpers
   push some-body
     expression-statement(call-of('__route-consume-initial', no-args, at), at)
   push some-body
-    return-value(call-of('__route-decode-data', one-value(variable('raw', at)), at), at)
+    return-value(call-of('__route-wire-decode', one-value(variable('raw', at)), at), at)
   save none-body, make list
   push none-body
     expression-statement(call-of('__route-consume-initial', no-args, at), at)
@@ -1165,14 +1432,14 @@ task browser-load-helpers
       bind body, none-body
   save initial-match
     make statement.match
-      bind subject, call-of('read-initial-data', no-args, at)
+      bind subject, call-of('read-initial-data-for', one-value(variable('path', at)), at)
       bind cases, cases
       bind span, at
   save ready-body, make list
   push(ready-body, initial-match)
   save ready-branch
     make statement-branch
-      bind cond, call-of('__route-initial-ready', no-args, at)
+      bind cond, call-of('__route-initial-ready', one-value(variable('path', at)), at)
       bind body, ready-body
   save ready-branches, make list
   push(ready-branches, ready-branch)
@@ -1182,7 +1449,7 @@ task browser-load-helpers
       bind branches, ready-branches
       bind span, at
   push fn-body
-    return-value(awaited(call-of('__route-fetch-data', one-value(variable('path', at)), at), at), at)
+    return-value(awaited(call-of('__route-fetch-data', two(variable('path', at), variable('__route-wire-decode', at)), at), at), at)
   save fn-params, make list
   push(fn-params, parameter('path', make type.string))
   save fn-generics, make list
@@ -1197,10 +1464,11 @@ task browser-load-helpers
       bind span, at
   back out
 
-# Browser-side RPC transport binds for generated `action-<method>-<path>` stubs.
-# Payloads are pre-encoded via `__route-encode-data` so Map/BigInt/undefined values
-# survive JSON transport uniformly, and URL segments use RFC 3986 percent-encoding
-# across every backend (JS, Rust, Swift, Kotlin).
+# Fail-closed browser RPC transport for generated `action-<method>-<path>` stubs.
+# Verifies expected `application/json` (or `+json`) content type (handling
+# explicit `204` separately), decodes once through the single shared wire
+# decoder, and returns `ok: false` with typed `protocol_mismatch` on HTML 200,
+# empty non-204 2xx, or malformed JSON.
 task browser-rpc-binds
   take need-encode, like boolean
   take at, like span
@@ -1210,17 +1478,101 @@ task browser-rpc-binds
   mark private
 
   save out, make list
+  save rpc-lines, make list
+  push(rpc-lines, '(async (method: string, path: string, encodedPayload: string, csrfToken: string, decodeWire: (raw: string) => any) => \{')
+  push(rpc-lines, '  const headers: Record<string, string> = \{ accept: \'application/json\' \};')
+  push(rpc-lines, '  if (csrfToken) headers[\'x-csrf-token\'] = csrfToken;')
+  push(rpc-lines, '  const init: RequestInit = \{ method, headers, credentials: \'same-origin\' \};')
+  push(rpc-lines, '  if (method !== \'GET\' && method !== \'HEAD\' && encodedPayload !== \'\' && encodedPayload !== \'null\') \{')
+  push(rpc-lines, '    headers[\'content-type\'] = \'application/json; charset=utf-8\';')
+  push(rpc-lines, '    init.body = encodedPayload;')
+  push(rpc-lines, '  \}')
+  push(rpc-lines, '  const res = await fetch(path, init);')
+  push(rpc-lines, '  if (res.status === 204) \{')
+  push(rpc-lines, '    return \{ ok: true, status: 204, data: null, error: \'\', errorCode: \'\', fields: [] \};')
+  push(rpc-lines, '  \}')
+  push(rpc-lines, '  const contentType = String(res.headers?.get?.(\'content-type\') ?? \'\').toLowerCase();')
+  push(rpc-lines, '  const media = contentType.split(\';\')[0]?.trim() ?? \'\';')
+  push(rpc-lines, '  const isJson = media === \'application/json\' || media.endsWith(\'+json\');')
+  push(rpc-lines, '  const raw = await res.text();')
+  push(rpc-lines, '  const isSuccessStatus = res.status >= 200 && res.status < 300;')
+  push(rpc-lines, '  if (isSuccessStatus) \{')
+  push(rpc-lines, '    if (!isJson) \{')
+  push(rpc-lines, '      return \{')
+  push(rpc-lines, '        ok: false,')
+  push(rpc-lines, '        status: res.status,')
+  push(rpc-lines, '        data: null,')
+  push(rpc-lines, '        error: \'protocol_mismatch: expected application/json response (got \' + (contentType || \'none\') + \')\',')
+  push(rpc-lines, '        errorCode: \'protocol_mismatch\',')
+  push(rpc-lines, '        fields: [],')
+  push(rpc-lines, '      \};')
+  push(rpc-lines, '    \}')
+  push(rpc-lines, '    if (raw.trim() === \'\') \{')
+  push(rpc-lines, '      return \{')
+  push(rpc-lines, '        ok: false,')
+  push(rpc-lines, '        status: res.status,')
+  push(rpc-lines, '        data: null,')
+  push(rpc-lines, '        error: \'protocol_mismatch: empty JSON response body\',')
+  push(rpc-lines, '        errorCode: \'protocol_mismatch\',')
+  push(rpc-lines, '        fields: [],')
+  push(rpc-lines, '      \};')
+  push(rpc-lines, '    \}')
+  push(rpc-lines, '    try \{')
+  push(rpc-lines, '      const parsed = decodeWire(raw);')
+  push(rpc-lines, '      return \{ ok: true, status: res.status, data: parsed, error: \'\', errorCode: \'\', fields: [] \};')
+  push(rpc-lines, '    \} catch \{')
+  push(rpc-lines, '      return \{')
+  push(rpc-lines, '        ok: false,')
+  push(rpc-lines, '        status: res.status,')
+  push(rpc-lines, '        data: null,')
+  push(rpc-lines, '        error: \'protocol_mismatch: malformed JSON response\',')
+  push(rpc-lines, '        errorCode: \'protocol_mismatch\',')
+  push(rpc-lines, '        fields: [],')
+  push(rpc-lines, '      \};')
+  push(rpc-lines, '    \}')
+  push(rpc-lines, '  \}')
+  push(rpc-lines, '  if (isJson && raw.trim() !== \'\') \{')
+  push(rpc-lines, '    try \{')
+  push(rpc-lines, '      const parsed = decodeWire(raw);')
+  push(rpc-lines, '      const error = parsed && typeof parsed === \'object\' && typeof parsed.error === \'string\'')
+  push(rpc-lines, '        ? parsed.error')
+  push(rpc-lines, '        : (\'request failed (\' + res.status + \')\');')
+  push(rpc-lines, '      const errorCode = parsed && typeof parsed === \'object\' && typeof parsed.code === \'string\' ? parsed.code : \'\';')
+  push(rpc-lines, '      const fields = parsed && typeof parsed === \'object\' && Array.isArray(parsed.fields) ? parsed.fields : [];')
+  push(rpc-lines, '      return \{ ok: false, status: res.status, data: parsed, error, errorCode, fields \};')
+  push(rpc-lines, '    \} catch \{')
+  push(rpc-lines, '      return \{')
+  push(rpc-lines, '        ok: false,')
+  push(rpc-lines, '        status: res.status,')
+  push(rpc-lines, '        data: null,')
+  push(rpc-lines, '        error: \'protocol_mismatch: malformed JSON error response\',')
+  push(rpc-lines, '        errorCode: \'protocol_mismatch\',')
+  push(rpc-lines, '        fields: [],')
+  push(rpc-lines, '      \};')
+  push(rpc-lines, '    \}')
+  push(rpc-lines, '  \}')
+  push(rpc-lines, '  return \{')
+  push(rpc-lines, '    ok: false,')
+  push(rpc-lines, '    status: res.status,')
+  push(rpc-lines, '    data: null,')
+  push(rpc-lines, '    error: \'request failed (\' + res.status + \')\',')
+  push(rpc-lines, '    errorCode: \'http_error\',')
+  push(rpc-lines, '    fields: [],')
+  push(rpc-lines, '  \};')
+  push(rpc-lines, '\})(\{method\}, \{path\}, \{encoded-payload\}, \{token\}, \{decode\})')
+
   save rpc-params, make list
   push(rpc-params, make-bind-param('method', make type.string))
   push(rpc-params, make-bind-param('path', make type.string))
   push(rpc-params, make-bind-param('encoded-payload', make type.string))
   push(rpc-params, make-bind-param('token', make type.string))
+  push(rpc-params, make-bind-param('decode', make type.dynamic))
   push out
     make-route-bind '__route-rpc-call'
       rpc-params
       make type.dynamic
       true
-      '(async (method: string, path: string, encodedPayload: string, csrfToken: string) => \{ const headers: Record<string, string> = \{ accept: \'application/json\' \}; if (csrfToken) headers[\'x-csrf-token\'] = csrfToken; const init: RequestInit = \{ method, headers, credentials: \'same-origin\' \}; if (method !== \'GET\' && method !== \'HEAD\' && encodedPayload !== \'\' && encodedPayload !== \'null\') \{ headers[\'content-type\'] = \'application/json; charset=utf-8\'; init.body = encodedPayload; \} const res = await fetch(path, init); const raw = await res.text(); let parsed: any = \{\}; if (raw) \{ try \{ parsed = JSON.parse(raw, (_k, v) => v !== null && typeof v === \'object\' && !Array.isArray(v) && Array.isArray(v.__term_map) && Object.keys(v).length === 1 ? new Map(v.__term_map) : v !== null && typeof v === \'object\' && !Array.isArray(v) && typeof v.__term_bigint === \'string\' && Object.keys(v).length === 1 ? BigInt(v.__term_bigint) : v); \} catch \{ parsed = raw; \} \} const ok = res.status >= 200 && res.status < 300; const error = ok ? \'\' : (parsed && typeof parsed === \'object\' && typeof parsed.error === \'string\' ? parsed.error : (\'request failed (\' + res.status + \')\')); const fields = (!ok && parsed && typeof parsed === \'object\' && Array.isArray(parsed.fields)) ? parsed.fields : []; return \{ ok, status: res.status, data: parsed, error, fields \}; \})($method, $path, $encoded-payload, $token)'
+      join(rpc-lines, '\n')
       'panic!("route helper __route-rpc-call is only supported on browser targets")'
       'fatalError("route helper __route-rpc-call is only supported on browser targets")'
       'throw UnsupportedOperationException("route helper __route-rpc-call is only supported on browser targets")'
@@ -1234,10 +1586,10 @@ task browser-rpc-binds
           seg-params
           make type.string
           false
-          'encodeURIComponent($value).replace(/[!\'()*]/g, (c: string) => \'%\' + c.charCodeAt(0).toString(16).toUpperCase())'
-          '($value.as_bytes().iter().map(|&b| if b.is_ascii_alphanumeric() || matches!(b, b\'-\' | b\'.\' | b\'_\' | b\'~\') \{ (b as char).to_string() \} else \{ format!("%\{:02X\}", b) \}).collect::<String>())'
-          '($value.utf8.map \{ b -> String in if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95 || b == 126 \{ return String(UnicodeScalar(b)) \}; let hex = Array("0123456789ABCDEF"); return "%" + String(hex[Int(b >> 4)]) + String(hex[Int(b & 15)]) \}.joined())'
-          '($value.toByteArray(Charsets.UTF_8).joinToString("") \{ b -> val u = b.toInt() and 0xFF; if ((u in 65..90) || (u in 97..122) || (u in 48..57) || u == 45 || u == 46 || u == 95 || u == 126) u.toChar().toString() else \{ val hex = "0123456789ABCDEF"; "%" + hex[u ushr 4] + hex[u and 15] \} \})'
+          'encodeURIComponent(\{value\}).replace(/[!\'()*]/g, (c: string) => \'%\' + c.charCodeAt(0).toString(16).toUpperCase())'
+          '(\{value\}.as_bytes().iter().map(|&b| if b.is_ascii_alphanumeric() || matches!(b, b\'-\' | b\'.\' | b\'_\' | b\'~\') \{ (b as char).to_string() \} else \{ format!("%\{:02X\}", b) \}).collect::<String>())'
+          '(\{value\}.utf8.map \{ b -> String in if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95 || b == 126 \{ return String(UnicodeScalar(b)) \}; let hex = Array("0123456789ABCDEF"); return "%" + String(hex[Int(b >> 4)]) + String(hex[Int(b & 15)]) \}.joined())'
+          '(\{value\}.toByteArray(Charsets.UTF_8).joinToString("") \{ b -> val u = b.toInt() and 0xFF; if ((u in 65..90) || (u in 97..122) || (u in 48..57) || u == 45 || u == 46 || u == 95 || u == 126) u.toChar().toString() else \{ val hex = "0123456789ABCDEF"; "%" + hex[u ushr 4] + hex[u and 15] \} \})'
           at
       save join-params, make list
       push(join-params, make-bind-param('left', make type.string))
@@ -1247,10 +1599,10 @@ task browser-rpc-binds
           join-params
           make type.string
           false
-          '($left + $right)'
-          'format!("\{\}\{\}", $left, $right)'
-          '($left + $right)'
-          '($left + $right)'
+          '(\{left\} + \{right\})'
+          'format!("\{\}\{\}", \{left\}, \{right\})'
+          '(\{left\} + \{right\})'
+          '(\{left\} + \{right\})'
           at
   back out
 
@@ -1513,9 +1865,10 @@ task js-form-field-checks
         push(checks, '\{ const __v = {field-read}; if (__v === undefined || __v === null) throw new Error(\'missing required field {form-name}.{field.name}\'); if (!({predicate})) throw new Error(\'invalid field {form-name}.{field.name}\'); \}')
   back join(checks, ' ')
 
-# Emit compile-time wire codecs (`__route-encode-<form>` and `__route-decode-<form>`)
-# for a declared `statement.record-type`, validating required fields and
-# primitive / list / maybe shapes across the client-server wire boundary.
+# Emit schema-directed compile-time wire codecs (`__route-encode-<form>` and
+# `__route-decode-<form>`) for a declared `statement.record-type`. Validates
+# required fields and primitive/list/maybe/map shapes without unconditional
+# sentinel guessing, and fails closed when an RPC envelope reports `ok: false`.
 task build-form-wire-codecs
   take form-statement, like statement
   take at, like span
@@ -1532,6 +1885,29 @@ task build-form-wire-codecs
       save encode-checks, js-form-field-checks(name, fields, '__val')
       save decode-checks, js-form-field-checks(name, fields, '__obj')
 
+      save encode-lines, make list
+      push(encode-lines, '((__val: any): string => \{')
+      push(encode-lines, '  {encode-checks}')
+      push(encode-lines, '  const wrap = (current: any): any => \{')
+      push(encode-lines, '    if (current === null || current === undefined) return current;')
+      push(encode-lines, '    if (typeof current === \'bigint\') \{')
+      push(encode-lines, '      return \{ __term_wire: \'bigint\', v: current.toString() \};')
+      push(encode-lines, '    \}')
+      push(encode-lines, '    if (typeof current !== \'object\') return current;')
+      push(encode-lines, '    if (current instanceof Map) \{')
+      push(encode-lines, '      return \{ __term_wire: \'map\', v: Array.from(current.entries(), ([k, v]) => [wrap(k), wrap(v)]) \};')
+      push(encode-lines, '    \}')
+      push(encode-lines, '    if (Array.isArray(current)) return current.map((item) => wrap(item));')
+      push(encode-lines, '    const plain: Record<string, any> = \{\};')
+      push(encode-lines, '    for (const key of Object.keys(current)) \{ plain[key] = wrap(current[key]); \}')
+      push(encode-lines, '    if (Object.prototype.hasOwnProperty.call(current, \'__term_wire\')) \{')
+      push(encode-lines, '      return \{ __term_wire: \'record\', v: plain \};')
+      push(encode-lines, '    \}')
+      push(encode-lines, '    return plain;')
+      push(encode-lines, '  \};')
+      push(encode-lines, '  return JSON.stringify(wrap(__val));')
+      push(encode-lines, '\})(\{value\})')
+
       save encode-params, make list
       push(encode-params, make-bind-param('value', form-type))
       push out
@@ -1539,11 +1915,22 @@ task build-form-wire-codecs
           encode-params
           make type.string
           false
-          '((__val: any) => \{ {encode-checks} return JSON.stringify(__val, (_k, v) => v instanceof Map ? \{ __term_map: Array.from(v.entries()) \} : typeof v === \'bigint\' ? \{ __term_bigint: v.toString() \} : v); \})($value)'
+          join(encode-lines, '\n')
           'panic!("wire codec __route-encode-{name} is only supported on TypeScript/JS targets")'
           'fatalError("wire codec __route-encode-{name} is only supported on TypeScript/JS targets")'
           'throw UnsupportedOperationException("wire codec __route-encode-{name} is only supported on TypeScript/JS targets")'
           at
+
+      save decode-lines, make list
+      push(decode-lines, '((__raw: any) => \{')
+      push(decode-lines, '  if (__raw && typeof __raw === \'object\' && \'ok\' in __raw && __raw.ok === false) \{')
+      push(decode-lines, '    const msg = typeof __raw.error === \'string\' && __raw.error ? __raw.error : \'action failed\';')
+      push(decode-lines, '    throw new Error(msg);')
+      push(decode-lines, '  \}')
+      push(decode-lines, '  const __obj = (__raw && typeof __raw === \'object\' && \'data\' in __raw && \'ok\' in __raw) ? __raw.data : __raw;')
+      push(decode-lines, '  {decode-checks}')
+      push(decode-lines, '  return __obj;')
+      push(decode-lines, '\})(\{raw\})')
 
       save decode-params, make list
       push(decode-params, make-bind-param('raw', make type.dynamic))
@@ -1552,7 +1939,7 @@ task build-form-wire-codecs
           decode-params
           form-type
           false
-          '((__raw: any) => \{ const __obj = (__raw && typeof __raw === \'object\' && \'data\' in __raw && \'ok\' in __raw) ? __raw.data : __raw; {decode-checks} return __obj; \})($raw)'
+          join(decode-lines, '\n')
           'panic!("wire codec __route-decode-{name} is only supported on TypeScript/JS targets")'
           'fatalError("wire codec __route-decode-{name} is only supported on TypeScript/JS targets")'
           'throw UnsupportedOperationException("wire codec __route-decode-{name} is only supported on TypeScript/JS targets")'
@@ -1601,6 +1988,7 @@ task build-rpc-stub
   push(args, rpc-url-expression(route-path, at))
   push(args, encoded-payload)
   push(args, variable('csrf-token', at))
+  push(args, variable('__route-wire-decode', at))
   save rpc-call, awaited(call-of('__route-rpc-call', args, at), at)
   save result-expr, rpc-call
   fork test, is-unequal(signature.result-form, '')
@@ -1624,6 +2012,9 @@ task build-rpc-stub
 task lower-routes
   take program, like list, like statement
   take env, like text, fall 'node'
+  take context
+    like list, like statement
+    fall make list
 
   like list, like statement
 
@@ -1635,9 +2026,21 @@ task lower-routes
       like text
       like boolean
     make hash
+  save all-known, make list
+
+  walk context
+    take one
+    push(all-known, one)
+    sift one
+      case function
+        fork test, async
+          hold
+            save async-fns.{name}, true
+      miss 0
 
   walk program
     take one
+    push(all-known, one)
     fork test, is-web-route(one)
       hold
         push(routes, one)
@@ -1655,6 +2058,7 @@ task lower-routes
   save branches, make list
   save has-server-load, false
   save has-client-load, false
+  save has-rust-unsupported-load, false
   save needs-async, false
   save has-wildcard, false
   save has-rpc-param, false
@@ -1668,7 +2072,7 @@ task lower-routes
       like text
       like statement
     make hash
-  walk program
+  walk all-known
     take one
     sift one
       case record-type
@@ -1717,6 +2121,9 @@ task lower-routes
             fork test, server-env
               hold
                 save has-server-load, true
+            fork test, is-equal(env, 'rust')
+              hold
+                save has-rust-unsupported-load, true
             fork test, not(browser-env)
               hold
                 sift directive-named(route, 'load')
@@ -1759,7 +2166,7 @@ task lower-routes
           fork test, contains(route.path, '/:')
             hold
               save has-rpc-param, true
-          save signature, derive-action-signature(program, route.path, action-name)
+          save signature, derive-action-signature(all-known, route.path, action-name)
           fork test, and(is-unequal(signature.payload-form, ''), not(codec-forms-seen.has(signature.payload-form)))
             hold
               save codec-forms-seen.{signature.payload-form}, true
@@ -1805,6 +2212,8 @@ task lower-routes
   save guarded-body, make list
   push guarded-body
     local('path', call-of('read-route-path', one-value(variable('request', at)), at), at)
+  push guarded-body
+    local('route-url', call-of('read-route-url', one-value(variable('request', at)), at), at)
   push guarded-body
     local('method', call-of('read-route-method', one-value(variable('request', at)), at), at)
   push(guarded-body, dispatch)
@@ -1941,9 +2350,17 @@ task lower-routes
   fork test, has-wildcard
     hold
       push(out, prefix-match-bind(at))
+  fork test, has-rust-unsupported-load
+    hold
+      push(out, rust-unsupported-load-bind(at))
   fork test, or(has-server-load, is-above(rpc-stubs.length, 0))
     hold
       push(out, route-encode-data-bind(at))
+  fork test, or(has-client-load, is-above(rpc-stubs.length, 0))
+    hold
+      walk route-decode-data-helpers(at)
+        take helper
+        push(out, helper)
   fork test, has-server-load
     hold
       walk server-load-binds(at)
@@ -2335,12 +2752,12 @@ task starts-with-directive-word
   fork test, not(starts-with(trimmed, prefix))
     hold
       back false
-  save prefix-length, char-count(prefix)
-  save trimmed-length, char-count(trimmed)
+  save prefix-length, rune-count(prefix)
+  save trimmed-length, rune-count(trimmed)
   fork test, is-equal(trimmed-length, prefix-length)
     hold
       back true
-  back is-word-boundary-character(char-at(trimmed, prefix-length))
+  back is-word-boundary-character(rune-at(trimmed, prefix-length))
 
 # Extract the leading identifier word before whitespace, `,`, or `(`.
 task leading-action-word
@@ -2351,13 +2768,13 @@ task leading-action-word
   mark private
 
   save cleaned, trim(raw)
-  save total, char-count(cleaned)
+  save total, rune-count(cleaned)
   save cursor, 0
 
   walk test
     hook test, is-below(cursor, total)
     hook hold
-      save character, char-at(cleaned, cursor)
+      save character, rune-at(cleaned, cursor)
       fork test, is-word-boundary-character(character)
         hold
           halt
