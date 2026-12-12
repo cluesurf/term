@@ -80,7 +80,7 @@ Read only the spec needed for the task at hand:
 | [testing.md](./testing.md)           | `test` blocks, `want hold`/`miss`/`snapshot`, property laws, controls, `term fuzz`, `term benchmark`                      |
 | [style-guide.md](./style-guide.md)   | Idiomatic Term style: declarative DSLs, project layout, whitespace grouping, focused tests, clear human naming            |
 | [practices/security.md](./practices/security.md) | Security engineering rules, reference Rust/TS oracles, and mandatory differential permutation matrices |
-| [cli.md](./cli.md)                   | Term 3.5.0 commands, hidden aliases, global flags, exit codes, manifests, `term teach`                                    |
+| [cli.md](./cli.md)                   | Term 3.6.0 commands, hidden aliases, global flags, exit codes, manifests, `term teach`                                    |
 
 Complete runnable reference apps in this repository ([case/](../case/readme.md)):
 - [case/note](../case/note) (like TodoMVC / Todoist plus a full REST API, declarative views and `style` DSL, proofs, multi-target)

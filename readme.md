@@ -70,7 +70,7 @@ Manage multiple versions side by side per project:
 
 ```sh
 term --version          # print the active release version
-term use 3.5.0          # pin the project's toolchain (or --local / -g)
+term use 3.6.0          # pin the project's toolchain (or --local / -g)
 term upgrade            # upgrade to the newest verified release (or --check)
 term show versions      # list installed releases and active pins
 ```
