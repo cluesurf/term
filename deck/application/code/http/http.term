@@ -745,25 +745,31 @@ form route-lookup
     link allowed, like list, like text
   case not-found
 
-# Record every HTTP method registered at `node` into `allowed` without duplicates.
+# Mutable shared collector of allowed HTTP methods during one trie traversal.
+form allowed-collector
+  mark shared
+  link methods, like list, like text
+
+# Record every HTTP method registered at `node` into `collector` without duplicates.
 task record-allowed-methods
   mark private
   take node, like node
-  take allowed, like list, like text
+  take collector, like allowed-collector
   like void
 
   walk keys(node.handlers)
     take site, name registered
     fork test
-      hook test, not(list-contains(allowed, registered))
+      hook test, not(list-contains(collector.methods, registered))
       hold
         call push
-          bind list, allowed
+          bind list, collector.methods
           bind item, registered
 
 # Format a sorted, deduplicated `Allow` header value (including `HEAD` whenever
 # `GET` is allowed).
 task format-allow-header
+  mark roam
   take allowed, like list, like text
   like text
 
@@ -796,7 +802,7 @@ task lookup-node-exact
   take method, like text
   take segments, like list, like text
   take index, like number
-  take allowed, like list, like text
+  take collector, like allowed-collector
   like maybe, like handler-data
 
   fork test
@@ -809,7 +815,7 @@ task lookup-node-exact
           link found
           back make some, bind value, found
         case none
-          record-allowed-methods(node, allowed)
+          record-allowed-methods(node, collector)
           back make none
     miss
       save segment, get(segments, index)
@@ -820,7 +826,7 @@ task lookup-node-exact
       sift static-child
         case some
           link child
-          save via, lookup-node-exact(child, method, segments, read(next), allowed)
+          save via, lookup-node-exact(child, method, segments, read(next), collector)
 
           sift via
             case some
@@ -834,7 +840,7 @@ task lookup-node-exact
       fork test
         hook test, is-above(length(node.param), 0)
         hold
-          save via, lookup-node-exact(get(node.param, 0), method, segments, read(next), allowed)
+          save via, lookup-node-exact(get(node.param, 0), method, segments, read(next), collector)
 
           sift via
             case some
@@ -855,7 +861,7 @@ task lookup-node-exact
               link matched-handler
               back make some, bind value, matched-handler
             case none
-              record-allowed-methods(wild-node, allowed)
+              record-allowed-methods(wild-node, collector)
 
       back make none
 
@@ -870,9 +876,10 @@ task lookup-node
   take index, like number
   like route-lookup
 
-  save allowed, like list, like text
-    make list
-  save direct, lookup-node-exact(node, method, segments, index, allowed)
+  save collector
+    make allowed-collector
+      bind methods, make list
+  save direct, lookup-node-exact(node, method, segments, index, collector)
 
   sift direct
     case some
@@ -880,10 +887,11 @@ task lookup-node
       back make matched, bind handler, found
     case none
       fork test
-        hook test, and(is-equal(method, 'HEAD'), list-contains(allowed, 'GET'))
+        hook test, and(is-equal(method, 'HEAD'), list-contains(collector.methods, 'GET'))
         hold
-          save scratch, like list, like text
-            make list
+          save scratch
+            make allowed-collector
+              bind methods, make list
           save get-fallback, lookup-node-exact(node, 'GET', segments, index, scratch)
 
           sift get-fallback
@@ -893,9 +901,9 @@ task lookup-node
             case none
               code 0
       fork test
-        hook test, is-above(length(allowed), 0)
+        hook test, is-above(length(collector.methods), 0)
         hold
-          back make method-not-allowed, bind allowed, allowed
+          back make method-not-allowed, bind allowed, collector.methods
 
       back make not-found
 
@@ -924,8 +932,9 @@ task find-node
   take index, like number
   like maybe, like handler-data
 
-  save scratch, like list, like text
-    make list
+  save scratch
+    make allowed-collector
+      bind methods, make list
   back lookup-node-exact(node, method, segments, index, scratch)
 
 # fill the params hash from the matched handler's specs: a normal slot binds one
@@ -1169,6 +1178,7 @@ task set-header
       bind headers, next-headers
       bind extra-headers, next-extra
       bind stream, res.stream
+      bind upstream, res.upstream
 
 # return a new response with an additional header pair appended to `extra-headers`,
 # preserving repeated header names
@@ -1196,6 +1206,7 @@ task append-header
       bind headers, next-headers
       bind extra-headers, next-extra
       bind stream, res.stream
+      bind upstream, res.upstream
 
 # look up a request header case-insensitively, returning `some(value)` or `none`
 task get-header
@@ -1248,7 +1259,8 @@ task all-response-headers
 
   back out
 
-# Write one UTF-8 chunk to a live `stream-writer` if it is still open.
+# Write one UTF-8 chunk to a live `stream-writer` if it is still open (synchronous
+# compatibility writer subject to the transport's hard cap).
 task stream-write
   take writer, like stream-writer
   take chunk, like text
@@ -1258,6 +1270,23 @@ task stream-write
     hook test, not(writer.closed)
     hold
       writer.write(chunk)
+
+# Write one UTF-8 chunk with awaited transport backpressure (`drain` on Node,
+# `pull`/`cancel` on Cloudflare Web Streams, bounded channel + byte permits on
+# Rust). Returns `true` when accepted, or `false` if the stream closed or hit
+# its cap.
+task stream-write-async
+  mark async
+  take writer, like stream-writer
+  take chunk, like text
+  like boolean
+
+  fork test
+    hook test, writer.closed
+    hold
+      back false
+
+  back writer.write-async(chunk, wait true)
 
 # Flush buffered chunks on a live `stream-writer` if it is still open.
 task stream-flush
@@ -1287,6 +1316,40 @@ task stream-on-close
   like void
 
   writer.on-close(handler)
+
+# Build a typed upstream proxy HTTP `response` replacing the legacy `status == 1`
+# sentinel. Transports preserve upstream status and safe end-to-end headers,
+# stream bytes, and map timeouts/outages to 504/502.
+task make-upstream-response
+  take url, like text
+  take method, like text
+    fall text 'GET'
+  take timeout-milliseconds, like number
+    fall 30000
+  like response
+
+  back
+    make response
+      bind status, 200
+      bind body, ''
+      bind upstream
+        make some
+          bind value
+            make upstream-fetch
+              bind url, url
+              bind method, method
+              bind timeout-milliseconds, timeout-milliseconds
+
+# Return whether `res` carries a typed upstream proxy target.
+task is-upstream-response
+  take res, like response
+  like boolean
+
+  fork case, res.upstream
+    case some
+      back true
+    case none
+      back false
 
 # Build a streaming HTTP `response` whose body is produced incrementally by
 # `on-stream`.
@@ -1338,29 +1401,38 @@ task notify-buffer-close
     take site, name handler
     handler()
 
-# Create an in-memory `buffer-stream` capturing written chunks, flushes, and
-# disconnect notifications for deterministic tests and offline drivers.
-task make-buffer-stream
+# Create an in-memory `buffer-stream` with an optional hard byte cap (`maximum-bytes > 0`)
+# for testing backpressure overflow, chunk capture, flushes, and disconnect cleanup.
+task make-bounded-buffer-stream
+  take maximum-bytes, like number
   like buffer-stream
 
   save noop-write
-    task noop-w
+    task noop-write-chunk
       take chunk, like text
       like void
 
       read chunk
+  save noop-write-async
+    task noop-write-chunk-async
+      mark async
+      take chunk, like text
+      like boolean
+
+      read chunk
+      back false
   save noop-flush
-    task noop-f
+    task noop-flush-stream
       like void
 
       save skip, 0
   save noop-close
-    task noop-c
+    task noop-close-stream
       like void
 
       save skip, 0
   save noop-on-close
-    task noop-oc
+    task noop-register-close
       take handler, like task, like void
       like void
 
@@ -1368,6 +1440,7 @@ task make-buffer-stream
   save placeholder
     make stream-writer
       bind write, noop-write
+      bind write-async, noop-write-async
       bind flush, noop-flush
       bind close, noop-close
       bind on-close, noop-on-close
@@ -1377,8 +1450,38 @@ task make-buffer-stream
       bind chunks, make list
       bind flush-count, 0
       bind closed, false
+      bind maximum-bytes, maximum-bytes
+      bind buffered-bytes, 0
+      bind overflowed, false
       bind close-handlers, make list
       bind writer, placeholder
+  save append-chunk
+    task record-chunk-checked
+      take chunk, like text
+      like boolean
+
+      fork test
+        hook test, state.closed
+        hold
+          back false
+
+      save chunk-size, bytes-length(from-text(chunk))
+      save next-total, add(state.buffered-bytes, chunk-size)
+
+      fork test
+        hook test, and(is-above(state.maximum-bytes, 0), is-above(next-total, state.maximum-bytes))
+        hold
+          save state.overflowed, true
+          save state.closed, true
+          save state.writer.closed, true
+          notify-buffer-close(state)
+          back false
+
+      save state.buffered-bytes, next-total
+      call push
+        bind list, state.chunks
+        bind item, chunk
+      back true
   save state.writer
     make stream-writer
       bind write
@@ -1386,12 +1489,15 @@ task make-buffer-stream
           take chunk, like text
           like void
 
-          fork test
-            hook test, not(state.closed)
-            hold
-              call push
-                bind list, state.chunks
-                bind item, chunk
+          save accepted, append-chunk(chunk)
+          read accepted
+      bind write-async
+        task record-chunk-async
+          mark async
+          take chunk, like text
+          like boolean
+
+          back append-chunk(chunk)
       bind flush
         task record-flush
           like void
@@ -1426,6 +1532,13 @@ task make-buffer-stream
       bind closed, false
 
   back state
+
+# Create an in-memory `buffer-stream` capturing written chunks, flushes, and
+# disconnect notifications for deterministic tests and offline drivers.
+task make-buffer-stream
+  like buffer-stream
+
+  back make-bounded-buffer-stream(0)
 
 # Simulate a client disconnect on an in-memory `buffer-stream`, marking it closed
 # and invoking every registered `on-close` callback once.

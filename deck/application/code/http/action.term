@@ -31,19 +31,12 @@ load @term/base/text
   find split
   find index-of
   find substring
-  find char-count
+  find rune-count
+  find ends-with
   find replace-all
   find to-lower-case
   find to-upper-case
   find contains
-
-load @term/base/text/unicode
-  find to-runes
-  find from-runes
-
-load @term/base/url/percent
-  find percent-decode
-  find utf-8-decode
 
 load @term/base/json
   find parse
@@ -72,7 +65,15 @@ load @term/base/network/http
 load ./http
   find request
   find response
+  find header-pair
   find get-header
+  find parse-urlencoded-pairs
+  find pairs-to-hash
+  find pair-values
+  find query-values
+  find query-one
+  find query-last
+  find request-body-text
 
 load ./cors
   find cors-options
@@ -116,22 +117,6 @@ form action-result
   link data, like dynamic
   link error, like text
   link fields, like list, like field-issue
-
-# Decode a single application/x-www-form-urlencoded component (`+` -> space,
-# then UTF-8 percent-decode).
-task decode-form-component
-  mark private
-  take source, like text
-  like text
-
-  save spaced
-    call replace-all
-      bind value, source
-      bind search, '+'
-      bind replacement, ' '
-  save bytes, percent-decode(to-runes(spaced))
-
-  back from-runes(utf-8-decode(bytes))
 
 # Safely extract text from a JSON value, returning `fallback` if not text.
 task json-text-or
@@ -353,52 +338,39 @@ task json-error
 
   back json-with-status(status, payload)
 
-# Parse an `application/x-www-form-urlencoded` string into a decoded text map.
+# Parse an `application/x-www-form-urlencoded` string into ordered decoded
+# `header-pair` entries, preserving repeated checkbox and multi-select values.
+task parse-form-pairs
+  take source, like text
+  like list, like header-pair
+
+  save cleaned, trim(source)
+  back parse-urlencoded-pairs(cleaned)
+
+# Decode a request's URL-encoded form body into ordered `header-pair` entries.
+task read-form-pairs
+  take incoming, like request
+  like list, like header-pair
+
+  back parse-form-pairs(request-body-text(incoming))
+
+# Return all decoded values for form field `name` in wire order.
+task form-values
+  take pairs, like list, like header-pair
+  take name, like text
+  like list, like text
+
+  back pair-values(pairs, read name)
+
+# Parse an `application/x-www-form-urlencoded` string into a compatibility
+# last-value-wins text map using the shared URL-encoded decoder.
 task parse-form-fields
   take source, like text
   like hash
     like text
     like text
 
-  save out
-    like hash
-      like text
-      like text
-    make hash
-  save cleaned, trim(source)
-
-  fork test
-    hook test, is-equal(cleaned, '')
-    hold
-      back out
-
-  walk split(cleaned, '&')
-    take site, name pair
-    fork test
-      hook test, is-equal(pair, '')
-      hold
-        turn next
-
-    save equals-at, index-of(pair, '=')
-
-    fork test
-      hook test, is-minimum(equals-at, 0)
-      hold
-        save raw-key
-          call substring
-            bind value, pair
-            bind start-index, 0
-            bind end-index, equals-at
-        save raw-value
-          call substring
-            bind value, pair
-            bind start-index, add(equals-at, 1)
-            bind end-index, char-count(pair)
-        set(out, decode-form-component(raw-key), decode-form-component(raw-value))
-      miss
-        set(out, decode-form-component(pair), '')
-
-  back out
+  back pairs-to-hash(parse-form-pairs(source))
 
 # Decode a request's URL-encoded form body into a `hash<text, text>`.
 task read-form-body
@@ -407,7 +379,7 @@ task read-form-body
     like text
     like text
 
-  back parse-form-fields(incoming.body)
+  back parse-form-fields(request-body-text(incoming))
 
 # Decode a request's JSON object body, returning `okay(object)` or
 # `error(response)` with a structured 400 JSON error.
@@ -423,7 +395,7 @@ task read-json-body
 
   fork
     mark unsafe
-    save parsed, parse(incoming.body)
+    save parsed, parse(request-body-text(incoming))
 
   halt take
     take problem
@@ -458,7 +430,16 @@ task read-param
       bind key, read name
       bind fallback, fallback
 
-# Read a named query parameter from `incoming/query`, or `fallback` when absent.
+# Read all decoded values for query parameter `name` in wire order.
+task read-query-values
+  take incoming, like request
+  take name, like text
+  like list, like text
+
+  back query-values(incoming, read name)
+
+# Read a named query parameter from `incoming` (last value when repeated), or
+# `fallback` when absent.
 task read-query
   take incoming, like request
   take name, like text
@@ -466,11 +447,12 @@ task read-query
     fall text ''
   like text
 
-  back
-    call get-or-default
-      bind self, incoming.query
-      bind key, read name
-      bind fallback, fallback
+  sift query-last(incoming, read name)
+    case some
+      link value
+      back value
+    case none
+      back fallback
 
 # Whether the client explicitly requested `application/json` via `Accept`.
 task accepts-json
@@ -511,7 +493,7 @@ task require-text
 
   save value, json-text-or(raw, '')
   save trimmed, trim(value)
-  save count, char-count(trimmed)
+  save count, rune-count(trimmed)
 
   fork test
     hook test, is-equal(count, 0)
@@ -735,9 +717,149 @@ task action-handler
 
       back answered
 
+# Whether a response `Content-Type` header is JSON (`application/json` or
+# `... +json`).
+task is-json-media-type
+  take content-type, like text
+  like boolean
+
+  save parts, split(to-lower-case(content-type), ';')
+  save media, trim(get(parts, 0))
+
+  back or(is-equal(media, 'application/json'), ends-with(media, '+json'))
+
+# Decode an HTTP action response fail-closed: explicit `204` succeeds with empty
+# object, all other 2xx responses MUST carry a JSON `Content-Type` and valid JSON
+# body (otherwise returning `ok: false` with a `protocol_mismatch` error so an
+# HTML 200 login page or malformed payload can never confirm a mutation).
+task decode-action-response
+  take status, like number
+  take content-type, like text
+  take raw-body, like text
+  like action-result
+
+  save empty-fields, like list, like field-issue
+    make list
+  save trimmed-body, trim(raw-body)
+  save json-media, is-json-media-type(content-type)
+
+  fork test
+    hook test, is-equal(status, 204)
+    hold
+      fork test
+        hook test, is-equal(trimmed-body, '')
+        hold
+          back
+            make action-result
+              bind ok, true
+              bind status, status
+              bind data, make-object()
+              bind error, ''
+              bind fields, empty-fields
+        miss
+          back
+            make action-result
+              bind ok, false
+              bind status, status
+              bind data, make-object()
+              bind error, 'protocol_mismatch: 204 response must not include a body'
+              bind fields, empty-fields
+
+  save succeeded, and(is-minimum(status, 200), is-below(status, 300))
+
+  fork test
+    hook test, succeeded
+    hold
+      fork test
+        hook test, not(json-media)
+        hold
+          back
+            make action-result
+              bind ok, false
+              bind status, status
+              bind data, make-object()
+              bind error, 'protocol_mismatch: expected application/json response'
+              bind fields, empty-fields
+      fork test
+        hook test, is-equal(trimmed-body, '')
+        hold
+          back
+            make action-result
+              bind ok, false
+              bind status, status
+              bind data, make-object()
+              bind error, 'protocol_mismatch: empty json response body'
+              bind fields, empty-fields
+
+      save parsed, make-object()
+      save parse-failed, false
+
+      fork
+        mark unsafe
+        save parsed, parse(trimmed-body)
+
+      halt take
+        take problem
+        read problem
+        save parse-failed, true
+
+      fork test
+        hook test, parse-failed
+        hold
+          back
+            make action-result
+              bind ok, false
+              bind status, status
+              bind data, make-object()
+              bind error, 'protocol_mismatch: invalid json response'
+              bind fields, empty-fields
+
+      back
+        make action-result
+          bind ok, true
+          bind status, status
+          bind data, parsed
+          bind error, ''
+          bind fields, empty-fields
+
+  save error-payload, make-object()
+
+  fork test
+    hook test, and(json-media, is-unequal(trimmed-body, ''))
+    hold
+      fork
+        mark unsafe
+        save error-payload, parse(trimmed-body)
+
+      halt take
+        take problem
+        read problem
+        save error-payload, make-object()
+
+  save error-message, 'request failed ({status})'
+
+  fork test
+    hook test, is-object(error-payload)
+    hold
+      save found-error, json-text-or(get-field(error-payload, 'error'), '')
+
+      fork test
+        hook test, is-unequal(found-error, '')
+        hold
+          save error-message, found-error
+
+  save issues, parse-response-issues(error-payload)
+  back
+    make action-result
+      bind ok, false
+      bind status, status
+      bind data, error-payload
+      bind error, error-message
+      bind fields, issues
+
 # Invoke a typed server action over HTTP from browser or server code, sending
 # JSON plus an optional `X-CSRF-Token` header and decoding structured responses
-# and validation errors cleanly.
+# and validation errors cleanly and fail-closed.
 task invoke-action
   mark async
   take method, like text
@@ -774,6 +896,7 @@ task invoke-action
     make list
   save status, 0
   save raw-body, ''
+  save response-content-type, ''
   save failed, false
   save transport-error, ''
 
@@ -788,6 +911,7 @@ task invoke-action
         wait true
     save status, reply.status
     save raw-body, reply.body
+    save response-content-type, get-or-default(reply.headers, 'content-type', '')
 
   halt take
     take problem
@@ -805,51 +929,4 @@ task invoke-action
           bind error, transport-error
           bind fields, empty-fields
 
-  save parsed, make-object()
-  save trimmed-body, trim(raw-body)
-
-  fork test
-    hook test, is-unequal(trimmed-body, '')
-    hold
-      fork
-        mark unsafe
-        save parsed, parse(trimmed-body)
-
-      halt take
-        take problem
-        read problem
-        save parsed, from-text(raw-body)
-
-  save succeeded, and(is-minimum(status, 200), is-below(status, 300))
-
-  fork test
-    hook test, succeeded
-    hold
-      back
-        make action-result
-          bind ok, true
-          bind status, status
-          bind data, parsed
-          bind error, ''
-          bind fields, empty-fields
-
-  save error-message, 'request failed ({status})'
-
-  fork test
-    hook test, is-object(parsed)
-    hold
-      save found-error, json-text-or(get-field(parsed, 'error'), '')
-
-      fork test
-        hook test, is-unequal(found-error, '')
-        hold
-          save error-message, found-error
-
-  save issues, parse-response-issues(parsed)
-  back
-    make action-result
-      bind ok, false
-      bind status, status
-      bind data, parsed
-      bind error, error-message
-      bind fields, issues
+  back decode-action-response(status, response-content-type, raw-body)

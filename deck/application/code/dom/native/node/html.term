@@ -67,6 +67,7 @@ form html-stash
   link proxy, like text
   link status, like maybe, like number
   link data, like text
+  link route, like text
   link stylesheets, like list, like text
   link next-suspense-id, like number
   link pending-boundaries, like list, like suspense-boundary
@@ -81,6 +82,7 @@ task make-stash
       bind proxy, ''
       bind status, make none
       bind data, ''
+      bind route, ''
       bind stylesheets, make list
       bind next-suspense-id, 0
       bind pending-boundaries, make list
@@ -317,7 +319,16 @@ task reset-meta
   save active.title, make none
   save active.meta, make list
   save active.data, ''
+  save active.route, ''
   save active.stylesheets, make list
+
+# Record the normalized route URL for the active SSR render scope so the shell
+# emits matching `data-term-route` markers on `#term-root` and `__term_data__`.
+task stash-route
+  take route-url, like text
+
+  save active, current-stash()
+  save active.route, route-url
 
 # Register a process-wide stylesheet (logical asset path like `style/theme.css`
 # or absolute URL like `/assets/app.css`) included on every rendered document.
@@ -984,6 +995,36 @@ task serialize-node
 
   back compact-node(element)
 
+# Serialize only the children of an offscreen root container so the SSR shell's
+# explicit `#term-root` holds the route's rendered children directly with no
+# redundant wrapper `<div>`.
+task serialize-children
+  take root, like view
+  like text
+
+  save parts, like list, like text
+    make list
+
+  walk root.handle.children
+    take site, name child
+    fork test
+      hook test, pretty
+      hold
+        call push
+          bind list, parts
+          bind item, pretty-node(child.handle, 0)
+      miss
+        call push
+          bind list, parts
+          bind item, compact-node(child.handle)
+
+  fork test
+    hook test, pretty
+    hold
+      back join(parts, '\n')
+
+  back join(parts, '')
+
 # ---- the document shell ----
 # the asset manifest maps a logical build path (`style/look.css`, `boot.js`) to its
 # content-hashed name for prod
@@ -1054,7 +1095,7 @@ task import-map-markup
   fork test
     hook test, has-imports(parsed)
     hold
-      back '\<script type="importmap">{json-text(parsed)}\</script>'
+      back '\<script type="importmap">{escape-script-json(json-text(parsed))}\</script>'
 
   back ''
 
@@ -1126,11 +1167,25 @@ task meta-tag
     hold
       save attribute, 'property'
 
-  back '\<meta {attribute}="{escape-attribute(name)}" content="{escape-attribute(content)}">'
+  back '\<meta {attribute}="{escape-attribute(name)}" content="{escape-attribute(content)}" data-term-head="1">'
 
-# Emit the opening document shell through `<body data-term-ssr="1">`, draining
-# title, meta tags, configured + per-request stylesheets, import map, initial
-# hydration JSON, module script, and dev HMR hook. Used as Chunk 1 of streaming SSR.
+# Resolve a stable build identifier for SSR hydration validation (`build/__id`
+# in dev, else the fingerprinted `boot.js` asset name from the manifest).
+task build-identity
+  like text
+
+  save version, build-version()
+
+  fork test
+    hook test, is-unequal(version, '')
+    hold
+      back version
+
+  back asset-name(asset-map(), 'boot.js')
+
+# Emit the opening document shell through `<body data-term-ssr="1"><div id="term-root" ...>`,
+# draining title, meta tags, configured + per-request stylesheets, import map,
+# initial hydration JSON, module script, and dev HMR hook. Used as Chunk 1 of streaming SSR.
 task document-shell-head
   take fallback-title, like text
     fall ''
@@ -1140,6 +1195,7 @@ task document-shell-head
 
   save style-tags, active-stylesheet-tags()
   save script-src, asset-url('boot.js')
+  save escaped-script-src, escape-attribute(script-src)
   save import-map, import-map-script()
   save active, current-stash()
   save title, fallback-title
@@ -1166,6 +1222,10 @@ task document-shell-head
           bind item, meta-tag(entry.name, entry.value)
 
   save initial-data, active.data
+  save route-id, active.route
+  save build-id, build-identity()
+  save escaped-route, escape-attribute(route-id)
+  save escaped-build, escape-attribute(build-id)
   reset-meta()
 
   save icon-tag, ''
@@ -1189,11 +1249,11 @@ task document-shell-head
     hold
       save escaped-data, escape-script-json(initial-data)
       save data-tag
-        '\<script id="__term_data__" type="application/json">{escaped-data}\</script>'
+        '\<script id="__term_data__" type="application/json" data-term-route="{escaped-route}" data-term-build="{escaped-build}">{escaped-data}\</script>'
   fork test
     hook test, not(pretty)
     hold
-      back '\<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">{icon-tag}{title-tag}{join(tags, '')}{join(style-tags, '')}{import-map}{data-tag}\<script type="module" src="{script-src}"></script>{dev-reload-script()}\</head><body data-term-ssr="1">'
+      back '\<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">{icon-tag}{title-tag}{join(tags, '')}{join(style-tags, '')}{import-map}{data-tag}\<script type="module" src="{escaped-script-src}"></script>{dev-reload-script()}\</head><body data-term-ssr="1"><div id="term-root" data-term-ssr="1" data-term-route="{escaped-route}" data-term-build="{escaped-build}">'
 
   save lines, make list
 
@@ -1258,7 +1318,7 @@ task document-shell-head
 
   call push
     bind list, lines
-    bind item, '    <script type="module" src="{script-src}"></script>'
+    bind item, '    <script type="module" src="{escaped-script-src}"></script>'
 
   fork test
     hook test, development
@@ -1275,18 +1335,23 @@ task document-shell-head
     bind list, lines
     bind item, '  <body data-term-ssr="1">'
 
+  call push
+    bind list, lines
+    bind item
+      '    <div id="term-root" data-term-ssr="1" data-term-route="{escaped-route}" data-term-build="{escaped-build}">'
+
   back '{join(lines, '\n')}\n'
 
-# Emit the closing document tail (`</body></html>`).
+# Emit the closing document tail (`</div></body></html>`).
 task document-shell-tail
   like text
 
   fork test
     hook test, not(pretty)
     hold
-      back '</body></html>'
+      back '</div></body></html>'
 
-  back '\n  </body>\n</html>'
+  back '\n    </div>\n  </body>\n</html>'
 
 # the whole response: configured/per-request stylesheets linked as external files,
 # the client bundle as a module script (both served by the host's static `/base/`
@@ -1308,7 +1373,7 @@ task document-shell
     hold
       back '{head}{body}{tail}'
 
-  # the body indented two more levels, so it nests under <body>
+  # the body indented three levels, so it nests under <body><div id="term-root">
   save body-lines, make list
   save body-parts, split(body, '\n')
 
@@ -1316,6 +1381,6 @@ task document-shell
     take site, name line
     call push
       bind list, body-lines
-      bind item, '    {line}'
+      bind item, '      {line}'
 
   back '{head}{join(body-lines, '\n')}{tail}'
