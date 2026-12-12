@@ -1011,17 +1011,35 @@ task open-scope
 
   back own
 
+# enter an existing ownership scope so synchronous effects and cleanups created
+# until `close-scope` register into it (used for pending navigation scopes that
+# commit only after async prerequisites settle)
+task enter-scope
+  take scope, like owner
+
+  call push
+    bind list, owners
+    bind item, scope
+
 # close the innermost open scope (stop registering new effects to it)
 task close-scope
-  call pop, bind list, owners
+  fork test
+    hook test, is-equal(is-empty(owners), false)
+    hold
+      call pop, bind list, owners
 
-# dispose a scope: stop every effect in it and unlink all of its signal and
-# computed subscriptions immediately in O(deps) (zero lingering observer leaks),
-# then run every cleanup it registered (releasing listeners, observers, timers).
+# dispose a scope idempotently: stop every effect in it and unlink all of its
+# signal and computed subscriptions immediately in O(deps) (zero lingering
+# observer leaks), then run every cleanup it registered once.
 task dispose-scope
   take scope, like owner
 
-  walk scope.effects
+  save active-effects, scope.effects
+  save active-cleanups, scope.cleanups
+  save scope.effects, make list
+  save scope.cleanups, make list
+
+  walk active-effects
     take site, name member
     save member.live, false
     call unlink-all-deps, bind eff, member
@@ -1029,7 +1047,7 @@ task dispose-scope
     flags.direct-dirty.delete(member.id)
 
   # a cleanup that raises is reported, and the cleanups after it still run
-  walk scope.cleanups
+  walk active-cleanups
     take site, name run
     fork
       mark unsafe
@@ -1087,11 +1105,22 @@ task make-memo
 # createRoot). Everything reactive built inside `body` registers to the scope and
 # tears down together on dispose.
 task make-root
-  take body, like task
+  take body, like task, halt exception
   like owner
 
   save own, open-scope()
-  body()
+
+  fork
+    mark unsafe
+    body()
+
+  halt take
+    take problem
+    close-scope()
+    dispose-scope(own)
+    report-raise('make-root', problem)
+    back own
+
   close-scope()
 
   back own
@@ -1395,6 +1424,19 @@ task make-resource
       bind token, 0
       bind pending, make none
   call reload-resource, bind self, res
+
+  on-cleanup
+    task cancel-resource
+      save res.token, add(res.token, 1)
+      save current-pending, res.pending
+      save res.pending, make none
+
+      sift current-pending
+        case some
+          link pending-job
+          pending-job.cancel()
+        case none
+          read res.token
 
   back res
 

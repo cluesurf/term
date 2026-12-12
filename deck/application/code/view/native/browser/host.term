@@ -1,39 +1,42 @@
-# Browser host: mount the matched page on the document body, and draw it again
-# wherever the app moves. The client side
-# of the env-abstracted `host`. `port` is ignored in the browser.
-#
-# WHERE THE APP IS comes from the navigation contract (../../navigation,
-# native-navigation-0001), never from the address
-# bar directly: the contract holds the history, a `navigate` from the app moves it,
-# and the browser's own back, forward
-# and intercepted link clicks reach it through `listen-pop` and `follow-address`.
-# One effect reads the current path and
-# draws the route, so all three move the page the same way.
+# Browser host: mount the matched page inside the explicit `#term-root` boundary
+# and draw it again wherever the app moves. Keeps the committed owner alive until
+# pending navigation succeeds, stages `<head>` and body commits atomically,
+# validates SSR route/build identity before hydration or `__term_data__`
+# consumption, and runs synchronous cursor adoption after async prerequisites.
 load @term/application/dom/dom
   find view
   find page-body
   find create-element
-  find clear
 
 load @term/application/dom/page
+  find page-path
   find listen-pop
 
 load @term/application/view/reactive
+  find owner
   find make-effect
   find untrack
 
 load @term/application/view/render
+  find branch-slot
   find make-branch-slot
-  find rebuild
-  find begin-hydration
-  find end-hydration
+  find make-pending-owner
+  find commit-branch-owner
+  find discard-owner
+  find run-in-owner-hydrated
   find hydrate-root
   find mount-view
 
 load @term/application/view/navigation
   find start-navigation
   find current-path
-  find follow-address
+  find current-route-target
+  find route-signal
+  find route-target-signal
+  find url-fragment-of
+  find set-browser-driven
+  find follow-address-entry
+  find restore-committed-url
 
 load @term/application/view/route-answer
   find make-page-request
@@ -46,66 +49,366 @@ load @term/application/http/http
 load @term/base/maybe
   find maybe
 
-# read the SSR-embedded <script id="__term_data__" type="application/json"> payload
-# once (empty string when absent)
-bind host-read-initial-data, like text
+# Ensure the explicit `#term-root` container exists under `body` without wiping
+# sibling external scripts or widgets outside `#term-root`.
+bind host-ensure-term-root, take body, like dynamic
+  like dynamic
   case browser
-    text '(typeof document !== "undefined" ? (document.getElementById("__term_data__")?.textContent ?? "") : "")'
+    role typescript
+      (() => {
+        if (typeof document === 'undefined') {
+          return {body}
+        }
+        const existing = document.getElementById('term-root')
+        if (existing) {
+          return existing
+        }
+        const container = document.createElement('div')
+        container.id = 'term-root'
+        const parent = {body} || document.body
+        if (parent && typeof parent.appendChild === 'function') {
+          parent.appendChild(container)
+        }
+        return container
+      })()
 
-# check whether `target` already holds SSR children that should be hydrated in
-# place (either marked `data-term-ssr` or containing non-script/style element
-# children on initial boot)
-bind host-has-ssr-children, take target, like dynamic
+# Check whether `#term-root` carries an explicit SSR boundary marker and child
+# nodes eligible for synchronous in-place hydration.
+bind host-has-ssr-children, take root, like dynamic
   like boolean
   case browser
-    text '((t: any): boolean => \{ if (!t) return false; if (typeof t.hasAttribute === "function" && t.hasAttribute("data-term-ssr")) return Boolean(t.firstChild); const kids = t.childNodes; if (!kids) return false; for (let i = 0; i < kids.length; i++) \{ const c = kids[i]; if (c.nodeType === 1) \{ const tag = (c.nodeName || "").toLowerCase(); if (tag !== "script" && tag !== "style" && tag !== "link" && tag !== "noscript") return true \} \} return false \})($target)'
+    role typescript
+      (() => {
+        const element = {root}
+        if (!element || typeof element.getAttribute !== 'function') {
+          return false
+        }
+        if (element.getAttribute('data-term-ssr') !== '1') {
+          return false
+        }
+        return Boolean(element.firstChild)
+      })()
 
-# resolve the DOM container to hydrate against: SSR hosts (`node/host.term`,
-# `cloudflare/host.term`) serialize a route's children inside one wrapper `<div>`
-# under `<body data-term-ssr="1">`, so when `body` holds that single plain
-# wrapper `<div>`, hydrate directly against it in place; otherwise hydrate `body`
-# directly.
-bind host-ssr-hydrate-target, take body, like dynamic
-  like dynamic
+# Validate SSR route and build identity on `#term-root` and `__term_data__`
+# before hydrating in place or consuming embedded SSR data.
+bind host-ssr-matches-route, take root, like dynamic
+  take expected-route, like text
+  like boolean
   case browser
-    text '((b: any) => \{ if (!b || !b.childNodes) return b; let sole: any = null; for (let i = 0; i < b.childNodes.length; i++) \{ const c = b.childNodes[i]; if (c.nodeType === 1) \{ const tag = (c.nodeName || "").toLowerCase(); if (tag === "script" || tag === "style" || tag === "link" || tag === "noscript") continue; if (sole !== null) return b; sole = c \} else if (c.nodeType === 3 && (c.textContent || "").trim() !== "") \{ return b \} \} if (sole && (sole.nodeName || "").toLowerCase() === "div" && (!sole.attributes || sole.attributes.length === 0)) return sole; return b \})($body)'
+    role typescript
+      (() => {
+        const element = {root}
+        if (!element || typeof element.getAttribute !== 'function') {
+          return false
+        }
+        const expected = String({expected-route} ?? '')
+        const rootRoute = element.getAttribute('data-term-route') || ''
+        if (rootRoute !== '' && expected !== '' && rootRoute !== expected) {
+          return false
+        }
+        const rootBuild = element.getAttribute('data-term-build') || ''
+        if (typeof document !== 'undefined') {
+          const dataEl = document.getElementById('__term_data__')
+          if (dataEl && typeof dataEl.getAttribute === 'function') {
+            const dataBuild = dataEl.getAttribute('data-term-build') || ''
+            if (rootBuild !== '' && dataBuild !== '' && rootBuild !== dataBuild) {
+              return false
+            }
+          }
+          const globalBuild = (globalThis as Record<string, any>).__TERM_BUILD__
+          if (typeof globalBuild === 'string' && globalBuild !== '' && rootBuild !== '' && globalBuild !== rootBuild) {
+            return false
+          }
+        }
+        return true
+      })()
+
+# Read `<script id="__term_data__" type="application/json">` ONLY when its
+# `data-term-route` and `data-term-build` attributes match the requested route
+# and `#term-root` build identity.
+bind host-read-initial-data-for, take expected-route, like text
+  like text
+  case browser
+    role typescript
+      (() => {
+        if (typeof document === 'undefined') {
+          return ''
+        }
+        const dataEl = document.getElementById('__term_data__')
+        if (!dataEl) {
+          return ''
+        }
+        const expected = String({expected-route} ?? '')
+        const dataRoute = typeof dataEl.getAttribute === 'function'
+          ? (dataEl.getAttribute('data-term-route') || '')
+          : ''
+        if (dataRoute !== '' && expected !== '' && dataRoute !== expected) {
+          return ''
+        }
+        const dataBuild = typeof dataEl.getAttribute === 'function'
+          ? (dataEl.getAttribute('data-term-build') || '')
+          : ''
+        const rootEl = document.getElementById('term-root')
+        const rootBuild = rootEl && typeof rootEl.getAttribute === 'function'
+          ? (rootEl.getAttribute('data-term-build') || '')
+          : ''
+        if (rootBuild !== '' && dataBuild !== '' && rootBuild !== dataBuild) {
+          return ''
+        }
+        const globalBuild = (globalThis as Record<string, any>).__TERM_BUILD__
+        if (typeof globalBuild === 'string' && globalBuild !== '' && dataBuild !== '' && globalBuild !== dataBuild) {
+          return ''
+        }
+        return dataEl.textContent ?? ''
+      })()
 
 bind host-clear-ssr-marker, take target, like dynamic
-  like dynamic
+  like boolean
   case browser
-    text '((t: any) => \{ if (t && typeof t.removeAttribute === "function") t.removeAttribute("data-term-ssr") \})($target)'
+    role typescript
+      (() => {
+        const element = {target}
+        if (element && typeof element.removeAttribute === 'function') {
+          element.removeAttribute('data-term-ssr')
+        }
+        if (typeof document !== 'undefined' && document.body && typeof document.body.removeAttribute === 'function') {
+          document.body.removeAttribute('data-term-ssr')
+        }
+        return true
+      })()
 
-# atomically commit an offscreen CSR `stage` into `target` for client-side route
-# transitions or pure-CSR initial mounts (never used during in-place SSR hydration)
+# Atomically commit an offscreen CSR `stage` into `#term-root` ONLY (never
+# wiping `document.body` or sibling external widgets).
 bind host-commit-stage, take target, like dynamic
   take stage, like dynamic
+  like boolean
+  case browser
+    role typescript
+      (() => {
+        const root = {target}
+        const staged = {stage}
+        if (!root || !staged) {
+          return false
+        }
+        const kids = Array.from(staged.childNodes)
+        if (typeof root.replaceChildren === 'function') {
+          root.replaceChildren(...kids)
+        } else {
+          root.textContent = ''
+          for (const child of kids) {
+            root.appendChild(child)
+          }
+        }
+        if (typeof root.removeAttribute === 'function') {
+          root.removeAttribute('data-term-ssr')
+        }
+        if (typeof document !== 'undefined' && document.body && typeof document.body.removeAttribute === 'function') {
+          document.body.removeAttribute('data-term-ssr')
+        }
+        return true
+      })()
+
+bind host-history-entry-id, like number
+  case browser
+    role typescript
+      (() => {
+        if (typeof window === 'undefined' || !window.history) {
+          return 0
+        }
+        const state = window.history.state
+        if (state && typeof state === 'object' && typeof state.__termNavId === 'number') {
+          return state.__termNavId
+        }
+        return 0
+      })()
+
+bind host-scroll-fragment, take fragment, like text
+  like boolean
+  case browser
+    role typescript
+      (() => {
+        const raw = String({fragment} ?? '')
+        if (!raw || typeof document === 'undefined') {
+          return false
+        }
+        let targetId = raw
+        try {
+          targetId = decodeURIComponent(raw)
+        } catch {
+          targetId = raw
+        }
+        const element = document.getElementById(targetId)
+        if (element && typeof element.scrollIntoView === 'function') {
+          element.scrollIntoView()
+          return true
+        }
+        return false
+      })()
+
+# Head transaction helpers: stage `<title>` and framework-owned `<meta>` tags
+# during pending navigation and reconcile ONLY `data-term-head="1"` tags on commit.
+bind host-create-head-stage, like dynamic
+  case browser
+    role typescript
+      ({ title: null as string | null, meta: [] as Array<{ attribute: string; name: string; content: string }> })
+
+bind host-set-active-head-stage, take stage, like dynamic
+  like boolean
+  case browser
+    role typescript
+      (() => {
+        const rootGlobal = globalThis as Record<string, any>
+        rootGlobal.__term_head_stage = {stage}
+        return true
+      })()
+
+bind host-clear-active-head-stage, like boolean
+  case browser
+    role typescript
+      (() => {
+        const rootGlobal = globalThis as Record<string, any>
+        rootGlobal.__term_head_stage = null
+        return true
+      })()
+
+bind host-commit-head-stage, take stage, like dynamic
+  like boolean
+  case browser
+    role typescript
+      (() => {
+        if (typeof document === 'undefined' || !document.head) {
+          return false
+        }
+        const staged = {stage}
+        if (!staged || typeof staged !== 'object') {
+          return false
+        }
+        if (typeof staged.title === 'string') {
+          document.title = staged.title
+        }
+        const desired: Array<{ attribute: string; name: string; content: string }> =
+          Array.isArray(staged.meta) ? staged.meta : []
+        const byKey = new Map<string, { attribute: string; name: string; content: string }>()
+        for (const entry of desired) {
+          byKey.set(entry.attribute + '\0' + entry.name, entry)
+        }
+        const existingOwned: Element[] = []
+        const allMetas = document.head.getElementsByTagName('meta')
+        for (let index = 0; index < allMetas.length; index++) {
+          const item = allMetas[index]
+          if (item && item.getAttribute('data-term-head') === '1') {
+            existingOwned.push(item)
+          }
+        }
+        const kept = new Map<string, Element>()
+        for (const item of existingOwned) {
+          const propName = item.getAttribute('property')
+          const attrName = propName !== null ? 'property' : 'name'
+          const keyName = propName !== null ? propName : (item.getAttribute('name') || '')
+          const key = attrName + '\0' + keyName
+          if (!byKey.has(key)) {
+            if (item.parentNode) {
+              item.parentNode.removeChild(item)
+            }
+          } else {
+            kept.set(key, item)
+          }
+        }
+        for (const [key, entry] of byKey.entries()) {
+          let item = kept.get(key) || null
+          if (!item) {
+            item = document.createElement('meta')
+            item.setAttribute(entry.attribute, entry.name)
+            item.setAttribute('data-term-head', '1')
+            document.head.appendChild(item)
+          }
+          item.setAttribute('content', entry.content)
+        }
+        return true
+      })()
+
+# WeakMap attaching pending route mount context to its render target handle.
+bind host-attach-mount, take target, like dynamic
+  take record, like dynamic
+  like boolean
+  case browser
+    role typescript
+      (() => {
+        const rootGlobal = globalThis as Record<string, any>
+        let map = rootGlobal.__term_route_mounts as WeakMap<object, any> | undefined
+        if (!map) {
+          map = new WeakMap()
+          rootGlobal.__term_route_mounts = map
+        }
+        const key = {target}
+        if (key && typeof key === 'object') {
+          map.set(key, {record})
+          return true
+        }
+        return false
+      })()
+
+bind host-get-mount, take target, like dynamic
   like dynamic
   case browser
-    text '((target: any, stage: any) => \{ const kids = Array.from(stage.childNodes); if (typeof target.replaceChildren === "function") \{ target.replaceChildren(...kids) \} else \{ target.textContent = ""; for (const child of kids) target.appendChild(child) \} if (typeof target.removeAttribute === "function") \{ target.removeAttribute("data-term-ssr") \} \})($target, $stage)'
+    role typescript
+      (() => {
+        const rootGlobal = globalThis as Record<string, any>
+        const map = rootGlobal.__term_route_mounts as WeakMap<object, any> | undefined
+        const key = {target}
+        if (map && key && typeof key === 'object') {
+          return map.get(key) ?? null
+        }
+        return null
+      })()
+
+bind host-clear-mount, take target, like dynamic
+  like boolean
+  case browser
+    role typescript
+      (() => {
+        const rootGlobal = globalThis as Record<string, any>
+        const map = rootGlobal.__term_route_mounts as WeakMap<object, any> | undefined
+        const key = {target}
+        if (map && key && typeof key === 'object') {
+          map.delete(key)
+          return true
+        }
+        return false
+      })()
+
+bind host-is-present, take value, like dynamic
+  like boolean
+  case browser
+    role typescript
+      Boolean({value})
 
 form initial-data-cache
   mark shared
   link loaded, like boolean
+  link route, like text
   link payload, like maybe, like text
 
 host data-cache
   make initial-data-cache
     bind loaded, false
+    bind route, ''
     bind payload, make none
 
-# read the serialized SSR initial data from `<script id="__term_data__"
-# type="application/json">` once, cached in memory
-# so repeated calls are O(1) without touching the DOM again
-task read-initial-data
+# Read serialized SSR initial data for `expected-route`, verifying matching
+# `data-term-route` and `data-term-build` attributes before returning it.
+task read-initial-data-for
+  take expected-route, like text
   like maybe, like text
 
   fork test
-    hook test, data-cache.loaded
+    hook test, and(data-cache.loaded, is-equal(data-cache.route, expected-route))
     hold
       back data-cache.payload
 
+  save raw, host-read-initial-data-for(expected-route)
   save data-cache.loaded, true
-  save raw, host-read-initial-data()
+  save data-cache.route, expected-route
 
   fork test
     hook test, is-unequal(raw, '')
@@ -118,17 +421,76 @@ task read-initial-data
       save data-cache.payload, none-value
       back none-value
 
-# latest-navigation-wins generation counter so an earlier async route never
-# overwrites a newer navigation
+# Compatibility wrapper reading initial data for the current route target.
+task read-initial-data
+  like maybe, like text
+
+  back read-initial-data-for(current-route-target())
+
+# Latest-navigation-wins ticket and committed navigation state.
 form render-ticket
   mark shared
   link current, like number
+  link has-committed, like boolean
+  link committed-url, like text
 
-# draw one place: on initial SSR boot (`hydrate` true), adopt existing DOM nodes
-# in place via the render cursor without calling `replaceChildren` (preserving
-# live input values, focus, scroll position, and media playback). On empty CSR
-# mounts or subsequent client-side navigations (`hydrate` false), render into an
-# offscreen stage and commit once ready with zero blank-body flash.
+# Pending mount record attached to a navigation target (`#term-root` or offscreen
+# CSR stage) so `mount-route-view` runs synchronously AFTER async `seed load`.
+form route-mount-record
+  mark shared
+  link ticket, like render-ticket
+  link mine, like number
+  link scope, like owner
+  link hydrate, like boolean
+  link head-stage, like dynamic
+  link mounted, like boolean
+  link build-ok, like boolean
+
+# Called by lowered browser routes AFTER async `seed load` resolves: skips work
+# if the navigation is already stale, stages `<head>` mutations into the
+# navigation's private head transaction, and runs synchronous DOM creation or
+# cursor hydration inside the navigation's pending owner (closing both cursor
+# and reactive scope on every exit).
+task mount-route-view
+  take target, like view
+  take build
+    like task
+      take host, like view
+      halt exception
+
+  save attached, host-get-mount(target.handle)
+
+  fork test
+    hook test, not(host-is-present(attached))
+    hold
+      build(target)
+      back
+
+  save record, like route-mount-record
+    attached
+
+  fork test
+    hook test, is-unequal(record.ticket.current, record.mine)
+    hold
+      back
+
+  save record.mounted, true
+  save set-head, host-set-active-head-stage(record.head-stage)
+  read set-head
+  save built-ok
+    call run-in-owner-hydrated
+      bind target, target
+      bind scope, record.scope
+      bind hydrate, record.hydrate
+      bind build, build
+  save cleared-head, host-clear-active-head-stage()
+  read cleared-head
+  save record.build-ok, built-ok
+
+# Draw one navigation asynchronously while keeping the previously committed
+# owner and DOM live. Only when the route completes cleanly (returning `none`,
+# without raising, and still matching `ticket.current`) do we commit the staged
+# DOM, reconcile framework-owned `<head>` tags, and dispose the previous owner.
 task draw-route
   mark private
   mark async
@@ -139,67 +501,67 @@ task draw-route
       like maybe, like response
       mark async
       halt exception
-  take body, like view
-  take stage, like view
+  take term-root, like view
+  take render-target, like view
   take request, like request
-  take ticket, like render-ticket
-  take mine, like number
-  take hydrate, like boolean
+  take requested-url, like text
+  take committed-slot, like branch-slot
+  take record, like route-mount-record
 
-  save ok, false
+  save route-ok, false
+  save answer, like maybe, like response
+    make none
+
+  save attached, host-attach-mount(render-target.handle, record)
+  read attached
+
+  fork
+    mark unsafe
+    save answer, route(render-target, request, wait true)
+    sift answer
+      case none
+        save route-ok, record.build-ok
+      case some
+        link reply
+        read reply
+        save route-ok, false
+
+  halt take
+    take problem
+    answer-failure(problem)
+    save route-ok, false
+
+  save detached, host-clear-mount(render-target.handle)
+  read detached
+
+  save is-current, is-equal(record.ticket.current, record.mine)
 
   fork test
-    hook test, hydrate
+    hook test, and(is-current, route-ok)
     hold
-      save target-handle, host-ssr-hydrate-target(body.handle)
-      save target-view, make view, bind handle, target-handle
-      save started, call begin-hydration, bind target, target-view
-
-      fork
-        mark unsafe
-        route target-view, request, wait true
-        save ok, true
-
-      halt take
-        take problem
-        answer-failure(problem)
-
       fork test
-        hook test, started
+        hook test, record.hydrate
         hold
-          end-hydration()
-      fork test
-        hook test, is-equal(ticket.current, mine)
-        hold
-          fork test
-            hook test, ok
-            hold
-              host-clear-ssr-marker(body.handle)
-            miss
-              clear(body)
+          save cleared, host-clear-ssr-marker(term-root.handle)
+          read cleared
+        miss
+          save committed-dom, host-commit-stage(term-root.handle, render-target.handle)
+          read committed-dom
+
+      save committed-head, host-commit-head-stage(record.head-stage)
+      read committed-head
+      commit-branch-owner(committed-slot, record.scope)
+      save record.ticket.committed-url, requested-url
+      save record.ticket.has-committed, true
     miss
-      fork
-        mark unsafe
-        route stage, request, wait true
-        save ok, true
-
-      halt take
-        take problem
-        answer-failure(problem)
+      discard-owner(record.scope)
 
       fork test
-        hook test, is-equal(ticket.current, mine)
+        hook test, and(is-current, record.ticket.has-committed)
         hold
-          fork test
-            hook test, ok
-            hold
-              host-commit-stage(body.handle, stage.handle)
-            miss
-              clear(body)
+          restore-committed-url(record.ticket.committed-url)
 
 task host
-  # async, as on node: a `route` that loads its data first may be async
-  # (view/native/node/host.tree)
   take route
     like task
       take host, like view
@@ -209,60 +571,91 @@ task host
       halt exception
   take port, like number
 
+  read port
+
   save body, page-body()
+  save term-root
+    make view
+      bind handle, host-ensure-term-root(body.handle)
+
+  set-browser-driven(true)
   start-navigation()
 
-  # one draw per place. On first load with existing SSR DOM, hydrates in place via
-  # cursor adoption (preserving existing DOM nodes, input values, focus, scroll,
-  # and media). On empty CSR mount or subsequent navigations, renders into an
-  # offscreen stage and commits atomically. Each place is drawn in an owner of its
-  # own, disposed when the app moves, so the page left behind stops updating and
-  # its cleanups run (beat-term item 0067)
-  save place, make-branch-slot()
-  save ticket, make render-ticket, bind current, 0
+  save committed-slot, make-branch-slot()
+  save ticket
+    make render-ticket
+      bind current, 0
+      bind has-committed, false
+      bind committed-url, ''
 
+  # Route render effect tracks ONLY the fragment-free route target (`path?query`)
+  # so fragment-only navigation preserves the live page without reloading.
   make-effect
-    task render
-      save path, current-path()
-      save drawn
+    task render-route
+      save next-target, current-route-target()
+      save ignored
         untrack
-          task draw
-            like view
+          task start-draw
+            like boolean
 
-            back
-              call rebuild
-                bind slot, place
-                bind build
-                  task build
-                    like view
+            fork test
+              hook test
+                and ticket.has-committed
+                  is-equal(next-target, ticket.committed-url)
+              hold
+                back true
 
-                    save mine, add(ticket.current, 1)
-                    save ticket.current, mine
-                    save should-hydrate
-                      and(is-equal(mine, 1), host-has-ssr-children(body.handle))
-                    save stage, call create-element, bind tag, 'div'
+            save mine, add(ticket.current, 1)
+            save ticket.current, mine
 
-                    # the path read again, untracked, and not the `path` of the
-                    # effect: a closure inside a closure
-                    # that moves a captured text does not build on Rust (E0507)
-                    # a GET: the browser draws the page, and a form posts to the
-                    # server, never to this dispatcher.
-                    # Started and not waited for: the build is not async, and a
-                    # route that waits hydrates in place or swaps cleanly
-                    tick draw-route
-                      read route
-                      read body
-                      read stage
-                      make-page-request(current-path())
-                      read ticket
-                      read mine
-                      read should-hydrate
+            save should-hydrate
+              and is-equal(mine, 1)
+                and(host-has-ssr-children(term-root.handle), host-ssr-matches-route(term-root.handle, next-target))
 
-                    back body
+            save render-target, term-root
 
-  # the person moved the address themselves (back, forward, a same-origin link): the
-  # contract follows, and the effect
-  # above draws where it now is
+            fork test
+              hook test, not(should-hydrate)
+              hold
+                save render-target, call create-element, bind tag, 'div'
+
+            save pending-scope, make-pending-owner()
+            save head-stage, host-create-head-stage()
+            save record
+              make route-mount-record
+                bind ticket, ticket
+                bind mine, mine
+                bind scope, pending-scope
+                bind hydrate, should-hydrate
+                bind head-stage, head-stage
+                bind mounted, false
+                bind build-ok, true
+
+            tick draw-route
+              read route
+              read term-root
+              read render-target
+              make-page-request(next-target)
+              read next-target
+              read committed-slot
+              read record
+
+            back true
+
+      read ignored
+
+  # Fragment scroll effect tracks full `current-path()` independently so
+  # hash-only jumps scroll to `#id` without remounting the active route.
+  make-effect
+    task follow-fragment
+      save frag, url-fragment-of(current-path())
+
+      fork test
+        hook test, is-unequal(frag, '')
+        hold
+          save scrolled, host-scroll-fragment(frag)
+          read scrolled
+
   listen-pop
     task moved
-      follow-address()
+      follow-address-entry(page-path(), host-history-entry-id())
