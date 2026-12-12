@@ -24,68 +24,320 @@ bind is-secret-file, take name, like text
   like boolean
   case node
     role typescript
-      /^(\.env.*|\.npmrc|\.netrc|id_(rsa|ed25519|ecdsa).*|zone\.code\.(?:term|tree)|auth)$|\.(pem|key|p12|pfx|gpg|asc)$/.test($name)
+      /^(\.env.*|\.npmrc|\.netrc|id_(rsa|ed25519|ecdsa).*|zone\.code\.(?:term|tree)|auth)$|\.(pem|key|p12|pfx|gpg|asc)$/.test({name})
 
-# a folder's entries in the order the file system lists them, each with its name and
+# a folder's entries in sorted deterministic codepoint order, each with its name and
 # whether it is a folder or a file
-bind folder-entries, take dir, like text
+bind folder-entries, take directory, like text
   like dynamic
   case node
     role typescript
-      require("node:fs").readdirSync($dir, { withFileTypes: true }).map((entry_) => ({ name: entry_.name, directory: entry_.isDirectory(), file: entry_.isFile() }))
+      (() => {
+        const fs = require("node:fs")
+        return fs
+          .readdirSync({directory}, { withFileTypes: true })
+          .sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))
+          .map((entry) => ({
+            name: entry.name,
+            directory: entry.isDirectory(),
+            file: entry.isFile(),
+          }))
+      })()
 
 bind entry-name, take entry, like dynamic
   like text
   case node
-    text 'String($entry.name)'
+    role typescript
+      String({entry}.name)
 
 bind entry-is-directory, take entry, like dynamic
   like boolean
   case node
-    text '($entry.directory === true)'
+    role typescript
+      ({entry}.directory === true)
 
 bind entry-is-file, take entry, like dynamic
   like boolean
   case node
-    text '($entry.file === true)'
+    role typescript
+      ({entry}.file === true)
 
 # whether a file holds the home folder's path, its bytes compared as bytes
 bind holds-home, take file, like text
   take home, like text
   like boolean
   case node
-    text 'require("node:fs").readFileSync($file).includes(Buffer.from($home))'
+    role typescript
+      require("node:fs").readFileSync({file}).includes(Buffer.from({home}))
 
 bind list-size, take items, like dynamic
   like number
   case node
-    text '$items.length'
+    role typescript
+      {items}.length
 
 bind raise-error, take message, like text
   like void
   case node
-    text '(() => \{ throw new Error($message) \})()'
+    role typescript
+      (() => {
+        throw new Error({message})
+      })()
 
-# the tar's options: this process's environment with COPYFILE_DISABLE, which keeps
-# macOS tar from writing `._`
-# resource-fork entries into the archive
-bind tar-options, like dynamic
+# Post-binary payload leak gate: locates task/term/self-contained.ts relative to
+# TERM_ROOT or process.cwd() and runs it AFTER binary insertion and BEFORE tarring.
+# Skips cleanly only when TERM_SKIP_PAYLOAD_GATE=1 or outside a Term checkout.
+bind check-payload-leaks, take stage, like text
+  like void
   case node
     role typescript
-      ({ env: { ...process.env, COPYFILE_DISABLE: "1" } })
+      (() => {
+        if (process.env.TERM_SKIP_PAYLOAD_GATE === "1") {
+          return
+        }
+        const fs = require("node:fs")
+        const path = require("node:path")
+        const childProcess = require("node:child_process")
+        const stageDirectory = {stage}
+        const findGateRoot = (startPath) => {
+          let cursor = path.resolve(startPath)
+          while (true) {
+            if (fs.existsSync(path.join(cursor, "task", "term", "self-contained.ts"))) {
+              return cursor
+            }
+            const parent = path.dirname(cursor)
+            if (parent === cursor) {
+              return ""
+            }
+            cursor = parent
+          }
+        }
+        let candidateRoot = process.env.TERM_ROOT ? path.resolve(process.cwd(), process.env.TERM_ROOT) : ""
+        if (!candidateRoot || !fs.existsSync(path.join(candidateRoot, "task", "term", "self-contained.ts"))) {
+          candidateRoot = findGateRoot(process.cwd()) || findGateRoot(stageDirectory)
+        }
+        if (!candidateRoot) {
+          return
+        }
+        const gateScript = path.join(candidateRoot, "task", "term", "self-contained.ts")
+        const result = childProcess.spawnSync(
+          process.execPath,
+          ["--experimental-strip-types", gateScript, "--payload", stageDirectory, "--name", "oci"],
+          {
+            cwd: candidateRoot,
+            encoding: "utf8",
+            maxBuffer: 64 * 1024 * 1024,
+          },
+        )
+        if (result.status !== 0) {
+          const detail = `${result.stdout ?? ""}${result.stderr ?? ""}${result.error ? `\n${result.error.message}` : ""}`.trim()
+          throw new Error(`post-binary payload leak scan failed for ${stageDirectory}:\n${detail}`)
+        }
+      })()
 
-bind file-digest, take file, like text
+# Deterministic POSIX USTAR + PAX tar + RFC 1952 gzip (-n equivalent) writer.
+# Guarantees identical SHA-256 across runs and OSes:
+# - lexicographical UTF-8 codepoint sorted entries
+# - fixed mtime from SOURCE_DATE_EPOCH (default 315532800 = 1980-01-01T00:00:00Z)
+# - fixed uid=0, gid=0, uname="", gname=""
+# - normalized modes (0o755 dirs & executable files, 0o644 regular files, 0o777 symlinks)
+# - zero macOS resource-fork entries (._*)
+# - zeroed gzip mtime (0) and fixed Unix OS byte (3)
+# - atomic write via temp file + rename and single-pass SHA-256 + byte count
+bind write-deterministic-tar-gz, take stage, like text
+  take root-name, like text
+  take out-file, like text
+  like dynamic
+  case node
+    role typescript
+      (() => {
+        const fs = require("node:fs")
+        const path = require("node:path")
+        const zlib = require("node:zlib")
+        const crypto = require("node:crypto")
+        const stageDirectory = {stage}
+        const entryRootName = {root-name}
+        const targetArchive = {out-file}
+        const epochRaw = Number(process.env.SOURCE_DATE_EPOCH ?? "315532800")
+        const fixedMtime = Number.isFinite(epochRaw) && epochRaw >= 0 ? Math.floor(epochRaw) : 315532800
+        const sourceRoot = path.join(stageDirectory, entryRootName)
+        if (!fs.existsSync(sourceRoot)) {
+          throw new Error(`release-pack: missing staged directory ${sourceRoot}`)
+        }
+
+        const isAscii = (value) => /^[\x00-\x7f]*$/.test(value)
+
+        const writeOctal = (header, offset, length, value) => {
+          const digits = Math.max(0, Math.floor(value)).toString(8)
+          const width = length - 1
+          const padded = digits.length >= width ? digits.slice(-width) : digits.padStart(width, "0")
+          header.write(padded, offset, width, "ascii")
+          header[offset + width] = 0
+        }
+
+        const makePaxRecord = (key, value) => {
+          const payload = ` ${key}=${value}\n`
+          const payloadBytes = Buffer.byteLength(payload, "utf8")
+          let totalLength = payloadBytes + String(payloadBytes).length
+          while (String(totalLength).length + payloadBytes !== totalLength) {
+            totalLength = String(totalLength).length + payloadBytes
+          }
+          return Buffer.from(`${totalLength}${payload}`, "utf8")
+        }
+
+        const splitUstarPath = (archivePath) => {
+          if (!isAscii(archivePath)) {
+            return undefined
+          }
+          if (Buffer.byteLength(archivePath, "utf8") <= 100) {
+            return { prefix: "", name: archivePath }
+          }
+          let slashIndex = archivePath.lastIndexOf("/")
+          while (slashIndex > 0) {
+            const prefix = archivePath.slice(0, slashIndex)
+            const name = archivePath.slice(slashIndex + 1)
+            if (prefix.length <= 155 && name.length > 0 && name.length <= 100) {
+              return { prefix, name }
+            }
+            slashIndex = archivePath.lastIndexOf("/", slashIndex - 1)
+          }
+          return undefined
+        }
+
+        const makeUstarHeader = (nameText, prefixText, mode, size, typeFlag, linkTarget) => {
+          const header = Buffer.alloc(512, 0)
+          header.write(nameText.slice(0, 100), 0, 100, "utf8")
+          writeOctal(header, 100, 8, mode)
+          writeOctal(header, 108, 8, 0)
+          writeOctal(header, 116, 8, 0)
+          writeOctal(header, 124, 12, size <= 0o77777777777 ? size : 0)
+          writeOctal(header, 136, 12, fixedMtime)
+          header.fill(0x20, 148, 156)
+          header.write(typeFlag, 156, 1, "ascii")
+          if (linkTarget) {
+            header.write(linkTarget.slice(0, 100), 157, 100, "utf8")
+          }
+          header.write("ustar\0", 257, 6, "ascii")
+          header.write("00", 263, 2, "ascii")
+          writeOctal(header, 329, 8, 0)
+          writeOctal(header, 337, 8, 0)
+          if (prefixText) {
+            header.write(prefixText.slice(0, 155), 345, 155, "utf8")
+          }
+          let checksum = 0
+          for (let index = 0; index < 512; index += 1) {
+            checksum += header[index]
+          }
+          const sumText = checksum.toString(8).padStart(6, "0")
+          header.write(sumText, 148, 6, "ascii")
+          header[154] = 0
+          header[155] = 0x20
+          return header
+        }
+
+        const padBlock = (byteLength) => {
+          const remainder = byteLength % 512
+          return remainder === 0 ? undefined : Buffer.alloc(512 - remainder, 0)
+        }
+
+        const chunks = []
+        const appendEntry = (archivePath, mode, typeFlag, contentBuffer, linkTarget) => {
+          const size = contentBuffer ? contentBuffer.length : 0
+          const split = splitUstarPath(archivePath)
+          const needsPaxLink = Boolean(linkTarget) && (!isAscii(linkTarget) || Buffer.byteLength(linkTarget, "utf8") > 100)
+          const needsPaxSize = size > 0o77777777777
+          if (!split || needsPaxLink || needsPaxSize) {
+            const paxParts = []
+            if (!split) {
+              paxParts.push(makePaxRecord("path", archivePath))
+            }
+            if (needsPaxLink) {
+              paxParts.push(makePaxRecord("linkpath", linkTarget))
+            }
+            if (needsPaxSize) {
+              paxParts.push(makePaxRecord("size", String(size)))
+            }
+            const paxData = Buffer.concat(paxParts)
+            const paxName = `PaxHeaders/${path.posix.basename(archivePath).replace(/[^\x20-\x7e]/g, "_").slice(0, 80)}`
+            chunks.push(makeUstarHeader(paxName, "", 0o644, paxData.length, "x", ""))
+            chunks.push(paxData)
+            const paxPad = padBlock(paxData.length)
+            if (paxPad) {
+              chunks.push(paxPad)
+            }
+          }
+          const fallbackName = split ? split.name : archivePath.replace(/[^\x20-\x7e]/g, "_").slice(-100)
+          const fallbackPrefix = split ? split.prefix : ""
+          const fallbackLink = linkTarget ? linkTarget.replace(/[^\x20-\x7e]/g, "_").slice(0, 100) : ""
+          chunks.push(makeUstarHeader(fallbackName, fallbackPrefix, mode, size, typeFlag, fallbackLink))
+          if (contentBuffer && contentBuffer.length > 0) {
+            chunks.push(contentBuffer)
+            const dataPad = padBlock(contentBuffer.length)
+            if (dataPad) {
+              chunks.push(dataPad)
+            }
+          }
+        }
+
+        const walkSorted = (absoluteDirectory, relativePosix) => {
+          const archiveDirectoryPath = `${relativePosix}/`
+          appendEntry(archiveDirectoryPath, 0o755, "5", undefined, "")
+          const entries = fs
+            .readdirSync(absoluteDirectory, { withFileTypes: true })
+            .sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))
+          for (const entry of entries) {
+            const fullPath = path.join(absoluteDirectory, entry.name)
+            const childPosix = `${relativePosix}/${entry.name}`
+            const stat = fs.lstatSync(fullPath)
+            if (stat.isDirectory()) {
+              walkSorted(fullPath, childPosix)
+            } else if (stat.isSymbolicLink()) {
+              const target = fs.readlinkSync(fullPath)
+              appendEntry(childPosix, 0o777, "2", undefined, target)
+            } else if (stat.isFile()) {
+              const normalizedMode = (stat.mode & 0o111) !== 0 ? 0o755 : 0o644
+              const content = fs.readFileSync(fullPath)
+              appendEntry(childPosix, normalizedMode, "0", content, "")
+            }
+          }
+        }
+
+        walkSorted(sourceRoot, entryRootName)
+        chunks.push(Buffer.alloc(1024, 0))
+        const tarBuffer = Buffer.concat(chunks)
+        const gzipBuffer = zlib.gzipSync(tarBuffer, { level: 6 })
+        // RFC 1952 gzip -n normalization: zero MTIME (bytes 4..7) and fix OS = Unix (byte 9 = 3)
+        gzipBuffer[4] = 0
+        gzipBuffer[5] = 0
+        gzipBuffer[6] = 0
+        gzipBuffer[7] = 0
+        gzipBuffer[9] = 3
+
+        fs.mkdirSync(path.dirname(targetArchive), { recursive: true })
+        const temporaryArchive = `${targetArchive}.${process.pid}.part`
+        fs.writeFileSync(temporaryArchive, gzipBuffer)
+        fs.renameSync(temporaryArchive, targetArchive)
+
+        const digest = `sha256:${crypto.createHash("sha256").update(gzipBuffer).digest("hex")}`
+        return {
+          digest,
+          bytes: gzipBuffer.length,
+        }
+      })()
+
+bind packed-digest, take result, like dynamic
   like text
   case node
     role typescript
-      `sha256:${require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync($file)).digest("hex")}`
+      String({result}.digest)
 
-bind file-bytes, take file, like text
+bind packed-bytes, take result, like dynamic
   like number
   case node
-    text 'require("node:fs").statSync($file).size'
+    role typescript
+      Number({result}.bytes)
 
-# every finding under `dir`, depth first in the order each folder lists its entries
+# every finding under `dir`, depth first in sorted deterministic order
 task find-secrets
   take dir, like text
   take home, like text
@@ -152,11 +404,25 @@ task refuse-secrets
 
       raise-error('the payload holds what is never published:\n{listed}')
 
+# Pack `<stage>/<root-name>` deterministically into `file`, returning its
+# single-pass SHA-256 digest and byte count.
+task pack-directory-deterministic
+  take stage, like text
+  take root-name, like text
+  take file, like text
+  like packed-payload
+
+  save result, write-deterministic-tar-gz(stage, root-name, file)
+
+  back
+    make packed-payload
+      bind digest, packed-digest(result)
+      bind bytes, packed-bytes(result)
+
 # Pack `<stage>/term` into `file`: its file list (`hash.tree`, every file with its
-# sha256 and mode, inside the signed
-# layer, so an install shares what an installed version holds alike), the secrets
-# check, then the tar. Answers the
-# tarball's digest and size.
+# sha256 and mode, inside the signed layer, so an install shares what an installed
+# version holds alike), the secrets check AND post-binary payload leak scan, then
+# deterministic tar+gzip. Answers the tarball's single-pass digest and size.
 task pack-payload
   take stage, like text
   take file, like text
@@ -165,16 +431,6 @@ task pack-payload
   save root, node-path.join(stage, 'term')
   write-file-list(root)
   refuse-secrets(root)
+  check-payload-leaks(stage)
 
-  save arguments, make list
-  arguments.push('-czf')
-  arguments.push(file)
-  arguments.push('-C')
-  arguments.push(stage)
-  arguments.push('term')
-  node-child.exec-file-sync('tar', arguments, tar-options())
-
-  back
-    make packed-payload
-      bind digest, file-digest(file)
-      bind bytes, file-bytes(file)
+  back pack-directory-deterministic(stage, 'term', file)

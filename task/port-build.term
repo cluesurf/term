@@ -2873,6 +2873,8 @@ task fan-out-dag
   take work, like list, like fan-job
   take queue, like dynamic
   take arrive, like dynamic
+  take telemetry, like dynamic
+    fall build-nothing()
   like void
 
   save program, variable('TERM_TASK_PROGRAM')
@@ -2950,6 +2952,10 @@ task fan-out-dag
 
               save worker, fan.idle.pop()
               save item, member(work, next-index)
+              fork test
+                hook test, is-something(telemetry)
+                hold
+                  telemetry.mark-start(next-index)
               fan.running.set(worker, item)
               worker.send(item.job)
       save starting, minimum-two(count, work.length)
@@ -2981,6 +2987,10 @@ task fan-out-dag
             fork test
               hook test, is-something(reply.answer)
               hold
+                fork test
+                  hook test, is-something(telemetry)
+                  hold
+                    telemetry.mark-finish(holding-item.at)
                 apply-two(arrive, holding-item.at, reply.answer)
                 queue.finish(holding-item.at)
                 fan.running.set(child, build-nothing())
@@ -5435,6 +5445,8 @@ bind make-units-manifest, take stage, like text
   take deps, like dynamic
   take fingerprints, like dynamic
   take stats, like dynamic
+  take timings, like dynamic
+    fall build-nothing()
   like dynamic
   case node
     role typescript
@@ -5448,6 +5460,7 @@ bind make-units-manifest, take stage, like text
         ...({deps} !== undefined ? { deps: {deps} } : {}),
         ...({fingerprints} !== undefined ? { fingerprints: {fingerprints} } : {}),
         ...({stats} !== undefined ? { stats: {stats} } : {}),
+        ...({timings} !== undefined ? { timings: {timings} } : {}),
       })
 
 bind never-table, like dynamic
@@ -5778,16 +5791,551 @@ bind dedupe-unified-closure, take items, like dynamic
     role typescript
       (() => { const items = $items ?? []; const d = items.length; const dirtyFileToIdx = new Map(); for (let k = 0; k < d; k++) dirtyFileToIdx.set(items[k].file, k); const unifiedEdges = new Map(); const fileRoot = new Map(); const ruleFiles = new Set(); const reachCount = new Map(); const entryReach = new Array(d); let totalReach = 0; const ensure = (f) => { let s = unifiedEdges.get(f); if (!s) { s = new Set(); unifiedEdges.set(f, s) } return s }; for (let k = 0; k < d; k++) { const it = items[k]; const col = $collector(it.root, it.file); const reached = new Set(); const sources = col?.sources ?? []; for (const src of sources) { const f = src.file; reached.add(f); ensure(f); if (!fileRoot.has(f)) fileRoot.set(f, it.root); if (typeof src.text === "string" && /^rule\b/m.test(src.text)) ruleFiles.add(f) } if (col?.edges) { for (const [from, tos] of col.edges) { const set = ensure(from); for (const to of tos ?? []) { set.add(to); ensure(to); if (!fileRoot.has(to)) fileRoot.set(to, it.root) } } } reached.add(it.file); ensure(it.file); if (!fileRoot.has(it.file)) fileRoot.set(it.file, it.root); entryReach[k] = reached; totalReach += reached.size; for (const f of reached) { if (!dirtyFileToIdx.has(f)) reachCount.set(f, (reachCount.get(f) ?? 0) + 1) } } const allFiles = [...unifiedEdges.keys()].sort(); const indexOf = new Map(); const lowlink = new Map(); const onStack = new Set(); const stack = []; let nextIndex = 0; const sccs = []; const fileToScc = new Map(); const strong = (v) => { indexOf.set(v, nextIndex); lowlink.set(v, nextIndex); nextIndex += 1; stack.push(v); onStack.add(v); const outs = [...(unifiedEdges.get(v) ?? [])].sort(); for (const w of outs) { if (!indexOf.has(w)) { strong(w); lowlink.set(v, Math.min(lowlink.get(v), lowlink.get(w))) } else if (onStack.has(w)) { lowlink.set(v, Math.min(lowlink.get(v), indexOf.get(w))) } } if (lowlink.get(v) === indexOf.get(v)) { const comp = []; while (true) { const w = stack.pop(); onStack.delete(w); comp.push(w); if (w === v) break } comp.sort(); const sid = sccs.length; sccs.push(comp); for (const f of comp) fileToScc.set(f, sid) } }; for (const f of allFiles) { if (!indexOf.has(f)) strong(f) } const sccOut = sccs.map((comp, sid) => { const deps = new Set(); for (const f of comp) { for (const dep of unifiedEdges.get(f) ?? []) { const dsid = fileToScc.get(dep); if (dsid !== undefined && dsid !== sid) deps.add(dsid) } } return [...deps].sort((a, b) => a - b) }); const underProofSccs = new Set(); const markProof = (sid) => { for (const dep of sccOut[sid]) { if (!underProofSccs.has(dep)) { underProofSccs.add(dep); markProof(dep) } } }; for (let sid = 0; sid < sccs.length; sid++) { if (sccs[sid].some((f) => ruleFiles.has(f))) markProof(sid) } const affectedSet = $affected && $affected.size > 0 ? $affected : undefined; const prewarmNodes = []; const sccToPrewarm = new Map(); for (let sid = 0; sid < sccs.length; sid++) { const comp = sccs[sid]; if (comp.some((f) => dirtyFileToIdx.has(f))) continue; let maxReach = 0; for (const f of comp) { const c = reachCount.get(f) ?? 0; if (c > maxReach) maxReach = c } if (maxReach < 2) continue; if (affectedSet !== undefined) { const touches = comp.some((f) => affectedSet.has($slugger(f))); if (!touches) continue } const pIdx = prewarmNodes.length; sccToPrewarm.set(sid, pIdx); prewarmNodes.push({ file: comp[0], root: fileRoot.get(comp[0]), files: comp, sccId: sid, asImport: comp.length > 1, underProof: underProofSccs.has(sid) }) } const pCount = prewarmNodes.length; const total = pCount + d; const depsByNode = Array.from({ length: total }, () => []); for (let p = 0; p < pCount; p++) { const startSid = prewarmNodes[p].sccId; const seenS = new Set([startSid]); const q = [startSid]; const pDeps = new Set(); while (q.length > 0) { const cur = q.pop(); for (const dsid of sccOut[cur]) { if (seenS.has(dsid)) continue; seenS.add(dsid); const dp = sccToPrewarm.get(dsid); if (dp !== undefined) pDeps.add(dp); else q.push(dsid) } } depsByNode[p] = [...pDeps].sort((a, b) => a - b) } for (let k = 0; k < d; k++) { const nodeIdx = pCount + k; const ownFile = items[k].file; const ownSid = fileToScc.get(ownFile); const nodeDeps = new Set(); for (const f of entryReach[k]) { const fSid = fileToScc.get(f); const dp = fSid !== undefined ? sccToPrewarm.get(fSid) : undefined; if (dp !== undefined) nodeDeps.add(dp); const other = dirtyFileToIdx.get(f); if (other !== undefined && other !== k) { const oSid = fileToScc.get(f); if (oSid !== ownSid) nodeDeps.add(pCount + other); else if (other < k) nodeDeps.add(pCount + other) } } depsByNode[nodeIdx] = [...nodeDeps].sort((a, b) => a - b) } return { prewarmNodes, depsByNode, uniqueFiles: allFiles.length, sccCount: sccs.length, totalReach } })()
 
-# acyclic dependency-gated DAG scheduler over unified [prewarm..., dirtyEntries...]:
-# prioritizes highest fan-out dependents first, guarantees dependencies finish into
-# the disk store before dependents start, and also provides `topoOrder()` for
-# single-process runs
-bind make-unified-dag-queue, take total, like number
-  take deps, like dynamic
+# whether DAG W/L/M telemetry should be printed (`--timings` or `TERM_PORT_METRICS=1`)
+task port-metrics-enabled
+  like boolean
+
+  fork test
+    hook test, flag('--timings')
+    hold
+      back true
+  fork test
+    hook test, has-variable('TERM_PORT_METRICS')
+    hold
+      save raw, variable('TERM_PORT_METRICS')
+      back and(is-unequal(raw, ''), and(is-unequal(raw, '0'), is-unequal(raw, 'false')))
+  back false
+
+# estimate per-node weights (historical ms from previous manifest, falling back to
+# source byte size scaled by historical ms/byte) and file byte sizes for every
+# unified DAG node [prewarm..., dirtyEntries...]
+bind estimate-dag-node-weights, take prewarm, like dynamic
+  take dirty, like dynamic
+  take previous, like dynamic
+  take term, like text
+  take filesystem, like dynamic
   like dynamic
   case node
     role typescript
-      (() => { const n = $total; const deps = $deps ?? []; const dependents = Array.from({ length: n }, () => []); const remaining = new Array(n).fill(0); const state = new Uint8Array(n); const acyclic = Array.from({ length: n }, () => []); const visit = (u) => { state[u] = 1; for (const v of deps[u] ?? []) { if (v < 0 || v >= n || v === u || state[v] === 1) continue; acyclic[u].push(v); if (state[v] === 0) visit(v) } state[u] = 2 }; for (let i = 0; i < n; i++) { if (state[i] === 0) visit(i) } for (let i = 0; i < n; i++) { remaining[i] = acyclic[i].length; for (const dep of acyclic[i]) dependents[dep].push(i) } const priority = dependents.map((d) => d.length); const ready = []; const started = new Uint8Array(n); for (let i = 0; i < n; i++) { if (remaining[i] === 0) ready.push(i) } ready.sort((a, b) => priority[b] - priority[a] || a - b); let completed = 0; return { total: n, nextReady() { if (ready.length > 0) { const idx = ready.shift(); started[idx] = 1; return idx } return -1 }, nextFallback() { for (let i = 0; i < n; i++) { if (!started[i]) { started[i] = 1; return i } } return -1 }, finish(idx) { completed += 1; const unlocked = []; for (const dep of dependents[idx]) { if (started[dep]) continue; remaining[dep] -= 1; if (remaining[dep] <= 0) unlocked.push(dep) } if (unlocked.length > 0) { unlocked.sort((a, b) => priority[b] - priority[a] || a - b); for (const u of unlocked) ready.push(u) } }, done() { return completed >= n }, topoOrder() { const order = []; const rem = remaining.slice(); const q = []; const seen = new Uint8Array(n); for (let i = 0; i < n; i++) { if (rem[i] === 0) q.push(i) } q.sort((a, b) => priority[b] - priority[a] || a - b); while (order.length < n) { let u = q.length > 0 ? q.shift() : -1; if (u < 0) { for (let i = 0; i < n; i++) { if (!seen[i]) { u = i; break } } } if (u < 0) break; if (seen[u]) continue; seen[u] = 1; order.push(u); const unlocked = []; for (const dep of dependents[u]) { if (seen[dep]) continue; rem[dep] -= 1; if (rem[dep] <= 0) unlocked.push(dep) } if (unlocked.length > 0) { unlocked.sort((a, b) => priority[b] - priority[a] || a - b); for (const v of unlocked) q.push(v) } } return order } } })()
+      (() => {
+        const pathMod = process.getBuiltinModule("node:path")
+        const prewarmList = {prewarm} ?? []
+        const dirtyList = {dirty} ?? []
+        const prevTimings = {previous}?.timings ?? {}
+        const termRoot = {term}
+        const fsApi = {filesystem}
+        const names = []
+        const bytes = []
+        const rawWeights = []
+
+        const fileSize = (filePath) => {
+          try {
+            return Math.max(1, fsApi.statSync(filePath).size)
+          } catch {
+            return 1024
+          }
+        }
+
+        const ratios = []
+        for (const node of prewarmList) {
+          const rel = pathMod.relative(termRoot, node.file).split("\\").join("/")
+          names.push(rel)
+          let totalBytes = 0
+          const members = Array.isArray(node.files) && node.files.length > 0 ? node.files : [node.file]
+          for (const memberPath of members) {
+            totalBytes += fileSize(memberPath)
+          }
+          const safeBytes = Math.max(1, totalBytes)
+          bytes.push(safeBytes)
+          const measured = prevTimings[rel]
+          if (typeof measured === "number" && Number.isFinite(measured) && measured > 0) {
+            rawWeights.push(measured)
+            ratios.push(measured / safeBytes)
+          } else {
+            rawWeights.push(undefined)
+          }
+        }
+
+        for (const item of dirtyList) {
+          const rel = String(item.name ?? pathMod.relative(termRoot, item.file)).split("\\").join("/")
+          names.push(rel)
+          const safeBytes = fileSize(item.file)
+          bytes.push(safeBytes)
+          const measured = prevTimings[rel]
+          if (typeof measured === "number" && Number.isFinite(measured) && measured > 0) {
+            rawWeights.push(measured)
+            ratios.push(measured / safeBytes)
+          } else {
+            rawWeights.push(undefined)
+          }
+        }
+
+        let scale = 1
+        if (ratios.length > 0) {
+          ratios.sort((left, right) => left - right)
+          scale = ratios[Math.floor(ratios.length / 2)]
+        }
+        const weights = rawWeights.map((value, index) => {
+          if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+            return value
+          }
+          return Math.max(1, bytes[index] * scale)
+        })
+        return { names, bytes, weights }
+      })()
+
+# lightweight per-node DAG timing tracker (ready, started, finished, duration, bytes)
+bind create-dag-telemetry, take total, like number
+  take names, like dynamic
+  take bytes, like dynamic
+  like dynamic
+  case node
+    role typescript
+      (() => {
+        const count = {total}
+        const nodeNames = {names} ?? []
+        const nodeBytes = {bytes} ?? []
+        const startedAt = performance.now()
+        const events = Array.from({ length: count }, (_, index) => ({
+          index,
+          name: nodeNames[index] ?? `node-${index}`,
+          bytes: typeof nodeBytes[index] === "number" ? nodeBytes[index] : 0,
+          readyMs: -1,
+          startedMs: -1,
+          finishedMs: -1,
+          durationMs: 0,
+        }))
+        const elapsed = () => Math.round((performance.now() - startedAt) * 10) / 10
+        return {
+          events,
+          markReady(index) {
+            const row = events[index]
+            if (row && row.readyMs < 0) {
+              row.readyMs = elapsed()
+            }
+          },
+          markStart(index) {
+            const row = events[index]
+            if (row) {
+              const now = elapsed()
+              if (row.readyMs < 0) {
+                row.readyMs = now
+              }
+              row.startedMs = now
+            }
+          },
+          markFinish(index) {
+            const row = events[index]
+            if (row) {
+              const now = elapsed()
+              row.finishedMs = now
+              row.durationMs =
+                row.startedMs >= 0
+                  ? Math.max(0.1, Math.round((now - row.startedMs) * 10) / 10)
+                  : 0.1
+            }
+          },
+          wallMs() {
+            return Math.max(0.1, elapsed())
+          },
+        }
+      })()
+
+# compute W (total work), L (realized critical-path span), M (wall makespan),
+# speedup, theoretical lower bound max(L, W/jobs), and top slowest nodes
+bind summarize-dag-telemetry, take names, like dynamic
+  take deps, like dynamic
+  take telemetry, like dynamic
+  take jobs, like number
+  like dynamic
+  case node
+    role typescript
+      (() => {
+        const nodeNames = {names} ?? []
+        const depLists = {deps} ?? []
+        const tracker = {telemetry}
+        const workerCount = Math.max(1, Number({jobs}) || 1)
+        const events = tracker?.events ?? []
+        const count = events.length
+        const wallMs = tracker ? tracker.wallMs() : 0
+
+        let workMs = 0
+        for (let index = 0; index < count; index++) {
+          workMs += events[index]?.durationMs ?? 0
+        }
+        workMs = Math.round(workMs * 10) / 10
+
+        const spanMemo = new Array(count).fill(-1)
+        const prevChoice = new Array(count).fill(-1)
+        const computeSpan = (index) => {
+          if (spanMemo[index] >= 0) {
+            return spanMemo[index]
+          }
+          let bestPred = 0
+          let bestIndex = -1
+          for (const pred of depLists[index] ?? []) {
+            if (pred < 0 || pred >= count || pred === index) continue
+            const candidate = computeSpan(pred)
+            if (candidate > bestPred) {
+              bestPred = candidate
+              bestIndex = pred
+            }
+          }
+          prevChoice[index] = bestIndex
+          const span = (events[index]?.durationMs ?? 0) + bestPred
+          spanMemo[index] = span
+          return span
+        }
+
+        let criticalPathMs = 0
+        let criticalEnd = -1
+        for (let index = 0; index < count; index++) {
+          const span = computeSpan(index)
+          if (span > criticalPathMs) {
+            criticalPathMs = span
+            criticalEnd = index
+          }
+        }
+        criticalPathMs = Math.round(criticalPathMs * 10) / 10
+
+        const criticalChain = []
+        let cursor = criticalEnd
+        const guard = new Set()
+        while (cursor >= 0 && !guard.has(cursor)) {
+          guard.add(cursor)
+          criticalChain.push(nodeNames[cursor] ?? events[cursor]?.name ?? `node-${cursor}`)
+          cursor = prevChoice[cursor]
+        }
+        criticalChain.reverse()
+
+        const makespanMs = Math.max(0.1, Math.round(wallMs * 10) / 10)
+        const speedup = Math.round((workMs / makespanMs) * 100) / 100
+        const cpBoundMs = Math.round(Math.max(criticalPathMs, workMs / workerCount) * 10) / 10
+
+        const topSlow = [...events]
+          .sort((left, right) => right.durationMs - left.durationMs || left.index - right.index)
+          .slice(0, 5)
+
+        const lines = [
+          `term port-build --timings: W=${workMs}ms L=${criticalPathMs}ms M=${makespanMs}ms speedup=${speedup}x cp_bound=${cpBoundMs}ms nodes=${count} jobs=${workerCount}`,
+        ]
+        if (criticalChain.length > 0) {
+          lines.push(`  critical path (${criticalChain.length} nodes): ${criticalChain.slice(-4).join(" -> ")}`)
+        }
+        for (const row of topSlow) {
+          lines.push(
+            `  top slow: ${row.name} ${row.durationMs}ms (ready=${row.readyMs}ms start=${row.startedMs}ms end=${row.finishedMs}ms bytes=${row.bytes})`,
+          )
+        }
+
+        return {
+          workMs,
+          criticalPathMs,
+          makespanMs,
+          speedup,
+          cpBoundMs,
+          criticalChain,
+          topSlow,
+          lines,
+        }
+      })()
+
+# merge newly measured per-node durations into the persisted manifest timings map
+bind merge-manifest-timings, take previous, like dynamic
+  take names, like dynamic
+  take telemetry, like dynamic
+  like dynamic
+  case node
+    role typescript
+      (() => {
+        const merged = { ...({previous} ?? {}) }
+        const nodeNames = {names} ?? []
+        const events = {telemetry}?.events ?? []
+        for (let index = 0; index < events.length; index++) {
+          const row = events[index]
+          const key = nodeNames[index] ?? row?.name
+          if (typeof key === "string" && key.length > 0 && typeof row?.durationMs === "number" && row.durationMs > 0) {
+            merged[key] = Math.round(row.durationMs * 10) / 10
+          }
+        }
+        const sortedKeys = Object.keys(merged).sort()
+        const out = {}
+        for (const key of sortedKeys) {
+          out[key] = merged[key]
+        }
+        return out
+      })()
+
+# acyclic dependency-gated DAG scheduler over unified [prewarm..., dirtyEntries...]:
+# prioritizes remaining downstream critical-path weight (historical duration or
+# source-byte estimate) via a binary max-heap with duplicate suppression so heavy
+# stragglers and their upstream chains launch immediately, while keeping 1-worker
+# (`topoOrder()`) and N-worker priority order deterministic.
+bind make-unified-dag-queue, take total, like number
+  take deps, like dynamic
+  take weights, like dynamic
+    fall build-nothing()
+  take on-ready, like dynamic
+    fall build-nothing()
+  like dynamic
+  case node
+    role typescript
+      (() => {
+        const nodeTotal = {total}
+        const rawDeps = {deps} ?? []
+        const rawWeights = {weights}
+        const readyHook = typeof {on-ready} === "function" ? {on-ready} : undefined
+
+        const ownWeight = Array.from({ length: nodeTotal }, (_, index) => {
+          const candidate = Array.isArray(rawWeights) ? rawWeights[index] : undefined
+          return typeof candidate === "number" && Number.isFinite(candidate) && candidate > 0
+            ? candidate
+            : 1
+        })
+
+        const dependents = Array.from({ length: nodeTotal }, () => [])
+        const remaining = new Array(nodeTotal).fill(0)
+        const visitState = new Uint8Array(nodeTotal)
+        const acyclic = Array.from({ length: nodeTotal }, () => [])
+
+        const visit = (node) => {
+          visitState[node] = 1
+          const seenDeps = new Set()
+          for (const dep of rawDeps[node] ?? []) {
+            if (dep < 0 || dep >= nodeTotal || dep === node || seenDeps.has(dep) || visitState[dep] === 1) {
+              continue
+            }
+            seenDeps.add(dep)
+            acyclic[node].push(dep)
+            if (visitState[dep] === 0) {
+              visit(dep)
+            }
+          }
+          visitState[node] = 2
+        }
+
+        for (let index = 0; index < nodeTotal; index++) {
+          if (visitState[index] === 0) {
+            visit(index)
+          }
+        }
+
+        for (let index = 0; index < nodeTotal; index++) {
+          remaining[index] = acyclic[index].length
+          for (const dep of acyclic[index]) {
+            dependents[dep].push(index)
+          }
+        }
+
+        // Bottom-up remaining downstream critical-path weight:
+        // cpWeight[u] = ownWeight[u] + max_{v in dependents[u]} cpWeight[v]
+        const cpWeight = new Array(nodeTotal).fill(-1)
+        const computeCritical = (node) => {
+          if (cpWeight[node] >= 0) {
+            return cpWeight[node]
+          }
+          let maxDownstream = 0
+          for (const dependent of dependents[node]) {
+            const candidate = computeCritical(dependent)
+            if (candidate > maxDownstream) {
+              maxDownstream = candidate
+            }
+          }
+          const totalWeight = ownWeight[node] + maxDownstream
+          cpWeight[node] = totalWeight
+          return totalWeight
+        }
+
+        for (let index = 0; index < nodeTotal; index++) {
+          computeCritical(index)
+        }
+
+        const fanout = dependents.map((list) => list.length)
+        const higherPriority = (left, right) => {
+          if (cpWeight[left] !== cpWeight[right]) {
+            return cpWeight[left] > cpWeight[right]
+          }
+          if (fanout[left] !== fanout[right]) {
+            return fanout[left] > fanout[right]
+          }
+          return left < right
+        }
+
+        const createMaxHeap = () => {
+          const data = []
+          return {
+            get length() {
+              return data.length
+            },
+            push(value) {
+              data.push(value)
+              let current = data.length - 1
+              while (current > 0) {
+                const parent = (current - 1) >> 1
+                if (!higherPriority(data[current], data[parent])) {
+                  break
+                }
+                const swap = data[current]
+                data[current] = data[parent]
+                data[parent] = swap
+                current = parent
+              }
+            },
+            pop() {
+              if (data.length === 0) {
+                return -1
+              }
+              const top = data[0]
+              const tail = data.pop()
+              if (data.length > 0) {
+                data[0] = tail
+                let current = 0
+                while (true) {
+                  const left = current * 2 + 1
+                  const right = left + 1
+                  let best = current
+                  if (left < data.length && higherPriority(data[left], data[best])) {
+                    best = left
+                  }
+                  if (right < data.length && higherPriority(data[right], data[best])) {
+                    best = right
+                  }
+                  if (best === current) {
+                    break
+                  }
+                  const swap = data[current]
+                  data[current] = data[best]
+                  data[best] = swap
+                  current = best
+                }
+              }
+              return top
+            },
+          }
+        }
+
+        const readyHeap = createMaxHeap()
+        const queued = new Uint8Array(nodeTotal)
+        const started = new Uint8Array(nodeTotal)
+        const finished = new Uint8Array(nodeTotal)
+        let completed = 0
+
+        const enqueueReady = (index) => {
+          if (queued[index] || started[index] || finished[index]) {
+            return
+          }
+          queued[index] = 1
+          readyHeap.push(index)
+          if (readyHook) {
+            readyHook(index)
+          }
+        }
+
+        for (let index = 0; index < nodeTotal; index++) {
+          if (remaining[index] === 0) {
+            enqueueReady(index)
+          }
+        }
+
+        return {
+          total: nodeTotal,
+          criticalWeights: cpWeight.slice(),
+          deps: acyclic,
+          dependents,
+          nextReady() {
+            while (readyHeap.length > 0) {
+              const index = readyHeap.pop()
+              if (started[index] || finished[index]) {
+                continue
+              }
+              started[index] = 1
+              return index
+            }
+            return -1
+          },
+          nextFallback() {
+            let best = -1
+            for (let index = 0; index < nodeTotal; index++) {
+              if (started[index] || finished[index]) {
+                continue
+              }
+              if (best < 0 || higherPriority(index, best)) {
+                best = index
+              }
+            }
+            if (best >= 0) {
+              started[best] = 1
+            }
+            return best
+          },
+          finish(index) {
+            if (index < 0 || index >= nodeTotal || finished[index]) {
+              return
+            }
+            finished[index] = 1
+            completed += 1
+            for (const dependent of dependents[index]) {
+              if (started[dependent] || finished[dependent]) {
+                continue
+              }
+              remaining[dependent] -= 1
+              if (remaining[dependent] <= 0) {
+                enqueueReady(dependent)
+              }
+            }
+          },
+          done() {
+            return completed >= nodeTotal
+          },
+          topoOrder() {
+            const order = []
+            const rem = acyclic.map((list) => list.length)
+            const seen = new Uint8Array(nodeTotal)
+            const inHeap = new Uint8Array(nodeTotal)
+            const heap = createMaxHeap()
+            const pushTopo = (index) => {
+              if (seen[index] || inHeap[index]) {
+                return
+              }
+              inHeap[index] = 1
+              heap.push(index)
+            }
+            for (let index = 0; index < nodeTotal; index++) {
+              if (rem[index] === 0) {
+                pushTopo(index)
+              }
+            }
+            while (order.length < nodeTotal) {
+              let next = heap.pop()
+              if (next < 0) {
+                for (let index = 0; index < nodeTotal; index++) {
+                  if (!seen[index] && (next < 0 || higherPriority(index, next))) {
+                    next = index
+                  }
+                }
+              }
+              if (next < 0) {
+                break
+              }
+              if (seen[next]) {
+                continue
+              }
+              seen[next] = 1
+              order.push(next)
+              for (const dependent of dependents[next]) {
+                if (seen[dependent]) {
+                  continue
+                }
+                rem[dependent] -= 1
+                if (rem[dependent] <= 0) {
+                  pushTopo(dependent)
+                }
+              }
+            }
+            return order
+          },
+        }
+      })()
 
 # build additive manifest.deps ({ version: 1, natives, extra }) for exact reverse-
 # import selective filtering on subsequent runs
@@ -6307,6 +6855,9 @@ task units-main
   save ready, new-array()
   save prewarm-answers, new-array()
   save prewarm-names, new-array()
+  save dag-telemetry, build-nothing()
+  save dag-node-names, new-array()
+  save dag-deps, new-array()
 
   fork test
     hook test, is-above(dirty-indices.length, 0)
@@ -6357,7 +6908,19 @@ task units-main
         hold
           save only-at, member(dirty-indices, 0)
           save only-item, member(order, only-at)
+          save single-dirty, make list
+          single-dirty.push
+            make-dirty-item(only-at, only-item.root, only-item.file, only-item.name, '')
+          save single-meta
+            estimate-dag-node-weights(new-array(), single-dirty, previous, read(term), fs)
+          save dag-node-names, single-meta.names
+          save dag-deps, new-array()
+          dag-deps.push(new-array())
+          save dag-telemetry, create-dag-telemetry(1, dag-node-names, single-meta.bytes)
+          dag-telemetry.mark-ready(0)
+          dag-telemetry.mark-start(0)
           put-member ready, only-at, units-turn(run, only-item.root, only-item.file)
+          dag-telemetry.mark-finish(0)
         miss
           save dirty-items, make list
 
@@ -6421,7 +6984,20 @@ task units-main
           save prewarm-nodes, unified.prewarm-nodes
           save prewarm-count, prewarm-nodes.length
           save total-nodes, add(prewarm-count, dirty-items.length)
-          save queue, make-unified-dag-queue(total-nodes, unified.deps-by-node)
+          save node-meta
+            estimate-dag-node-weights(prewarm-nodes, dirty-items, previous, read(term), fs)
+          save dag-node-names, node-meta.names
+          save dag-telemetry
+            create-dag-telemetry(total-nodes, dag-node-names, node-meta.bytes)
+          save on-node-ready
+            task
+              take node-index, like number
+              like void
+
+              dag-telemetry.mark-ready(node-index)
+          save queue
+            make-unified-dag-queue(total-nodes, unified.deps-by-node, node-meta.weights, on-node-ready)
+          save dag-deps, queue.deps
 
           walk prewarm-nodes
             take site, name pnode
@@ -6472,10 +7048,11 @@ task units-main
                       save ditem, member(dirty-items, minus(node-at, prewarm-count))
                       put-member(ready, ditem.at, read turn)
               save flags, make list
-              fan-out-dag(jobs, flags, work-list, queue, keep)
+              fan-out-dag(jobs, flags, work-list, queue, keep, dag-telemetry)
             miss
               walk queue.topo-order()
                 take site, name node-at
+                dag-telemetry.mark-start(node-at)
                 fork test
                   hook test, is-below(node-at, prewarm-count)
                   hold
@@ -6490,6 +7067,7 @@ task units-main
                     put-member ready
                       ditem.at
                       units-turn(run, ditem.root, ditem.file)
+                dag-telemetry.mark-finish(node-at)
 
   # fold pre-warm foundation observations and engine build stats deterministically
   save pat, 0
@@ -6886,11 +7464,14 @@ task units-main
   save manifest-stats
     collect-manifest-stats(read(term), fs, table, unit-rows, shim-rows)
 
+  save manifest-timings
+    merge-manifest-timings(member(previous, 'timings'), dag-node-names, dag-telemetry)
+
   fork test
     hook test, not(check)
     hold
       write-units-manifest manifest-path
-        make-units-manifest(id, print, table, unit-rows, shim-rows, manifest-deps, kind-prints, manifest-stats)
+        make-units-manifest(id, print, table, unit-rows, shim-rows, manifest-deps, kind-prints, manifest-stats, manifest-timings)
 
   save written, 0
 
@@ -6913,6 +7494,15 @@ task units-main
   save total-units, key-count(unit-rows)
   log 'term port-build --units: {order.length} entries in {seconds} s, {total-units} units ({written} written, {removed} removed, {removed-shims.length} port files removed, largest host/unit/{largest-slug}.ts {largest-bytes} bytes), engine {engine-built.length} unit builds ({distinct} distinct units) and {reused} replays, {keeper-only} port units whose own text differs from another entry\'s emit, {disagree} disagree, {unmatched} emits with no interface found, {foreign} loads naming no unit, table {table-text}'
   log(summary-line(counts, check))
+
+  fork test
+    hook test, and(port-metrics-enabled(), is-something(dag-telemetry))
+    hold
+      save dag-summary
+        summarize-dag-telemetry(dag-node-names, dag-deps, dag-telemetry, jobs)
+      walk dag-summary.lines
+        take site, name metric-line
+        log(metric-line)
 
   fork test
     hook test
