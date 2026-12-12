@@ -286,6 +286,13 @@ task enum-sentinel-prefix
 
   back '\0enum:'
 
+task index-sentinel-key
+  like text
+
+  mark private
+
+  back '\0index:'
+
 bind enumeration-of-value, take value, like dynamic
   like template-enumeration
   case node
@@ -299,8 +306,27 @@ bind enumeration-of-value, take value, like dynamic
   case kotlin
     text '($value as TemplateEnumeration)'
 
+bind index-of-value
+  take value, like dynamic
+  like graph-template-index
+  case node
+    role typescript
+      ({value})
+  case browser
+    role typescript
+      ({value})
+  case rust
+    role rust
+      (({value}).downcast_ref::<GraphTemplateIndex>().expect("graph template index").clone())
+  case swift
+    role swift
+      ({value} as! GraphTemplateIndex)
+  case kotlin
+    role kotlin
+      ({value} as GraphTemplateIndex)
+
 # the graph's table as the build hands it back: the templates `graph-templates`
-# gathered (skipping boxed enumerations stored under the `\0enum:` sentinel)
+# gathered (skipping boxed enumerations and narrow-index sentinels under `\0`)
 task as-templates
   take value
     like hash
@@ -314,11 +340,10 @@ task as-templates
   mark private
 
   save out, make hash
-  save prefix, enum-sentinel-prefix()
 
   walk value.entries()
     take entry
-    fork test, starts-with(entry.first, prefix)
+    fork test, starts-with(entry.first, '\0')
       hold
         turn next
     save out.{entry.first}, template-of-value(entry.second)
@@ -588,9 +613,323 @@ task compare-sources-by-file
 
   back from-texts(left.file, right.file)
 
+task compare-texts-order
+  take left, like text
+  take right, like text
+
+  like ordering
+
+  mark private
+
+  back from-texts(left, right)
+
+# ---- narrow declaration-scoped template & enumeration hashing ----
+
+form cst-template-refs
+  mark shared
+  link fuses, like list, like text
+  link enum-reads, like list, like text
+  link fuse-arg-words, like list, like text
+  link has-dynamic-read, like boolean
+  link has-dynamic-interp, like boolean
+
+task plain-name-word
+  take given, like node
+
+  like text
+
+  mark private
+
+  sift given
+    case name
+      link parts
+      save pieces, make list
+      walk parts
+        take part
+        sift part
+          case chunk
+            link text, name chunk-text
+            push(pieces, chunk-text)
+          case interpolation
+            back ''
+          miss back ''
+      back join(pieces, '')
+    case group
+      fork test, is-equal(nodes.length, 1)
+        hold
+          back plain-name-word(get(nodes, 0))
+      back ''
+    miss back ''
+
+task node-has-interpolation
+  take given, like node
+
+  like boolean
+
+  mark private
+  mark roam
+
+  sift given
+    case name
+      link parts
+      walk parts
+        take part
+        sift part
+          case interpolation
+            back true
+          miss turn next
+      back false
+    case group
+      walk nodes
+        take child
+        fork test, node-has-interpolation(child)
+          hold
+            back true
+      back false
+    case text
+      link parts
+      walk parts
+        take part
+        sift part
+          case interpolation
+            back true
+          miss turn next
+      back false
+    case interpolation
+      back true
+    miss back false
+
+task group-head-word
+  take given, like node
+
+  like text
+
+  mark private
+
+  sift given
+    case group
+      fork test, is-above(nodes.length, 0)
+        hold
+          back plain-name-word(get(nodes, 0))
+      back ''
+    miss back ''
+
+task push-unique-text
+  take items, like list, like text
+  take seen
+    like hash
+      like text
+      like boolean
+  take value, like text
+
+  like void
+
+  mark private
+
+  fork test, or(is-equal(value, ''), seen.has(value))
+    hold
+      back
+  save seen.{value}, true
+  push(items, value)
+
+task scan-node-template-refs
+  take given, like node
+  take refs, like cst-template-refs
+  take seen-fuses
+    like hash
+      like text
+      like boolean
+  take seen-enums
+    like hash
+      like text
+      like boolean
+  take seen-args
+    like hash
+      like text
+      like boolean
+  take inside-fuse-args, like boolean
+
+  like void
+
+  mark private
+  mark roam
+
+  sift given
+    case group
+      fork test, is-equal(nodes.length, 0)
+        hold
+          back
+      save head, group-head-word(given)
+      # Skip nested `tree` definitions when scanning a consumer unit; template
+      # bodies are indexed individually by `graph-templates`.
+      fork test, is-equal(head, 'tree')
+        hold
+          back
+      fork test, and(is-equal(head, 'fuse'), is-above(nodes.length, 1))
+        hold
+          save target, get(nodes, 1)
+          save target-head, group-head-word(target)
+          fork test, is-equal(target-head, 'read')
+            hold
+              save refs.has-dynamic-read, true
+            miss
+              fork test, node-has-interpolation(target)
+                hold
+                  save refs.has-dynamic-interp, true
+                miss
+                  save target-name, plain-name-word(target)
+                  push-unique-text(refs.fuses, seen-fuses, target-name)
+          save at, 2
+          walk test
+            hook test, is-below(at, nodes.length)
+            hook hold
+              scan-node-template-refs(get(nodes, at), refs, seen-fuses, seen-enums, seen-args, true)
+              save at, add(at, 1)
+          back
+      fork test, is-equal(head, 'walk')
+        hold
+          save at, 1
+          walk test
+            hook test, is-below(at, nodes.length)
+            hook hold
+              save child, get(nodes, at)
+              fork test, is-equal(group-head-word(child), 'read')
+                hold
+                  sift child
+                    case group
+                      fork test, is-above(nodes.length, 1)
+                        hold
+                          save iter-word, plain-name-word(get(nodes, 1))
+                          push-unique-text(refs.enum-reads, seen-enums, iter-word)
+                    miss save nothing, 0
+              scan-node-template-refs(child, refs, seen-fuses, seen-enums, seen-args, inside-fuse-args)
+              save at, add(at, 1)
+          back
+      fork test, inside-fuse-args
+        hold
+          fork test, and(is-equal(head, 'read'), is-above(nodes.length, 1))
+            hold
+              save read-word, plain-name-word(get(nodes, 1))
+              push-unique-text(refs.fuse-arg-words, seen-args, read-word)
+            miss
+              fork test, is-equal(nodes.length, 1)
+                hold
+                  save bare-word, plain-name-word(get(nodes, 0))
+                  push-unique-text(refs.fuse-arg-words, seen-args, bare-word)
+      save at, 0
+      walk test
+        hook test, is-below(at, nodes.length)
+        hook hold
+          scan-node-template-refs(get(nodes, at), refs, seen-fuses, seen-enums, seen-args, inside-fuse-args)
+          save at, add(at, 1)
+    case name
+      fork test, inside-fuse-args
+        hold
+          push-unique-text(refs.fuse-arg-words, seen-args, plain-name-word(given))
+    miss save nothing, 0
+
+task scan-nodes-template-refs
+  take items, like list, like node
+
+  like cst-template-refs
+
+  mark private
+
+  save refs
+    make cst-template-refs
+      bind fuses, make list
+      bind enum-reads, make list
+      bind fuse-arg-words, make list
+      bind has-dynamic-read, false
+      bind has-dynamic-interp, false
+  save seen-fuses, make hash
+  save seen-enums, make hash
+  save seen-args, make hash
+
+  walk items
+    take item
+    scan-node-template-refs(item, refs, seen-fuses, seen-enums, seen-args, false)
+  back refs
+
+task template-canonical-hash
+  take given, like tree-template
+
+  like text
+
+  mark private
+
+  save parts, make list
+  push(parts, 'P:{given.params.length}:')
+  walk given.params
+    take param
+    push(parts, '{param.length}:{param};')
+  save hole-names, sort(given.holes.keys(), compare-texts-order)
+  push(parts, 'H:{hole-names.length}:')
+  walk hole-names
+    take hole-name
+    save hole, given.holes.get(hole-name)
+    push(parts, '{hole-name.length}:{hole-name}:')
+    sift hole.kind
+      case some
+        link kind-text
+        push(parts, 'K({kind-text.length}:{kind-text})')
+      case none
+        push(parts, 'KN')
+    sift hole.fallback
+      case some
+        link fallback-node
+        push(parts, 'F({cst-hash-trivia-free(fallback-node)})')
+      case none
+        push(parts, 'FN')
+    push(parts, ';')
+  sift given.sites
+    case some
+      link site-names
+      push(parts, 'S:{site-names.length}:')
+      walk site-names
+        take site-name
+        push(parts, '{site-name.length}:{site-name};')
+    case none
+      push(parts, 'SN;')
+  push(parts, 'B:{cst-canonical-list-hash(given.body)}')
+  back hash-key(join(parts, ''))
+
+task enumeration-canonical-hash
+  take items, like list, like text
+
+  like text
+
+  mark private
+
+  save parts, make list
+  push(parts, 'E:{items.length}:')
+  walk items
+    take item
+    push(parts, '{item.length}:{item};')
+  back hash-key(join(parts, ''))
+
+task empty-template-index
+  take fallback-key, like text
+
+  like graph-template-index
+
+  mark private
+
+  back
+    make graph-template-index
+      bind template-key, fallback-key
+      bind template-hashes, make hash
+      bind enumeration-hashes, make hash
+      bind template-callees, make hash
+      bind template-enums, make hash
+      bind template-dynamic-read, make hash
+      bind template-dynamic-interp, make hash
+
 # Every `tree` template and `host <name> / term ...` enumeration the graph defines,
-# gathered before any module mills in deterministic path-sorted order with length-
-# prefixed fingerprinting so walk order and boundary shifts never poison or miss cache
+# gathered before any module mills in deterministic path-sorted order. Hashes ONLY
+# the extracted canonical template and enumeration declarations (never whole file
+# text or raw paths) using O(N) list+join so unrelated task/comment edits never
+# invalidate template consumers.
 task graph-templates
   take sources, like list, like token-source
   take parsed
@@ -612,8 +951,6 @@ task graph-templates
         push(candidates, unit)
   save ordered, sort(candidates, compare-sources-by-file)
   save templates, no-templates()
-  save fingerprint-text, ''
-  save definition-count, 0
 
   walk ordered
     take unit
@@ -627,20 +964,276 @@ task graph-templates
     fork test, is-equal(unit-definitions, 0)
       hold
         turn next
-    save definition-count, add(definition-count, unit-definitions)
-    save fingerprint-text
-      '{fingerprint-text}{unit.file.length}:{unit.file}:{unit.text.length}:{unit.text}'
     save templates, merge-templates(templates, found-templates)
     save templates, merge-enumerations(templates, found-enums)
-  save key, ''
 
-  fork test, is-above(definition-count, 0)
+  save merged-templates, as-templates(templates)
+  save merged-enums, as-enumerations(templates)
+  save sorted-template-names, sort(merged-templates.keys(), compare-texts-order)
+  save sorted-enum-names, sort(merged-enums.keys(), compare-texts-order)
+
+  save template-hashes, make hash
+  save enumeration-hashes, make hash
+  save template-callees, make hash
+  save template-enums, make hash
+  save template-dynamic-read, make hash
+  save template-dynamic-interp, make hash
+  save fingerprint-parts, make list
+
+  walk sorted-template-names
+    take template-name
+    save definition, merged-templates.get(template-name)
+    save digest, template-canonical-hash(definition)
+    save template-hashes.{template-name}, digest
+    save body-refs, scan-nodes-template-refs(definition.body)
+    save template-callees.{template-name}, body-refs.fuses
+    save template-enums.{template-name}, body-refs.enum-reads
+    fork test, body-refs.has-dynamic-read
+      hold
+        save template-dynamic-read.{template-name}, true
+    fork test, body-refs.has-dynamic-interp
+      hold
+        save template-dynamic-interp.{template-name}, true
+    push(fingerprint-parts, 'T:{template-name.length}:{template-name}:{digest}')
+
+  walk sorted-enum-names
+    take enum-name
+    save items, merged-enums.get(enum-name)
+    save digest, enumeration-canonical-hash(items)
+    save enumeration-hashes.{enum-name}, digest
+    push(fingerprint-parts, 'E:{enum-name.length}:{enum-name}:{digest}')
+
+  save key, ''
+  fork test, is-above(fingerprint-parts.length, 0)
     hold
-      save key, hash-key(fingerprint-text)
+      save key, hash-key(join(fingerprint-parts, '\n'))
+
+  save index
+    make graph-template-index
+      bind template-key, key
+      bind template-hashes, template-hashes
+      bind enumeration-hashes, enumeration-hashes
+      bind template-callees, template-callees
+      bind template-enums, template-enums
+      bind template-dynamic-read, template-dynamic-read
+      bind template-dynamic-interp, template-dynamic-interp
+  save sentinel, index-sentinel-key()
+  save templates.{sentinel}, index
+
   back
     make graph-template-set
       bind templates, templates
       bind template-key, key
+      bind template-hashes, template-hashes
+      bind enumeration-hashes, enumeration-hashes
+      bind template-callees, template-callees
+      bind index, make some, index
+
+# Compute a per-unit narrow template fingerprint from `tree` and `index`,
+# including only the transitive `fuse` templates, referenced enumerations, and
+# negative-lookup tags (`missing:<name>`) that `tree` can actually observe.
+task unit-template-key-from-index
+  take tree, like root-node
+  take index, like graph-template-index
+  take role, like text
+
+  like text
+
+  fork test, is-equal(role, 'view')
+    hold
+      back index.template-key
+
+  save top-nodes, make list
+  sift tree
+    case root
+      link nodes
+      save top-nodes, nodes
+
+  save refs, scan-nodes-template-refs(top-nodes)
+  fork test, refs.has-dynamic-interp
+    hold
+      back index.template-key
+
+  save visited-templates, make hash
+  save visited-enums, make hash
+  save queue, make list
+  save enum-queue, make list
+  save entries, make list
+  save uses-dynamic-read, refs.has-dynamic-read
+
+  walk refs.fuses
+    take name
+    push(queue, name)
+  walk refs.enum-reads
+    take ename
+    push(enum-queue, ename)
+
+  save head-index, 0
+  walk test
+    hook test, is-below(head-index, queue.length)
+    hook hold
+      save current, get(queue, head-index)
+      save head-index, add(head-index, 1)
+      fork test, visited-templates.has(current)
+        hold
+          turn next
+      save visited-templates.{current}, true
+      fork test, index.template-hashes.has(current)
+        hold
+          save digest, index.template-hashes.get(current)
+          push(entries, 'T+:{current.length}:{current}:{digest}')
+          fork test, index.template-dynamic-interp.has(current)
+            hold
+              back index.template-key
+          fork test, index.template-dynamic-read.has(current)
+            hold
+              save uses-dynamic-read, true
+          fork test, index.template-callees.has(current)
+            hold
+              walk index.template-callees.get(current)
+                take callee
+                fork test, not(visited-templates.has(callee))
+                  hold
+                    push(queue, callee)
+          fork test, index.template-enums.has(current)
+            hold
+              walk index.template-enums.get(current)
+                take ename
+                push(enum-queue, ename)
+        miss
+          push(entries, 'T-:{current.length}:{current}')
+
+  # When any reached template uses dynamic `fuse read <param>`, any argument word
+  # passed at the caller's `fuse` sites can resolve to a template or enumeration.
+  fork test, uses-dynamic-read
+    hold
+      walk refs.fuse-arg-words
+        take word
+        fork test, index.template-hashes.has(word)
+          hold
+            fork test, not(visited-templates.has(word))
+              hold
+                push(queue, word)
+          miss
+            fork test, index.enumeration-hashes.has(word)
+              hold
+                push(enum-queue, word)
+              miss
+                push(entries, 'A-:{word.length}:{word}')
+      walk test
+        hook test, is-below(head-index, queue.length)
+        hook hold
+          save current, get(queue, head-index)
+          save head-index, add(head-index, 1)
+          fork test, visited-templates.has(current)
+            hold
+              turn next
+          save visited-templates.{current}, true
+          fork test, index.template-hashes.has(current)
+            hold
+              save digest, index.template-hashes.get(current)
+              push(entries, 'T+:{current.length}:{current}:{digest}')
+              fork test, index.template-dynamic-interp.has(current)
+                hold
+                  back index.template-key
+              fork test, index.template-callees.has(current)
+                hold
+                  walk index.template-callees.get(current)
+                    take callee
+                    fork test, not(visited-templates.has(callee))
+                      hold
+                        push(queue, callee)
+              fork test, index.template-enums.has(current)
+                hold
+                  walk index.template-enums.get(current)
+                    take ename
+                    push(enum-queue, ename)
+            miss
+              push(entries, 'T-:{current.length}:{current}')
+
+  walk enum-queue
+    take ename
+    fork test, visited-enums.has(ename)
+      hold
+        turn next
+    save visited-enums.{ename}, true
+    fork test, index.enumeration-hashes.has(ename)
+      hold
+        save edigest, index.enumeration-hashes.get(ename)
+        push(entries, 'E+:{ename.length}:{ename}:{edigest}')
+      miss
+        push(entries, 'E-:{ename.length}:{ename}')
+
+  fork test, is-equal(entries.length, 0)
+    hold
+      back ''
+
+  save ordered-entries, sort(entries, compare-texts-order)
+  back hash-key(join(ordered-entries, '\n'))
+
+# Compute the narrow template cache key for one unit given a `graph-template-set`.
+task unit-template-key
+  take unit, like token-source
+  take parsed
+    like task
+      take unit, like token-source
+      like parse-result
+  take template-set, like graph-template-set
+  take role, like text
+
+  like text
+
+  fork test, is-equal(role, 'view')
+    hold
+      back template-set.template-key
+  fork test, not(writes-fuse(unit.text))
+    hold
+      back ''
+  save read, parsed(unit)
+  fork test, not(read.ok)
+    hold
+      back template-set.template-key
+  sift template-set.index
+    case some
+      link held
+      back unit-template-key-from-index(read.tree, held, role)
+    case none
+      back template-set.template-key
+
+# Compute the narrow template cache key from the `templates` table passed into
+# `milled-module`, reading the precomputed `graph-template-index` sentinel when
+# present.
+task narrow-template-key
+  take unit, like token-source
+  take parsed
+    like task
+      take unit, like token-source
+      like parse-result
+  take templates
+    like hash
+      like text
+      like dynamic
+  take fallback-key, like text
+  take role, like text
+
+  like text
+
+  fork test, is-equal(role, 'view')
+    hold
+      back fallback-key
+  fork test, not(writes-fuse(unit.text))
+    hold
+      back ''
+  save read, parsed(unit)
+  fork test, not(read.ok)
+    hold
+      back fallback-key
+  save sentinel, index-sentinel-key()
+  fork test, templates.has(sentinel)
+    hold
+      save index, index-of-value(templates.get(sentinel))
+      back unit-template-key-from-index(read.tree, index, role)
+  back unit-template-key-from-index(read.tree, empty-template-index(fallback-key), role)
 
 # ---- the entry's own warnings ----
 # a diagnostic at a span of the entry, the span carrying its file
