@@ -103,8 +103,10 @@ load ./query-engine
   find make-query-database
   find set-query-input
   find read-query-input
+  find read-derived-query
+  find record-missing-dependency
   find query-memo
-  find sync-file-declarations
+  find sync-file-declarations-with-bump
   find query-entry-of
 
 load ../parser/words
@@ -539,6 +541,13 @@ form separate-run
       like hash
         like number
         like boolean
+  # each unit's transitive dependency units sorted once in dependency order
+  link reach-ordered, like list, like list, like number
+  # cached `imports:...` slugs field per unit for its full transitive reach
+  link reach-slugs
+    like hash
+      like number
+      like text
   # whether a proof above a unit runs its bodies
   link under-proof, like list, like boolean
   # each unit's place among the run's units sorted by their names (unit-ranks): an
@@ -1250,7 +1259,7 @@ task key-as
 
   # the import names of every unit reached: a renamed deck moves the name key's
   # pointer, which then asks the name key
-  push(fields, slugs-field(run, reach-sorted(run, state.at)))
+  push(fields, reach-slugs-field(run, state.at))
   walk state.dep-hashes
     take one
     push(fields, one)
@@ -1388,10 +1397,12 @@ task cst-file-hash
   fork test, parsed.ok
     hold
       save digest, root-cst-hash-trivia-free(parsed.tree)
-      sync-file-declarations(run.query-database, file, parsed.tree)
     miss
       save digest, canonical-content-hash(run.given.state.hashes, unit.text)
-  set-query-input(run.query-database, 'source-cst:{file}', digest, digest)
+  save outcome, set-query-input(run.query-database, 'source-cst:{file}', digest, digest)
+  fork test, parsed.ok
+    hold
+      sync-file-declarations-with-bump(run.query-database, file, parsed.tree, not(outcome.backdated))
   back digest
 
 # a file's canonical trivia-free part of the key: portable path plus trivia-free CST hash
@@ -1462,7 +1473,7 @@ task key-as-canonical
   mark private
 
   save fields, own-key-canonical(run, state, checked-as)
-  push(fields, slugs-field(run, reach-sorted(run, state.at)))
+  push(fields, reach-slugs-field(run, state.at))
 
   walk state.dep-hashes
     take one
@@ -1528,6 +1539,23 @@ task slugs-field
     push(written, get(run.unit-slugs, u))
   save joined, join(sort(written, from-texts), '+')
   back 'imports:{joined}'
+
+# cached import-names field for one unit's full transitive reach
+task reach-slugs-field
+  take run, like separate-run
+  take unit-at, like number
+
+  like text
+
+  mark private
+  mark roam
+
+  fork test, run.reach-slugs.has(unit-at)
+    hold
+      back run.reach-slugs.get(unit-at)
+  save field, slugs-field(run, reach-sorted(run, unit-at))
+  run.reach-slugs.set(unit-at, field)
+  back field
 
 # THE UNITS A UNIT CAN IMPORT: those holding a definition its name walk reaches
 # (names.tree `names-reached-indexed`, the
@@ -1696,7 +1724,7 @@ task used-of
   save state.used, make some, made
   back made
 
-# a unit's reach in dependency order
+# a unit's reach in dependency order (pre-sorted once per `separate-run`)
 task reach-sorted
   take run, like separate-run
   take unit-at, like number
@@ -1705,8 +1733,7 @@ task reach-sorted
 
   mark private
 
-  save reached, get(run.reach, unit-at)
-  back sort(reached.keys(), from-numbers)
+  back get(run.reach-ordered, unit-at)
 
 # EACH UNIT'S RANK, the order its name key lists the reached definitions in: the
 # units sorted by their files, each deck's
@@ -1936,7 +1963,7 @@ task scope-print
 
   save fields, make list
   push(fields, 'scope')
-  push(fields, slugs-field(run, reach-sorted(run, state.at)))
+  push(fields, reach-slugs-field(run, state.at))
 
   walk state.dep-hashes
     take one
@@ -2959,13 +2986,14 @@ task take-built-answer
   save state.built-answer, make none
   back found
 
-# the unit checked as `checked-as`: this run's answer first, then the cache (memory,
-# then disk; raw key first, then canonical trivia-free key for clean units when
-# source maps are off), then a build
+# the unit checked as `checked-as`: this run's answer first, then the cache (raw
+# in-memory, then raw disk fast path BEFORE any canonical parsing/hashing, then
+# canonical in-memory and disk for clean units when source maps are off), then a build
 task answer-unit
   take run, like separate-run
   take state, like unit-state
   take checked-as, like text
+  take precomputed-key, like maybe, like text
 
   like unit-answer
 
@@ -2973,19 +3001,57 @@ task answer-unit
 
   save given, run.given
   save state.answering, checked-as
-  save key, key-as(run, state, checked-as)
+  save key, ''
+  sift precomputed-key
+    case some
+      link known
+      save key, known
+    case none
+      save key, key-as(run, state, checked-as)
   save allow-canon, canonical-allowed(run)
   save canon-key, ''
-  save found, make none
 
+  # Step 0a: in-memory raw hit (zero parsing, zero canonical hashing)
   fork test, and(given.has-units, given.units.has(key))
     hold
-      save memo-held, given.units.get(key)
-      save found, make some, memo-held
-  fork test, and(given.has-units, allow-canon)
+      back given.units.get(key)
+
+  save answer, refused-unit(make list)
+
+  fork test, given.has-cache
     hold
-      sift found
+      # whether the store answered without building: `ran` is set by a build in
+      # this lookup alone
+      save ran-before, state.ran
+      save state.ran, false
+      save state.built-answer, make none
+      save job, job-of(run, state, checked-as)
+      save cached-read, given.cached-read
+      save verify-hit, given.verify-hit
+      save resolved, false
+      save from-memory-canon, false
+      save hit-canonical, false
+      save hit-named, ''
+      save stored, ''
+      # Step A: raw surface fast path (unchanged file, zero mill, zero parse,
+      # zero canonical hash — checked BEFORE any canonical lookup)
+      sift cached-read('name', 'surface:{key}', job)
+        case some
+          link raw-named
+          sift stored-by-trace(run, state, raw-named, job)
+            case some
+              link held
+              save stored, held
+              save hit-named, raw-named
+              save answer, from-store(run, state, stored)
+              save resolved, true
+            case none
+              save nothing, 0
         case none
+          save nothing, 0
+      # Step 0c: in-memory canonical hit (only after raw memory and disk Step A miss)
+      fork test, and(not(resolved), and(given.has-units, allow-canon))
+        hold
           save canon-key, key-as-canonical(run, state, checked-as)
           save canon-memo-key, 'canon:{canon-key}'
           fork test, given.units.has(canon-memo-key)
@@ -2993,132 +3059,112 @@ task answer-unit
               save memo-held, given.units.get(canon-memo-key)
               fork test, is-canonically-reusable(run, memo-held)
                 hold
-                  save found, make some, memo-held
-        case some
-          save nothing, 0
-  save answer, refused-unit(make list)
-
-  sift found
-    case some
-      link memo
-      save answer, memo
-    case none
-      fork test, given.has-cache
-        hold
-          # whether the store answered without building: `ran` is set by a build in
-          # this lookup alone
-          save ran-before, state.ran
-          save state.ran, false
-          save state.built-answer, make none
-          save job, job-of(run, state, checked-as)
-          save cached-read, given.cached-read
-          save verify-hit, given.verify-hit
-          save resolved, false
-          save hit-canonical, false
-          save hit-named, ''
-          save stored, ''
-          # Step A: raw surface fast path (unchanged file, zero mill, zero canonical hash)
-          sift cached-read('name', 'surface:{key}', job)
-            case some
-              link raw-named
-              sift stored-by-trace(run, state, raw-named, job)
-                case some
-                  link held
-                  save stored, held
-                  save hit-named, raw-named
-                  save answer, from-store(run, state, stored)
+                  save answer, memo-held
                   save resolved, true
-                case none
-                  save nothing, 0
+                  save from-memory-canon, true
+      # Step B: canonical surface fast path (comment/formatting edit on clean unit,
+      # zero mill, zero typecheck, zero proof, zero emit)
+      fork test, and(not(resolved), allow-canon)
+        hold
+          fork test, is-equal(canon-key, '')
+            hold
+              save canon-key, key-as-canonical(run, state, checked-as)
+          sift try-canonical-fast(run, state, canon-key, job)
+            case some
+              link chit
+              save stored, chit.stored
+              save hit-named, chit.named
+              save answer, chit.answer
+              save hit-canonical, true
+              save resolved, true
             case none
               save nothing, 0
-          # Step B: canonical surface fast path (comment/formatting edit on clean unit,
-          # zero mill, zero parse, zero typecheck, zero proof, zero emit)
-          fork test, and(not(resolved), allow-canon)
-            hold
-              fork test, is-equal(canon-key, '')
+      # Steps C-E: raw name-level lookup, canonical name-level lookup, then build
+      fork test, not(resolved)
+        hold
+          save named, named-key-of(run, state, checked-as, key)
+          sift stored-by-trace(run, state, named, job)
+            case some
+              link held
+              save stored, held
+              save hit-named, named
+              save answer, from-store(run, state, stored)
+            case none
+              save canon-hit-found, false
+              fork test, allow-canon
                 hold
-                  save canon-key, key-as-canonical(run, state, checked-as)
-              sift try-canonical-fast(run, state, canon-key, job)
-                case some
-                  link chit
-                  save stored, chit.stored
-                  save hit-named, chit.named
-                  save answer, chit.answer
-                  save hit-canonical, true
-                  save resolved, true
-                case none
-                  save nothing, 0
-          # Steps C-E: raw name-level lookup, canonical name-level lookup, then build
-          fork test, not(resolved)
-            hold
-              save named, named-key-of(run, state, checked-as, key)
-              sift stored-by-trace(run, state, named, job)
-                case some
-                  link held
-                  save stored, held
-                  save hit-named, named
-                  save answer, from-store(run, state, stored)
-                case none
-                  save canon-hit-found, false
-                  fork test, allow-canon
+                  fork test, is-equal(canon-key, '')
                     hold
-                      fork test, is-equal(canon-key, '')
-                        hold
-                          save canon-key, key-as-canonical(run, state, checked-as)
-                      sift try-canonical-named(run, state, checked-as, canon-key, job)
-                        case some
-                          link chit
-                          save stored, chit.stored
-                          save hit-named, chit.named
-                          save answer, chit.answer
-                          save hit-canonical, true
-                          save canon-hit-found, true
-                        case none
-                          save nothing, 0
-                  fork test, not(canon-hit-found)
-                    hold
-                      fork test, and(allow-canon, is-equal(canon-key, ''))
-                        hold
-                          save canon-key, key-as-canonical(run, state, checked-as)
-                      save stored, stored-after-build(run, state, named, canon-key, allow-canon, checked-as, job)
-                      save hit-named, named
-                      sift take-built-answer(state)
-                        case some
-                          link fresh
-                          save answer, fresh
-                        case none
-                          save answer, from-store(run, state, stored)
-          save hit, not(state.ran)
-          save state.ran, or(ran-before, state.ran)
-          # `hits`: a stored answer built again from nothing must match (byte-for-byte
-          # on raw hits; clean + interface-hash + file set + trace on canonical hits)
-          fork test, and(hit, verify-hit(hit-named))
-            hold
-              fork test, hit-canonical
-                hold
-                  verify-canonical-hit(run, state, checked-as, hit-named, answer, job)
-                miss
-                  save store, given.store
-                  verify-same 'hits'
-                    state.label
-                    stored
-                    portable-write(run.portable, store(make-unit(run, state, checked-as)))
-                  sift cached-read('trace', 'trace:{hit-named}', job)
+                      save canon-key, key-as-canonical(run, state, checked-as)
+                  sift try-canonical-named(run, state, checked-as, canon-key, job)
                     case some
-                      link pointer
-                      verify-same 'hits trace'
-                        state.label
-                        pointer
-                        pointer-text(run, state.trace)
+                      link chit
+                      save stored, chit.stored
+                      save hit-named, chit.named
+                      save answer, chit.answer
+                      save hit-canonical, true
+                      save canon-hit-found, true
                     case none
                       save nothing, 0
-        miss
+              fork test, not(canon-hit-found)
+                hold
+                  fork test, and(allow-canon, is-equal(canon-key, ''))
+                    hold
+                      save canon-key, key-as-canonical(run, state, checked-as)
+                  save stored, stored-after-build(run, state, named, canon-key, allow-canon, checked-as, job)
+                  save hit-named, named
+                  sift take-built-answer(state)
+                    case some
+                      link fresh
+                      save answer, fresh
+                    case none
+                      save answer, from-store(run, state, stored)
+      save hit, and(not(from-memory-canon), not(state.ran))
+      save state.ran, or(ran-before, state.ran)
+      # `hits`: a stored answer built again from nothing must match (byte-for-byte
+      # on raw hits; clean + interface-hash + file set + trace on canonical hits)
+      fork test, and(hit, verify-hit(hit-named))
+        hold
+          fork test, hit-canonical
+            hold
+              verify-canonical-hit(run, state, checked-as, hit-named, answer, job)
+            miss
+              save store, given.store
+              verify-same 'hits'
+                state.label
+                stored
+                portable-write(run.portable, store(make-unit(run, state, checked-as)))
+              sift cached-read('trace', 'trace:{hit-named}', job)
+                case some
+                  link pointer
+                  verify-same 'hits trace'
+                    state.label
+                    pointer
+                    pointer-text(run, state.trace)
+                case none
+                  save nothing, 0
+    miss
+      save found-canon, false
+      fork test, and(given.has-units, allow-canon)
+        hold
+          save canon-key, key-as-canonical(run, state, checked-as)
+          save canon-memo-key, 'canon:{canon-key}'
+          fork test, given.units.has(canon-memo-key)
+            hold
+              save memo-held, given.units.get(canon-memo-key)
+              fork test, is-canonically-reusable(run, memo-held)
+                hold
+                  save answer, memo-held
+                  save found-canon, true
+      fork test, not(found-canon)
+        hold
           save answer, built-now(run, state, checked-as)
   fork test, given.has-units
     hold
       save given.units.{key}, answer
-      fork test, and(allow-canon, is-canonically-reusable(run, answer))
+      # Only populate `canon:{canon-key}` when we built or already computed
+      # `canon-key`, so raw disk Step A hits never trigger canonical parsing.
+      fork test, and(allow-canon, and(or(state.ran, is-unequal(canon-key, '')), is-canonically-reusable(run, answer)))
         hold
           fork test, is-equal(canon-key, '')
             hold
@@ -3328,12 +3374,12 @@ task canonical-unit-label
     push(written, portable-write(held, file))
   back join(sort(written, from-texts), '+')
 
-# partition a unit graph into deterministic topological waves: level 0 holds all
-# leaf units with zero dependencies,
-# level k holds units whose deepest dependency sits in level k - 1, and units inside
-# each wave are ordered by their
-# canonical portable label so scheduling order never depends on file or edge
-# discovery order
+# partition a unit graph into deterministic topological waves in single-pass
+# O(V + E) Kahn order: level 0 holds all leaf units with zero dependencies,
+# level k holds units whose deepest dependency sits in level k - 1, and units
+# inside each wave are ordered by their canonical portable label so scheduling
+# order never depends on file or edge discovery order. Any uncondensed cycles
+# are broken deterministically by canonical label.
 task unit-waves
   take order, like list, like list, like text
   take edges
@@ -3356,6 +3402,9 @@ task unit-waves
       like number
     make hash
   save labels, make list
+  save dependents
+    like list, like list, like number
+    make list
   save ui, 0
 
   walk order
@@ -3364,21 +3413,32 @@ task unit-waves
       take file
       save unit-of.{file}, ui
     push(labels, canonical-unit-label(group, held))
+    push(dependents, make list)
     save ui, add(ui, 1)
-  # direct inter-unit dependencies for each unit (ignoring self-edges and files
-  # outside `order`)
-  save direct-deps, like list, like list, like number
-    make list
+
+  # Build reverse adjacency (`dependents`) and per-unit dependency counts
+  # (`in-degree`) in one O(V + E) pass, ignoring self-edges and external files.
+  save in-degree
+    like hash
+      like number
+      like number
+    make hash
+  save levels
+    like hash
+      like number
+      like number
+    make hash
+  save queue, make list
   save ui, 0
 
   walk order
     take group
-    save deps, make list
     save seen
       like hash
         like number
         like boolean
       make hash
+    save degree, 0
     walk group
       take file
       walk get-or-default(edges, file, make list)
@@ -3389,82 +3449,144 @@ task unit-waves
             fork test, and(not(is-equal(du, ui)), not(seen.has(du)))
               hold
                 save seen.{du}, true
-                push(deps, du)
-    push(direct-deps, deps)
+                push(get(dependents, du), ui)
+                save degree, add(degree, 1)
+    save in-degree.{ui}, degree
+    save levels.{ui}, 0
+    fork test, is-equal(degree, 0)
+      hold
+        push(queue, ui)
     save ui, add(ui, 1)
-  # monotone fixpoint for topological depth (bounded by `count + 1` iterations on
-  # the condensed DAG)
-  save levels
+
+  # Single-pass O(V + E) Kahn topological wave assignment.
+  save visited
     like hash
       like number
-      like number
+      like boolean
     make hash
-  save ui, 0
-
-  walk test
-    hook test, is-below(ui, count)
-    hook hold
-      save levels.{ui}, 0
-      save ui, add(ui, 1)
-  save pass, 0
-  save changed, true
-
-  walk test
-    hook test, and(changed, is-maximum(pass, count))
-    hook hold
-      save changed, false
-      save ui, 0
-      walk test
-        hook test, is-below(ui, count)
-        hook hold
-          save current, get-or-default(levels, ui, 0)
-          save best, current
-          walk get(direct-deps, ui)
-            take du
-            save cand, add(get-or-default(levels, du, 0), 1)
-            fork test, is-above(cand, best)
-              hold
-                save best, cand
-          fork test, is-above(best, current)
-            hold
-              save levels.{ui}, best
-              save changed, true
-          save ui, add(ui, 1)
-      save pass, add(pass, 1)
+  save visited-count, 0
+  save head, 0
   save max-level, 0
+  save guard, 0
+
+  walk test
+    hook test, and(is-below(visited-count, count), is-maximum(guard, count))
+    hook hold
+      walk test
+        hook test, is-below(head, queue.length)
+        hook hold
+          save current, get(queue, head)
+          save head, add(head, 1)
+          fork test, visited.has(current)
+            hold
+              turn next
+          save visited.{current}, true
+          save visited-count, add(visited-count, 1)
+          save current-level, get-or-default(levels, current, 0)
+          fork test, is-above(current-level, max-level)
+            hold
+              save max-level, current-level
+          save next-level, add(current-level, 1)
+          walk get(dependents, current)
+            take child
+            fork test, not(visited.has(child))
+              hold
+                save child-level, get-or-default(levels, child, 0)
+                fork test, is-above(next-level, child-level)
+                  hold
+                    save levels.{child}, next-level
+                save remaining, subtract(get-or-default(in-degree, child, 0), 1)
+                save in-degree.{child}, remaining
+                fork test, is-equal(remaining, 0)
+                  hold
+                    push(queue, child)
+      # Deterministic cycle fallback: if an uncondensed cyclic graph was passed
+      # directly to `unit-waves`, pick the unvisited node with an unvisited
+      # dependent (falling back to any unvisited node) whose canonical label is
+      # lexicographically smallest, release it, and continue Kahn draining.
+      fork test, is-below(visited-count, count)
+        hold
+          save chosen, -1
+          save chosen-has-dependent, false
+          save chosen-label, ''
+          save candidate, 0
+          walk test
+            hook test, is-below(candidate, count)
+            hook hold
+              fork test, not(visited.has(candidate))
+                hold
+                  save has-unvisited-dependent, false
+                  walk get(dependents, candidate)
+                    take child
+                    fork test, not(visited.has(child))
+                      hold
+                        save has-unvisited-dependent, true
+                        halt
+                  save candidate-label, get(labels, candidate)
+                  save better, false
+                  fork test, is-equal(chosen, -1)
+                    hold
+                      save better, true
+                    miss
+                      fork test, and(has-unvisited-dependent, not(chosen-has-dependent))
+                        hold
+                          save better, true
+                        miss
+                          fork test, is-equal(has-unvisited-dependent, chosen-has-dependent)
+                            hold
+                              fork test, from-texts(candidate-label, chosen-label).is-less()
+                                hold
+                                  save better, true
+                  fork test, better
+                    hold
+                      save chosen, candidate
+                      save chosen-has-dependent, has-unvisited-dependent
+                      save chosen-label, candidate-label
+              save candidate, add(candidate, 1)
+          fork test, is-minimum(chosen, 0)
+            hold
+              save in-degree.{chosen}, 0
+              push(queue, chosen)
+      save guard, add(guard, 1)
+
+  # Single-pass O(V) bucketing by wave level (eliminating O(max-level * V) rescans).
+  save buckets
+    like list, like list, like number
+    make list
+  save lvl, 0
+
+  walk test
+    hook test, is-maximum(lvl, max-level)
+    hook hold
+      push(buckets, make list)
+      save lvl, add(lvl, 1)
   save ui, 0
 
   walk test
     hook test, is-below(ui, count)
     hook hold
-      save lvl, get-or-default(levels, ui, 0)
-      fork test, is-above(lvl, max-level)
-        hold
-          save max-level, lvl
+      save unit-level, get-or-default(levels, ui, 0)
+      push(get(buckets, unit-level), ui)
       save ui, add(ui, 1)
   save lvl, 0
 
   walk test
     hook test, is-maximum(lvl, max-level)
     hook hold
-      save wave-labels, make list
-      save by-label
-        like hash
-          like text
-          like number
-        make hash
-      save ui, 0
-      walk test
-        hook test, is-below(ui, count)
-        hook hold
-          fork test, is-equal(get-or-default(levels, ui, 0), lvl)
-            hold
-              save label, get(labels, ui)
-              push(wave-labels, label)
-              save by-label.{label}, ui
-          save ui, add(ui, 1)
-      fork test, is-above(wave-labels.length, 0)
+      save bucket, get(buckets, lvl)
+      fork test, is-above(bucket.length, 0)
         hold
+          save wave-labels, make list
+          save by-label
+            like hash
+              like text
+              like number
+            make hash
+          walk bucket
+            take member
+            save label, get(labels, member)
+            push(wave-labels, label)
+            save by-label.{label}, member
           save sorted-labels, sort(wave-labels, from-texts)
           save wave-units, make list
           walk sorted-labels
@@ -3501,7 +3623,8 @@ task wave-order
   back out
 
 # compute canonical dependency-layered waves directly from raw files, edges, and
-# deck roots
+# deck roots in a single `unit-waves` pass (remapping unit indices to canonical
+# wave order in O(V) without computing `unit-waves` twice)
 task schedule-unit-waves
   take files, like list, like text
   take edges
@@ -3513,8 +3636,23 @@ task schedule-unit-waves
   like list, like unit-wave
 
   save held, portable-by(decks)
-  save canonical, wave-order(units(files, edges), edges, held)
-  back unit-waves(canonical, edges, held)
+  save raw-waves, unit-waves(units(files, edges), edges, held)
+  save out, make list
+  save next-index, 0
+
+  walk raw-waves
+    take wave
+    save remapped, make list
+    walk wave.units
+      take ignored-unit
+      push(remapped, next-index)
+      save next-index, add(next-index, 1)
+    push out
+      make unit-wave
+        bind level, wave.level
+        bind units, remapped
+        bind labels, wave.labels
+  back out
 
 # order-independent deterministic digest over a wave (or closure) of `(label, hash)`
 # results, so parallel workers
@@ -3730,6 +3868,10 @@ task compile-separate
   save parsed, given.parsed
   save template-set, graph-templates(sources, parsed)
   save reach, reach-of(order, edges)
+  save reach-ordered, make list
+  walk reach
+    take reached
+    push(reach-ordered, sort(reached.keys(), from-numbers))
   save proving, under-proof-of(given, by-file, source, order, reach, template-set)
 
   # A UNIT'S UNDER-PROOF KEY IS BUILT BY ITS OWN JOB (decision 093): a rule-stating
@@ -3749,6 +3891,8 @@ task compile-separate
       bind by-file, by-file
       bind order, order
       bind reach, reach
+      bind reach-ordered, reach-ordered
+      bind reach-slugs, make hash
       bind under-proof, proving
       bind rank, unit-ranks(order, held-roots)
       bind unit-slugs, unit-slugs(order, held-roots, given)
@@ -3847,8 +3991,9 @@ task compile-separate
         bind answering, asked-first
         bind trace, make list
         bind built-answer, make none
-    push(closure-keys, key-as(run, state, asked-first))
-    save cached, answer-unit(run, state, asked-first)
+    save first-key, key-as(run, state, asked-first)
+    push(closure-keys, first-key)
+    save cached, answer-unit(run, state, asked-first, make some, first-key)
     # a one-file unit that fails as itself may still build as an import: an import
     # is held only to what the program as
     # a whole owes, as the merged build holds a module it reaches
@@ -3857,7 +4002,7 @@ task compile-separate
         link found
         fork test, and(not(entry), is-unequal(asked-first, as-import))
           hold
-            save cached, answer-unit(run, state, as-import)
+            save cached, answer-unit(run, state, as-import, make none)
       case none
         save nothing, 0
     # A CYCLE'S IMPORT ANSWER IS BUILT BY ITS HEAD'S JOB (decision 088): asked
@@ -3874,7 +4019,7 @@ task compile-separate
       hold
         save entry-ran, state.ran
         save state.ran, false
-        save imported, answer-unit(run, state, as-import)
+        save imported, answer-unit(run, state, as-import, make none)
         sift imported.build
           case some
             fork test, state.ran
@@ -4054,8 +4199,10 @@ form unit-backdate-result
   link verified-at, like number
 
 # Register a parsed source file into `database` using its trivia-free CST hash
-# plus per-declaration CST hashes. Comment, blank-line, and line-shift edits keep
-# identical hashes and backdate cleanly without bumping `changed-at`.
+# plus per-declaration CST hashes. `set-query-input` runs first so `database.revision`
+# advances BEFORE `sync-file-declarations-with-bump` stamps changed/added/deleted
+# declarations. Comment, blank-line, and line-shift edits keep identical hashes
+# and backdate cleanly without bumping `changed-at`.
 task record-source-cst
   take database, like query-database
   take file, like text
@@ -4066,14 +4213,16 @@ task record-source-cst
   mark roam
 
   save digest, root-cst-hash-trivia-free(parsed.tree)
-  sync-file-declarations(database, file, parsed.tree)
-  back set-query-input(database, 'source-cst:{file}', parsed.tree, digest)
+  save outcome, set-query-input(database, 'source-cst:{file}', parsed.tree, digest)
+  sync-file-declarations-with-bump(database, file, parsed.tree, not(outcome.backdated))
+  back outcome
 
 # Evaluate or reuse a compilation unit's surface through Red-Green Salsa
-# memoization. Reads each own file's `source-cst` and each upstream unit's
-# `unit-surface` inside the tracked frame: when an upstream body/comment edit
-# leaves its interface hash unchanged, Salsa backdates the upstream entry and
-# downstream units reuse their cached answer without recomputing.
+# memoization. Reads each own file's `source-cst` and revalidates each upstream
+# unit's `unit-surface` via its real stored evaluator inside the tracked frame
+# (failing closed if an upstream unit is missing): when an upstream body/comment
+# edit leaves its interface hash unchanged, Salsa backdates the upstream entry
+# and downstream units reuse their cached answer without recomputing.
 task evaluate-unit-with-backdate
   take database, like query-database
   take unit-id, like text
@@ -4104,26 +4253,12 @@ task evaluate-unit-with-backdate
         read-query-input(state, 'source-cst:{file}')
       walk dependency-units
         take dependency
-        sift query-entry-of(state, 'unit-surface:{dependency}')
+        save upstream-key, 'unit-surface:{dependency}'
+        sift read-derived-query(state, upstream-key)
           case some
-            link upstream
-            query-memo
-              state
-              'unit-surface:{dependency}'
-              task
-                take ignored, like query-database
-
-                like dynamic
-
-                back upstream.value
-              task
-                take ignored-value, like dynamic
-
-                like text
-
-                back upstream.value-hash
+            turn next
           case none
-            save missing, 0
+            record-missing-dependency(state, upstream-key)
       back compute-surface(state)
   save outcome, query-memo(database, unit-key, runner, hash-surface)
   back

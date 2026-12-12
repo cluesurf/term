@@ -16,22 +16,45 @@
 load @term/base/list
   find list
   find get
+  find sort
+  find join
 
 load @term/base/hash
   find hash
+  find get-or-default
 
 load @term/base/maybe
   find maybe
+
+load @term/base/ordering
+  find from-texts
 
 load ../parser/tree
   find root-node
   find declaration-cst-hash
   find declaration-cst-hashes
 
+# Sentinel hash written onto deleted declaration CST entries so dependents
+# invalidate deterministically and negative lookups observe the tombstone.
+host deleted-declaration-hash, '<deleted>'
+
 # One recorded edge from a derived query to an input or upstream query.
 form query-dependency
   link key, like text
   link changed-at, like number
+
+# Registered evaluator descriptor enabling recursive upstream revalidation.
+form query-evaluator
+  link run
+    like task
+      like dynamic
+      halt failure
+  link hash-of
+    like task
+      take computed, like dynamic
+      like text
+      halt failure
+  link table-kind, like text
 
 # Cached state of one input or memoized derived query.
 form query-entry
@@ -44,6 +67,8 @@ form query-entry
   link dependencies, like list, like query-dependency
   link recomputed-count, like number
   link backdated-count, like number
+  link is-input, like boolean
+  link evaluator, like maybe, like query-evaluator
 
 # Active execution frame collecting every dependency read by a running query.
 form query-frame
@@ -69,6 +94,14 @@ form query-database
     like hash
       like text
       like boolean
+  link verifying-keys
+    like hash
+      like text
+      like boolean
+  link file-declarations
+    like hash
+      like text
+      like list, like text
   link decl-cst
     like hash
       like text
@@ -106,6 +139,8 @@ task make-query-database
       bind entries, make hash
       bind active-stack, make list
       bind active-keys, make hash
+      bind verifying-keys, make hash
+      bind file-declarations, make hash
       bind decl-cst, make hash
       bind decl-signature, make hash
       bind decl-body, make hash
@@ -174,26 +209,148 @@ task query-entry-of
       back make some, database.decl-body.get(key)
   back make none
 
-# Verify whether every dependency of `entry` is unchanged since `entry.verified-at`.
-task dependencies-green
+# Record a fail-closed dependency on a missing key so future revisions always
+# revalidate when the key appears or remains absent.
+task record-missing-dependency
+  take database, like query-database
+  take key, like text
+
+  like void
+
+  record-dependency(database, key, database.revision)
+
+# Resolve the memo table corresponding to a stored evaluator `table-kind`.
+task table-for-kind
+  take database, like query-database
+  take table-kind, like text
+
+  like hash
+    like text
+    like query-entry
+
+  mark private
+
+  fork test, is-equal(table-kind, 'decl-cst')
+    hold
+      back database.decl-cst
+  fork test, is-equal(table-kind, 'decl-signature')
+    hold
+      back database.decl-signature
+  fork test, is-equal(table-kind, 'decl-body')
+    hold
+      back database.decl-body
+  back database.entries
+
+# Ensure an upstream entry is verified at `database.revision`, recursively
+# verifying its own dependencies and re-executing its registered evaluator when
+# stale (with automatic backdating). Fails closed if no evaluator is registered
+# or if recomputation encounters an active cycle.
+task ensure-current
   take database, like query-database
   take entry, like query-entry
 
   like boolean
 
   mark private
+  mark roam
 
-  walk entry.dependencies
-    take edge
-    sift query-entry-of(database, edge.key)
-      case none
-        back false
-      case some
-        link upstream
-        fork test, is-above(upstream.changed-at, entry.verified-at)
-          hold
-            back false
-  back true
+  fork test, is-equal(entry.verified-at, database.revision)
+    hold
+      back true
+  fork test, entry.is-input
+    hold
+      save entry.verified-at, database.revision
+      back true
+  fork test, verify-entry(database, entry)
+    hold
+      back true
+  sift entry.evaluator
+    case none
+      back false
+    case some
+      link registered
+      save target-table, table-for-kind(database, registered.table-kind)
+      save invoke
+        task
+          take ignored-state, like query-database
+
+          like dynamic
+
+          save run-registered, registered.run
+          back run-registered()
+      save outcome
+        query-memo-core
+          database
+          target-table
+          registered.table-kind
+          entry.key
+          invoke
+          registered.hash-of
+          false
+      fork test, outcome.cycle-detected
+        hold
+          back false
+      back true
+
+# Recursively verify whether every dependency of `entry` is current and
+# unchanged since `entry.verified-at`. Never trusts an unverified upstream
+# `changed-at` timestamp, guards against recursive verification cycles, and
+# memoizes `entry.verified-at = database.revision` once proven green.
+task verify-entry
+  take database, like query-database
+  take entry, like query-entry
+
+  like boolean
+
+  mark private
+  mark roam
+
+  fork test, is-equal(entry.verified-at, database.revision)
+    hold
+      back true
+  fork test, entry.is-input
+    hold
+      save entry.verified-at, database.revision
+      back true
+  fork test, or(database.active-keys.has(entry.key), database.verifying-keys.has(entry.key))
+    hold
+      back false
+  database.verifying-keys.set(entry.key, true)
+  save all-green, true
+  fork
+    mark unsafe
+    walk entry.dependencies
+      take edge
+      sift query-entry-of(database, edge.key)
+        case none
+          save all-green, false
+          halt
+        case some
+          link upstream
+          fork test, not(ensure-current(database, upstream))
+            hold
+              save all-green, false
+              halt
+          # Edge reversal: `entry` was already freshly computed while revalidating
+          # `upstream` in this revision, so its cached value is now current.
+          fork test, is-equal(entry.verified-at, database.revision)
+            hold
+              halt
+          fork test, is-above(upstream.changed-at, entry.verified-at)
+            hold
+              save all-green, false
+              halt
+  halt take
+    take problem
+    database.verifying-keys.remove(entry.key)
+    halt kink
+      read problem
+  database.verifying-keys.remove(entry.key)
+  fork test, all-green
+    hold
+      save entry.verified-at, database.revision
+      back true
+  back false
 
 # Set a base input value with automatic backdating when `value-hash` is unchanged.
 task set-query-input
@@ -211,6 +368,7 @@ task set-query-input
         hold
           save existing.verified-at, database.revision
           save existing.value, value
+          save existing.is-input, true
           save existing.backdated-count, add(existing.backdated-count, 1)
           save database.total-backdates, add(database.total-backdates, 1)
           back
@@ -233,6 +391,8 @@ task set-query-input
       bind dependencies, make list
       bind recomputed-count, 1
       bind backdated-count, 0
+      bind is-input, true
+      bind evaluator, make none
   database.inputs.set(key, fresh)
   back
     make query-outcome
@@ -255,29 +415,59 @@ task read-query-input
     hold
       back make none
   save entry, database.inputs.get(key)
+  save entry.verified-at, database.revision
   record-dependency(database, key, entry.changed-at)
   back make some, entry
 
-# Base Red-Green Salsa memoization over an explicit entry table.
-task query-memo-in
+# Revalidate an already-registered derived query via its stored evaluator and
+# record it as a dependency in any enclosing query frame. Fails closed if the
+# entry is missing or cannot be verified.
+task read-derived-query
+  take database, like query-database
+  take key, like text
+
+  like maybe, like query-entry
+
+  mark roam
+
+  sift query-entry-of(database, key)
+    case none
+      back make none
+    case some
+      link upstream
+      fork test, not(ensure-current(database, upstream))
+        hold
+          back make none
+      record-dependency(database, key, upstream.changed-at)
+      back make some, upstream
+
+# Core Red-Green Salsa memoization over an explicit entry table with recursive
+# dependency verification, automatic backdating, cycle guard, and exception-safe
+# active-stack cleanup.
+task query-memo-core
   take database, like query-database
   take table
     like hash
       like text
       like query-entry
+  take table-kind, like text
   take key, like text
   take compute
     like task
       take state, like query-database
       like dynamic
+      halt failure
   take hash-of
     like task
       take computed, like dynamic
       like text
+      halt failure
+  take record-in-caller, like boolean
 
   like query-outcome
 
   mark private
+  mark roam
 
   # Cycle guard: never re-enter a query currently on the active evaluation stack.
   fork test, database.active-keys.has(key)
@@ -292,14 +482,30 @@ task query-memo-in
           bind backdated, false
           bind cycle-detected, true
 
-  # Green fast path: either already verified at this revision or all dependencies
-  # have `changed-at <= verified-at`.
+  save invoke-compute
+    task
+      like dynamic
+
+      back compute(database)
+  save registered
+    make query-evaluator
+      bind run, invoke-compute
+      bind hash-of, hash-of
+      bind table-kind, table-kind
+
+  # Green fast path: either already verified at this revision or recursively
+  # proven green after ensuring every transitive dependency is verified.
   fork test, table.has(key)
     hold
       save existing, table.get(key)
+      fork test, record-in-caller
+        hold
+          save existing.evaluator, make some, registered
       fork test, is-equal(existing.verified-at, database.revision)
         hold
-          record-dependency(database, key, existing.changed-at)
+          fork test, record-in-caller
+            hold
+              record-dependency(database, key, existing.changed-at)
           save database.total-reuses, add(database.total-reuses, 1)
           back
             make query-outcome
@@ -310,30 +516,46 @@ task query-memo-in
               bind reused, true
               bind backdated, false
               bind cycle-detected, false
-      fork test, dependencies-green(database, existing)
+      save prior-recomputes, existing.recomputed-count
+      fork test, verify-entry(database, existing)
         hold
-          save existing.verified-at, database.revision
-          record-dependency(database, key, existing.changed-at)
-          save database.total-reuses, add(database.total-reuses, 1)
+          fork test, record-in-caller
+            hold
+              record-dependency(database, key, existing.changed-at)
+          save was-reused, is-equal(existing.recomputed-count, prior-recomputes)
+          fork test, was-reused
+            hold
+              save database.total-reuses, add(database.total-reuses, 1)
           back
             make query-outcome
               bind value, existing.value
               bind value-hash, existing.value-hash
               bind changed-at, existing.changed-at
               bind verified-at, existing.verified-at
-              bind reused, true
+              bind reused, was-reused
               bind backdated, false
               bind cycle-detected, false
 
-  # Red path: recompute under a fresh dependency-tracking frame.
+  # Red path: recompute under a fresh dependency-tracking frame with guaranteed
+  # cleanup on exception so `active-stack` and `active-keys` never leak.
   save frame
     make query-frame
       bind key, key
       bind dependencies, make list
   push(database.active-stack, frame)
   database.active-keys.set(key, true)
-  save fresh-value, compute(database)
-  save fresh-hash, hash-of(fresh-value)
+  save fresh-value, void
+  save fresh-hash, ''
+  fork
+    mark unsafe
+    save fresh-value, compute(database)
+    save fresh-hash, hash-of(fresh-value)
+  halt take
+    take problem
+    pop(database.active-stack)
+    database.active-keys.remove(key)
+    halt kink
+      read problem
   pop(database.active-stack)
   database.active-keys.remove(key)
   save database.total-computes, add(database.total-computes, 1)
@@ -342,6 +564,10 @@ task query-memo-in
   fork test, table.has(key)
     hold
       save prior, table.get(key)
+      save prior.is-input, false
+      fork test, record-in-caller
+        hold
+          save prior.evaluator, make some, registered
       fork test, is-equal(prior.value-hash, fresh-hash)
         hold
           save prior.verified-at, database.revision
@@ -350,7 +576,9 @@ task query-memo-in
           save prior.recomputed-count, add(prior.recomputed-count, 1)
           save prior.backdated-count, add(prior.backdated-count, 1)
           save database.total-backdates, add(database.total-backdates, 1)
-          record-dependency(database, key, prior.changed-at)
+          fork test, record-in-caller
+            hold
+              record-dependency(database, key, prior.changed-at)
           back
             make query-outcome
               bind value, fresh-value
@@ -366,7 +594,9 @@ task query-memo-in
       save prior.value, fresh-value
       save prior.dependencies, frame.dependencies
       save prior.recomputed-count, add(prior.recomputed-count, 1)
-      record-dependency(database, key, prior.changed-at)
+      fork test, record-in-caller
+        hold
+          record-dependency(database, key, prior.changed-at)
       back
         make query-outcome
           bind value, fresh-value
@@ -387,8 +617,12 @@ task query-memo-in
       bind dependencies, frame.dependencies
       bind recomputed-count, 1
       bind backdated-count, 0
+      bind is-input, false
+      bind evaluator, make some, registered
   table.set(key, created)
-  record-dependency(database, key, created.changed-at)
+  fork test, record-in-caller
+    hold
+      record-dependency(database, key, created.changed-at)
   back
     make query-outcome
       bind value, fresh-value
@@ -399,6 +633,33 @@ task query-memo-in
       bind backdated, false
       bind cycle-detected, false
 
+# Base Red-Green Salsa memoization over an explicit entry table.
+task query-memo-in
+  take database, like query-database
+  take table
+    like hash
+      like text
+      like query-entry
+  take table-kind, like text
+  take key, like text
+  take compute
+    like task
+      take state, like query-database
+      like dynamic
+      halt failure
+  take hash-of
+    like task
+      take computed, like dynamic
+      like text
+      halt failure
+
+  like query-outcome
+
+  mark private
+  mark roam
+
+  back query-memo-core(database, table, table-kind, key, compute, hash-of, true)
+
 # Execute or reuse a general derived query with Red-Green backdating and cycle guard.
 task query-memo
   take database, like query-database
@@ -407,16 +668,79 @@ task query-memo
     like task
       take state, like query-database
       like dynamic
+      halt failure
   take hash-of
     like task
       take computed, like dynamic
       like text
+      halt failure
 
   like query-outcome
 
-  back query-memo-in(database, database.entries, key, compute, hash-of)
+  mark roam
 
-# Key constructor for declaration-level tables.
+  back query-memo-in(database, database.entries, 'entries', key, compute, hash-of)
+
+# Classify a top-level declaration head into its semantic namespace so type,
+# value, template, module, impl, and test declarations never collide.
+task declaration-namespace
+  take head, like text
+
+  like text
+
+  fork test, or(is-equal(head, 'form'), is-equal(head, 'mask'))
+    hold
+      back 'type'
+  fork test
+    or is-equal(head, 'task')
+      or is-equal(head, 'host')
+        or is-equal(head, 'bind')
+          or is-equal(head, 'rule')
+            or(is-equal(head, 'hold'), is-equal(head, 'hook'))
+    hold
+      back 'value'
+  fork test
+    or is-equal(head, 'tree')
+      or is-equal(head, 'mill')
+        or(is-equal(head, 'mine'), is-equal(head, 'mint'))
+    hold
+      back 'template'
+  fork test
+    or is-equal(head, 'load')
+      or is-equal(head, 'dock')
+        or(is-equal(head, 'deck'), is-equal(head, 'zone'))
+    hold
+      back 'module'
+  fork test, is-equal(head, 'test')
+    hold
+      back 'test'
+  fork test, or(is-equal(head, 'wear'), is-equal(head, 'suit'))
+    hold
+      back 'impl'
+  back 'declaration'
+
+# Structured declaration discriminator `{namespace}:{head}:{name}#{occurrence}`.
+task declaration-identity
+  take head, like text
+  take name, like text
+  take occurrence, like number
+
+  like text
+
+  save namespace, declaration-namespace(head)
+  back '{namespace}:{head}:{name}#{occurrence}'
+
+# Input key tracking the live set of declaration identities for one file so
+# negative lookups and overload-set queries invalidate on additions or deletions.
+task file-declaration-set-key
+  take file, like text
+
+  like text
+
+  back 'file-declaration-set:{file}'
+
+# Key constructor for declaration-level tables:
+# `{table-name}:{module}:{namespace}:{head}:{name}#{occurrence}`.
 task declaration-key
   take table-name, like text
   take file, like text
@@ -435,15 +759,19 @@ task memo-decl-cst
     like task
       take state, like query-database
       like dynamic
+      halt failure
   take hash-of
     like task
       take computed, like dynamic
       like text
+      halt failure
 
   like query-outcome
 
+  mark roam
+
   save key, declaration-key('decl-cst', file, declaration-name)
-  back query-memo-in(database, database.decl-cst, key, compute, hash-of)
+  back query-memo-in(database, database.decl-cst, 'decl-cst', key, compute, hash-of)
 
 # Memoize a declaration-level signature query in `database.decl-signature`.
 task memo-decl-signature
@@ -454,15 +782,19 @@ task memo-decl-signature
     like task
       take state, like query-database
       like dynamic
+      halt failure
   take hash-of
     like task
       take computed, like dynamic
       like text
+      halt failure
 
   like query-outcome
 
+  mark roam
+
   save key, declaration-key('decl-signature', file, declaration-name)
-  back query-memo-in(database, database.decl-signature, key, compute, hash-of)
+  back query-memo-in(database, database.decl-signature, 'decl-signature', key, compute, hash-of)
 
 # Memoize a declaration-level body query in `database.decl-body`.
 task memo-decl-body
@@ -473,17 +805,54 @@ task memo-decl-body
     like task
       take state, like query-database
       like dynamic
+      halt failure
   take hash-of
     like task
       take computed, like dynamic
       like text
+      halt failure
 
   like query-outcome
 
+  mark roam
+
   save key, declaration-key('decl-body', file, declaration-name)
-  back query-memo-in(database, database.decl-body, key, compute, hash-of)
+  back query-memo-in(database, database.decl-body, 'decl-body', key, compute, hash-of)
+
+# Read the live declaration identity list for `file` and record a dependency on
+# `file-declaration-set:{file}` so adding or deleting any declaration invalidates
+# the enclosing query.
+task read-file-declarations
+  take database, like query-database
+  take file, like text
+
+  like list, like text
+
+  save set-key, file-declaration-set-key(file)
+  fork test, not(database.inputs.has(set-key))
+    hold
+      save empty-list, make list
+      save seeded
+        make query-entry
+          bind key, set-key
+          bind verified-at, database.revision
+          bind changed-at, 0
+          bind value-hash, ''
+          bind value, empty-list
+          bind dependencies, make list
+          bind recomputed-count, 0
+          bind backdated-count, 0
+          bind is-input, true
+          bind evaluator, make none
+      database.inputs.set(set-key, seeded)
+  save entry, database.inputs.get(set-key)
+  save entry.verified-at, database.revision
+  record-dependency(database, set-key, entry.changed-at)
+  back get-or-default(database.file-declarations, file, make list)
 
 # Read a declaration CST entry and record it as a dependency of the active query.
+# Missing and tombstoned declarations record a negative-lookup dependency on
+# `file-declaration-set:{file}` (and the tombstone when present) and return `none`.
 task read-decl-cst
   take database, like query-database
   take file, like text
@@ -494,12 +863,20 @@ task read-decl-cst
   save key, declaration-key('decl-cst', file, declaration-name)
   fork test, not(database.decl-cst.has(key))
     hold
+      read-file-declarations(database, file)
       back make none
   save entry, database.decl-cst.get(key)
+  save entry.verified-at, database.revision
+  fork test, is-equal(entry.value-hash, deleted-declaration-hash)
+    hold
+      record-dependency(database, key, entry.changed-at)
+      read-file-declarations(database, file)
+      back make none
   record-dependency(database, key, entry.changed-at)
   back make some, entry
 
-# Read a declaration signature entry and record it as a dependency of the active query.
+# Read a declaration signature entry (revalidating if stale) and record it as a
+# dependency of the active query.
 task read-decl-signature
   take database, like query-database
   take file, like text
@@ -507,15 +884,22 @@ task read-decl-signature
 
   like maybe, like query-entry
 
+  mark roam
+
   save key, declaration-key('decl-signature', file, declaration-name)
   fork test, not(database.decl-signature.has(key))
     hold
+      read-file-declarations(database, file)
       back make none
   save entry, database.decl-signature.get(key)
+  fork test, not(ensure-current(database, entry))
+    hold
+      back make none
   record-dependency(database, key, entry.changed-at)
   back make some, entry
 
-# Read a declaration body entry and record it as a dependency of the active query.
+# Read a declaration body entry (revalidating if stale) and record it as a
+# dependency of the active query.
 task read-decl-body
   take database, like query-database
   take file, like text
@@ -523,37 +907,99 @@ task read-decl-body
 
   like maybe, like query-entry
 
+  mark roam
+
   save key, declaration-key('decl-body', file, declaration-name)
   fork test, not(database.decl-body.has(key))
     hold
+      read-file-declarations(database, file)
       back make none
   save entry, database.decl-body.get(key)
+  fork test, not(ensure-current(database, entry))
+    hold
+      back make none
   record-dependency(database, key, entry.changed-at)
   back make some, entry
 
 # Synchronize all top-level declarations of `tree` into `database.decl-cst`
-# using trivia-free CST hashes with automatic backdating for unchanged declarations.
-task sync-file-declarations
+# using structured `{module}:{namespace}:{head}:{name}#{occurrence}` identities,
+# per-file declaration set tracking, and explicit `<deleted>` tombstones on
+# declaration removal. When `revision-already-bumped` is false and any
+# declaration was added, modified, or deleted, advances `database.revision` once
+# before stamping changes.
+task sync-file-declarations-with-bump
   take database, like query-database
   take file, like text
   take tree, like root-node
+  take revision-already-bumped, like boolean
 
   like list, like declaration-cst-hash
 
   mark roam
 
   save hashes, declaration-cst-hashes(tree)
+  save occurrence-counts
+    like hash
+      like text
+      like number
+    make hash
+  save current-identities, make list
+  save current-set
+    like hash
+      like text
+      like boolean
+    make hash
 
   walk hashes
     take item
-    save label, item.name
-    fork test, is-equal(label, '')
+    save group-key, '{item.head}:{item.name}'
+    save ordinal, get-or-default(occurrence-counts, group-key, 0)
+    occurrence-counts.set(group-key, add(ordinal, 1))
+    save identity, declaration-identity(item.head, item.name, ordinal)
+    push(current-identities, identity)
+    current-set.set(identity, true)
+
+  save previous-identities, get-or-default(database.file-declarations, file, make list)
+  save removed-identities, make list
+
+  walk previous-identities
+    take old-identity
+    fork test, not(current-set.has(old-identity))
       hold
-        save label, '{item.head}#{item.index}'
-    save key, declaration-key('decl-cst', file, label)
+        push(removed-identities, old-identity)
+
+  save has-change, is-above(removed-identities.length, 0)
+  fork test, not(has-change)
+    hold
+      save position, 0
+      walk hashes
+        take item
+        save identity, get(current-identities, position)
+        save key, declaration-key('decl-cst', file, identity)
+        fork test, not(database.decl-cst.has(key))
+          hold
+            save has-change, true
+            halt
+        save existing, database.decl-cst.get(key)
+        fork test, is-unequal(existing.value-hash, item.hash)
+          hold
+            save has-change, true
+            halt
+        save position, add(position, 1)
+
+  fork test, and(has-change, not(revision-already-bumped))
+    hold
+      advance-revision(database)
+
+  save position, 0
+  walk hashes
+    take item
+    save identity, get(current-identities, position)
+    save key, declaration-key('decl-cst', file, identity)
     fork test, database.decl-cst.has(key)
       hold
         save existing, database.decl-cst.get(key)
+        save existing.is-input, true
         fork test, is-equal(existing.value-hash, item.hash)
           hold
             save existing.verified-at, database.revision
@@ -577,5 +1023,94 @@ task sync-file-declarations
             bind dependencies, make list
             bind recomputed-count, 1
             bind backdated-count, 0
+            bind is-input, true
+            bind evaluator, make none
         database.decl-cst.set(key, fresh)
+    save position, add(position, 1)
+
+  # Emit explicit tombstones for deleted declarations and clear stale derived
+  # signature/body entries so downstream consumers invalidate immediately.
+  walk removed-identities
+    take removed-identity
+    save cst-key, declaration-key('decl-cst', file, removed-identity)
+    fork test, database.decl-cst.has(cst-key)
+      hold
+        save prior-cst, database.decl-cst.get(cst-key)
+        save prior-cst.verified-at, database.revision
+        save prior-cst.changed-at, database.revision
+        save prior-cst.value-hash, deleted-declaration-hash
+        save prior-cst.value, void
+        save prior-cst.is-input, true
+        save prior-cst.recomputed-count, add(prior-cst.recomputed-count, 1)
+      miss
+        save tombstone
+          make query-entry
+            bind key, cst-key
+            bind verified-at, database.revision
+            bind changed-at, database.revision
+            bind value-hash, deleted-declaration-hash
+            bind value, void
+            bind dependencies, make list
+            bind recomputed-count, 1
+            bind backdated-count, 0
+            bind is-input, true
+            bind evaluator, make none
+        database.decl-cst.set(cst-key, tombstone)
+    save signature-key, declaration-key('decl-signature', file, removed-identity)
+    fork test, database.decl-signature.has(signature-key)
+      hold
+        database.decl-signature.remove(signature-key)
+    save body-key, declaration-key('decl-body', file, removed-identity)
+    fork test, database.decl-body.has(body-key)
+      hold
+        database.decl-body.remove(body-key)
+
+  database.file-declarations.set(file, current-identities)
+
+  # Update the per-file live declaration set input entry (backdating when the
+  # set of live identities is unchanged, bumping `changed-at` on add/delete).
+  save set-key, file-declaration-set-key(file)
+  save set-digest, join(sort(current-identities, from-texts), '\n')
+  fork test, database.inputs.has(set-key)
+    hold
+      save existing-set, database.inputs.get(set-key)
+      save existing-set.is-input, true
+      fork test, is-equal(existing-set.value-hash, set-digest)
+        hold
+          save existing-set.verified-at, database.revision
+          save existing-set.value, current-identities
+        miss
+          save existing-set.verified-at, database.revision
+          save existing-set.changed-at, database.revision
+          save existing-set.value-hash, set-digest
+          save existing-set.value, current-identities
+          save existing-set.recomputed-count, add(existing-set.recomputed-count, 1)
+    miss
+      save created-set
+        make query-entry
+          bind key, set-key
+          bind verified-at, database.revision
+          bind changed-at, database.revision
+          bind value-hash, set-digest
+          bind value, current-identities
+          bind dependencies, make list
+          bind recomputed-count, 1
+          bind backdated-count, 0
+          bind is-input, true
+          bind evaluator, make none
+      database.inputs.set(set-key, created-set)
+
   back hashes
+
+# Synchronize all top-level declarations of `tree` into `database.decl-cst`
+# using trivia-free CST hashes with automatic backdating for unchanged declarations.
+task sync-file-declarations
+  take database, like query-database
+  take file, like text
+  take tree, like root-node
+
+  like list, like declaration-cst-hash
+
+  mark roam
+
+  back sync-file-declarations-with-bump(database, file, tree, false)
