@@ -8,11 +8,15 @@ load @term/application/http/http
   find buffer-stream
   find make-stream-response
   find is-streaming-response
+  find make-upstream-response
+  find is-upstream-response
   find make-buffer-stream
+  find make-bounded-buffer-stream
   find disconnect-buffer-stream
   find set-header
   find append-header
   find stream-write
+  find stream-write-async
   find stream-flush
   find stream-close
   find stream-on-close
@@ -24,7 +28,9 @@ load @term/application/http/stream
   find sse-stream
   find sse-stream-events
   find sse-send
+  find sse-send-async
   find sse-send-data
+  find sse-send-data-async
   find sse-send-comment
   find sse-send-heartbeat
   find sse-send-retry
@@ -861,12 +867,19 @@ test 'backends: Rust SSR host, Rust Postgres (tokio-postgres), Rust streaming/WS
   want hold, not(contains(rust-pg, 'global:sqlite'))
 
   save rust-serve, read-file('deck/application/code/http/native/rust/serve.term')
-  want hold, contains(rust-serve, 'tokio::sync::mpsc::unbounded_channel')
+  want hold, contains(rust-serve, 'tokio::sync::mpsc::channel')
+  want hold, contains(rust-serve, 'tokio::sync::Semaphore')
+  want hold, contains(rust-serve, 'OwnedSemaphorePermit')
+  want hold, not(contains(rust-serve, 'unbounded_channel'))
+  want hold, contains(rust-serve, 'PAYLOAD_TOO_LARGE')
+  want hold, contains(rust-serve, 'fetch-rust-upstream')
   want hold, contains(rust-serve, 'http_body_util::StreamBody')
   want hold, contains(rust-serve, 'with_upgrades()')
   want hold, contains(rust-serve, 'hyper::upgrade::on')
   want hold, contains(rust-serve, 'tokio_tungstenite::WebSocketStream::from_raw_socket')
   want hold, not(contains(rust-serve, 'axum'))
+  want hold, not(contains(rust-host, 'bind status, 1'))
+  want hold, contains(rust-host, 'make-upstream-response')
 
   save node-ws, read-file('deck/application/code/http/native/node/websocket.term')
   want hold, contains(node-ws, 'WebSocketServer')
@@ -881,7 +894,69 @@ test 'backends: Rust SSR host, Rust Postgres (tokio-postgres), Rust streaming/WS
   save node-serve, read-file('deck/application/code/http/native/node/serve.term')
   want hold, contains(node-serve, 'flushHeaders')
   want hold, contains(node-serve, 'serve-with-websockets')
+  want hold, contains(node-serve, 'incoming.complete')
+  want hold, contains(node-serve, 'node-read-body-bounded')
+  want hold, contains(node-serve, 'node-write-upstream')
+  want hold, contains(node-serve, 'node-url-query-pairs')
 
   save cf-serve, read-file('deck/application/code/http/native/cloudflare/serve.term')
   want hold, contains(cf-serve, 'ReadableStream')
   want hold, contains(cf-serve, 'serve-with-websockets')
+  want hold, contains(cf-serve, 'pull()')
+  want hold, contains(cf-serve, 'cloud-read-body-bounded')
+  want hold, contains(cf-serve, 'cloud-fetch-upstream')
+  want hold, contains(cf-serve, 'cloud-url-query-pairs')
+  want hold, not(contains(cf-serve, 'save method, \'GET\''))
+
+# ---- 6. WR-05 & WR-06: Bounded backpressure writes, once-only cleanup, and typed upstream fetch ----
+test 'http: WR-05 stream-write-async respects bounded caps and double disconnect fires cleanup once'
+  save cleaned, make counter-box, bind count, 0
+  save bounded, make-bounded-buffer-stream(16)
+
+  call stream-on-close
+    bind writer, bounded.writer
+    bind handler
+      task count-clean
+        like void
+
+        save cleaned.count, add(cleaned.count, 1)
+
+  save ok-one, stream-write-async(bounded.writer, '12345678', wait true)
+  want hold, ok-one
+  save ok-two, stream-write-async(bounded.writer, '12345678', wait true)
+  want hold, ok-two
+  # Third write exceeds 16-byte cap -> returns false, marks overflowed + closed, fires cleanup once
+  save ok-three, stream-write-async(bounded.writer, 'overflow', wait true)
+  want hold, not(ok-three)
+  want hold, bounded.overflowed
+  want hold, bounded.writer.closed
+  want hold, is-equal(length(bounded.chunks), 2)
+  want hold, is-equal(cleaned.count, 1)
+
+  # Repeated disconnect calls never fire cleanup a second time
+  disconnect-buffer-stream(bounded)
+  disconnect-buffer-stream(bounded)
+  want hold, is-equal(cleaned.count, 1)
+
+test 'http: WR-06 make-upstream-response carries typed upstream fetch metadata across header updates'
+  save proxy, make-upstream-response('https://origin.example.test/doc.pdf', 'GET', 7500)
+  want hold, is-upstream-response(proxy)
+  want hold, is-unequal(proxy.status, 1)
+
+  save with-hdr, set-header(proxy, 'X-Edge', '1')
+  save with-cookie, append-header(with-hdr, 'Set-Cookie', 'a=1; Path=/')
+  want hold, is-upstream-response(with-cookie)
+  save spec-url, ''
+  save spec-method, ''
+  save spec-timeout, 0
+  sift with-cookie.upstream
+    case some
+      link spec
+      save spec-url, spec.url
+      save spec-method, spec.method
+      save spec-timeout, spec.timeout-milliseconds
+    case none
+      code 0
+  want hold, is-equal(spec-url, 'https://origin.example.test/doc.pdf')
+  want hold, is-equal(spec-method, 'GET')
+  want hold, is-equal(spec-timeout, 7500)
