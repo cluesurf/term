@@ -92,6 +92,7 @@ load ../lib/root
 
 load ../gate/compile-packages
   find compile-packages
+  find assert-compile-packages-exist
 
 # ---- records ----
 form copy-frame
@@ -99,10 +100,20 @@ form copy-frame
   link dst, like text
 
 form build-leg-result
-  link answers
+  link cold-answers
     like hash
       like text
       like list, like text
+  link warm-answers
+    like hash
+      like text
+      like list, like text
+  link cold-code, like number
+  link warm-code, like number
+  link cold-crashed, like boolean
+  link warm-crashed, like boolean
+  link cold-error, like text
+  link warm-error, like text
   link cold-ms, like number
   link warm-ms, like number
 
@@ -259,6 +270,7 @@ task parse-problems-by-file
     like list, like text
 
   save out, make hash
+  save root-prefix, '{root}/'
 
   walk split(stdout-text, '\n')
     take raw
@@ -269,34 +281,47 @@ task parse-problems-by-file
         fork test, is-equal field-text(evt, 'kind'), 'problem'
           hold
             save glyph, field-text(evt, 'glyph')
+            save code-text, field-text(evt, 'code')
             save subj, field-text(evt, 'subject')
             save fields, get-field(evt, 'fields')
             save file-loc, ''
             fork test, is-object fields
               hold
                 save file-loc, field-text(fields, 'file')
-            save norm-loc, replace-all(file-loc, root, 'root')
+            save norm-loc, replace-all(replace-all(file-loc, root-prefix, ''), root, 'root')
             save file-key, norm-loc
             save colon-parts, split(norm-loc, ':')
             fork test, is-above colon-parts.length, 0
               hold
                 save file-key, list-get(colon-parts, 0)
-            save clip-subj, subj
-            fork test, is-above char-count(clip-subj), 160
-              hold
-                save clip-subj, substring(clip-subj, 0, 160)
-            save entry-line, '{glyph}: {clip-subj}'
+            save entry-line, '{glyph}|{code-text}|{norm-loc}|{subj}'
             fork test, not hash-has(out, file-key)
               hold
                 out.set file-key, make list
             save bucket, out.get(file-key)
-            fork test, not list-contains(bucket, entry-line)
-              hold
-                bucket.push entry-line
+            # Preserve duplicates as a sorted multiset (never drop duplicate diagnostics)
+            bucket.push entry-line
   walk out.keys()
     take k
     out.set k, list-sort(out.get(k), from-texts)
   back out
+
+task run-is-crash
+  take exit-code, like number
+  take parsed-answers
+    like hash
+      like text
+      like list, like text
+
+  like boolean
+
+  fork test, is-equal exit-code, 0
+    hold
+      back false
+  fork test, or is-above(exit-code, 1), is-below(exit-code, 0)
+    hold
+      back true
+  back is-equal(parsed-answers.keys().length, 0)
 
 task run-timed-leg
   take term-bin, like text
@@ -319,21 +344,42 @@ task run-timed-leg
   save t0, epoch-now()
   save cold-run, run-wait(term-bin, args, '', pkg-dir, env)
   save cold-ms, subtract(epoch-now(), t0)
-  save answers, parse-problems-by-file(bytes-to-text(cold-run.output), pkg-dir)
+  save cold-answers, parse-problems-by-file(bytes-to-text(cold-run.output), pkg-dir)
+  save cold-crashed, run-is-crash(cold-run.code, cold-answers)
+  save cold-error, trim(bytes-to-text(cold-run.error))
   save t1, epoch-now()
   save warm-run, run-wait(term-bin, args, '', pkg-dir, env)
   save warm-ms, subtract(epoch-now(), t1)
+  save warm-answers, parse-problems-by-file(bytes-to-text(warm-run.output), pkg-dir)
+  save warm-crashed, run-is-crash(warm-run.code, warm-answers)
+  save warm-error, trim(bytes-to-text(warm-run.error))
 
-  fork test, is-unequal warm-run.code, cold-run.code
-    hold
-      save warm-bucket, make list
-      warm-bucket.push 'warm exit {warm-run.code} differed from cold exit {cold-run.code}'
-      answers.set '__warm_exit__', warm-bucket
   back
     make build-leg-result
-      bind answers, answers
+      bind cold-answers, cold-answers
+      bind warm-answers, warm-answers
+      bind cold-code, cold-run.code
+      bind warm-code, warm-run.code
+      bind cold-crashed, cold-crashed
+      bind warm-crashed, warm-crashed
+      bind cold-error, cold-error
+      bind warm-error, warm-error
       bind cold-ms, cold-ms
       bind warm-ms, warm-ms
+
+task bucket-for-key
+  take table
+    like hash
+      like text
+      like list, like text
+  take key, like text
+
+  like list, like text
+
+  fork test, hash-has table, key
+    hold
+      back table.get(key)
+  back make list
 
 task lists-equal
   take a, like list, like text
@@ -385,14 +431,21 @@ task separate-diff-command
     and has-variable('SEPARATE_DIFF_SHARD')
       is-unequal(trim(variable('SEPARATE_DIFF_SHARD')), '')
     hold
-      save sparts, split(trim(variable('SEPARATE_DIFF_SHARD')), '/')
-      fork test, is-minimum sparts.length, 2
+      save raw-shard, trim(variable('SEPARATE_DIFF_SHARD'))
+      save sparts, split(raw-shard, '/')
+      fork test, is-unequal sparts.length, 2
         hold
-          save shard-at, parse-integer(list-get(sparts, 0), 10)
-          save shard-of, parse-integer(list-get(sparts, 1), 10)
-          fork test, is-maximum shard-of, 0
-            hold
-              save shard-of, 1
+          log 'separate-diff: invalid SEPARATE_DIFF_SHARD "{raw-shard}" (expected k/n)'
+          exit 2
+      save shard-at, parse-integer(list-get(sparts, 0), 10)
+      save shard-of, parse-integer(list-get(sparts, 1), 10)
+      fork test
+        or is-below(shard-of, 1)
+          or(is-below(shard-at, 0), is-minimum(shard-at, shard-of))
+        hold
+          log 'separate-diff: shard "{raw-shard}" out of range (require 0 <= k < n and n >= 1)'
+          exit 2
+  assert-compile-packages-exist repo, packages
   save info, read-current-process()
   save stamp, rem(epoch-now(), 1000000)
 
@@ -429,18 +482,49 @@ task separate-diff-command
       run-timed-leg(term-bin, stdlib-dir, merged-copy, merged-cache, '--merged')
     save separate
       run-timed-leg(term-bin, stdlib-dir, sep-copy, sep-cache, '--separate')
+    save leg-problems, make list
+    fork test, merged.cold-crashed
+      hold
+        leg-problems.push 'merged cold crashed (exit {merged.cold-code}): {merged.cold-error}'
+    fork test, merged.warm-crashed
+      hold
+        leg-problems.push 'merged warm crashed (exit {merged.warm-code}): {merged.warm-error}'
+    fork test, separate.cold-crashed
+      hold
+        leg-problems.push 'separate cold crashed (exit {separate.cold-code}): {separate.cold-error}'
+    fork test, separate.warm-crashed
+      hold
+        leg-problems.push 'separate warm crashed (exit {separate.warm-code}): {separate.warm-error}'
+    fork test, is-unequal merged.cold-code, merged.warm-code
+      hold
+        leg-problems.push 'merged warm exit {merged.warm-code} differed from cold exit {merged.cold-code}'
+    fork test, is-unequal separate.cold-code, separate.warm-code
+      hold
+        leg-problems.push 'separate warm exit {separate.warm-code} differed from cold exit {separate.cold-code}'
+    fork test, is-unequal merged.cold-code, separate.cold-code
+      hold
+        leg-problems.push 'separate cold exit {separate.cold-code} differed from merged cold exit {merged.cold-code}'
+    save global-mc, bucket-for-key(merged.cold-answers, '')
+    save global-mw, bucket-for-key(merged.warm-answers, '')
+    save global-sc, bucket-for-key(separate.cold-answers, '')
+    save global-sw, bucket-for-key(separate.warm-answers, '')
+    fork test
+      or not(lists-equal(global-mc, global-sc))
+        or(not(lists-equal(global-mc, global-mw)), not(lists-equal(global-sc, global-sw)))
+      hold
+        leg-problems.push 'fileless diagnostic output differed between cold/warm or merged/separate'
     save differ-files, make list
     walk shard-rels
       take rel
-      save a, make list
-      fork test, hash-has merged.answers, rel
-        hold
-          save a, merged.answers.get(rel)
-      save b, make list
-      fork test, hash-has separate.answers, rel
-        hold
-          save b, separate.answers.get(rel)
-      fork test, not lists-equal(a, b)
+      save mc, bucket-for-key(merged.cold-answers, rel)
+      save mw, bucket-for-key(merged.warm-answers, rel)
+      save sc, bucket-for-key(separate.cold-answers, rel)
+      save sw, bucket-for-key(separate.warm-answers, rel)
+      fork test
+        or not(lists-equal(mc, sc))
+          or
+            not(lists-equal(mc, mw))
+            or(not(lists-equal(sc, sw)), not(lists-equal(mw, sw)))
         hold
           differ-files.push rel
     save shard-tag, ''
@@ -450,56 +534,44 @@ task separate-diff-command
     log '{pkg}{shard-tag}'
     log '  merged    cold {pad-left('{merged.cold-ms}', 7, ' ')} ms   warm {pad-left('{merged.warm-ms}', 7, ' ')} ms'
     log '  separate  cold {pad-left('{separate.cold-ms}', 7, ' ')} ms   warm {pad-left('{separate.warm-ms}', 7, ' ')} ms'
-    log '  {subtract(shard-rels.length, differ-files.length)} of {shard-rels.length} agree'
+    save package-failures, add(differ-files.length, leg-problems.length)
+    save package-agreed, subtract(shard-rels.length, differ-files.length)
+    fork test, is-above leg-problems.length, 0
+      hold
+        save package-agreed, 0
+    log '  {package-agreed} of {shard-rels.length} agree'
+    walk leg-problems
+      take problem-text
+      log '  LEG FAILURE: {problem-text}'
     walk differ-files
       take rel
-      save a, make list
-      fork test, hash-has merged.answers, rel
-        hold
-          save a, merged.answers.get(rel)
-      save b, make list
-      fork test, hash-has separate.answers, rel
-        hold
-          save b, separate.answers.get(rel)
-      save only-m, make list
-      walk a
-        take line
-        fork test, not list-contains(b, line)
-          hold
-            only-m.push line
-      save only-s, make list
-      walk b
-        take line
-        fork test, not list-contains(a, line)
-          hold
-            only-s.push line
-      save m-txt, 'ok'
-      fork test, is-above only-m.length, 0
-        hold
-          save m-txt, list-join(only-m, '\n                   ')
-        miss
-          fork test, is-above a.length, 0
-            hold
-              save m-txt, 'nothing'
-      save s-txt, 'ok'
-      fork test, is-above only-s.length, 0
-        hold
-          save s-txt, list-join(only-s, '\n                   ')
-        miss
-          fork test, is-above b.length, 0
-            hold
-              save s-txt, 'nothing'
+      save mc, bucket-for-key(merged.cold-answers, rel)
+      save mw, bucket-for-key(merged.warm-answers, rel)
+      save sc, bucket-for-key(separate.cold-answers, rel)
+      save sw, bucket-for-key(separate.warm-answers, rel)
       log '  {rel}'
-      log '    merged only:   {m-txt}'
-      log '    separate only: {s-txt}'
-    save disagreeing, add(disagreeing, differ-files.length)
-    save agreeing, add(agreeing, subtract(shard-rels.length, differ-files.length))
+      log '    merged cold:   {list-join(mc, '\n                   ')}'
+      fork test, not(lists-equal(mc, mw))
+        hold
+          log '    merged warm:   {list-join(mw, '\n                   ')}'
+      log '    separate cold: {list-join(sc, '\n                   ')}'
+      fork test, not(lists-equal(sc, sw))
+        hold
+          log '    separate warm: {list-join(sw, '\n                   ')}'
+    save disagreeing, add(disagreeing, package-failures)
+    save agreeing, add(agreeing, package-agreed)
   remove-all scratch
   log '\nseparate-diff: {agreeing} pass, {disagreeing} fail'
 
   fork test, is-above disagreeing, 0
     hold
       exit 1
+  save allow-empty
+    and(has-variable('TERM_ALLOW_EMPTY_SHARD'), is-equal(trim(variable('TERM_ALLOW_EMPTY_SHARD')), '1'))
+  fork test, and(is-equal(add(agreeing, disagreeing), 0), not(allow-empty))
+    hold
+      log 'separate-diff: 0 files were compared (empty selection or shard)'
+      exit 2
 
 # Compare separate compilation against merged compilation across packages (cold and
 # warm)

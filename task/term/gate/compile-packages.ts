@@ -10,6 +10,8 @@
 // by side on clones of every landing from 2026-11-16 08:48Z to 11-17 03:47Z took the same time within 1%
 // (term-self-host-001-1610). A quarter takes under 1,000s at the same load.
 
+import { existsSync } from 'node:fs'
+import path from 'node:path'
 import { parentPaths } from '../root'
 const TERM = 'deck'
 
@@ -22,12 +24,19 @@ export const COMPILE_PACKAGES = [
   `${TERM}/cli`,
   `${TERM}/native`,
   `${TERM}/package`,
-  `${TERM}/feed`,
   `${TERM}/compiler`,
   ...parentPaths('deck/zone'),
   // the largest, 3,091 files: the one where a body-reading analysis and tree shaking differ most
   `${TERM}/platform`,
 ]
+
+export function assertCompilePackagesExist(repositoryRoot: string, packages: readonly string[]): void {
+  const missing = packages.filter(packagePath => !existsSync(path.resolve(repositoryRoot, packagePath)))
+  if (missing.length > 0) {
+    console.error(`Configured compile package directory does not exist: ${missing.join(', ')}`)
+    process.exit(2)
+  }
+}
 
 // legs per package, where one is not enough
 export const COMPILE_SHARDS: Record<string, number> = { [`${TERM}/cli`]: 4, [`${TERM}/platform`]: 8 }

@@ -77,6 +77,9 @@ load @term/base/file/blocking
 load @term/base/file/create
   find make-folder
 
+load @term/base/file/remove
+  find remove-all
+
 load @term/base/cryptography/digest
   find digest-sha256-text
 
@@ -320,8 +323,8 @@ form cached-verdict
 form verdict-cache-state
   mark shared
   link enabled, like boolean
-  link path, like text
-  link stored
+  link directory, like text
+  link pending
     like hash
       like text
       like cached-verdict
@@ -334,6 +337,14 @@ form verdict-cache-state
       like text
       like cached-verdict
   link dirty, like boolean
+
+form verdict-sequence-counter
+  mark shared
+  link count, like number
+
+host verdict-write-sequence
+  make verdict-sequence-counter
+    bind count, 0
 
 # observability counters for verdict caching and parallel unit pre-warming
 form test-cache-stats
@@ -1120,14 +1131,38 @@ task keep-seconds
 #    version, test bundler epoch + esbuild pin, target env, relative test path, role/lean
 #    flags, project manifests (`deck`/`lock`/`role` + tsconfig `dock-key`), companion
 #    snapshot file content, and sorted `(file, sha256(text))` for EVERY transitive module.
-task verdicts-path
+task verdict-store-directory
   take root, like text
 
   like text
 
   mark private
 
-  back join-path(join-path(project-cache-dir(root), 'test'), 'verdicts.json')
+  back join-path(join-path(project-cache-dir(root), 'test'), 'verdict')
+
+task verdict-bucket-directory
+  take store-directory, like text
+  take key, like text
+
+  like text
+
+  mark private
+
+  save prefix, '00'
+  fork test, is-minimum(char-count(key), 2)
+    hold
+      save prefix, substring(key, 0, 2)
+  back join-path(store-directory, prefix)
+
+task verdict-entry-path
+  take store-directory, like text
+  take key, like text
+
+  like text
+
+  mark private
+
+  back join-path(verdict-bucket-directory(store-directory, key), '{key}.json')
 
 task no-dynamic
   like dynamic
@@ -1146,101 +1181,181 @@ task no-cache-asked
   fork test, input.no-cache
     hold
       back true
-  save env-val, to-lower-case(trim(env-variable('TERM_NO_TEST_CACHE')))
+  save cache-environment-value, to-lower-case(trim(env-variable('TERM_NO_TEST_CACHE')))
   fork test
-    and is-unequal(env-val, '')
-      and(is-unequal(env-val, '0'), is-unequal(env-val, 'false'))
+    and is-unequal(cache-environment-value, '')
+      and(is-unequal(cache-environment-value, '0'), is-unequal(cache-environment-value, 'false'))
+    hold
+      back true
+  save memo-environment-value, to-lower-case(trim(env-variable('TERM_MEMO')))
+  fork test
+    or is-equal(memo-environment-value, 'off')
+      or(is-equal(memo-environment-value, '0'), is-equal(memo-environment-value, 'false'))
     hold
       back true
   walk own-process().arguments
-    take arg
-    fork test, is-equal(arg, '--no-cache')
+    take argument
+    fork test, is-equal(argument, '--no-cache')
       hold
         back true
   back false
 
-task read-verdicts
-  take path, like text
+task read-single-verdict
+  take store-directory, like text
+  take key, like text
 
-  like hash
-    like text
-    like cached-verdict
+  like maybe, like cached-verdict
 
   mark private
 
-  save out
-    like hash
-      like text
-      like cached-verdict
-    make hash
-  fork test, not(exists(path))
+  save entry-path, verdict-entry-path(store-directory, key)
+  fork test, not(exists(entry-path))
     hold
-      back out
+      back make none
+  save found
+    like maybe, like cached-verdict
+    make none
   fork
     mark unsafe
-    save parsed, parse-json(read-path(path))
-    fork test, json-is-object(parsed)
+    save entry, parse-json(read-path(entry-path))
+    fork test, json-is-object(entry)
       hold
-        walk json-keys(parsed)
-          take key
-          save entry, json-field(parsed, key)
-          fork test, json-is-object(entry)
-            hold
-              save total-val, json-field(entry, 'total')
-              save held-val, json-field(entry, 'held')
-              save proved-val, json-field(entry, 'proved')
-              fork test
-                and is-equal(json-kind(total-val), 'number')
-                  and(is-equal(json-kind(held-val), 'number'), is-equal(json-kind(proved-val), 'boolean'))
-                hold
-                  save total, float-to-number(round-down(add(json-as-number(total-val), 0.5)))
-                  save held, float-to-number(round-down(add(json-as-number(held-val), 0.5)))
-                  save proved, json-as-boolean(proved-val)
-                  save printed, like list, like text
-                    make list
-                  save raw-printed, json-field(entry, 'printed')
-                  fork test, json-is-array(raw-printed)
-                    hold
-                      save count, json-array-size(raw-printed)
-                      save at, 0
-                      walk test
-                        hook test, is-below(at, count)
-                        hook hold
-                          save line-val, json-array-item(raw-printed, at)
-                          fork test, json-is-text(line-val)
-                            hold
-                              printed.push(json-as-text(line-val))
-                          save at, add(at, 1)
-                  save cases, like list, like text
-                    make list
-                  save raw-cases, json-field(entry, 'cases')
-                  fork test, json-is-array(raw-cases)
-                    hold
-                      save case-count, json-array-size(raw-cases)
-                      save case-at, 0
-                      walk test
-                        hook test, is-below(case-at, case-count)
-                        hook hold
-                          save case-val, json-array-item(raw-cases, case-at)
-                          fork test, json-is-text(case-val)
-                            hold
-                              cases.push(json-as-text(case-val))
-                          save case-at, add(case-at, 1)
-                  out.set key
-                    make cached-verdict
-                      bind total, total
-                      bind held, held
-                      bind proved, proved
-                      bind printed, printed
-                      bind cases, cases
+        save schema-value, json-field(entry, 'schema')
+        save stored-key, json-field(entry, 'key')
+        save total-val, json-field(entry, 'total')
+        save held-val, json-field(entry, 'held')
+        save proved-val, json-field(entry, 'proved')
+        fork test
+          and
+            and(is-equal(json-kind(schema-value), 'number'), is-equal(float-to-number(round-down(add(json-as-number(schema-value), 0.5))), 1))
+            and
+              and(json-is-text(stored-key), is-equal(json-as-text(stored-key), key))
+              and
+                is-equal(json-kind(total-val), 'number')
+                and(is-equal(json-kind(held-val), 'number'), is-equal(json-kind(proved-val), 'boolean'))
+          hold
+            save total, float-to-number(round-down(add(json-as-number(total-val), 0.5)))
+            save held, float-to-number(round-down(add(json-as-number(held-val), 0.5)))
+            save proved, json-as-boolean(proved-val)
+            save printed, like list, like text
+              make list
+            save raw-printed, json-field(entry, 'printed')
+            fork test, json-is-array(raw-printed)
+              hold
+                save count, json-array-size(raw-printed)
+                save at, 0
+                walk test
+                  hook test, is-below(at, count)
+                  hook hold
+                    save line-val, json-array-item(raw-printed, at)
+                    fork test, json-is-text(line-val)
+                      hold
+                        printed.push(json-as-text(line-val))
+                    save at, add(at, 1)
+            save cases, like list, like text
+              make list
+            save raw-cases, json-field(entry, 'cases')
+            fork test, json-is-array(raw-cases)
+              hold
+                save case-count, json-array-size(raw-cases)
+                save case-at, 0
+                walk test
+                  hook test, is-below(case-at, case-count)
+                  hook hold
+                    save case-val, json-array-item(raw-cases, case-at)
+                    fork test, json-is-text(case-val)
+                      hold
+                        cases.push(json-as-text(case-val))
+                    save case-at, add(case-at, 1)
+            save found
+              make some
+                make cached-verdict
+                  bind total, total
+                  bind held, held
+                  bind proved, proved
+                  bind printed, printed
+                  bind cases, cases
   halt take
     take problem
-    save out, make hash
-  back out
+    save found, make none
+  back found
 
-task write-verdicts
-  take path, like text
-  take stored
+task prune-verdict-bucket
+  take bucket-directory, like text
+  take keep-name, like text
+
+  like void
+
+  mark private
+
+  fork
+    mark unsafe
+    save entries, list-folder(bucket-directory)
+    fork test, is-above(entries.length, 40)
+      hold
+        save removable, like list, like text
+          make list
+        walk entries
+          take entry
+          fork test
+            and(ends-with(entry.name, '.json'), is-unequal(entry.name, keep-name))
+            hold
+              removable.push(entry.name)
+        save sorted-names, list-sort(removable, text-order)
+        save overflow, subtract(entries.length, 32)
+        save index, 0
+        walk test
+          hook test, and(is-below(index, overflow), is-below(index, sorted-names.length))
+          hook hold
+            remove-all(join-path(bucket-directory, get(sorted-names, index)))
+            save index, add(index, 1)
+  halt take
+    take problem
+    save ignored, 0
+
+task write-single-verdict
+  take store-directory, like text
+  take key, like text
+  take verdict, like cached-verdict
+
+  like void
+
+  mark private
+
+  fork
+    mark unsafe
+    save entry, json-object()
+    json-set(entry, 'schema', json-number(1.0))
+    json-set(entry, 'key', json-text-val(key))
+    json-set(entry, 'total', json-number(to-decimal(verdict.total)))
+    json-set(entry, 'held', json-number(to-decimal(verdict.held)))
+    json-set(entry, 'proved', json-bool(verdict.proved))
+    save lines, json-array()
+    walk verdict.printed
+      take line
+      save lines, json-push(lines, json-text-val(line))
+    json-set(entry, 'printed', lines)
+    save case-lines, json-array()
+    walk verdict.cases
+      take case-line-text
+      save case-lines, json-push(case-lines, json-text-val(case-line-text))
+    json-set(entry, 'cases', case-lines)
+    save bucket-directory, verdict-bucket-directory(store-directory, key)
+    save entry-path, verdict-entry-path(store-directory, key)
+    make-folder(bucket-directory)
+    save verdict-write-sequence.count, add(verdict-write-sequence.count, 1)
+    save temporary-path, '{entry-path}.{own-process().id}.{verdict-write-sequence.count}.part'
+    fork test, write-path(temporary-path, '{stringify-indented(entry, 2)}\n')
+      hold
+        rename-path(temporary-path, entry-path)
+        prune-verdict-bucket(bucket-directory, '{key}.json')
+  halt take
+    take problem
+    save left, 0
+
+task write-pending-verdicts
+  take store-directory, like text
+  take pending
     like hash
       like text
       like cached-verdict
@@ -1249,44 +1364,9 @@ task write-verdicts
 
   mark private
 
-  fork
-    mark unsafe
-    save keys, stored.keys()
-    save start-at, 0
-    fork test, is-above(keys.length, 4096)
-      hold
-        save start-at, subtract(keys.length, 4096)
-    save root-obj, json-object()
-    save at, start-at
-    walk test
-      hook test, is-below(at, keys.length)
-      hook hold
-        save key, get(keys, at)
-        save one, stored.get(key)
-        save entry, json-object()
-        json-set(entry, 'total', json-number(to-decimal(one.total)))
-        json-set(entry, 'held', json-number(to-decimal(one.held)))
-        json-set(entry, 'proved', json-bool(one.proved))
-        save lines, json-array()
-        walk one.printed
-          take line
-          save lines, json-push(lines, json-text-val(line))
-        json-set(entry, 'printed', lines)
-        save case-lines, json-array()
-        walk one.cases
-          take case-line-text
-          save case-lines, json-push(case-lines, json-text-val(case-line-text))
-        json-set(entry, 'cases', case-lines)
-        json-set(root-obj, key, entry)
-        save at, add(at, 1)
-    make-folder(directory-of(path))
-    save part, '{path}.{own-process().id}.part'
-    fork test, write-path(part, '{stringify-indented(root-obj, 2)}\n')
-      hold
-        rename-path(part, path)
-  halt take
-    take problem
-    save left, 0
+  walk pending.keys()
+    take key
+    write-single-verdict(store-directory, key, pending.get(key))
 
 task role-label-of
   take reader, like role-reader
@@ -1636,12 +1716,13 @@ task prewarm-member-units
               take line
               key-parts.push(line)
             save key, digest-sha256-text(join(key-parts, '\n'))
-            fork test, vcache.stored.has(key)
-              hold
-                vcache.hits.set(file, vcache.stored.get(key))
+            sift read-single-verdict(vcache.directory, key)
+              case some
+                link cached-entry
+                vcache.hits.set(file, cached-entry)
                 save last-test-cache-stats.hits, add(last-test-cache-stats.hits, 1)
                 save is-hit, true
-              miss
+              case none
                 vcache.keys.set(file, key)
                 save last-test-cache-stats.misses, add(last-test-cache-stats.misses, 1)
           miss
@@ -2389,7 +2470,8 @@ task run-round
           member.files
     fork test, context.verdict-cache.dirty
       hold
-        write-verdicts(context.verdict-cache.path, context.verdict-cache.stored)
+        write-pending-verdicts(context.verdict-cache.directory, context.verdict-cache.pending)
+        save context.verdict-cache.pending, make hash
         save context.verdict-cache.dirty, false
     close-session(context.session)
     fork test
@@ -2714,7 +2796,7 @@ task run-file
         and(context.verdict-cache.enabled, context.verdict-cache.keys.has(file))
         hold
           save vkey, context.verdict-cache.keys.get(file)
-          context.verdict-cache.stored.set vkey
+          context.verdict-cache.pending.set vkey
             make cached-verdict
               bind total, 0
               bind held, 0
@@ -2734,7 +2816,7 @@ task run-file
         and(not(recorded), context.verdict-cache.keys.has(file))
     hold
       save vkey, context.verdict-cache.keys.get(file)
-      context.verdict-cache.stored.set vkey
+      context.verdict-cache.pending.set vkey
         make cached-verdict
           bind total, total
           bind held, held
@@ -3088,20 +3170,17 @@ task run-seed-tests
           hold
             units.push
               make(test-units, bind(root, at), bind(cache, project-cache(at)), bind(bundles, join-path(project-cache-dir(at), 'test')), bind(deck-of, deck-of), bind(finder, finder), bind graph, graph)
-        save vpath, verdicts-path(at)
-        save stored-verdicts
+        save verdict-directory, verdict-store-directory(at)
+        save pending-verdicts
           like hash
             like text
             like cached-verdict
           make hash
-        fork test, verdict-cache-on
-          hold
-            save stored-verdicts, read-verdicts(vpath)
         save vcache
           make verdict-cache-state
             bind enabled, verdict-cache-on
-            bind path, vpath
-            bind stored, stored-verdicts
+            bind directory, verdict-directory
+            bind pending, pending-verdicts
             bind keys, make hash
             bind hits, make hash
             bind dirty, false

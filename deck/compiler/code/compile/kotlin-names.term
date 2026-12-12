@@ -19,6 +19,10 @@
 load @term/base/list
   find list
   find get
+  find join
+
+load @term/base/hash
+  find hash
 
 load @term/base/maybe
   find maybe
@@ -28,6 +32,7 @@ load @term/base/text
   find char-at
   find char-code-at
   find substring
+  find split
   find to-upper-case
 
 load ./node
@@ -44,21 +49,6 @@ load ../term/quote
   find json-quote
 
 # ---- small helpers ----
-task has-text
-  take values, like list, like text
-  take value, like text
-
-  like boolean
-
-  mark private
-
-  walk values
-    take one
-    fork test, is-equal(one, value)
-      hold
-        back true
-  back false
-
 task join-texts
   take parts, like list, like text
   take between, like text
@@ -67,55 +57,66 @@ task join-texts
 
   mark private
 
-  save out, ''
-  save first, true
+  back join(parts, between)
 
-  walk parts
-    take part
-    fork test, first
-      hold
-        save out, part
-        save first, false
-      miss
-        save out, '{out}{between}{part}'
-  back out
-
-task split-words
+task word-set-of
   take words, like text
 
-  like list, like text
+  like hash
+    like text
+    like boolean
 
   mark private
 
-  save out, make list
-  save part, ''
-  save at, 0
-  save size, char-count(words)
+  save table, make hash
 
-  walk test
-    hook test, is-below(at, size)
-    hook hold
-      save one, char-at(words, at)
-      fork test, is-equal(one, ' ')
-        hold
-          push(out, part)
-          save part, ''
-        miss
-          save part, '{part}{one}'
-      save at, add(at, 1)
-  push(out, part)
-  back out
+  walk split(words, ' ')
+    take word
+    fork test, is-unequal(word, '')
+      hold
+        save table.{word}, true
+  back table
 
-# ---- names ----
-# Kotlin's hard keywords: one used as an identifier is backticked, in the
-# declaration and every reference alike
-task kotlin-keywords
-  like list, like text
+form kotlin-name-cache
+  mark shared
+  link entries
+    like hash
+      like text
+      like text
+  link count, like number
+
+host kotlin-name-cache-limit, 16384
+
+task create-kotlin-name-cache
+  like kotlin-name-cache
 
   mark private
 
   back
-    split-words 'as break class continue do else false for fun if in interface is null object package return super this throw true try typealias typeof val var when while'
+    make kotlin-name-cache
+      bind entries, make hash
+      bind count, 0
+
+task store-cached-name
+  take cache, like kotlin-name-cache
+  take key, like text
+  take value, like text
+
+  mark private
+
+  fork test, is-minimum(cache.count, kotlin-name-cache-limit)
+    hold
+      save cache.entries, make hash
+      save cache.count, 0
+  save cache.entries.{key}, value
+  save cache.count, add(cache.count, 1)
+
+# ---- names ----
+# Kotlin's hard keywords: one used as an identifier is backticked, in the
+# declaration and every reference alike. Hoisted once at module load into an
+# O(1) hash table.
+host kotlin-keyword-set
+  word-set-of 'as break class continue do else false for fun if in interface is null object package return super this throw true try typealias typeof val var when while'
 
 # the default-imported classes (java.lang, kotlin, kotlin.collections, kotlin.text)
 # the emitted program and the runtime
@@ -128,14 +129,15 @@ task kotlin-keywords
 # bare (tmp/self-host/0752/scan-emit.ts), less the Term primitives' own spellings
 # (Boolean, Number, Integer, List,
 # Unit, Any, Map, Array), which a `like` reaches through kotlin-primitive and the
-# checker's seeding
-task jvm-shadowed
-  like list, like text
+# checker's seeding. Hoisted once at module load into an O(1) hash table.
+host jvm-shadowed-set
+  word-set-of 'System Math Thread Runtime Process ProcessBuilder Character StringBuilder Result Throwable Error Pair Regex Nothing MutableList MutableMap ArrayList HashMap LinkedHashMap Collection CharSequence Object Function String Long Int Double ByteArray LongArray CharArray IntArray DoubleArray RuntimeException IllegalStateException IllegalArgumentException ArithmeticException IndexOutOfBoundsException NumberFormatException'
 
-  mark private
+host kotlin-raw-camel-cache, create-kotlin-name-cache()
 
-  back
-    split-words 'System Math Thread Runtime Process ProcessBuilder Character StringBuilder Result Throwable Error Pair Regex Nothing MutableList MutableMap ArrayList HashMap LinkedHashMap Collection CharSequence Object Function String Long Int Double ByteArray LongArray CharArray IntArray DoubleArray RuntimeException IllegalStateException IllegalArgumentException ArithmeticException IndexOutOfBoundsException NumberFormatException'
+host kotlin-camel-cache, create-kotlin-name-cache()
+
+host kotlin-pascal-cache, create-kotlin-name-cache()
 
 # every `-` before a lowercase letter or a digit dropped and that character
 # upper-cased (`sha-256` to `sha256`), as
@@ -145,6 +147,9 @@ task kotlin-raw-camel
 
   like text
 
+  fork test, kotlin-raw-camel-cache.entries.has(name)
+    hold
+      back kotlin-raw-camel-cache.entries.get(name)
   save out, ''
   save size, char-count(name)
   save at, 0
@@ -168,6 +173,7 @@ task kotlin-raw-camel
               turn next
       save out, '{out}{one}'
       save at, add(at, 1)
+  store-cached-name(kotlin-raw-camel-cache, name, out)
   back out
 
 # a Term name as a Kotlin identifier: `main` is `main_` (the program's start is
@@ -177,20 +183,27 @@ task kotlin-camel
 
   like text
 
+  fork test, kotlin-camel-cache.entries.has(name)
+    hold
+      back kotlin-camel-cache.entries.get(name)
   save spelled, kotlin-raw-camel(name)
+  save result, spelled
 
   fork test, is-equal(spelled, 'main')
     hold
-      back 'main_'
-  # every qualified host call starts from the package `kotlin` (`kotlin.run`), and a
-  # value of that name would hide it
-  fork test, is-equal(spelled, 'kotlin')
-    hold
-      back 'kotlin_'
-  fork test, has-text(kotlin-keywords(), spelled)
-    hold
-      back '`{spelled}`'
-  back spelled
+      save result, 'main_'
+    miss
+      # every qualified host call starts from the package `kotlin` (`kotlin.run`), and a
+      # value of that name would hide it
+      fork test, is-equal(spelled, 'kotlin')
+        hold
+          save result, 'kotlin_'
+        miss
+          fork test, kotlin-keyword-set.has(spelled)
+            hold
+              save result, '`{spelled}`'
+  store-cached-name(kotlin-camel-cache, name, result)
+  back result
 
 # a Term name as a Kotlin class name
 task kotlin-pascal
@@ -198,6 +211,9 @@ task kotlin-pascal
 
   like text
 
+  fork test, kotlin-pascal-cache.entries.has(name)
+    hold
+      back kotlin-pascal-cache.entries.get(name)
   save c, kotlin-raw-camel(name)
   save spelled, c
 
@@ -206,10 +222,13 @@ task kotlin-pascal
       fork test, is-below(char-code-at(c, 0), 65536)
         hold
           save spelled, '{to-upper-case(char-at(c, 0))}{substring(c, 1)}'
-  fork test, has-text(jvm-shadowed(), spelled)
+  save result, spelled
+
+  fork test, jvm-shadowed-set.has(spelled)
     hold
-      back 'Term{spelled}'
-  back spelled
+      save result, 'Term{spelled}'
+  store-cached-name(kotlin-pascal-cache, name, result)
+  back result
 
 # the seed primitive forms by name, for a `named` reference the checker did not
 # seed, `''` for any other

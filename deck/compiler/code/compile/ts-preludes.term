@@ -125,6 +125,216 @@ task names-after
       save index, add(index, 1)
   back out
 
+# O(1) first/last ASCII byte or UTF-16 code unit for fast word-boundary checks.
+# All ASCII word characters (`[A-Za-z0-9_]`) have codes < 128, so neither UTF-8
+# continuation bytes nor UTF-16 surrogates can ever collide with them.
+bind first-ascii-code, take value, like text
+  like number
+  case node
+    text '($value.length > 0 ? $value.charCodeAt(0) : 0)'
+  case browser
+    text '($value.length > 0 ? $value.charCodeAt(0) : 0)'
+  case rust
+    text '($value.as_bytes().first().copied().unwrap_or(0) as i64)'
+  case swift
+    text '($value.utf8.first.map \{ Int($0) \} ?? 0)'
+  case kotlin
+    text '(if ($value.isEmpty()) 0L else $value[0].code.toLong())'
+
+bind last-ascii-code, take value, like text
+  like number
+  case node
+    text '($value.length > 0 ? $value.charCodeAt($value.length - 1) : 0)'
+  case browser
+    text '($value.length > 0 ? $value.charCodeAt($value.length - 1) : 0)'
+  case rust
+    text '($value.as_bytes().last().copied().unwrap_or(0) as i64)'
+  case swift
+    text '($value.utf8.last.map \{ Int($0) \} ?? 0)'
+  case kotlin
+    text '(if ($value.isEmpty()) 0L else $value[$value.length - 1].code.toLong())'
+
+task text-has-any-word-code
+  take value, like text
+
+  like boolean
+
+  mark private
+
+  save at, 0
+  save size, value.length
+
+  walk test
+    hook test, is-below(at, size)
+    hook hold
+      fork test, word-code(char-code-at(value, at))
+        hold
+          back true
+      save at, add(at, 1)
+  back false
+
+task all-word-codes
+  take value, like text
+
+  like boolean
+
+  mark private
+
+  save at, 0
+  save size, value.length
+
+  walk test
+    hook test, is-below(at, size)
+    hook hold
+      fork test, not(word-code(char-code-at(value, at)))
+        hold
+          back false
+      save at, add(at, 1)
+  back true
+
+task has-self-overlap
+  take value, like text
+
+  like boolean
+
+  mark private
+
+  save size, value.length
+  save shift, 1
+
+  walk test
+    hook test, is-below(shift, size)
+    hook hold
+      fork test, starts-with(value, substring(value, shift, size))
+        hold
+          back true
+      save shift, add(shift, 1)
+  back false
+
+task scan-word-window
+  take window, like text
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  save from, 0
+  save window-size, window.length
+  save name-size, name.length
+  save start-is-word, word-code(first-ascii-code(name))
+  save end-is-word, word-code(last-ascii-code(name))
+
+  walk test
+    hook test, is-maximum(from, window-size)
+    hook hold
+      save at, index-of(window, name, from)
+      fork test, is-below(at, 0)
+        hold
+          back false
+      save before-is-word, word-before(window, at)
+      save end, add(at, name-size)
+      save after-is-word, false
+      fork test, is-below(end, window-size)
+        hold
+          save after-is-word, word-code(char-code-at(window, end))
+      fork test
+        and(is-unequal(before-is-word, start-is-word), is-unequal(end-is-word, after-is-word))
+        hold
+          back true
+      save from, add(at, 1)
+  back false
+
+# `/\b<name>\b/.test(value)` in linear O(N) time using `split` + O(1) slice
+# endpoint checks, avoiding multi-megabyte indexed `char-code-at` scans.
+task ts-prelude-has-word
+  take value, like text
+  take name, like text
+
+  like boolean
+
+  fork test, is-equal(name, '')
+    hold
+      back text-has-any-word-code(value)
+  fork test, not(contains(value, name))
+    hold
+      back false
+  save parts, split(value, name)
+  fork test, is-maximum(parts.length, 1)
+    hold
+      back false
+  save start-is-word, word-code(first-ascii-code(name))
+  save end-is-word, word-code(last-ascii-code(name))
+  save last-index, subtract(parts.length, 1)
+  save index, 1
+
+  walk test
+    hook test, is-below(index, parts.length)
+    hook hold
+      save left-piece, get(parts, subtract(index, 1))
+      save right-piece, get(parts, index)
+      save before-is-word, false
+      fork test, is-unequal(left-piece, '')
+        hold
+          save before-is-word, word-code(last-ascii-code(left-piece))
+        miss
+          fork test, is-above(index, 1)
+            hold
+              save before-is-word, end-is-word
+      save after-is-word, false
+      fork test, is-unequal(right-piece, '')
+        hold
+          save after-is-word, word-code(first-ascii-code(right-piece))
+        miss
+          fork test, is-below(index, last-index)
+            hold
+              save after-is-word, start-is-word
+      fork test
+        and(is-unequal(before-is-word, start-is-word), is-unequal(end-is-word, after-is-word))
+        hold
+          back true
+      save index, add(index, 1)
+  fork test, or(all-word-codes(name), not(has-self-overlap(name)))
+    hold
+      back false
+  # Rare fallback: needle contains non-word characters and can overlap itself
+  # (e.g. `a-a` in `xa-a-a`). Scan bounded local clusters in O(N) total time.
+  save name-size, name.length
+  save cluster-parts, make list
+  save cursor, 1
+
+  walk test
+    hook test, is-below(cursor, parts.length)
+    hook hold
+      save left-piece, get(parts, subtract(cursor, 1))
+      save right-piece, get(parts, cursor)
+      fork test, is-equal(cluster-parts.length, 0)
+        hold
+          fork test, is-unequal(left-piece, '')
+            hold
+              fork test, word-code(last-ascii-code(left-piece))
+                hold
+                  push(cluster-parts, 'a')
+                miss
+                  push(cluster-parts, ' ')
+      push(cluster-parts, name)
+      save right-short, is-below(right-piece.length, name-size)
+      fork test, and(right-short, is-below(cursor, last-index))
+        hold
+          push(cluster-parts, right-piece)
+        miss
+          fork test, is-above(right-piece.length, add(name-size, 1))
+            hold
+              push(cluster-parts, substring(right-piece, 0, add(name-size, 1)))
+            miss
+              push(cluster-parts, right-piece)
+          fork test, scan-word-window(join(cluster-parts, ''), name)
+            hold
+              back true
+          save cluster-parts, make list
+      save cursor, add(cursor, 1)
+  back false
+
 # `/\b<name>\b/.test(value)` for a name of word characters
 task has-word
   take value, like text
@@ -134,26 +344,7 @@ task has-word
 
   mark private
 
-  save from, 0
-
-  walk test
-    hook test, is-maximum(from, value.length)
-    hook hold
-      save at, index-of(value, name, from)
-      fork test, is-below(at, 0)
-        hold
-          back false
-      save end, add(at, name.length)
-      save after, false
-      fork test, is-below(end, value.length)
-        hold
-          save after, word-code(char-code-at(value, end))
-      fork test
-        and(is-equal(word-before(value, at), false), is-equal(after, false))
-        hold
-          back true
-      save from, add(at, 1)
-  back false
+  back ts-prelude-has-word(value, name)
 
 # ---- the text runtime, shaken by method ----
 # one declaration of the text runtime: a helper before the object, or one of its

@@ -26,6 +26,10 @@
 load @term/base/list
   find list
   find get
+  find join
+
+load @term/base/hash
+  find hash
 
 load @term/base/maybe
   find maybe
@@ -38,6 +42,7 @@ load @term/base/text
   find ends-with
   find index-of
   find split
+  find contains
   find to-upper-case
   find replace-all
 
@@ -109,18 +114,7 @@ task join-texts
 
   mark private
 
-  save out, ''
-  save first, true
-
-  walk parts
-    take part
-    fork test, first
-      hold
-        save out, part
-        save first, false
-      miss
-        save out, '{out}{between}{part}'
-  back out
+  back join(parts, between)
 
 task split-words
   take words, like text
@@ -130,6 +124,58 @@ task split-words
   mark private
 
   back split(words, ' ')
+
+task word-set-of
+  take words, like text
+
+  like hash
+    like text
+    like boolean
+
+  mark private
+
+  save table, make hash
+
+  walk split(words, ' ')
+    take word
+    fork test, is-unequal(word, '')
+      hold
+        save table.{word}, true
+  back table
+
+form rust-name-cache
+  mark shared
+  link entries
+    like hash
+      like text
+      like text
+  link count, like number
+
+host rust-name-cache-limit, 16384
+
+task create-rust-name-cache
+  like rust-name-cache
+
+  mark private
+
+  back
+    make rust-name-cache
+      bind entries, make hash
+      bind count, 0
+
+task store-cached-name
+  take cache, like rust-name-cache
+  take key, like text
+  take value, like text
+
+  mark private
+
+  fork test, is-minimum(cache.count, rust-name-cache-limit)
+    hold
+      save cache.entries, make hash
+      save cache.count, 0
+  save cache.entries.{key}, value
+  save cache.count, add(cache.count, 1)
 
 # a number in lower-case hexadecimal, no padding
 task hex-of
@@ -158,14 +204,12 @@ task hex-of
 # ---- names ----
 # Rust reserved and reserved-for-future-use keywords that cannot be bare
 # identifiers, and `main`, which a binary's start
-# takes: a Term name colliding with one is suffixed with `_`
-task rust-reserved
-  like list, like text
+# takes: a Term name colliding with one is suffixed with `_`. Hoisted once at
+# module load into an O(1) hash table.
+host rust-reserved-set
+  word-set-of 'as break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return static struct super trait true type unsafe use where while async await abstract become box do final macro override priv typeof unsized virtual yield try gen main'
 
-  mark private
-
-  back
-    split-words 'as break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return static struct super trait true type unsafe use where while async await abstract become box do final macro override priv typeof unsized virtual yield try gen main'
+host snake-name-cache, create-rust-name-cache()
 
 # a Term name in snake_case, a Rust keyword escaped with a trailing underscore
 task snake
@@ -173,12 +217,17 @@ task snake
 
   like text
 
-  save snake-name, replace-all(name, '-', '_')
-
-  fork test, has-text(rust-reserved(), snake-name)
+  fork test, snake-name-cache.entries.has(name)
     hold
-      back '{snake-name}_'
-  back snake-name
+      back snake-name-cache.entries.get(name)
+  save snake-name, replace-all(name, '-', '_')
+  save result, snake-name
+
+  fork test, rust-reserved-set.has(snake-name)
+    hold
+      save result, '{snake-name}_'
+  store-cached-name(snake-name-cache, name, result)
+  back result
 
 # a variable's name: `self` is `slf`, a free identifier only in a method
 task vname
@@ -254,13 +303,10 @@ task lower-or-digit
 # emitter writes those two by hand (rust-names.tree fill-of and melt-of,
 # rust-program.tree), so prefixing them would
 # split one enum in two
-task rust-prelude-taken
-  like list, like text
+host rust-prelude-taken-set
+  word-set-of 'Option Result Vec String Box ToString ToOwned Clone Copy Send Sync Sized Unpin Drop Fn FnMut FnOnce Default Eq PartialEq Ord PartialOrd Iterator IntoIterator DoubleEndedIterator ExactSizeIterator Extend From Into TryFrom TryInto AsRef AsMut'
 
-  mark private
-
-  back
-    split-words 'Option Result Vec String Box ToString ToOwned Clone Copy Send Sync Sized Unpin Drop Fn FnMut FnOnce Default Eq PartialEq Ord PartialOrd Iterator IntoIterator DoubleEndedIterator ExactSizeIterator Extend From Into TryFrom TryInto AsRef AsMut'
+host pascal-name-cache, create-rust-name-cache()
 
 # `(^|-)([a-z0-9])` upper-cased, every hyphen before one dropped (`sha-256` is
 # `Sha256`), a prelude name prefixed.
@@ -272,15 +318,22 @@ task pascal
 
   like text
 
+  fork test, pascal-name-cache.entries.has(name)
+    hold
+      back pascal-name-cache.entries.get(name)
+  save result, ''
+
   fork test, is-equal(name, 'self')
     hold
-      back 'TermSelf'
-  save spelled, pascal-raw(name)
-
-  fork test, has-text(rust-prelude-taken(), spelled)
-    hold
-      back 'Term{spelled}'
-  back spelled
+      save result, 'TermSelf'
+    miss
+      save spelled, pascal-raw(name)
+      save result, spelled
+      fork test, rust-prelude-taken-set.has(spelled)
+        hold
+          save result, 'Term{spelled}'
+  store-cached-name(pascal-name-cache, name, result)
+  back result
 
 task pascal-raw
   take name, like text
@@ -1361,6 +1414,216 @@ task mentions-key-in
       back false
     miss back false
 
+# O(1) first/last ASCII byte or UTF-16 code unit for fast word-boundary checks.
+bind first-ascii-code, take value, like text
+  like number
+  case node
+    text '($value.length > 0 ? $value.charCodeAt(0) : 0)'
+  case browser
+    text '($value.length > 0 ? $value.charCodeAt(0) : 0)'
+  case rust
+    text '($value.as_bytes().first().copied().unwrap_or(0) as i64)'
+  case swift
+    text '($value.utf8.first.map \{ Int($0) \} ?? 0)'
+  case kotlin
+    text '(if ($value.isEmpty()) 0L else $value[0].code.toLong())'
+
+bind last-ascii-code, take value, like text
+  like number
+  case node
+    text '($value.length > 0 ? $value.charCodeAt($value.length - 1) : 0)'
+  case browser
+    text '($value.length > 0 ? $value.charCodeAt($value.length - 1) : 0)'
+  case rust
+    text '($value.as_bytes().last().copied().unwrap_or(0) as i64)'
+  case swift
+    text '($value.utf8.last.map \{ Int($0) \} ?? 0)'
+  case kotlin
+    text '(if ($value.isEmpty()) 0L else $value[$value.length - 1].code.toLong())'
+
+task rust-word-code
+  take code, like number
+
+  like boolean
+
+  mark private
+
+  back
+    or
+      or(and(is-minimum(code, 65), is-maximum(code, 90)), and(is-minimum(code, 97), is-maximum(code, 122)))
+      or(and(is-minimum(code, 48), is-maximum(code, 57)), is-equal(code, 95))
+
+task text-has-any-word-code
+  take value, like text
+
+  like boolean
+
+  mark private
+
+  save at, 0
+  save size, value.length
+
+  walk test
+    hook test, is-below(at, size)
+    hook hold
+      fork test, rust-word-code(char-code-at(value, at))
+        hold
+          back true
+      save at, add(at, 1)
+  back false
+
+task all-word-codes
+  take value, like text
+
+  like boolean
+
+  mark private
+
+  save at, 0
+  save size, value.length
+
+  walk test
+    hook test, is-below(at, size)
+    hook hold
+      fork test, not(rust-word-code(char-code-at(value, at)))
+        hold
+          back false
+      save at, add(at, 1)
+  back true
+
+task has-self-overlap
+  take value, like text
+
+  like boolean
+
+  mark private
+
+  save size, value.length
+  save shift, 1
+
+  walk test
+    hook test, is-below(shift, size)
+    hook hold
+      fork test, starts-with(value, substring(value, shift, size))
+        hold
+          back true
+      save shift, add(shift, 1)
+  back false
+
+task scan-word-window
+  take window, like text
+  take word, like text
+
+  like boolean
+
+  mark private
+
+  save from, 0
+  save window-size, window.length
+  save word-size, word.length
+
+  walk test
+    hook test, is-maximum(from, window-size)
+    hook hold
+      save at, index-of(window, word, from)
+      fork test, is-below(at, 0)
+        hold
+          back false
+      fork test
+        and(boundary-at(window, at), boundary-at(window, add(at, word-size)))
+        hold
+          back true
+      save from, add(at, 1)
+  back false
+
+# `\b<word>\b` somewhere in `source` in linear O(N) time via `split` and O(1)
+# slice endpoint checks. Shared with `rust-emit.term`.
+task rust-has-word
+  take source, like text
+  take word, like text
+
+  like boolean
+
+  fork test, is-equal(word, '')
+    hold
+      back text-has-any-word-code(source)
+  fork test, not(contains(source, word))
+    hold
+      back false
+  save parts, split(source, word)
+  fork test, is-maximum(parts.length, 1)
+    hold
+      back false
+  save start-is-word, rust-word-code(first-ascii-code(word))
+  save end-is-word, rust-word-code(last-ascii-code(word))
+  save last-index, subtract(parts.length, 1)
+  save index, 1
+
+  walk test
+    hook test, is-below(index, parts.length)
+    hook hold
+      save left-piece, get(parts, subtract(index, 1))
+      save right-piece, get(parts, index)
+      save before-is-word, false
+      fork test, is-unequal(left-piece, '')
+        hold
+          save before-is-word, rust-word-code(last-ascii-code(left-piece))
+        miss
+          fork test, is-above(index, 1)
+            hold
+              save before-is-word, end-is-word
+      save after-is-word, false
+      fork test, is-unequal(right-piece, '')
+        hold
+          save after-is-word, rust-word-code(first-ascii-code(right-piece))
+        miss
+          fork test, is-below(index, last-index)
+            hold
+              save after-is-word, start-is-word
+      fork test
+        and(is-unequal(before-is-word, start-is-word), is-unequal(end-is-word, after-is-word))
+        hold
+          back true
+      save index, add(index, 1)
+  fork test, or(all-word-codes(word), not(has-self-overlap(word)))
+    hold
+      back false
+  save word-size, word.length
+  save cluster-parts, make list
+  save cursor, 1
+
+  walk test
+    hook test, is-below(cursor, parts.length)
+    hook hold
+      save left-piece, get(parts, subtract(cursor, 1))
+      save right-piece, get(parts, cursor)
+      fork test, is-equal(cluster-parts.length, 0)
+        hold
+          fork test, is-unequal(left-piece, '')
+            hold
+              fork test, rust-word-code(last-ascii-code(left-piece))
+                hold
+                  push(cluster-parts, 'a')
+                miss
+                  push(cluster-parts, ' ')
+      push(cluster-parts, word)
+      save right-short, is-below(right-piece.length, word-size)
+      fork test, and(right-short, is-below(cursor, last-index))
+        hold
+          push(cluster-parts, right-piece)
+        miss
+          fork test, is-above(right-piece.length, add(word-size, 1))
+            hold
+              push(cluster-parts, substring(right-piece, 0, add(word-size, 1)))
+            miss
+              push(cluster-parts, right-piece)
+          fork test, scan-word-window(join(cluster-parts, ''), word)
+            hold
+              back true
+          save cluster-parts, make list
+      save cursor, add(cursor, 1)
+  back false
+
 # `\b<word>\b` somewhere in a text
 task has-word
   take source, like text
@@ -1370,21 +1633,7 @@ task has-word
 
   mark private
 
-  save from, 0
-
-  walk test
-    hook test, is-maximum(from, source.length)
-    hook hold
-      save at, index-of(source, word, from)
-      fork test, is-below(at, 0)
-        hold
-          back false
-      fork test
-        and(boundary-at(source, at), boundary-at(source, add(at, word.length)))
-        hold
-          back true
-      save from, add(at, 1)
-  back false
+  back rust-has-word(source, word)
 
 task word-at
   take value, like text
@@ -1397,12 +1646,7 @@ task word-at
   fork test, or(is-below(at, 0), is-minimum(at, value.length))
     hold
       back false
-  save code, char-code-at(value, at)
-
-  back
-    or
-      or(and(is-minimum(code, 65), is-maximum(code, 90)), and(is-minimum(code, 97), is-maximum(code, 122)))
-      or(and(is-minimum(code, 48), is-maximum(code, 57)), is-equal(code, 95))
+  back rust-word-code(char-code-at(value, at))
 
 task boundary-at
   take value, like text
@@ -1414,6 +1658,12 @@ task boundary-at
 
   back is-unequal(word-at(value, subtract(at, 1)), word-at(value, at))
 
+host key-shim-words
+  split-words('http2 http server shape env-variable')
+
+host codec-call-set
+  word-set-of('fill melt fill-form melt-form')
+
 # `\b(http2?|server|shape|env-variable)\b`: the runtime shims that build
 # `TermMap<String, ...>` themselves
 task key-shim
@@ -1423,7 +1673,7 @@ task key-shim
 
   mark private
 
-  walk split-words('http2 http server shape env-variable')
+  walk key-shim-words
     take word
     fork test, has-word(module, word)
       hold
@@ -1471,7 +1721,7 @@ task key-call
       link name, name member-name
       save name, member-name
     miss save nothing, 0
-  fork test, has-text(split-words('fill melt fill-form melt-form'), name)
+  fork test, codec-call-set.has(name)
     hold
       note-leak(st, 'a call to {name}')
   save shown, name

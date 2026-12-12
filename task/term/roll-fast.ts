@@ -14,8 +14,9 @@
 //
 // Writes nothing.
 
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { compileText } from '@term/compiler/host/port/code/compile/program-entry'
 import { freshParseMemo } from '@term/compiler/host/port/code/compile/loading-parses'
 import { plainRoll } from '@term/compiler/host/port/code/compile/rolling-plain'
@@ -27,83 +28,154 @@ import { makeDeckFinder } from '@term/cli/host/port/code/work/build/deck-finding
 import { makeRoleReader, roleOf } from '@term/cli/host/port/code/work/build/role-reading'
 import { buildRequest } from '@term/cli/host/port/code/work/build/project-compiling'
 import { compileCacheClean, compileCacheState, newCompileCache } from '@term/cli/host/port/code/work/cache/node-compile-cache'
-import { COMPILE_PACKAGES } from './gate/compile-packages'
+import { assertCompilePackagesExist, COMPILE_PACKAGES } from './gate/compile-packages'
+import { type RollOutcome, compareRollOutcomes, parseShardSpecification } from './gate/diff-soundness'
 import { TERM_ROOT } from './root'
 
-// run from the Term root, where the `@term/*` paths resolve (the pnpm alias and the gate both start there)
-const REPO = TERM_ROOT
+function runMain(): void {
+  const repositoryRoot = TERM_ROOT
+  const named = process.argv.slice(2)
+  const packages = named.length
+    ? named
+    : process.env.ROLL_FAST_PACKAGE
+      ? [process.env.ROLL_FAST_PACKAGE]
+      : COMPILE_PACKAGES
 
-// A leg of the gate (task/term/test.ts) is one package, or one shard of one: ROLL_FAST_PACKAGE names the package,
-// ROLL_FAST_SHARD `k/n` keeps every n-th file from the k-th of its sorted list. One process over every package was
-// killed at the gate's 3600s twice on 2026-10-20 and 21
-const named = process.argv.slice(2)
-const packages = named.length ? named : process.env.ROLL_FAST_PACKAGE ? [process.env.ROLL_FAST_PACKAGE] : COMPILE_PACKAGES
-const [shardAt, shardOf] = (process.env.ROLL_FAST_SHARD ?? '0/1').split('/').map(Number) as [number, number]
+  const shardParsed = parseShardSpecification(process.env.ROLL_FAST_SHARD ?? '0/1')
+  if (!shardParsed.ok) {
+    console.error(`roll-fast: ${shardParsed.reason}`)
+    process.exit(2)
+  }
+  const { shardAt, shardOf } = shardParsed
+  const maxFullFailures = Number(process.env.ROLL_FAST_MAX_FULL_FAILS ?? '0')
 
-let same = 0
-let differ = 0
+  assertCompilePackagesExist(repositoryRoot, packages)
 
-for (const pkg of packages) {
-  const root = path.resolve(REPO, pkg)
-  const resolver = makeProjectResolver(root, 'node')
-  const finder = makeDeckFinder()
-  const reader = makeRoleReader(root)
-  const parsed = freshParseMemo(2048)
-  // one memory cache for the package: its mills are shared by both compiles, its outputs keyed apart
-  const cache = newCompileCache(null, undefined, null)
-  const cacheState = compileCacheState(cache)
-  const cacheClean = compileCacheClean(cache)
-  let built = 0
-  let agree = 0
+  let totalAttempted = 0
+  let totalSkippedByRole = 0
+  let totalFullBuildFailed = 0
+  let totalCompared = 0
+  let same = 0
+  let differ = 0
 
-  for (const file of [...findTreeFiles(root, 'node', root)].sort().filter((_, i) => i % shardOf === shardAt)) {
-    const r = roleOf(reader, file)
-    const role = r.form === 'some' ? r.value : ''
-    const unit = buildable(file, readFileSync(file, 'utf8'), role)
+  for (const pkg of packages) {
+    const root = path.resolve(repositoryRoot, pkg)
+    const resolver = makeProjectResolver(root, 'node')
+    const finder = makeDeckFinder()
+    const reader = makeRoleReader(root)
+    const parsed = freshParseMemo(2048)
+    const cache = newCompileCache(null, undefined, null)
+    const cacheState = compileCacheState(cache)
+    const cacheClean = compileCacheClean(cache)
 
-    if (unit.form === 'refused' || isWholeFile(file, unit.text, role)) {
-      continue
+    let packageAttempted = 0
+    let packageSkippedByRole = 0
+    let packageFullFailed = 0
+    let packageCompared = 0
+    let packageAgreed = 0
+    let packageDiffered = 0
+
+    const shardFiles = [...findTreeFiles(root, 'node', root)].sort().filter((_, index) => index % shardOf === shardAt)
+
+    for (const file of shardFiles) {
+      packageAttempted++
+      const roleMaybe = roleOf(reader, file)
+      const role = roleMaybe.form === 'some' ? roleMaybe.value : ''
+      const unit = buildable(file, readFileSync(file, 'utf8'), role)
+
+      if (unit.form === 'refused' || isWholeFile(file, unit.text, role)) {
+        packageSkippedByRole++
+        continue
+      }
+
+      let full: ReturnType<typeof compileText>
+      try {
+        const fullRequest = buildRequest(file, unit.text, resolver, reader, '', finder, cacheState, cacheClean, { form: 'some', value: parsed })
+        fullRequest.roll = true
+        fullRequest.rollOnly = true
+        full = compileText(fullRequest)
+      } catch (error) {
+        packageFullFailed++
+        packageDiffered++
+        console.log(`  ${path.relative(root, file)}: full roll CRASHED: ${String((error as Error)?.message ?? error)}`)
+        continue
+      }
+
+      if (!full.ok) {
+        packageFullFailed++
+        const message = full.diagnostics.map(diagnostic => diagnostic.message).join(' | ')
+        console.log(`  ${path.relative(root, file)}: full roll failed: ${message}`)
+        continue
+      }
+
+      packageCompared++
+
+      const rollOf = (result: typeof full): unknown =>
+        result.roll.form === 'some'
+          ? plainRoll(result.roll.value, undefined)
+          : result.fastRoll.form === 'some'
+            ? result.fastRoll.value
+            : undefined
+
+      const fullOutcome: RollOutcome = { ok: true, value: rollOf(full) }
+      let fastOutcome: RollOutcome
+      try {
+        const fastRequest = buildRequest(file, unit.text, resolver, reader, '', finder, cacheState, cacheClean, { form: 'some', value: parsed })
+        fastRequest.roll = true
+        fastRequest.rollOnly = true
+        fastRequest.rollFast = true
+        const fast = compileText(fastRequest)
+        fastOutcome = fast.ok
+          ? { ok: true, value: rollOf(fast) }
+          : { ok: false, error: fast.diagnostics.map(diagnostic => diagnostic.message).join(' | ') }
+      } catch (error) {
+        fastOutcome = { ok: false, error: `CRASH ${String((error as Error)?.message ?? error)}` }
+      }
+
+      const comparison = compareRollOutcomes(fullOutcome, fastOutcome)
+      if (comparison.agreed) {
+        packageAgreed++
+        continue
+      }
+
+      packageDiffered++
+      if (comparison.reason) {
+        console.log(`  ${path.relative(root, file)}: ${comparison.reason}`)
+      } else {
+        console.log(`  ${path.relative(root, file)}: line ${comparison.firstDiffLine}`)
+        console.log(`    full: ${comparison.fullLine}`)
+        console.log(`    fast: ${comparison.fastLine}`)
+      }
     }
 
-    const fullReq = buildRequest(file, unit.text, resolver, reader, '', finder, cacheState, cacheClean, { form: 'some', value: parsed })
-    fullReq.roll = true
-    fullReq.rollOnly = true
-    const full = compileText(fullReq)
-
-    // only an entry that builds is ever asked for its fast roll
-    if (!full.ok) {
-      continue
-    }
-
-    built++
-
-    const fastReq = buildRequest(file, unit.text, resolver, reader, '', finder, cacheState, cacheClean, { form: 'some', value: parsed })
-    fastReq.roll = true
-    fastReq.rollOnly = true
-    fastReq.rollFast = true
-    const fast = compileText(fastReq)
-    const rollOf = (res: typeof full): unknown =>
-      res.roll.form === 'some' ? plainRoll(res.roll.value, undefined) : res.fastRoll.form === 'some' ? res.fastRoll.value : undefined
-    const a = JSON.stringify(rollOf(full), null, 1)
-    const b = fast.ok ? JSON.stringify(rollOf(fast), null, 1) : `failed: ${fast.diagnostics.map(d => d.message).join(' | ')}`
-
-    if (a === b) {
-      agree++
-      continue
-    }
-
-    const lines = [a.split('\n'), b.split('\n')]
-    const at = lines[0]!.findIndex((line, i) => line !== lines[1]![i])
-    console.log(`  ${path.relative(root, file)}: line ${at + 1}`)
-    console.log(`    full: ${lines[0]![at] ?? '(missing)'}`)
-    console.log(`    fast: ${lines[1]![at] ?? '(missing)'}`)
+    console.log(
+      `${pkg}${shardOf > 1 ? ` shard ${shardAt}/${shardOf}` : ''}: ${packageAgreed} of ${packageCompared} rolls the same` +
+        ` (attempted ${packageAttempted}, skipped-by-role ${packageSkippedByRole}, full-failed ${packageFullFailed})`,
+    )
+    totalAttempted += packageAttempted
+    totalSkippedByRole += packageSkippedByRole
+    totalFullBuildFailed += packageFullFailed
+    totalCompared += packageCompared
+    same += packageAgreed
+    differ += packageDiffered
   }
 
-  console.log(`${pkg}${shardOf > 1 ? ` shard ${shardAt}/${shardOf}` : ''}: ${agree} of ${built} rolls the same`)
-  same += agree
-  differ += built - agree
+  console.log(
+    `coverage: attempted=${totalAttempted} skipped-by-role=${totalSkippedByRole} full-failed=${totalFullBuildFailed} compared=${totalCompared} agreed=${same} differed=${differ}`,
+  )
+  console.log(`\nroll-fast: ${same} pass, ${differ} fail`)
+
+  if (differ > 0 || totalFullBuildFailed > maxFullFailures) {
+    process.exit(1)
+  }
+  if (totalCompared === 0 && process.env.TERM_ALLOW_EMPTY_SHARD !== '1') {
+    console.error('roll-fast: 0 files were compared (empty selection or shard)')
+    process.exit(2)
+  }
+  process.exit(0)
 }
 
-// the gate's summary line (task/term/test.ts)
-console.log(`\nroll-fast: ${same} pass, ${differ} fail`)
-process.exit(differ === 0 ? 0 : 1)
+const invokedPath = process.argv[1] ? pathToFileURL(existsSync(process.argv[1]) ? realpathSync(process.argv[1]) : path.resolve(process.argv[1])).href : ''
+if (import.meta.url === invokedPath) {
+  runMain()
+}
