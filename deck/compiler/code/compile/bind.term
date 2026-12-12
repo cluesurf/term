@@ -498,9 +498,466 @@ task render-bind
               back make none
           save out, splice-holes(out, names, givens, env)
         miss save nothing, 0
-      back make some, out
+      save grouped, maybe-group-bind(out, env)
+      back make some, grouped
     case none
       back make none
+
+# Wrap a rendered bind expression in outer `(...)` only when needed for precedence
+# or syntax safety at any call site (such as a JS/TS object literal `{ ... }` or an
+# unparenthesized binary/ternary/arrow expression), without double-wrapping calls,
+# already-parenthesized expressions, statement heads, or Rust/Swift/Kotlin blocks.
+task maybe-group-bind
+  take rendered, like text
+  take environment, like text
+
+  like text
+
+  mark private
+
+  save trimmed, trim-end(trim-start(rendered))
+
+  fork test, is-equal(char-count(trimmed), 0)
+    hold
+      back rendered
+  fork test, starts-with-statement-head(trimmed, environment)
+    hold
+      back rendered
+  fork test, is-atomic-bind-expression(trimmed, environment)
+    hold
+      back rendered
+  back '({trimmed})'
+
+task is-block-expression-environment
+  take environment, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or is-equal(environment, 'rust')
+      or(is-equal(environment, 'swift'), is-equal(environment, 'kotlin'))
+
+task starts-with-keyword-word
+  take source, like text
+  take keyword, like text
+
+  like boolean
+
+  mark private
+
+  fork test, not(starts-with(source, keyword))
+    hold
+      back false
+  save keyword-size, char-count(keyword)
+  save source-size, char-count(source)
+
+  fork test, is-equal(keyword-size, source-size)
+    hold
+      back true
+  save next-code, char-code-at(source, keyword-size)
+  back not(is-name-code(next-code))
+
+task starts-with-statement-head
+  take source, like text
+  take environment, like text
+
+  like boolean
+
+  mark private
+
+  walk split('throw return if match when for while loop switch try const let var val do unsafe', ' ')
+    take keyword
+    fork test, starts-with-keyword-word(source, keyword)
+      hold
+        back true
+  fork test, and(is-equal(environment, 'swift'), starts-with-keyword-word(source, 'await'))
+    hold
+      back true
+  back false
+
+task is-ascii-space-character
+  take character, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or is-equal(character, ' ')
+      or(is-equal(character, '\t'), or(is-equal(character, '\n'), is-equal(character, '\r')))
+
+task is-bind-identifier-start
+  take code, like number
+
+  like boolean
+
+  mark private
+
+  back
+    or and(is-minimum(code, 65), is-maximum(code, 90))
+      or(and(is-minimum(code, 97), is-maximum(code, 122)), or(is-equal(code, 95), is-equal(code, 36)))
+
+task is-bind-identifier-part
+  take code, like number
+
+  like boolean
+
+  mark private
+
+  back or(is-bind-identifier-start(code), and(is-minimum(code, 48), is-maximum(code, 57)))
+
+task is-ascii-digit-code
+  take code, like number
+
+  like boolean
+
+  mark private
+
+  back and(is-minimum(code, 48), is-maximum(code, 57))
+
+task scan-bind-identifier
+  take source, like text
+  take start, like number
+  take size, like number
+
+  like number
+
+  mark private
+
+  fork test, or(is-minimum(start, size), not(is-bind-identifier-start(char-code-at(source, start))))
+    hold
+      back -1
+  save position, add(start, 1)
+
+  walk test
+    hook test, and(is-below(position, size), is-bind-identifier-part(char-code-at(source, position)))
+    hook hold
+      save position, add(position, 1)
+  back position
+
+task scan-bind-number
+  take source, like text
+  take start, like number
+  take size, like number
+
+  like number
+
+  mark private
+
+  fork test, or(is-minimum(start, size), not(is-ascii-digit-code(char-code-at(source, start))))
+    hold
+      back -1
+  save position, add(start, 1)
+
+  walk test
+    hook test
+      and is-below(position, size)
+        or(is-bind-identifier-part(char-code-at(source, position)), is-equal(char-at(source, position), '.'))
+    hook hold
+      save position, add(position, 1)
+  back position
+
+task quoted-close-at
+  take source, like text
+  take start, like number
+  take size, like number
+
+  like number
+
+  mark private
+
+  save quote, char-at(source, start)
+  save position, add(start, 1)
+
+  walk test
+    hook test, is-below(position, size)
+    hook hold
+      save current, char-at(source, position)
+      fork test, is-equal(current, '\\')
+        hold
+          save position, add(position, 2)
+          turn next
+      fork test, is-equal(current, quote)
+        hold
+          back position
+      save position, add(position, 1)
+  back -1
+
+task rust-char-literal-end
+  take source, like text
+  take start, like number
+  take size, like number
+
+  like number
+
+  mark private
+
+  fork test, is-below(add(start, 2), size)
+    hold
+      fork test, is-equal(char-at(source, add(start, 1)), '\\')
+        hold
+          save cursor, add(start, 2)
+          save limit, add(start, 10)
+          fork test, is-above(limit, size)
+            hold
+              save limit, size
+          walk test
+            hook test, is-below(cursor, limit)
+            hook hold
+              fork test, is-equal(char-at(source, cursor), '\'')
+                hold
+                  back cursor
+              save cursor, add(cursor, 1)
+          back -1
+      fork test, is-equal(char-at(source, add(start, 2)), '\'')
+        hold
+          back add(start, 2)
+  back -1
+
+task balanced-close-at
+  take source, like text
+  take start, like number
+  take size, like number
+  take open-character, like text
+  take close-character, like text
+  take environment, like text
+
+  like number
+
+  mark private
+
+  fork test, or(is-minimum(start, size), is-unequal(char-at(source, start), open-character))
+    hold
+      back -1
+  save depth, 0
+  save position, start
+
+  walk test
+    hook test, is-below(position, size)
+    hook hold
+      save current, char-at(source, position)
+      fork test, or(is-equal(current, '"'), is-equal(current, '`'))
+        hold
+          save closed, quoted-close-at(source, position, size)
+          fork test, is-below(closed, 0)
+            hold
+              back -1
+          save position, add(closed, 1)
+          turn next
+      fork test, is-equal(current, '\'')
+        hold
+          fork test, is-equal(environment, 'rust')
+            hold
+              save rust-end, rust-char-literal-end(source, position, size)
+              fork test, is-minimum(rust-end, 0)
+                hold
+                  save position, add(rust-end, 1)
+                  turn next
+            miss
+              save closed, quoted-close-at(source, position, size)
+              fork test, is-below(closed, 0)
+                hold
+                  back -1
+              save position, add(closed, 1)
+              turn next
+      fork test, is-equal(current, open-character)
+        hold
+          save depth, add(depth, 1)
+        miss
+          fork test, is-equal(current, close-character)
+            hold
+              save depth, subtract(depth, 1)
+              fork test, is-equal(depth, 0)
+                hold
+                  back position
+      save position, add(position, 1)
+  back -1
+
+task is-atomic-bind-expression
+  take source, like text
+  take environment, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-primary(source)
+    hold
+      back true
+  save size, char-count(source)
+
+  fork test, is-equal(size, 0)
+    hold
+      back false
+  save first, char-at(source, 0)
+  save position, -1
+
+  fork test, is-equal(first, '(')
+    hold
+      save closed, balanced-close-at(source, 0, size, '(', ')', environment)
+      fork test, is-minimum(closed, 0)
+        hold
+          save position, add(closed, 1)
+    miss
+      fork test, is-equal(first, '[')
+        hold
+          save closed, balanced-close-at(source, 0, size, '[', ']', environment)
+          fork test, is-minimum(closed, 0)
+            hold
+              save position, add(closed, 1)
+        miss
+          fork test, is-equal(first, '\{')
+            hold
+              fork test, is-block-expression-environment(environment)
+                hold
+                  save closed, balanced-close-at(source, 0, size, '\{', '\}', environment)
+                  fork test, is-minimum(closed, 0)
+                    hold
+                      save position, add(closed, 1)
+            miss
+              fork test, or(is-equal(first, '"'), or(is-equal(first, '\''), is-equal(first, '`')))
+                hold
+                  save closed, quoted-close-at(source, 0, size)
+                  fork test, is-minimum(closed, 0)
+                    hold
+                      save position, add(closed, 1)
+                miss
+                  fork test, is-ascii-digit-code(char-code-at(source, 0))
+                    hold
+                      save position, scan-bind-number(source, 0, size)
+                    miss
+                      save position, scan-bind-identifier(source, 0, size)
+  fork test, is-below(position, 0)
+    hold
+      back false
+  walk test
+    hook test, is-below(position, size)
+    hook hold
+      save before, position
+      save current, char-at(source, position)
+      fork test, is-equal(current, '(')
+        hold
+          save closed, balanced-close-at(source, position, size, '(', ')', environment)
+          fork test, is-minimum(closed, 0)
+            hold
+              save position, add(closed, 1)
+              turn next
+      fork test, is-equal(current, '[')
+        hold
+          save closed, balanced-close-at(source, position, size, '[', ']', environment)
+          fork test, is-minimum(closed, 0)
+            hold
+              save position, add(closed, 1)
+              turn next
+      fork test, is-equal(current, '.')
+        hold
+          save next-position, scan-bind-identifier(source, add(position, 1), size)
+          fork test, is-above(next-position, 0)
+            hold
+              save position, next-position
+              turn next
+          save digit-position, scan-bind-number(source, add(position, 1), size)
+          fork test, is-above(digit-position, 0)
+            hold
+              save position, digit-position
+              turn next
+      fork test, and(is-equal(current, '?'), is-below(add(position, 1), size))
+        hold
+          save after-question, char-at(source, add(position, 1))
+          fork test, is-equal(after-question, '.')
+            hold
+              save next-position, scan-bind-identifier(source, add(position, 2), size)
+              fork test, is-above(next-position, 0)
+                hold
+                  save position, next-position
+                  turn next
+              fork test, and(is-below(add(position, 2), size), or(is-equal(char-at(source, add(position, 2)), '('), is-equal(char-at(source, add(position, 2)), '[')))
+                hold
+                  save position, add(position, 2)
+                  turn next
+      fork test, and(is-equal(current, '?'), is-equal(environment, 'rust'))
+        hold
+          save next-is-postfix, is-equal(add(position, 1), size)
+          fork test, is-below(add(position, 1), size)
+            hold
+              save after-try, char-at(source, add(position, 1))
+              save next-is-postfix
+                or(is-equal(after-try, '.'), or(is-equal(after-try, '('), is-equal(after-try, '[')))
+          fork test, next-is-postfix
+            hold
+              save position, add(position, 1)
+              turn next
+      fork test, and(is-equal(current, ':'), and(is-below(add(position, 1), size), is-equal(char-at(source, add(position, 1)), ':')))
+        hold
+          fork test, and(is-below(add(position, 2), size), is-equal(char-at(source, add(position, 2)), '\<'))
+            hold
+              save closed, balanced-close-at(source, add(position, 2), size, '\<', '\>', environment)
+              fork test, is-minimum(closed, 0)
+                hold
+                  save position, add(closed, 1)
+                  turn next
+          save next-position, scan-bind-identifier(source, add(position, 2), size)
+          fork test, is-above(next-position, 0)
+            hold
+              save position, next-position
+              turn next
+      fork test, is-equal(current, '!')
+        hold
+          fork test, is-below(add(position, 1), size)
+            hold
+              save after-bang, char-at(source, add(position, 1))
+              fork test, is-equal(after-bang, '(')
+                hold
+                  save closed, balanced-close-at(source, add(position, 1), size, '(', ')', environment)
+                  fork test, is-minimum(closed, 0)
+                    hold
+                      save position, add(closed, 1)
+                      turn next
+              fork test, is-equal(after-bang, '[')
+                hold
+                  save closed, balanced-close-at(source, add(position, 1), size, '[', ']', environment)
+                  fork test, is-minimum(closed, 0)
+                    hold
+                      save position, add(closed, 1)
+                      turn next
+              fork test, is-equal(after-bang, '\{')
+                hold
+                  save closed, balanced-close-at(source, add(position, 1), size, '\{', '\}', environment)
+                  fork test, is-minimum(closed, 0)
+                    hold
+                      save position, add(closed, 1)
+                      turn next
+              fork test
+                and or(is-equal(environment, 'swift'), is-equal(environment, 'kotlin'))
+                  is-unequal(after-bang, '=')
+                hold
+                  save position, add(position, 1)
+                  turn next
+            miss
+              fork test, or(is-equal(environment, 'swift'), is-equal(environment, 'kotlin'))
+                hold
+                  save position, add(position, 1)
+                  turn next
+      fork test, or(is-equal(environment, 'swift'), is-equal(environment, 'kotlin'))
+        hold
+          save skip, position
+          walk test
+            hook test, and(is-below(skip, size), is-ascii-space-character(char-at(source, skip)))
+            hook hold
+              save skip, add(skip, 1)
+          fork test, and(is-below(skip, size), is-equal(char-at(source, skip), '\{'))
+            hold
+              save closed, balanced-close-at(source, skip, size, '\{', '\}', environment)
+              fork test, is-minimum(closed, 0)
+                hold
+                  save position, add(closed, 1)
+                  turn next
+      fork test, is-equal(position, before)
+        hold
+          halt
+  back is-equal(position, size)
 
 # a bind's text with every hole filled: see render-bind
 task splice-holes

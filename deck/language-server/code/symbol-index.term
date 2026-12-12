@@ -50,6 +50,8 @@ load @term/base/maybe
 load @term/base/text
   find contains
   find split
+  find index-of
+  find substring
 
 load @term/compiler/parser/diagnostic
   find position
@@ -68,10 +70,12 @@ load @term/compiler/compile/node
   find expression
   find statement
   find function-param
+  find bind-param
   find closure-param
   find unknown-type
   find unit-type
   find expression-span
+  find expression-type
 
 load @term/compiler/compile/type-text
   find show-type
@@ -156,6 +160,26 @@ form indexed-record
   link names, like list, like text
   link span, like span
 
+form overload-entry
+  link name, like text
+  link written, like text
+  link arity, like number
+  link required-arity, like number
+  link parameter-names, like list, like text
+  link parameter-types, like list, like text
+  link definition, like definition
+  link method-owner, like text
+    need false
+  link method-name, like text
+    need false
+
+form call-context
+  link callee, like text
+  link argument-count, like number
+  link argument-names, like list, like text
+  link argument-types, like list, like text
+  link span, like span
+
 form symbol-index
   link definitions
     like hash
@@ -170,6 +194,11 @@ form symbol-index
       like signature
   link properties, like list, like span
   link property-candidates, like list, like property-candidate
+  link overloads, like list, like overload-entry
+  link method-bare
+    like hash
+      like text
+      like text
 
 # what a position names, with the function whose scope holds it for a parameter or a
 # local
@@ -213,6 +242,11 @@ form index-build
       like boolean
   link record-sites, like list, like indexed-record
   link call-sites, like list, like indexed-call
+  link overloads, like list, like overload-entry
+  link method-bare
+    like hash
+      like text
+      like text
 
 # ---- finding a name in the text ----
 # a unit that may be part of a Term name: `[A-Za-z0-9-]`
@@ -652,9 +686,53 @@ task signature-text
   save joined, join(parts, ', ')
   back '({joined}) -> {sig.result}'
 
-task define
+task bind-param-text
+  take parameter, like bind-param
+
+  like text
+
+  mark private
+
+  sift parameter.type
+    case some
+      link given
+      back clean-type-text(show-type(given))
+    case none
+      back show-type(unknown-type())
+
+task bind-signature-of
+  take parameters, like list, like bind-param
+  take result, like maybe, like type
+
+  like signature
+
+  mark private
+
+  save shown, make list
+  save result-text, show-type(unit-type())
+
+  walk parameters
+    take parameter
+    save typed
+      make param-type
+        bind name, parameter.name
+        bind type, bind-param-text(parameter)
+    push(shown, typed)
+  sift result
+    case some
+      link given
+      save result-text, clean-type-text(show-type(given))
+    case none
+      save kept, true
+  back
+    make signature
+      bind params, shown
+      bind result, result-text
+
+task define-as
   take build, like index-build
   take name, like text
+  take written-search, like text
   take kind, like text
   take where, like span
   take detail, like text
@@ -670,11 +748,40 @@ task define
       bind kind, kind
       bind span, where
       bind detail, detail
-      bind at, name-in(build, where, name, heads)
+      bind at, name-in(build, where, written-search, heads)
   fork test, is-equal(build.definitions.has(name), false)
     hold
       build.definitions.set(name, entry)
   back entry
+
+task define
+  take build, like index-build
+  take name, like text
+  take kind, like text
+  take where, like span
+  take detail, like text
+  take heads, like list, like text
+
+  like definition
+
+  mark private
+
+  back define-as(build, name, name, kind, where, detail, heads)
+
+task method-tail-of
+  take name, like text
+
+  like text
+
+  mark private
+
+  save base, written-name(name)
+  save split-at, index-of(base, '_')
+
+  fork test, and(is-above(split-at, 0), is-below(add(split-at, 1), base.length))
+    hold
+      back substring(base, add(split-at, 1))
+  back ''
 
 task reference-at-name
   take build, like index-build
@@ -695,7 +802,26 @@ task reference-at-name
     case none
       fork test, build.aliases.has(name)
         hold
-          back name-in(build, where, build.aliases.get(name), none-heads)
+          save aliased, name-in(build, where, build.aliases.get(name), none-heads)
+          sift aliased
+            case some
+              link hit
+              back make some, hit
+            case none
+              save skipped, true
+      fork test, build.method-bare.has(name)
+        hold
+          save bare-hit, name-in(build, where, build.method-bare.get(name), none-heads)
+          sift bare-hit
+            case some
+              link hit
+              back make some, hit
+            case none
+              save skipped, true
+      save tail, method-tail-of(name)
+      fork test, is-unequal(tail, '')
+        hold
+          back name-in(build, where, tail, none-heads)
   back make none
 
 task refer
@@ -1363,6 +1489,8 @@ task build-index
       bind ast-starts, make hash
       bind record-sites, make list
       bind call-sites, make list
+      bind overloads, make list
+      bind method-bare, make hash
   sift parsed-tree
     case some
       link tree
@@ -1380,10 +1508,85 @@ task build-index
       case function
         save sig, signature-of(statement)
         save task-heads, make list, 'task', 'rule', 'view'
+        save search-name, name
+        save owner-form, ''
+        save bare-method, ''
+        sift method
+          case some
+            link method-info
+            save owner-form, written-name(method-info.form)
+            save bare-method, method-info.name
+            save search-name, method-info.name
+            build.method-bare.set(name, method-info.name)
+          case none
+            save nothing, 0
         save entry
-          define(build, name, 'function', span, signature-text(sig), task-heads)
+          define-as(build, name, search-name, 'function', span, signature-text(sig), task-heads)
         push(functions, entry)
         signatures.set(name, sig)
+        save parameter-names, make list
+        save parameter-types, make list
+        save required-count, 0
+        walk params
+          take parameter
+          push(parameter-names, parameter.name)
+          push(parameter-types, function-param-text(parameter))
+          save has-fallback, false
+          sift parameter.fallback
+            case some
+              save has-fallback, true
+            case none
+              save nothing, 0
+          fork test, and(not(parameter.optional), not(has-fallback))
+            hold
+              save required-count, add(required-count, 1)
+        save written-label, written-name(name)
+        fork test, is-unequal(bare-method, '')
+          hold
+            save written-label, bare-method
+        push build.overloads
+          make overload-entry
+            bind name, name
+            bind written, written-label
+            bind arity, params.length
+            bind required-arity, required-count
+            bind parameter-names, parameter-names
+            bind parameter-types, parameter-types
+            bind definition, entry
+            bind method-owner, owner-form
+            bind method-name, bare-method
+      case
+        bind
+        save sig, bind-signature-of(params, result)
+        save bind-heads, make list, 'bind'
+        save entry
+          define-as(build, name, name, 'function', span, signature-text(sig), bind-heads)
+        push(functions, entry)
+        signatures.set(name, sig)
+        save parameter-names, make list
+        save parameter-types, make list
+        save required-count, 0
+        walk params
+          take parameter
+          push(parameter-names, parameter.name)
+          push(parameter-types, bind-param-text(parameter))
+          fork test, not(parameter.optional)
+            hold
+              save required-count, add(required-count, 1)
+        push build.overloads
+          make overload-entry
+            bind name, name
+            bind written, written-name(name)
+            bind arity, params.length
+            bind required-arity, required-count
+            bind parameter-names, parameter-names
+            bind parameter-types, parameter-types
+            bind definition, entry
+            bind method-owner, ''
+            bind method-name, ''
+      case native
+        save native-heads, make list, 'name', 'load'
+        define-as(build, alias, alias, 'native', span, 'dock {module}', native-heads)
       case record-type
         save form-kind, 'struct'
         fork test, is-above(variants.length, 0)
@@ -1429,6 +1632,8 @@ task build-index
             bind locals, locals
         push(scopes, scope)
       case let
+        save empty-locals, make list
+        index-expression(build, init, empty-locals)
         save one-stmt, make list
         push(one-stmt, statement)
         save exprs, make list
@@ -1447,6 +1652,8 @@ task build-index
       bind signatures, signatures
       bind properties, build.properties
       bind property-candidates, build.property-candidates
+      bind overloads, build.overloads
+      bind method-bare, build.method-bare
 
 # every function's signature. A signature is span-free, so this is safe over the
 # whole merged program: signature help
@@ -1913,3 +2120,166 @@ task call-at
           bind active-param, best-active
       back make some, site
   back make none
+
+# Extract the innermost call expression whose callee (or call span) holds `at`,
+# recording argument count, named `bind` argument labels, and inferred argument
+# types for overload-aware Go-to-Definition.
+task call-context-at
+  take program, like list, like statement
+  take at, like lsp-position
+
+  like maybe, like call-context
+
+  save best-callee, ''
+  save best-count, -1
+  save best-names, make list
+  save best-types, make list
+  save best-span, make span, bind(start, make position, bind(line, 0), bind(column, 0)), bind(end, make position, bind(line, 0), bind(column, 0))
+  save best-size, 0
+  save found, false
+
+  walk calls-of(program)
+    take node
+    sift node
+      case call
+        save call-span, span
+        fork test, holds-position(call-span, at)
+          hold
+            save inside-argument, false
+            walk args
+              take argument
+              fork test, holds-position(expression-span(argument), at)
+                hold
+                  save inside-argument, true
+            fork test, not(inside-argument)
+              hold
+                save called-name, ''
+                sift callee
+                  case variable
+                    save called-name, name
+                  case member
+                    save called-name, name
+                  miss save skipped, true
+                fork test, is-unequal(called-name, '')
+                  hold
+                    save size, span-size(call-span)
+                    fork test, or(not(found), is-below(size, best-size))
+                      hold
+                        save found, true
+                        save best-size, size
+                        save best-callee, called-name
+                        save best-count, args.length
+                        save best-span, call-span
+                        save collected-names, make list
+                        walk names
+                          take label
+                          fork test, is-unequal(label, '')
+                            hold
+                              push(collected-names, label)
+                        save best-names, collected-names
+                        save collected-types, make list
+                        walk args
+                          take argument
+                          sift expression-type(argument)
+                            case some
+                              link inferred
+                              push(collected-types, clean-type-text(show-type(inferred)))
+                            case none
+                              push(collected-types, '')
+                        save best-types, collected-types
+      miss save skipped, true
+  fork test, found
+    hold
+      save context
+        make call-context
+          bind callee, best-callee
+          bind argument-count, best-count
+          bind argument-names, best-names
+          bind argument-types, best-types
+          bind span, best-span
+      back make some, context
+  back make none
+
+task entry-has-all-names
+  take parameter-names, like list, like text
+  take wanted-names, like list, like text
+
+  like boolean
+
+  mark private
+
+  walk wanted-names
+    take wanted
+    fork test, not(has-text-item(parameter-names, wanted))
+      hold
+        back false
+  back true
+
+task count-matching-types
+  take parameter-types, like list, like text
+  take argument-types, like list, like text
+
+  like number
+
+  mark private
+
+  save matched, 0
+  save index, 0
+
+  walk test
+    hook test, and(is-below(index, parameter-types.length), is-below(index, argument-types.length))
+    hook hold
+      save argument-type, get(argument-types, index)
+      save parameter-type, get(parameter-types, index)
+      fork test, and(is-unequal(argument-type, ''), is-equal(argument-type, parameter-type))
+        hold
+          save matched, add(matched, 1)
+      save index, add(index, 1)
+  back matched
+
+# Pick the best matching overload definition in `symbols` for `name` at a call site
+# with `argument-count`, named `argument-names`, and inferred `argument-types`.
+task resolve-overload
+  take symbols, like symbol-index
+  take name, like text
+  take argument-count, like number
+  take argument-names, like list, like text
+  take argument-types, like list, like text
+
+  like maybe, like definition
+
+  save written-target, written-name(name)
+  save best-score, -1
+  save best-definition, like maybe, like definition
+    make none
+
+  walk symbols.overloads
+    take entry
+    save exact-mangled, is-equal(entry.name, name)
+    save same-written, and(is-equal(entry.written, written-target), is-equal(entry.method-owner, ''))
+    fork test, or(exact-mangled, same-written)
+      hold
+        save score, 1
+        fork test, exact-mangled
+          hold
+            save score, add(score, 100)
+        fork test, is-minimum(argument-count, 0)
+          hold
+            fork test, is-equal(entry.arity, argument-count)
+              hold
+                save score, add(score, 50)
+              miss
+                fork test
+                  and(is-minimum(argument-count, entry.required-arity), is-maximum(argument-count, entry.arity))
+                  hold
+                    save score, add(score, 25)
+        fork test, and(is-above(argument-names.length, 0), entry-has-all-names(entry.parameter-names, argument-names))
+          hold
+            save score, add(score, 20)
+        save type-hits, count-matching-types(entry.parameter-types, argument-types)
+        save score, add(score, multiply(type-hits, 4))
+        fork test, is-above(score, best-score)
+          hold
+            save best-score, score
+            save best-definition, make some, entry.definition
+  back best-definition
