@@ -34,6 +34,7 @@ load @term/base/environment/path
 load @term/base/path
   find join, name path-join
   find resolve-path
+  find relative-path
 
 load @term/base/file/blocking
   find read, name read-file
@@ -59,6 +60,7 @@ load @term/base/time
 load @term/base/text
   find split
   find trim
+  find ends-with
 
 load @term/base/text/number
   find parse-integer
@@ -67,12 +69,29 @@ load @term/base/list
   find list
   find get, name list-get
   find join, name list-join
+  find sort, name list-sort
+
+load @term/base/ordering
+  find from-texts
 
 load @term/base/hash
   find hash
+  find has, name hash-has
 
 load @term/base/json
   find parse, name json-parse
+  find stringify, name json-stringify
+  find is-object
+  find is-array
+  find object-keys
+  find get-field
+  find set-field
+  find make-object
+  find make-array
+  find push-item
+  find array-size
+  find array-item
+  find field-text
 
 load @term/base/json/indent
   find stringify-indented
@@ -83,11 +102,18 @@ load ../lib/root
 
 load ../gate/compile-packages
   find compile-packages
+  find assert-compile-packages-exist
 
 # ---- records ----
 form copy-frame
   link src, like text
   link dst, like text
+
+form roll-read-result
+  link ok, like boolean
+  link compact, like text
+  link formatted, like text
+  link error, like text
 
 # ---- helpers ----
 task noop
@@ -185,14 +211,111 @@ task copy-package-sources
       hold
         copy-tree sd, path-join(dest-dir, dname)
 
+task collect-tree-rels
+  take root, like text
+
+  like list, like text
+
+  save out, make list
+  save code-dir, path-join(root, 'code')
+
+  fork test, not path-exists(code-dir)
+    hold
+      back out
+  save stack, make list
+  stack.push code-dir
+  save budget, 0
+
+  walk test
+    hook test, is-below budget, 50000
+    hook hold
+      fork test, is-equal stack.length, 0
+        hold
+          halt
+      save dir, stack.pop()
+      walk list-dir(dir)
+        take entry
+        save full, path-join(dir, entry.name)
+        sift entry.kind
+          case directory
+            fork test
+              not
+                or is-equal(entry.name, 'node_modules')
+                  or(is-equal(entry.name, 'host'), is-equal(entry.name, '.base'))
+              hold
+                stack.push full
+          case file
+            fork test
+              or ends-with(entry.name, '.term'), ends-with(entry.name, '.tree')
+              hold
+                out.push relative-path(root, full)
+          case link
+            fork test
+              or ends-with(entry.name, '.term'), ends-with(entry.name, '.tree')
+              hold
+                out.push relative-path(root, full)
+          case other
+            noop()
+      save budget, add(budget, 1)
+  back list-sort(out, from-texts)
+
+task filter-roll-for-shard
+  take parsed, like dynamic
+  take shard-set
+    like hash
+      like text
+      like boolean
+  take shard-of, like number
+
+  like dynamic
+
+  fork test, or is-maximum(shard-of, 1), not(is-object(parsed))
+    hold
+      back parsed
+  save filtered, make-object()
+  walk object-keys(parsed)
+    take kind
+    save field-value, get-field(parsed, kind)
+    fork test, and is-array(field-value), is-unequal(kind, 'deck')
+      hold
+        save kept, make-array()
+        save count, array-size(field-value)
+        save index, 0
+        walk test
+          hook test, is-below index, count
+          hook hold
+            save item, array-item(field-value, index)
+            save site-text, ''
+            fork test, is-object item
+              hold
+                save site-text, field-text(item, 'site')
+            save site-parts, split(site-text, ':')
+            save site-file, site-text
+            fork test, is-above site-parts.length, 0
+              hold
+                save site-file, list-get(site-parts, 0)
+            fork test, hash-has shard-set, site-file
+              hold
+                save kept, push-item(kept, item)
+            save index, add(index, 1)
+        save filtered, set-field(filtered, kind, kept)
+      miss
+        save filtered, set-field(filtered, kind, field-value)
+  back filtered
+
 task build-and-read-roll
   take term-bin, like text
   take stdlib-dir, like text
   take pkg-dir, like text
   take cache-home, like text
   take mode-flag, like text
+  take shard-set
+    like hash
+      like text
+      like boolean
+  take shard-of, like number
 
-  like text
+  like roll-read-result
 
   save env, make hash
   env.set 'TERM_CACHE_HOME', cache-home
@@ -205,21 +328,44 @@ task build-and-read-roll
 
   fork test, is-unequal ran.code, 0
     hold
-      back 'failed: {trim(bytes-to-text(ran.error))} {trim(bytes-to-text(ran.output))}'
-  save roll-path, path-join(path-join(pkg-dir, 'host'), 'roll.json')
+      back
+        make roll-read-result
+          bind ok, false
+          bind compact, ''
+          bind formatted, ''
+          bind error, 'build {mode-flag} exited {ran.code}: {trim(bytes-to-text(ran.error))} {trim(bytes-to-text(ran.output))}'
+  save raw-roll, ''
+  save cached-roll-path, path-join(path-join(path-join(pkg-dir, 'host'), '.cache'), 'roll.json')
+  save legacy-roll-path, path-join(path-join(pkg-dir, 'host'), 'roll.json')
 
-  fork test, path-exists roll-path
+  fork test, path-exists cached-roll-path
     hold
-      back stringify-indented(json-parse(read-file(roll-path)), 1)
-  save list-args, make list
-  list-args.push 'list'
-  list-args.push '--json'
-  save listed, run-wait(term-bin, list-args, '', pkg-dir, env)
-
-  fork test, is-unequal listed.code, 0
-    hold
-      back 'failed: list --json exited {listed.code}'
-  back stringify-indented(json-parse(bytes-to-text(listed.output)), 1)
+      save raw-roll, read-file(cached-roll-path)
+    miss
+      fork test, path-exists legacy-roll-path
+        hold
+          save raw-roll, read-file(legacy-roll-path)
+        miss
+          save list-args, make list
+          list-args.push 'list'
+          list-args.push '--json'
+          save listed, run-wait(term-bin, list-args, '', pkg-dir, env)
+          fork test, is-unequal listed.code, 0
+            hold
+              back
+                make roll-read-result
+                  bind ok, false
+                  bind compact, ''
+                  bind formatted, ''
+                  bind error, 'list --json exited {listed.code}'
+          save raw-roll, bytes-to-text(listed.output)
+  save parsed, filter-roll-for-shard(json-parse(raw-roll), shard-set, shard-of)
+  back
+    make roll-read-result
+      bind ok, true
+      bind compact, json-stringify(parsed)
+      bind formatted, stringify-indented(parsed, 1)
+      bind error, ''
 
 # ---- main command ----
 task roll-fast-command
@@ -250,14 +396,21 @@ task roll-fast-command
     and has-variable('ROLL_FAST_SHARD')
       is-unequal(trim(variable('ROLL_FAST_SHARD')), '')
     hold
-      save sparts, split(trim(variable('ROLL_FAST_SHARD')), '/')
-      fork test, is-minimum sparts.length, 2
+      save raw-shard, trim(variable('ROLL_FAST_SHARD'))
+      save sparts, split(raw-shard, '/')
+      fork test, is-unequal sparts.length, 2
         hold
-          save shard-at, parse-integer(list-get(sparts, 0), 10)
-          save shard-of, parse-integer(list-get(sparts, 1), 10)
-          fork test, is-maximum shard-of, 0
-            hold
-              save shard-of, 1
+          log 'roll-fast: invalid ROLL_FAST_SHARD "{raw-shard}" (expected k/n)'
+          exit 2
+      save shard-at, parse-integer(list-get(sparts, 0), 10)
+      save shard-of, parse-integer(list-get(sparts, 1), 10)
+      fork test
+        or is-below(shard-of, 1)
+          or(is-below(shard-at, 0), is-minimum(shard-at, shard-of))
+        hold
+          log 'roll-fast: shard "{raw-shard}" out of range (require 0 <= k < n and n >= 1)'
+          exit 2
+  assert-compile-packages-exist repo, packages
   save sys-tmp, known-directory('temporary')
   save info, read-current-process()
   save stamp, rem(epoch-now(), 1000000)
@@ -269,11 +422,21 @@ task roll-fast-command
 
   walk packages
     take pkg
-    save keep-pkg, is-equal(rem(pkg-idx, shard-of), shard-at)
     save pkg-idx, add(pkg-idx, 1)
-    fork test, keep-pkg
+    save source-root, resolve-path(repo, pkg)
+    save all-rels, collect-tree-rels(source-root)
+    save shard-rels, make list
+    save shard-set, make hash
+    save file-index, 0
+    walk all-rels
+      take rel
+      fork test, is-equal rem(file-index, shard-of), shard-at
+        hold
+          shard-rels.push rel
+          shard-set.set rel, true
+      save file-index, add(file-index, 1)
+    fork test, is-above shard-rels.length, 0
       hold
-        save source-root, resolve-path(repo, pkg)
         save full-dir, path-join(scratch, 'full-{pkg-idx}')
         save fast-dir, path-join(scratch, 'fast-{pkg-idx}')
         save full-home, path-join(scratch, 'full-home-{pkg-idx}')
@@ -282,56 +445,81 @@ task roll-fast-command
         make-folder fast-home
         copy-package-sources source-root, full-dir
         copy-package-sources source-root, fast-dir
-        save full-json
-          build-and-read-roll(term-bin, stdlib-dir, full-dir, full-home, '--merged')
-        save fast-json
+        save full-result
+          build-and-read-roll term-bin
+            stdlib-dir
+            full-dir
+            full-home
+            '--merged'
+            shard-set
+            shard-of
+        save fast-result
           build-and-read-roll term-bin
             stdlib-dir
             fast-dir
             fast-home
             '--separate'
+            shard-set
+            shard-of
         save shard-tag, ''
         fork test, is-above shard-of, 1
           hold
             save shard-tag, ' shard {shard-at}/{shard-of}'
-        fork test, is-equal full-json, fast-json
+        fork test, or not(full-result.ok), not(fast-result.ok)
           hold
-            save same, add(same, 1)
-            log '{pkg}{shard-tag}: 1 of 1 rolls the same'
-          miss
-            save differ, add(differ, 1)
-            save lines-a, split(full-json, '\n')
-            save lines-b, split(fast-json, '\n')
-            save max-n, lines-a.length
-            fork test, is-above lines-b.length, max-n
+            save differ, add(differ, shard-rels.length)
+            fork test, not(full-result.ok)
               hold
-                save max-n, lines-b.length
-            save at, 0
-            walk test
-              hook test, is-below at, max-n
-              hook hold
-                save la, '(missing)'
-                fork test, is-below at, lines-a.length
+                log '  {pkg}: full roll failed: {full-result.error}'
+            fork test, not(fast-result.ok)
+              hold
+                log '  {pkg}: fast roll failed: {fast-result.error}'
+            log '{pkg}{shard-tag}: 0 of {shard-rels.length} rolls the same'
+          miss
+            fork test, is-equal full-result.compact, fast-result.compact
+              hold
+                save same, add(same, shard-rels.length)
+                log '{pkg}{shard-tag}: {shard-rels.length} of {shard-rels.length} rolls the same'
+              miss
+                save differ, add(differ, shard-rels.length)
+                save lines-a, split(full-result.formatted, '\n')
+                save lines-b, split(fast-result.formatted, '\n')
+                save max-n, lines-a.length
+                fork test, is-above lines-b.length, max-n
                   hold
-                    save la, list-get(lines-a, at)
-                save lb, '(missing)'
-                fork test, is-below at, lines-b.length
-                  hold
-                    save lb, list-get(lines-b, at)
-                fork test, is-unequal la, lb
-                  hold
-                    log '  {pkg}: line {add(at, 1)}'
-                    log '    full: {la}'
-                    log '    fast: {lb}'
-                    halt
-                save at, add(at, 1)
-            log '{pkg}{shard-tag}: 0 of 1 rolls the same'
+                    save max-n, lines-b.length
+                save at, 0
+                walk test
+                  hook test, is-below at, max-n
+                  hook hold
+                    save la, '(missing)'
+                    fork test, is-below at, lines-a.length
+                      hold
+                        save la, list-get(lines-a, at)
+                    save lb, '(missing)'
+                    fork test, is-below at, lines-b.length
+                      hold
+                        save lb, list-get(lines-b, at)
+                    fork test, is-unequal la, lb
+                      hold
+                        log '  {pkg}: line {add(at, 1)}'
+                        log '    full: {la}'
+                        log '    fast: {lb}'
+                        halt
+                    save at, add(at, 1)
+                log '{pkg}{shard-tag}: 0 of {shard-rels.length} rolls the same'
   remove-all scratch
   log '\nroll-fast: {same} pass, {differ} fail'
 
   fork test, is-above differ, 0
     hold
       exit 1
+  save allow-empty
+    and(has-variable('TERM_ALLOW_EMPTY_SHARD'), is-equal(trim(variable('TERM_ALLOW_EMPTY_SHARD')), '1'))
+  fork test, and(is-equal(add(same, differ), 0), not(allow-empty))
+    hold
+      log 'roll-fast: 0 files were compared (empty selection or shard)'
+      exit 2
 
 # Compare fast separate roll against full merged roll across packages
 hook roll-fast

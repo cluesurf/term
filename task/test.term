@@ -74,11 +74,18 @@ form run-options
   link quick, like boolean
   link quick-seconds, like number
   link fresh, like boolean
+  link cold, like boolean
   link list-only, like boolean
   link jobs, like number
   link full, like boolean
   link keep-temp, like boolean
   link temp-strict, like boolean
+  link allow-empty, like boolean
+  link compiler-artifact-hash, like text
+  link shard, like text
+  link shard-manifest, like text
+  link no-batch, like boolean
+  link batch-scripts, like boolean
 
 form run-outcome
   link pass, like number
@@ -119,6 +126,195 @@ bind parse-jobs, take raw, like text
   case node
     role typescript
       Math.max(1, Number.parseInt($raw, 10) || 1)
+
+# clamp requested concurrency by TERM_JOBS_BUDGET when set so nested runs never oversubscribe CPU cores
+bind clamp-jobs-budget, take requested, like number
+  like number
+  case node
+    role typescript
+      (() => {
+        const base = Math.max(1, Number({requested}) || 1)
+        const rawBudget = String(process.env.TERM_JOBS_BUDGET ?? "").trim()
+        if (!rawBudget) {
+          return base
+        }
+        const parsed = Number.parseInt(rawBudget, 10)
+        if (!Number.isFinite(parsed) || parsed < 1) {
+          return base
+        }
+        return Math.max(1, Math.min(base, parsed))
+      })()
+
+# apply LPT (Longest Processing Time first) shard assignment over seconds.json timings with optional frozen shard manifest
+bind apply-shard-selection, take suites, like list, like suite-entry
+  take cache, like dynamic
+  take shard-spec, like text
+  take manifest-path, like text
+  take root, like text
+  like dynamic
+  case node
+    role typescript
+      (() => {
+        const fs = process.getBuiltinModule("node:fs")
+        const path = process.getBuiltinModule("node:path")
+        const inputSuites = {suites}
+        const inputCache = {cache}
+        const inputShardSpec = {shard-spec}
+        const inputManifestPath = {manifest-path}
+        const inputRoot = {root}
+
+        const rawShard = String(inputShardSpec || "").trim()
+        const rawManifest = String(inputManifestPath || "").trim()
+        if (!rawShard && !rawManifest) {
+          return { ok: true, suites: inputSuites, note: "", error: "" }
+        }
+
+        let shardIndex = -1
+        let shardCount = 0
+        if (rawShard) {
+          const match = /^(\d+)\/(\d+)$/.exec(rawShard)
+          if (!match) {
+            return {
+              ok: false,
+              suites: [],
+              note: "",
+              error: `Invalid --shard "${rawShard}": expected <index>/<total> with 0 <= index < total`,
+            }
+          }
+          shardIndex = Number.parseInt(match[1], 10)
+          shardCount = Number.parseInt(match[2], 10)
+          if (!Number.isFinite(shardCount) || shardCount < 1 || shardIndex < 0 || shardIndex >= shardCount) {
+            return {
+              ok: false,
+              suites: [],
+              note: "",
+              error: `Invalid --shard "${rawShard}": index must satisfy 0 <= index < total and total >= 1`,
+            }
+          }
+        }
+
+        const resolvedManifest = rawManifest ? path.resolve(inputRoot, rawManifest) : ""
+        const suiteByName = new Map()
+        for (const suite of inputSuites) {
+          suiteByName.set(suite.name, suite)
+        }
+
+        // Compute deterministic LPT bin-packing plan over historical durations
+        const buildLptPlan = (count) => {
+          const items = inputSuites.map((suite) => ({
+            name: suite.name,
+            seconds: Number(inputCache.lastSeconds(suite.name) ?? suite.slow ?? 1) || 1,
+          }))
+          items.sort((left, right) => right.seconds - left.seconds || left.name.localeCompare(right.name))
+          const bins = Array.from({ length: count }, (_, index) => ({
+            shard: index,
+            estimatedSeconds: 0,
+            suites: [],
+          }))
+          for (const item of items) {
+            let best = bins[0]
+            for (let i = 1; i < bins.length; i++) {
+              if (
+                bins[i].estimatedSeconds < best.estimatedSeconds ||
+                (bins[i].estimatedSeconds === best.estimatedSeconds && bins[i].suites.length < best.suites.length)
+              ) {
+                best = bins[i]
+              }
+            }
+            best.suites.push(item.name)
+            best.estimatedSeconds = Number((best.estimatedSeconds + item.seconds).toFixed(3))
+          }
+          return {
+            schema: 1,
+            algorithm: "lpt",
+            shardCount: count,
+            totalSuites: items.length,
+            createdAt: new Date().toISOString(),
+            shards: bins,
+          }
+        }
+
+        let plan = undefined
+        if (resolvedManifest && fs.existsSync(resolvedManifest)) {
+          try {
+            plan = JSON.parse(fs.readFileSync(resolvedManifest, "utf8"))
+          } catch (error) {
+            return {
+              ok: false,
+              suites: [],
+              note: "",
+              error: `Could not parse shard manifest ${rawManifest}: ${String(error?.message ?? error)}`,
+            }
+          }
+          if (plan?.schema !== 1 || !Array.isArray(plan?.shards) || plan.shards.length < 1) {
+            return {
+              ok: false,
+              suites: [],
+              note: "",
+              error: `Invalid shard manifest schema in ${rawManifest}`,
+            }
+          }
+          if (shardCount > 0 && plan.shards.length !== shardCount) {
+            return {
+              ok: false,
+              suites: [],
+              note: "",
+              error: `Shard manifest ${rawManifest} has ${plan.shards.length} shards, but --shard requested ${shardCount}`,
+            }
+          }
+          // Verify zero duplicates across all shards in the frozen manifest
+          const seen = new Set()
+          for (const entry of plan.shards) {
+            for (const name of entry?.suites ?? []) {
+              if (seen.has(name)) {
+                return {
+                  ok: false,
+                  suites: [],
+                  note: "",
+                  error: `Shard manifest ${rawManifest} lists duplicate suite "${name}"`,
+                }
+              }
+              seen.add(name)
+            }
+          }
+          if (shardCount === 0) {
+            shardCount = plan.shards.length
+          }
+        } else {
+          const targetShards = shardCount > 0 ? shardCount : 1
+          plan = buildLptPlan(targetShards)
+          if (resolvedManifest) {
+            fs.mkdirSync(path.dirname(resolvedManifest), { recursive: true })
+            const tempManifest = `${resolvedManifest}.${process.pid}.part`
+            fs.writeFileSync(tempManifest, `${JSON.stringify(plan, null, 2)}\n`)
+            fs.renameSync(tempManifest, resolvedManifest)
+          }
+        }
+
+        if (shardIndex < 0) {
+          return {
+            ok: true,
+            suites: inputSuites,
+            note: resolvedManifest ? `wrote shard manifest ${rawManifest} (${plan.shardCount} shards)` : "",
+            error: "",
+          }
+        }
+
+        const shardEntry = plan.shards[shardIndex]
+        const selected = []
+        for (const name of shardEntry?.suites ?? []) {
+          const matched = suiteByName.get(name)
+          if (matched) {
+            selected.push(matched)
+          }
+        }
+        return {
+          ok: true,
+          suites: selected,
+          note: `shard ${shardIndex}/${plan.shardCount} (${selected.length}/${inputSuites.length} suites, est ${Number(shardEntry?.estimatedSeconds ?? 0).toFixed(1)}s)`,
+          error: "",
+        }
+      })()
 
 bind fixed-zero, take value, like number
   like text
@@ -161,6 +357,13 @@ bind slice-eight-joined, take items, like list, like text
     role typescript
       `${$items.slice(0, 8).join(", ")}${$items.length > 8 ? ", ..." : ""}`
 
+bind slice-prefix, take value, like text
+  take length, like number
+  like text
+  case node
+    role typescript
+      (String($value || "").slice(0, $length) || "none")
+
 # every directory under deck/ holding deck.term or deck.tree, sorted
 bind workspace-decks, take root, like text
   like list, like text
@@ -195,12 +398,773 @@ bind resolve-tree-twins, take root, like text
     role typescript
       ((fs_, path_) => $suites.map((s_) => { if (s_.kind !== "script" || !s_.target.endsWith(".ts")) return s_; if (fs_.existsSync(path_.resolve($root, s_.target))) return s_; const term_ = s_.target.replace(/\.ts$/, ".term"); if (fs_.existsSync(path_.resolve($root, term_))) return { ...s_, kind: "tree", target: term_ }; const tree_ = s_.target.replace(/\.ts$/, ".tree"); if (!fs_.existsSync(path_.resolve($root, tree_))) return s_; return { ...s_, kind: "tree", target: tree_ } }))(process.getBuiltinModule("node:fs"), process.getBuiltinModule("node:path"))
 
-# build the content-hash result cache under .base/@term/code/gate/
-bind make-gate-cache, take root, like text
+# validate host/artifact-manifest.json against host/line.js and port-build.json
+bind check-compiler-artifact, take root, like text
+  take line-path, like text
   like dynamic
   case node
     role typescript
-      (() => { const cp_ = process.getBuiltinModule("node:child_process"); const crypto_ = process.getBuiltinModule("node:crypto"); const fs_ = process.getBuiltinModule("node:fs"); const mod_ = process.getBuiltinModule("node:module"); const os_ = process.getBuiltinModule("node:os"); const path_ = process.getBuiltinModule("node:path"); const dir_ = path_.join($root, ".base/@term/code/gate"); const tracker_ = path_.join($root, "task/term/gate/track.cjs"); const hasTracker_ = fs_.existsSync(tracker_); const tempRoots_ = [os_.tmpdir(), "/tmp", "/private/tmp", "/private/var/folders", "/var/folders"].map((p_) => path_.resolve(p_)); const fileHashes_ = new Map(); const NATIVE = ["rustc", "cargo", "swiftc", "swift", "kotlinc", "java", "xcrun", "xcodebuild", "hvm", "clang", "cc"]; const sha1_ = (d_) => crypto_.createHash("sha1").update(d_).digest("hex"); fs_.mkdirSync(dir_, { recursive: true }); const isInput_ = (abs_) => !tempRoots_.some((p_) => abs_.startsWith(p_ + path_.sep)) && abs_.startsWith($root + path_.sep) && !/[\\/](node_modules|\.base|\.git|tmp)[\\/]|[\\/][^\\/]*-cache[\\/]/.test(abs_); const hashFile_ = (abs_) => { const k_ = fileHashes_.get(abs_); if (k_ !== undefined) return k_; let h_; try { const st_ = fs_.statSync(abs_, { throwIfNoEntry: false }); h_ = !st_ ? "absent" : st_.isDirectory() ? "directory" : sha1_(fs_.readFileSync(abs_)) } catch { h_ = "unreadable" } fileHashes_.set(abs_, h_); return h_ }; const hashList_ = (abs_) => { try { return sha1_(fs_.readdirSync(abs_).sort().join("\n")) } catch { return "absent" } }; const selfFile_ = fs_.existsSync(path_.join($root, "task/test.term")) ? path_.join($root, "task/test.term") : path_.join($root, "task/test.tree"); const runnerHash_ = fs_.existsSync(selfFile_) ? sha1_(fs_.readFileSync(selfFile_)) : sha1_("task/test.term"); const salt_ = sha1_([hasTracker_ ? fs_.readFileSync(tracker_) : "", fs_.existsSync(path_.join($root, "pnpm-lock.yaml")) ? fs_.readFileSync(path_.join($root, "pnpm-lock.yaml")) : "", process.version].join("\0")); let nativeTree_ = undefined; const nativeFiles_ = () => { if (nativeTree_) return nativeTree_; nativeTree_ = {}; const walk_ = (at_, inside_) => { let es_; try { es_ = fs_.readdirSync(at_, { withFileTypes: true }) } catch { return } for (const e_ of es_) { if (e_.name === "node_modules" || e_.name === "host" || e_.name === ".base" || e_.name === "tmp" || e_.name.endsWith("-cache")) continue; const p_ = path_.join(at_, e_.name); const nat_ = inside_ || e_.name === "native"; if (e_.isDirectory()) walk_(p_, nat_); else if (nat_) nativeTree_[path_.relative($root, p_)] = hashFile_(p_) } }; walk_(path_.join($root, "deck"), false); walk_(path_.join($root, "test/native"), true); return nativeTree_ }; const versions_ = new Map(); const versionOf_ = (t_) => { const k_ = versions_.get(t_); if (k_ !== undefined) return k_; let txt_; try { txt_ = cp_.execFileSync(t_, [t_ === "kotlinc" || t_ === "java" ? "-version" : "--version"], { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8", timeout: 60_000 }) } catch (e_) { txt_ = `${e_?.stdout ?? ""}${e_?.stderr ?? ""}` } const v_ = sha1_(txt_.trim()); versions_.set(t_, v_); return v_ }; let esbuild_ = undefined; try { esbuild_ = mod_.createRequire(path_.join($root, "package.json"))("esbuild") } catch {} const closures_ = new Map(); const closure_ = (script_) => { const k_ = closures_.get(script_); if (k_) return k_; if (!esbuild_) return ["\0unknown"]; let files_; try { const built_ = esbuild_.buildSync({ entryPoints: [script_], absWorkingDir: $root, bundle: true, write: false, metafile: true, platform: "node", format: "esm", packages: "external", tsconfig: "tsconfig.json", logLevel: "silent", loader: { ".term": "text", ".tree": "text", ".md": "text", ".txt": "text", ".sql": "text", ".html": "text", ".css": "text", ".wasm": "binary", ".node": "empty" } }); files_ = Object.keys(built_.metafile.inputs).map((p_) => path_.resolve($root, p_.replace(/^[a-z-]+:/, ""))) } catch { closures_.set(script_, []); return ["\0unknown"] } closures_.set(script_, files_); return files_ }; const keyOf_ = (s_) => sha1_(JSON.stringify({ salt: salt_, name: s_.name, kind: s_.kind, target: s_.target, env: s_.envJson, runner: s_.kind !== "script" ? runnerHash_ : "" })); const fileFor_ = (name_) => path_.join(dir_, `${sha1_(name_).slice(0, 16)}.json`); const lookup_ = (s_) => { const at_ = fileFor_(s_.name); if (!fs_.existsSync(at_)) return undefined; let entry_; try { entry_ = JSON.parse(fs_.readFileSync(at_, "utf8")) } catch { return undefined } if (entry_.key !== keyOf_(s_)) return undefined; for (const [p_, h_] of Object.entries(entry_.recorded.file)) { const cur_ = p_.startsWith("\0toolchain/") ? versionOf_(p_.slice("\0toolchain/".length)) : hashFile_(path_.join($root, p_)); if (cur_ !== h_) return undefined } for (const [p_, h_] of Object.entries(entry_.recorded.list)) { if (hashList_(path_.join($root, p_)) !== h_) return undefined } return entry_ }; const trackDir_ = (name_) => { if (!hasTracker_) return undefined; const at_ = path_.join(os_.tmpdir(), `term-gate-${sha1_(name_).slice(0, 12)}-${process.pid}`); try { fs_.rmSync(at_, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) } catch {} fs_.mkdirSync(at_, { recursive: true }); return at_ }; const trackEnv_ = (at_, own_) => ({ TERM_GATE_TRACK: at_, NODE_OPTIONS: `${own_.NODE_OPTIONS ?? process.env.NODE_OPTIONS ?? ""} --require ${tracker_}`.trim() }); const store_ = (s_, at_, res_) => { const rec_ = { file: {}, list: {}, spawned: [] }; const spawned_ = new Set(); const entries_ = new Set(); let procs_ = 0; let names_; try { names_ = fs_.readdirSync(at_) } catch { return { ok: false, reason: "no tracking record" } } const lines_ = []; const written_ = new Set(); for (const n_ of names_) { for (const line_ of fs_.readFileSync(path_.join(at_, n_), "utf8").split("\n")) { const parts_ = line_.split("\t"); if (parts_[0] === "w" && parts_[1] !== undefined) written_.add(parts_[1]); lines_.push(parts_) } } for (const [kind_, p_, h_] of lines_) { if (!kind_ || p_ === undefined) continue; if (kind_ === "b") { procs_++; continue } if (kind_ === "s") { spawned_.add(p_); continue } if (kind_ === "e") { if (isInput_(p_)) entries_.add(p_); continue } if (kind_ === "w" || written_.has(p_) || !isInput_(p_)) continue; const rel_ = path_.relative($root, p_); if (kind_ === "h") { if (rec_.file[rel_] !== undefined && rec_.file[rel_] !== h_) return { ok: false, reason: `${rel_} changed while the suite ran` }; rec_.file[rel_] = h_ } else if (kind_ === "r" || kind_ === "a") { if (rec_.file[rel_] === undefined) rec_.file[rel_] = hashFile_(p_) } else if (kind_ === "l") { rec_.list[rel_] = hashList_(p_) } } if (procs_ === 0) return { ok: false, reason: "no Node process was tracked" }; for (const sc_ of [...(s_.kind === "script" ? [path_.join($root, s_.target)] : []), ...entries_]) { const files_ = closure_(sc_); if (files_[0] === "\0unknown") return { ok: false, reason: `esbuild cannot follow the imports of ${path_.relative($root, sc_)}` }; for (const f_ of files_) if (isInput_(f_)) rec_.file[path_.relative($root, f_)] = hashFile_(f_) } const nat_ = [...spawned_].filter((t_) => NATIVE.includes(t_)); if (nat_.length > 0) { Object.assign(rec_.file, nativeFiles_()); for (const t_ of nat_) rec_.file[`\0toolchain/${t_}`] = versionOf_(t_) } rec_.spawned = [...spawned_].sort(); fs_.writeFileSync(fileFor_(s_.name), JSON.stringify({ key: keyOf_(s_), recorded: rec_, pass: res_.pass, note: res_.note, seconds: res_.seconds, at: new Date().toISOString() })); try { fs_.rmSync(at_, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) } catch {} return { ok: true } }; const timingFile_ = path_.join(dir_, "seconds.json"); let timings_ = {}; try { timings_ = JSON.parse(fs_.readFileSync(timingFile_, "utf8")) } catch {} return { lookup: lookup_, store: store_, trackDir: trackDir_, trackEnv: trackEnv_, forget: (n_) => fs_.rmSync(fileFor_(n_), { force: true }), lastSeconds: (n_) => timings_[n_], noteSeconds: (n_, sec_) => { timings_[n_] = sec_ }, saveSeconds: () => fs_.writeFileSync(timingFile_, JSON.stringify(timings_, null, 2)) } })()
+      (() => {
+        const crypto = process.getBuiltinModule("node:crypto")
+        const fs = process.getBuiltinModule("node:fs")
+        const path = process.getBuiltinModule("node:path")
+
+        const sha256File = (filePath) => {
+          if (!fs.existsSync(filePath)) {
+            return ""
+          }
+          return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex")
+        }
+
+        const strict = process.env.TERM_VERIFY_STRICT === "1"
+        const defaultLine = path.join($root, "host", "line.js")
+        const resolvedLine = path.resolve($line-path)
+        const relativeLine = path.relative($root, resolvedLine) || "host/line.js"
+        const executable = `node ${relativeLine}`
+        const actualLineHash = sha256File(resolvedLine)
+
+        let stage0Id = ""
+        try {
+          const stage0 = JSON.parse(fs.readFileSync(path.join($root, "task", "stage0.json"), "utf8"))
+          if (typeof stage0?.id === "string") {
+            stage0Id = stage0.id
+          }
+        } catch {}
+
+        if (!actualLineHash) {
+          return {
+            ok: false,
+            status: "missing",
+            executable,
+            artifactHash: "",
+            stage0Id,
+            reason: `${relativeLine} does not exist. Run: pnpm run make:cli`,
+          }
+        }
+
+        const manifestPath = path.join($root, "host", "artifact-manifest.json")
+        const portManifestPath = path.join($root, ".base", "@term", "code", "port-build.json")
+        const currentPortHash = sha256File(portManifestPath)
+
+        if (!fs.existsSync(manifestPath)) {
+          if (strict) {
+            return {
+              ok: false,
+              status: "missing-manifest",
+              executable,
+              artifactHash: actualLineHash,
+              stage0Id,
+              reason: "host/artifact-manifest.json is missing under TERM_VERIFY_STRICT=1. Run: pnpm run make:cli",
+            }
+          }
+          return {
+            ok: true,
+            status: "unverified",
+            executable,
+            artifactHash: actualLineHash,
+            stage0Id,
+            reason: "",
+          }
+        }
+
+        let manifest
+        try {
+          manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"))
+        } catch {
+          return {
+            ok: false,
+            status: "stale",
+            executable,
+            artifactHash: actualLineHash,
+            stage0Id,
+            reason: "host/artifact-manifest.json is corrupt or unreadable. Run: pnpm run make:cli",
+          }
+        }
+
+        if (manifest?.schema !== 1) {
+          return {
+            ok: false,
+            status: "stale",
+            executable,
+            artifactHash: actualLineHash,
+            stage0Id,
+            reason: "host/artifact-manifest.json has unsupported schema. Run: pnpm run make:cli",
+          }
+        }
+
+        const manifestArtifactHash = typeof manifest.artifactHash === "string" && manifest.artifactHash
+          ? manifest.artifactHash
+          : actualLineHash
+        const manifestStage0 = typeof manifest.stage0Id === "string" && manifest.stage0Id
+          ? manifest.stage0Id
+          : stage0Id
+
+        if (resolvedLine === path.resolve(defaultLine)) {
+          const expectedLineHash = manifest?.outputHashes?.["host/line.js"] ?? ""
+          if (!expectedLineHash || expectedLineHash !== actualLineHash) {
+            return {
+              ok: false,
+              status: "stale",
+              executable,
+              artifactHash: manifestArtifactHash,
+              stage0Id: manifestStage0,
+              reason: "host/line.js hash does not match host/artifact-manifest.json (stale CLI bundle). Run: pnpm run make:cli",
+            }
+          }
+          if (currentPortHash && manifest.portManifestHash !== currentPortHash) {
+            return {
+              ok: false,
+              status: "stale",
+              executable,
+              artifactHash: manifestArtifactHash,
+              stage0Id: manifestStage0,
+              reason: "host/line.js is stale relative to .base/@term/code/port-build.json. Run: pnpm run make:cli",
+            }
+          }
+          if (manifest.entryHashes && typeof manifest.entryHashes === "object") {
+            for (const [entryRelative, expectedHash] of Object.entries(manifest.entryHashes)) {
+              const entryFull = path.join($root, entryRelative)
+              if (expectedHash && fs.existsSync(entryFull) && sha256File(entryFull) !== expectedHash) {
+                return {
+                  ok: false,
+                  status: "stale",
+                  executable,
+                  artifactHash: manifestArtifactHash,
+                  stage0Id: manifestStage0,
+                  reason: `host/line.js is stale relative to ${entryRelative}. Run: pnpm run make:cli`,
+                }
+              }
+            }
+          }
+        }
+
+        return {
+          ok: true,
+          status: "current",
+          executable,
+          artifactHash: manifestArtifactHash,
+          stage0Id: manifestStage0,
+          reason: "",
+        }
+      })()
+
+# build execution policy object so normal cached passes never satisfy --full or --temp-strict
+bind build-execution-policy, take full, like boolean
+  take temp-strict, like boolean
+  take compiler-artifact-hash, like text
+  like dynamic
+  case node
+    role typescript
+      (() => {
+        const cadFull = ($full || process.env.CAD_FULL === "1") ? "1" : "0"
+        const extraPolicyEnv = {}
+        for (const key of ["TERM_VERIFY_STRICT", "TERM_NATIVE_BACKEND", "PATTERN_NATIVE"]) {
+          if (process.env[key] !== undefined && process.env[key] !== "") {
+            extraPolicyEnv[key] = process.env[key]
+          }
+        }
+        return {
+          schema: 4,
+          cadFull,
+          tempStrict: Boolean($temp-strict),
+          compilerArtifactHash: $compiler-artifact-hash,
+          nodeVersion: process.version,
+          platformArch: `${process.platform}-${process.arch}`,
+          extraPolicyEnv,
+        }
+      })()
+
+# top-5 suite suggestions when --only matches zero suites
+bind suggest-suite-names, take query, like text
+  take suites, like list, like suite-entry
+  like list, like text
+  case node
+    role typescript
+      (() => {
+        const target = String($query || "").toLowerCase()
+        const names = $suites.map((suite) => suite.name)
+        if (!target) {
+          return names.slice(0, 5)
+        }
+        const levenshtein = (left, right) => {
+          const rows = left.length + 1
+          const cols = right.length + 1
+          const dp = Array.from({ length: rows }, () => new Array(cols).fill(0))
+          for (let i = 0; i < rows; i++) dp[i][0] = i
+          for (let j = 0; j < cols; j++) dp[0][j] = j
+          for (let i = 1; i < rows; i++) {
+            for (let j = 1; j < cols; j++) {
+              const cost = left[i - 1] === right[j - 1] ? 0 : 1
+              dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost)
+            }
+          }
+          return dp[rows - 1][cols - 1]
+        }
+        const scored = names.map((name) => {
+          const lower = name.toLowerCase()
+          const segments = lower.split(/[\/\-_\s]+/)
+          const bestSegmentDistance = Math.min(
+            levenshtein(target, lower),
+            ...segments.map((segment) => levenshtein(target, segment)),
+          )
+          const containsBonus = lower.includes(target) ? -10 : 0
+          return { name, score: bestSegmentDistance + containsBonus }
+        })
+        scored.sort((a, b) => a.score - b.score || a.name.localeCompare(b.name))
+        return scored.slice(0, 5).map((item) => item.name)
+      })()
+
+# build the content-hash result cache under .base/@term/code/gate/
+bind make-gate-cache, take root, like text
+  take policy, like dynamic
+  like dynamic
+  case node
+    role typescript
+      (() => {
+        const childProcess = process.getBuiltinModule("node:child_process")
+        const crypto = process.getBuiltinModule("node:crypto")
+        const fs = process.getBuiltinModule("node:fs")
+        const moduleBuiltin = process.getBuiltinModule("node:module")
+        const os = process.getBuiltinModule("node:os")
+        const path = process.getBuiltinModule("node:path")
+
+        const resolvedRoot = path.resolve($root)
+        let realRoot = resolvedRoot
+        try {
+          realRoot = fs.realpathSync(resolvedRoot)
+        } catch {}
+        const rootPrefixes = [...new Set([resolvedRoot + path.sep, realRoot + path.sep])]
+        const gateDirectory = path.join(resolvedRoot, ".base/@term/code/gate")
+        const trackerPath = path.join(resolvedRoot, "task/term/gate/track.cjs")
+        const hasTracker = fs.existsSync(trackerPath)
+        const tempRoots = [
+          os.tmpdir(),
+          "/tmp",
+          "/private/tmp",
+          "/private/var/folders",
+          "/var/folders",
+        ].map((entry) => path.resolve(entry))
+
+        const fileHashes = new Map()
+        const NATIVE_TOOLS = [
+          "rustc",
+          "cargo",
+          "swiftc",
+          "swift",
+          "kotlinc",
+          "java",
+          "xcrun",
+          "xcodebuild",
+          "hvm",
+          "clang",
+          "cc",
+        ]
+        const UNKNOWN_TOOLCHAIN = "\0unknown-toolchain"
+        const sha1 = (data) => crypto.createHash("sha1").update(data).digest("hex")
+
+        fs.mkdirSync(gateDirectory, { recursive: true })
+
+        let atomicWriteSequence = 0
+        const writeFileAtomic = (targetPath, content) => {
+          fs.mkdirSync(path.dirname(targetPath), { recursive: true })
+          atomicWriteSequence += 1
+          const temporaryPath = `${targetPath}.${process.pid}.${atomicWriteSequence}.part`
+          fs.writeFileSync(temporaryPath, content)
+          fs.renameSync(temporaryPath, targetPath)
+        }
+
+        // Resolve relative to $root (or its realpath, e.g. /var vs /private/var on macOS) FIRST
+        // so checkouts inside /tmp/... or /var/folders/... still track workspace inputs accurately.
+        const relativeToWorkspace = (absolutePath) => {
+          const normalized = path.resolve(absolutePath)
+          for (const prefix of rootPrefixes) {
+            if (normalized.startsWith(prefix)) {
+              return normalized.slice(prefix.length)
+            }
+          }
+          try {
+            const parentReal = fs.realpathSync(path.dirname(normalized))
+            const viaRealParent = path.join(parentReal, path.basename(normalized))
+            for (const prefix of rootPrefixes) {
+              if (viaRealParent.startsWith(prefix)) {
+                return viaRealParent.slice(prefix.length)
+              }
+            }
+          } catch {}
+          return undefined
+        }
+
+        const isInput = (absolutePath) => {
+          const relativeToRoot = relativeToWorkspace(absolutePath)
+          if (relativeToRoot !== undefined) {
+            return !/(^|[\\/])(node_modules|\.base|\.git|tmp)([\\/]|$)|(^|[\\/])[^\\/]*-cache([\\/]|$)/.test(relativeToRoot)
+          }
+          const normalized = path.resolve(absolutePath)
+          if (tempRoots.some((prefix) => normalized.startsWith(prefix + path.sep))) {
+            return false
+          }
+          return false
+        }
+
+        const hashFile = (absolutePath) => {
+          const cached = fileHashes.get(absolutePath)
+          if (cached !== undefined) {
+            return cached
+          }
+          let digest
+          try {
+            const stats = fs.statSync(absolutePath, { throwIfNoEntry: false })
+            digest = !stats
+              ? "absent"
+              : stats.isDirectory()
+                ? "directory"
+                : sha1(fs.readFileSync(absolutePath))
+          } catch {
+            digest = "unreadable"
+          }
+          fileHashes.set(absolutePath, digest)
+          return digest
+        }
+
+        const hashDirectoryListing = (absolutePath) => {
+          try {
+            return sha1(fs.readdirSync(absolutePath).sort().join("\n"))
+          } catch {
+            return "absent"
+          }
+        }
+
+        const selfFile = fs.existsSync(path.join(resolvedRoot, "task/test.term"))
+          ? path.join(resolvedRoot, "task/test.term")
+          : path.join(resolvedRoot, "task/test.tree")
+        const runnerHash = fs.existsSync(selfFile) ? sha1(fs.readFileSync(selfFile)) : sha1("task/test.term")
+        const salt = sha1(
+          [
+            hasTracker ? fs.readFileSync(trackerPath) : "",
+            fs.existsSync(path.join(resolvedRoot, "pnpm-lock.yaml"))
+              ? fs.readFileSync(path.join(resolvedRoot, "pnpm-lock.yaml"))
+              : "",
+            process.version,
+          ].join("\0"),
+        )
+
+        let nativeTreeCache = undefined
+        const nativeFiles = () => {
+          if (nativeTreeCache) {
+            return nativeTreeCache
+          }
+          nativeTreeCache = {}
+          const walkDirectory = (directory, insideNative) => {
+            let entries
+            try {
+              entries = fs.readdirSync(directory, { withFileTypes: true })
+            } catch {
+              return
+            }
+            for (const entry of entries) {
+              if (
+                entry.name === "node_modules" ||
+                entry.name === "host" ||
+                entry.name === ".base" ||
+                entry.name === "tmp" ||
+                entry.name.endsWith("-cache")
+              ) {
+                continue
+              }
+              const fullPath = path.join(directory, entry.name)
+              const isNative = insideNative || entry.name === "native"
+              if (entry.isDirectory()) {
+                walkDirectory(fullPath, isNative)
+              } else if (isNative) {
+                nativeTreeCache[path.relative(resolvedRoot, fullPath)] = hashFile(fullPath)
+              }
+            }
+          }
+          walkDirectory(path.join(resolvedRoot, "deck"), false)
+          walkDirectory(path.join(resolvedRoot, "test/native"), true)
+          return nativeTreeCache
+        }
+
+        const toolchainVersions = new Map()
+        const versionOf = (tool) => {
+          const cached = toolchainVersions.get(tool)
+          if (cached !== undefined) {
+            return cached
+          }
+          const args = [tool === "kotlinc" || tool === "java" ? "-version" : "--version"]
+          const whichRun = childProcess.spawnSync("which", [tool], {
+            stdio: ["ignore", "pipe", "pipe"],
+            encoding: "utf8",
+            timeout: 15_000,
+          })
+          const binaryPath = whichRun.status === 0 ? String(whichRun.stdout ?? "").trim() : ""
+          const result = childProcess.spawnSync(tool, args, {
+            stdio: ["ignore", "pipe", "pipe"],
+            encoding: "utf8",
+            timeout: 60_000,
+          })
+          const stdoutText = String(result.stdout ?? "").trim()
+          const stderrText = String(result.stderr ?? "").trim()
+          if (result.error || result.status !== 0 || (stdoutText === "" && stderrText === "")) {
+            toolchainVersions.set(tool, UNKNOWN_TOOLCHAIN)
+            return UNKNOWN_TOOLCHAIN
+          }
+          const fingerprint = sha1(
+            JSON.stringify({
+              binary: binaryPath,
+              status: result.status,
+              stdout: stdoutText,
+              stderr: stderrText,
+            }),
+          )
+          toolchainVersions.set(tool, fingerprint)
+          return fingerprint
+        }
+
+        let esbuildModule = undefined
+        try {
+          esbuildModule = moduleBuiltin.createRequire(path.join(resolvedRoot, "package.json"))("esbuild")
+        } catch {}
+
+        // Fail-closed discriminated closure cache: never memoize [] on error
+        const closureCache = new Map()
+        const closure = (scriptPath) => {
+          const cached = closureCache.get(scriptPath)
+          if (cached !== undefined) {
+            return cached
+          }
+          if (!esbuildModule) {
+            const failure = { ok: false, reason: "esbuild unavailable" }
+            closureCache.set(scriptPath, failure)
+            return failure
+          }
+          try {
+            const built = esbuildModule.buildSync({
+              entryPoints: [scriptPath],
+              absWorkingDir: resolvedRoot,
+              bundle: true,
+              write: false,
+              metafile: true,
+              platform: "node",
+              format: "esm",
+              packages: "external",
+              tsconfig: "tsconfig.json",
+              logLevel: "silent",
+              loader: {
+                ".term": "text",
+                ".tree": "text",
+                ".md": "text",
+                ".txt": "text",
+                ".sql": "text",
+                ".html": "text",
+                ".css": "text",
+                ".wasm": "binary",
+                ".node": "empty",
+              },
+            })
+            const files = Object.keys(built.metafile.inputs).map((inputPath) =>
+              path.resolve(resolvedRoot, inputPath.replace(/^[a-z-]+:/, "")),
+            )
+            const success = { ok: true, files }
+            closureCache.set(scriptPath, success)
+            return success
+          } catch (error) {
+            const failure = { ok: false, reason: String(error?.message ?? error) }
+            closureCache.set(scriptPath, failure)
+            return failure
+          }
+        }
+
+        const keyOf = (suite) =>
+          sha1(
+            JSON.stringify({
+              schema: 4,
+              salt,
+              policy: $policy,
+              name: suite.name,
+              kind: suite.kind,
+              target: suite.target,
+              env: suite.envJson,
+              runner: suite.kind !== "script" ? runnerHash : "",
+            }),
+          )
+
+        const fileFor = (suite) => path.join(gateDirectory, `${keyOf(suite).slice(0, 24)}.json`)
+
+        const lookup = (suite) => {
+          // Under --temp-strict, bypass suite cache outright so scratch-dir hygiene is always verified live
+          if ($policy?.tempStrict === true) {
+            return undefined
+          }
+          const cacheFile = fileFor(suite)
+          if (!fs.existsSync(cacheFile)) {
+            return undefined
+          }
+          let entry
+          try {
+            entry = JSON.parse(fs.readFileSync(cacheFile, "utf8"))
+          } catch {
+            return undefined
+          }
+          if (entry.schema !== 4 || entry.key !== keyOf(suite)) {
+            return undefined
+          }
+          if ($policy?.cadFull === "1" && entry.policy?.cadFull !== "1") {
+            return undefined
+          }
+          if (!entry.coverage || entry.coverage.executed <= 0 || entry.coverage.passed <= 0) {
+            return undefined
+          }
+          for (const [relativePath, expectedHash] of Object.entries(entry.recorded?.file ?? {})) {
+            if (expectedHash === UNKNOWN_TOOLCHAIN) {
+              return undefined
+            }
+            const currentHash = relativePath.startsWith("\0toolchain/")
+              ? versionOf(relativePath.slice("\0toolchain/".length))
+              : hashFile(path.join(resolvedRoot, relativePath))
+            if (currentHash === UNKNOWN_TOOLCHAIN || currentHash !== expectedHash) {
+              return undefined
+            }
+          }
+          for (const [relativePath, expectedHash] of Object.entries(entry.recorded?.list ?? {})) {
+            if (hashDirectoryListing(path.join(resolvedRoot, relativePath)) !== expectedHash) {
+              return undefined
+            }
+          }
+          return entry
+        }
+
+        const trackDir = (name) => {
+          if (!hasTracker) {
+            return undefined
+          }
+          const directory = path.join(os.tmpdir(), `term-gate-${sha1(name).slice(0, 12)}-${process.pid}`)
+          try {
+            fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+          } catch {}
+          fs.mkdirSync(directory, { recursive: true })
+          return directory
+        }
+
+        const trackEnv = (directory, ownEnvironment) => ({
+          TERM_GATE_TRACK: directory,
+          NODE_OPTIONS: `${ownEnvironment.NODE_OPTIONS ?? process.env.NODE_OPTIONS ?? ""} --require ${trackerPath}`.trim(),
+        })
+
+        const store = (suite, trackDirectory, result) => {
+          const recorded = { file: {}, list: {}, spawned: [] }
+          const spawned = new Set()
+          const entries = new Set()
+          let trackedProcesses = 0
+          let trackFiles
+          try {
+            trackFiles = fs.readdirSync(trackDirectory).sort()
+          } catch {
+            return { ok: false, reason: "no tracking record" }
+          }
+
+          // Track per-path access chronologically so read-before-write inputs are never discarded.
+          const pathStates = new Map()
+          for (const fileName of trackFiles) {
+            const rawLines = fs.readFileSync(path.join(trackDirectory, fileName), "utf8").split("\n")
+            for (const rawLine of rawLines) {
+              if (!rawLine) {
+                continue
+              }
+              const [kind, targetPath, readHash] = rawLine.split("\t")
+              if (!kind || targetPath === undefined) {
+                continue
+              }
+              if (kind === "b") {
+                trackedProcesses += 1
+                continue
+              }
+              if (kind === "s") {
+                spawned.add(targetPath)
+                continue
+              }
+              if (kind === "e") {
+                if (isInput(targetPath)) {
+                  entries.add(targetPath)
+                }
+                continue
+              }
+              if (!isInput(targetPath)) {
+                continue
+              }
+              const relativePath = relativeToWorkspace(targetPath) ?? path.relative(resolvedRoot, targetPath)
+              if (kind === "l") {
+                recorded.list[relativePath] = hashDirectoryListing(targetPath)
+                continue
+              }
+              let state = pathStates.get(relativePath)
+              if (!state) {
+                state = {
+                  targetPath,
+                  firstAccess: kind === "w" ? "write" : "read",
+                  sawHashedRead: false,
+                  sawUnhashedRead: false,
+                  initialHash: undefined,
+                  sawOwnWrite: false,
+                  mutatedAfterRead: false,
+                }
+                pathStates.set(relativePath, state)
+              }
+              if (kind === "w") {
+                state.sawOwnWrite = true
+                if (state.firstAccess === "read") {
+                  state.mutatedAfterRead = true
+                }
+                continue
+              }
+              // Generated output written before any read is excluded from inputs
+              if (state.firstAccess === "write") {
+                continue
+              }
+              if (kind === "h") {
+                if (!state.sawHashedRead) {
+                  state.sawHashedRead = true
+                  state.initialHash = readHash
+                  recorded.file[relativePath] = readHash
+                } else if (!state.sawOwnWrite && state.initialHash !== readHash) {
+                  return { ok: false, reason: `${relativePath} changed while the suite ran` }
+                }
+              } else if (kind === "r" || kind === "a") {
+                state.sawUnhashedRead = true
+              }
+            }
+          }
+
+          // Finalize unhashed reads and refuse caching if a read workspace file was mutated and persists
+          for (const [relativePath, state] of pathStates.entries()) {
+            if (state.firstAccess === "read" && state.mutatedAfterRead) {
+              const afterHash = hashFile(state.targetPath)
+              if (afterHash !== "absent") {
+                return { ok: false, reason: `${relativePath} was read then mutated by the suite` }
+              }
+            }
+            if (state.firstAccess === "read" && !state.sawHashedRead && state.sawUnhashedRead) {
+              if (recorded.file[relativePath] === undefined) {
+                recorded.file[relativePath] = hashFile(state.targetPath)
+              }
+            }
+          }
+
+          if (trackedProcesses === 0) {
+            return { ok: false, reason: "no Node process was tracked" }
+          }
+
+          const scriptsToTrace = [
+            ...(suite.kind === "script" ? [path.join(resolvedRoot, suite.target)] : []),
+            ...entries,
+          ]
+          for (const scriptPath of scriptsToTrace) {
+            const closureResult = closure(scriptPath)
+            if (!closureResult.ok) {
+              return {
+                ok: false,
+                reason: `esbuild cannot follow the imports of ${path.relative(resolvedRoot, scriptPath)}: ${closureResult.reason}`,
+              }
+            }
+            for (const filePath of closureResult.files) {
+              if (isInput(filePath)) {
+                const relativeFile = relativeToWorkspace(filePath) ?? path.relative(resolvedRoot, filePath)
+                if (recorded.file[relativeFile] === undefined) {
+                  recorded.file[relativeFile] = hashFile(filePath)
+                }
+              }
+            }
+          }
+
+          const nativeToolsUsed = [...spawned].filter((tool) => NATIVE_TOOLS.includes(tool))
+          if (nativeToolsUsed.length > 0) {
+            Object.assign(recorded.file, nativeFiles())
+            for (const tool of nativeToolsUsed) {
+              const versionHash = versionOf(tool)
+              if (versionHash === UNKNOWN_TOOLCHAIN) {
+                return { ok: false, reason: `cannot determine version of toolchain ${tool}` }
+              }
+              recorded.file[`\0toolchain/${tool}`] = versionHash
+            }
+          }
+
+          recorded.spawned = [...spawned].sort()
+
+          const coverage = result.coverage ?? {
+            discovered: result.pass,
+            executed: result.pass,
+            passed: result.pass,
+            failed: 0,
+            skipped: 0,
+            broken: 0,
+          }
+          const hygiene = result.hygiene ?? {
+            temporaryEntriesLeft: 0,
+            sampleLeft: [],
+          }
+
+          if (coverage.executed <= 0 || coverage.passed <= 0) {
+            return { ok: false, reason: "zero passing tests executed" }
+          }
+
+          writeFileAtomic(
+            fileFor(suite),
+            JSON.stringify({
+              schema: 4,
+              key: keyOf(suite),
+              policy: $policy,
+              coverage,
+              hygiene,
+              recorded,
+              pass: result.pass,
+              note: result.note,
+              seconds: result.seconds,
+              at: new Date().toISOString(),
+            }),
+          )
+
+          try {
+            fs.rmSync(trackDirectory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+          } catch {}
+          return { ok: true }
+        }
+
+        const timingFile = path.join(gateDirectory, "seconds.json")
+        let timings = {}
+        const updatedTimings = {}
+        try {
+          timings = JSON.parse(fs.readFileSync(timingFile, "utf8"))
+        } catch {}
+
+        return {
+          lookup,
+          store,
+          trackDir,
+          trackEnv,
+          forget: (suite) => {
+            try {
+              fs.rmSync(fileFor(suite), { force: true })
+            } catch {}
+          },
+          lastSeconds: (name) => timings[name],
+          noteSeconds: (name, seconds) => {
+            timings[name] = seconds
+            updatedTimings[name] = seconds
+          },
+          saveSeconds: () => {
+            let onDisk = {}
+            try {
+              onDisk = JSON.parse(fs.readFileSync(timingFile, "utf8"))
+            } catch {}
+            const merged = { ...onDisk, ...updatedTimings }
+            writeFileAtomic(timingFile, JSON.stringify(merged, null, 2))
+          },
+          keyOf,
+          isInput,
+          versionOf,
+          closure,
+        }
+      })()
 
 bind expected-seconds, take cache, like dynamic
   take suite, like suite-entry
@@ -226,7 +1190,1721 @@ bind run-suite-pool, take options, like run-options
   like run-outcome
   case node
     role typescript
-      (async () => { const cp_ = process.getBuiltinModule("node:child_process"); const fs_ = process.getBuiltinModule("node:fs"); const os_ = process.getBuiltinModule("node:os"); const path_ = process.getBuiltinModule("node:path"); const ROOT = $options.root; const LINE = $options.line; const SYSTEM_TEMP = process.env.TERM_SYSTEM_TEMP ?? os_.tmpdir(); const DRAIN_SECONDS = 5; if ($options.fresh) process.env.TERM_MEMO = "off"; process.env.TERM_WINDOW_AWAY ??= "1"; if ($options.full) process.env.CAD_FULL = "1"; const plain_ = (t_) => t_.replace(/\x1b\[[0-9;]*m/g, ""); const have_ = (t_) => { try { cp_.execFileSync("which", [t_], { stdio: "ignore" }); return true } catch { return false } }; const alive_ = (pid_) => { try { process.kill(pid_, 0); return true } catch (e_) { return e_?.code === "EPERM" } }; const removeTree_ = (d_) => { try { fs_.rmSync(d_, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) } catch {} }; const PRESENT = [`tsx-${os_.userInfo().uid}`, "node-compile-cache"]; const MADE = ["term-native", "seed-rust-runtime", "term-host-native-target", "term-feed-native-target", "term-raise-bench"]; const SHARED = [...PRESENT, ...MADE]; const RUN_NAME = /^t[pt](\d+)-[A-Za-z0-9]{6}$/; const MADE_NAME = /^[a-z][a-z0-9-]*[A-Za-z0-9]{6}$/; const sweepStale_ = () => { try { for (const n_ of fs_.readdirSync(SYSTEM_TEMP)) { const m_ = RUN_NAME.exec(n_); if (m_ && Number(m_[1]) !== process.pid && !alive_(Number(m_[1]))) removeTree_(path_.join(SYSTEM_TEMP, n_)) } } catch {} }; const removeOwn_ = () => { const own_ = () => fs_.readdirSync(SYSTEM_TEMP).filter((n_) => RUN_NAME.exec(n_)?.[1] === String(process.pid)); for (const n_ of own_()) removeTree_(path_.join(SYSTEM_TEMP, n_)); return own_() }; const makeScratch_ = () => { const dir_ = fs_.mkdtempSync(path_.join(SYSTEM_TEMP, `tt${process.pid}-`)); for (const n_ of SHARED) { const real_ = path_.join(SYSTEM_TEMP, n_); if (MADE.includes(n_)) fs_.mkdirSync(real_, { recursive: true }); if (fs_.existsSync(real_)) { try { fs_.symlinkSync(real_, path_.join(dir_, n_)) } catch {} } } return dir_ }; const leftIn_ = (d_) => { try { return fs_.readdirSync(d_).filter((n_) => !SHARED.includes(n_)) } catch { return [] } }; const madeEntries_ = () => new Set(fs_.readdirSync(SYSTEM_TEMP).filter((n_) => MADE_NAME.test(n_) && !RUN_NAME.test(n_) && !SHARED.includes(n_))); const madeSince_ = (before_) => [...madeEntries_()].filter((n_) => !before_.has(n_)).sort(); const holdHome_ = () => process.env.TERM_HOLD_HOME ?? path_.join(os_.homedir(), ".base", "hold"); const readOwner_ = (d_) => { try { const o_ = JSON.parse(fs_.readFileSync(path_.join(d_, "owner.json"), "utf8")); if (typeof o_.pid === "number" && typeof o_.who === "string" && typeof o_.since === "string") return o_ } catch {} return undefined }; const holdDevice_ = async (dev_, who_) => { if ((process.env.TERM_HELD ?? "").split(",").map((n_) => n_.trim()).includes(dev_)) return () => {}; const base_ = holdHome_(); const dir_ = path_.join(base_, dev_); let told_ = false; fs_.mkdirSync(base_, { recursive: true }); for (;;) { try { fs_.mkdirSync(dir_); break } catch (e_) { if (e_?.code !== "EEXIST") throw e_; const owner_ = readOwner_(dir_); let st_ = false; if (owner_) st_ = !alive_(owner_.pid); else { try { st_ = Date.now() - fs_.statSync(dir_).mtimeMs > 10_000 } catch {} } if (st_) { const mv_ = `${dir_}.stale-${owner_?.pid ?? 0}-${Date.now()}`; try { fs_.renameSync(dir_, mv_); const now_ = readOwner_(mv_); if (now_ && now_.pid !== owner_?.pid && alive_(now_.pid)) { try { fs_.renameSync(mv_, dir_) } catch {} } else fs_.rmSync(mv_, { recursive: true, force: true }) } catch {} continue } if (!told_) { try { fs_.writeSync(2, `hold  ${dev_} is held by ${owner_ ? `${owner_.who} (pid ${owner_.pid}, since ${owner_.since})` : "another process"}, waiting\n`) } catch {} told_ = true } await new Promise((r_) => setTimeout(r_, 1000)) } } const wr_ = path_.join(dir_, `owner.json.${process.pid}`); fs_.writeFileSync(wr_, `${JSON.stringify({ pid: process.pid, who: who_, since: new Date().toISOString() })}\n`); fs_.renameSync(wr_, path_.join(dir_, "owner.json")); let done_ = false; const rel_ = () => { if (done_) return; done_ = true; if (readOwner_(dir_)?.pid === process.pid) fs_.rmSync(dir_, { recursive: true, force: true }) }; process.on("exit", rel_); return () => { process.removeListener("exit", rel_); rel_() } }; const groups_ = new Set(); const scratches_ = new Set(); const leftBehind_ = []; const killGroups_ = () => { for (const g_ of groups_) { try { process.kill(-g_, "SIGKILL") } catch {} } if (!$options.keepTemp) { for (const d_ of scratches_) removeTree_(d_) } }; const onSig_ = () => { killGroups_(); process.exit(130) }; process.on("exit", killGroups_); process.on("SIGINT", onSig_); process.on("SIGTERM", onSig_); const child_ = (cmd_, argv_, cwd_, timeout_, env_ = {}) => new Promise((res_) => { const { TERM_NATIVE_ITERM: _i, ...inh_ } = process.env; const run_ = cp_.spawn(cmd_, argv_, { cwd: cwd_, env: { ...inh_, INIT_CWD: cwd_, ...env_ }, detached: true }); if (run_.pid !== undefined) groups_.add(run_.pid); let out_ = ""; let err_ = ""; let killed_ = false; let done_ = false; let drain_ = undefined; const fin_ = (r_) => { if (done_) return; done_ = true; if (run_.pid !== undefined) groups_.delete(run_.pid); clearTimeout(timer_); clearTimeout(drain_); run_.stdout.destroy(); run_.stderr.destroy(); res_(r_) }; const timer_ = setTimeout(() => { killed_ = true; try { process.kill(-run_.pid, "SIGKILL") } catch { run_.kill("SIGKILL") } }, timeout_ * 1000); run_.stdout.on("data", (c_) => { out_ += String(c_) }); run_.stderr.on("data", (c_) => { err_ += String(c_) }); run_.on("error", (e_) => fin_({ stdout: out_, stderr: `${err_}\n${String(e_)}`, status: null, signal: null, killed: false })); run_.on("exit", (s_, sig_) => { drain_ = setTimeout(() => fin_({ stdout: out_, stderr: err_, status: s_, signal: sig_, killed: killed_ }), DRAIN_SECONDS * 1000) }); run_.on("close", (s_, sig_) => fin_({ stdout: out_, stderr: err_, status: s_, signal: sig_, killed: killed_ })) }); const termResult_ = (status_, out_) => { const clean_ = plain_(out_); const lines_ = clean_.split("\n"); let counts_ = undefined; for (let at_ = lines_.length - 1; at_ >= 0; at_--) { if (!/(?:Tests passed|Test run failed|Every test was skipped)\b/.test(lines_[at_])) continue; const blk_ = [lines_[at_]]; for (let n_ = at_ + 1; n_ < lines_.length && /^\s+\S/.test(lines_[n_]); n_++) blk_.push(lines_[n_]); const joined_ = blk_.join(" "); const tot_ = /(\d+) tests? · (\d+) passed/.exec(joined_); if (!tot_) continue; const cnt_ = (re_) => Number(re_.exec(joined_)?.[1] ?? 0); counts_ = { tests: Number(tot_[1]), passed: Number(tot_[2]), failed: cnt_(/(\d+) failed/), skipped: cnt_(/(\d+) skipped/), broken: cnt_(/(\d+) files? did not build/) }; break } const crosses_ = lines_.filter((l_) => /✗/.test(l_)).slice(0, 3).join(" | "); if (!counts_) { const tail_ = lines_.filter((l_) => l_.trim() !== "").slice(-2).join(" | ").slice(0, 200); return { ok: false, pass: 0, fail: 1, note: `no closing count line from term test (exit ${status_}): ${crosses_ || tail_}` } } const f_ = counts_.failed + counts_.broken; if (counts_.tests === 0) return { ok: false, pass: 0, fail: Math.max(f_, 1), note: `term test ran no test (exit ${status_})${crosses_ ? `: ${crosses_}` : ""}` }; const ok_ = status_ === 0 && f_ === 0; return { ok: ok_, pass: counts_.passed, fail: ok_ ? 0 : Math.max(f_, 1), note: ok_ ? "" : crosses_ || `term test exited ${status_}` } }; const dispatchSuite_ = async (s_, env_) => { const limit_ = s_.timeout || 600; if (s_.kind === "tree") { const r_ = await child_("node", [LINE, "test", s_.target, "--environment", "node", "--color", "never", "--no-progress", "--timeout", String(limit_)], ROOT, limit_, env_); return termResult_(r_.status, `${r_.stdout}\n${r_.stderr}`) } if (s_.kind === "deck") { const r_ = await child_("node", [LINE, "test"], s_.target, limit_, env_); return termResult_(r_.status, `${r_.stdout}\n${r_.stderr}`) } if (s_.kind === "build-all") { const r_ = await child_("npx", ["tsx", path_.join(ROOT, "task/term/build-all.ts"), "--only", s_.target], ROOT, limit_, env_); const o_ = `${r_.stdout}\n${r_.stderr}`; const m_ = /term build-all: (\d+) build, (\d+) known broken, (\d+) newly broken, (\d+) newly fixed/.exec(o_); const br_ = Number(m_?.[3] ?? 0) + Number(m_?.[4] ?? 0); const sk_ = o_.split("\n").find((l_) => /^skip\s/.test(l_)); return { ok: r_.status === 0 && br_ === 0, pass: Number(m_?.[1] ?? 0), fail: br_ || (r_.status === 0 ? 0 : 1), note: br_ ? o_.split("\n").filter((l_) => /^(BROKE|FIXED)/.test(l_)).slice(0, 3).join(" | ") : sk_?.trim() ?? (o_.split("\n").find((l_) => /^(ok|known)\s/.test(l_)) ?? "").trim().slice(0, 160) } } if (s_.kind === "closure" || s_.kind === "emit-types") { if (!fs_.existsSync(LINE)) return { ok: false, pass: 0, fail: 1, note: "host/line.js is not built" }; const probe_ = fs_.mkdtempSync(path_.join(env_.TMPDIR ?? os_.tmpdir(), s_.kind === "closure" ? "term-probe-" : "term-emit-")); fs_.mkdirSync(path_.join(probe_, "link/@term"), { recursive: true }); fs_.mkdirSync(path_.join(probe_, "code"), { recursive: true }); fs_.symlinkSync(path_.join(ROOT, "deck/base"), path_.join(probe_, "link/@term/base")); fs_.symlinkSync(path_.join(ROOT, "deck/data"), path_.join(probe_, "link/@term/data")); fs_.writeFileSync(path_.join(probe_, "deck.term"), `deck @probe/${s_.kind}\n  code <0.0.0>\n`); fs_.writeFileSync(path_.join(probe_, "code/base.term"), "load @term/base/code/hive\n  find hive-wake\n\nload @term/data/code/base\n  find read\n\ntask probe\n  like number\n  send back, code 1\n"); if (s_.kind === "closure") { const r_ = await child_("node", [LINE, "build"], probe_, 900, env_).finally(() => removeTree_(probe_)); const o_ = `${r_.stdout}\n${r_.stderr}`; const c_ = /Compiled (\d+) files/.exec(o_); const f_ = /(\d+) failed/.exec(o_); return { ok: r_.status === 0 && !f_, pass: Number(c_?.[1] ?? 0), fail: Number(f_?.[1] ?? (r_.status === 0 ? 0 : 1)), note: f_ ? o_.split("\n").filter((l_) => /: /.test(l_) && /\.(?:term|tree)/.test(l_)).slice(0, 3).join(" | ") : "" } } const b_ = await child_("node", [LINE, "build"], probe_, 600, env_); if (b_.status !== 0 || /failed/.test(`${b_.stdout}${b_.stderr}`)) { removeTree_(probe_); return { ok: false, pass: 0, fail: 1, note: `probe build failed: ${`${b_.stdout}${b_.stderr}`.split("\n").filter((l_) => /: /.test(l_)).slice(0, 2).join(" | ")}` } } const r_ = await child_("npx", ["tsx", "task/term/check-emitted-types.ts", path_.join(probe_, "host")], ROOT, 600, env_).finally(() => removeTree_(probe_)); const o_ = `${r_.stdout}\n${r_.stderr}`; const errs_ = /(\d+) error\(s\) in total/.exec(o_); const mods_ = /(\d+) emitted modules/.exec(o_); return { ok: r_.status === 0, pass: Number(mods_?.[1] ?? 0), fail: Number(errs_?.[1] ?? (r_.status === 0 ? 0 : 1)), note: r_.status === 0 ? "" : o_.split("\n").filter((l_) => /error TS/.test(l_)).slice(0, 3).join(" | ").slice(0, 300) } } if (s_.kind === "self-contained") { if (!fs_.existsSync(path_.join(ROOT, "task/term/self-contained.ts"))) return { ok: true, pass: 0, fail: 0, note: "", skipped: "task/term/self-contained.ts is not landed" }; const r_ = await child_("node", ["--experimental-strip-types", "--no-warnings", "task/term/self-contained.ts"], ROOT, limit_, env_); const ls_ = `${r_.stdout}\n${r_.stderr}`.split("\n").filter((l_) => l_.trim() !== ""); return { ok: r_.status === 0, pass: r_.status === 0 ? 1 : 0, fail: r_.status === 0 ? 0 : 1, note: r_.status === 0 ? "" : ls_.slice(-3).join(" | ").slice(0, 200) } } if (s_.kind === "asset-declarations") { const m_ = await child_("node", [LINE, "build"], path_.join(ROOT, "deck", "application"), 1800, env_); if (m_.status !== 0) return { ok: false, pass: 0, fail: 1, note: `term build in deck/application failed: ${`${m_.stdout}\n${m_.stderr}`.split("\n").filter((l_) => l_.trim() !== "").slice(-2).join(" | ")}`.slice(0, 200) }; const r_ = await child_("node", ["--experimental-strip-types", "--no-warnings", "task/term/asset-declarations.ts"], ROOT, 300, env_); const o_ = `${r_.stdout}\n${r_.stderr}`.split("\n").filter((l_) => l_.trim() !== ""); return { ok: r_.status === 0, pass: r_.status === 0 ? 1 : 0, fail: r_.status === 0 ? 0 : 1, note: r_.status === 0 ? "" : o_.slice(-2).join(" | ").slice(0, 200) } } if (s_.kind === "cli-coverage") { const r_ = await child_("npx", ["tsx", path_.join(ROOT, "task/term/cli-coverage.ts")], ROOT, 300, env_); const o_ = `${r_.stdout}\n${r_.stderr}`; const m_ = /term cli-coverage: (\d+) verbs, (\d+) with a test, (\d+) without/.exec(o_); return { ok: r_.status === 0, pass: Number(m_?.[2] ?? 0), fail: r_.status === 0 ? 0 : 1, note: r_.status === 0 ? `${m_?.[3] ?? "?"} of ${m_?.[1] ?? "?"} verbs have no test` : o_.split("\n").filter((l_) => /^(LOST|GAINED)/.test(l_)).slice(0, 3).join(" | ") } } if (s_.kind === "one-parser") { const r_ = await child_("npx", ["tsx", path_.join(ROOT, "task/term/one-parser.ts")], ROOT, 300, env_); const o_ = `${r_.stdout}\n${r_.stderr}`; const m_ = /term one-parser: (\d+) files match, (\d+) allowed with a reason, (\d+) unexplained/.exec(o_); return { ok: r_.status === 0, pass: Number(m_?.[2] ?? 0), fail: r_.status === 0 ? 0 : 1, note: r_.status === 0 ? `${m_?.[2] ?? "?"} allowed with a reason, 0 unexplained` : o_.split("\n").filter((l_) => /^(NEW|GONE)/.test(l_)).slice(0, 3).join(" | ") } } if (s_.kind === "native-render") { const r_ = await child_("sh", [path_.join(ROOT, "task/term/native-render.sh")], ROOT, 900, env_); const o_ = `${r_.stdout}\n${r_.stderr}`; const p_ = o_.split("\n").filter((l_) => /^swiftc .*: 0 errors$|^kotlinc .*: compiles$/.test(l_)).length; const f_ = o_.split("\n").filter((l_) => /^swiftc .*: [1-9]\d* errors$|^kotlinc .*: FAILS/.test(l_)); return { ok: r_.status === 0 && f_.length === 0, pass: p_, fail: f_.length + (r_.status === 0 || f_.length > 0 ? 0 : 1), note: f_.slice(0, 3).join(" | ") } } const r_ = await child_("npx", ["tsx", s_.target], ROOT, limit_, env_); const o_ = `${r_.stdout}\n${r_.stderr}`; let counts_ = undefined; for (const line_ of o_.split("\n").reverse()) { const m_ = /(\d+) pass(?:ed)?(?:(?:, | · )(\d+) fail(?:ed)?)?/.exec(line_); if (m_) { counts_ = { pass: Number(m_[1]), fail: Number(m_[2] ?? 0) }; break } } const fails_ = o_.split("\n").filter((l_) => /^FAIL\b/.test(l_)).slice(0, 3).map((l_) => l_.slice(0, 160)); const tail_ = () => { const ls_ = o_.split("\n").filter((l_) => l_.trim() !== ""); const es_ = ls_.filter((l_) => /error|Error/.test(l_)); return (es_.length > 0 ? es_ : ls_).slice(-2).join(" | ").slice(0, 200) }; const note_ = r_.killed || (r_.signal && r_.status === null) ? `killed after ${limit_}s` : fails_.length ? fails_.join(" | ") : r_.status !== 0 ? tail_() : ""; const skLine_ = o_.split("\n").find((l_) => /^skip\s/.test(l_)); const skipped_ = r_.status === 0 && !r_.signal && !counts_?.pass && !counts_?.fail && skLine_ ? skLine_.replace(/^skip\s+/, "").trim().slice(0, 160) : undefined; return { ok: r_.status === 0 && (counts_?.fail ?? 0) === 0 && !r_.signal, pass: counts_?.pass ?? 0, fail: counts_?.fail ?? (r_.status === 0 ? 0 : 1), note: note_, skipped: skipped_ } }; const started_ = Date.now(); sweepStale_(); const tempBefore_ = madeEntries_(); const queue_ = [...$suites]; let pass_ = 0; let fail_ = 0; let skipped_ = 0; let cached_ = 0; let cachedSeconds_ = 0; const failed_ = []; const cacheable_ = (s_) => s_.cache && s_.needsEnv.length === 0; if (!$options.fresh) { for (const s_ of [...queue_]) { const entry_ = cacheable_(s_) ? $cache.lookup(s_) : undefined; if (!entry_ || entry_.pass === 0) continue; queue_.splice(queue_.indexOf(s_), 1); pass_++; cached_++; cachedSeconds_ += entry_.seconds; console.log(`ok    ${s_.name.padEnd(36)} ${`${entry_.pass} pass`.padEnd(22)} cached, ran ${entry_.at.slice(0, 16).replace("T", " ")} in ${entry_.seconds.toFixed(1)}s`) } } const runOne_ = async (s_) => { const missing_ = [...s_.needs.filter((t_) => !have_(t_)), ...s_.needsEnv.filter((n_) => !process.env[n_])]; if (missing_.length) { skipped_++; console.log(`skip  ${s_.name.padEnd(36)} needs ${missing_.join(", ")}`); return } const ownEnv_ = s_.envJson ? JSON.parse(s_.envJson) : {}; const track_ = cacheable_(s_) ? $cache.trackDir(s_.name) : undefined; const heldHere_ = s_.holds ? { TERM_HELD: [...(process.env.TERM_HELD ?? "").split(",").filter((n_) => n_ !== ""), s_.holds].join(",") } : {}; const scratch_ = makeScratch_(); scratches_.add(scratch_); const env_ = { ...ownEnv_, ...(track_ ? $cache.trackEnv(track_, ownEnv_) : {}), ...heldHere_, TMPDIR: scratch_, TMP: scratch_, TEMP: scratch_, TERM_SYSTEM_TEMP: SYSTEM_TEMP }; if (process.env.TERM_CENSUS_KEEP) { env_.TERM_SUITE = s_.name; env_.NODE_OPTIONS = `${env_.NODE_OPTIONS ?? process.env.NODE_OPTIONS ?? ""} --require ${path_.join(ROOT, "task/term/census-keep.cjs")}`.trim() } const t0_ = Date.now(); const ran_ = await dispatchSuite_(s_, env_); const left_ = leftIn_(scratch_); const leftNote_ = `left ${left_.length} in its temporary folder: ${left_.slice(0, 4).join(", ")}${left_.length > 4 ? ", ..." : ""}`; if (left_.length > 0 && !ran_.skipped) leftBehind_.push(`${s_.name} (${left_.length}: ${left_.slice(0, 3).join(", ")}${left_.length > 3 ? ", ..." : ""})`); const res_ = left_.length === 0 || ran_.skipped || !$options.tempStrict ? ran_ : { ...ran_, ok: false, fail: ran_.fail + 1, note: `${ran_.note ? `${ran_.note} | ` : ""}${leftNote_}` }; scratches_.delete(scratch_); if ($options.keepTemp) console.log(`kept  ${s_.name.padEnd(36)} ${scratch_}`); else removeTree_(scratch_); const elapsed_ = (Date.now() - t0_) / 1000; const sec_ = elapsed_.toFixed(1); const cnt_ = res_.fail ? `${res_.pass} pass, ${res_.fail} fail` : `${res_.pass} pass`; $cache.noteSeconds(s_.name, elapsed_); if (res_.skipped) { skipped_++; $cache.forget(s_.name); console.log(`skip  ${s_.name.padEnd(36)} ${res_.skipped}`) } else if (res_.ok) { pass_++; const stored_ = track_ ? $cache.store(s_, track_, { pass: res_.pass, note: res_.note, seconds: elapsed_ }) : undefined; console.log(`ok    ${s_.name.padEnd(36)} ${cnt_.padEnd(22)} ${sec_}s${stored_ && !stored_.ok ? `  (not cached: ${stored_.reason})` : ""}`) } else { fail_++; failed_.push(s_.name); $cache.forget(s_.name); console.log(`FAIL  ${s_.name.padEnd(36)} ${cnt_.padEnd(22)} ${sec_}s  ${res_.note}`) } if (track_) { try { fs_.rmSync(track_, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) } catch {} } }; const held_ = new Set(); let letGo_ = () => {}; let released_ = new Promise((settle_) => { letGo_ = settle_ }); const worker_ = async () => { for (;;) { if (queue_.length === 0) return; const at_ = queue_.findIndex((s_) => !s_.holds || !held_.has(s_.holds)); if (at_ === -1) { await released_; continue } const [s_] = queue_.splice(at_, 1); if (s_.holds) held_.add(s_.holds); let rel_ = () => {}; try { if (s_.holds) rel_ = await holdDevice_(s_.holds, s_.name); await runOne_(s_) } finally { rel_(); if (s_.holds) { held_.delete(s_.holds); const settle_ = letGo_; released_ = new Promise((next_) => { letGo_ = next_ }); settle_() } } } }; await Promise.all(Array.from({ length: Math.min($options.jobs, queue_.length) }, worker_)); $cache.saveSeconds(); const leftOutSec_ = $left-out.reduce((sum_, s_) => sum_ + ($cache.lastSeconds(s_.name) ?? s_.slow ?? 0), 0); const leaked_ = [...madeSince_(tempBefore_), ...($options.keepTemp ? [] : removeOwn_())]; process.removeListener("exit", killGroups_); process.removeListener("SIGINT", onSig_); process.removeListener("SIGTERM", onSig_); return { pass: pass_, fail: fail_, skipped: skipped_, cached: cached_, cachedSeconds: cachedSeconds_, elapsedSeconds: (Date.now() - started_) / 1000, failed: failed_, leftOut: $left-out.map((s_) => s_.name), leftOutSeconds: leftOutSec_, leftBehind: leftBehind_, leaked: leaked_, systemTemp: SYSTEM_TEMP } })()
+      (async () => {
+        const childProcess = process.getBuiltinModule("node:child_process")
+        const fs = process.getBuiltinModule("node:fs")
+        const os = process.getBuiltinModule("node:os")
+        const path = process.getBuiltinModule("node:path")
+        const poolOptions = {options}
+        const poolSuites = {suites}
+        const poolLeftOut = {left-out}
+        const poolCache = {cache}
+
+        const ROOT = poolOptions.root
+        const LINE = poolOptions.line
+        const SYSTEM_TEMP = process.env.TERM_SYSTEM_TEMP ?? os.tmpdir()
+        const DRAIN_SECONDS = 5
+        const urlBuiltin = process.getBuiltinModule("node:url")
+
+        const effectiveFresh = Boolean(poolOptions.fresh || poolOptions.cold)
+        const effectiveFull = Boolean(poolOptions.full || process.env.CAD_FULL === "1")
+        const effectiveJobs = Math.max(1, Number(poolOptions.jobs) || 1)
+        const batchTreeEnabled = !poolOptions.noBatch && process.env.TERM_TEST_BATCH !== "0"
+        const batchScriptsEnabled = Boolean(poolOptions.batchScripts || process.env.TERM_BATCH_SCRIPTS === "1")
+
+        // Detect whether the target CLI binary supports --report-file and --manifest
+        let cliSupportsReportFile = process.env.TERM_TEST_REPORT_FILE === "1"
+        let cliSupportsManifest = process.env.TERM_TEST_BATCH === "1"
+        if (process.env.TERM_TEST_REPORT_FILE !== "0" || process.env.TERM_TEST_BATCH !== "0") {
+          try {
+            const lineSource = fs.readFileSync(LINE, "utf8")
+            if (process.env.TERM_TEST_REPORT_FILE !== "0" && lineSource.includes("report-file")) {
+              cliSupportsReportFile = true
+            }
+            if (
+              process.env.TERM_TEST_BATCH !== "0" &&
+              (lineSource.includes("load-test-manifest") || lineSource.includes("--manifest"))
+            ) {
+              cliSupportsManifest = true
+            }
+          } catch {}
+        }
+
+        // Resolve direct tsx ESM loader once to eliminate 300-500ms npx resolution overhead per script suite
+        const tsxLoaderPath = path.join(ROOT, "node_modules", "tsx", "dist", "loader.mjs")
+        const tsxLoaderUrl = fs.existsSync(tsxLoaderPath) ? urlBuiltin.pathToFileURL(tsxLoaderPath).href : ""
+
+        const runTsxScript = (scriptPath, extraArgs, cwd, timeoutSeconds, extraEnvironment) => {
+          if (tsxLoaderUrl) {
+            return runChild(
+              process.execPath,
+              ["--import", tsxLoaderUrl, scriptPath, ...extraArgs],
+              cwd,
+              timeoutSeconds,
+              extraEnvironment,
+            )
+          }
+          return runChild("npx", ["tsx", scriptPath, ...extraArgs], cwd, timeoutSeconds, extraEnvironment)
+        }
+
+        if (effectiveFresh) {
+          process.env.TERM_MEMO = "off"
+          process.env.TERM_NO_TEST_CACHE = "1"
+        }
+        process.env.TERM_WINDOW_AWAY ??= "1"
+        if (effectiveFull) {
+          process.env.CAD_FULL = "1"
+        }
+
+        const removeTree = (directory) => {
+          try {
+            fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+          } catch {}
+        }
+
+        let coldCacheHome = undefined
+        if (poolOptions.cold) {
+          coldCacheHome = fs.mkdtempSync(path.join(SYSTEM_TEMP, `term-cold-${process.pid}-`))
+          process.env.TERM_CACHE_HOME = coldCacheHome
+        }
+
+        const plain = (text) => text.replace(/\x1b\[[0-9;]*m/g, "")
+        const haveTool = (tool) => {
+          try {
+            childProcess.execFileSync("which", [tool], { stdio: "ignore" })
+            return true
+          } catch {
+            return false
+          }
+        }
+        const alive = (pid) => {
+          try {
+            process.kill(pid, 0)
+            return true
+          } catch (error) {
+            return error?.code === "EPERM"
+          }
+        }
+
+        const PRESENT = [`tsx-${os.userInfo().uid}`, "node-compile-cache"]
+        const MADE = [
+          "term-native",
+          "seed-rust-runtime",
+          "term-host-native-target",
+          "term-feed-native-target",
+          "term-raise-bench",
+        ]
+        const SHARED = [...PRESENT, ...MADE]
+        const RUN_NAME = /^t[pt](\d+)-[A-Za-z0-9]{6}$/
+        const MADE_NAME = /^[a-z][a-z0-9-]*[A-Za-z0-9]{6}$/
+
+        const sweepStale = () => {
+          try {
+            for (const name of fs.readdirSync(SYSTEM_TEMP)) {
+              const match = RUN_NAME.exec(name)
+              if (match && Number(match[1]) !== process.pid && !alive(Number(match[1]))) {
+                removeTree(path.join(SYSTEM_TEMP, name))
+              }
+            }
+          } catch {}
+        }
+
+        const removeOwn = () => {
+          const own = () =>
+            fs.readdirSync(SYSTEM_TEMP).filter((name) => RUN_NAME.exec(name)?.[1] === String(process.pid))
+          for (const name of own()) {
+            removeTree(path.join(SYSTEM_TEMP, name))
+          }
+          return own()
+        }
+
+        const makeScratch = () => {
+          const directory = fs.mkdtempSync(path.join(SYSTEM_TEMP, `tt${process.pid}-`))
+          for (const sharedName of SHARED) {
+            const realPath = path.join(SYSTEM_TEMP, sharedName)
+            if (MADE.includes(sharedName)) {
+              fs.mkdirSync(realPath, { recursive: true })
+            }
+            if (fs.existsSync(realPath)) {
+              try {
+                fs.symlinkSync(realPath, path.join(directory, sharedName))
+              } catch {}
+            }
+          }
+          return directory
+        }
+
+        const leftIn = (directory) => {
+          try {
+            return fs.readdirSync(directory).filter((name) => !SHARED.includes(name))
+          } catch {
+            return []
+          }
+        }
+
+        const madeEntries = () =>
+          new Set(
+            fs
+              .readdirSync(SYSTEM_TEMP)
+              .filter((name) => MADE_NAME.test(name) && !RUN_NAME.test(name) && !SHARED.includes(name)),
+          )
+
+        const madeSince = (before) => [...madeEntries()].filter((name) => !before.has(name)).sort()
+
+        const holdHome = () => process.env.TERM_HOLD_HOME ?? path.join(os.homedir(), ".base", "hold")
+        const readOwner = (directory) => {
+          try {
+            const owner = JSON.parse(fs.readFileSync(path.join(directory, "owner.json"), "utf8"))
+            if (
+              typeof owner.pid === "number" &&
+              typeof owner.who === "string" &&
+              typeof owner.since === "string"
+            ) {
+              return owner
+            }
+          } catch {}
+          return undefined
+        }
+
+        const holdDevice = async (device, who) => {
+          if (
+            (process.env.TERM_HELD ?? "")
+              .split(",")
+              .map((entry) => entry.trim())
+              .includes(device)
+          ) {
+            return () => {}
+          }
+          const base = holdHome()
+          const directory = path.join(base, device)
+          let told = false
+          fs.mkdirSync(base, { recursive: true })
+          for (;;) {
+            try {
+              fs.mkdirSync(directory)
+              break
+            } catch (error) {
+              if (error?.code !== "EEXIST") {
+                throw error
+              }
+              const owner = readOwner(directory)
+              let stale = false
+              if (owner) {
+                stale = !alive(owner.pid)
+              } else {
+                try {
+                  stale = Date.now() - fs.statSync(directory).mtimeMs > 10_000
+                } catch {}
+              }
+              if (stale) {
+                const moved = `${directory}.stale-${owner?.pid ?? 0}-${Date.now()}`
+                try {
+                  fs.renameSync(directory, moved)
+                  const nowOwner = readOwner(moved)
+                  if (nowOwner && nowOwner.pid !== owner?.pid && alive(nowOwner.pid)) {
+                    try {
+                      fs.renameSync(moved, directory)
+                    } catch {}
+                  } else {
+                    fs.rmSync(moved, { recursive: true, force: true })
+                  }
+                } catch {}
+                continue
+              }
+              if (!told) {
+                try {
+                  fs.writeSync(
+                    2,
+                    `hold  ${device} is held by ${owner ? `${owner.who} (pid ${owner.pid}, since ${owner.since})` : "another process"}, waiting\n`,
+                  )
+                } catch {}
+                told = true
+              }
+              await new Promise((resolve) => setTimeout(resolve, 1000))
+            }
+          }
+          const temporaryOwner = path.join(directory, `owner.json.${process.pid}`)
+          fs.writeFileSync(
+            temporaryOwner,
+            `${JSON.stringify({ pid: process.pid, who, since: new Date().toISOString() })}\n`,
+          )
+          fs.renameSync(temporaryOwner, path.join(directory, "owner.json"))
+          let released = false
+          const release = () => {
+            if (released) {
+              return
+            }
+            released = true
+            if (readOwner(directory)?.pid === process.pid) {
+              fs.rmSync(directory, { recursive: true, force: true })
+            }
+          }
+          process.on("exit", release)
+          return () => {
+            process.removeListener("exit", release)
+            release()
+          }
+        }
+
+        const groups = new Set()
+        const scratches = new Set()
+        const leftBehind = []
+
+        const killGroups = () => {
+          for (const groupId of groups) {
+            try {
+              process.kill(-groupId, "SIGKILL")
+            } catch {}
+          }
+          if (!poolOptions.keepTemp) {
+            for (const directory of scratches) {
+              removeTree(directory)
+            }
+          }
+          if (coldCacheHome) {
+            removeTree(coldCacheHome)
+          }
+        }
+
+        const onSignal = () => {
+          killGroups()
+          process.exit(130)
+        }
+        process.on("exit", killGroups)
+        process.on("SIGINT", onSignal)
+        process.on("SIGTERM", onSignal)
+
+        const runChild = (command, argv, cwd, timeoutSeconds, extraEnvironment = {}) =>
+          new Promise((resolve) => {
+            const { TERM_NATIVE_ITERM: _ignore, ...inherited } = process.env
+            const child = childProcess.spawn(command, argv, {
+              cwd,
+              env: { ...inherited, INIT_CWD: cwd, ...extraEnvironment },
+              detached: true,
+            })
+            if (child.pid !== undefined) {
+              groups.add(child.pid)
+            }
+            let stdout = ""
+            let stderr = ""
+            let killed = false
+            let finished = false
+            let drainTimer = undefined
+            const finish = (outcome) => {
+              if (finished) {
+                return
+              }
+              finished = true
+              if (child.pid !== undefined) {
+                groups.delete(child.pid)
+              }
+              clearTimeout(timeoutTimer)
+              clearTimeout(drainTimer)
+              child.stdout.destroy()
+              child.stderr.destroy()
+              resolve(outcome)
+            }
+            const timeoutTimer = setTimeout(() => {
+              killed = true
+              try {
+                process.kill(-child.pid, "SIGKILL")
+              } catch {
+                child.kill("SIGKILL")
+              }
+            }, timeoutSeconds * 1000)
+            child.stdout.on("data", (chunk) => {
+              stdout += String(chunk)
+            })
+            child.stderr.on("data", (chunk) => {
+              stderr += String(chunk)
+            })
+            child.on("error", (error) =>
+              finish({ stdout, stderr: `${stderr}\n${String(error)}`, status: null, signal: null, killed: false }),
+            )
+            child.on("exit", (status, signal) => {
+              drainTimer = setTimeout(() => finish({ stdout, stderr, status, signal, killed }), DRAIN_SECONDS * 1000)
+            })
+            child.on("close", (status, signal) => finish({ stdout, stderr, status, signal, killed }))
+          })
+
+        const parseTermResult = (status, output) => {
+          const clean = plain(output)
+          const lines = clean.split("\n")
+          let counts = undefined
+          for (let index = lines.length - 1; index >= 0; index--) {
+            if (!/(?:Tests passed|Test run failed|Every test was skipped)\b/.test(lines[index])) {
+              continue
+            }
+            const block = [lines[index]]
+            for (let next = index + 1; next < lines.length && /^\s+\S/.test(lines[next]); next++) {
+              block.push(lines[next])
+            }
+            const joined = block.join(" ")
+            const totalMatch = /(\d+) tests? · (\d+) passed/.exec(joined)
+            if (!totalMatch) {
+              continue
+            }
+            const countOf = (pattern) => Number(pattern.exec(joined)?.[1] ?? 0)
+            counts = {
+              tests: Number(totalMatch[1]),
+              passed: Number(totalMatch[2]),
+              failed: countOf(/(\d+) failed/),
+              skipped: countOf(/(\d+) skipped/),
+              broken: countOf(/(\d+) files? did not build/),
+            }
+            break
+          }
+          const crosses = lines
+            .filter((line) => /✗/.test(line))
+            .slice(0, 3)
+            .join(" | ")
+          if (!counts) {
+            const tail = lines
+              .filter((line) => line.trim() !== "")
+              .slice(-2)
+              .join(" | ")
+              .slice(0, 200)
+            return {
+              ok: false,
+              pass: 0,
+              fail: 1,
+              note: `no closing count line from term test (exit ${status}): ${crosses || tail}`,
+              coverage: { discovered: 0, executed: 0, passed: 0, failed: 1, skipped: 0, broken: 1 },
+            }
+          }
+          const failureCount = counts.failed + counts.broken
+          const executedCount = Math.max(0, counts.tests - counts.skipped)
+          const coverage = {
+            discovered: counts.tests,
+            executed: executedCount,
+            passed: counts.passed,
+            failed: counts.failed,
+            skipped: counts.skipped,
+            broken: counts.broken,
+          }
+          if (counts.tests === 0) {
+            return {
+              ok: false,
+              pass: 0,
+              fail: Math.max(failureCount, 1),
+              note: `term test ran no test (exit ${status})${crosses ? `: ${crosses}` : ""}`,
+              coverage,
+            }
+          }
+          const ok = status === 0 && failureCount === 0
+          return {
+            ok,
+            pass: counts.passed,
+            fail: ok ? 0 : Math.max(failureCount, 1),
+            note: ok ? "" : crosses || `term test exited ${status}`,
+            coverage,
+          }
+        }
+
+        // Parse structured JSONL TestEvent protocol written by `term test --report-file`.
+        // Fails closed on corrupt JSON or missing run_end so truncated crashes never pass.
+        const parseReportJsonl = (reportPath, exitStatus) => {
+          let raw = ""
+          try {
+            raw = fs.readFileSync(reportPath, "utf8")
+          } catch {
+            return {
+              ok: false,
+              pass: 0,
+              fail: 1,
+              note: `unreadable test report file ${reportPath} (exit ${exitStatus})`,
+              byFile: new Map(),
+              coverage: { discovered: 0, executed: 0, passed: 0, failed: 1, skipped: 0, broken: 1 },
+            }
+          }
+
+          const byFile = new Map()
+          const failuresByFile = new Map()
+          const allFailures = []
+          let runEnd = undefined
+          const lines = raw.split("\n")
+          for (let index = 0; index < lines.length; index++) {
+            const line = lines[index].trim()
+            if (!line) {
+              continue
+            }
+            let event
+            try {
+              event = JSON.parse(line)
+            } catch {
+              return {
+                ok: false,
+                pass: 0,
+                fail: 1,
+                note: `corrupt JSONL at line ${index + 1} of test report (exit ${exitStatus})`,
+                byFile,
+                coverage: { discovered: 0, executed: 0, passed: 0, failed: 1, skipped: 0, broken: 1 },
+              }
+            }
+            const kind = String(event?.kind ?? "").replace(/-/g, "_")
+            if (kind === "case_fail") {
+              const fileKey = String(event.file ?? "")
+              const label = String(event.label ?? event.name ?? "")
+              const message = String(event.message ?? "")
+              const summary = message ? `${label}: ${message}` : label
+              if (summary) {
+                allFailures.push(summary)
+                const list = failuresByFile.get(fileKey) ?? []
+                list.push(summary)
+                failuresByFile.set(fileKey, list)
+              }
+            } else if (kind === "suite_end" || kind === "file_end") {
+              const fileKey = String(event.file ?? event.name ?? "")
+              const passedCount = Number(event.passed ?? 0)
+              const failedCount = Number(event.failed ?? 0)
+              const skippedCount = Number(event.skipped ?? 0)
+              const brokenCount = Number(event.broken ?? 0)
+              const discoveredCount = Number(event.discovered ?? passedCount + failedCount + skippedCount)
+              const executedCount = Number(event.executed ?? passedCount + failedCount)
+              const durationMs = Number(event.duration_ms ?? event.durationMs ?? 0)
+              const statusText = String(event.status ?? "")
+              const suiteOk =
+                failedCount === 0 &&
+                brokenCount === 0 &&
+                statusText !== "fail" &&
+                statusText !== "broken" &&
+                (executedCount > 0 || statusText === "skip")
+              const failMessages = failuresByFile.get(fileKey) ?? []
+              const noteText =
+                String(event.message ?? "") ||
+                failMessages.slice(0, 3).join(" | ") ||
+                (suiteOk ? "" : `suite ${statusText || "failed"}`)
+              const record = {
+                ok: suiteOk,
+                pass: passedCount,
+                fail: suiteOk ? 0 : Math.max(failedCount + brokenCount, 1),
+                note: noteText,
+                durationMs,
+                cached: Boolean(event.cached),
+                skipped: statusText === "skip" && passedCount === 0 && failedCount === 0 && brokenCount === 0
+                  ? noteText || "skipped"
+                  : undefined,
+                coverage: {
+                  discovered: discoveredCount,
+                  executed: executedCount,
+                  passed: passedCount,
+                  failed: failedCount,
+                  skipped: skippedCount,
+                  broken: brokenCount,
+                },
+              }
+              byFile.set(fileKey, record)
+              byFile.set(path.resolve(ROOT, fileKey), record)
+            } else if (kind === "run_end") {
+              runEnd = event
+            }
+          }
+
+          if (!runEnd) {
+            return {
+              ok: false,
+              pass: 0,
+              fail: 1,
+              note: `incomplete test report (missing run_end, exit ${exitStatus})`,
+              byFile,
+              coverage: { discovered: 0, executed: 0, passed: 0, failed: 1, skipped: 0, broken: 1 },
+            }
+          }
+
+          const passedTotal = Number(runEnd.passed ?? 0)
+          const failedTotal = Number(runEnd.failed ?? 0)
+          const skippedTotal = Number(runEnd.skipped ?? 0)
+          const brokenTotal = Number(runEnd.broken ?? 0)
+          const discoveredTotal = Number(runEnd.discovered ?? passedTotal + failedTotal + skippedTotal)
+          const executedTotal = Number(runEnd.executed ?? passedTotal + failedTotal)
+          const reportExitCode = Number(runEnd.exit_code ?? runEnd.exitCode ?? (exitStatus ?? 1))
+          const failureTotal = failedTotal + brokenTotal
+          const coverage = {
+            discovered: discoveredTotal,
+            executed: executedTotal,
+            passed: passedTotal,
+            failed: failedTotal,
+            skipped: skippedTotal,
+            broken: brokenTotal,
+          }
+          if (discoveredTotal === 0 && failureTotal === 0) {
+            return {
+              ok: false,
+              pass: 0,
+              fail: 1,
+              note: `term test ran no test (exit ${exitStatus})`,
+              byFile,
+              coverage,
+            }
+          }
+          const ok = exitStatus === 0 && reportExitCode === 0 && failureTotal === 0
+          return {
+            ok,
+            pass: passedTotal,
+            fail: ok ? 0 : Math.max(failureTotal, 1),
+            note: ok
+              ? ""
+              : String(runEnd.message ?? "") || allFailures.slice(0, 3).join(" | ") || `term test exited ${exitStatus}`,
+            byFile,
+            coverage,
+          }
+        }
+
+        // Classify every suite into 5 explicit isolation tiers + resource weights
+        const NATIVE_TOOL_SET = new Set([
+          "rustc",
+          "cargo",
+          "swiftc",
+          "swift",
+          "kotlinc",
+          "java",
+          "xcrun",
+          "xcodebuild",
+          "hvm",
+          "clang",
+          "cc",
+        ])
+        const PURE_TREE_PREFIXES = [
+          "test/check/",
+          "test/parse/",
+          "test/mill/",
+          "test/ir/",
+          "test/type/",
+          "test/proof/",
+          "test/base/",
+          "test/math/",
+          "test/text/",
+        ]
+        const PROCESS_SENSITIVE_PREFIXES = [
+          "test/call/",
+          "test/cli/",
+          "test/serve/",
+          "test/native/",
+          "test/harness/",
+        ]
+
+        const isPureTreeSource = (relativeTarget) => {
+          const full = path.join(ROOT, relativeTarget)
+          try {
+            const text = fs.readFileSync(full, "utf8")
+            if (text.includes("# no-test-cache")) {
+              return false
+            }
+            if (/^(?:dock|bind)(?:[ \t,]|$)/m.test(text)) {
+              return false
+            }
+            if (
+              text.includes("load @term/cli") ||
+              text.includes("load @term/language-server") ||
+              text.includes("load @term/test/self") ||
+              /load @term\/base\/(?:file|process|environment|network|clock|time|random|terminal|machine|console|task|channel)\b/.test(text)
+            ) {
+              return false
+            }
+            return true
+          } catch {
+            return false
+          }
+        }
+
+        const classifySuiteIsolation = (suite) => {
+          if (
+            suite.kind === "self-contained" ||
+            suite.kind === "asset-declarations" ||
+            suite.name === "release-user" ||
+            suite.name.includes("fixpoint") ||
+            !suite.cache
+          ) {
+            return {
+              tier: 5,
+              label: "exclusive-cold",
+              cpuSlots: Math.min(2, effectiveJobs),
+              memoryMB: 1024,
+              nativeSlot: 0,
+              batchableTree: false,
+              batchableScript: false,
+            }
+          }
+          const needsNativeTool = suite.needs.some((tool) => NATIVE_TOOL_SET.has(tool))
+          if (
+            suite.holds !== "" ||
+            needsNativeTool ||
+            suite.kind === "native-render" ||
+            suite.name.includes("build-memory") ||
+            suite.slow >= 300
+          ) {
+            return {
+              tier: 4,
+              label: "heavy-native",
+              cpuSlots: Math.min(2, effectiveJobs),
+              memoryMB: 1536,
+              nativeSlot: needsNativeTool || suite.kind === "native-render" ? 1 : 0,
+              batchableTree: false,
+              batchableScript: false,
+            }
+          }
+          const hasCustomEnv = Boolean(suite.envJson && suite.envJson !== "")
+          const hasNeedsEnv = suite.needsEnv.length > 0
+          const isProcessSensitive = PROCESS_SENSITIVE_PREFIXES.some((prefix) => suite.target.startsWith(prefix))
+          if (
+            hasCustomEnv ||
+            hasNeedsEnv ||
+            suite.needs.length > 0 ||
+            suite.kind === "deck" ||
+            suite.kind === "closure" ||
+            suite.kind === "emit-types" ||
+            suite.kind === "build-all" ||
+            suite.kind === "cli-coverage" ||
+            suite.kind === "one-parser" ||
+            isProcessSensitive
+          ) {
+            return {
+              tier: 3,
+              label: "fresh-process",
+              cpuSlots: 1,
+              memoryMB: 512,
+              nativeSlot: 0,
+              batchableTree: false,
+              batchableScript: false,
+            }
+          }
+          if (suite.kind === "tree") {
+            const underPureDirectory = PURE_TREE_PREFIXES.some((prefix) => suite.target.startsWith(prefix))
+            if (underPureDirectory && isPureTreeSource(suite.target)) {
+              return {
+                tier: 1,
+                label: "in-process-pure",
+                cpuSlots: 1,
+                memoryMB: 256,
+                nativeSlot: 0,
+                batchableTree: true,
+                batchableScript: false,
+              }
+            }
+            return {
+              tier: 2,
+              label: "shared-worker",
+              cpuSlots: 1,
+              memoryMB: 384,
+              nativeSlot: 0,
+              batchableTree: true,
+              batchableScript: false,
+            }
+          }
+          return {
+            tier: 2,
+            label: "shared-worker",
+            cpuSlots: 1,
+            memoryMB: 384,
+            nativeSlot: 0,
+            batchableTree: false,
+            batchableScript: suite.kind === "script" && suite.target.endsWith(".ts"),
+          }
+        }
+
+        const dispatchSuite = async (suite, environment, scratchDirectory) => {
+          const limit = suite.timeout || 600
+          const noCacheFlags = effectiveFresh ? ["--no-cache"] : []
+
+          if (suite.kind === "tree") {
+            const reportPath =
+              cliSupportsReportFile && scratchDirectory
+                ? path.join(scratchDirectory, `report-${process.pid}.jsonl`)
+                : ""
+            const reportFlags = reportPath ? ["--report-file", reportPath] : []
+            const run = await runChild(
+              process.execPath,
+              [
+                LINE,
+                "test",
+                suite.target,
+                "--environment",
+                "node",
+                "--color",
+                "never",
+                "--no-progress",
+                "--timeout",
+                String(limit),
+                ...noCacheFlags,
+                ...reportFlags,
+              ],
+              ROOT,
+              limit,
+              environment,
+            )
+            if (reportPath && fs.existsSync(reportPath)) {
+              const parsed = parseReportJsonl(reportPath, run.status)
+              try {
+                fs.rmSync(reportPath, { force: true })
+              } catch {}
+              return parsed
+            }
+            if (process.env.TERM_REQUIRE_REPORT === "1") {
+              return {
+                ok: false,
+                pass: 0,
+                fail: 1,
+                note: `missing structured JSONL report file (exit ${run.status})`,
+                coverage: { discovered: 0, executed: 0, passed: 0, failed: 1, skipped: 0, broken: 1 },
+              }
+            }
+            return parseTermResult(run.status, `${run.stdout}\n${run.stderr}`)
+          }
+
+          if (suite.kind === "deck") {
+            const reportPath =
+              cliSupportsReportFile && scratchDirectory
+                ? path.join(scratchDirectory, `report-deck-${process.pid}.jsonl`)
+                : ""
+            const reportFlags = reportPath ? ["--report-file", reportPath] : []
+            const run = await runChild(
+              process.execPath,
+              [LINE, "test", ...noCacheFlags, ...reportFlags],
+              suite.target,
+              limit,
+              environment,
+            )
+            if (reportPath && fs.existsSync(reportPath)) {
+              const parsed = parseReportJsonl(reportPath, run.status)
+              try {
+                fs.rmSync(reportPath, { force: true })
+              } catch {}
+              return parsed
+            }
+            if (process.env.TERM_REQUIRE_REPORT === "1") {
+              return {
+                ok: false,
+                pass: 0,
+                fail: 1,
+                note: `missing structured JSONL report file (exit ${run.status})`,
+                coverage: { discovered: 0, executed: 0, passed: 0, failed: 1, skipped: 0, broken: 1 },
+              }
+            }
+            return parseTermResult(run.status, `${run.stdout}\n${run.stderr}`)
+          }
+
+          if (suite.kind === "build-all") {
+            const run = await runTsxScript(
+              path.join(ROOT, "task/term/build-all.ts"),
+              ["--only", suite.target],
+              ROOT,
+              limit,
+              environment,
+            )
+            const output = `${run.stdout}\n${run.stderr}`
+            const match = /term build-all: (\d+) build, (\d+) known broken, (\d+) newly broken, (\d+) newly fixed/.exec(output)
+            const broken = Number(match?.[3] ?? 0) + Number(match?.[4] ?? 0)
+            const skipLine = output.split("\n").find((line) => /^skip\s/.test(line))
+            const passed = Number(match?.[1] ?? 0)
+            const failed = broken || (run.status === 0 ? 0 : 1)
+            return {
+              ok: run.status === 0 && broken === 0,
+              pass: passed,
+              fail: failed,
+              note: broken
+                ? output
+                    .split("\n")
+                    .filter((line) => /^(BROKE|FIXED)/.test(line))
+                    .slice(0, 3)
+                    .join(" | ")
+                : skipLine?.trim() ??
+                  (output.split("\n").find((line) => /^(ok|known)\s/.test(line)) ?? "").trim().slice(0, 160),
+              coverage: {
+                discovered: passed + failed,
+                executed: passed + failed,
+                passed,
+                failed,
+                skipped: skipLine ? 1 : 0,
+                broken: 0,
+              },
+            }
+          }
+
+          if (suite.kind === "closure" || suite.kind === "emit-types") {
+            if (!fs.existsSync(LINE)) {
+              return { ok: false, pass: 0, fail: 1, note: "host/line.js is not built" }
+            }
+            const probeDirectory = fs.mkdtempSync(
+              path.join(environment.TMPDIR ?? os.tmpdir(), suite.kind === "closure" ? "term-probe-" : "term-emit-"),
+            )
+            fs.mkdirSync(path.join(probeDirectory, "link/@term"), { recursive: true })
+            fs.mkdirSync(path.join(probeDirectory, "code"), { recursive: true })
+            fs.symlinkSync(path.join(ROOT, "deck/base"), path.join(probeDirectory, "link/@term/base"))
+            fs.symlinkSync(path.join(ROOT, "deck/data"), path.join(probeDirectory, "link/@term/data"))
+            fs.writeFileSync(path.join(probeDirectory, "deck.term"), `deck @probe/${suite.kind}\n  code <0.0.0>\n`)
+            fs.writeFileSync(
+              path.join(probeDirectory, "code/base.term"),
+              "load @term/base/code/hive\n  find hive-wake\n\nload @term/data/code/base\n  find read\n\ntask probe\n  like number\n  send back, code 1\n",
+            )
+            if (suite.kind === "closure") {
+              const run = await runChild("node", [LINE, "build"], probeDirectory, 900, environment).finally(() =>
+                removeTree(probeDirectory),
+              )
+              const output = `${run.stdout}\n${run.stderr}`
+              const compiled = /Compiled (\d+) files/.exec(output)
+              const failedMatch = /(\d+) failed/.exec(output)
+              return {
+                ok: run.status === 0 && !failedMatch,
+                pass: Number(compiled?.[1] ?? 0),
+                fail: Number(failedMatch?.[1] ?? (run.status === 0 ? 0 : 1)),
+                note: failedMatch
+                  ? output
+                      .split("\n")
+                      .filter((line) => /: /.test(line) && /\.(?:term|tree)/.test(line))
+                      .slice(0, 3)
+                      .join(" | ")
+                  : "",
+              }
+            }
+            const buildRun = await runChild("node", [LINE, "build"], probeDirectory, 600, environment)
+            if (buildRun.status !== 0 || /failed/.test(`${buildRun.stdout}${buildRun.stderr}`)) {
+              removeTree(probeDirectory)
+              return {
+                ok: false,
+                pass: 0,
+                fail: 1,
+                note: `probe build failed: ${`${buildRun.stdout}${buildRun.stderr}`
+                  .split("\n")
+                  .filter((line) => /: /.test(line))
+                  .slice(0, 2)
+                  .join(" | ")}`,
+              }
+            }
+            const checkRun = await runTsxScript(
+              path.join(ROOT, "task/term/check-emitted-types.ts"),
+              [path.join(probeDirectory, "host")],
+              ROOT,
+              600,
+              environment,
+            ).finally(() => removeTree(probeDirectory))
+            const output = `${checkRun.stdout}\n${checkRun.stderr}`
+            const errors = /(\d+) error\(s\) in total/.exec(output)
+            const modules = /(\d+) emitted modules/.exec(output)
+            return {
+              ok: checkRun.status === 0,
+              pass: Number(modules?.[1] ?? 0),
+              fail: Number(errors?.[1] ?? (checkRun.status === 0 ? 0 : 1)),
+              note:
+                checkRun.status === 0
+                  ? ""
+                  : output
+                      .split("\n")
+                      .filter((line) => /error TS/.test(line))
+                      .slice(0, 3)
+                      .join(" | ")
+                      .slice(0, 300),
+            }
+          }
+
+          if (suite.kind === "self-contained") {
+            if (!fs.existsSync(path.join(ROOT, "task/term/self-contained.ts"))) {
+              return { ok: true, pass: 0, fail: 0, note: "", skipped: "task/term/self-contained.ts is not landed" }
+            }
+            const run = await runChild(
+              "node",
+              ["--experimental-strip-types", "--no-warnings", "task/term/self-contained.ts"],
+              ROOT,
+              limit,
+              environment,
+            )
+            const lines = `${run.stdout}\n${run.stderr}`.split("\n").filter((line) => line.trim() !== "")
+            return {
+              ok: run.status === 0,
+              pass: run.status === 0 ? 1 : 0,
+              fail: run.status === 0 ? 0 : 1,
+              note: run.status === 0 ? "" : lines.slice(-3).join(" | ").slice(0, 200),
+            }
+          }
+
+          if (suite.kind === "asset-declarations") {
+            const buildRun = await runChild(
+              "node",
+              [LINE, "build"],
+              path.join(ROOT, "deck", "application"),
+              1800,
+              environment,
+            )
+            if (buildRun.status !== 0) {
+              return {
+                ok: false,
+                pass: 0,
+                fail: 1,
+                note: `term build in deck/application failed: ${`${buildRun.stdout}\n${buildRun.stderr}`
+                  .split("\n")
+                  .filter((line) => line.trim() !== "")
+                  .slice(-2)
+                  .join(" | ")}`.slice(0, 200),
+              }
+            }
+            const run = await runChild(
+              "node",
+              ["--experimental-strip-types", "--no-warnings", "task/term/asset-declarations.ts"],
+              ROOT,
+              300,
+              environment,
+            )
+            const lines = `${run.stdout}\n${run.stderr}`.split("\n").filter((line) => line.trim() !== "")
+            return {
+              ok: run.status === 0,
+              pass: run.status === 0 ? 1 : 0,
+              fail: run.status === 0 ? 0 : 1,
+              note: run.status === 0 ? "" : lines.slice(-2).join(" | ").slice(0, 200),
+            }
+          }
+
+          if (suite.kind === "cli-coverage") {
+            const run = await runTsxScript(path.join(ROOT, "task/term/cli-coverage.ts"), [], ROOT, 300, environment)
+            const output = `${run.stdout}\n${run.stderr}`
+            const match = /term cli-coverage: (\d+) verbs, (\d+) with a test, (\d+) without/.exec(output)
+            return {
+              ok: run.status === 0,
+              pass: Number(match?.[2] ?? 0),
+              fail: run.status === 0 ? 0 : 1,
+              note:
+                run.status === 0
+                  ? `${match?.[3] ?? "?"} of ${match?.[1] ?? "?"} verbs have no test`
+                  : output
+                      .split("\n")
+                      .filter((line) => /^(LOST|GAINED)/.test(line))
+                      .slice(0, 3)
+                      .join(" | "),
+            }
+          }
+
+          if (suite.kind === "one-parser") {
+            const run = await runTsxScript(path.join(ROOT, "task/term/one-parser.ts"), [], ROOT, 300, environment)
+            const output = `${run.stdout}\n${run.stderr}`
+            const match = /term one-parser: (\d+) files match, (\d+) allowed with a reason, (\d+) unexplained/.exec(output)
+            return {
+              ok: run.status === 0,
+              pass: Number(match?.[2] ?? 0),
+              fail: run.status === 0 ? 0 : 1,
+              note:
+                run.status === 0
+                  ? `${match?.[2] ?? "?"} allowed with a reason, 0 unexplained`
+                  : output
+                      .split("\n")
+                      .filter((line) => /^(NEW|GONE)/.test(line))
+                      .slice(0, 3)
+                      .join(" | "),
+            }
+          }
+
+          if (suite.kind === "native-render") {
+            const run = await runChild("sh", [path.join(ROOT, "task/term/native-render.sh")], ROOT, 900, environment)
+            const output = `${run.stdout}\n${run.stderr}`
+            const passed = output
+              .split("\n")
+              .filter((line) => /^swiftc .*: 0 errors$|^kotlinc .*: compiles$/.test(line)).length
+            const failedLines = output
+              .split("\n")
+              .filter((line) => /^swiftc .*: [1-9]\d* errors$|^kotlinc .*: FAILS/.test(line))
+            return {
+              ok: run.status === 0 && failedLines.length === 0,
+              pass: passed,
+              fail: failedLines.length + (run.status === 0 || failedLines.length > 0 ? 0 : 1),
+              note: failedLines.slice(0, 3).join(" | "),
+            }
+          }
+
+          const parseScriptOutput = (run, limitSeconds) => {
+            const output = `${run.stdout}\n${run.stderr}`
+            let counts = undefined
+            for (const line of output.split("\n").reverse()) {
+              const match = /(\d+) pass(?:ed)?(?:(?:, | · )(\d+) fail(?:ed)?)?/.exec(line)
+              if (match) {
+                counts = { pass: Number(match[1]), fail: Number(match[2] ?? 0) }
+                break
+              }
+            }
+            const fails = output
+              .split("\n")
+              .filter((line) => /^FAIL\b/.test(line))
+              .slice(0, 3)
+              .map((line) => line.slice(0, 160))
+            const tail = () => {
+              const nonEmpty = output.split("\n").filter((line) => line.trim() !== "")
+              const errors = nonEmpty.filter((line) => /error|Error/.test(line))
+              return (errors.length > 0 ? errors : nonEmpty).slice(-2).join(" | ").slice(0, 200)
+            }
+            const note =
+              run.killed || (run.signal && run.status === null)
+                ? `killed after ${limitSeconds}s`
+                : fails.length
+                  ? fails.join(" | ")
+                  : run.status !== 0
+                    ? tail()
+                    : ""
+            const skipLine = output.split("\n").find((line) => /^skip\s/.test(line))
+            const skipped =
+              run.status === 0 && !run.signal && !counts?.pass && !counts?.fail && skipLine
+                ? skipLine.replace(/^skip\s+/, "").trim().slice(0, 160)
+                : undefined
+            return {
+              ok: run.status === 0 && (counts?.fail ?? 0) === 0 && !run.signal,
+              pass: counts?.pass ?? 0,
+              fail: counts?.fail ?? (run.status === 0 ? 0 : 1),
+              note,
+              skipped,
+            }
+          }
+
+          const run = await runTsxScript(path.resolve(ROOT, suite.target), [], ROOT, limit, environment)
+          return parseScriptOutput(run, limit)
+        }
+
+        const started = Date.now()
+        sweepStale()
+        const tempBefore = madeEntries()
+        const remainingSuites = [...poolSuites]
+        let pass = 0
+        let fail = 0
+        let skipped = 0
+        let cached = 0
+        let cachedSeconds = 0
+        const failed = []
+        const cacheable = (suite) => suite.cache && suite.needsEnv.length === 0
+
+        if (!effectiveFresh && !poolOptions.tempStrict) {
+          for (const suite of [...remainingSuites]) {
+            const entry = cacheable(suite) ? poolCache.lookup(suite) : undefined
+            if (!entry || entry.pass === 0) {
+              continue
+            }
+            remainingSuites.splice(remainingSuites.indexOf(suite), 1)
+            pass += 1
+            cached += 1
+            cachedSeconds += entry.seconds
+            console.log(
+              `ok    ${suite.name.padEnd(36)} ${`${entry.pass} pass`.padEnd(22)} cached, ran ${entry.at.slice(0, 16).replace("T", " ")} in ${entry.seconds.toFixed(1)}s`,
+            )
+          }
+        }
+
+        // Partition remaining suites by 5-tier isolation into:
+        // - batched `--manifest` tree groups (Tier 1 and Tier 2)
+        // - optional in-process `tsx` script worker batches (Tier 2 safe `.ts` scripts)
+        // - dedicated isolated suite executions (Tier 3, Tier 4, Tier 5, or solo suites)
+        const classifyMap = new Map()
+        for (const suite of remainingSuites) {
+          classifyMap.set(suite, classifySuiteIsolation(suite))
+        }
+
+        const lptPartition = (items, binCount) => {
+          const ordered = [...items].sort(
+            (left, right) =>
+              (poolCache.lastSeconds(right.name) ?? right.slow ?? 1) -
+                (poolCache.lastSeconds(left.name) ?? left.slow ?? 1) || left.name.localeCompare(right.name),
+          )
+          const bins = Array.from({ length: binCount }, () => ({ seconds: 0, suites: [] }))
+          for (const suite of ordered) {
+            let best = bins[0]
+            for (let index = 1; index < bins.length; index++) {
+              if (
+                bins[index].seconds < best.seconds ||
+                (bins[index].seconds === best.seconds && bins[index].suites.length < best.suites.length)
+              ) {
+                best = bins[index]
+              }
+            }
+            best.suites.push(suite)
+            best.seconds += poolCache.lastSeconds(suite.name) ?? suite.slow ?? 1
+          }
+          return bins.filter((bin) => bin.suites.length > 0).map((bin) => bin.suites)
+        }
+
+        const workQueue = []
+        const tier1Trees = []
+        const tier2Trees = []
+        const batchableScripts = []
+
+        for (const suite of remainingSuites) {
+          const info = classifyMap.get(suite)
+          if (batchTreeEnabled && cliSupportsManifest && info.batchableTree) {
+            if (info.tier === 1) {
+              tier1Trees.push(suite)
+            } else {
+              tier2Trees.push(suite)
+            }
+          } else if (batchScriptsEnabled && tsxLoaderUrl && info.batchableScript) {
+            batchableScripts.push(suite)
+          } else {
+            workQueue.push({
+              kind: "single",
+              suite,
+              tier: info.tier,
+              cpuSlots: info.cpuSlots,
+              memoryMB: info.memoryMB,
+              nativeSlot: info.nativeSlot,
+              holds: suite.holds,
+              estimatedSeconds: poolCache.lastSeconds(suite.name) ?? suite.slow ?? 1,
+            })
+          }
+        }
+
+        const enqueueTreeBatches = (tierSuites, tierNumber) => {
+          if (tierSuites.length < 2) {
+            for (const suite of tierSuites) {
+              const info = classifyMap.get(suite)
+              workQueue.push({
+                kind: "single",
+                suite,
+                tier: info.tier,
+                cpuSlots: info.cpuSlots,
+                memoryMB: info.memoryMB,
+                nativeSlot: info.nativeSlot,
+                holds: suite.holds,
+                estimatedSeconds: poolCache.lastSeconds(suite.name) ?? suite.slow ?? 1,
+              })
+            }
+            return
+          }
+          const maxPerBatch = tierNumber === 1 ? 24 : 16
+          const desiredBins = Math.max(
+            1,
+            Math.min(effectiveJobs, Math.ceil(tierSuites.length / Math.min(maxPerBatch, Math.max(2, Math.ceil(tierSuites.length / effectiveJobs))))),
+          )
+          const batches = lptPartition(tierSuites, desiredBins)
+          for (const batchSuites of batches) {
+            if (batchSuites.length < 2) {
+              const suite = batchSuites[0]
+              const info = classifyMap.get(suite)
+              workQueue.push({
+                kind: "single",
+                suite,
+                tier: info.tier,
+                cpuSlots: info.cpuSlots,
+                memoryMB: info.memoryMB,
+                nativeSlot: info.nativeSlot,
+                holds: suite.holds,
+                estimatedSeconds: poolCache.lastSeconds(suite.name) ?? suite.slow ?? 1,
+              })
+              continue
+            }
+            const est = batchSuites.reduce((sum, s) => sum + (poolCache.lastSeconds(s.name) ?? s.slow ?? 1), 0)
+            workQueue.push({
+              kind: "tree-batch",
+              suites: batchSuites,
+              tier: tierNumber,
+              cpuSlots: 1,
+              memoryMB: tierNumber === 1 ? 512 : 768,
+              nativeSlot: 0,
+              holds: "",
+              estimatedSeconds: est,
+            })
+          }
+        }
+
+        enqueueTreeBatches(tier1Trees, 1)
+        enqueueTreeBatches(tier2Trees, 2)
+
+        if (batchableScripts.length >= 2) {
+          const scriptBins = Math.max(1, Math.min(effectiveJobs, Math.ceil(batchableScripts.length / 8)))
+          for (const batchSuites of lptPartition(batchableScripts, scriptBins)) {
+            const est = batchSuites.reduce((sum, s) => sum + (poolCache.lastSeconds(s.name) ?? s.slow ?? 1), 0)
+            workQueue.push({
+              kind: "script-batch",
+              suites: batchSuites,
+              tier: 2,
+              cpuSlots: 1,
+              memoryMB: 512,
+              nativeSlot: 0,
+              holds: "",
+              estimatedSeconds: est,
+            })
+          }
+        } else {
+          for (const suite of batchableScripts) {
+            const info = classifyMap.get(suite)
+            workQueue.push({
+              kind: "single",
+              suite,
+              tier: info.tier,
+              cpuSlots: info.cpuSlots,
+              memoryMB: info.memoryMB,
+              nativeSlot: info.nativeSlot,
+              holds: suite.holds,
+              estimatedSeconds: poolCache.lastSeconds(suite.name) ?? suite.slow ?? 1,
+            })
+          }
+        }
+
+        workQueue.sort((left, right) => right.estimatedSeconds - left.estimatedSeconds)
+
+        const totalWorkItems = workQueue.length
+        const childBudgetFor = (item) => {
+          if (totalWorkItems <= 1) {
+            return effectiveJobs
+          }
+          return Math.max(1, Math.floor(effectiveJobs / Math.min(effectiveJobs, totalWorkItems)))
+        }
+
+        const recordSuiteResult = (suite, ran, scratch, elapsedSeconds, trackDirectory) => {
+          const left = scratch ? leftIn(scratch) : []
+          const leftNote = `left ${left.length} in its temporary folder: ${left.slice(0, 4).join(", ")}${left.length > 4 ? ", ..." : ""}`
+          if (left.length > 0 && !ran.skipped) {
+            leftBehind.push(
+              `${suite.name} (${left.length}: ${left.slice(0, 3).join(", ")}${left.length > 3 ? ", ..." : ""})`,
+            )
+          }
+          const finalResult =
+            left.length === 0 || ran.skipped || !poolOptions.tempStrict
+              ? ran
+              : {
+                  ...ran,
+                  ok: false,
+                  fail: ran.fail + 1,
+                  note: `${ran.note ? `${ran.note} | ` : ""}${leftNote}`,
+                }
+          if (scratch) {
+            scratches.delete(scratch)
+            if (poolOptions.keepTemp) {
+              console.log(`kept  ${suite.name.padEnd(36)} ${scratch}`)
+            } else {
+              removeTree(scratch)
+            }
+          }
+          const secondsText = elapsedSeconds.toFixed(1)
+          const countText = finalResult.fail ? `${finalResult.pass} pass, ${finalResult.fail} fail` : `${finalResult.pass} pass`
+          poolCache.noteSeconds(suite.name, elapsedSeconds)
+          if (finalResult.skipped) {
+            skipped += 1
+            poolCache.forget(suite)
+            console.log(`skip  ${suite.name.padEnd(36)} ${finalResult.skipped}`)
+          } else if (finalResult.ok) {
+            pass += 1
+            const stored = trackDirectory
+              ? poolCache.store(suite, trackDirectory, {
+                  pass: finalResult.pass,
+                  note: finalResult.note,
+                  seconds: elapsedSeconds,
+                  coverage: finalResult.coverage,
+                  hygiene: {
+                    temporaryEntriesLeft: left.length,
+                    sampleLeft: left.slice(0, 8),
+                  },
+                })
+              : undefined
+            console.log(
+              `ok    ${suite.name.padEnd(36)} ${countText.padEnd(22)} ${secondsText}s${stored && !stored.ok ? `  (not cached: ${stored.reason})` : ""}`,
+            )
+          } else {
+            fail += 1
+            failed.push(suite.name)
+            poolCache.forget(suite)
+            console.log(`FAIL  ${suite.name.padEnd(36)} ${countText.padEnd(22)} ${secondsText}s  ${finalResult.note}`)
+          }
+        }
+
+        const runOne = async (suite, item) => {
+          const missing = [
+            ...suite.needs.filter((tool) => !haveTool(tool)),
+            ...suite.needsEnv.filter((name) => !process.env[name]),
+          ]
+          if (missing.length) {
+            skipped += 1
+            console.log(`skip  ${suite.name.padEnd(36)} needs ${missing.join(", ")}`)
+            return
+          }
+          const ownEnvironment = suite.envJson ? JSON.parse(suite.envJson) : {}
+          const trackDirectory = cacheable(suite) ? poolCache.trackDir(suite.name) : undefined
+          const heldHere = suite.holds
+            ? {
+                TERM_HELD: [
+                  ...(process.env.TERM_HELD ?? "").split(",").filter((name) => name !== ""),
+                  suite.holds,
+                ].join(","),
+              }
+            : {}
+          const scratch = makeScratch()
+          scratches.add(scratch)
+          const childBudget = childBudgetFor(item)
+          const childEnvironment = {
+            ...ownEnvironment,
+            ...(trackDirectory ? poolCache.trackEnv(trackDirectory, ownEnvironment) : {}),
+            ...heldHere,
+            ...(effectiveFresh ? { TERM_MEMO: "off", TERM_NO_TEST_CACHE: "1" } : {}),
+            ...(effectiveFull ? { CAD_FULL: "1" } : {}),
+            ...(coldCacheHome ? { TERM_CACHE_HOME: coldCacheHome } : {}),
+            TERM_JOBS_BUDGET: String(childBudget),
+            ...(item.nativeSlot > 0 ? { CARGO_BUILD_JOBS: String(Math.max(1, Math.min(2, effectiveJobs))) } : {}),
+            TMPDIR: scratch,
+            TMP: scratch,
+            TEMP: scratch,
+            TERM_SYSTEM_TEMP: SYSTEM_TEMP,
+          }
+          if (process.env.TERM_CENSUS_KEEP) {
+            childEnvironment.TERM_SUITE = suite.name
+            childEnvironment.NODE_OPTIONS =
+              `${childEnvironment.NODE_OPTIONS ?? process.env.NODE_OPTIONS ?? ""} --require ${path.join(ROOT, "task/term/census-keep.cjs")}`.trim()
+          }
+          const startedSuite = Date.now()
+          const ran = await dispatchSuite(suite, childEnvironment, scratch)
+          const elapsed = (Date.now() - startedSuite) / 1000
+          recordSuiteResult(suite, ran, scratch, elapsed, trackDirectory)
+          if (trackDirectory) {
+            try {
+              fs.rmSync(trackDirectory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+            } catch {}
+          }
+        }
+
+        const runTreeBatch = async (item) => {
+          const batchSuites = item.suites
+          const batchControlScratch = makeScratch()
+          scratches.add(batchControlScratch)
+          const suiteScratches = new Map()
+          const tempDirs = {}
+          let maxTimeout = 600
+          for (const suite of batchSuites) {
+            const perSuiteScratch = makeScratch()
+            scratches.add(perSuiteScratch)
+            suiteScratches.set(suite, perSuiteScratch)
+            tempDirs[suite.target] = perSuiteScratch
+            tempDirs[path.resolve(ROOT, suite.target)] = perSuiteScratch
+            if ((suite.timeout || 600) > maxTimeout) {
+              maxTimeout = suite.timeout || 600
+            }
+          }
+          const batchInnerJobs = childBudgetFor(item)
+          const manifestPath = path.join(batchControlScratch, "batch-manifest.json")
+          const reportPath = path.join(batchControlScratch, "batch-report.jsonl")
+          const manifestPayload = {
+            schema: 1,
+            root: ROOT,
+            files: batchSuites.map((suite) => suite.target),
+            jobs: batchInnerJobs,
+            timeoutSeconds: maxTimeout,
+            noCache: effectiveFresh,
+            reportFile: reportPath,
+            tempDirs,
+          }
+          fs.writeFileSync(manifestPath, `${JSON.stringify(manifestPayload, null, 2)}\n`)
+          const noCacheFlags = effectiveFresh ? ["--no-cache"] : []
+          const childEnvironment = {
+            ...(effectiveFresh ? { TERM_MEMO: "off", TERM_NO_TEST_CACHE: "1" } : {}),
+            ...(effectiveFull ? { CAD_FULL: "1" } : {}),
+            ...(coldCacheHome ? { TERM_CACHE_HOME: coldCacheHome } : {}),
+            TERM_JOBS_BUDGET: String(batchInnerJobs),
+            TMPDIR: batchControlScratch,
+            TMP: batchControlScratch,
+            TEMP: batchControlScratch,
+            TERM_SYSTEM_TEMP: SYSTEM_TEMP,
+          }
+          const batchStarted = Date.now()
+          const batchLimit = Math.min(3600, maxTimeout + batchSuites.length * 30)
+          const run = await runChild(
+            process.execPath,
+            [
+              LINE,
+              "test",
+              "--manifest",
+              manifestPath,
+              "--report-file",
+              reportPath,
+              "--environment",
+              "node",
+              "--color",
+              "never",
+              "--no-progress",
+              "--jobs",
+              String(batchInnerJobs),
+              "--timeout",
+              String(maxTimeout),
+              ...noCacheFlags,
+            ],
+            ROOT,
+            batchLimit,
+            childEnvironment,
+          )
+          const batchElapsed = (Date.now() - batchStarted) / 1000
+          const parsed = fs.existsSync(reportPath)
+            ? parseReportJsonl(reportPath, run.status)
+            : {
+                ok: false,
+                pass: 0,
+                fail: 1,
+                note: `batched term test produced no report file (exit ${run.status})`,
+                byFile: new Map(),
+                coverage: { discovered: 0, executed: 0, passed: 0, failed: 1, skipped: 0, broken: 1 },
+              }
+          const fallbackElapsed = batchElapsed / Math.max(1, batchSuites.length)
+          for (const suite of batchSuites) {
+            const perSuiteScratch = suiteScratches.get(suite)
+            const matched =
+              parsed.byFile.get(suite.target) ?? parsed.byFile.get(path.resolve(ROOT, suite.target))
+            const suiteOutcome = matched
+              ? {
+                  ...matched,
+                  ok: matched.ok && (parsed.ok || matched.fail === 0),
+                }
+              : {
+                  ok: false,
+                  pass: 0,
+                  fail: 1,
+                  note: parsed.note || `missing suite_end in batch report for ${suite.target}`,
+                  coverage: { discovered: 0, executed: 0, passed: 0, failed: 1, skipped: 0, broken: 1 },
+                }
+            const suiteSeconds =
+              matched && matched.durationMs > 0 ? matched.durationMs / 1000 : fallbackElapsed
+            recordSuiteResult(suite, suiteOutcome, perSuiteScratch, suiteSeconds, undefined)
+          }
+          scratches.delete(batchControlScratch)
+          removeTree(batchControlScratch)
+        }
+
+        // Run safe Tier 2 TypeScript suites inside a single persistent tsx worker process
+        // with per-suite TMPDIR isolation, stdout/stderr capture, and safe process.exit interception.
+        const runScriptBatch = async (item) => {
+          const batchSuites = item.suites
+          const workerScratch = makeScratch()
+          scratches.add(workerScratch)
+          const workerScriptPath = path.join(workerScratch, "tsx-batch-worker.mjs")
+          const suiteScratches = new Map()
+          const jobSpecs = []
+          for (const suite of batchSuites) {
+            const perSuiteScratch = makeScratch()
+            scratches.add(perSuiteScratch)
+            suiteScratches.set(suite, perSuiteScratch)
+            jobSpecs.push({
+              name: suite.name,
+              file: path.resolve(ROOT, suite.target),
+              tmpDir: perSuiteScratch,
+            })
+          }
+          const specsPath = path.join(workerScratch, "script-batch-jobs.json")
+          const resultsPath = path.join(workerScratch, "script-batch-results.jsonl")
+          fs.writeFileSync(specsPath, JSON.stringify(jobSpecs))
+          const workerSource = [
+            'import fs from "node:fs"',
+            'import { pathToFileURL } from "node:url"',
+            'const jobs = JSON.parse(fs.readFileSync(process.argv[2], "utf8"))',
+            'const outPath = process.argv[3]',
+            'class ExitTrap extends Error {',
+            '  constructor(code) { super("exit"); this.code = code }',
+            '}',
+            'const realExit = process.exit.bind(process)',
+            'const realStdoutWrite = process.stdout.write.bind(process.stdout)',
+            'const realStderrWrite = process.stderr.write.bind(process.stderr)',
+            'for (const job of jobs) {',
+            '  let stdout = ""',
+            '  let stderr = ""',
+            '  let status = 0',
+            '  const started = Date.now()',
+            '  const prevTmpdir = process.env.TMPDIR',
+            '  const prevTmp = process.env.TMP',
+            '  const prevTemp = process.env.TEMP',
+            '  process.env.TMPDIR = job.tmpDir',
+            '  process.env.TMP = job.tmpDir',
+            '  process.env.TEMP = job.tmpDir',
+            '  process.exit = (code = 0) => { throw new ExitTrap(Number(code) || 0) }',
+            '  process.stdout.write = (chunk) => { stdout += String(chunk); return true }',
+            '  process.stderr.write = (chunk) => { stderr += String(chunk); return true }',
+            '  try {',
+            '    const url = `${pathToFileURL(job.file).href}?batch=${started}`',
+            '    await import(url)',
+            '  } catch (error) {',
+            '    if (error instanceof ExitTrap) {',
+            '      status = error.code',
+            '    } else {',
+            '      status = 1',
+            '      stderr += `\\n${error?.stack ?? String(error)}`',
+            '    }',
+            '  } finally {',
+            '    process.exit = realExit',
+            '    process.stdout.write = realStdoutWrite',
+            '    process.stderr.write = realStderrWrite',
+            '    process.env.TMPDIR = prevTmpdir',
+            '    process.env.TMP = prevTmp',
+            '    process.env.TEMP = prevTemp',
+            '  }',
+            '  const record = { name: job.name, status, stdout, stderr, durationMs: Date.now() - started }',
+            '  fs.appendFileSync(outPath, `${JSON.stringify(record)}\\n`)',
+            '}',
+            'realExit(0)',
+          ].join("\n")
+          fs.writeFileSync(workerScriptPath, workerSource)
+          const childBudget = childBudgetFor(item)
+          const batchEnvironment = {
+            ...(effectiveFresh ? { TERM_MEMO: "off", TERM_NO_TEST_CACHE: "1" } : {}),
+            ...(effectiveFull ? { CAD_FULL: "1" } : {}),
+            TERM_JOBS_BUDGET: String(childBudget),
+            TMPDIR: workerScratch,
+            TMP: workerScratch,
+            TEMP: workerScratch,
+            TERM_SYSTEM_TEMP: SYSTEM_TEMP,
+          }
+          const run = await runTsxScript(workerScriptPath, [specsPath, resultsPath], ROOT, 1800, batchEnvironment)
+          const resultByName = new Map()
+          if (fs.existsSync(resultsPath)) {
+            for (const line of fs.readFileSync(resultsPath, "utf8").split("\n")) {
+              if (!line.trim()) {
+                continue
+              }
+              try {
+                const parsed = JSON.parse(line)
+                if (typeof parsed?.name === "string") {
+                  resultByName.set(parsed.name, parsed)
+                }
+              } catch {}
+            }
+          }
+          for (const suite of batchSuites) {
+            const perSuiteScratch = suiteScratches.get(suite)
+            const entry = resultByName.get(suite.name)
+            if (entry) {
+              const output = `${entry.stdout ?? ""}\n${entry.stderr ?? ""}`
+              let counts = undefined
+              for (const line of output.split("\n").reverse()) {
+                const match = /(\d+) pass(?:ed)?(?:(?:, | · )(\d+) fail(?:ed)?)?/.exec(line)
+                if (match) {
+                  counts = { pass: Number(match[1]), fail: Number(match[2] ?? 0) }
+                  break
+                }
+              }
+              const ok = entry.status === 0 && (counts?.fail ?? 0) === 0
+              const outcome = {
+                ok,
+                pass: counts?.pass ?? (ok ? 1 : 0),
+                fail: counts?.fail ?? (ok ? 0 : 1),
+                note: ok
+                  ? ""
+                  : output
+                      .split("\n")
+                      .filter((line) => line.trim() !== "")
+                      .slice(-2)
+                      .join(" | ")
+                      .slice(0, 200),
+              }
+              recordSuiteResult(suite, outcome, perSuiteScratch, Math.max(0.001, (entry.durationMs ?? 0) / 1000), undefined)
+            } else {
+              // Worker crashed before reaching this suite: fall back cleanly to an isolated process
+              scratches.delete(perSuiteScratch)
+              removeTree(perSuiteScratch)
+              await runOne(suite, {
+                kind: "single",
+                suite,
+                tier: 3,
+                cpuSlots: 1,
+                memoryMB: 512,
+                nativeSlot: 0,
+                holds: "",
+                estimatedSeconds: 1,
+              })
+            }
+          }
+          scratches.delete(workerScratch)
+          removeTree(workerScratch)
+        }
+
+        // Multidimensional resource-budgeted scheduler (CPU slots, memory budget, native toolchain slots, device holds)
+        const budgetCpu = effectiveJobs
+        const budgetMem = Math.max(2048, effectiveJobs * 1024)
+        const maxNative = Math.max(1, Math.min(2, Math.floor(effectiveJobs / 2) || 1))
+        let usedCpu = 0
+        let usedMem = 0
+        let usedNative = 0
+        let runningCount = 0
+
+        const held = new Set()
+        let letGo = () => {}
+        let released = new Promise((settle) => {
+          letGo = settle
+        })
+        const signalStateChanged = () => {
+          const settle = letGo
+          released = new Promise((next) => {
+            letGo = next
+          })
+          settle()
+        }
+
+        const canAdmit = (item) => {
+          if (item.holds && held.has(item.holds)) {
+            return false
+          }
+          if (runningCount === 0) {
+            return true
+          }
+          return (
+            usedCpu + item.cpuSlots <= budgetCpu &&
+            usedMem + item.memoryMB <= budgetMem &&
+            usedNative + item.nativeSlot <= maxNative
+          )
+        }
+
+        const worker = async () => {
+          for (;;) {
+            if (workQueue.length === 0) {
+              return
+            }
+            const index = workQueue.findIndex(canAdmit)
+            if (index === -1) {
+              await released
+              continue
+            }
+            const [item] = workQueue.splice(index, 1)
+            usedCpu += item.cpuSlots
+            usedMem += item.memoryMB
+            usedNative += item.nativeSlot
+            runningCount += 1
+            if (item.holds) {
+              held.add(item.holds)
+            }
+            let releaseDevice = () => {}
+            try {
+              if (item.holds) {
+                releaseDevice = await holdDevice(item.holds, item.suite.name)
+              }
+              if (item.kind === "tree-batch") {
+                await runTreeBatch(item)
+              } else if (item.kind === "script-batch") {
+                await runScriptBatch(item)
+              } else {
+                await runOne(item.suite, item)
+              }
+            } finally {
+              releaseDevice()
+              if (item.holds) {
+                held.delete(item.holds)
+              }
+              usedCpu -= item.cpuSlots
+              usedMem -= item.memoryMB
+              usedNative -= item.nativeSlot
+              runningCount -= 1
+              signalStateChanged()
+            }
+          }
+        }
+
+        await Promise.all(Array.from({ length: Math.min(effectiveJobs, Math.max(1, workQueue.length)) }, worker))
+        poolCache.saveSeconds()
+        const leftOutSeconds = poolLeftOut.reduce(
+          (sum, suite) => sum + (poolCache.lastSeconds(suite.name) ?? suite.slow ?? 0),
+          0,
+        )
+        const leaked = [...madeSince(tempBefore), ...(poolOptions.keepTemp ? [] : removeOwn())]
+        if (coldCacheHome) {
+          removeTree(coldCacheHome)
+        }
+        process.removeListener("exit", killGroups)
+        process.removeListener("SIGINT", onSignal)
+        process.removeListener("SIGTERM", onSignal)
+        return {
+          pass,
+          fail,
+          skipped,
+          cached,
+          cachedSeconds,
+          elapsedSeconds: (Date.now() - started) / 1000,
+          failed,
+          leftOut: poolLeftOut.map((suite) => suite.name),
+          leftOutSeconds,
+          leftBehind,
+          leaked,
+          systemTemp: SYSTEM_TEMP,
+        }
+      })()
 
 # ---- suite builders ----
 task empty-texts
@@ -468,7 +3146,6 @@ task add-compile-legs
   packages.push 'deck/cli'
   packages.push 'deck/native'
   packages.push 'deck/package'
-  packages.push 'deck/feed'
   packages.push 'deck/compiler'
 
   fork test, is-unequal parent-root, ''
@@ -2579,11 +5256,17 @@ task run-tests
   take quick, like boolean
   take quick-seconds, like number
   take fresh, like boolean
+  take cold, like boolean
   take list-only, like boolean
   take jobs-raw, like text
   take full, like boolean
   take keep-temp, like boolean
   take temp-strict, like boolean
+  take allow-empty, like boolean
+  take shard, like text
+  take shard-manifest, like text
+  take no-batch, like boolean
+  take batch-scripts, like boolean
 
   like void
 
@@ -2617,9 +5300,23 @@ task run-tests
   fork test, is-unequal jobs-raw, ''
     hold
       save jobs, parse-jobs(jobs-raw)
+  save jobs, clamp-jobs-budget(jobs)
+  save artifact, check-compiler-artifact(root, line)
+  fork test, not list-only
+    hold
+      log 'Compiler'
+      log '  executable  {artifact.executable}'
+      log '  artifact    {slice-prefix(artifact.artifact-hash, 12)}'
+      log '  stage0      {slice-prefix(artifact.stage0-id, 12)}'
+      log '  status      {artifact.status}'
+      fork test, not artifact.ok
+        hold
+          log 'FAIL  compiler-artifact: {artifact.reason}'
+          exit 3
   save skip-names, parse-skip-list(skip)
   save catalog, build-suite-catalog(root, parent-root)
-  save cache, make-gate-cache(root)
+  save execution-policy, build-execution-policy(full, temp-strict, artifact.artifact-hash)
+  save cache, make-gate-cache(root, execution-policy)
   save chosen, make list
   save left-out, make list
 
@@ -2635,12 +5332,38 @@ task run-tests
             left-out.push suite
           miss
             chosen.push suite
+  save sharded, apply-shard-selection(chosen, cache, shard, shard-manifest, root)
+  fork test, not sharded.ok
+    hold
+      log 'FAIL  shard: {sharded.error}'
+      exit 2
+  save chosen, sharded.suites
+  fork test, and(not(list-only), is-unequal(sharded.note, ''))
+    hold
+      log '  {sharded.note}'
   fork test, list-only
     hold
       walk chosen
         take suite
         log suite.name
       back
+  fork test, and is-equal(chosen.length, 0), not(allow-empty)
+    hold
+      fork test, is-above left-out.length, 0
+        hold
+          log 'No suites selected: --quick {quick-seconds} excluded all {left-out.length} matching suites'
+          exit 2
+        miss
+          save suggestions, suggest-suite-names(only, catalog)
+          fork test, is-unequal only, ''
+            hold
+              log 'No suites matched "--only {only}"'
+            miss
+              log 'No suites matched the requested filter'
+          fork test, is-above suggestions.length, 0
+            hold
+              log '  closest suites: {join(suggestions, ', ')}'
+          exit 2
   save ordered, sort-longest-first(chosen, cache)
 
   save options
@@ -2653,11 +5376,18 @@ task run-tests
       bind quick, quick
       bind quick-seconds, quick-seconds
       bind fresh, fresh
+      bind cold, cold
       bind list-only, list-only
       bind jobs, jobs
       bind full, full
       bind keep-temp, keep-temp
       bind temp-strict, temp-strict
+      bind allow-empty, allow-empty
+      bind compiler-artifact-hash, artifact.artifact-hash
+      bind shard, shard
+      bind shard-manifest, shard-manifest
+      bind no-batch, no-batch
+      bind batch-scripts, batch-scripts
   save outcome, run-suite-pool(options, ordered, left-out, cache)
   save cache-note, ''
 
@@ -2710,8 +5440,11 @@ hook test
   # budget in seconds for --quick (default 30)
   take quick-seconds, like number
     bind code 30
-  # ignore the result cache and set TERM_MEMO=off
+  # ignore the result cache and set TERM_MEMO=off and TERM_NO_TEST_CACHE=1
   take fresh, like boolean
+    bind code false
+  # fresh plus an isolated empty compiler unit and bundle cache directory
+  take cold, like boolean
     bind code false
   # list matching suites without running them
   take list, like boolean
@@ -2727,5 +5460,20 @@ hook test
     bind code false
   # fail any suite that leaves files in its scratch folder
   take temp-strict, like boolean
+    bind code false
+  # allow zero matched suites to exit 0 instead of exit 2
+  take allow-empty, like boolean
+    bind code false
+  # run one LPT-balanced shard (<index>/<total>, e.g. 0/4) using historical seconds.json timings
+  take shard, like text
+    bind ''
+  # path to a frozen JSON shard manifest to read (if present) or write atomically (if absent)
+  take shard-manifest, like text
+    bind ''
+  # disable --manifest batching and run each suite in its own process
+  take no-batch, like boolean
+    bind code false
+  # run eligible Tier 2 TypeScript script suites inside warm persistent tsx workers
+  take batch-scripts, like boolean
     bind code false
   task run-tests

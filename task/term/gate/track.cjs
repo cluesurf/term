@@ -111,9 +111,43 @@ if (out) {
   }
 
   const statSync = fs.statSync
+  const fsConstants = fs.constants || {}
   // diagnosis only: TERM_GATE_TRACK_OFF=hash,exists,write turns a piece of the tracker off, to measure what it costs
   const off = new Set((process.env.TERM_GATE_TRACK_OFF ?? '').split(','))
-  const readingFlag = flags => flags === undefined || flags === 'r' || flags === 'rs' || flags === 'r+' || flags === 0
+
+  // Classify open() flags into whether the call reads, writes, or both (r+, w+, a+, O_RDWR).
+  // Recording reads BEFORE writes preserves chronological read-before-write detection.
+  const classifyOpenFlags = flags => {
+    if (flags === undefined || flags === null) {
+      return { reads: true, writes: false }
+    }
+    if (typeof flags === 'number') {
+      const accessMode = flags & (fsConstants.O_ACCMODE ?? 3)
+      const oRdOnly = fsConstants.O_RDONLY ?? 0
+      const oWrOnly = fsConstants.O_WRONLY ?? 1
+      const oRdWr = fsConstants.O_RDWR ?? 2
+      const hasWriteFlag =
+        accessMode === oWrOnly ||
+        accessMode === oRdWr ||
+        Boolean(fsConstants.O_CREAT && (flags & fsConstants.O_CREAT)) ||
+        Boolean(fsConstants.O_TRUNC && (flags & fsConstants.O_TRUNC)) ||
+        Boolean(fsConstants.O_APPEND && (flags & fsConstants.O_APPEND))
+      const hasReadFlag = accessMode === oRdOnly || accessMode === oRdWr
+      return { reads: hasReadFlag, writes: hasWriteFlag }
+    }
+    const text = String(flags)
+    if (text === 'r' || text === 'rs' || text === 'sr') {
+      return { reads: true, writes: false }
+    }
+    if (text === 'r+' || text === 'rs+' || text === 'sr+') {
+      return { reads: true, writes: true }
+    }
+    if (text.includes('+')) {
+      return { reads: true, writes: true }
+    }
+    return { reads: false, writes: true }
+  }
+
   const { createHash } = require('node:crypto')
   const digest = bytes => createHash('sha1').update(bytes).digest('hex')
 
@@ -126,12 +160,23 @@ if (out) {
     const encoding = typeof options === 'string' ? options : options?.encoding
     const flag = typeof options === 'object' && options !== null ? options.flag : undefined
 
-    if (typeof p === 'number' || (flag !== undefined && flag !== 'r')) {
+    if (typeof p === 'number') {
+      return readFileSync.apply(this, arguments)
+    }
+
+    const mode = classifyOpenFlags(flag)
+    if (!mode.reads) {
+      if (mode.writes) {
+        record('w', p)
+      }
       return readFileSync.apply(this, arguments)
     }
 
     if (off.has('hash')) {
       record('r', p)
+      if (mode.writes) {
+        record('w', p)
+      }
 
       return readFileSync.apply(this, arguments)
     }
@@ -140,6 +185,9 @@ if (out) {
 
     try {
       record('h', p, digest(bytes))
+      if (mode.writes) {
+        record('w', p)
+      }
     } catch {
       // tracking never changes what the call does
     }
@@ -153,8 +201,12 @@ if (out) {
 
   for (const name of ['openSync', 'open']) {
     wrap(fs, name, ([p, flags]) => {
-      if (readingFlag(typeof flags === 'function' ? undefined : flags)) {
+      const mode = classifyOpenFlags(typeof flags === 'function' ? undefined : flags)
+      if (mode.reads) {
         record('r', p)
+      }
+      if (mode.writes) {
+        record('w', p)
       }
     })
   }
@@ -163,22 +215,14 @@ if (out) {
     wrap(fs, name, ([p]) => record('l', p))
   }
 
-  // what the process WROTE: a file a suite writes is its output, and the gate leaves it out of the inputs even when
-  // the suite reads it back
+  // what the process WROTE: a file a suite writes is its output, and the gate leaves it out of the inputs when written
+  // before any read
   for (const name of ['writeFileSync', 'writeFile', 'appendFileSync', 'appendFile', 'createWriteStream', 'truncateSync', 'truncate']) {
     wrap(fs, name, ([p]) => record('w', p))
   }
 
   for (const name of ['renameSync', 'rename', 'copyFileSync', 'copyFile', 'cpSync', 'cp', 'symlinkSync', 'symlink', 'linkSync', 'link']) {
     wrap(fs, name, ([, to]) => record('w', to))
-  }
-
-  for (const name of ['openSync', 'open']) {
-    wrap(fs, name, ([p, flags]) => {
-      if (!readingFlag(typeof flags === 'function' ? undefined : flags)) {
-        record('w', p)
-      }
-    })
   }
 
   for (const name of ['writeFile', 'appendFile']) {
@@ -199,8 +243,16 @@ if (out) {
 
   for (const name of ['readFile', 'open']) {
     wrap(fs.promises, name, ([p, flags]) => {
-      if (name === 'readFile' || readingFlag(flags)) {
+      if (name === 'readFile') {
         record('r', p)
+        return
+      }
+      const mode = classifyOpenFlags(flags)
+      if (mode.reads) {
+        record('r', p)
+      }
+      if (mode.writes) {
+        record('w', p)
       }
     })
   }

@@ -21,6 +21,10 @@
 load @term/base/list
   find list
   find get
+  find join
+
+load @term/base/hash
+  find hash
 
 load @term/base/maybe
   find maybe
@@ -30,6 +34,7 @@ load @term/base/text
   find char-at
   find char-code-at
   find substring
+  find split
   find to-upper-case
 
 load ./node
@@ -83,35 +88,67 @@ task join-texts
 
   mark private
 
-  save out, ''
-  save first, true
+  back join(parts, between)
 
-  walk parts
-    take part
-    fork test, first
+task word-set-of
+  take words, like text
+
+  like hash
+    like text
+    like boolean
+
+  mark private
+
+  save table, make hash
+
+  walk split(words, ' ')
+    take word
+    fork test, is-unequal(word, '')
       hold
-        save out, part
-        save first, false
-      miss
-        save out, '{out}{between}{part}'
-  back out
+        save table.{word}, true
+  back table
+
+form ts-name-cache
+  mark shared
+  link entries
+    like hash
+      like text
+      like text
+  link count, like number
+
+host ts-name-cache-limit, 16384
+
+task create-ts-name-cache
+  like ts-name-cache
+
+  mark private
+
+  back
+    make ts-name-cache
+      bind entries, make hash
+      bind count, 0
+
+task store-cached-name
+  take cache, like ts-name-cache
+  take key, like text
+  take value, like text
+
+  mark private
+
+  fork test, is-minimum(cache.count, ts-name-cache-limit)
+    hold
+      save cache.entries, make hash
+      save cache.count, 0
+  save cache.entries.{key}, value
+  save cache.count, add(cache.count, 1)
 
 # ---- names ----
 # JavaScript reserved words that cannot be bare identifiers, and the platform
 # globals the runtime shims read by name:
-# a Term name colliding with one is suffixed with `_`
-task reserved-words
-  like list, like text
-
-  mark private
-
-  save out, make list
-
-  walk
-    split-words 'break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield let static await async implements interface package private protected public eval arguments window document globalThis navigator fetch performance atob btoa setTimeout clearTimeout queueMicrotask structuredClone'
-    take word
-    push(out, word)
-  back out
+# a Term name colliding with one is suffixed with `_`. Hoisted once at module
+# load into an O(1) hash table.
+host reserved-set
+  word-set-of 'break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield let static await async implements interface package private protected public eval arguments window document globalThis navigator fetch performance atob btoa setTimeout clearTimeout queueMicrotask structuredClone'
 
 # the acronyms the host APIs spell in all caps; `id` is deliberately not one (host
 # convention is `Id`)
@@ -119,53 +156,23 @@ task acronyms
   like list, like text
 
   back
-    split-words('uuid url uri http https html xml json css api sql ascii utf8 jwt')
+    split('uuid url uri http https html xml json css api sql ascii utf8 jwt', ' ')
+
+host acronym-set
+  word-set-of 'uuid url uri http https html xml json css api sql ascii utf8 jwt'
 
 # the TypeScript lib type names a form must not merge with, spelled with a `Form`
-# suffix
-task ts-taken
-  like list, like text
+# suffix. Hoisted once at module load into an O(1) hash table.
+host taken-set
+  word-set-of 'Set Map Date Error Promise Symbol Object Array Number String Boolean RegExp Function Iterator'
 
-  mark private
+host ts-camel-cache, create-ts-name-cache()
 
-  back
-    split-words 'Set Map Date Error Promise Symbol Object Array Number String Boolean RegExp Function Iterator'
+host ts-constant-cache, create-ts-name-cache()
 
-task split-words
-  take words, like text
+host ts-member-cache, create-ts-name-cache()
 
-  like list, like text
-
-  mark private
-
-  save out, make list
-  save part, ''
-  save at, 0
-  save size, char-count(words)
-
-  walk test
-    hook test, is-below(at, size)
-    hook hold
-      save one, char-at(words, at)
-      fork test, is-equal(one, ' ')
-        hold
-          push(out, part)
-          save part, ''
-        miss
-          save part, '{part}{one}'
-      save at, add(at, 1)
-  push(out, part)
-  back out
-
-# the three word lists, each split once when the module loads, never per name: every
-# name the emitter and an entry's
-# shim spell went through the split of the reserved words (item
-# term-self-host-001-0437)
-host reserved-table, reserved-words()
-
-host acronym-table, acronyms()
-
-host taken-table, ts-taken()
+host ts-pascal-cache, create-ts-name-cache()
 
 # a name's parts, split at every `-` and `_`, an empty part where two meet
 task name-parts
@@ -214,6 +221,9 @@ task to-camel
 
   like text
 
+  fork test, ts-camel-cache.entries.has(name)
+    hold
+      back ts-camel-cache.entries.get(name)
   save parts, name-parts(name)
   save camel, get(parts, 0)
   save at, 1
@@ -223,10 +233,13 @@ task to-camel
     hook hold
       save camel, '{camel}{capitalized(get(parts, at))}'
       save at, add(at, 1)
-  fork test, has-text(reserved-table, camel)
+  save result, camel
+
+  fork test, reserved-set.has(camel)
     hold
-      back '{camel}_'
-  back camel
+      save result, '{camel}_'
+  store-cached-name(ts-camel-cache, name, result)
+  back result
 
 # a kebab or snake name to a SCREAMING_SNAKE constant (`database-url` ->
 # `DATABASE_URL`)
@@ -235,12 +248,17 @@ task to-constant
 
   like text
 
+  fork test, ts-constant-cache.entries.has(name)
+    hold
+      back ts-constant-cache.entries.get(name)
   save upper, make list
 
   walk name-parts(name)
     take part
     push(upper, to-upper-case(part))
-  back join-texts(upper, '_')
+  save result, join-texts(upper, '_')
+  store-cached-name(ts-constant-cache, name, result)
+  back result
 
 # a member name, every whole-segment acronym upper case, so a host call matches the
 # platform's spelling (`to-json` ->
@@ -250,8 +268,10 @@ task to-member
 
   like text
 
+  fork test, ts-member-cache.entries.has(name)
+    hold
+      back ts-member-cache.entries.get(name)
   save parts, name-parts(name)
-  save known, acronym-table
   save out, get(parts, 0)
   save at, 1
 
@@ -259,12 +279,13 @@ task to-member
     hook test, is-below(at, parts.length)
     hook hold
       save part, get(parts, at)
-      fork test, has-text(known, part)
+      fork test, acronym-set.has(part)
         hold
           save out, '{out}{to-upper-case(part)}'
         miss
           save out, '{out}{capitalized(part)}'
       save at, add(at, 1)
+  store-cached-name(ts-member-cache, name, out)
   back out
 
 task to-pascal
@@ -272,12 +293,17 @@ task to-pascal
 
   like text
 
-  save spelled, capitalized(to-camel(name))
-
-  fork test, has-text(taken-table, spelled)
+  fork test, ts-pascal-cache.entries.has(name)
     hold
-      back '{spelled}Form'
-  back spelled
+      back ts-pascal-cache.entries.get(name)
+  save spelled, capitalized(to-camel(name))
+  save result, spelled
+
+  fork test, taken-set.has(spelled)
+    hold
+      save result, '{spelled}Form'
+  store-cached-name(ts-pascal-cache, name, result)
+  back result
 
 # ---- one primary ----
 task is-ident-start

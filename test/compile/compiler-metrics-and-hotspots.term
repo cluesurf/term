@@ -1,0 +1,491 @@
+note 'Compiler metrics instrumentation, zero-alloc utf16-order, linear has-word, and hoisted cached identifier tables'
+
+load @term/base/list
+  find list
+  find get
+  find join
+  find sort
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/ordering
+  find ordering
+
+load @term/base/environment
+  find variable
+  find has-variable
+  find set-variable
+  find remove-variable
+
+load @term/base/text
+  find split
+  find char-code-at
+  find contains
+
+load @term/base/text/unicode
+  find from-runes
+
+load @term/base/json
+  find parse, name json-parse
+  find get-field, name json-field
+  find as-number, name json-as-number
+  find as-boolean, name json-as-boolean
+  find as-text, name json-as-text
+  find array-size, name json-array-size
+  find array-item, name json-array-item
+
+load ../../deck/compiler/code/compile/metrics
+  find compile-metrics
+  find declaration-timing
+  find metrics-enabled
+  find metrics-json-requested
+  find create-compile-metrics
+  find maybe-compile-metrics
+  find sample-peak-rss
+  find start-phase
+  find end-phase
+  find end-phase-by-name
+  find record-phase-microseconds
+  find record-metric
+  find record-declaration
+  find slowest-phases
+  find slowest-declarations
+  find format-timings
+  find timings-json
+
+load ../../deck/compiler/code/check/eliminate
+  find utf16-order
+
+load ../../deck/compiler/code/compile/ts-preludes
+  find ts-prelude-has-word
+
+load ../../deck/compiler/code/compile/runtime-prelude
+  find runtime-prelude-has-word
+
+load ../../deck/compiler/code/compile/rust-names
+  find rust-has-word
+  find snake, name rust-snake
+  find vname, name rust-vname
+  find pascal, name rust-pascal
+
+load ../../deck/compiler/code/compile/swift-names
+  find escape, name swift-escape
+  find camelize, name swift-camelize
+  find vname, name swift-vname
+  find camel, name swift-camel
+  find pascal, name swift-pascal
+
+load ../../deck/compiler/code/compile/kotlin-names
+  find kotlin-raw-camel
+  find kotlin-camel
+  find kotlin-pascal
+
+load ../../deck/compiler/code/compile/ts-names
+  find acronyms, name ts-acronyms
+  find to-camel, name ts-to-camel
+  find to-constant, name ts-to-constant
+  find to-member, name ts-to-member
+  find to-pascal, name ts-to-pascal
+
+# Reference UTF-16 code-unit order oracle (legacy unit-key definition).
+task reference-unit-key
+  take point, like number
+
+  like number
+
+  fork test, and(is-minimum(point, 57344), is-maximum(point, 65535))
+    hold
+      back add(point, 2097152)
+  back point
+
+task reference-utf16-before
+  take left, like text
+  take right, like text
+
+  like boolean
+
+  save left-chars, split(left, '')
+  save right-chars, split(right, '')
+  save index, 0
+
+  walk test
+    hook test, and(is-below(index, left-chars.length), is-below(index, right-chars.length))
+    hook hold
+      save left-unit, reference-unit-key(char-code-at(get(left-chars, index), 0))
+      save right-unit, reference-unit-key(char-code-at(get(right-chars, index), 0))
+      fork test, is-unequal(left-unit, right-unit)
+        hold
+          back is-below(left-unit, right-unit)
+      save index, add(index, 1)
+  back is-below(left-chars.length, right-chars.length)
+
+task rune-text
+  take code, like number
+
+  like text
+
+  save codes, make list
+  push(codes, code)
+  back from-runes(codes)
+
+task all-has-word-match
+  take source, like text
+  take word, like text
+  take expected, like boolean
+
+  like boolean
+
+  back
+    and is-equal(ts-prelude-has-word(source, word), expected)
+      and(is-equal(runtime-prelude-has-word(source, word), expected), is-equal(rust-has-word(source, word), expected))
+
+task all-utf16-pairs-match
+  take samples, like list, like text
+
+  like boolean
+
+  walk samples
+    take left
+    walk samples
+      take right
+      save expected-less, reference-utf16-before(left, right)
+      save actual, utf16-order(left, right)
+      fork test, is-unequal(actual.is-less(), expected-less)
+        hold
+          back false
+  back true
+
+# ---- 1. Compiler instrumentation (compile/metrics.term) ----
+
+test 'metrics-enabled reads TERM_COMPILE_METRICS cleanly'
+  save had-prior, has-variable('TERM_COMPILE_METRICS')
+  save prior-value, variable('TERM_COMPILE_METRICS')
+
+  remove-variable('TERM_COMPILE_METRICS')
+  want hold, is-equal(metrics-enabled(), false)
+  want hold, is-equal(metrics-json-requested(), false)
+
+  set-variable('TERM_COMPILE_METRICS', '0')
+  want hold, is-equal(metrics-enabled(), false)
+
+  set-variable('TERM_COMPILE_METRICS', '1')
+  want hold, is-equal(metrics-enabled(), true)
+  want hold, is-equal(metrics-json-requested(), false)
+
+  set-variable('TERM_COMPILE_METRICS', 'json')
+  want hold, is-equal(metrics-enabled(), true)
+  want hold, is-equal(metrics-json-requested(), true)
+
+  fork test, had-prior
+    hold
+      set-variable('TERM_COMPILE_METRICS', prior-value)
+    miss
+      remove-variable('TERM_COMPILE_METRICS')
+
+test 'disabled metrics perform zero clock or RSS work'
+  save none-metrics, make none
+  save none-token, start-phase(none-metrics, 'parsing')
+  want hold, is-equal(none-token.active, false)
+  want hold, is-equal(none-token.started-nanoseconds, 0)
+  want hold, is-equal(end-phase(none-metrics, none-token), 0)
+  want hold, is-equal(sample-peak-rss(none-metrics), 0)
+  record-metric(none-metrics, 'files-read', 5)
+
+  save off-collector, create-compile-metrics(false)
+  want hold, is-equal(off-collector.enabled, false)
+  want hold, is-equal(off-collector.started-nanoseconds, 0)
+  want hold, is-equal(off-collector.peak-rss-bytes, 0)
+
+  save off-maybe, make some, off-collector
+  save off-token, start-phase(off-maybe, 'milling')
+  want hold, is-equal(off-token.active, false)
+  want hold, is-equal(end-phase(off-maybe, off-token), 0)
+  want hold, is-equal(sample-peak-rss(off-maybe), 0)
+  record-metric(off-maybe, 'modules-milled', 3)
+  want hold, is-equal(off-collector.counters.keys().length, 0)
+  want hold, is-equal(off-collector.phase-microseconds.keys().length, 0)
+
+test 'enabled metrics track phases, counters, peak RSS, slowest ordering, and JSON output'
+  save collector, create-compile-metrics(true)
+  save active, make some, collector
+
+  save token, start-phase(active, 'parsing')
+  want hold, is-equal(token.active, true)
+  save elapsed, end-phase(active, token)
+  want hold, is-minimum(elapsed, 0)
+
+  save named-token, start-phase(active, 'milling')
+  want hold, is-equal(named-token.active, true)
+  save named-elapsed, end-phase-by-name(active, 'milling')
+  want hold, is-minimum(named-elapsed, 0)
+
+  record-phase-microseconds(active, 'type-checking', 4500)
+  record-phase-microseconds(active, 'emission', 12000)
+  record-phase-microseconds(active, 'proof-checking', 4500)
+  record-phase-microseconds(active, 'cache-keys', 800)
+
+  record-metric(active, 'files-read', 10)
+  record-metric(active, 'files-read', 2)
+  record-metric(active, 'hashes-computed', 42)
+  record-metric(active, 'ts-dictionary-passes', 0)
+
+  record-declaration
+    active
+    make declaration-timing
+      bind name, 'alpha'
+      bind file, 'mod-a.term'
+      bind check-microseconds, 500
+      bind proof-microseconds, 200
+      bind optimize-microseconds, 100
+      bind emit-microseconds, 200
+      bind total-microseconds, 1000
+  record-declaration
+    active
+    make declaration-timing
+      bind name, 'heavy'
+      bind file, 'mod-b.term'
+      bind check-microseconds, 3000
+      bind proof-microseconds, 5000
+      bind optimize-microseconds, 1000
+      bind emit-microseconds, 1000
+      bind total-microseconds, 10000
+
+  save rss-sample, sample-peak-rss(active)
+  want hold, is-minimum(rss-sample, 0)
+  want hold, is-minimum(collector.peak-rss-bytes, rss-sample)
+
+  # Slowest phases: emission (12000) > proof-checking (4500) > type-checking (4500) (alphabetical tie-break)
+  save top-three, slowest-phases(collector, 3)
+  want hold, is-equal(top-three.length, 3)
+  want hold, is-equal(get(top-three, 0).name, 'emission')
+  want hold, is-equal(get(top-three, 0).microseconds, 12000)
+  want hold, is-equal(get(top-three, 1).name, 'proof-checking')
+  want hold, is-equal(get(top-three, 2).name, 'type-checking')
+
+  # Slowest declarations
+  save top-decl, slowest-declarations(collector, 1)
+  want hold, is-equal(top-decl.length, 1)
+  want hold, is-equal(get(top-decl, 0).name, 'heavy')
+
+  # Human table formatting
+  save formatted, format-timings(collector, 5)
+  want hold, contains(formatted, 'Compiler timings')
+  want hold, contains(formatted, 'emission')
+  want hold, contains(formatted, 'files-read')
+  want hold, contains(formatted, 'mod-b.term::heavy')
+
+  # Machine JSON formatting (valid JSON + snake_case schema)
+  save json-text, timings-json(collector, 3)
+  save parsed, json-parse(json-text)
+  want hold, is-equal(json-as-number(json-field(parsed, 'schema_version')), 1)
+  want hold, is-equal(json-as-boolean(json-field(parsed, 'enabled')), true)
+  save counters-json, json-field(parsed, 'counters')
+  want hold, is-equal(json-as-number(json-field(counters-json, 'files_read')), 12)
+  want hold, is-equal(json-as-number(json-field(counters-json, 'hashes_computed')), 42)
+  save slowest-json, json-field(parsed, 'slowest_phases')
+  want hold, is-equal(json-array-size(slowest-json), 3)
+  want hold, is-equal(json-as-text(json-field(json-array-item(slowest-json, 0), 'name')), 'emission')
+  save decls-json, json-field(parsed, 'slowest_declarations')
+  want hold, is-equal(json-array-size(decls-json), 2)
+  want hold, is-equal(json-as-text(json-field(json-array-item(decls-json, 0), 'name')), 'heavy')
+
+# ---- 2. Zero-alloc utf16-order parity (check/eliminate.term) ----
+
+test 'utf16-order matches UTF-16 code-unit order across ASCII, BMP, PUA, and astral text'
+  save pua-start, rune-text(57344)
+  save pua-high, rune-text(65535)
+  save bmp-before-surrogate, rune-text(55295)
+  save astral-first, rune-text(65536)
+  save astral-emoji, rune-text(128512)
+  save astral-next, rune-text(128513)
+
+  save samples, make list
+  push(samples, '')
+  push(samples, 'A')
+  push(samples, 'Z')
+  push(samples, 'a')
+  push(samples, 'a-b')
+  push(samples, 'a_b')
+  push(samples, 'ab')
+  push(samples, 'b')
+  push(samples, 'alpha')
+  push(samples, 'beta')
+  push(samples, bmp-before-surrogate)
+  push(samples, astral-first)
+  push(samples, astral-emoji)
+  push(samples, astral-next)
+  push(samples, pua-start)
+  push(samples, pua-high)
+  push(samples, 'prefix{astral-emoji}')
+  push(samples, 'prefix{pua-start}')
+
+  # Every ordered pair must match reference-utf16-before exactly.
+  want hold, all-utf16-pairs-match(samples)
+
+  # Key UTF-16 vs scalar divergence: astral U+1F600 (0xD83D) sorts BEFORE PUA U+E000.
+  want hold, utf16-order(astral-emoji, pua-start).is-less()
+  want hold, not(utf16-order(pua-start, astral-emoji).is-less())
+  want hold, utf16-order(bmp-before-surrogate, astral-first).is-less()
+
+  # Sorting a scrambled list produces exact UTF-16 order.
+  save scrambled, make list
+  push(scrambled, pua-start)
+  push(scrambled, 'z')
+  push(scrambled, astral-emoji)
+  push(scrambled, 'a')
+  push(scrambled, bmp-before-surrogate)
+  save sorted, sort(scrambled, utf16-order)
+  want hold, is-equal(get(sorted, 0), 'a')
+  want hold, is-equal(get(sorted, 1), 'z')
+  want hold, is-equal(get(sorted, 2), bmp-before-surrogate)
+  want hold, is-equal(get(sorted, 3), astral-emoji)
+  want hold, is-equal(get(sorted, 4), pua-start)
+
+# ---- 3. Linear has-word parity across all 3 emitter modules ----
+
+test 'linear has-word preserves exact word-boundary semantics across all edge cases'
+  want hold, all-has-word-match('foo', 'foo', true)
+  want hold, all-has-word-match('foo bar', 'foo', true)
+  want hold, all-has-word-match('bar foo', 'foo', true)
+  want hold, all-has-word-match('(foo)', 'foo', true)
+  want hold, all-has-word-match('a.foo()', 'foo', true)
+  want hold, all-has-word-match('foo_bar', 'foo', false)
+  want hold, all-has-word-match('bar_foo', 'foo', false)
+  want hold, all-has-word-match('xfoo', 'foo', false)
+  want hold, all-has-word-match('foox', 'foo', false)
+
+  # Consecutive occurrences must NOT produce a false boundary.
+  want hold, all-has-word-match('foofoo', 'foo', false)
+  want hold, all-has-word-match('foofoofoo', 'foo', false)
+  want hold, all-has-word-match('foofoo foo', 'foo', true)
+  want hold, all-has-word-match('foo foofoo', 'foo', true)
+  want hold, all-has-word-match('xfoofoo', 'foo', false)
+  want hold, all-has-word-match('foofoox', 'foo', false)
+
+  # Hyphenated and self-overlapping needles (e.g. runtime-prelude aliases).
+  want hold, all-has-word-match('env-variable', 'env-variable', true)
+  want hold, all-has-word-match('use env-variable;', 'env-variable', true)
+  want hold, all-has-word-match('myenv-variable', 'env-variable', false)
+  want hold, all-has-word-match('env-variable2', 'env-variable', false)
+  want hold, all-has-word-match('xa-a-a', 'a-a', true)
+  want hold, all-has-word-match('xa-a-ay', 'a-a', false)
+  want hold, all-has-word-match('xa-a-a-ay', 'a-a', true)
+
+  # Empty inputs.
+  want hold, all-has-word-match('', 'foo', false)
+  want hold, all-has-word-match('', '', false)
+  want hold, all-has-word-match('abc', '', true)
+  want hold, all-has-word-match('   ', '', false)
+
+  # Astral Unicode boundaries.
+  save emoji, rune-text(128512)
+  want hold, all-has-word-match('{emoji}foo{emoji}', 'foo', true)
+  want hold, all-has-word-match('{emoji}foo_bar{emoji}', 'foo', false)
+
+test 'linear has-word scales linearly on large emitted source text'
+  save chunks, make list
+  save index, 0
+  walk test
+    hook test, is-below(index, 2000)
+    hook hold
+      push(chunks, 'fn helper_term_deterministic_check_{index}(x: i64) -> i64 \{ x + 1 \}\n')
+      save index, add(index, 1)
+  save large-miss, join(chunks, '')
+  want hold, all-has-word-match(large-miss, 'term_deterministic', false)
+  save large-hit, '{large-miss}\nlet flag = term_deterministic::is_enabled();\n'
+  want hold, all-has-word-match(large-hit, 'term_deterministic', true)
+
+# ---- 4. Hoisted keyword sets & memoized identifier caches ----
+
+test 'rust-names hoisted keyword sets and caches preserve exact output'
+  want hold, is-equal(rust-snake('match'), 'match_')
+  want hold, is-equal(rust-snake('type'), 'type_')
+  want hold, is-equal(rust-snake('async'), 'async_')
+  want hold, is-equal(rust-snake('main'), 'main_')
+  want hold, is-equal(rust-snake('gen'), 'gen_')
+  want hold, is-equal(rust-snake('my-value-2'), 'my_value_2')
+  want hold, is-equal(rust-snake('2d-point'), '2d_point')
+  want hold, is-equal(rust-snake('café-latte'), 'café_latte')
+  want hold, is-equal(rust-vname('self'), 'slf')
+  want hold, is-equal(rust-vname('match'), 'match_')
+  want hold, is-equal(rust-pascal('option'), 'TermOption')
+  want hold, is-equal(rust-pascal('result'), 'TermResult')
+  want hold, is-equal(rust-pascal('vec'), 'TermVec')
+  want hold, is-equal(rust-pascal('self'), 'TermSelf')
+  want hold, is-equal(rust-pascal('sha-256'), 'Sha256')
+  want hold, is-equal(rust-pascal('my-form'), 'MyForm')
+
+  # Repeated lookups hit memo cache and remain identical.
+  want hold, is-equal(rust-snake('match'), 'match_')
+  want hold, is-equal(rust-snake('my-value-2'), 'my_value_2')
+  want hold, is-equal(rust-pascal('option'), 'TermOption')
+  want hold, is-equal(rust-pascal('sha-256'), 'Sha256')
+
+test 'swift-names hoisted keyword sets and caches preserve exact output'
+  want hold, is-equal(swift-escape('class'), '`class`')
+  want hold, is-equal(swift-escape('self'), '`self`')
+  want hold, is-equal(swift-escape('async'), '`async`')
+  want hold, is-equal(swift-escape('some'), '`some`')
+  want hold, is-equal(swift-escape('plain'), 'plain')
+  want hold, is-equal(swift-camelize('sha-256'), 'sha256')
+  want hold, is-equal(swift-camelize('my-widget'), 'myWidget')
+  want hold, is-equal(swift-vname('self'), 'slf')
+  want hold, is-equal(swift-camel('class'), '`class`')
+  want hold, is-equal(swift-pascal('data'), 'DataForm')
+  want hold, is-equal(swift-pascal('error'), 'ErrorForm')
+  want hold, is-equal(swift-pascal('result'), 'ResultForm')
+  want hold, is-equal(swift-pascal('task'), 'TaskForm')
+  want hold, is-equal(swift-pascal('my-widget'), 'MyWidget')
+
+  # Repeated lookups hit memo cache and remain identical.
+  want hold, is-equal(swift-escape('class'), '`class`')
+  want hold, is-equal(swift-camelize('sha-256'), 'sha256')
+  want hold, is-equal(swift-pascal('data'), 'DataForm')
+
+test 'kotlin-names hoisted keyword sets and caches preserve exact output'
+  want hold, is-equal(kotlin-raw-camel('sha-256'), 'sha256')
+  want hold, is-equal(kotlin-raw-camel('my-item'), 'myItem')
+  want hold, is-equal(kotlin-camel('main'), 'main_')
+  want hold, is-equal(kotlin-camel('kotlin'), 'kotlin_')
+  want hold, is-equal(kotlin-camel('fun'), '`fun`')
+  want hold, is-equal(kotlin-camel('val'), '`val`')
+  want hold, is-equal(kotlin-camel('when'), '`when`')
+  want hold, is-equal(kotlin-camel('object'), '`object`')
+  want hold, is-equal(kotlin-camel('my-value'), 'myValue')
+  want hold, is-equal(kotlin-pascal('result'), 'TermResult')
+  want hold, is-equal(kotlin-pascal('error'), 'TermError')
+  want hold, is-equal(kotlin-pascal('string-builder'), 'TermStringBuilder')
+  want hold, is-equal(kotlin-pascal('my-item'), 'MyItem')
+
+  # Astral leading character stays un-uppercased as before.
+  save emoji, rune-text(128512)
+  want hold, is-equal(kotlin-pascal('{emoji}node'), '{emoji}node')
+
+  # Repeated lookups hit memo cache and remain identical.
+  want hold, is-equal(kotlin-camel('when'), '`when`')
+  want hold, is-equal(kotlin-pascal('result'), 'TermResult')
+
+test 'ts-names hoisted keyword sets and caches preserve exact output'
+  want hold, is-equal(ts-to-camel('class'), 'class_')
+  want hold, is-equal(ts-to-camel('fetch'), 'fetch_')
+  want hold, is-equal(ts-to-camel('structured-clone'), 'structuredClone_')
+  want hold, is-equal(ts-to-camel('foo-bar'), 'fooBar')
+  want hold, is-equal(ts-to-camel('foo_bar'), 'fooBar')
+  want hold, is-equal(ts-to-constant('database-url'), 'DATABASE_URL')
+  want hold, is-equal(ts-to-member('to-json'), 'toJSON')
+  want hold, is-equal(ts-to-member('parse-url'), 'parseURL')
+  want hold, is-equal(ts-to-member('read-id'), 'readId')
+  want hold, is-equal(ts-to-member('http-api'), 'httpAPI')
+  want hold, is-equal(ts-to-pascal('set'), 'SetForm')
+  want hold, is-equal(ts-to-pascal('map'), 'MapForm')
+  want hold, is-equal(ts-to-pascal('error'), 'ErrorForm')
+  want hold, is-equal(ts-to-pascal('promise'), 'PromiseForm')
+  want hold, is-equal(ts-to-pascal('my-type'), 'MyType')
+  want hold, is-equal(ts-acronyms().length, 14)
+
+  # Repeated lookups hit memo cache and remain identical.
+  want hold, is-equal(ts-to-camel('class'), 'class_')
+  want hold, is-equal(ts-to-member('to-json'), 'toJSON')
+  want hold, is-equal(ts-to-pascal('promise'), 'PromiseForm')
+  want hold, is-equal(ts-to-constant('database-url'), 'DATABASE_URL')

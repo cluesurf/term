@@ -1281,7 +1281,21 @@ bind unread-by-a-compile, take name, like text
   like boolean
   case node
     role typescript
-      ["TERM_NATIVE_CACHE", "TERM_CACHE_HOME", "TERM_GATE_TRACK", "TERM_WINDOW_AWAY", "TERM_SYSTEM_TEMP", "TERM_MEMO", "TERM_HELD"].includes($name)
+      [
+        "TERM_NATIVE_CACHE",
+        "TERM_CACHE_HOME",
+        "TERM_GATE_TRACK",
+        "TERM_WINDOW_AWAY",
+        "TERM_SYSTEM_TEMP",
+        "TERM_MEMO",
+        "TERM_HELD",
+        "TERM_NO_TEST_CACHE",
+        "TERM_LAUNCH_CACHE",
+        "TERM_LAUNCH_TRACE",
+        "TERM_VERIFY_STRICT",
+        "TERM_REQUIRE_NATIVE",
+        "TERM_JOBS_BUDGET",
+      ].includes({name})
 
 # a build variable's value as the print says it, or nothing: NODE_OPTIONS without
 # the gate's read tracker
@@ -1302,6 +1316,471 @@ bind trimmed-program, take name, like text
   case node
     role typescript
       $name.replace(/\.ts$/, "")
+
+# ---- stat-before-hash, per-kind fingerprints, and 3-namespace LRU ----
+
+# strict content verification bypasses stat-before-hash so --verify, --stage-check,
+# and TERM_VERIFY_STRICT=1 always read and SHA-256 hash full file bytes
+task strict-content-hash-mode
+  like boolean
+
+  fork test
+    hook test, or(flag('--verify'), flag('--stage-check'))
+    hold
+      back true
+  fork test
+    hook test, is-equal(variable('TERM_VERIFY_STRICT'), '1')
+    hold
+      back true
+
+  back false
+
+# stat-before-hash file digest helper: checks cached [size, mtimeMs, sha256]
+# before reading and hashing unchanged files when strict mode is off
+bind make-stat-hasher, take previous, like dynamic
+  take filesystem, like dynamic
+  take digest, like dynamic
+  take strict, like boolean
+  like dynamic
+  case node
+    role typescript
+      (() => {
+        const previous = {previous} ?? {}
+        const fsApi = {filesystem}
+        const digestFn = {digest}
+        const strict = {strict}
+        const memo = new Map()
+        return (filePath) => {
+          if (memo.has(filePath)) {
+            return memo.get(filePath)
+          }
+          if (!fsApi.existsSync(filePath)) {
+            memo.set(filePath, undefined)
+            return undefined
+          }
+          if (!strict) {
+            const cached = previous[filePath]
+            if (Array.isArray(cached) && cached.length === 3) {
+              try {
+                const fileStat = fsApi.statSync(filePath)
+                if (fileStat.size === cached[0] && fileStat.mtimeMs === cached[1]) {
+                  memo.set(filePath, cached[2])
+                  return cached[2]
+                }
+              } catch {
+                // Fall through to full content read
+              }
+            }
+          }
+          let computed
+          try {
+            computed = digestFn(fsApi.readFileSync(filePath))
+          } catch {
+            computed = undefined
+          }
+          memo.set(filePath, computed)
+          return computed
+        }
+      })()
+
+# stat-before-hash observation wrapper: fast-paths `read` observations using
+# cached [size, mtimeMs, sha256] when strict mode is off
+bind make-stat-observer, take previous, like dynamic
+  take filesystem, like dynamic
+  take observer, like dynamic
+  take strict, like boolean
+  like dynamic
+  case node
+    role typescript
+      (() => {
+        const previous = {previous} ?? {}
+        const fsApi = {filesystem}
+        const observeFn = {observer}
+        const strict = {strict}
+        const memo = new Map()
+        return (operation, filePath) => {
+          const cacheKey = `${operation}\0${filePath}`
+          if (memo.has(cacheKey)) {
+            return memo.get(cacheKey)
+          }
+          if (!strict && operation === "read") {
+            const cached = previous[filePath]
+            if (Array.isArray(cached) && cached.length === 3) {
+              try {
+                const fileStat = fsApi.statSync(filePath)
+                if (fileStat.size === cached[0] && fileStat.mtimeMs === cached[1]) {
+                  memo.set(cacheKey, cached[2])
+                  return cached[2]
+                }
+              } catch {
+                // Fall through to full observation
+              }
+            }
+          }
+          const observed = observeFn(operation, filePath)
+          memo.set(cacheKey, observed)
+          return observed
+        }
+      })()
+
+# collect compact [size, mtimeMs, sha256] tuples for shims, run entries, units,
+# and traced file reads so the next warm run skips hashing unchanged files
+bind collect-manifest-stats, take term, like text
+  take filesystem, like dynamic
+  take table, like dynamic
+  take units, like dynamic
+  take shims, like dynamic
+  like dynamic
+  case node
+    role typescript
+      (() => {
+        const pathMod = process.getBuiltinModule("node:path")
+        const fsApi = {filesystem}
+        const rootDir = {term}
+        const stats = {}
+        const record = (filePath, knownHash) => {
+          if (typeof knownHash !== "string" || knownHash.length === 0 || knownHash.startsWith("throw:")) {
+            return
+          }
+          if (stats[filePath] !== undefined) {
+            return
+          }
+          try {
+            const fileStat = fsApi.statSync(filePath)
+            if (fileStat.isFile()) {
+              stats[filePath] = [fileStat.size, fileStat.mtimeMs, knownHash]
+            }
+          } catch {
+            // Skip files that disappeared before stat
+          }
+        }
+        const unitsDirectory = pathMod.join(rootDir, "host", "unit")
+        for (const [slug, unitRow] of Object.entries({units} ?? {})) {
+          record(pathMod.join(unitsDirectory, `${slug}.ts`), unitRow?.out)
+        }
+        for (const [shimKey, shimRow] of Object.entries({shims} ?? {})) {
+          const shimPath = pathMod.join(rootDir, shimKey)
+          record(shimPath, shimRow?.out)
+          if (typeof shimRow?.run === "string") {
+            record(shimPath.replace(/\.ts$/, "-run.ts"), shimRow.run)
+          }
+        }
+        for (const pair of {table} ?? []) {
+          const key = pair?.[0]
+          const value = pair?.[1]
+          if (typeof key === "string" && key.startsWith("read\0")) {
+            record(key.slice(5), value)
+          }
+        }
+        return stats
+      })()
+
+# list sorted source files under a relative compiler directory for per-kind
+# fingerprint computation
+bind list-kind-sources, take term, like text
+  take filesystem, like dynamic
+  take folder, like text
+  like list, like text
+  case node
+    role typescript
+      (() => {
+        const pathMod = process.getBuiltinModule("node:path")
+        const fsApi = {filesystem}
+        const base = pathMod.join({term}, {folder})
+        const collected = []
+        const visit = (directory) => {
+          if (!fsApi.existsSync(directory)) {
+            return
+          }
+          const entries = fsApi.readdirSync(directory, { withFileTypes: true })
+          entries.sort((left, right) => left.name.localeCompare(right.name))
+          for (const entry of entries) {
+            const full = pathMod.join(directory, entry.name)
+            if (entry.isDirectory()) {
+              visit(full)
+            } else if (entry.isFile() && (entry.name.endsWith(".term") || entry.name.endsWith(".tree"))) {
+              collected.push(full)
+            }
+          }
+        }
+        visit(base)
+        return collected
+      })()
+
+# digest a sorted list of files using the stat-before-hash helper
+bind digest-file-group, take term, like text
+  take files, like list, like text
+  take hasher, like dynamic
+  like text
+  case node
+    role typescript
+      (() => {
+        const pathMod = process.getBuiltinModule("node:path")
+        const hash = process.getBuiltinModule("node:crypto").createHash("sha256")
+        const rootDir = {term}
+        const hashFn = {hasher}
+        const unique = [...new Set({files})].sort()
+        for (const filePath of unique) {
+          const digest = hashFn(filePath)
+          if (typeof digest === "string") {
+            const relative = pathMod.relative(rootDir, filePath).split(pathMod.sep).join("/")
+            hash.update(`${relative} ${digest}\n`)
+          }
+        }
+        return hash.digest("hex")
+      })()
+
+# per-kind compiler fingerprints separating mill, check, ts-emit, environment,
+# and orchestration so unrelated edits do not invalidate every cached unit
+task compute-kind-fingerprints
+  take term, like text
+  take stage0-id, like text
+  take hasher, like dynamic
+  like dynamic
+
+  save fs, quiet()
+  save program, variable('TERM_TASK_PROGRAM')
+  save program-sha, ''
+
+  fork test
+    hook test, is-unequal(program, '')
+    hold
+      save program-sha, trimmed-program(node-path.basename(program))
+
+  save environment-lines, make list
+  environment-lines.push('schema {schema()}')
+  environment-lines.push('stage0 {stage0-id}')
+  environment-lines.push(node-line())
+
+  save units-print, and(flag('--units'), not(flag('--verify')))
+
+  walk environment-names()
+    take site, name variable-name
+    fork test
+      hook test
+        and is-build-variable(variable-name)
+          and(not(is-launch-only(variable-name)), not(unread-by-a-compile(variable-name)))
+      hold
+        save raw, environment-value(variable-name)
+        fork test
+          hook test
+            call has-build-value
+              bind name, variable-name
+              bind value, raw
+          hold
+            save value
+              printed-value
+                variable-name
+                call build-value
+                  bind name, variable-name
+                  bind value, raw
+                units-print
+                read term
+            fork test
+              hook test, is-something(value)
+              hold
+                environment-lines.push('env {variable-name}={value}')
+
+  save environment-print, digest-lines(environment-lines)
+
+  save orchestration-lines, make list
+  orchestration-lines.push('program {program-sha}')
+  save launcher-file, node-path.join(read(term), 'task', 'launch.mjs')
+  save launcher-digest, apply-one(hasher, launcher-file)
+
+  fork test
+    hook test, is-something(launcher-digest)
+    hold
+      orchestration-lines.push('launcher {launcher-digest}')
+
+  save orchestration-print, digest-lines(orchestration-lines)
+
+  # mill kind: parser and mill/template/loading front-end files
+  save mill-files, list-kind-sources(read(term), fs, 'deck/compiler/code/parser')
+  save mill-named, make list
+  mill-named.push('deck/compiler/code/compile/unit-mill.term')
+  mill-named.push('deck/compiler/code/compile/minting.term')
+  mill-named.push('deck/compiler/code/compile/minting-flow.term')
+  mill-named.push('deck/compiler/code/compile/minting-forms.term')
+  mill-named.push('deck/compiler/code/compile/minting-reads.term')
+  mill-named.push('deck/compiler/code/compile/minting-routes.term')
+  mill-named.push('deck/compiler/code/compile/minting-rules.term')
+  mill-named.push('deck/compiler/code/compile/minting-values.term')
+  mill-named.push('deck/compiler/code/compile/minting-views.term')
+  mill-named.push('deck/compiler/code/compile/templates.term')
+  mill-named.push('deck/compiler/code/compile/loading.term')
+  mill-named.push('deck/compiler/code/compile/loading-parses.term')
+  mill-named.push('deck/compiler/code/compile/mill-grammar.term')
+  mill-named.push('deck/compiler/code/compile/mill-grammar-text.term')
+  mill-named.push('deck/compiler/code/compile/mill-running.term')
+  mill-named.push('deck/compiler/code/compile/mine-text.term')
+  mill-named.push('deck/compiler/code/compile/block-split.term')
+  mill-named.push('deck/compiler/code/compile/incremental-parsing.term')
+
+  walk mill-named
+    take site, name relative-file
+    mill-files.push(node-path.join(read(term), relative-file))
+
+  save mill-print, digest-file-group(read(term), mill-files, hasher)
+
+  # check kind: type, effect, trait, and proof checker files
+  save check-files, list-kind-sources(read(term), fs, 'deck/compiler/code/check')
+  save check-print, digest-file-group(read(term), check-files, hasher)
+
+  # ts-emit kind: TypeScript codegen and port-prelude files (excludes Rust/Swift/Kotlin/CLI)
+  save ts-emit-files, make list
+  ts-emit-files.push(node-path.join(read(term), 'deck/compiler/code/compile/ts-preludes.term'))
+  ts-emit-files.push(node-path.join(read(term), 'deck/compiler/code/compile/ts-names.term'))
+  ts-emit-files.push(node-path.join(read(term), 'deck/compiler/code/compile/program-emit.term'))
+  ts-emit-files.push(node-path.join(read(term), 'deck/compiler/code/compile/runtime-prelude.term'))
+  ts-emit-files.push(node-path.join(read(term), 'task/port-prelude.term'))
+  save ts-emit-print, digest-file-group(read(term), ts-emit-files, hasher)
+
+  back make-kind-fingerprints(environment-print, orchestration-print, mill-print, check-print, ts-emit-print)
+
+bind make-kind-fingerprints, take environment, like text
+  take orchestration, like text
+  take mill, like text
+  take check, like text
+  take emit, like text
+  like dynamic
+  case node
+    role typescript
+      ({
+        environment: {environment},
+        orchestration: {orchestration},
+        mill: {mill},
+        check: {check},
+        tsEmit: {emit},
+      })
+
+# compare per-kind fingerprints; returns undefined when only orchestration changed
+# (or everything matches), otherwise names the specific semantic kind that moved
+bind fingerprints-change-reason, take previous, like dynamic
+  take current, like dynamic
+  like dynamic
+  case node
+    role typescript
+      (() => {
+        const previous = {previous}
+        const current = {current}
+        if (!previous || !current) {
+          return "the fingerprint moved"
+        }
+        if (previous.environment !== current.environment) {
+          return "environment fingerprint moved"
+        }
+        if (previous.mill !== current.mill) {
+          return "mill fingerprint moved"
+        }
+        if (previous.check !== current.check) {
+          return "check fingerprint moved"
+        }
+        if (previous.tsEmit !== current.tsEmit) {
+          return "ts-emit fingerprint moved"
+        }
+        return undefined
+      })()
+
+# compute the unit-store namespace from stage0 + environment + tsEmit so
+# orchestration-only edits reuse the existing compiled unit store
+task unit-namespace-for
+  take stage0-id, like text
+  take print, like dynamic
+  take kind-prints, like dynamic
+  like text
+
+  fork test
+    hook test, and(is-something(kind-prints), is-something(kind-prints.environment))
+    hold
+      back cut-to(sha('stage0 {stage0-id}\nenv {kind-prints.environment}\nemit {kind-prints.ts-emit}'), 32)
+
+  back cut-to(sha('stage0 {stage0-id}\nport-build {print}'), 32)
+
+# bounded 3-namespace LRU cache maintenance for port-unit and port-unit-stage1:
+# promotes active-namespace to most-recent in lru.json and evicts only entries
+# beyond the cap (default 3) so branch switches stay warm
+bind prune-namespace-lru, take store, like text
+  take namespace, like text
+  take filesystem, like dynamic
+  take readonly, like boolean
+  take limit, like number
+  like number
+  case node
+    role typescript
+      (() => {
+        const pathMod = process.getBuiltinModule("node:path")
+        const fsApi = {filesystem}
+        const root = {store}
+        const active = {namespace}
+        const cap = Math.max(1, {limit} || 3)
+        if (!fsApi.existsSync(root)) {
+          return 0
+        }
+        const lruPath = pathMod.join(root, "lru.json")
+        let order = []
+        if (fsApi.existsSync(lruPath)) {
+          try {
+            const parsed = JSON.parse(fsApi.readFileSync(lruPath, "utf8"))
+            if (Array.isArray(parsed?.order)) {
+              order = parsed.order.filter((entry) => typeof entry === "string" && entry.length > 0)
+            }
+          } catch {
+            order = []
+          }
+        }
+        const existingDirs = []
+        for (const entry of fsApi.readdirSync(root, { withFileTypes: true })) {
+          if (entry.isDirectory()) {
+            existingDirs.push(entry.name)
+          }
+        }
+        const dirSet = new Set(existingDirs)
+        const nextOrder = [active]
+        for (const name of order) {
+          if (name !== active && dirSet.has(name) && !nextOrder.includes(name)) {
+            nextOrder.push(name)
+          }
+        }
+        const unranked = existingDirs
+          .filter((name) => name !== active && !nextOrder.includes(name))
+          .map((name) => {
+            let mtimeMs = 0
+            try {
+              mtimeMs = fsApi.statSync(pathMod.join(root, name)).mtimeMs
+            } catch {
+              mtimeMs = 0
+            }
+            return { name, mtimeMs }
+          })
+          .sort((left, right) => right.mtimeMs - left.mtimeMs || left.name.localeCompare(right.name))
+        for (const entry of unranked) {
+          nextOrder.push(entry.name)
+        }
+        const kept = nextOrder.slice(0, cap)
+        const evicted = nextOrder.slice(cap)
+        let dropped = 0
+        if (!{readonly}) {
+          for (const staleName of evicted) {
+            if (staleName !== active && dirSet.has(staleName)) {
+              try {
+                fsApi.rmSync(pathMod.join(root, staleName), { recursive: true, force: true })
+                dropped += 1
+              } catch {
+                // Ignore concurrent removal
+              }
+            }
+          }
+          try {
+            const tempPath = `${lruPath}.${process.pid}.part`
+            fsApi.writeFileSync(tempPath, `${JSON.stringify({ schema: 1, limit: cap, order: kept }, null, 2)}\n`)
+            fsApi.renameSync(tempPath, lruPath)
+          } catch {
+            // Non-fatal if lru.json cannot be updated
+          }
+        }
+        return dropped
+      })()
 
 # ---- the jobs ----
 bind default-jobs, like number
@@ -4954,10 +5433,22 @@ bind make-units-manifest, take stage, like text
   take units, like dynamic
   take shims, like dynamic
   take deps, like dynamic
+  take fingerprints, like dynamic
+  take stats, like dynamic
   like dynamic
   case node
     role typescript
-      ({ schema: 3, stage0: $stage, fingerprint: $print, table: $table, units: $units, shims: $shims, ...($deps !== undefined ? { deps: $deps } : {}) })
+      ({
+        schema: 3,
+        stage0: {stage},
+        fingerprint: {print},
+        table: {table},
+        units: {units},
+        shims: {shims},
+        ...({deps} !== undefined ? { deps: {deps} } : {}),
+        ...({fingerprints} !== undefined ? { fingerprints: {fingerprints} } : {}),
+        ...({stats} !== undefined ? { stats: {stats} } : {}),
+      })
 
 bind never-table, like dynamic
   case node
@@ -5068,6 +5559,12 @@ task units-why
   take previous, like dynamic
   take stage0-id, like text
   take print, like dynamic
+  take kind-prints, like dynamic
+    fall build-nothing()
+  take hasher, like dynamic
+    fall build-nothing()
+  take observer, like dynamic
+    fall build-nothing()
   like dynamic
 
   fork test
@@ -5090,7 +5587,31 @@ task units-why
   fork test
     hook test, is-unequal(previous.fingerprint, print)
     hold
+      fork test
+        hook test, and(is-something(kind-prints), is-something(member(previous, 'fingerprints')))
+        hold
+          save kind-reason
+            fingerprints-change-reason(member(previous, 'fingerprints'), kind-prints)
+          fork test
+            hook test, is-something(kind-reason)
+            hold
+              back kind-reason
+          back 'orchestration fingerprint moved'
       back 'the fingerprint moved'
+
+  save active-hasher, hasher
+  fork test
+    hook test, is-nothing(active-hasher)
+    hold
+      save active-hasher
+        make-stat-hasher(member(previous, 'stats'), quiet(), sha, strict-content-hash-mode())
+
+  save active-observer, observer
+  fork test
+    hook test, is-nothing(active-observer)
+    hold
+      save active-observer
+        make-stat-observer(member(previous, 'stats'), quiet(), observe, strict-content-hash-mode())
 
   save shims, member(previous, 'shims')
   save chosen, new-set()
@@ -5112,8 +5633,8 @@ task units-why
           back '{module} has no good row'
       fork test
         hook test
-          or is-unequal(hash-of(shim-path), row.out)
-            and(is-something(row.run), is-unequal(hash-of(run-path-of(shim-path)), row.run))
+          or is-unequal(apply-one(active-hasher, shim-path), row.out)
+            and(is-something(row.run), is-unequal(apply-one(active-hasher, run-path-of(shim-path)), row.run))
         hold
           back '{key} is not what the last run wrote'
 
@@ -5154,7 +5675,7 @@ task units-why
 
     fork test
       hook test
-        is-unequal(hash-of(node-path.join(units-at, '{slug}.ts')), pair.1.out)
+        is-unequal(apply-one(active-hasher, node-path.join(units-at, '{slug}.ts')), pair.1.out)
       hold
         back 'host/unit/{slug}.ts is not what the last run wrote'
 
@@ -5187,7 +5708,7 @@ task units-why
       hold
         back 'the last run cannot key a skip (it saw a file move, failed, or chose entries)'
     fork test
-      hook test, is-unequal(observe(key-op(seen.0), key-path(seen.0)), seen.1)
+      hook test, is-unequal(apply-two(active-observer, key-op(seen.0), key-path(seen.0)), seen.1)
       hold
         save op, key-op(seen.0)
         save moved, node-path.relative(read(term), key-path(seen.0))
@@ -5655,8 +6176,13 @@ task units-main
 
       back
 
+  save strict-hash, strict-content-hash-mode()
+  save stat-hash, make-stat-hasher(member(previous, 'stats'), fs, sha, strict-hash)
+  save stat-obs, make-stat-observer(member(previous, 'stats'), fs, observe, strict-hash)
+  save kind-prints, compute-kind-fingerprints(read(term), stage0-id, stat-hash)
   save entries, entry-count(planned.decks)
-  save why, units-why(read(term), planned, only, previous, stage0-id, print)
+  save why
+    units-why read(term), planned, only, previous, stage0-id, print, kind-prints, stat-hash, stat-obs
 
   fork test
     hook test, is-nothing(why)
@@ -5697,19 +6223,28 @@ task units-main
         make-selector-item(one.root, planned-file.file, read(name), shim-key, shim-path, run-path-of(shim-path))
 
   save forced, force-full-flag()
-  save memo-hash, memoized-hash-fn(hash-of)
-  save memo-obs, memoized-observe-fn(observe)
+  save effective-print, print
+
+  fork test
+    hook test
+      and is-something(previous)
+        and is-unequal(previous.fingerprint, print)
+          and is-something(member(previous, 'fingerprints'))
+            is-nothing(fingerprints-change-reason(member(previous, 'fingerprints'), kind-prints))
+    hold
+      save effective-print, previous.fingerprint
+
   save selection
     select-dirty-entries
       read term
       selector-items
       previous
       stage0-id
-      print
+      effective-print
       is-something(forced)
       only
-      memo-obs
-      memo-hash
+      stat-obs
+      stat-hash
   save dirty-indices, selection.dirty
   save skipped-indices, selection.skipped
   save counts, new-counts()
@@ -5786,23 +6321,13 @@ task units-main
         hold
           raise-text 'stage0 {id} exports no {lacking}, which --units compiles with. Pin it again from this working tree: pnpm --dir {term} run stage0:pin'
 
-      save namespace, cut-to(sha('stage0 {id}\nport-build {print}'), 32)
+      save namespace, unit-namespace-for(id, print, kind-prints)
       save unit-store, project-home(read(term), 'port-unit')
       save store, node-path.join(unit-store, namespace)
-      save dropped, 0
 
-      # only the current namespace is kept: one that is not is a stage0 or a
-      # port-build nobody runs here any more
-      fork test
-        hook test, fs.exists-sync(unit-store)
-        hold
-          walk fs.readdir-sync(unit-store)
-            take site, name old
-            fork test
-              hook test, and(is-unequal(old, namespace), not(check))
-              hold
-                node-fs.rm-sync(node-path.join(unit-store, old), remove-options())
-                save dropped, add(dropped, 1)
+      # retain the 3 most recently used unit-store namespaces (bounded LRU) so
+      # branch and worktree switches reuse compiled units without cold rebuilds
+      save dropped, prune-namespace-lru(unit-store, namespace, fs, check, 3)
 
       save store-new, ' (new)'
 
@@ -5816,7 +6341,7 @@ task units-main
       fork test
         hook test, is-above(dropped, 0)
         hold
-          save store-dropped, ', {dropped} old namespace(s) removed'
+          save store-dropped, ', {dropped} old namespace(s) evicted (LRU cap 3)'
 
       save store-name, node-path.relative(read(term), store)
       log('  units store {store-name}{store-new}{store-dropped}')
@@ -6358,11 +6883,14 @@ task units-main
       unit-natives
       member(previous, 'deps')
 
+  save manifest-stats
+    collect-manifest-stats(read(term), fs, table, unit-rows, shim-rows)
+
   fork test
     hook test, not(check)
     hold
       write-units-manifest manifest-path
-        make-units-manifest(id, print, table, unit-rows, shim-rows, manifest-deps)
+        make-units-manifest(id, print, table, unit-rows, shim-rows, manifest-deps, kind-prints, manifest-stats)
 
   save written, 0
 
@@ -6584,16 +7112,7 @@ task stage-two-units
   save namespace, cut-to(sha(step-lines(step1)), 32)
   save stage-store, project-home(read(term), 'port-unit-stage1')
   save store, node-path.join(stage-store, namespace)
-
-  fork test
-    hook test, fs.exists-sync(stage-store)
-    hold
-      walk fs.readdir-sync(stage-store)
-        take site, name old
-        fork test
-          hook test, is-unequal(old, namespace)
-          hold
-            node-fs.rm-sync(node-path.join(stage-store, old), remove-options())
+  prune-namespace-lru(stage-store, namespace, fs, false, 3)
 
   save counts, stage-unit-counts()
   save made, new-map()
