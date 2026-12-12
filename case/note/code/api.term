@@ -38,7 +38,9 @@ load @term/application/http/http
   find route
   find server
   find route-server
-  find find-node
+  find lookup-route
+  find format-allow-header
+  find set-header
   find bind-params
 
 load @term/application/http/body
@@ -77,14 +79,14 @@ load ./store
   find todos-to-json
   find stats-to-json
   find projects-to-json
-  find create-todo
+  find create-todo-checked
   find get-todo
   find list-todos
-  find update-todo
-  find toggle-todo
-  find archive-todo
-  find delete-todo
-  find clear-completed
+  find update-todo-checked
+  find toggle-todo-checked
+  find archive-todo-checked
+  find delete-todo-checked
+  find clear-completed-checked
   find list-projects
   find store-stats
 
@@ -113,6 +115,9 @@ task attach-headers
       bind status, res.status
       bind body, res.body
       bind headers, out
+      bind extra-headers, res.extra-headers
+      bind stream, res.stream
+      bind upstream, res.upstream
 
 task ok-json
   take payload, like dynamic
@@ -317,6 +322,8 @@ task render-page-response
 task render-form-error-page
   take store, like todo-store
   take message, like text
+  take status, like u16
+    fall 400
 
   like response
 
@@ -327,7 +334,7 @@ task render-form-error-page
       like text
       like text
     make hash
-  back render-page-response(400, load-home-page-data(store, empty-query, message))
+  back render-page-response(status, load-home-page-data(store, empty-query, message))
 
 task handle-home
   take store, like todo-store
@@ -420,8 +427,8 @@ task handle-create-todo
           link invalid
           back attach-headers(invalid)
         case none
-          host created
-            create-todo
+          sift
+            create-todo-checked
               bind store, store
               bind title, title-raw
               bind notes, notes
@@ -429,7 +436,12 @@ task handle-create-todo
               bind item-priority, chosen-priority
               bind due, due
               bind tags, tags
-          back created-json(todo-to-json(created))
+            case okay
+              link created
+              back created-json(todo-to-json(created))
+            case error
+              link reason
+              back json-error(500, 'failed to persist store: {reason}')
 
 task handle-form-create
   take store, like todo-store
@@ -460,15 +472,25 @@ task handle-form-create
         hold
           back json-error(400, 'invalid priority')
       back render-form-error-page(store, 'Invalid priority. Use low, medium, high, or urgent.')
-  create-todo
-    bind store, store
-    bind title, title-raw
-    bind notes, read-param(form-data, 'notes', '')
-    bind project, read-param(form-data, 'project', '')
-    bind item-priority, chosen-priority
-    bind due, read-param(form-data, 'due', '')
-    bind tags, parse-tags(read-param(form-data, 'tags', ''))
-  back attach-headers(redirect('/'))
+  sift
+    create-todo-checked
+      bind store, store
+      bind title, title-raw
+      bind notes, read-param(form-data, 'notes', '')
+      bind project, read-param(form-data, 'project', '')
+      bind item-priority, chosen-priority
+      bind due, read-param(form-data, 'due', '')
+      bind tags, parse-tags(read-param(form-data, 'tags', ''))
+    case okay
+      link created
+      read created
+      back attach-headers(redirect('/'))
+    case error
+      link reason
+      fork test, accepts-json(req)
+        hold
+          back json-error(500, 'failed to persist store: {reason}')
+      back render-form-error-page(store, 'Failed to save changes: {reason}', 500)
 
 task handle-update-todo
   take store, like todo-store
@@ -550,24 +572,42 @@ task handle-update-todo
           link invalid
           back attach-headers(invalid)
         case none
-          back todo-or-404(update-todo(store, id, patch))
+          sift update-todo-checked(store, id, patch)
+            case okay
+              link updated
+              back todo-or-404(updated)
+            case error
+              link reason
+              back json-error(500, 'failed to persist store: {reason}')
 
 task handle-clear-completed
   take store, like todo-store
 
   like response
 
-  host obj, make-object()
-  set-field(obj, 'removed', from-number(to-decimal(clear-completed(store))))
-  back ok-json(obj)
+  sift clear-completed-checked(store)
+    case okay
+      link removed
+      host obj, make-object()
+      set-field(obj, 'removed', from-number(to-decimal(removed)))
+      back ok-json(obj)
+    case error
+      link reason
+      back json-error(500, 'failed to persist store: {reason}')
 
 task handle-form-clear
   take store, like todo-store
 
   like response
 
-  clear-completed(store)
-  back attach-headers(redirect('/'))
+  sift clear-completed-checked(store)
+    case okay
+      link removed
+      read removed
+      back attach-headers(redirect('/'))
+    case error
+      link reason
+      back render-form-error-page(store, 'Failed to save changes: {reason}', 500)
 
 task apply-form-action
   take store, like todo-store
@@ -584,13 +624,34 @@ task apply-form-action
       link id
       fork test, is-equal(kind, 'toggle')
         hold
-          toggle-todo(store, id)
+          sift toggle-todo-checked(store, id)
+            case okay
+              link updated
+              read updated
+              back attach-headers(redirect('/'))
+            case error
+              link reason
+              back render-form-error-page(store, 'Failed to save changes: {reason}', 500)
       fork test, is-equal(kind, 'archive')
         hold
-          archive-todo(store, id)
+          sift archive-todo-checked(store, id)
+            case okay
+              link updated
+              read updated
+              back attach-headers(redirect('/'))
+            case error
+              link reason
+              back render-form-error-page(store, 'Failed to save changes: {reason}', 500)
       fork test, is-equal(kind, 'delete')
         hold
-          delete-todo(store, id)
+          sift delete-todo-checked(store, id)
+            case okay
+              link removed
+              read removed
+              back attach-headers(redirect('/'))
+            case error
+              link reason
+              back render-form-error-page(store, 'Failed to save changes: {reason}', 500)
     case none
       back attach-headers(redirect('/'))
   back attach-headers(redirect('/'))
@@ -619,16 +680,34 @@ task handle-todo-id-route
           back handle-update-todo(store, id, req)
       fork test, is-equal(action, 'delete')
         hold
-          fork test, delete-todo(store, id)
-            hold
-              host obj, make-object()
-              set-field(obj, 'deleted', from-number(to-decimal(id)))
-              back ok-json(obj)
-          back json-error(404, 'todo not found')
+          sift delete-todo-checked(store, id)
+            case okay
+              link removed
+              fork test, removed
+                hold
+                  host obj, make-object()
+                  set-field(obj, 'deleted', from-number(to-decimal(id)))
+                  back ok-json(obj)
+              back json-error(404, 'todo not found')
+            case error
+              link reason
+              back json-error(500, 'failed to persist store: {reason}')
       fork test, is-equal(action, 'toggle')
         hold
-          back todo-or-404(toggle-todo(store, id))
-      back todo-or-404(archive-todo(store, id))
+          sift toggle-todo-checked(store, id)
+            case okay
+              link toggled
+              back todo-or-404(toggled)
+            case error
+              link reason
+              back json-error(500, 'failed to persist store: {reason}')
+      sift archive-todo-checked(store, id)
+        case okay
+          link archived
+          back todo-or-404(archived)
+        case error
+          link reason
+          back json-error(500, 'failed to persist store: {reason}')
 
 tree push-simple-route
   take http-method
@@ -798,28 +877,6 @@ task build-web-server
     bind handler-task, handle-home
   back route-server(routes)
 
-task has-other-method
-  take api, like server
-  take segments, like list, like text
-
-  like boolean
-
-  mark private
-
-  host verbs, make list, 'GET', 'POST', 'PATCH', 'DELETE', 'PUT'
-
-  walk verbs
-    take verb
-    sift find-node(api.root, verb, segments, 0)
-      case some
-        link matched
-        fork test, is-minimum(matched.params.length, 0)
-          hold
-            back true
-      case none
-        turn next
-  back false
-
 task dispatch-api
   take api, like server
   take req, like request
@@ -838,18 +895,24 @@ task dispatch-api
             bind body, ''
             bind headers, empty-headers
       back make some, bind value, preflight
-  host segments, split(trim(req.path), '/')
-  sift find-node(api.root, method, segments, 0)
-    case some
-      link found
-      host params, bind-params(found.params, segments, make hash)
-      host reply, found.handle(req, params)
+  host clean-path, trim(req.path)
+  host segments, split(clean-path, '/')
+  sift lookup-route(api, method, clean-path)
+    case matched
+      link handler
+      host params, bind-params(handler.params, segments, make hash)
+      host reply, handler.handle(req, params)
       back make some, bind value, reply
-    case none
-      fork test, has-other-method(api, segments)
-        hold
-          back make some, bind value, json-error(405, 'method not allowed')
-      fork test, starts-with(trim(req.path), '/api/')
+    case method-not-allowed
+      link allowed
+      host denied
+        set-header
+          bind res, json-error(405, 'method not allowed')
+          bind name, 'Allow'
+          bind value, format-allow-header(allowed)
+      back make some, bind value, denied
+    case not-found
+      fork test, starts-with(clean-path, '/api/')
         hold
           back make some, bind value, json-error(404, 'not found')
       back make none

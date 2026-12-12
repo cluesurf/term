@@ -17,6 +17,9 @@ load ../../http
   find stream-writer
   find stream-producer
   find stream-close
+  find upstream-fetch
+  find current-body-limits
+  find is-text-content-type
 
 load ../../logging
   find begin-http-request-scope
@@ -27,6 +30,9 @@ load ../../logging
 
 load @term/base/clock
   find now, name monotonic-now
+
+load @term/base/bytes
+  find from-text
 
 load @term/base/log/event
   find no-log-error
@@ -72,7 +78,12 @@ bind node-listen
   take port, like number
   like dynamic
   case node
-    text '(process.getBuiltinModule(\'node:http\') as typeof import(\'node:http\')).createServer((incoming, outgoing) => \{ void $run(incoming, outgoing) \}).listen($port)'
+    role typescript
+      (process.getBuiltinModule('node:http') as typeof import('node:http'))
+        .createServer((incoming, outgoing) => {
+          void {run}(incoming, outgoing)
+        })
+        .listen({port})
 
 # in dev, `Cache-Control: no-store` on every answer, so the browser never serves a
 # stale `look.css`, `boot.js` or page
@@ -80,19 +91,27 @@ bind node-listen
 # the busting there)
 bind node-is-production, like boolean
   case node
-    text '(process.env.NODE_ENV === \'production\')'
+    role typescript
+      process.env.NODE_ENV === 'production'
 
 # the request's address as @hono/node-server read it: an absolute form as given,
 # else under its Host
 bind node-incoming-url, take incoming, like dynamic
   like dynamic
   case node
-    text '((incoming: \{ url?: string; headers: \{ host?: string \} \}): URL => \{ const path = incoming.url || \'\'; return /^https?:\\/\\//.test(path) ? new URL(path) : new URL(`http://$\{incoming.headers.host || \'localhost\'\}$\{path\}`) \})($incoming)'
+    role typescript
+      ((incoming: { url?: string; headers: { host?: string } }): URL => {
+        const path = incoming.url || ''
+        return /^https?:\/\//.test(path)
+          ? new URL(path)
+          : new URL(`http://${incoming.headers.host || 'localhost'}${path}`)
+      })({incoming})
 
 bind node-url-path, take url, like dynamic
   like text
   case node
-    text '($url as URL).pathname'
+    role typescript
+      ({url} as URL).pathname
 
 # the query string decoded, the last of a repeated name kept, as `new
 # Map(url.searchParams)` keeps it
@@ -101,12 +120,24 @@ bind node-url-query, take url, like dynamic
     like text
     like text
   case node
-    text 'new Map(($url as URL).searchParams)'
+    role typescript
+      new Map(({url} as URL).searchParams)
+
+# the ordered multi-value query pairs preserving repeated keys (`?tag=a&tag=b`)
+bind node-url-query-pairs, take url, like dynamic
+  like list, like header-pair
+  case node
+    role typescript
+      Array.from(({url} as URL).searchParams.entries(), ([name, value]) => ({
+        name,
+        value,
+      }))
 
 bind node-incoming-method, take incoming, like dynamic
   like text
   case node
-    text 'String(($incoming as \{ method?: string \}).method ?? \'GET\')'
+    role typescript
+      String(({incoming} as { method?: string }).method ?? 'GET')
 
 # the request's headers by lower-case name, repeated ones joined, as a Fetch
 # `Headers` built from the raw pairs gives
@@ -116,59 +147,136 @@ bind node-incoming-headers, take incoming, like dynamic
     like text
     like text
   case node
-    text '((raw: string[]): Map<string, string> => \{ const headers = new Headers(); for (let at = 0; at < raw.length; at += 2) \{ if (!raw[at]!.startsWith(\':\')) headers.append(raw[at]!, raw[at + 1]!) \} const out = new Map<string, string>(); headers.forEach((value, name) => out.set(name.toLowerCase(), value)); return out \})(($incoming as \{ rawHeaders: string[] \}).rawHeaders)'
+    role typescript
+      ((raw: string[]): Map<string, string> => {
+        const headers = new Headers()
+        for (let at = 0; at < raw.length; at += 2) {
+          if (!raw[at]!.startsWith(':')) {
+            headers.append(raw[at]!, raw[at + 1]!)
+          }
+        }
+        const out = new Map<string, string>()
+        headers.forEach((value, name) => out.set(name.toLowerCase(), value))
+        return out
+      })(({incoming} as { rawHeaders: string[] }).rawHeaders)
 
-# the request's body, every byte
-bind node-incoming-bytes, mark async
+# Read the request's wire body bytes with a hard byte budget enforced before
+# buffering. Checks declared Content-Length first for immediate refusal, then
+# counts every chunk as it arrives.
+bind node-read-body-bounded, mark async
   take incoming, like dynamic
+  take limit, like number
   like dynamic
   case node
-    text '(async (incoming: AsyncIterable<Buffer>): Promise<Buffer> => \{ const parts: Buffer[] = []; for await (const part of incoming) parts.push(part); return Buffer.concat(parts) \})($incoming)'
+    role typescript
+      (async (
+        incoming: AsyncIterable<Buffer> & { headers?: Record<string, string | string[] | undefined> },
+        limit: number,
+      ): Promise<{ tooLarge: boolean; bytes: Uint8Array }> => {
+        const rawLength = incoming.headers?.['content-length']
+        const declared = typeof rawLength === 'string' ? Number(rawLength) : Number.NaN
+        if (limit > 0 && Number.isFinite(declared) && declared > limit) {
+          return { tooLarge: true, bytes: new Uint8Array(0) }
+        }
+        const parts: Buffer[] = []
+        let total = 0
+        for await (const chunk of incoming) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+          total += buf.byteLength
+          if (limit > 0 && total > limit) {
+            return { tooLarge: true, bytes: new Uint8Array(0) }
+          }
+          parts.push(buf)
+        }
+        const merged = Buffer.concat(parts, total)
+        return {
+          tooLarge: false,
+          bytes: new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength),
+        }
+      })({incoming}, {limit})
+
+bind node-body-too-large, take read-result, like dynamic
+  like boolean
+  case node
+    role typescript
+      Boolean(({read-result} as { tooLarge: boolean }).tooLarge)
+
+bind node-body-result-bytes, take read-result, like dynamic
+  like bytes
+  case node
+    role typescript
+      ({read-result} as { bytes: Uint8Array }).bytes
 
 # the body as UTF-8 text, as a Fetch body's `text()` reads it (a byte-order mark
 # dropped)
-bind node-bytes-text, take bytes, like dynamic
+bind node-bytes-text, take bytes, like bytes
   like text
   case node
-    text 'new TextDecoder().decode($bytes as Buffer)'
+    role typescript
+      new TextDecoder().decode({bytes})
 
-bind node-bytes-base64, take bytes, like dynamic
+bind node-bytes-base64, take bytes, like bytes
   like text
   case node
-    text '($bytes as Buffer).toString(\'base64\')'
+    role typescript
+      Buffer.from({bytes}.buffer, {bytes}.byteOffset, {bytes}.byteLength).toString('base64')
 
 bind node-base64-bytes, take text, like text
   like dynamic
   case node
-    text 'Buffer.from($text, \'base64\')'
+    role typescript
+      Buffer.from({text}, 'base64')
 
 bind node-bytes-length, take bytes, like dynamic
   like number
   case node
-    text '($bytes as Buffer).length'
+    role typescript
+      ({bytes} as Uint8Array).byteLength
 
 bind node-encoding-word, take value, like text
   like text
   case node
-    text '$value.toLowerCase().trim()'
+    role typescript
+      {value}.toLowerCase().trim()
 
 # Zstandard came to node:zlib in node 22.15: on an older node there is none, read as
 # such, never a raise at load
 bind node-has-zstd, like boolean
   case node
-    text '(typeof (process.getBuiltinModule(\'node:zlib\') as \{ zstdCompressSync?: unknown \}).zstdCompressSync === \'function\')'
+    role typescript
+      typeof (process.getBuiltinModule('node:zlib') as { zstdCompressSync?: unknown }).zstdCompressSync === 'function'
 
 # the body unpacked, or nothing when it is past the limit or not Zstandard at all
-bind node-zstd-unpack, take bytes, like dynamic
+bind node-zstd-unpack, take bytes, like bytes
   take limit, like number
   like dynamic
   case node
-    text '((bytes: Buffer, limit: number): Buffer | undefined => \{ try \{ return (process.getBuiltinModule(\'node:zlib\') as unknown as \{ zstdDecompressSync: (packed: Buffer, options: \{ maxOutputLength: number \}) => Buffer \}).zstdDecompressSync(bytes, \{ maxOutputLength: limit \}) \} catch \{ return undefined \} \})($bytes, $limit)'
+    role typescript
+      ((bytes: Uint8Array, limit: number): Uint8Array | undefined => {
+        try {
+          const zlib = process.getBuiltinModule('node:zlib') as unknown as {
+            zstdDecompressSync: (packed: Uint8Array, options: { maxOutputLength: number }) => Buffer
+          }
+          const out = zlib.zstdDecompressSync(bytes, { maxOutputLength: limit })
+          return new Uint8Array(out.buffer, out.byteOffset, out.byteLength)
+        } catch {
+          return undefined
+        }
+      })({bytes}, {limit})
+
+bind node-as-bytes, take value, like dynamic
+  like bytes
+  case node
+    role typescript
+      {value} as Uint8Array
 
 bind node-zstd-pack, take bytes, like dynamic
   like dynamic
   case node
-    text '(process.getBuiltinModule(\'node:zlib\') as unknown as \{ zstdCompressSync: (plain: Buffer) => Buffer \}).zstdCompressSync($bytes as Buffer)'
+    role typescript
+      (process.getBuiltinModule('node:zlib') as unknown as {
+        zstdCompressSync: (plain: Buffer) => Buffer
+      }).zstdCompressSync({bytes} as Buffer)
 
 # the router's answer, settled: `handle-request` is not async, but the handler it
 # calls may be (a page route's is),
@@ -178,44 +286,188 @@ bind node-settle, mark async
   take answer, like response
   like response
   case node
-    text 'Promise.resolve($answer)'
+    role typescript
+      Promise.resolve({answer})
 
 bind node-is-absent, take value, like dynamic
   like boolean
   case node
-    text '($value == null)'
+    role typescript
+      ({value} == null)
 
 # whether an Accept-Encoding takes zstd, one with `q=0` refusing it
 bind node-accepts-zstd, take accept, like text
   like boolean
   case node
-    text '$accept.toLowerCase().split(\',\').some((part: string) => part.trim().split(\';\')[0] === \'zstd\' && !/;\\s*q=0(\\.0*)?\\s*$/.test(part.trim()))'
+    role typescript
+      {accept}
+        .toLowerCase()
+        .split(',')
+        .some((part: string) => {
+          const trimmed = part.trim()
+          return trimmed.split(';')[0] === 'zstd' && !/;\s*q=0(\.0*)?\s*$/.test(trimmed)
+        })
 
-# the upstream of a proxy route, fetched: its bytes and its content type
-bind node-fetch-upstream, mark async
-  take address, like text
-  like dynamic
+# Stream an upstream resource response onto `outgoing`, preserving exact upstream
+# status and safe end-to-end headers (`Content-Type`, `ETag`, `Cache-Control`,
+# etc.), applying timeout mapping (`504` on timeout, `502` on upstream outage),
+# and returning the final HTTP status code written to the wire.
+bind node-write-upstream, mark async
+  take incoming, like dynamic
+  take outgoing, like dynamic
+  take target-url, like text
+  take method, like text
+  take timeout-ms, like number
+  take given
+    like hash
+      like text
+      like text
+  take extra, like list, like header-pair
+  like number
   case node
-    text 'fetch($address).then(async (upstream: Response) => (\{ bytes: Buffer.from(await upstream.arrayBuffer()), type: upstream.headers.get(\'content-type\') ?? \'application/octet-stream\' \}))'
-
-bind node-upstream-bytes, take upstream, like dynamic
-  like dynamic
-  case node
-    text '($upstream as \{ bytes: Buffer \}).bytes'
-
-bind node-upstream-type, take upstream, like dynamic
-  like text
-  case node
-    text '($upstream as \{ type: string \}).type'
+    role typescript
+      (async (
+        incoming: any,
+        outgoing: any,
+        targetUrl: string,
+        method: string,
+        timeoutMs: number,
+        given: Map<string, string>,
+        extra: Array<{ name: string; value: string }>,
+      ): Promise<number> => {
+        const isHead = String(incoming?.method ?? '').toUpperCase() === 'HEAD'
+        const controller = new AbortController()
+        let timedOut = false
+        const timer = timeoutMs > 0
+          ? setTimeout(() => {
+              timedOut = true
+              controller.abort()
+            }, timeoutMs)
+          : null
+        const onClientClose = (): void => {
+          if (!outgoing.writableFinished) {
+            controller.abort()
+          }
+        }
+        if (typeof outgoing?.on === 'function') {
+          outgoing.on('close', onClientClose)
+        }
+        try {
+          const upstream = await fetch(targetUrl, {
+            method: isHead ? 'HEAD' : method || 'GET',
+            signal: controller.signal,
+          })
+          const record: Record<string, string | string[]> = {}
+          const pushHeader = (name: string, value: string): void => {
+            const lower = name.toLowerCase()
+            const found = Object.keys(record).find((key) => key.toLowerCase() === lower)
+            if (found !== undefined) {
+              const previous = record[found]!
+              record[found] = Array.isArray(previous)
+                ? [...previous, value]
+                : [previous, value]
+            } else {
+              record[name] = value
+            }
+          }
+          const safeHeaders = [
+            'content-type',
+            'etag',
+            'cache-control',
+            'last-modified',
+            'vary',
+            'content-disposition',
+            'accept-ranges',
+            'content-range',
+            'expires',
+          ]
+          for (const headerName of safeHeaders) {
+            const headerValue = upstream.headers.get(headerName)
+            if (headerValue !== null) {
+              record[headerName] = headerValue
+            }
+          }
+          if (record['content-type'] === undefined) {
+            record['content-type'] = 'application/octet-stream'
+          }
+          for (const [name, value] of given) {
+            record[name] = value
+          }
+          for (const pair of extra) {
+            pushHeader(pair.name, pair.value)
+          }
+          outgoing.writeHead(upstream.status, record)
+          if (isHead || !upstream.body) {
+            try {
+              await upstream.body?.cancel()
+            } catch {}
+            outgoing.end()
+            return upstream.status
+          }
+          const reader = upstream.body.getReader()
+          try {
+            while (!outgoing.writableEnded && !outgoing.destroyed) {
+              const { done, value } = await reader.read()
+              if (done) {
+                break
+              }
+              if (value && value.byteLength > 0) {
+                const ok = outgoing.write(value)
+                if (!ok) {
+                  await new Promise<void>((resolve) => {
+                    const cleanup = (): void => {
+                      outgoing.off?.('drain', onEvent)
+                      outgoing.off?.('close', onEvent)
+                      outgoing.off?.('error', onEvent)
+                    }
+                    const onEvent = (): void => {
+                      cleanup()
+                      resolve()
+                    }
+                    outgoing.on?.('drain', onEvent)
+                    outgoing.on?.('close', onEvent)
+                    outgoing.on?.('error', onEvent)
+                  })
+                }
+              }
+            }
+          } finally {
+            try {
+              reader.releaseLock()
+            } catch {}
+          }
+          if (!outgoing.writableEnded) {
+            outgoing.end()
+          }
+          return upstream.status
+        } catch {
+          const status = timedOut ? 504 : 502
+          const message = timedOut ? 'Gateway Timeout' : 'Bad Gateway'
+          if (!outgoing.headersSent) {
+            outgoing.writeHead(status, { 'content-type': 'text/plain; charset=UTF-8' })
+          }
+          if (!outgoing.writableEnded) {
+            outgoing.end(message)
+          }
+          return status
+        } finally {
+          if (timer !== null) {
+            clearTimeout(timer)
+          }
+          outgoing.off?.('close', onClientClose)
+        }
+      })({incoming}, {outgoing}, {target-url}, {method}, {timeout-ms}, {given}, {extra})
 
 bind node-text-body, take text, like text
   like dynamic
   case node
-    text '$text'
+    role typescript
+      {text}
 
 bind node-no-body, like dynamic
   case node
-    text 'null'
+    role typescript
+      null
 
 # `second`'s headers over `first`'s, as a JavaScript spread lays them: a name keeps
 # its first place, the later value
@@ -232,7 +484,8 @@ bind node-headers-over
     like text
     like text
   case node
-    text 'new Map([...$first, ...$second])'
+    role typescript
+      new Map([...{first}, ...{second}])
 
 # the answer written as @hono/node-server wrote hono's: the headers in the order
 # given, then any extra repeated header
@@ -250,11 +503,58 @@ bind node-write, take outgoing, like dynamic
   take body, like dynamic
   like void
   case node
-    text '((outgoing: \{ req?: \{ method?: string \}; writeHead: (status: number, headers: Record<string, string | string[]>) => void; end: (body?: string | Uint8Array) => void \}, status: number, headers: Map<string, string>, extra: Array<\{ name: string; value: string \}>, given: string | Uint8Array | null): void => \{ const body = outgoing.req?.method === \'HEAD\' ? null : given; const record: Record<string, string | string[]> = \{\}; const pushHeader = (name: string, value: string): void => \{ const lower = name.toLowerCase(); const found = Object.keys(record).find((k) => k.toLowerCase() === lower); if (found !== undefined) \{ const prev = record[found]!; record[found] = Array.isArray(prev) ? [...prev, value] : [prev, value] \} else \{ record[name] = value \} \}; for (const [name, value] of headers) record[name] = value; for (const pair of extra) pushHeader(pair.name, pair.value); if (body !== null && !Object.keys(record).some((name) => name.toLowerCase() === \'content-length\')) record[\'content-length\'] = String(typeof body === \'string\' ? Buffer.byteLength(body) : body.byteLength); outgoing.writeHead(status, record); if (body === null) outgoing.end(); else outgoing.end(body) \})($outgoing, $status, $headers, $extra, $body)'
+    role typescript
+      ((
+        outgoing: {
+          req?: { method?: string }
+          writeHead: (status: number, headers: Record<string, string | string[]>) => void
+          end: (body?: string | Uint8Array) => void
+        },
+        status: number,
+        headers: Map<string, string>,
+        extra: Array<{ name: string; value: string }>,
+        given: string | Uint8Array | null,
+      ): void => {
+        const body = outgoing.req?.method === 'HEAD' ? null : given
+        const record: Record<string, string | string[]> = {}
+        const pushHeader = (name: string, value: string): void => {
+          const lower = name.toLowerCase()
+          const found = Object.keys(record).find((key) => key.toLowerCase() === lower)
+          if (found !== undefined) {
+            const previous = record[found]!
+            record[found] = Array.isArray(previous)
+              ? [...previous, value]
+              : [previous, value]
+          } else {
+            record[name] = value
+          }
+        }
+        for (const [name, value] of headers) {
+          record[name] = value
+        }
+        for (const pair of extra) {
+          pushHeader(pair.name, pair.value)
+        }
+        if (
+          body !== null &&
+          !Object.keys(record).some((name) => name.toLowerCase() === 'content-length')
+        ) {
+          record['content-length'] = String(
+            typeof body === 'string' ? Buffer.byteLength(body) : body.byteLength,
+          )
+        }
+        outgoing.writeHead(status, record)
+        if (body === null) {
+          outgoing.end()
+        } else {
+          outgoing.end(body)
+        }
+      })({outgoing}, {status}, {headers}, {extra}, {body})
 
 # Flush headers immediately without `Content-Length` and stream UTF-8 chunks live
-# via `res.write` / `res.flushHeaders?.()`, wiring `req.on('close')` and
-# `res.on('close')` to `on-close` for disconnect cleanup.
+# with awaited `drain` backpressure, hard-capped sync compatibility writes,
+# separation of normal `req.complete` EOF from premature abort/response close,
+# once-only disconnect cleanup, and deferred request-scope completion.
 bind node-write-stream
   take incoming, like dynamic
   take outgoing, like dynamic
@@ -271,6 +571,11 @@ bind node-write-stream
         like task
           take chunk, like text
           like void
+      take write-async-fn
+        like task
+          mark async
+          take chunk, like text
+          like boolean
       take flush-fn
         like task
           like void
@@ -284,9 +589,232 @@ bind node-write-stream
               like void
           like void
       like void
+  take on-complete
+    like task
+      like void
   like void
   case node
-    text '((incoming: any, outgoing: any, status: number, headers: Map<string, string>, extra: Array<\{ name: string; value: string \}>, runProducer: any): void => \{ const record: Record<string, string | string[]> = \{\}; const pushHeader = (name: string, value: string): void => \{ const lower = name.toLowerCase(); const found = Object.keys(record).find((k) => k.toLowerCase() === lower); if (found !== undefined) \{ const prev = record[found]!; record[found] = Array.isArray(prev) ? [...prev, value] : [prev, value]; \} else \{ record[name] = value; \} \}; for (const [name, value] of headers) \{ if (name.toLowerCase() !== \'content-length\') record[name] = value; \} for (const pair of extra) \{ if (pair.name.toLowerCase() !== \'content-length\') pushHeader(pair.name, pair.value); \} const ctKey = Object.keys(record).find((k) => k.toLowerCase() === \'content-type\'); const ctVal = ctKey ? String(record[ctKey]).toLowerCase() : \'\'; if (ctVal.includes(\'text/event-stream\')) \{ if (!Object.keys(record).some((k) => k.toLowerCase() === \'cache-control\')) record[\'Cache-Control\'] = \'no-cache, no-transform\'; if (!Object.keys(record).some((k) => k.toLowerCase() === \'connection\')) record[\'Connection\'] = \'keep-alive\'; \} outgoing.writeHead(status, record); if (typeof outgoing.flushHeaders === \'function\') outgoing.flushHeaders(); if (incoming?.method === \'HEAD\') \{ outgoing.end(); return; \} let closed = false; let notified = false; const closeHandlers: Array<() => void> = []; const notifyClose = (): void => \{ if (notified) return; notified = true; closed = true; for (const fn of closeHandlers.splice(0)) \{ try \{ fn(); \} catch \{\} \} \}; if (typeof incoming?.on === \'function\') incoming.on(\'close\', notifyClose); if (typeof outgoing?.on === \'function\') outgoing.on(\'close\', notifyClose); const writeFn = (chunk: string): void => \{ if (!closed && !outgoing.writableEnded) \{ try \{ outgoing.write(chunk); \} catch \{ notifyClose(); \} \} \}; const flushFn = (): void => \{ if (!closed && !outgoing.writableEnded) \{ if (typeof outgoing.flush === \'function\') outgoing.flush(); else if (typeof outgoing.flushHeaders === \'function\') outgoing.flushHeaders(); \} \}; const closeFn = (): void => \{ closed = true; notifyClose(); if (!outgoing.writableEnded) \{ try \{ outgoing.end(); \} catch \{\} \} \}; const onCloseFn = (fn: () => void): void => \{ if (notified) \{ try \{ fn(); \} catch \{\} \} else \{ closeHandlers.push(fn); \} \}; Promise.resolve().then(() => runProducer(writeFn, flushFn, closeFn, onCloseFn)).catch(() => closeFn()); \})($incoming, $outgoing, $status, $headers, $extra, $run-producer)'
+    role typescript
+      ((
+        incoming: any,
+        outgoing: any,
+        status: number,
+        headers: Map<string, string>,
+        extra: Array<{ name: string; value: string }>,
+        runProducer: any,
+        onComplete: () => void,
+      ): void => {
+        const record: Record<string, string | string[]> = {}
+        const pushHeader = (name: string, value: string): void => {
+          const lower = name.toLowerCase()
+          const found = Object.keys(record).find((key) => key.toLowerCase() === lower)
+          if (found !== undefined) {
+            const previous = record[found]!
+            record[found] = Array.isArray(previous)
+              ? [...previous, value]
+              : [previous, value]
+          } else {
+            record[name] = value
+          }
+        }
+        for (const [name, value] of headers) {
+          if (name.toLowerCase() !== 'content-length') {
+            record[name] = value
+          }
+        }
+        for (const pair of extra) {
+          if (pair.name.toLowerCase() !== 'content-length') {
+            pushHeader(pair.name, pair.value)
+          }
+        }
+        const contentTypeKey = Object.keys(record).find(
+          (key) => key.toLowerCase() === 'content-type',
+        )
+        const contentTypeValue = contentTypeKey
+          ? String(record[contentTypeKey]).toLowerCase()
+          : ''
+        if (contentTypeValue.includes('text/event-stream')) {
+          if (!Object.keys(record).some((key) => key.toLowerCase() === 'cache-control')) {
+            record['Cache-Control'] = 'no-cache, no-transform'
+          }
+          if (!Object.keys(record).some((key) => key.toLowerCase() === 'connection')) {
+            record['Connection'] = 'keep-alive'
+          }
+        }
+        outgoing.writeHead(status, record)
+        if (typeof outgoing.flushHeaders === 'function') {
+          outgoing.flushHeaders()
+        }
+        let completed = false
+        const finishOnce = (): void => {
+          if (completed) {
+            return
+          }
+          completed = true
+          try {
+            onComplete()
+          } catch {}
+        }
+        if (String(incoming?.method ?? '').toUpperCase() === 'HEAD') {
+          outgoing.end()
+          finishOnce()
+          return
+        }
+        let closed = false
+        let notified = false
+        let syncBufferedBytes = 0
+        const maxSyncBufferedBytes = 262144
+        const closeHandlers: Array<() => void> = []
+        const drainWaiters: Array<(ok: boolean) => void> = []
+        const wakeDrainWaiters = (ok: boolean): void => {
+          for (const resolve of drainWaiters.splice(0)) {
+            resolve(ok)
+          }
+        }
+        const notifyClose = (): void => {
+          if (notified) {
+            return
+          }
+          notified = true
+          closed = true
+          wakeDrainWaiters(false)
+          for (const handler of closeHandlers.splice(0)) {
+            try {
+              handler()
+            } catch {}
+          }
+        }
+        if (typeof incoming?.on === 'function') {
+          incoming.on('aborted', notifyClose)
+          incoming.on('close', () => {
+            if (!incoming.complete) {
+              notifyClose()
+            }
+          })
+        }
+        if (typeof outgoing?.on === 'function') {
+          outgoing.on('drain', () => {
+            syncBufferedBytes = 0
+            wakeDrainWaiters(true)
+          })
+          outgoing.on('finish', () => {
+            finishOnce()
+          })
+          outgoing.on('close', () => {
+            if (!outgoing.writableFinished) {
+              notifyClose()
+            }
+            finishOnce()
+          })
+          outgoing.on('error', () => {
+            notifyClose()
+            finishOnce()
+          })
+        }
+        const writeFn = (chunk: string): void => {
+          if (closed || outgoing.writableEnded) {
+            return
+          }
+          const chunkBytes = Buffer.byteLength(chunk)
+          const buffered =
+            typeof outgoing.writableLength === 'number'
+              ? outgoing.writableLength
+              : syncBufferedBytes
+          if (buffered + chunkBytes > maxSyncBufferedBytes) {
+            notifyClose()
+            if (!outgoing.writableEnded) {
+              try {
+                outgoing.end()
+              } catch {}
+            }
+            return
+          }
+          try {
+            const accepted = outgoing.write(chunk)
+            if (accepted === false) {
+              syncBufferedBytes += chunkBytes
+            } else {
+              syncBufferedBytes = 0
+            }
+          } catch {
+            notifyClose()
+          }
+        }
+        const writeAsyncFn = async (chunk: string): Promise<boolean> => {
+          if (closed || outgoing.writableEnded) {
+            return false
+          }
+          let accepted = false
+          try {
+            accepted = outgoing.write(chunk) !== false
+          } catch {
+            notifyClose()
+            return false
+          }
+          if (accepted) {
+            return true
+          }
+          return await new Promise<boolean>((resolve) => {
+            if (closed || outgoing.writableEnded) {
+              resolve(false)
+              return
+            }
+            let settled = false
+            const done = (ok: boolean): void => {
+              if (settled) {
+                return
+              }
+              settled = true
+              outgoing.off?.('drain', onDrain)
+              outgoing.off?.('close', onAbort)
+              outgoing.off?.('error', onAbort)
+              resolve(ok)
+            }
+            const onDrain = (): void => done(true)
+            const onAbort = (): void => done(false)
+            drainWaiters.push(done)
+            outgoing.on?.('drain', onDrain)
+            outgoing.on?.('close', onAbort)
+            outgoing.on?.('error', onAbort)
+          })
+        }
+        const flushFn = (): void => {
+          if (!closed && !outgoing.writableEnded) {
+            if (typeof outgoing.flush === 'function') {
+              outgoing.flush()
+            } else if (typeof outgoing.flushHeaders === 'function') {
+              outgoing.flushHeaders()
+            }
+          }
+        }
+        const closeFn = (): void => {
+          closed = true
+          notifyClose()
+          if (!outgoing.writableEnded) {
+            try {
+              outgoing.end()
+            } catch {}
+          }
+          finishOnce()
+        }
+        const onCloseFn = (handler: () => void): void => {
+          if (notified) {
+            try {
+              handler()
+            } catch {}
+          } else {
+            closeHandlers.push(handler)
+          }
+        }
+        Promise.resolve()
+          .then(() => runProducer(writeFn, writeAsyncFn, flushFn, closeFn, onCloseFn))
+          .catch(() => closeFn())
+          .finally(() => {
+            if (outgoing.writableEnded || closed) {
+              finishOnce()
+            }
+          })
+      })({incoming}, {outgoing}, {status}, {headers}, {extra}, {run-producer}, {on-complete})
 
 # the dev header alone, or nothing in production
 task dev-headers
@@ -390,9 +918,10 @@ task answer-incoming
       no-extra
       node-text-body('Internal Server Error')
 
-# the request read, then answered, or refused before the handler sees it: 415 for a
-# packed tree/code body this node
-# cannot unpack, 413 for one past the limit or not Zstandard at all
+# the request read with counted wire-byte limits, then answered, or refused before
+# the handler sees it: 413 for wire/decoded bodies past limits, 415 for packed
+# tree/code bodies this node cannot unpack. Non-text bodies preserve raw
+# `body-bytes` without eager UTF-8 decoding.
 task answer-request
   mark private
   mark async
@@ -405,40 +934,59 @@ task answer-request
   save path, node-url-path(url)
   save method, node-incoming-method(incoming)
   save headers, node-incoming-headers(incoming)
+  save limits, current-body-limits()
   save body, ''
+  save body-bytes, from-text('')
   save refused, 0
 
   fork test
     hook test, and(is-unequal(method, 'GET'), is-unequal(method, 'HEAD'))
     hold
+      save read-result, node-read-body-bounded(incoming, limits.maximum-wire-bytes, wait true)
+
       fork test
-        hook test, answer-is-tree-code(get-or-default(headers, 'content-type', ''))
+        hook test, node-body-too-large(read-result)
         hold
-          save raw, node-incoming-bytes(incoming)
-
-          fork test
-            hook test
-              is-equal
-                node-encoding-word(get-or-default(headers, 'content-encoding', ''))
-                'zstd'
-            hold
-              fork test
-                hook test, node-has-zstd()
-                hold
-                  save raw, node-zstd-unpack(raw, tree-code-limit)
-
-                  fork test
-                    hook test, node-is-absent(raw)
-                    hold
-                      save refused, 413
-                miss
-                  save refused, 415
-          fork test
-            hook test, is-equal(refused, 0)
-            hold
-              save body, node-bytes-base64(raw)
+          save refused, 413
         miss
-          save body, node-bytes-text(node-incoming-bytes(incoming))
+          save raw, node-body-result-bytes(read-result)
+          save content-type, get-or-default(headers, 'content-type', '')
+
+          fork test
+            hook test, answer-is-tree-code(content-type)
+            hold
+              save unpacked, raw
+
+              fork test
+                hook test
+                  is-equal
+                    node-encoding-word(get-or-default(headers, 'content-encoding', ''))
+                    'zstd'
+                hold
+                  fork test
+                    hook test, node-has-zstd()
+                    hold
+                      save maybe-unpacked, node-zstd-unpack(raw, limits.maximum-decoded-bytes)
+
+                      fork test
+                        hook test, node-is-absent(maybe-unpacked)
+                        hold
+                          save refused, 413
+                        miss
+                          save unpacked, node-as-bytes(maybe-unpacked)
+                    miss
+                      save refused, 415
+              fork test
+                hook test, is-equal(refused, 0)
+                hold
+                  save body-bytes, unpacked
+                  save body, node-bytes-base64(unpacked)
+            hook test, is-text-content-type(content-type)
+            hold
+              save body-bytes, raw
+              save body, node-bytes-text(raw)
+            miss
+              save body-bytes, raw
   fork test
     hook test, is-unequal(refused, 0)
     hold
@@ -468,9 +1016,17 @@ task answer-request
 
       fork
         mark unsafe
+        save incoming-req
+          make request
+            bind method, method
+            bind path, path
+            bind body, body
+            bind headers, headers
+            bind query, node-url-query(url)
+            bind query-pairs, node-url-query-pairs(url)
+            bind body-bytes, body-bytes
         save answer
-          node-settle
-            dispatch-route(server, make request, bind(method, method), bind(path, path), bind(body, body), bind(headers, headers), bind query, node-url-query(url))
+          node-settle(dispatch-route(server, incoming-req), wait true)
 
       halt take
         take problem
@@ -479,17 +1035,43 @@ task answer-request
             bind value
               make-http-log-error(problem.form, problem.code, problem.note)
 
-      write-answer(incoming, outgoing, path, headers, answer)
+      sift answer.stream
+        case some
+          link producer
+          save sent, with-dev(answer.headers)
+          save stream-status, answer.status
+          start-node-stream
+            bind incoming, incoming
+            bind outgoing, outgoing
+            bind status, read stream-status
+            bind headers, sent
+            bind extra, answer.extra-headers
+            bind producer, producer
+            bind on-complete
+              task complete-stream-scope
+                like void
 
-      end-http-request-scope request-scope
-        method
-        path
-        answer.status
-        headers
-        failure
+                end-http-request-scope request-scope
+                  method
+                  path
+                  stream-status
+                  headers
+                  failure
+          back
+        case none
+          save written-status
+            write-answer(incoming, outgoing, path, headers, answer, wait true)
 
-# Run a `stream-producer` against live Node write/flush/close/on-close callbacks,
-# closing the stream cleanly if the producer raises.
+          end-http-request-scope request-scope
+            method
+            path
+            written-status
+            headers
+            failure
+
+# Run a `stream-producer` against live Node write/write-async/flush/close/on-close
+# callbacks, closing the stream cleanly if the producer raises and invoking
+# `on-complete` when the stream ends or disconnects.
 task start-node-stream
   mark private
   take incoming, like dynamic
@@ -501,6 +1083,9 @@ task start-node-stream
       like text
   take extra, like list, like header-pair
   take producer, like stream-producer
+  take on-complete
+    like task
+      like void
   like void
 
   call node-write-stream
@@ -516,6 +1101,11 @@ task start-node-stream
           like task
             take chunk, like text
             like void
+        take write-async-fn
+          like task
+            mark async
+            take chunk, like text
+            like boolean
         take flush-fn, like task, like void
         take close-fn, like task, like void
         take on-close-fn
@@ -527,6 +1117,7 @@ task start-node-stream
         save writer
           make stream-writer
             bind write, write-fn
+            bind write-async, write-async-fn
             bind flush, flush-fn
             bind close, close-fn
             bind on-close, on-close-fn
@@ -546,9 +1137,11 @@ task start-node-stream
           take problem
           read problem
           stream-close(writer)
+    bind on-complete, on-complete
 
-# the answer written the way the shim chose: live stream, tree/code, a typed body,
-# the proxy, a redirect, an asset, a page, or text
+# the answer written the way the shim chose: typed upstream, tree/code, a typed
+# body, legacy status-1 proxy fallback, a redirect, an asset, a page, or text.
+# Returns the actual wire HTTP status code written.
 task write-answer
   mark private
   mark async
@@ -560,19 +1153,27 @@ task write-answer
       like text
       like text
   take answer, like response
+  like number
 
   save out, answer.body
   save code, answer.status
   save given, answer.headers
   save extra, answer.extra-headers
 
-  # streaming response (live SSE, chunked HTML SSR, or custom chunk producer)
-  sift answer.stream
+  # typed upstream fetch response (replacing status == 1 proxy sentinel)
+  sift answer.upstream
     case some
-      link producer
-      save sent, with-dev(given)
-      start-node-stream(incoming, outgoing, read(code), sent, extra, producer)
+      link spec
       back
+        call node-write-upstream
+          bind incoming, incoming
+          bind outgoing, outgoing
+          bind target-url, spec.url
+          bind method, spec.method
+          bind timeout-ms, spec.timeout-milliseconds
+          bind given, given
+          bind extra, extra
+          wait true
     case none
       read code
 
@@ -594,25 +1195,27 @@ task write-answer
         extra
         out
         get-or-default(asked, 'accept-encoding', '')
+      back read code
     # the handler set a type: written as given
     hook test
       and answer-has-type(given)
         and(not(proxied), not(and(redirect, is-unequal(out, ''))))
     hold
       node-write(outgoing, read(code), with-dev(given), extra, node-text-body(out))
-    # a proxy resource route (e.g. /vibe.pdf) answers the sentinel status 1 with the
-    # source address as its body: its
-    # bytes are fetched and sent through this origin (the page address stays put),
-    # with the upstream's content type
+      back read code
+    # migration fallback for legacy status-1 proxy producers
     hook test, and(proxied, is-unequal(out, ''))
     hold
-      save upstream, node-fetch-upstream(out)
-
-      node-write outgoing
-        200
-        typed-dev(node-upstream-type(upstream))
-        extra
-        node-upstream-bytes(upstream)
+      back
+        call node-write-upstream
+          bind incoming, incoming
+          bind outgoing, outgoing
+          bind target-url, out
+          bind method, 'GET'
+          bind timeout-ms, 30000
+          bind given, given
+          bind extra, extra
+          wait true
     # a redirect resource route answers a 3xx with the target address as its body: a
     # real redirect, preserving any
     # handler headers and extra multi-value headers (such as Set-Cookie on login
@@ -623,6 +1226,7 @@ task write-answer
       loc.set('Location', out)
       save sent, node-headers-over(given, loc)
       node-write(outgoing, read(code), sent, extra, node-no-body())
+      back read code
     # a static asset (served from /base/...) gets a content type by extension, so a
     # browser accepts a `.js` module
     # script and applies a `.css`; a binary one was carried as base64 and goes out
@@ -643,6 +1247,7 @@ task write-answer
             node-headers-over(typed-dev(type), given)
             extra
             node-text-body(out)
+      back read code
     # an HTML body goes out as text/html so a browser renders it
     hook test, answer-is-html(out)
     hold
@@ -651,9 +1256,11 @@ task write-answer
         node-headers-over(typed-dev('text/html; charset=UTF-8'), given)
         extra
         node-text-body(out)
+      back read code
     # JSON and plain text go out as text/plain
     hook miss
       node-write(outgoing, read(code), with-dev(given), extra, node-text-body(out))
+      back read code
 
 # a tree/code answer: its bytes, packed with Zstandard when the client takes it, the
 # node has it, the answer is big
