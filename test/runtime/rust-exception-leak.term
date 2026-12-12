@@ -1,0 +1,301 @@
+note 'Live Rust 100,000-exception zero-leak verification proving Vec<Cow<\'static, str>> drops all borrowed and owned frames with 0 leaked bytes and bounded RSS'
+
+load ../support/compiling
+  find front-end
+  find compile-choice
+
+load @term/base/list
+  find list
+  find join
+
+load @term/base/text
+  find contains, name text-contains
+  find split
+  find trim
+
+load @term/base/text/number
+  find parse-integer
+
+load @term/base/text/unicode
+  find rune-to-text
+
+load @term/base/file/blocking
+  find write-path
+
+load @term/base/test/temp
+  find temp-folder
+
+load @term/base/process/tool
+  find find-tool
+
+load @term/base/process/run
+  find run, name run-command
+  find run-result
+
+load @term/base/machine
+  find read-platform
+
+load @term/compiler/compile/rust-program
+  find emit-rust
+
+task run-built-binary
+  take binary-path, like text
+  take arguments, like list, like text
+
+  like run-result
+
+  mark async
+  mark unsafe
+
+  back run-command(binary-path, arguments, wait true)
+
+task join-lines
+  take lines, like list, like text
+
+  like text
+
+  back join(lines, rune-to-text(10))
+
+task parse-max-rss-bytes
+  take stderr-text, like text
+  take platform-name, like text
+
+  like number
+
+  save lines, split(stderr-text, rune-to-text(10))
+  walk lines
+    take raw-line
+    save cleaned, trim(raw-line)
+    fork test, is-equal(platform-name, 'darwin')
+      hold
+        fork test, text-contains(cleaned, 'maximum resident set size')
+          hold
+            save parts, split(cleaned, ' ')
+            fork test, is-above(parts.length, 0)
+              hold
+                back parse-integer(parts.0, 10)
+      miss
+        fork test, text-contains(cleaned, 'Maximum resident set size')
+          hold
+            save parts, split(cleaned, ':')
+            fork test, is-above(parts.length, 1)
+              hold
+                back multiply(parse-integer(trim(parts.1), 10), 1024)
+  back -1
+
+test 'live Rust binary leaks 0 bytes and keeps RSS under 16 MiB across 100,000 caught exceptions'
+  save rustc-path, find-tool('rustc', wait true)
+  fork test, is-equal(rustc-path, '')
+    hold
+      skip 'rustc not installed'
+
+  save program-source
+    text
+      task level-four
+        take iteration, like number
+        like number
+        halt 'frame-boom-\{iteration\}'
+
+      task level-three
+        take iteration, like number
+        like number
+        back level-four(iteration)
+
+      task level-two
+        take iteration, like number
+        like number
+        back level-three(iteration)
+
+      task level-one
+        take iteration, like number
+        like number
+        back level-two(iteration)
+
+      task run-exception-loop
+        take iterations, like number
+        like number
+        save index, 0
+        save caught, 0
+        walk test
+          hook test, is-below(index, iterations)
+          hook hold
+            fork
+              mark unsafe
+              save ignored, level-one(index)
+              save caught, add(caught, ignored)
+            halt take
+              take problem
+              save caught, add(caught, 1)
+            save index, add(index, 1)
+        back caught
+
+  save checked
+    front-end
+      program-source
+      make compile-choice
+        bind file, 'exception-leak-stress.term'
+  want hold, checked.ok
+
+  save no-wake, make list
+  save emit-fail
+    task
+      take message, like text
+      like boolean
+      halt message
+      back false
+  save rust-code, emit-rust(checked.program, no-wake, false, emit-fail)
+
+  want hold, not(text-contains(rust-code, 'Box::leak'))
+  want hold, text-contains(rust-code, 'Vec<std::borrow::Cow<\'static, str>>')
+  want hold, text-contains(rust-code, 'std::borrow::Cow::Borrowed(site)')
+
+  save allocator-header
+    role rust
+      use std::alloc::{GlobalAlloc, Layout, System};
+      use std::sync::atomic::{AtomicIsize, Ordering};
+
+      static LIVE_BYTES: AtomicIsize = AtomicIsize::new(0);
+
+      struct CountingAllocator;
+
+      unsafe impl GlobalAlloc for CountingAllocator {
+          unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+              let pointer = System.alloc(layout);
+              if !pointer.is_null() {
+                  LIVE_BYTES.fetch_add(layout.size() as isize, Ordering::Relaxed);
+              }
+              pointer
+          }
+
+          unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+              LIVE_BYTES.fetch_sub(layout.size() as isize, Ordering::Relaxed);
+              System.dealloc(pointer, layout);
+          }
+
+          unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+              let pointer = System.alloc_zeroed(layout);
+              if !pointer.is_null() {
+                  LIVE_BYTES.fetch_add(layout.size() as isize, Ordering::Relaxed);
+              }
+              pointer
+          }
+
+          unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+              let updated = System.realloc(pointer, layout, new_size);
+              if !updated.is_null() {
+                  LIVE_BYTES.fetch_add(new_size as isize - layout.size() as isize, Ordering::Relaxed);
+              }
+              updated
+          }
+      }
+
+      #[global_allocator]
+      static GLOBAL_COUNTER: CountingAllocator = CountingAllocator;
+
+  save harness-main
+    role rust
+      fn exercise_owned_frames(iterations: i64) -> i64 {
+          let mut total_frames: i64 = 0;
+          for index in 0..iterations {
+              let exception = TermException(Box::new(TermRaised {
+                  host: String::new(),
+                  form: "failure".to_string(),
+                  note: format!("owned-frame-boom-{}", index),
+                  code: String::new(),
+                  time: index,
+                  link: std::rc::Rc::new(()),
+                  base: std::rc::Rc::new(()),
+                  flow: vec![
+                      std::borrow::Cow::Owned(format!("module/alpha.term:{}:1", index)),
+                      std::borrow::Cow::Owned(format!("module/beta.term:{}:2", index)),
+                      std::borrow::Cow::Owned(format!("module/gamma.term:{}:3", index)),
+                      std::borrow::Cow::Owned(format!("module/delta.term:{}:4", index)),
+                  ],
+                  kind: "",
+              }));
+              total_frames += exception.frames().len() as i64;
+              drop(exception);
+          }
+          total_frames
+      }
+
+      fn main() {
+          let args: Vec<String> = std::env::args().collect();
+          let iterations: i64 = args
+              .get(1)
+              .and_then(|value| value.parse::<i64>().ok())
+              .unwrap_or(100_000);
+
+          // Warm up allocator and formatting caches before measuring exact byte delta.
+          let warmup_caught = run_exception_loop(1_000);
+          assert_eq!(warmup_caught, 1_000);
+          let warmup_owned = exercise_owned_frames(1_000);
+          assert_eq!(warmup_owned, 4_000);
+
+          let before_unwind = LIVE_BYTES.load(Ordering::SeqCst);
+          let caught = run_exception_loop(iterations);
+          let after_unwind = LIVE_BYTES.load(Ordering::SeqCst);
+          let unwind_delta = after_unwind - before_unwind;
+
+          let before_owned = LIVE_BYTES.load(Ordering::SeqCst);
+          let owned_frames = exercise_owned_frames(iterations);
+          let after_owned = LIVE_BYTES.load(Ordering::SeqCst);
+          let owned_delta = after_owned - before_owned;
+
+          assert_eq!(caught, iterations);
+          assert_eq!(owned_frames, iterations * 4);
+          assert_eq!(unwind_delta, 0, "Term unwind exception loop leaked {} bytes", unwind_delta);
+          assert_eq!(owned_delta, 0, "Cow::Owned exception frame loop leaked {} bytes", owned_delta);
+          println!("CAUGHT={} OWNED_FRAMES={} UNWIND_LEAK={} OWNED_LEAK={}", caught, owned_frames, unwind_delta, owned_delta);
+      }
+
+  save sandbox, temp-folder('term-rust-exception-leak-')
+  save rust-source-path, '{sandbox}/exception_leak.rs'
+  save binary-path, '{sandbox}/exception_leak'
+  save newline, rune-to-text(10)
+
+  write-path rust-source-path
+    '{allocator-header}{newline}{newline}{rust-code}{newline}{newline}{harness-main}{newline}'
+
+  save compile-args
+    make list
+      '--edition'
+      '2021'
+      '-O'
+      '-A'
+      'warnings'
+      rust-source-path
+      '-o'
+      binary-path
+  save compile-result, run-built-binary(rustc-path, compile-args, wait true)
+  want hold, is-equal(compile-result.code, 0)
+
+  # Direct 100,000-exception run confirming exact 0 leaked bytes on both unwind & Cow::Owned paths.
+  save direct-args, make list('100000')
+  save direct-result, run-built-binary(binary-path, direct-args, wait true)
+  want hold, is-equal(direct-result.code, 0)
+  want hold, text-contains(direct-result.output, 'CAUGHT=100000 OWNED_FRAMES=400000 UNWIND_LEAK=0 OWNED_LEAK=0')
+
+  # OS peak RSS delta check between 1,000 and 100,000 iterations (< 16 MiB) when /usr/bin/time is present.
+  save platform-name, read-platform()
+  save rss-runs-ok, true
+  save rss-bounded, true
+  fork test, or(is-equal(platform-name, 'darwin'), is-equal(platform-name, 'linux'))
+    hold
+      save time-flag, '-v'
+      fork test, is-equal(platform-name, 'darwin')
+        hold
+          save time-flag, '-l'
+      save baseline-args, make list(time-flag, binary-path, '1000')
+      save stress-args, make list(time-flag, binary-path, '100000')
+      save baseline-run, run-command('/usr/bin/time', baseline-args, wait true)
+      save stress-run, run-command('/usr/bin/time', stress-args, wait true)
+      save rss-runs-ok, and(is-equal(baseline-run.code, 0), is-equal(stress-run.code, 0))
+      save baseline-rss, parse-max-rss-bytes(baseline-run.error, platform-name)
+      save stress-rss, parse-max-rss-bytes(stress-run.error, platform-name)
+      fork test, and(is-above(baseline-rss, 0), is-above(stress-rss, 0))
+        hold
+          save rss-delta, subtract(stress-rss, baseline-rss)
+          save rss-bounded, is-below(rss-delta, 16777216)
+  want hold, rss-runs-ok
+  want hold, rss-bounded

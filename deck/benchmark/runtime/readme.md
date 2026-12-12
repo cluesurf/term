@@ -8,7 +8,7 @@ Every task prints a data-dependent deterministic verification checksum computed 
 
 | Benchmark | Workload | Default Size | `--quick` Size |
 | --- | --- | ---: | ---: |
-| `json-text-parse` | Structured JSON array generation, recursive-descent parsing (objects, nested metrics, escaped strings, booleans, arrays, integers), and field aggregation | `4000` records | `400` records |
+| `json-text-parse` | Structured JSON array generation, recursive-descent parsing (objects, nested metrics, escaped strings, booleans, arrays, integers), and field aggregation | `1500` records | `400` records |
 | `byte-codecs` | 64 KiB binary buffer built via `byte-builder` + `join-bytes`, plus hex, base64, UTF-8 round-trip codecs and clamped slicing | `40` rounds | `4` rounds |
 | `sorting` | Deterministic integer `sort` and stable multi-field record `sort-by` with heavy duplicate-key collisions | `25000` items each | `2000` items each |
 | `hash-churn` | Hash map insert, lookup, in-place update, delete, re-insert, and order-independent value-iteration churn | `40000` keys | `4000` keys |

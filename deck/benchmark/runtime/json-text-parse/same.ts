@@ -224,5 +224,5 @@ function run(size: number): string {
   return `${state.objectCount}:${state.fieldCount}:${state.trueCount}:${rootHash}`
 }
 
-const size = Number(process.argv[2] ?? 4000)
+const size = Number(process.argv[2] ?? 1500)
 console.log(run(size))

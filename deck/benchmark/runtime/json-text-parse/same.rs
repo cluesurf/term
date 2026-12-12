@@ -207,6 +207,6 @@ fn main() {
     let size: i64 = std::env::args()
         .nth(1)
         .and_then(|value| value.parse().ok())
-        .unwrap_or(4000);
+        .unwrap_or(1500);
     println!("{}", run(size));
 }

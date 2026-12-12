@@ -81,7 +81,7 @@ const BENCHMARKS: BenchmarkSpec[] = [
   {
     slug: 'json-text-parse',
     description: 'Structured JSON document build, recursive-descent parse, and field aggregation',
-    defaultSize: 4000,
+    defaultSize: 1500,
     quickSize: 400,
   },
   {
