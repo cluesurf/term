@@ -1,0 +1,691 @@
+# Compiler phase timing, peak resident memory, and activity counter
+# instrumentation (`TERM_COMPILE_METRICS=1`, `--timings`, `--timings-json`,
+# `--slowest`).
+#
+# Zero overhead when disabled: every recording helper accepts
+# `maybe<compile-metrics>` and exits immediately on `none` or `enabled == false`
+# without reading the monotonic clock or sampling resident memory. All numeric
+# formatting and JSON serialization use pure deterministic integer arithmetic
+# and sorted keys so outputs match identically across Node and native Rust.
+
+load @term/base/list
+  find list
+  find get
+  find join
+  find sort
+
+load @term/base/hash
+  find hash
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/ordering
+  find ordering
+
+load @term/base/clock
+  find read-nanoseconds
+
+load @term/base/environment
+  find variable
+
+load @term/base/text
+  find trim
+  find to-lower-case
+  find replace-all
+  find pad-left
+  find pad-right
+
+load ../term/quote
+  find json-quote
+
+# ---- host resident memory and deterministic string order ----
+
+# Process resident set size (or peak RSS on macOS Rust) in bytes, 0 when the
+# host platform does not expose process memory statistics.
+bind current-rss-bytes, like number
+  case node
+    role typescript
+      (typeof process !== 'undefined' && typeof process.memoryUsage === 'function'
+        ? process.memoryUsage().rss
+        : 0)
+  case browser
+    text '0'
+  case rust
+    role rust
+      {
+        #[cfg(target_os = "macos")]
+        {
+          extern "C" {
+            fn getrusage(who: i32, usage: *mut i64) -> i32;
+          }
+          let mut buffer = [0i64; 32];
+          let status = unsafe { getrusage(0, buffer.as_mut_ptr()) };
+          if status == 0 && buffer[4] > 0 { buffer[4] } else { 0i64 }
+        }
+        #[cfg(target_os = "linux")]
+        {
+          std::fs::read_to_string("/proc/self/statm")
+            .ok()
+            .and_then(|content| content.split_whitespace().nth(1).and_then(|word| word.parse::<i64>().ok()))
+            .map(|pages| pages.saturating_mul(4096))
+            .unwrap_or(0i64)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+          0i64
+        }
+      }
+  case swift
+    text '0'
+  case kotlin
+    text '(Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory())'
+
+# Zero-allocation lexicographic text order for deterministic metric sorting.
+bind text-less, take left, like text
+  take right, like text
+  like boolean
+  case node
+    role typescript
+      ({left} < {right})
+  case browser
+    role typescript
+      ({left} < {right})
+  case rust
+    role rust
+      (({left}).encode_utf16().cmp(({right}).encode_utf16()) == std::cmp::Ordering::Less)
+  case swift
+    role swift
+      ({left}).utf16.lexicographicallyPrecedes(({right}).utf16)
+  case kotlin
+    role kotlin
+      (({left}) < ({right}))
+
+# ---- data shapes ----
+
+# Timing breakdown for a single compiler declaration (for `--slowest`).
+form declaration-timing
+  link name, like text
+  link file, like text
+  link check-microseconds, like number
+  link proof-microseconds, like number
+  link optimize-microseconds, like number
+  link emit-microseconds, like number
+  link total-microseconds, like number
+
+# Aggregated timing and peak RSS summary for one compiler phase.
+form phase-summary
+  link name, like text
+  link microseconds, like number
+  link calls, like number
+  link peak-rss-bytes, like number
+
+# Token returned by `start-phase` and consumed by `end-phase`. When metrics are
+# disabled, `active` is false and neither clock nor RSS is queried.
+form phase-token
+  link name, like text
+  link started-nanoseconds, like number
+  link active, like boolean
+
+# Mutable per-compilation metrics collector, threaded optionally as
+# `maybe<compile-metrics>`.
+form compile-metrics
+  mark shared
+  link enabled, like boolean
+  link started-nanoseconds, like number
+  link peak-rss-bytes, like number
+  link phase-microseconds
+    like hash
+      like text
+      like number
+  link phase-calls
+    like hash
+      like text
+      like number
+  link phase-peak-rss-bytes
+    like hash
+      like text
+      like number
+  link active-starts
+    like hash
+      like text
+      like number
+  link counters
+    like hash
+      like text
+      like number
+  link declarations, like list, like declaration-timing
+
+# ---- environment switches and constructors ----
+
+# Whether `TERM_COMPILE_METRICS` enables compiler instrumentation (`1`, `true`,
+# `yes`, `on`, `json`, or `text`).
+task metrics-enabled
+  like boolean
+
+  save raw, to-lower-case(trim(variable('TERM_COMPILE_METRICS')))
+
+  fork test
+    or
+      or(is-equal(raw, '1'), is-equal(raw, 'true'))
+      or(or(is-equal(raw, 'yes'), is-equal(raw, 'on')), or(is-equal(raw, 'json'), is-equal(raw, 'text')))
+    hold
+      back true
+  back false
+
+# Whether `TERM_COMPILE_METRICS=json` asks for JSON output directly.
+task metrics-json-requested
+  like boolean
+
+  save raw, to-lower-case(trim(variable('TERM_COMPILE_METRICS')))
+  back is-equal(raw, 'json')
+
+# Build a fresh `compile-metrics` collector. When `enabled` is false, avoids
+# touching the monotonic clock or reading process RSS.
+task create-compile-metrics
+  take enabled, like boolean
+
+  like compile-metrics
+
+  save started, 0
+  save peak, 0
+
+  fork test, enabled
+    hold
+      save started, read-nanoseconds()
+      save peak, current-rss-bytes()
+  back
+    make compile-metrics
+      bind enabled, enabled
+      bind started-nanoseconds, started
+      bind peak-rss-bytes, peak
+      bind phase-microseconds, make hash
+      bind phase-calls, make hash
+      bind phase-peak-rss-bytes, make hash
+      bind active-starts, make hash
+      bind counters, make hash
+      bind declarations, make list
+
+# Build an optional collector when either `force-enabled` or
+# `TERM_COMPILE_METRICS` is active; otherwise `none` for zero overhead.
+task maybe-compile-metrics
+  take force-enabled, like boolean
+
+  like maybe, like compile-metrics
+
+  fork test, or(force-enabled, metrics-enabled())
+    hold
+      save collector, create-compile-metrics(true)
+      back make some, collector
+  back make none
+
+# ---- phase timers, peak RSS sampling, and counters ----
+
+task inactive-token
+  take phase, like text
+
+  like phase-token
+
+  mark private
+
+  back
+    make phase-token
+      bind name, phase
+      bind started-nanoseconds, 0
+      bind active, false
+
+task hash-number-or-zero
+  take table
+    like hash
+      like text
+      like number
+  take key, like text
+
+  like number
+
+  mark private
+
+  fork test, table.has(key)
+    hold
+      back table.get(key)
+  back 0
+
+# Sample current process RSS and update the collector's peak watermark.
+# Returns 0 without querying the OS when disabled or `none`.
+task sample-peak-rss
+  take metrics, like maybe, like compile-metrics
+
+  like number
+
+  sift metrics
+    case none
+      back 0
+    case some
+      link state
+      fork test, not(state.enabled)
+        hold
+          back 0
+      save resident, current-rss-bytes()
+      fork test, is-above(resident, state.peak-rss-bytes)
+        hold
+          save state.peak-rss-bytes, resident
+      back resident
+
+# Begin timing `phase`. Zero-overhead when `metrics` is `none` or disabled.
+task start-phase
+  take metrics, like maybe, like compile-metrics
+  take phase, like text
+
+  like phase-token
+
+  sift metrics
+    case none
+      back inactive-token(phase)
+    case some
+      link state
+      fork test, not(state.enabled)
+        hold
+          back inactive-token(phase)
+      save started, read-nanoseconds()
+      save state.active-starts.{phase}, started
+      back
+        make phase-token
+          bind name, phase
+          bind started-nanoseconds, started
+          bind active, true
+
+# Finish timing the phase represented by `token`, accumulating elapsed monotonic
+# microseconds, incrementing call count, and updating peak RSS. Returns elapsed
+# microseconds (0 when disabled).
+task end-phase
+  take metrics, like maybe, like compile-metrics
+  take token, like phase-token
+
+  like number
+
+  fork test, not(token.active)
+    hold
+      back 0
+  sift metrics
+    case none
+      back 0
+    case some
+      link state
+      fork test, not(state.enabled)
+        hold
+          back 0
+      save finished, read-nanoseconds()
+      save elapsed-nanoseconds, subtract(finished, token.started-nanoseconds)
+      fork test, is-below(elapsed-nanoseconds, 0)
+        hold
+          save elapsed-nanoseconds, 0
+      save elapsed-microseconds, divide(elapsed-nanoseconds, 1000)
+      save prior-microseconds, hash-number-or-zero(state.phase-microseconds, token.name)
+      save state.phase-microseconds.{token.name}, add(prior-microseconds, elapsed-microseconds)
+      save prior-calls, hash-number-or-zero(state.phase-calls, token.name)
+      save state.phase-calls.{token.name}, add(prior-calls, 1)
+      save resident, current-rss-bytes()
+      fork test, is-above(resident, state.peak-rss-bytes)
+        hold
+          save state.peak-rss-bytes, resident
+      save prior-phase-rss, hash-number-or-zero(state.phase-peak-rss-bytes, token.name)
+      fork test, is-above(resident, prior-phase-rss)
+        hold
+          save state.phase-peak-rss-bytes.{token.name}, resident
+      back elapsed-microseconds
+
+# Finish timing a named phase using the start timestamp recorded by
+# `start-phase`. Returns elapsed microseconds (0 when disabled or not started).
+task end-phase-by-name
+  take metrics, like maybe, like compile-metrics
+  take phase, like text
+
+  like number
+
+  sift metrics
+    case none
+      back 0
+    case some
+      link state
+      fork test, not(state.enabled)
+        hold
+          back 0
+      fork test, not(state.active-starts.has(phase))
+        hold
+          back 0
+      save started, state.active-starts.get(phase)
+      save token
+        make phase-token
+          bind name, phase
+          bind started-nanoseconds, started
+          bind active, true
+      back end-phase(metrics, token)
+
+# Record a pre-measured duration in microseconds directly for `phase`.
+task record-phase-microseconds
+  take metrics, like maybe, like compile-metrics
+  take phase, like text
+  take microseconds, like number
+
+  sift metrics
+    case none
+      back
+    case some
+      link state
+      fork test, not(state.enabled)
+        hold
+          back
+      save clamped, microseconds
+      fork test, is-below(clamped, 0)
+        hold
+          save clamped, 0
+      save prior-microseconds, hash-number-or-zero(state.phase-microseconds, phase)
+      save state.phase-microseconds.{phase}, add(prior-microseconds, clamped)
+      save prior-calls, hash-number-or-zero(state.phase-calls, phase)
+      save state.phase-calls.{phase}, add(prior-calls, 1)
+
+# Increment a named compiler activity or wasted-work counter by `delta`.
+# Zero-overhead when `metrics` is `none` or disabled.
+task record-metric
+  take metrics, like maybe, like compile-metrics
+  take name, like text
+  take delta, like number
+
+  sift metrics
+    case none
+      back
+    case some
+      link state
+      fork test, not(state.enabled)
+        hold
+          back
+      save prior, hash-number-or-zero(state.counters, name)
+      save state.counters.{name}, add(prior, delta)
+
+# Record a per-declaration timing entry for `--slowest`.
+task record-declaration
+  take metrics, like maybe, like compile-metrics
+  take timing, like declaration-timing
+
+  sift metrics
+    case none
+      back
+    case some
+      link state
+      fork test, not(state.enabled)
+        hold
+          back
+      push(state.declarations, timing)
+
+# ---- sorting and queries ----
+
+task compare-text-ascending
+  take left, like text
+  take right, like text
+
+  like ordering
+
+  mark private
+
+  fork test, is-equal(left, right)
+    hold
+      back make equal
+  fork test, text-less(left, right)
+    hold
+      back make less
+  back make greater
+
+task compare-phase-descending
+  take left, like phase-summary
+  take right, like phase-summary
+
+  like ordering
+
+  mark private
+
+  fork test, is-above(left.microseconds, right.microseconds)
+    hold
+      back make less
+  fork test, is-below(left.microseconds, right.microseconds)
+    hold
+      back make greater
+  back compare-text-ascending(left.name, right.name)
+
+task compare-declaration-descending
+  take left, like declaration-timing
+  take right, like declaration-timing
+
+  like ordering
+
+  mark private
+
+  fork test, is-above(left.total-microseconds, right.total-microseconds)
+    hold
+      back make less
+  fork test, is-below(left.total-microseconds, right.total-microseconds)
+    hold
+      back make greater
+  save file-order, compare-text-ascending(left.file, right.file)
+  fork test, not(file-order.is-equal())
+    hold
+      back file-order
+  back compare-text-ascending(left.name, right.name)
+
+# Compute total recorded phase microseconds (or the explicit `total` phase when
+# present).
+task total-phase-microseconds
+  take metrics, like compile-metrics
+
+  like number
+
+  fork test, metrics.phase-microseconds.has('total')
+    hold
+      back metrics.phase-microseconds.get('total')
+  save total, 0
+  walk metrics.phase-microseconds.keys()
+    take key
+    save total, add(total, metrics.phase-microseconds.get(key))
+  back total
+
+# Return up to `limit` slowest phases sorted descending by elapsed microseconds
+# (pass `limit <= 0` to return every recorded phase).
+task slowest-phases
+  take metrics, like compile-metrics
+  take limit, like number
+
+  like list, like phase-summary
+
+  save entries, make list
+
+  walk metrics.phase-microseconds.keys()
+    take name
+    push
+      entries
+      make phase-summary
+        bind name, name
+        bind microseconds, metrics.phase-microseconds.get(name)
+        bind calls, hash-number-or-zero(metrics.phase-calls, name)
+        bind peak-rss-bytes, hash-number-or-zero(metrics.phase-peak-rss-bytes, name)
+  save ordered, sort(entries, compare-phase-descending)
+
+  fork test, or(is-maximum(limit, 0), is-maximum(ordered.length, limit))
+    hold
+      back ordered
+  save trimmed, make list
+  save index, 0
+
+  walk test
+    hook test, is-below(index, limit)
+    hook hold
+      push(trimmed, get(ordered, index))
+      save index, add(index, 1)
+  back trimmed
+
+# Return up to `limit` slowest declarations sorted descending by total
+# microseconds (pass `limit <= 0` to return all recorded declarations).
+task slowest-declarations
+  take metrics, like compile-metrics
+  take limit, like number
+
+  like list, like declaration-timing
+
+  save ordered, sort(metrics.declarations, compare-declaration-descending)
+
+  fork test, or(is-maximum(limit, 0), is-maximum(ordered.length, limit))
+    hold
+      back ordered
+  save trimmed, make list
+  save index, 0
+
+  walk test
+    hook test, is-below(index, limit)
+    hook hold
+      push(trimmed, get(ordered, index))
+      save index, add(index, 1)
+  back trimmed
+
+# ---- deterministic human and JSON formatting ----
+
+task format-milliseconds
+  take microseconds, like number
+
+  like text
+
+  mark private
+
+  save hundredths, divide(microseconds, 10)
+  save whole, divide(hundredths, 100)
+  save fraction, modulo(hundredths, 100)
+  save fraction-text, pad-left('{fraction}', 2, '0')
+  back '{whole}.{fraction-text} ms'
+
+task format-megabytes
+  take bytes, like number
+
+  like text
+
+  mark private
+
+  save hundredths, divide(multiply(bytes, 100), 1048576)
+  save whole, divide(hundredths, 100)
+  save fraction, modulo(hundredths, 100)
+  save fraction-text, pad-left('{fraction}', 2, '0')
+  back '{whole}.{fraction-text} MiB'
+
+task snake-key
+  take name, like text
+
+  like text
+
+  mark private
+
+  back replace-all(name, '-', '_')
+
+# Render a human-readable timing, peak-RSS, counter, and slowest-declaration
+# report.
+task format-timings
+  take metrics, like compile-metrics
+  take slowest-limit, like number
+
+  like text
+
+  save lines, make list
+  save total-microseconds, total-phase-microseconds(metrics)
+  push(lines, 'Compiler timings')
+  push(lines, '  total      {format-milliseconds(total-microseconds)}')
+  push(lines, '  peak rss   {format-megabytes(metrics.peak-rss-bytes)}')
+
+  save phases, slowest-phases(metrics, slowest-limit)
+  fork test, is-above(phases.length, 0)
+    hold
+      push(lines, '')
+      push(lines, 'Phases')
+      walk phases
+        take entry
+        save name-column, pad-right(entry.name, 22, ' ')
+        save time-column, pad-left(format-milliseconds(entry.microseconds), 12, ' ')
+        save calls-column, pad-left('{entry.calls}x', 7, ' ')
+        save rss-column, pad-left(format-megabytes(entry.peak-rss-bytes), 12, ' ')
+        push(lines, '  {name-column} {time-column} {calls-column} {rss-column}')
+
+  save counter-keys, sort(metrics.counters.keys(), compare-text-ascending)
+  fork test, is-above(counter-keys.length, 0)
+    hold
+      push(lines, '')
+      push(lines, 'Counters')
+      walk counter-keys
+        take key
+        save value, metrics.counters.get(key)
+        save key-column, pad-right(key, 28, ' ')
+        push(lines, '  {key-column} {value}')
+
+  save declarations, slowest-declarations(metrics, slowest-limit)
+  fork test, is-above(declarations.length, 0)
+    hold
+      push(lines, '')
+      push(lines, 'Slowest declarations')
+      walk declarations
+        take entry
+        save time-column, pad-left(format-milliseconds(entry.total-microseconds), 12, ' ')
+        push(lines, '  {time-column}  {entry.file}::{entry.name}')
+
+  back join(lines, '\n')
+
+# Render deterministic machine-readable JSON with `snake_case` keys and sorted
+# fields/lists for CI and regression baselines.
+task timings-json
+  take metrics, like compile-metrics
+  take slowest-limit, like number
+
+  like text
+
+  save total-microseconds, total-phase-microseconds(metrics)
+  save phase-names, sort(metrics.phase-microseconds.keys(), compare-text-ascending)
+  save phase-entries, make list
+
+  walk phase-names
+    take name
+    save microseconds, metrics.phase-microseconds.get(name)
+    save calls, hash-number-or-zero(metrics.phase-calls, name)
+    save peak, hash-number-or-zero(metrics.phase-peak-rss-bytes, name)
+    save key, json-quote(snake-key(name))
+    push(phase-entries, '{key}:\{"microseconds":{microseconds},"calls":{calls},"peak_rss_bytes":{peak}\}')
+
+  save slowest-entries, make list
+  walk slowest-phases(metrics, slowest-limit)
+    take entry
+    save quoted, json-quote(snake-key(entry.name))
+    push(slowest-entries, '\{"name":{quoted},"microseconds":{entry.microseconds},"calls":{entry.calls},"peak_rss_bytes":{entry.peak-rss-bytes}\}')
+
+  save counter-names, sort(metrics.counters.keys(), compare-text-ascending)
+  save counter-entries, make list
+  walk counter-names
+    take name
+    save quoted, json-quote(snake-key(name))
+    save value, metrics.counters.get(name)
+    push(counter-entries, '{quoted}:{value}')
+
+  save declaration-entries, make list
+  walk slowest-declarations(metrics, slowest-limit)
+    take entry
+    save quoted-name, json-quote(entry.name)
+    save quoted-file, json-quote(entry.file)
+    push
+      declaration-entries
+      '\{"name":{quoted-name},"file":{quoted-file},"check_microseconds":{entry.check-microseconds},"proof_microseconds":{entry.proof-microseconds},"optimize_microseconds":{entry.optimize-microseconds},"emit_microseconds":{entry.emit-microseconds},"total_microseconds":{entry.total-microseconds}\}'
+
+  save enabled-text, 'false'
+  fork test, metrics.enabled
+    hold
+      save enabled-text, 'true'
+
+  save parts, make list
+  push(parts, '"schema_version":1')
+  push(parts, '"enabled":{enabled-text}')
+  push(parts, '"total_microseconds":{total-microseconds}')
+  push(parts, '"peak_rss_bytes":{metrics.peak-rss-bytes}')
+  push(parts, '"phases":\{{join(phase-entries, ',')}\}')
+  push(parts, '"slowest_phases":[{join(slowest-entries, ',')}]')
+  push(parts, '"counters":\{{join(counter-entries, ',')}\}')
+  push(parts, '"slowest_declarations":[{join(declaration-entries, ',')}]')
+  back '\{{join(parts, ',')}\}'

@@ -110,12 +110,19 @@ load @term/compiler/compile/main-entry
   find native-main
   find crates-named
 
+load @term/compiler/compile/unit-split
+  find mark-unit
+
 load @term/compiler/compile/target-source
   find file-text
   find unit-files
+  find module-edge
+  find rust-scc-crate
+  find rust-multi-crate-layout
   find rust-workspace-files
   find rust-workspace-from-source
   find rust-workspace-from-units
+  find rust-multi-crate-workspace
 
 # Kotlin's import hoist, where compile/kotlin.ts was docked until
 # term-self-host-001-0957
@@ -382,8 +389,9 @@ task install-binary-atomic
         hold
           sign-binary-darwin(dest)
 
-# Resolve the Rust build profile (`dev` vs `release`): explicit ask takes
-# precedence over `TERM_RUST_PROFILE`, defaulting to `release` for shipping builds.
+# Resolve the Rust build profile (`dev`, `standard`, or `release`): explicit ask
+# takes precedence over `TERM_RUST_PROFILE`, defaulting to `release` for shipping
+# builds.
 task resolve-rust-profile
   take requested, like text
     fall ''
@@ -395,6 +403,9 @@ task resolve-rust-profile
   fork test, or(is-equal(req, 'dev'), is-equal(req, 'debug'))
     hold
       back 'dev'
+  fork test, is-equal(req, 'standard')
+    hold
+      back 'standard'
   fork test, is-equal(req, 'release')
     hold
       back 'release'
@@ -403,6 +414,9 @@ task resolve-rust-profile
   fork test, or(is-equal(env-profile, 'dev'), is-equal(env-profile, 'debug'))
     hold
       back 'dev'
+  fork test, is-equal(env-profile, 'standard')
+    hold
+      back 'standard'
   fork test, is-equal(env-profile, 'release')
     hold
       back 'release'
@@ -688,6 +702,9 @@ task cargo-manifest-text
   fork test, or(is-equal(profile, 'dev'), is-equal(profile, 'debug'))
     hold
       back '{workspace-section}[package]\nname = "{binary}"\nversion = "0.1.0"\nedition = "2021"\n{lib-section}\n[dependencies]\n{listed}\n\n[profile.dev]\nopt-level = 0\nlto = false\nincremental = true\ncodegen-units = 16\ndebug = 0\npanic = "{panic-mode}"\n'
+  fork test, is-equal(profile, 'standard')
+    hold
+      back '{workspace-section}[package]\nname = "{binary}"\nversion = "0.1.0"\nedition = "2021"\n{lib-section}\n[dependencies]\n{listed}\n\n[profile.standard]\ninherits = "dev"\nopt-level = 1\nlto = false\nincremental = true\ncodegen-units = 16\ndebug = 0\npanic = "{panic-mode}"\n'
   back '{workspace-section}[package]\nname = "{binary}"\nversion = "0.1.0"\nedition = "2021"\n{lib-section}\n[dependencies]\n{listed}\n\n[profile.release]\nopt-level = "s"\nlto = {lto-value}\ncodegen-units = 1\npanic = "{panic-mode}"\nstrip = "symbols"\n'
 
 # select the Rust WebAssembly target triple for `--emit wasm`:
@@ -1064,6 +1081,28 @@ task shared-cargo-target-dir
       back env-dir
   back path-join(known-directory('temporary'), 'term-cargo-target')
 
+# partitioned shared Cargo target directory keyed by profile and target triple so
+# dev, standard, and cross-target builds reuse artifacts without evicting each other
+task partitioned-cargo-target-dir
+  take profile, like text
+  take triple, like text
+    fall ''
+
+  like text
+
+  save environment-directory, trim(variable-or('CARGO_TARGET_DIR', ''))
+
+  fork test, is-unequal(environment-directory, '')
+    hold
+      back environment-directory
+  save target-label, 'host'
+
+  fork test, is-unequal(trim(triple), '')
+    hold
+      save target-label, trim(triple)
+  save partition, '{profile}-{target-label}'
+  back path-join(shared-cargo-target-dir(), partition)
+
 # locate the newest LLVM IR file emitted for `binary` inside Cargo's `release/`
 # directory (both legacy `release/deps/<crate>-*.ll` and Cargo 1.99+
 # `release/build/<crate>/*/out/<crate>.ll`)
@@ -1197,7 +1236,8 @@ task pin-cargo-project
   save config, path-join(project, '.cargo')
   make-folder(config)
 
-  fork test, or(is-equal(profile, 'dev'), is-equal(profile, 'debug'))
+  fork test
+    or or(is-equal(profile, 'dev'), is-equal(profile, 'debug')), is-equal(profile, 'standard')
     hold
       write-text-if-changed path-join(config, 'config.toml')
         cargo-dev-config-text(fast-linker)
@@ -1313,6 +1353,165 @@ task lean-crates
     out.push(line)
   back out
 
+# Strip `include!("u_...");` lines inserted by `emit-target-units` from `main.rs`
+# so the shared runtime/prelude section can be re-combined with unit marks for
+# Tarjan-SCC multi-crate partitioning.
+task strip-unit-includes
+  take main-source, like text
+
+  like text
+
+  mark private
+
+  save kept, make list
+
+  walk split(main-source, '\n')
+    take line, like text
+    save trimmed, trim(line)
+    fork test, and(starts-with(trimmed, 'include!("u_'), ends-with(trimmed, '.rs");'))
+      hold
+        turn next
+    kept.push(line)
+  back join(kept, '\n')
+
+# Reconstruct a unit-marked Rust source string from `unit-files` so
+# `rust-multi-crate-workspace` can infer cross-unit dependencies and condense
+# Tarjan strongly connected components into acyclic Cargo library crates.
+task marked-source-from-units
+  take units, like unit-files
+
+  like text
+
+  save shared, ''
+  save sections, make list
+
+  walk units.files
+    take entry, like file-text
+    fork test, is-equal(entry.name, units.main)
+      hold
+        save shared, strip-unit-includes(entry.text)
+      miss
+        sections.push(mark-unit(entry.name, entry.text))
+  fork test, is-equal(sections.length, 0)
+    hold
+      back shared
+  back '{shared}\n\n{join(sections, '\n\n')}\n'
+
+# Return true when `shared-body` (already stripped of `term_runtime` and the entry
+# `fn main`) defines extra top-level functions, structs, enums, or statics that
+# unit crates might reference cyclically.
+task shared-body-has-non-runtime-code
+  take shared-body, like text
+
+  like boolean
+
+  mark private
+
+  walk split(shared-body, '\n')
+    take line, like text
+    save trimmed, trim(line)
+    fork test
+      or is-equal(trimmed, '')
+        or starts-with(trimmed, '//')
+          or starts-with(trimmed, '#![')
+            or starts-with(trimmed, '#[')
+              or starts-with(trimmed, 'use ')
+                starts-with(trimmed, 'pub use ')
+      hold
+        turn next
+    fork test
+      or starts-with(trimmed, 'fn ')
+        or starts-with(trimmed, 'pub fn ')
+          or starts-with(trimmed, 'async fn ')
+            or starts-with(trimmed, 'pub async fn ')
+              or starts-with(trimmed, 'struct ')
+                or starts-with(trimmed, 'pub struct ')
+                  or starts-with(trimmed, 'enum ')
+                    or starts-with(trimmed, 'pub enum ')
+                      or starts-with(trimmed, 'static ')
+                        or starts-with(trimmed, 'pub static ')
+                          or starts-with(trimmed, 'const ')
+                            or starts-with(trimmed, 'pub const ')
+                              starts-with(trimmed, 'thread_local!')
+      hold
+        back true
+  back false
+
+# Render a member SCC crate's `Cargo.toml` with the active `term_runtime` path,
+# upstream SCC path dependencies, and any external Cargo crates referenced by
+# that component's Rust code.
+task multi-crate-member-manifest
+  take component, like rust-scc-crate
+  take uses-runtime, like boolean
+  take runtime-path, like text
+  take external-crates, like list, like text
+
+  like text
+
+  save lines, make list
+  lines.push('[package]')
+  lines.push('name = "{component.name}"')
+  lines.push('version = "0.1.0"')
+  lines.push('edition = "2021"')
+  lines.push('')
+  lines.push('[lib]')
+  lines.push('path = "src/lib.rs"')
+
+  save has-dependencies
+    or uses-runtime
+      or(is-above(component.dependencies.length, 0), is-above(external-crates.length, 0))
+  fork test, has-dependencies
+    hold
+      lines.push('')
+      lines.push('[dependencies]')
+      fork test, uses-runtime
+        hold
+          lines.push('term_runtime = \{ path = "{runtime-path}" \}')
+      walk component.dependencies
+        take dependency, like text
+        lines.push('{dependency} = \{ path = "../{dependency}" \}')
+      walk external-crates
+        take crate-line, like text
+        lines.push(crate-line)
+  back '{join(lines, '\n')}\n'
+
+# Render the root `[workspace]` header listing `term_runtime` (when local) and
+# every Tarjan-SCC member crate.
+task multi-crate-workspace-section
+  take uses-runtime, like boolean
+  take local-runtime, like boolean
+  take components, like list, like rust-scc-crate
+
+  like text
+
+  save lines, make list
+  lines.push('[workspace]')
+  lines.push('members = [')
+
+  fork test, and(uses-runtime, local-runtime)
+    hold
+      lines.push('  "term_runtime",')
+  walk components
+    take component, like rust-scc-crate
+    lines.push('  "{component.path}",')
+  lines.push(']')
+  lines.push('resolver = "2"')
+  back '{join(lines, '\n')}\n\n'
+
+# Build a Tarjan-SCC multi-crate Cargo workspace plan from emitted `unit-files`.
+task prepare-rust-multi-crate-plan
+  take units, like unit-files
+  take binary, like text
+  take main-suffix, like text
+    fall ''
+
+  like rust-multi-crate-layout
+
+  save marked, marked-source-from-units(units)
+  save no-edges, like list, like module-edge
+    make list
+  back rust-multi-crate-workspace(marked, no-edges, binary, main-suffix)
+
 # build `source` (the emitted program, prelude and all, no main) for `target` into
 # `folder`, as `name`
 task build-native
@@ -1415,13 +1614,23 @@ task build-native-typed
     hold
       save profile, resolve-rust-profile(input.profile)
       save is-dev, is-equal(profile, 'dev')
+      save is-standard, is-equal(profile, 'standard')
+      save is-fast-profile, or(is-dev, is-standard)
       save main, native-main('rust', combined-source, entry, true)
       save full, '{source}\n{main}\n'
       save crate-scan, '{combined-source}\n{main}\n'
-      save crates, crates-named(crate-scan, cargo-toml-text())
-      # a program that names a crate (or emit-only mode) is a cargo project with
-      # those crates alone
-      fork test, or(is-above(crates.length, 0), emit-only)
+      save stdlib-cargo-toml, cargo-toml-text()
+      save crates, crates-named(crate-scan, stdlib-cargo-toml)
+      save locked-mode, cargo-flag-enabled('TERM_CARGO_LOCKED')
+      save use-workspace-runtime, and(not(emit-only), not(locked-mode))
+      save wants-multi-crate-cargo
+        and has-units
+          and use-workspace-runtime
+            and is-above(input.unit-files.length, 2)
+              and not(cargo-flag-enabled('TERM_RUST_SINGLE_CRATE')), have('cargo')
+      # a program that names a crate, emit-only mode, or a multi-unit workspace build
+      # runs through Cargo
+      fork test, or(or(is-above(crates.length, 0), emit-only), wants-multi-crate-cargo)
         hold
           fork test, and(not(emit-only), not(have('cargo')))
             hold
@@ -1432,8 +1641,7 @@ task build-native-typed
           save binary, binary-of(input.name)
           save source-dir, path-join(project, 'src')
           make-folder(source-dir)
-          save locked-mode, cargo-flag-enabled('TERM_CARGO_LOCKED')
-          save use-workspace-runtime, and(not(emit-only), not(locked-mode))
+          save triple, cargo-target-triple()
           save project-target-dir, path-join(project, 'target')
           save effective-target-dir, project-target-dir
           save asked-target-dir, trim(input.target-dir)
@@ -1446,48 +1654,115 @@ task build-native-typed
                 hold
                   save effective-target-dir, env-target-dir
                 miss
-                  fork test, and(is-dev, not(emit-only))
+                  fork test, and(is-fast-profile, not(emit-only))
                     hold
-                      save effective-target-dir, shared-cargo-target-dir()
+                      save effective-target-dir, partitioned-cargo-target-dir(profile, triple)
           save dep-lines, lean-crates(crates)
           save workspace-section, ''
           fork test, use-workspace-runtime
             hold
-              save ws, rust-workspace-from-source(full)
-              fork test, has-units
+              save emitted-multi-crate, false
+              fork test, and(has-units, not(cargo-flag-enabled('TERM_RUST_SINGLE_CRATE')))
                 hold
                   save umain, input.unit-main
                   fork test, is-equal(umain, '')
                     hold
                       save umain, 'main.rs'
-                  save ws
-                    rust-workspace-from-units
-                      unit-files-from-pairs(umain, input.unit-files)
-                      main
-              fork test, ws.uses-runtime-crate
-                hold
-                  fork test, is-dev
+                  save typed-units, unit-files-from-pairs(umain, input.unit-files)
+                  save multi-layout, prepare-rust-multi-crate-plan(typed-units, binary, main)
+                  save shared-without-main, multi-layout.main-source
+                  save split-main-at, index-of(shared-without-main, 'fn main()', 0)
+                  fork test, is-minimum(split-main-at, 0)
                     hold
-                      save runtime-dir, path-join(effective-target-dir, 'term-runtime')
-                      write-rust-runtime-crate
-                        runtime-dir
-                        ws.runtime-manifest
-                        ws.runtime-lib
-                        true
-                      dep-lines.push 'term_runtime = \{ path = "{toml-path(runtime-dir)}" \}'
-                      save workspace-section, '[workspace]\n\n'
-                    miss
-                      save runtime-dir, path-join(project, 'term_runtime')
-                      write-rust-runtime-crate
-                        runtime-dir
-                        ws.runtime-manifest
-                        ws.runtime-lib
-                        false
-                      dep-lines.push 'term_runtime = \{ path = "term_runtime" \}'
-                      save workspace-section, '[workspace]\nmembers = ["term_runtime"]\n\n'
-              walk ws.src-files
-                take src-file, like file-text
-                write-text-if-changed(path-join(source-dir, src-file.name), src-file.text)
+                      save shared-without-main, substring(shared-without-main, 0, split-main-at)
+                  save can-split-crates
+                    and is-above(multi-layout.crates.length, 0)
+                      or cargo-flag-enabled('TERM_RUST_MULTI_CRATE')
+                        not(shared-body-has-non-runtime-code(shared-without-main))
+                  fork test, can-split-crates
+                    hold
+                      save emitted-multi-crate, true
+                      save runtime-relative-path, '../../term_runtime'
+                      save local-runtime, not(is-fast-profile)
+                      fork test, multi-layout.uses-runtime-crate
+                        hold
+                          fork test, is-fast-profile
+                            hold
+                              save runtime-dir, path-join(effective-target-dir, 'term-runtime')
+                              write-rust-runtime-crate
+                                runtime-dir
+                                multi-layout.runtime-manifest
+                                multi-layout.runtime-lib
+                                true
+                              save runtime-relative-path, toml-path(runtime-dir)
+                              dep-lines.push 'term_runtime = \{ path = "{runtime-relative-path}" \}'
+                            miss
+                              save runtime-dir, path-join(project, 'term_runtime')
+                              write-rust-runtime-crate
+                                runtime-dir
+                                multi-layout.runtime-manifest
+                                multi-layout.runtime-lib
+                                false
+                              dep-lines.push 'term_runtime = \{ path = "term_runtime" \}'
+                      walk multi-layout.crates
+                        take component, like rust-scc-crate
+                        save crate-directory, path-join(project, component.path)
+                        save crate-source-directory, path-join(crate-directory, 'src')
+                        make-folder(crate-source-directory)
+                        save component-external
+                          lean-crates(crates-named(component.source, stdlib-cargo-toml))
+                        save member-manifest
+                          multi-crate-member-manifest
+                            component
+                            multi-layout.uses-runtime-crate
+                            runtime-relative-path
+                            component-external
+                        write-text-if-changed(path-join(crate-directory, 'Cargo.toml'), member-manifest)
+                        write-text-if-changed(path-join(crate-source-directory, 'lib.rs'), component.source)
+                        dep-lines.push '{component.name} = \{ path = "{component.path}" \}'
+                      save workspace-section
+                        multi-crate-workspace-section
+                          multi-layout.uses-runtime-crate
+                          local-runtime
+                          multi-layout.crates
+                      write-text-if-changed(path-join(source-dir, 'main.rs'), multi-layout.main-source)
+              fork test, not(emitted-multi-crate)
+                hold
+                  save ws, rust-workspace-from-source(full)
+                  fork test, has-units
+                    hold
+                      save umain, input.unit-main
+                      fork test, is-equal(umain, '')
+                        hold
+                          save umain, 'main.rs'
+                      save ws
+                        rust-workspace-from-units
+                          unit-files-from-pairs(umain, input.unit-files)
+                          main
+                  fork test, ws.uses-runtime-crate
+                    hold
+                      fork test, is-fast-profile
+                        hold
+                          save runtime-dir, path-join(effective-target-dir, 'term-runtime')
+                          write-rust-runtime-crate
+                            runtime-dir
+                            ws.runtime-manifest
+                            ws.runtime-lib
+                            true
+                          dep-lines.push 'term_runtime = \{ path = "{toml-path(runtime-dir)}" \}'
+                          save workspace-section, '[workspace]\n\n'
+                        miss
+                          save runtime-dir, path-join(project, 'term_runtime')
+                          write-rust-runtime-crate
+                            runtime-dir
+                            ws.runtime-manifest
+                            ws.runtime-lib
+                            false
+                          dep-lines.push 'term_runtime = \{ path = "term_runtime" \}'
+                          save workspace-section, '[workspace]\nmembers = ["term_runtime"]\n\n'
+                  walk ws.src-files
+                    take src-file, like file-text
+                    write-text-if-changed(path-join(source-dir, src-file.name), src-file.text)
             miss
               fork test, has-units
                 hold
@@ -1509,8 +1784,8 @@ task build-native-typed
           save listed, join(dep-lines, '\n')
           # panic = "abort" drops unwinding tables across the binary: jobs and
           # defects propagate cooperatively via typed `Result` without
-          # `catch_unwind`. Release builds optimize for size; dev builds optimize
-          # for fast incremental compilation.
+          # `catch_unwind`. Release builds optimize for size; dev and standard
+          # builds optimize for fast incremental compilation.
           write-text-if-changed path-join(project, 'Cargo.toml')
             cargo-manifest-text(binary, listed, 'abort', 'thin', 'bin', profile, workspace-section)
           pin-cargo-project(project, profile, emit-only)
@@ -1518,12 +1793,16 @@ task build-native-typed
             hold
               save none-to-run, make list
               back built-ok(none-to-run, project)
-          save triple, cargo-target-triple()
           save cargo-args, make list
           cargo-args.push('build')
-          fork test, not(is-dev)
+          fork test, is-standard
             hold
-              cargo-args.push('--release')
+              cargo-args.push('--profile')
+              cargo-args.push('standard')
+            miss
+              fork test, not(is-dev)
+                hold
+                  cargo-args.push('--release')
           fork test, is-unequal(effective-target-dir, project-target-dir)
             hold
               cargo-args.push('--target-dir')
@@ -1553,6 +1832,10 @@ task build-native-typed
           fork test, is-dev
             hold
               save profile-dir, 'debug'
+            miss
+              fork test, is-standard
+                hold
+                  save profile-dir, 'standard'
           save artifact, path-join(path-join(target-dir, profile-dir), artifact-name)
           fork test, and(not(path-exists(artifact)), path-exists('{artifact}.exe'))
             hold

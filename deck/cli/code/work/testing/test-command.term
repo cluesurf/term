@@ -77,11 +77,15 @@ load @term/base/file/blocking
 load @term/base/file/create
   find make-folder
 
+load @term/base/file/remove
+  find remove-all
+
 load @term/base/cryptography/digest
   find digest-sha256-text
 
 load @term/base/json
   find parse, name parse-json
+  find stringify, name json-stringify
   find json-kind
   find get-field, name json-field
   find set-field, name json-set
@@ -256,6 +260,23 @@ load ../cache/compile-store
   find project-cache
   find project-cache-dir
   find compiler-version
+  find shared-cache-store
+  find cache-home
+  find make-disk-state
+  find load-entry-read-only
+  find stdlib-fallback-store
+
+load ../cache/entry-layout
+  find is-shared-kind
+
+load ../cache/node-compile-cache
+  find new-compile-cache-with-fallbacks
+
+load ../need/running-install
+  find find-install-root
+
+load @term/compiler/compile/cache-store
+  find read-only-store
 
 load @term/cli/work/output/printer
   find count
@@ -320,8 +341,8 @@ form cached-verdict
 form verdict-cache-state
   mark shared
   link enabled, like boolean
-  link path, like text
-  link stored
+  link directory, like text
+  link pending
     like hash
       like text
       like cached-verdict
@@ -334,6 +355,14 @@ form verdict-cache-state
       like text
       like cached-verdict
   link dirty, like boolean
+
+form verdict-sequence-counter
+  mark shared
+  link count, like number
+
+host verdict-write-sequence
+  make verdict-sequence-counter
+    bind count, 0
 
 # observability counters for verdict caching and parallel unit pre-warming
 form test-cache-stats
@@ -378,6 +407,30 @@ form test-snapshot-probe
       like text
       like list, like text
 
+# structured JSONL TestEvent log writer (`--report-file`)
+form report-event-log
+  mark shared
+  link path, like text
+  link lines, like list, like text
+  link started-ms, like number
+
+# parsed test batch manifest (`--manifest`)
+form manifest-plan
+  link enabled, like boolean
+  link ok, like boolean
+  link error, like text
+  link root, like text
+  link files, like list, like text
+  link jobs, like number
+  link timeout-seconds, like number
+  link no-cache, like boolean
+  link report-file, like text
+  link force-bundle, like boolean
+  link temporary-directories
+    like hash
+      like text
+      like text
+
 form test-context
   link root, like text
   link base, like text
@@ -411,6 +464,12 @@ form test-context
   link simulation-runs, like text
   link simulation-shrink, like boolean
   link simulation-environment, like list, like environment-pair
+  link force-bundle, like boolean
+  link report-log, like report-event-log
+  link temporary-directories
+    like hash
+      like text
+      like text
 
 # one project root of the run and the test files collected under it
 form root-files
@@ -597,6 +656,15 @@ form test-ask
   # run tests in a deterministic virtual world (`--deterministic`)
   link deterministic, like boolean
     need false
+  # path to a JSON or newline-delimited test batch manifest (`--manifest`)
+  link manifest, like text
+    need false
+  # path to write structured JSONL TestEvent lines (`--report-file`)
+  link report-file, like text
+    need false
+  # force monolithic esbuild bundling instead of shared unit-linked ESM modules (`--bundle`)
+  link bundle, like boolean
+    need false
 
 task simulation-text-option
   take raw-value, like text
@@ -725,6 +793,555 @@ task jobs-given
   mark private
 
   back float-to-number(round-down(number-given(value)))
+
+# clamp effective concurrency by TERM_JOBS_BUDGET so nested test workers never oversubscribe CPU cores
+task clamped-jobs
+  take requested, like number
+  take cores, like number
+
+  like number
+
+  mark private
+
+  save chosen, jobs-of(requested, cores)
+  save budget-raw, trim(env-variable('TERM_JOBS_BUDGET'))
+  fork test, is-equal(budget-raw, '')
+    hold
+      back chosen
+  save budget, float-to-number(round-down(number-given(budget-raw)))
+  fork test, is-below(budget, 1)
+    hold
+      back chosen
+  fork test, is-above(chosen, budget)
+    hold
+      back budget
+  back chosen
+
+# ---- structured JSONL TestEvent reporter (`--report-file`) ----
+task make-report-log
+  take report-path, like text
+
+  like report-event-log
+
+  mark private
+
+  save lines, like list, like text
+    make list
+  back
+    make report-event-log
+      bind path, trim(report-path)
+      bind lines, lines
+      bind started-ms, now()
+
+task flush-report-log
+  take report-log, like report-event-log
+
+  like void
+
+  mark private
+
+  fork test, is-equal(report-log.path, '')
+    hold
+      back
+  fork
+    mark unsafe
+    make-folder(directory-of(report-log.path))
+    save content, '{join(report-log.lines, '\n')}\n'
+    save temporary-path, '{report-log.path}.{own-process().id}.part'
+    fork test, write-path(temporary-path, content)
+      hold
+        rename-path(temporary-path, report-log.path)
+  halt take
+    take problem
+    save ignored, 0
+
+task push-report-event
+  take report-log, like report-event-log
+  take event-object, like dynamic
+
+  like void
+
+  mark private
+
+  fork test, is-equal(report-log.path, '')
+    hold
+      back
+  report-log.lines.push(json-stringify(event-object))
+  flush-report-log(report-log)
+
+task emit-run-start
+  take report-log, like report-event-log
+  take total-files, like number
+
+  like void
+
+  mark private
+
+  fork test, is-equal(report-log.path, '')
+    hold
+      back
+  save event, json-object()
+  json-set(event, 'kind', json-text-val('run_start'))
+  json-set(event, 'schema', json-number(1.0))
+  json-set(event, 'total_files', json-number(to-decimal(total-files)))
+  push-report-event(report-log, event)
+
+task emit-suite-start
+  take report-log, like report-event-log
+  take file-path, like text
+
+  like void
+
+  mark private
+
+  fork test, is-equal(report-log.path, '')
+    hold
+      back
+  save event, json-object()
+  json-set(event, 'kind', json-text-val('suite_start'))
+  json-set(event, 'file', json-text-val(file-path))
+  json-set(event, 'name', json-text-val(file-path))
+  json-set(event, 'status', json-text-val('running'))
+  json-set(event, 'duration_ms', json-number(0.0))
+  json-set(event, 'message', json-text-val(''))
+  push-report-event(report-log, event)
+
+task emit-case-event
+  take report-log, like report-event-log
+  take event-kind, like text
+  take file-path, like text
+  take case-name, like text
+  take case-label, like text
+  take status-text, like text
+  take duration-ms, like number
+  take message-text, like text
+  take line-number, like number
+  take from-cache, like boolean
+
+  like void
+
+  mark private
+
+  fork test, is-equal(report-log.path, '')
+    hold
+      back
+  save event, json-object()
+  json-set(event, 'kind', json-text-val(event-kind))
+  json-set(event, 'file', json-text-val(file-path))
+  json-set(event, 'name', json-text-val(case-name))
+  json-set(event, 'label', json-text-val(case-label))
+  json-set(event, 'status', json-text-val(status-text))
+  json-set(event, 'duration_ms', json-number(to-decimal(duration-ms)))
+  json-set(event, 'message', json-text-val(message-text))
+  json-set(event, 'line', json-number(to-decimal(line-number)))
+  json-set(event, 'cached', json-bool(from-cache))
+  push-report-event(report-log, event)
+
+task emit-suite-end
+  take report-log, like report-event-log
+  take file-path, like text
+  take status-text, like text
+  take duration-ms, like number
+  take message-text, like text
+  take discovered, like number
+  take executed, like number
+  take passed, like number
+  take failed, like number
+  take skipped-cases, like number
+  take broken-files, like number
+  take from-cache, like boolean
+
+  like void
+
+  mark private
+
+  fork test, is-equal(report-log.path, '')
+    hold
+      back
+  save event, json-object()
+  json-set(event, 'kind', json-text-val('suite_end'))
+  json-set(event, 'file', json-text-val(file-path))
+  json-set(event, 'name', json-text-val(file-path))
+  json-set(event, 'status', json-text-val(status-text))
+  json-set(event, 'duration_ms', json-number(to-decimal(duration-ms)))
+  json-set(event, 'message', json-text-val(message-text))
+  json-set(event, 'discovered', json-number(to-decimal(discovered)))
+  json-set(event, 'executed', json-number(to-decimal(executed)))
+  json-set(event, 'passed', json-number(to-decimal(passed)))
+  json-set(event, 'failed', json-number(to-decimal(failed)))
+  json-set(event, 'skipped', json-number(to-decimal(skipped-cases)))
+  json-set(event, 'broken', json-number(to-decimal(broken-files)))
+  json-set(event, 'cached', json-bool(from-cache))
+  push-report-event(report-log, event)
+
+task emit-run-end
+  take report-log, like report-event-log
+  take totals, like round-totals
+  take exit-code, like number
+  take message-text, like text
+
+  like void
+
+  mark private
+
+  fork test, is-equal(report-log.path, '')
+    hold
+      back
+  save passed-total, add(add(totals.pass, totals.proved), totals.controls)
+  save discovered-total, add(add(passed-total, totals.fail), totals.skips)
+  save executed-total, add(passed-total, totals.fail)
+  save status-text, 'pass'
+  fork test, is-unequal(exit-code, 0)
+    hold
+      save status-text, 'fail'
+  save event, json-object()
+  json-set(event, 'kind', json-text-val('run_end'))
+  json-set(event, 'schema', json-number(1.0))
+  json-set(event, 'status', json-text-val(status-text))
+  json-set(event, 'duration_ms', json-number(to-decimal(subtract(now(), report-log.started-ms))))
+  json-set(event, 'message', json-text-val(message-text))
+  json-set(event, 'discovered', json-number(to-decimal(discovered-total)))
+  json-set(event, 'executed', json-number(to-decimal(executed-total)))
+  json-set(event, 'passed', json-number(to-decimal(passed-total)))
+  json-set(event, 'failed', json-number(to-decimal(totals.fail)))
+  json-set(event, 'skipped', json-number(to-decimal(totals.skips)))
+  json-set(event, 'broken', json-number(to-decimal(totals.broken)))
+  json-set(event, 'exit_code', json-number(to-decimal(exit-code)))
+  push-report-event(report-log, event)
+
+# ---- manifest loader (`--manifest`) ----
+task empty-manifest-plan
+  take default-root, like text
+
+  like manifest-plan
+
+  mark private
+
+  save files, like list, like text
+    make list
+  save temporary-directories
+    like hash
+      like text
+      like text
+    make hash
+  back
+    make manifest-plan
+      bind enabled, false
+      bind ok, true
+      bind error, ''
+      bind root, default-root
+      bind files, files
+      bind jobs, 0
+      bind timeout-seconds, 0
+      bind no-cache, false
+      bind report-file, ''
+      bind force-bundle, false
+      bind temporary-directories, temporary-directories
+
+task failed-manifest-plan
+  take default-root, like text
+  take reason, like text
+
+  like manifest-plan
+
+  mark private
+
+  save files, like list, like text
+    make list
+  save temporary-directories
+    like hash
+      like text
+      like text
+    make hash
+  back
+    make manifest-plan
+      bind enabled, true
+      bind ok, false
+      bind error, reason
+      bind root, default-root
+      bind files, files
+      bind jobs, 0
+      bind timeout-seconds, 0
+      bind no-cache, false
+      bind report-file, ''
+      bind force-bundle, false
+      bind temporary-directories, temporary-directories
+
+task load-test-manifest
+  take manifest-path-raw, like text
+  take default-root, like text
+
+  like manifest-plan
+
+  mark private
+
+  save manifest-path, trim(manifest-path-raw)
+  fork test, is-equal(manifest-path, '')
+    hold
+      back empty-manifest-plan(default-root)
+  save resolved-manifest, resolve-path(current-directory(), manifest-path)
+  fork test, not(exists(resolved-manifest))
+    hold
+      back failed-manifest-plan(default-root, 'Test manifest does not exist: {manifest-path}')
+  save raw-content, ''
+  save read-ok, false
+  fork
+    mark unsafe
+    save raw-content, read-path(resolved-manifest)
+    save read-ok, true
+  halt take
+    take problem
+    save read-ok, false
+  fork test, not(read-ok)
+    hold
+      back failed-manifest-plan(default-root, 'Could not read test manifest: {manifest-path}')
+  save trimmed, trim(raw-content)
+  fork test, is-equal(trimmed, '')
+    hold
+      back failed-manifest-plan(default-root, 'Test manifest is empty: {manifest-path}')
+
+  save target-root, default-root
+  save files, like list, like text
+    make list
+  save manifest-jobs, 0
+  save manifest-timeout, 0
+  save manifest-no-cache, false
+  save manifest-report-file, ''
+  save manifest-force-bundle, false
+  save temporary-directories
+    like hash
+      like text
+      like text
+    make hash
+
+  fork test, or(starts-with(trimmed, '{'), starts-with(trimmed, '['))
+    hold
+      save parsed-ok, false
+      save parsed-json, json-null()
+      fork
+        mark unsafe
+        save parsed-json, parse-json(trimmed)
+        save parsed-ok, true
+      halt take
+        take problem
+        save parsed-ok, false
+      fork test, not(parsed-ok)
+        hold
+          back failed-manifest-plan(default-root, 'Invalid JSON in test manifest: {manifest-path}')
+      fork test, json-is-array(parsed-json)
+        hold
+          save count, json-array-size(parsed-json)
+          save index, 0
+          walk test
+            hook test, is-below(index, count)
+            hook hold
+              save item, json-array-item(parsed-json, index)
+              fork test, json-is-text(item)
+                hold
+                  save entry-text, trim(json-as-text(item))
+                  fork test, is-unequal(entry-text, '')
+                    hold
+                      files.push(resolve-path(target-root, entry-text))
+              save index, add(index, 1)
+        miss
+          fork test, not(json-is-object(parsed-json))
+            hold
+              back failed-manifest-plan(default-root, 'Test manifest JSON must be an object or array: {manifest-path}')
+          save root-field, json-field(parsed-json, 'root')
+          fork test, json-is-text(root-field)
+            hold
+              save given-root, trim(json-as-text(root-field))
+              fork test, is-unequal(given-root, '')
+                hold
+                  save target-root, resolve-path(directory-of(resolved-manifest), given-root)
+          save jobs-field, json-field(parsed-json, 'jobs')
+          fork test, is-equal(json-kind(jobs-field), 'number')
+            hold
+              save manifest-jobs, float-to-number(round-down(json-as-number(jobs-field)))
+          save timeout-field, json-field(parsed-json, 'timeoutSeconds')
+          fork test, not(is-equal(json-kind(timeout-field), 'number'))
+            hold
+              save timeout-field, json-field(parsed-json, 'timeout_seconds')
+          fork test, is-equal(json-kind(timeout-field), 'number')
+            hold
+              save manifest-timeout, float-to-number(round-down(json-as-number(timeout-field)))
+          save no-cache-field, json-field(parsed-json, 'noCache')
+          fork test, not(is-equal(json-kind(no-cache-field), 'boolean'))
+            hold
+              save no-cache-field, json-field(parsed-json, 'no_cache')
+          fork test, is-equal(json-kind(no-cache-field), 'boolean')
+            hold
+              save manifest-no-cache, json-as-boolean(no-cache-field)
+          save report-field, json-field(parsed-json, 'reportFile')
+          fork test, not(json-is-text(report-field))
+            hold
+              save report-field, json-field(parsed-json, 'report_file')
+          fork test, json-is-text(report-field)
+            hold
+              save manifest-report-file, trim(json-as-text(report-field))
+          save bundle-field, json-field(parsed-json, 'bundle')
+          fork test, is-equal(json-kind(bundle-field), 'boolean')
+            hold
+              save manifest-force-bundle, json-as-boolean(bundle-field)
+          save temp-dirs-field, json-field(parsed-json, 'tempDirs')
+          fork test, not(json-is-object(temp-dirs-field))
+            hold
+              save temp-dirs-field, json-field(parsed-json, 'temp_directories')
+          fork test, json-is-object(temp-dirs-field)
+            hold
+              walk json-keys(temp-dirs-field)
+                take raw-key, like text
+                save temp-val, json-field(temp-dirs-field, raw-key)
+                fork test, json-is-text(temp-val)
+                  hold
+                    save temp-path, trim(json-as-text(temp-val))
+                    fork test, is-unequal(temp-path, '')
+                      hold
+                        temporary-directories.set(raw-key, temp-path)
+                        temporary-directories.set(resolve-path(target-root, raw-key), temp-path)
+          save files-field, json-field(parsed-json, 'files')
+          fork test, not(json-is-array(files-field))
+            hold
+              back failed-manifest-plan(target-root, 'Test manifest object must include a "files" array: {manifest-path}')
+          save count, json-array-size(files-field)
+          save index, 0
+          walk test
+            hook test, is-below(index, count)
+            hook hold
+              save item, json-array-item(files-field, index)
+              fork test, json-is-text(item)
+                hold
+                  save entry-text, trim(json-as-text(item))
+                  fork test, is-unequal(entry-text, '')
+                    hold
+                      files.push(resolve-path(target-root, entry-text))
+              save index, add(index, 1)
+    miss
+      walk split(raw-content, '\n')
+        take raw-line, like text
+        save cleaned-line, trim(raw-line)
+        fork test, and(is-unequal(cleaned-line, ''), not(starts-with(cleaned-line, '#')))
+          hold
+            files.push(resolve-path(target-root, cleaned-line))
+
+  fork test, is-equal(files.length, 0)
+    hold
+      back failed-manifest-plan(target-root, 'Test manifest listed zero test files: {manifest-path}')
+  walk files
+    take file-entry, like text
+    fork test, not(exists(file-entry))
+      hold
+        back failed-manifest-plan(target-root, 'Test manifest file does not exist: {file-entry}')
+  back
+    make manifest-plan
+      bind enabled, true
+      bind ok, true
+      bind error, ''
+      bind root, target-root
+      bind files, files
+      bind jobs, manifest-jobs
+      bind timeout-seconds, manifest-timeout
+      bind no-cache, manifest-no-cache
+      bind report-file, manifest-report-file
+      bind force-bundle, manifest-force-bundle
+      bind temporary-directories, temporary-directories
+
+# ---- shared read-through compile cache mounting port-build unit stores ----
+task make-readonly-unit-fallback
+  take directory-path, like text
+  take version-of
+    like task
+      take kind, like text
+      like text
+
+  like read-only-store
+
+  mark private
+
+  save disk-state, make-disk-state(directory-path, version-of)
+  save reader
+    task
+      take kind, like text
+      take key, like text
+      like maybe, like text
+      fork test, is-shared-kind(kind)
+        hold
+          back load-entry-read-only(disk-state, kind, key)
+      back make none
+  back make read-only-store, bind read, reader
+
+task append-port-unit-fallbacks
+  take base-root, like text
+  take version-of
+    like task
+      take kind, like text
+      like text
+  take fallbacks, like list, like read-only-store
+
+  like list, like read-only-store
+
+  mark private
+
+  save out, fallbacks
+  save port-unit-directory, join-path(join-path(join-path(join-path(base-root, '.base'), '@term'), 'code'), 'port-unit')
+  fork test, not(exists(port-unit-directory))
+    hold
+      back out
+  fork
+    mark unsafe
+    walk list-folder(port-unit-directory)
+      take entry
+      fork test, is-folder-kind(entry.kind)
+        hold
+          out.push(make-readonly-unit-fallback(join-path(port-unit-directory, entry.name), version-of))
+  halt take
+    take problem
+    save ignored, 0
+  back out
+
+task test-project-cache
+  take project-root, like text
+
+  like dynamic
+
+  mark private
+
+  save version-of
+    task
+      take kind, like text
+      like text
+      fork
+        mark unsafe
+        back compiler-version(kind)
+      halt take
+        take problem
+        back '0'
+  save primary-store, shared-cache-store(project-cache-dir(project-root), cache-home(), version-of)
+  save fallbacks, like list, like read-only-store
+    make list
+  save fallbacks, append-port-unit-fallbacks(project-root, version-of, fallbacks)
+  save parent-one, directory-of(project-root)
+  save parent-two, directory-of(parent-one)
+  fork test, is-unequal(parent-two, project-root)
+    hold
+      save workspace-cache, project-cache-dir(parent-two)
+      fork test, exists(workspace-cache)
+        hold
+          fallbacks.push(make-readonly-unit-fallback(workspace-cache, version-of))
+      save fallbacks, append-port-unit-fallbacks(parent-two, version-of, fallbacks)
+  save install-root, find-install-root()
+  fork test, is-unequal(install-root, '')
+    hold
+      sift stdlib-fallback-store(install-root, version-of)
+        case some
+          link stdlib-store
+          fallbacks.push(stdlib-store)
+        case none
+          save ignored, 0
+  fork test, is-equal(fallbacks.length, 0)
+    hold
+      back project-cache(project-root)
+  back new-compile-cache-with-fallbacks(primary-store, fallbacks, version-of, json-null())
 
 # `Number(digits)`, a control's ASCII digits read
 task number-of
@@ -1120,14 +1737,38 @@ task keep-seconds
 #    version, test bundler epoch + esbuild pin, target env, relative test path, role/lean
 #    flags, project manifests (`deck`/`lock`/`role` + tsconfig `dock-key`), companion
 #    snapshot file content, and sorted `(file, sha256(text))` for EVERY transitive module.
-task verdicts-path
+task verdict-store-directory
   take root, like text
 
   like text
 
   mark private
 
-  back join-path(join-path(project-cache-dir(root), 'test'), 'verdicts.json')
+  back join-path(join-path(project-cache-dir(root), 'test'), 'verdict')
+
+task verdict-bucket-directory
+  take store-directory, like text
+  take key, like text
+
+  like text
+
+  mark private
+
+  save prefix, '00'
+  fork test, is-minimum(char-count(key), 2)
+    hold
+      save prefix, substring(key, 0, 2)
+  back join-path(store-directory, prefix)
+
+task verdict-entry-path
+  take store-directory, like text
+  take key, like text
+
+  like text
+
+  mark private
+
+  back join-path(verdict-bucket-directory(store-directory, key), '{key}.json')
 
 task no-dynamic
   like dynamic
@@ -1146,101 +1787,181 @@ task no-cache-asked
   fork test, input.no-cache
     hold
       back true
-  save env-val, to-lower-case(trim(env-variable('TERM_NO_TEST_CACHE')))
+  save cache-environment-value, to-lower-case(trim(env-variable('TERM_NO_TEST_CACHE')))
   fork test
-    and is-unequal(env-val, '')
-      and(is-unequal(env-val, '0'), is-unequal(env-val, 'false'))
+    and is-unequal(cache-environment-value, '')
+      and(is-unequal(cache-environment-value, '0'), is-unequal(cache-environment-value, 'false'))
+    hold
+      back true
+  save memo-environment-value, to-lower-case(trim(env-variable('TERM_MEMO')))
+  fork test
+    or is-equal(memo-environment-value, 'off')
+      or(is-equal(memo-environment-value, '0'), is-equal(memo-environment-value, 'false'))
     hold
       back true
   walk own-process().arguments
-    take arg
-    fork test, is-equal(arg, '--no-cache')
+    take argument
+    fork test, is-equal(argument, '--no-cache')
       hold
         back true
   back false
 
-task read-verdicts
-  take path, like text
+task read-single-verdict
+  take store-directory, like text
+  take key, like text
 
-  like hash
-    like text
-    like cached-verdict
+  like maybe, like cached-verdict
 
   mark private
 
-  save out
-    like hash
-      like text
-      like cached-verdict
-    make hash
-  fork test, not(exists(path))
+  save entry-path, verdict-entry-path(store-directory, key)
+  fork test, not(exists(entry-path))
     hold
-      back out
+      back make none
+  save found
+    like maybe, like cached-verdict
+    make none
   fork
     mark unsafe
-    save parsed, parse-json(read-path(path))
-    fork test, json-is-object(parsed)
+    save entry, parse-json(read-path(entry-path))
+    fork test, json-is-object(entry)
       hold
-        walk json-keys(parsed)
-          take key
-          save entry, json-field(parsed, key)
-          fork test, json-is-object(entry)
-            hold
-              save total-val, json-field(entry, 'total')
-              save held-val, json-field(entry, 'held')
-              save proved-val, json-field(entry, 'proved')
-              fork test
-                and is-equal(json-kind(total-val), 'number')
-                  and(is-equal(json-kind(held-val), 'number'), is-equal(json-kind(proved-val), 'boolean'))
-                hold
-                  save total, float-to-number(round-down(add(json-as-number(total-val), 0.5)))
-                  save held, float-to-number(round-down(add(json-as-number(held-val), 0.5)))
-                  save proved, json-as-boolean(proved-val)
-                  save printed, like list, like text
-                    make list
-                  save raw-printed, json-field(entry, 'printed')
-                  fork test, json-is-array(raw-printed)
-                    hold
-                      save count, json-array-size(raw-printed)
-                      save at, 0
-                      walk test
-                        hook test, is-below(at, count)
-                        hook hold
-                          save line-val, json-array-item(raw-printed, at)
-                          fork test, json-is-text(line-val)
-                            hold
-                              printed.push(json-as-text(line-val))
-                          save at, add(at, 1)
-                  save cases, like list, like text
-                    make list
-                  save raw-cases, json-field(entry, 'cases')
-                  fork test, json-is-array(raw-cases)
-                    hold
-                      save case-count, json-array-size(raw-cases)
-                      save case-at, 0
-                      walk test
-                        hook test, is-below(case-at, case-count)
-                        hook hold
-                          save case-val, json-array-item(raw-cases, case-at)
-                          fork test, json-is-text(case-val)
-                            hold
-                              cases.push(json-as-text(case-val))
-                          save case-at, add(case-at, 1)
-                  out.set key
-                    make cached-verdict
-                      bind total, total
-                      bind held, held
-                      bind proved, proved
-                      bind printed, printed
-                      bind cases, cases
+        save schema-value, json-field(entry, 'schema')
+        save stored-key, json-field(entry, 'key')
+        save total-val, json-field(entry, 'total')
+        save held-val, json-field(entry, 'held')
+        save proved-val, json-field(entry, 'proved')
+        fork test
+          and
+            and(is-equal(json-kind(schema-value), 'number'), is-equal(float-to-number(round-down(add(json-as-number(schema-value), 0.5))), 1))
+            and
+              and(json-is-text(stored-key), is-equal(json-as-text(stored-key), key))
+              and
+                is-equal(json-kind(total-val), 'number')
+                and(is-equal(json-kind(held-val), 'number'), is-equal(json-kind(proved-val), 'boolean'))
+          hold
+            save total, float-to-number(round-down(add(json-as-number(total-val), 0.5)))
+            save held, float-to-number(round-down(add(json-as-number(held-val), 0.5)))
+            save proved, json-as-boolean(proved-val)
+            save printed, like list, like text
+              make list
+            save raw-printed, json-field(entry, 'printed')
+            fork test, json-is-array(raw-printed)
+              hold
+                save count, json-array-size(raw-printed)
+                save at, 0
+                walk test
+                  hook test, is-below(at, count)
+                  hook hold
+                    save line-val, json-array-item(raw-printed, at)
+                    fork test, json-is-text(line-val)
+                      hold
+                        printed.push(json-as-text(line-val))
+                    save at, add(at, 1)
+            save cases, like list, like text
+              make list
+            save raw-cases, json-field(entry, 'cases')
+            fork test, json-is-array(raw-cases)
+              hold
+                save case-count, json-array-size(raw-cases)
+                save case-at, 0
+                walk test
+                  hook test, is-below(case-at, case-count)
+                  hook hold
+                    save case-val, json-array-item(raw-cases, case-at)
+                    fork test, json-is-text(case-val)
+                      hold
+                        cases.push(json-as-text(case-val))
+                    save case-at, add(case-at, 1)
+            save found
+              make some
+                make cached-verdict
+                  bind total, total
+                  bind held, held
+                  bind proved, proved
+                  bind printed, printed
+                  bind cases, cases
   halt take
     take problem
-    save out, make hash
-  back out
+    save found, make none
+  back found
 
-task write-verdicts
-  take path, like text
-  take stored
+task prune-verdict-bucket
+  take bucket-directory, like text
+  take keep-name, like text
+
+  like void
+
+  mark private
+
+  fork
+    mark unsafe
+    save entries, list-folder(bucket-directory)
+    fork test, is-above(entries.length, 40)
+      hold
+        save removable, like list, like text
+          make list
+        walk entries
+          take entry
+          fork test
+            and(ends-with(entry.name, '.json'), is-unequal(entry.name, keep-name))
+            hold
+              removable.push(entry.name)
+        save sorted-names, list-sort(removable, text-order)
+        save overflow, subtract(entries.length, 32)
+        save index, 0
+        walk test
+          hook test, and(is-below(index, overflow), is-below(index, sorted-names.length))
+          hook hold
+            remove-all(join-path(bucket-directory, get(sorted-names, index)))
+            save index, add(index, 1)
+  halt take
+    take problem
+    save ignored, 0
+
+task write-single-verdict
+  take store-directory, like text
+  take key, like text
+  take verdict, like cached-verdict
+
+  like void
+
+  mark private
+
+  fork
+    mark unsafe
+    save entry, json-object()
+    json-set(entry, 'schema', json-number(1.0))
+    json-set(entry, 'key', json-text-val(key))
+    json-set(entry, 'total', json-number(to-decimal(verdict.total)))
+    json-set(entry, 'held', json-number(to-decimal(verdict.held)))
+    json-set(entry, 'proved', json-bool(verdict.proved))
+    save lines, json-array()
+    walk verdict.printed
+      take line
+      save lines, json-push(lines, json-text-val(line))
+    json-set(entry, 'printed', lines)
+    save case-lines, json-array()
+    walk verdict.cases
+      take case-line-text
+      save case-lines, json-push(case-lines, json-text-val(case-line-text))
+    json-set(entry, 'cases', case-lines)
+    save bucket-directory, verdict-bucket-directory(store-directory, key)
+    save entry-path, verdict-entry-path(store-directory, key)
+    make-folder(bucket-directory)
+    save verdict-write-sequence.count, add(verdict-write-sequence.count, 1)
+    save temporary-path, '{entry-path}.{own-process().id}.{verdict-write-sequence.count}.part'
+    fork test, write-path(temporary-path, '{stringify-indented(entry, 2)}\n')
+      hold
+        rename-path(temporary-path, entry-path)
+        prune-verdict-bucket(bucket-directory, '{key}.json')
+  halt take
+    take problem
+    save left, 0
+
+task write-pending-verdicts
+  take store-directory, like text
+  take pending
     like hash
       like text
       like cached-verdict
@@ -1249,44 +1970,9 @@ task write-verdicts
 
   mark private
 
-  fork
-    mark unsafe
-    save keys, stored.keys()
-    save start-at, 0
-    fork test, is-above(keys.length, 4096)
-      hold
-        save start-at, subtract(keys.length, 4096)
-    save root-obj, json-object()
-    save at, start-at
-    walk test
-      hook test, is-below(at, keys.length)
-      hook hold
-        save key, get(keys, at)
-        save one, stored.get(key)
-        save entry, json-object()
-        json-set(entry, 'total', json-number(to-decimal(one.total)))
-        json-set(entry, 'held', json-number(to-decimal(one.held)))
-        json-set(entry, 'proved', json-bool(one.proved))
-        save lines, json-array()
-        walk one.printed
-          take line
-          save lines, json-push(lines, json-text-val(line))
-        json-set(entry, 'printed', lines)
-        save case-lines, json-array()
-        walk one.cases
-          take case-line-text
-          save case-lines, json-push(case-lines, json-text-val(case-line-text))
-        json-set(entry, 'cases', case-lines)
-        json-set(root-obj, key, entry)
-        save at, add(at, 1)
-    make-folder(directory-of(path))
-    save part, '{path}.{own-process().id}.part'
-    fork test, write-path(part, '{stringify-indented(root-obj, 2)}\n')
-      hold
-        rename-path(part, path)
-  halt take
-    take problem
-    save left, 0
+  walk pending.keys()
+    take key
+    write-single-verdict(store-directory, key, pending.get(key))
 
 task role-label-of
   take reader, like role-reader
@@ -1553,6 +2239,12 @@ task prewarm-member-units
       like text
       like boolean
     make hash
+  # memoize per-file SHA-256 across all test closures in this batch (avoids re-hashing shared modules hundreds of times)
+  save text-hashes
+    like hash
+      like text
+      like text
+    make hash
   save miss-test-count, 0
 
   walk member.files
@@ -1614,7 +2306,14 @@ task prewarm-member-units
                     hold
                       save eligible, false
                       halt
-              mod-lines.push('{src.file}\t{digest-sha256-text(src.text)}')
+              save content-hash, ''
+              fork test, text-hashes.has(src.file)
+                hold
+                  save content-hash, text-hashes.get(src.file)
+                miss
+                  save content-hash, digest-sha256-text(src.text)
+                  text-hashes.set(src.file, content-hash)
+              mod-lines.push('{src.file}\t{content-hash}')
         fork test, eligible
           hold
             save sorted-mods, list-sort(mod-lines, text-order)
@@ -1636,12 +2335,13 @@ task prewarm-member-units
               take line
               key-parts.push(line)
             save key, digest-sha256-text(join(key-parts, '\n'))
-            fork test, vcache.stored.has(key)
-              hold
-                vcache.hits.set(file, vcache.stored.get(key))
+            sift read-single-verdict(vcache.directory, key)
+              case some
+                link cached-entry
+                vcache.hits.set(file, cached-entry)
                 save last-test-cache-stats.hits, add(last-test-cache-stats.hits, 1)
                 save is-hit, true
-              miss
+              case none
                 vcache.keys.set(file, key)
                 save last-test-cache-stats.misses, add(last-test-cache-stats.misses, 1)
           miss
@@ -2389,7 +3089,8 @@ task run-round
           member.files
     fork test, context.verdict-cache.dirty
       hold
-        write-verdicts(context.verdict-cache.path, context.verdict-cache.stored)
+        write-pending-verdicts(context.verdict-cache.directory, context.verdict-cache.pending)
+        save context.verdict-cache.pending, make hash
         save context.verdict-cache.dirty, false
     close-session(context.session)
     fork test
@@ -2458,6 +3159,7 @@ task run-turn
     message.push(problem.note)
     save no-facts, make list
     file-item('failed', rel, turn, no-facts, message)
+    emit-suite-end(context.report-log, rel, 'broken', turn-ms(turn), problem.note, 0, 0, 0, 0, 0, 1, false)
 
 # what `run-ask/select` expects on every target, typed before boxing into `dynamic`
 task case-selector
@@ -2499,6 +3201,7 @@ task run-file
 
   save source, read-path(file)
   save no-message, make list
+  emit-suite-start(context.report-log, rel)
 
   # A CONTROL (a file under its own root's `test/case/`) is laws stated FALSE on
   # purpose. It passes when the build
@@ -2510,6 +3213,7 @@ task run-file
       fork test, or(is-unequal(context.chosen, ''), is-unequal(context.native, ''))
         hold
           save tally.skipped, add(tally.skipped, 1)
+          emit-suite-end(context.report-log, rel, 'skip', turn-ms(turn), 'control skipped', 1, 0, 0, 0, 1, 0, false)
           back
       save verdict, run-control(context, file, source)
       fork test, verdict.broken
@@ -2529,6 +3233,15 @@ task run-file
       save facts, make list
       facts.push(verdict.fact)
       file-item(glyph, rel, turn, facts, no-message)
+      fork test, verdict.broken
+        hold
+          emit-suite-end(context.report-log, rel, 'broken', turn-ms(turn), verdict.fact, 1, 0, 0, 0, 0, 1, false)
+        miss
+          fork test, verdict.held
+            hold
+              emit-suite-end(context.report-log, rel, 'pass', turn-ms(turn), verdict.fact, 1, 1, 1, 0, 0, 0, false)
+            miss
+              emit-suite-end(context.report-log, rel, 'fail', turn-ms(turn), verdict.fact, 1, 1, 0, 1, 0, 0, false)
       back
   # Sound cross-run verdict-cache replay for verified pure passing test files
   fork test, and(context.verdict-cache.enabled, context.verdict-cache.hits.has(file))
@@ -2540,6 +3253,7 @@ task run-file
           save facts, make list
           facts.push('proofs checked')
           file-item('done', rel, turn, facts, no-message)
+          emit-suite-end(context.report-log, rel, 'pass', turn-ms(turn), 'proofs checked', 1, 1, 1, 0, 0, 0, true)
           back
       save tally.pass, add(tally.pass, hit.held)
       save counts, make list
@@ -2551,6 +3265,10 @@ task run-file
       save hit-item.tallies, counts
       save hit-item.quote, hit.printed
       report-typed(hit-item)
+      walk hit.cases
+        take cached-case-line
+        emit-case-event(context.report-log, 'case_pass', rel, cached-case-line, cached-case-line, 'pass', 0, '', 0, true)
+      emit-suite-end(context.report-log, rel, 'pass', turn-ms(turn), '', hit.total, hit.total, hit.held, 0, 0, 0, true)
       back
   # the file's snapshots, held to or recorded. A store that cannot be read is the
   # file's failure, never an empty
@@ -2565,6 +3283,7 @@ task run-file
       save facts, make list
       facts.push(why)
       file-item('failed', rel, turn, facts, no-message)
+      emit-suite-end(context.report-log, rel, 'broken', turn-ms(turn), why, 0, 0, 0, 0, 0, 1, false)
       back
     case snapshots
       link kept
@@ -2596,7 +3315,17 @@ task run-file
   fork test, and(is-unequal(context.chosen, ''), is-equal(chosen.length, 0))
     hold
       save tally.skipped, add(tally.skipped, 1)
+      emit-suite-end(context.report-log, rel, 'skip', turn-ms(turn), 'case filter skipped', 0, 0, 0, 0, 0, 0, false)
       back
+  # per-file isolated TMPDIR when provided by a `--manifest` batch
+  save file-temporary-directory, ''
+  fork test, context.temporary-directories.has(file)
+    hold
+      save file-temporary-directory, context.temporary-directories.get(file)
+    miss
+      fork test, context.temporary-directories.has(rel)
+        hold
+          save file-temporary-directory, context.temporary-directories.get(rel)
   # the file runs as a child on every target, and what it printed is quoted under
   # its item
   save ran
@@ -2623,6 +3352,8 @@ task run-file
           bind chosen, context.chosen
           bind gate, gate
           bind simulation-environment, context.simulation-environment
+          bind force-bundle, context.force-bundle
+          bind temporary-directory, file-temporary-directory
       fork test, is-above(context.units.length, 0)
         hold
           save ask.units, context.units.0
@@ -2677,8 +3408,10 @@ task run-file
       # frame
       report-problems(problems-of(ran.diagnostics, file, ran.text), context.base)
       save facts, make list
-      facts.push(failure-fact(ran.failure))
+      save failure-message, failure-fact(ran.failure)
+      facts.push(failure-message)
       file-item('failed', rel, turn, facts, no-message)
+      emit-suite-end(context.report-log, rel, 'broken', turn-ms(turn), failure-message, 0, 0, 0, 0, 0, 1, false)
       back
   save total, ran.results.length
 
@@ -2687,12 +3420,14 @@ task run-file
   fork test, and(is-unequal(context.chosen, ''), is-equal(total, 0))
     hold
       save tally.skipped, add(tally.skipped, 1)
+      emit-suite-end(context.report-log, rel, 'skip', turn-ms(turn), 'case filter skipped', 0, 0, 0, 0, 0, 0, false)
       back
   save held, 0
   save skips, 0
   save reasons, make list
   save case-lines, like list, like text
     make list
+  save first-failure-message, ''
 
   walk ran.results
     take one
@@ -2700,10 +3435,18 @@ task run-file
     fork test, one.held
       hold
         save held, add(held, 1)
-    fork test, one.skipped
-      hold
-        save skips, add(skips, 1)
-        reasons.push(one.reason)
+        emit-case-event(context.report-log, 'case_pass', rel, one.name, one.label, 'pass', one.ms, '', one.line, false)
+      miss
+        fork test, one.skipped
+          hold
+            save skips, add(skips, 1)
+            reasons.push(one.reason)
+            emit-case-event(context.report-log, 'case_skip', rel, one.name, one.label, 'skip', 0, one.reason, one.line, false)
+          miss
+            fork test, is-equal(first-failure-message, '')
+              hold
+                save first-failure-message, one.error
+            emit-case-event(context.report-log, 'case_fail', rel, one.name, one.label, 'fail', one.ms, one.error, one.line, false)
   save missed, subtract(total, add(held, skips))
 
   # a proof-only file compiled clean, so its `hold` / `rule` proofs were
@@ -2714,7 +3457,7 @@ task run-file
         and(context.verdict-cache.enabled, context.verdict-cache.keys.has(file))
         hold
           save vkey, context.verdict-cache.keys.get(file)
-          context.verdict-cache.stored.set vkey
+          context.verdict-cache.pending.set vkey
             make cached-verdict
               bind total, 0
               bind held, 0
@@ -2726,6 +3469,7 @@ task run-file
       save facts, make list
       facts.push('proofs checked')
       file-item('done', rel, turn, facts, no-message)
+      emit-suite-end(context.report-log, rel, 'pass', turn-ms(turn), 'proofs checked', 1, 1, 1, 0, 0, 0, false)
       back
   fork test
     and context.verdict-cache.enabled
@@ -2734,7 +3478,7 @@ task run-file
         and(not(recorded), context.verdict-cache.keys.has(file))
     hold
       save vkey, context.verdict-cache.keys.get(file)
-      context.verdict-cache.stored.set vkey
+      context.verdict-cache.pending.set vkey
         make cached-verdict
           bind total, total
           bind held, held
@@ -2787,6 +3531,27 @@ task run-file
     fork test, not(or(one.held, one.skipped))
       hold
         report-case(one, rel, context)
+  save suite-status, 'pass'
+  fork test, is-above(missed, 0)
+    hold
+      save suite-status, 'fail'
+    miss
+      fork test, and(is-equal(held, 0), is-above(skips, 0))
+        hold
+          save suite-status, 'skip'
+  emit-suite-end
+    context.report-log
+    rel
+    suite-status
+    turn-ms(turn)
+    first-failure-message
+    total
+    subtract(total, skips)
+    held
+    missed
+    skips
+    0
+    false
 
 # whether a snapshot phrase is one of a test's cases: `<label> [<case>]`
 task is-case-phrase
@@ -2886,21 +3651,53 @@ task run-seed-tests
 
   save root, input.root
   save filter, input.filter
+  save manifest-option, simulation-text-option(input.manifest)
+  save report-option, simulation-text-option(input.report-file)
+  save bundle-option, simulation-boolean-option(input.bundle)
+  save manifest-plan-loaded, load-test-manifest(manifest-option, root)
+  fork test, and(manifest-plan-loaded.enabled, is-unequal(manifest-plan-loaded.root, ''))
+    hold
+      save root, manifest-plan-loaded.root
+  save effective-report-path, report-option
+  fork test, and(is-equal(effective-report-path, ''), is-unequal(manifest-plan-loaded.report-file, ''))
+    hold
+      save effective-report-path, manifest-plan-loaded.report-file
+  save force-bundle, or(bundle-option, manifest-plan-loaded.force-bundle)
+  save report-log, make-report-log(effective-report-path)
+  save empty-totals
+    make round-totals
+      bind pass, 0
+      bind fail, 0
+      bind proved, 0
+      bind broken, 0
+      bind skips, 0
+      bind skipped, 0
+      bind controls, 0
 
   # every project root of the run, the root asked for and its `deck ./x` members,
-  # and each one's files (decision 134)
+  # and each one's files (decision 134), or the explicit file list from `--manifest`
   save listed, like list, like root-files
     make list
   save files, make list
 
-  walk workspace-roots(root)
-    take one, like text
-    save found, find-test-files(one, filter)
-    listed.push
-      make(root-files, bind(root, one), bind files, found)
-    walk found
-      take file
-      files.push(file)
+  fork test, manifest-plan-loaded.enabled
+    hold
+      fork test, manifest-plan-loaded.ok
+        hold
+          listed.push
+            make(root-files, bind(root, root), bind files, manifest-plan-loaded.files)
+          walk manifest-plan-loaded.files
+            take file
+            files.push(file)
+    miss
+      walk workspace-roots(root)
+        take one, like text
+        save found, find-test-files(one, filter)
+        listed.push
+          make(root-files, bind(root, one), bind files, found)
+        walk found
+          take file
+          files.push(file)
   save env, input.env
   save native, ''
 
@@ -2973,6 +3770,14 @@ task run-seed-tests
 
   open-typed-run
     make(run-opening, bind(verb, 'test'), bind(root, root), bind(counts, counts), bind facts, facts)
+  emit-run-start(report-log, files.length)
+  fork test, and(manifest-plan-loaded.enabled, not(manifest-plan-loaded.ok))
+    hold
+      report-typed
+        make-typed-item(make(item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(subject, manifest-plan-loaded.error), bind fields, no-item-fields()))
+      emit-run-end(report-log, empty-totals, 2, manifest-plan-loaded.error)
+      close-refused('Nothing was tested', 'usage', '', make(list))
+      back
   fork test, spelled-old
     hold
       report-typed
@@ -2998,18 +3803,20 @@ task run-seed-tests
     hold
       report-typed
         make-typed-item(make(item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(subject, refusal.subject), bind fields, no-item-fields()))
+      emit-run-end(report-log, empty-totals, 2, refusal.subject)
       close-refused('Nothing was tested', refusal.failure, refusal.next, no-message)
       back
   # a filter that names a `.tree` file that is not there ran nothing, or only the
   # suites whose text names it, and passed
   # (item 1232, trap T-0734): a suite or gate that names a moved or misspelled file
   # is refused instead
-  fork test, names-missing-file(root, filter, files)
+  fork test, and(not(manifest-plan-loaded.enabled), names-missing-file(root, filter, files))
     hold
       report-typed
         make-typed-item(make(item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(subject, 'There is no file {filter}'), bind fields, no-item-fields()))
       save message, make list
       message.push 'A filter ending in .term or .tree names a file: a path from here or from the project root, or the end of a test file\'s path.'
+      emit-run-end(report-log, empty-totals, 2, 'There is no file {filter}')
       close-refused('Nothing was tested', 'usage', '', message)
       back
   # a filter that names a `.tree` file that IS there but is no collected test file
@@ -3025,12 +3832,13 @@ task run-seed-tests
   # there is. A phrase that matches no file, and a bare run in a project with no
   # test, still say "No tests to run" and
   # pass
-  fork test, names-uncollected-file(root, filter, files)
+  fork test, and(not(manifest-plan-loaded.enabled), names-uncollected-file(root, filter, files))
     hold
       report-typed
         make-typed-item(make(item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(subject, 'No test of this project is in {filter}'), bind fields, no-item-fields()))
       save message, make list
       message.push 'A file named to term test must be a test file of this project, under its code/ or test/, holding a test, a hold or a rule. A package\'s own suite runs from the package\'s folder.'
+      emit-run-end(report-log, empty-totals, 2, 'No test of this project is in {filter}')
       close-refused('Nothing was tested', 'usage', '', message)
       back
   fork test, and(is-equal(files.length, 0), not(ride))
@@ -3038,6 +3846,7 @@ task run-seed-tests
       # a zero is data (section 6): the run says what it looked for and found none
       save message, make list
       message.push('No file under code/ or test/ holds a test, a hold or a rule.')
+      emit-run-end(report-log, empty-totals, 0, 'No tests to run')
       close-refused('No tests to run', '', '', message)
       back
   save finder, make-deck-finder()
@@ -3053,17 +3862,25 @@ task run-seed-tests
   save last-test-cache-stats.snapshot-loaded, false
   save merged, input.merged
   save round-started, epoch-now()
+  save bypass-verdict-cache, or(no-cache-asked(input), manifest-plan-loaded.no-cache)
+  save filter-allows-cache, or(is-equal(filter, ''), manifest-plan-loaded.enabled)
   save verdict-cache-on
     and
-      and(not(no-cache-asked(input)), and(not(ride), and(not(simulation-enabled), not(deterministic-enabled))))
+      and(not(bypass-verdict-cache), and(not(ride), and(not(simulation-enabled), not(deterministic-enabled))))
       and
-        and(not(update), is-equal(filter, ''))
+        and(not(update), filter-allows-cache)
         and(is-equal(chosen, ''), and(is-equal(native, ''), not(merged)))
 
-  # how many files run at once: what `--jobs` said, else the cores less one, at most
-  # 8 (test-plan.tree `jobs-of`)
-  save jobs, jobs-of(jobs-given(input.jobs), count-cores())
+  # how many files run at once: `--jobs` or manifest `jobs`, clamped by `TERM_JOBS_BUDGET`
+  save requested-jobs, jobs-given(input.jobs)
+  fork test, and(is-equal(requested-jobs, 0), is-above(manifest-plan-loaded.jobs, 0))
+    hold
+      save requested-jobs, manifest-plan-loaded.jobs
+  save jobs, clamped-jobs(requested-jobs, count-cores())
   save limit, limit-given(input.limit)
+  fork test, and(is-equal(limit, 0), is-above(manifest-plan-loaded.timeout-seconds, 0))
+    hold
+      save limit, manifest-plan-loaded.timeout-seconds
 
   save members, like list, like test-member
     make list
@@ -3087,21 +3904,18 @@ task run-seed-tests
         fork test, not(merged)
           hold
             units.push
-              make(test-units, bind(root, at), bind(cache, project-cache(at)), bind(bundles, join-path(project-cache-dir(at), 'test')), bind(deck-of, deck-of), bind(finder, finder), bind graph, graph)
-        save vpath, verdicts-path(at)
-        save stored-verdicts
+              make(test-units, bind(root, at), bind(cache, test-project-cache(at)), bind(bundles, join-path(project-cache-dir(at), 'test')), bind(deck-of, deck-of), bind(finder, finder), bind(graph, graph), bind force-bundle, force-bundle)
+        save verdict-directory, verdict-store-directory(at)
+        save pending-verdicts
           like hash
             like text
             like cached-verdict
           make hash
-        fork test, verdict-cache-on
-          hold
-            save stored-verdicts, read-verdicts(vpath)
         save vcache
           make verdict-cache-state
             bind enabled, verdict-cache-on
-            bind path, vpath
-            bind stored, stored-verdicts
+            bind directory, verdict-directory
+            bind pending, pending-verdicts
             bind keys, make hash
             bind hits, make hash
             bind dirty, false
@@ -3133,6 +3947,9 @@ task run-seed-tests
             bind simulation-runs, simulation-runs
             bind simulation-shrink, simulation-shrink
             bind simulation-environment, simulation-environment
+            bind force-bundle, force-bundle
+            bind report-log, report-log
+            bind temporary-directories, manifest-plan-loaded.temporary-directories
         members.push
           make(test-member, bind(context, context), bind files, one.files)
   save last-test-turns.members, members.length
@@ -3163,8 +3980,14 @@ task run-seed-tests
         hold
           save message, make list
           message.push('No test\'s phrase or name holds "{chosen}".')
+          emit-run-end(report-log, first, 2, 'No test matched')
           close-refused('No test matched', 'usage', '', message)
           back
+      save final-exit-code, 0
+      fork test, round-failed(first)
+        hold
+          save final-exit-code, 1
+      emit-run-end(report-log, first, final-exit-code, '')
       close-typed-run
         make(run-closing, bind(verdict, round-verdict(first)), bind counts, totals-counts(first))
       back

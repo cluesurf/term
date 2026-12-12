@@ -16,8 +16,9 @@
 //
 // Reads every file of a package and writes nothing outside tmp/.
 
-import { mkdirSync, mkdtempSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync } from 'node:fs'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { compileText } from '@term/compiler/host/port/code/compile/program-entry'
 import { isLookStylesheet } from '@term/compiler/host/port/code/compile/side-files'
 import { isDataFile } from '@term/compiler/host/port/code/compile/host-data'
@@ -33,169 +34,202 @@ import { buildRequest } from '@term/cli/host/port/code/work/build/project-compil
 import { compileSeparateEntry } from '@term/cli/host/port/code/work/build/separate-compiling'
 import { projectCache } from '@term/cli/host/port/code/work/cache/compile-store'
 import { compileCacheClean, compileCacheState } from '@term/cli/host/port/code/work/cache/node-compile-cache'
-import { COMPILE_PACKAGES } from './gate/compile-packages'
+import { assertCompilePackagesExist, COMPILE_PACKAGES } from './gate/compile-packages'
+import {
+  type Answer,
+  type ComparableOutcome,
+  type FourWayComparison,
+  captureOutcome,
+  compareFourWayOutcomes,
+  formatOutcomeLines,
+  parseShardSpecification,
+} from './gate/diff-soundness'
 import { TERM_ROOT } from './root'
 
-// run from the Term root, where the `@term/*` paths resolve (the pnpm alias and the gate both start there)
-const REPO = TERM_ROOT
+function runMain(): void {
+  const repositoryRoot = TERM_ROOT
+  const named = process.argv.slice(2)
+  const packages = named.length
+    ? named
+    : process.env.SEPARATE_DIFF_PACKAGE
+      ? [process.env.SEPARATE_DIFF_PACKAGE]
+      : COMPILE_PACKAGES
 
-// A leg of the gate (task/term/test.ts) is one package, or one shard of one: SEPARATE_DIFF_PACKAGE names the package,
-// SEPARATE_DIFF_SHARD `k/n` keeps every n-th file from the k-th of its sorted list. One process over every package
-// was killed at the gate's 3600s twice on 2026-10-20 and 21, @term/platform still running after 40 minutes of it
-const named = process.argv.slice(2)
-const packages = named.length ? named : process.env.SEPARATE_DIFF_PACKAGE ? [process.env.SEPARATE_DIFF_PACKAGE] : COMPILE_PACKAGES
-const [shardAt, shardOf] = (process.env.SEPARATE_DIFF_SHARD ?? '0/1').split('/').map(Number) as [number, number]
-const scratch = path.join(REPO, 'tmp', 'separate-diff')
-
-mkdirSync(scratch, { recursive: true })
-
-type Answer = {
-  ok: boolean
-  diagnostics?: { message: string; file?: string }[]
-  warnings?: { message: string; file?: string; name?: string }[]
-}
-
-// a file's errors, or when it builds, the warnings `term make` prints for it: its own file's, as compileProject
-// filters them. Warnings differed by 549 on @term/platform while every error agreed, which an error-only diff cannot see
-const answerOf = (file: string, run: () => Answer): string[] => {
-  try {
-    const r = run()
-    const said = r.ok
-      ? (r.warnings ?? []).filter(w => w.file === file).map(w => `warning ${w.message.slice(0, 160)}`)
-      : (r.diagnostics ?? []).map(d => `${path.basename(d.file ?? '')}: ${d.message.slice(0, 160)}`)
-
-    return [...new Set(said)].sort()
-  } catch (error) {
-    return [`CRASH ${String((error as Error).stack ?? error).split('\n').slice(0, 3).join(' | ')}`]
+  const shardParsed = parseShardSpecification(process.env.SEPARATE_DIFF_SHARD ?? '0/1')
+  if (!shardParsed.ok) {
+    console.error(`separate-diff: ${shardParsed.reason}`)
+    process.exit(2)
   }
-}
+  const { shardAt, shardOf } = shardParsed
 
-let disagreeing = 0
-let agreeing = 0
+  assertCompilePackagesExist(repositoryRoot, packages)
 
-for (const pkg of packages) {
-  const root = path.resolve(REPO, pkg)
-  const resolver = makeProjectResolver(root, 'node')
-  const finder = makeDeckFinder()
-  const reader = makeRoleReader(root)
-  const resolveFace = faceProjectResolver(resolver)
-  const deckFace = faceDeckFinder(finder)
-  const roleFace = faceRoleReader(reader)
-  const leanFace = faceLeanReader(reader)
-  const roleText = (file: string): string => {
-    const r = roleOf(reader, file)
-    return r.form === 'some' ? r.value : ''
-  }
+  const scratch = path.join(repositoryRoot, 'tmp', 'separate-diff')
+  mkdirSync(scratch, { recursive: true })
 
-  const whole = (file: string, text: string): boolean => {
-    const role = roleText(file)
+  let disagreeing = 0
+  let agreeing = 0
+  let crashedCount = 0
 
-    return role === 'mill' || role === 'host' || (!role && isDataFile({ file, text })) || isLookStylesheet({ file, text })
-  }
+  for (const pkg of packages) {
+    const root = path.resolve(repositoryRoot, pkg)
+    const resolver = makeProjectResolver(root, 'node')
+    const finder = makeDeckFinder()
+    const reader = makeRoleReader(root)
+    const resolveFace = faceProjectResolver(resolver)
+    const deckFace = faceDeckFinder(finder)
+    const roleFace = faceRoleReader(reader)
+    const leanFace = faceLeanReader(reader)
+    const roleText = (file: string): string => {
+      const r = roleOf(reader, file)
+      return r.form === 'some' ? r.value : ''
+    }
 
-  const sources = [...findTreeFiles(root, 'node', root)]
-    .sort()
-    .filter((_, i) => i % shardOf === shardAt)
-    .flatMap(file => {
+    const whole = (file: string, text: string): boolean => {
       const role = roleText(file)
-      const unit = buildable(file, readFileSync(file, 'utf8'), role)
+      return role === 'mill' || role === 'host' || (!role && isDataFile({ file, text })) || isLookStylesheet({ file, text })
+    }
 
-      return unit.form === 'refused' || role === 'mill' ? [] : [{ file, text: unit.text }]
+    const sources = [...findTreeFiles(root, 'node', root)]
+      .sort()
+      .filter((_, index) => index % shardOf === shardAt)
+      .flatMap(file => {
+        const role = roleText(file)
+        const unit = buildable(file, readFileSync(file, 'utf8'), role)
+        return unit.form === 'refused' || role === 'mill' ? [] : [{ file, text: unit.text }]
+      })
+
+    const timeLeg = (
+      makeRunner: () => () => Map<string, ComparableOutcome>,
+    ): {
+      cold: Map<string, ComparableOutcome>
+      warm: Map<string, ComparableOutcome>
+      coldMs: number
+      warmMs: number
+    } => {
+      let started = Date.now()
+      const cold = makeRunner()()
+      const coldMs = Date.now() - started
+      started = Date.now()
+      const warm = makeRunner()()
+      const warmMs = Date.now() - started
+      return { cold, warm, coldMs, warmMs }
+    }
+
+    const mergedDirectory = mkdtempSync(path.join(scratch, 'merged-'))
+    const separateDirectory = mkdtempSync(path.join(scratch, 'separate-'))
+
+    const compileMerged = (
+      source: { file: string; text: string },
+      cache: any,
+      parsed: ReturnType<typeof freshParseMemo>,
+      walked: Map<string, WalkedModule>,
+    ): Answer => {
+      const request = buildRequest(
+        source.file,
+        source.text,
+        resolver,
+        reader,
+        '',
+        finder,
+        compileCacheState(cache),
+        compileCacheClean(cache),
+        { form: 'some', value: parsed },
+      )
+      if (request.hands.form === 'some') {
+        request.hands.value.walked = walked
+        request.hands.value.keepsWalked = true
+      }
+      return compileText(request)
+    }
+
+    const merged = timeLeg(() => {
+      const cache = projectCache(mergedDirectory)
+      const parsed = freshParseMemo(2048)
+      const walked = new Map<string, WalkedModule>()
+      return () =>
+        new Map(sources.map(source => [source.file, captureOutcome(repositoryRoot, source.file, () => compileMerged(source, cache, parsed, walked))]))
     })
 
-  // cold, then warm with the disk cache full and nothing in memory, as a second `term make` sees it. Each leg holds one
-  // walk memo across its entries, as term make's session does (unit-pool.tree passes session/walked to every entry):
-  // without it each of @term/platform's 3,091 entries walked its whole closure again, 368 s of a warm separate pass against
-  // 199 s with one (term-self-host-001-0331)
-  const time = (make: () => () => Map<string, string[]>): { answers: Map<string, string[]>; cold: number; warm: number } => {
-    let started = Date.now()
-    const answers = make()()
-    const cold = Date.now() - started
-    started = Date.now()
-    make()()
+    const separate = timeLeg(() => {
+      const cache = projectCache(separateDirectory)
+      const parsed = freshParseMemo(2048)
+      const parsedFn = (unit: { file: string; text: string }) => parseRemembered(parsed, unit)
+      const units = new Map<string, unknown>()
+      const walked = new Map<string, WalkedModule>()
+      return () =>
+        new Map(
+          sources.map(source => [
+            source.file,
+            captureOutcome(repositoryRoot, source.file, () =>
+              whole(source.file, source.text)
+                ? compileMerged(source, cache, parsed, walked)
+                : compileSeparateEntry(source, {
+                    resolve: resolveFace,
+                    cache,
+                    parsed: parsedFn,
+                    units,
+                    walked,
+                    deckOf: deckFace,
+                    modules: (file: string) => `./${path.basename(file)}`,
+                    roleOf: roleFace,
+                    leanOf: leanFace,
+                  }),
+            ),
+          ]),
+        )
+    })
 
-    return { answers, cold, warm: Date.now() - started }
-  }
-
-  const mergedDir = mkdtempSync(path.join(scratch, 'merged-'))
-  const separateDir = mkdtempSync(path.join(scratch, 'separate-'))
-
-  const compileMerged = (
-    s: { file: string; text: string },
-    cache: any,
-    parsed: ReturnType<typeof freshParseMemo>,
-    walked: Map<string, WalkedModule>,
-  ): Answer => {
-    const req = buildRequest(s.file, s.text, resolver, reader, '', finder, compileCacheState(cache), compileCacheClean(cache), { form: 'some', value: parsed })
-    if (req.hands.form === 'some') {
-      req.hands.value.walked = walked
-      req.hands.value.keepsWalked = true
-    }
-    return compileText(req)
-  }
-
-  const merged = time(() => {
-    const cache = projectCache(mergedDir)
-    const parsed = freshParseMemo(2048)
-    const walked = new Map<string, WalkedModule>()
-
-    return () => new Map(sources.map(s => [s.file, answerOf(s.file, () => compileMerged(s, cache, parsed, walked))]))
-  })
-
-  const separate = time(() => {
-    const cache = projectCache(separateDir)
-    const parsed = freshParseMemo(2048)
-    const parsedFn = (unit: { file: string; text: string }) => parseRemembered(parsed, unit)
-    const units = new Map<string, unknown>()
-    const walked = new Map<string, WalkedModule>()
-
-    return () =>
-      new Map(
-        sources.map(s => [
-          s.file,
-          answerOf(s.file, () =>
-            whole(s.file, s.text)
-              ? compileMerged(s, cache, parsed, walked)
-              : compileSeparateEntry(s, {
-                  resolve: resolveFace,
-                  cache,
-                  parsed: parsedFn,
-                  units,
-                  walked,
-                  deckOf: deckFace,
-                  modules: (f: string) => `./${path.basename(f)}`,
-                  roleOf: roleFace,
-                  leanOf: leanFace,
-                }),
-          ),
-        ]),
+    const differences: { file: string; comparison: FourWayComparison }[] = []
+    for (const { file } of sources) {
+      const comparison = compareFourWayOutcomes(
+        merged.cold.get(file)!,
+        merged.warm.get(file)!,
+        separate.cold.get(file)!,
+        separate.warm.get(file)!,
       )
-  })
+      if (!comparison.ok) {
+        differences.push({ file, comparison })
+        if (comparison.crashed) {
+          crashedCount++
+        }
+      }
+    }
 
-  const differ = sources.filter(({ file }) => JSON.stringify(merged.answers.get(file)) !== JSON.stringify(separate.answers.get(file)))
+    console.log(`${pkg}${shardOf > 1 ? ` shard ${shardAt}/${shardOf}` : ''}`)
+    console.log(`  merged    cold ${String(merged.coldMs).padStart(7)} ms   warm ${String(merged.warmMs).padStart(7)} ms`)
+    console.log(`  separate  cold ${String(separate.coldMs).padStart(7)} ms   warm ${String(separate.warmMs).padStart(7)} ms`)
+    console.log(`  ${sources.length - differences.length} of ${sources.length} agree`)
 
-  console.log(`${pkg}${shardOf > 1 ? ` shard ${shardAt}/${shardOf}` : ''}`)
-  console.log(`  merged    cold ${String(merged.cold).padStart(7)} ms   warm ${String(merged.warm).padStart(7)} ms`)
-  console.log(`  separate  cold ${String(separate.cold).padStart(7)} ms   warm ${String(separate.warm).padStart(7)} ms`)
-  console.log(`  ${sources.length - differ.length} of ${sources.length} agree`)
+    for (const { file, comparison } of differences) {
+      const mcLines = formatOutcomeLines(merged.cold.get(file)!)
+      const mwLines = formatOutcomeLines(merged.warm.get(file)!)
+      const scLines = formatOutcomeLines(separate.cold.get(file)!)
+      const swLines = formatOutcomeLines(separate.warm.get(file)!)
+      console.log(`  ${path.relative(root, file)} (${comparison.reasons.join('; ')})`)
+      console.log(`    merged cold:   ${mcLines.join('\n                   ')}`)
+      if (JSON.stringify(mcLines) !== JSON.stringify(mwLines)) {
+        console.log(`    merged warm:   ${mwLines.join('\n                   ')}`)
+      }
+      console.log(`    separate cold: ${scLines.join('\n                   ')}`)
+      if (JSON.stringify(scLines) !== JSON.stringify(swLines)) {
+        console.log(`    separate warm: ${swLines.join('\n                   ')}`)
+      }
+    }
 
-  for (const { file } of differ) {
-    const a = merged.answers.get(file)!
-    const b = separate.answers.get(file)!
-
-    // only the lines one side says and the other does not: a file of @term/platform carries dozens of warnings both agree on
-    const onlyMerged = a.filter(line => !b.includes(line))
-    const onlySeparate = b.filter(line => !a.includes(line))
-
-    console.log(`  ${path.relative(root, file)}`)
-    console.log(`    merged only:   ${onlyMerged.length ? onlyMerged.join('\n                   ') : (a.length ? 'nothing' : 'ok')}`)
-    console.log(`    separate only: ${onlySeparate.length ? onlySeparate.join('\n                   ') : (b.length ? 'nothing' : 'ok')}`)
+    disagreeing += differences.length
+    agreeing += sources.length - differences.length
   }
 
-  disagreeing += differ.length
-  agreeing += sources.length - differ.length
+  console.log(`\nseparate-diff: ${agreeing} pass, ${disagreeing} fail${crashedCount > 0 ? ` (${crashedCount} crashed)` : ''}`)
+  if (agreeing + disagreeing === 0 && process.env.TERM_ALLOW_EMPTY_SHARD !== '1') {
+    console.error('separate-diff: 0 files were compared (empty selection or shard)')
+    process.exit(2)
+  }
+  process.exit(disagreeing === 0 ? 0 : 1)
 }
 
-// the gate's summary line (task/term/test.ts): a file that agrees passes
-console.log(`\nseparate-diff: ${agreeing} pass, ${disagreeing} fail`)
-process.exit(disagreeing === 0 ? 0 : 1)
+const invokedPath = process.argv[1] ? pathToFileURL(existsSync(process.argv[1]) ? realpathSync(process.argv[1]) : path.resolve(process.argv[1])).href : ''
+if (import.meta.url === invokedPath) {
+  runMain()
+}
