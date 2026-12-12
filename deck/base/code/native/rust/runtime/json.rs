@@ -400,8 +400,17 @@ mod json {
         if let Value::Array(items) = &mut held { items.push(inner); }
         Rc::new(RefCell::new(held))
     }
+    pub trait IntoJsonNumber {
+        fn into_json_number(self) -> f64;
+    }
+    impl IntoJsonNumber for f64 {
+        fn into_json_number(self) -> f64 { self }
+    }
+    impl IntoJsonNumber for i64 {
+        fn into_json_number(self) -> f64 { self as f64 }
+    }
     pub fn from_text(value: String) -> Boxed { Rc::new(value) }
-    pub fn from_number(value: f64) -> Boxed { Rc::new(value) }
+    pub fn from_number(value: impl IntoJsonNumber) -> Boxed { Rc::new(value.into_json_number()) }
     pub fn from_boolean(value: bool) -> Boxed { Rc::new(value) }
     pub fn make_null() -> Boxed { Rc::new(()) }
     // the shape questions: what a parsed value is, so a reader can walk it without guessing

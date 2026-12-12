@@ -756,6 +756,19 @@ form rust-state
   # hardware floating-point control-register isolation (MXCSR/FPCR) around native `dock` FFI calls
   link float-guard-used, like boolean
   link float-guard-emitted, like boolean
+  # local closures passed to raising record fields or raising call slots, local closures
+  # emitted non-raising, and active loop labels for `break`/`continue` inside labeled guards
+  link local-raising-slots
+    like hash
+      like text
+      like type
+  link non-raising-closures
+    like hash
+      like text
+      like boolean
+  link loop-count, like number
+  link active-loops, like list, like text
+  link let-closure, like boolean
 
 # a shallow copy of an expression, at the same place: the raising instance's call
 bind rust-emit-copy-expression, take value, like expression
@@ -844,6 +857,11 @@ task new-rust-state
       bind elision, empty-elision-facts()
       bind float-guard-used, false
       bind float-guard-emitted, false
+      bind local-raising-slots, make hash
+      bind non-raising-closures, make hash
+      bind loop-count, 0
+      bind active-loops, make list
+      bind let-closure, false
 
 # ---- hardware floating-point state isolation for native `dock` FFI ----
 
@@ -4808,6 +4826,214 @@ task task-value
       save nothing, 0
   back 'std::rc::Rc::new({snake(name)})'
 
+# local variables whose value is handed to a raising record field or raising call
+# slot in the current body, so a `save f, task ...` local closure is emitted raising
+# natively (propagating errors cleanly instead of aborting via `__term_unhandled`)
+task collect-local-raising-slots
+  take body, like list, like statement
+  take facts, like rust-facts
+
+  like hash
+    like text
+    like type
+
+  mark private
+
+  save out, make hash
+  walk statement-handles(body)
+    take handle
+    collect-raising-slots-in(handle, facts, out)
+  back out
+
+task collect-raising-slots-in
+  take handle, like node-handle
+  take facts, like rust-facts
+  take out
+    like hash
+      like text
+      like type
+
+  mark private
+
+  sift handle
+    case expression-handle
+      link held
+      sift held
+        case closure
+          back
+        case record
+          link name, name record-name
+          link fields, name record-fields
+          fork test, facts.record-fields.has(record-name)
+            hold
+              save declared, facts.record-fields.get(record-name)
+              walk record-fields
+                take field
+                save var-name, variable-name-of(field.value)
+                fork test, is-unequal(var-name, '')
+                  hold
+                    walk declared
+                      take one
+                      fork test
+                        and is-equal(one.name, field.name)
+                          type-raises(make(some, one.type))
+                        hold
+                          out.set(var-name, one.type)
+                  miss
+                    # also unwrap `Maybe::some { value: fn-var }` into a `maybe<raising-fn>` field
+                    sift field.value
+                      case record
+                        link name, name inner-record-name
+                        link fields, name inner-fields
+                        fork test, and(is-equal(inner-record-name, 'some'), is-equal(inner-fields.length, 1))
+                          hold
+                            save wrapped-var, variable-name-of(get(inner-fields, 0).value)
+                            fork test, is-unequal(wrapped-var, '')
+                              hold
+                                walk declared
+                                  take one
+                                  fork test, is-equal(one.name, field.name)
+                                    hold
+                                      sift one.type
+                                        case named
+                                          link name, name type-name
+                                          link args, name type-args
+                                          fork test, and(is-equal(type-name, 'maybe'), is-equal(type-args.length, 1))
+                                            hold
+                                              save inner-type, get(type-args, 0)
+                                              fork test, type-raises(make(some, inner-type))
+                                                hold
+                                                  out.set(wrapped-var, inner-type)
+                                        miss save nothing, 0
+                      miss save nothing, 0
+          fork test, facts.variant-types.has(record-name)
+            hold
+              save vtypes, facts.variant-types.get(record-name)
+              walk record-fields
+                take field
+                save var-name, variable-name-of(field.value)
+                fork test, and(is-unequal(var-name, ''), vtypes.has(field.name))
+                  hold
+                    save slot-type, vtypes.get(field.name)
+                    fork test, type-raises(make(some, slot-type))
+                      hold
+                        out.set(var-name, slot-type)
+        case call
+          link callee, name call-callee
+          link args, name call-args
+          save callee-name, variable-name-of(call-callee)
+          fork test, and(is-unequal(callee-name, ''), facts.function-params.has(callee-name))
+            hold
+              save params, facts.function-params.get(callee-name)
+              walk call-args
+                take arg
+                take at
+                save var-name, variable-name-of(arg)
+                fork test, and(is-unequal(var-name, ''), is-below(at, params.length))
+                  hold
+                    save param-type, get(params, at)
+                    sift param-type
+                      case some
+                        link known
+                        fork test, type-raises(param-type)
+                          hold
+                            out.set(var-name, known)
+                      case none
+                        save nothing, 0
+        miss save nothing, 0
+    miss save nothing, 0
+  walk node-children(handle, type-and-span())
+    take child
+    collect-raising-slots-in(child, facts, out)
+
+# whether every path through a statement block ends in `return`/`throw` or a
+# Rust-visible diverging statement
+task block-diverges
+  take body, like list, like statement
+
+  like boolean
+
+  mark private
+
+  save last, last-statement(body)
+  sift last
+    case some
+      link known
+      save form, statement-form(known)
+      back
+        or
+          or(is-equal(form, 'return'), is-equal(form, 'throw'))
+          rust-sees-divergence(last)
+    case none
+      back false
+
+# whether a loop body contains a `guard` block at the same closure level, so the
+# loop needs a label for unlabeled `break`/`continue` inside `'__guard_N` (E0695)
+task body-has-guard
+  take body, like list, like statement
+
+  like boolean
+
+  mark private
+
+  walk statement-handles(body)
+    take handle
+    fork test, handle-has-guard(handle)
+      hold
+        back true
+  back false
+
+task handle-has-guard
+  take handle, like node-handle
+
+  like boolean
+
+  mark private
+
+  sift handle
+    case statement-handle
+      link held
+      sift held
+        case guard
+          back true
+        miss save nothing, 0
+    case expression-handle
+      link held
+      sift held
+        case closure
+          back false
+        miss save nothing, 0
+    miss save nothing, 0
+  walk node-children(handle, type-and-span())
+    take child
+    fork test, handle-has-guard(child)
+      hold
+        back true
+  back false
+
+# whether a variable name is read by any field after `from-index` in a record literal
+task field-used-later
+  take fields, like list, like field-value
+  take from-index, like number
+  take var-name, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(var-name, '')
+    hold
+      back false
+  walk fields
+    take later
+    take at
+    fork test, is-above(at, from-index)
+      hold
+        fork test, has-text(names-of-expression(later.value), var-name)
+          hold
+            back true
+  back false
+
 # ---- a raise through a task-typed place (decisions 086 rule 4 and 089 rule 5) ----
 # whether a body can raise, by what it calls and what it writes: an answer that is
 # too wide only picks the raising
@@ -4823,7 +5049,10 @@ task body-may-raise
 
   walk names-of-body(body)
     take name
-    fork test, or(facts.raising.has(name), st.raising-slots.has(name))
+    fork test
+      or
+        and(facts.raising.has(name), and(not(st.current-params.has(name)), not(st.local-names.has(name))))
+        st.raising-slots.has(name)
       hold
         back true
   walk statement-handles(body)
@@ -4883,6 +5112,9 @@ task value-raises
       fork test, st.raising-slots.has(variable-name)
         hold
           back true
+      fork test, st.non-raising-closures.has(variable-name)
+        hold
+          back false
       fork test
         and not(st.local-names.has(variable-name)), facts.raising.has(variable-name)
         hold
@@ -4913,6 +5145,9 @@ task slot-call-raises
           fork test, st.raising-slots.has(variable-name)
             hold
               back true
+          fork test, st.non-raising-closures.has(variable-name)
+            hold
+              back false
           back
             and st.local-names.has(variable-name)
               type-raises(expression-type(call-callee))
@@ -5446,6 +5681,7 @@ task emit-record
           save fields, make list
           walk record-fields
             take field
+            take field-index
             fork test
               and slot-types.has(field.name)
                 is-erased-type-in(slot-types.get(field.name), facts.inspect-forms, owner-erased-vars)
@@ -5455,13 +5691,28 @@ task emit-record
               hold
                 turn next
             save key, '{record-name}/{field.name}'
+            save field-var, variable-name-of(field.value)
+            save used-later, field-used-later(record-fields, field-index, field-var)
             save value, ''
             fork test, facts.field-lists.has(key)
               hold
                 save value, plain-list(field.value, st, facts)
+                fork test
+                  and used-later
+                    and(is-equal(value, vname(field-var)), not(copy-type(expression-type(field.value))))
+                  hold
+                    save value, '{value}.clone()'
               miss
                 fork test, or(has-payload, not(facts.recursive-fields.has(key)))
                   hold
+                    save into, make none
+                    fork test, slot-types.has(field.name)
+                      hold
+                        save slot-type, slot-types.get(field.name)
+                        save into, make some, slot-type
+                    fork test, is-equal(kind-of(into), 'function')
+                      hold
+                        save st.value-slot, into
                     save value, owned(field.value, st, facts)
                     # a task read again after this case keeps it: cloned, as a
                     # record's task field is (below)
@@ -5470,6 +5721,25 @@ task emit-record
                         is-task-read-again(field.value, value, st, facts)
                       hold
                         save value, '{value}.clone()'
+                    fork test
+                      and used-later
+                        and(is-equal(value, vname(field-var)), not(copy-type(expression-type(field.value))))
+                      hold
+                        save value, '{value}.clone()'
+                    save st.value-slot, make none
+                    fork test
+                      and is-equal(kind-of(into), 'function')
+                        not(is-form(field.value, 'closure'))
+                      hold
+                        save from-raising, value-raises(field.value, st, facts)
+                        save to-raising, type-raises(into)
+                        fork test, is-unequal(from-raising, to-raising)
+                          hold
+                            save held-shape, expression-type(field.value)
+                            fork test, is-unequal(kind-of(held-shape), 'function')
+                              hold
+                                save held-shape, into
+                            save value, slot-adapter(value, held-shape, to-raising, facts)
                     fork test, slot-types.has(field.name)
                       hold
                         save slot-type, slot-types.get(field.name)
@@ -5480,17 +5750,23 @@ task emit-record
                             value
                             facts
                   miss
+                    save inner-val, owned(field.value, st, facts)
+                    fork test
+                      and used-later
+                        and(is-equal(inner-val, vname(field-var)), not(copy-type(expression-type(field.value))))
+                      hold
+                        save inner-val, '{inner-val}.clone()'
                     fork test, is-reusable(owner-form, facts)
                       hold
                         note-built(owner-form, st)
                         save value
-                          'term_box_{snake(owner-form)}({owned(field.value, st, facts)})'
+                          'term_box_{snake(owner-form)}({inner-val})'
                       miss
                         save holder, 'std::rc::Rc'
                         fork test, facts.boxed-forms.has(owner-form)
                           hold
                             save holder, 'Box'
-                        save value, '{holder}::new({owned(field.value, st, facts)})'
+                        save value, '{holder}::new({inner-val})'
             push(fields, field-entry(field.name, value))
           # a field the construction leaves out takes its type's empty value, as a
           # plain record's does (below): Rust
@@ -5667,6 +5943,7 @@ task emit-record
       save parts, make list
       walk record-fields
         take field
+        take field-index
         save erased-field, false
         walk declared-fields
           take one
@@ -5680,10 +5957,17 @@ task emit-record
             is-erased-maybe-type(expression-type(field.value), facts.inspect-forms, st.erased-vars)
           hold
             turn next
+        save field-var, variable-name-of(field.value)
+        save used-later, field-used-later(record-fields, field-index, field-var)
         save value, ''
         fork test, facts.field-lists.has('{record-name}/{field.name}')
           hold
             save value, plain-list(field.value, st, facts)
+            fork test
+              and used-later
+                and(is-equal(value, vname(field-var)), not(copy-type(expression-type(field.value))))
+              hold
+                save value, '{value}.clone()'
           miss
             save into, make none
             walk declared-fields
@@ -5707,7 +5991,25 @@ task emit-record
                 is-task-read-again(field.value, rendered-field, st, facts)
               hold
                 save rendered-field, '{rendered-field}.clone()'
+            fork test
+              and used-later
+                and(is-equal(rendered-field, vname(field-var)), not(copy-type(expression-type(field.value))))
+              hold
+                save rendered-field, '{rendered-field}.clone()'
             save st.value-slot, make none
+            fork test
+              and is-equal(kind-of(into), 'function')
+                not(is-form(field.value, 'closure'))
+              hold
+                save from-raising, value-raises(field.value, st, facts)
+                save to-raising, type-raises(into)
+                fork test, is-unequal(from-raising, to-raising)
+                  hold
+                    save held-shape, expression-type(field.value)
+                    fork test, is-unequal(kind-of(held-shape), 'function')
+                      hold
+                        save held-shape, into
+                    save rendered-field, slot-adapter(rendered-field, held-shape, to-raising, facts)
             save value, box-unknown(into, field.value, rendered-field, facts)
         push(parts, field-entry(field.name, value))
       walk missing
@@ -6229,7 +6531,9 @@ task emit-await
           sift call-callee
             case variable
               link name, name variable-name
-              fork test, facts.raising.has(variable-name)
+              fork test
+                and facts.raising.has(variable-name)
+                  and(not(st.current-params.has(variable-name)), not(st.local-names.has(variable-name)))
                 hold
                   push(st.awaited-calls, await-expr)
                   save inner
@@ -6380,7 +6684,9 @@ task emit-closure
       # rustc cannot type it (E0282, or `str`
       # off a `has` read, E0277; term-self-host-001-1109). One holding a generic
       # letter stays bare
-      save slot-typed, is-equal(kind-of(st.value-slot), 'function')
+      save slot-typed, and(is-equal(kind-of(st.value-slot), 'function'), not(st.let-closure))
+      save outer-let-closure, st.let-closure
+      save st.let-closure, false
       save names, make list
       save param-names, make hash
       walk closure-params
@@ -6433,6 +6739,14 @@ task emit-closure
       save outer-guard-depth, st.guard-depth
       save outer-guard-label, st.guard-label
       save outer-result, st.current-result
+      save outer-local-raising-slots, st.local-raising-slots
+      save outer-non-raising-closures, st.non-raising-closures
+      save outer-raising-slots, st.raising-slots
+      save outer-active-loops, st.active-loops
+      save st.local-raising-slots, collect-local-raising-slots(closure-body, facts)
+      save st.non-raising-closures, copy-flags(outer-non-raising-closures)
+      save st.raising-slots, copy-flags(outer-raising-slots)
+      save st.active-loops, make list
       # a closure into a slot that answers `Result` carries its raise out as a
       # raising task does (decision 089 rule 5).
       # Any other keeps today's shape: a raise in it unwinds to the job, or ends the
@@ -6599,7 +6913,18 @@ task emit-closure
             '(std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>)'
       fork test, and(closure-raising, falls-off)
         hold
-          push(lines, 'std::result::Result::Ok({fall-value})')
+          fork test
+            or
+              or(is-equal(fall-kind, ''), is-equal(fall-kind, 'unit'))
+              or(is-equal(fall-kind, 'dynamic'), is-equal(fall-kind, 'unknown'))
+            hold
+              push(lines, 'std::result::Result::Ok({fall-value})')
+            miss
+              fork test
+                and has-text(split('guard if while match', ' '), closure-last)
+                  not(rust-sees-divergence(last-statement(closure-body)))
+                hold
+                  push(lines, 'unreachable!()')
         miss
           save declared-fall-kind, kind-of(closure-result)
           save sync-dynamic-fall
@@ -6611,14 +6936,12 @@ task emit-closure
             hold
               push(lines, fall-value)
             miss
-              # a valued sync closure ending in a guard marks the fall-through
-              # unreachable, as a valued task does: the
-              # guard's match answers `()` where every path returned, so a serve
-              # handler whose body is a guard answered
-              # `()` for its `Response` (E0308, item term-self-host-001-1644)
+              # a valued sync or async closure ending in a guard marks the
+              # fall-through unreachable, as a valued task does: the guard's match
+              # answers `()` where every path returned (E0308)
               fork test
                 and
-                  and(and(not(closure-async), is-equal(closure-last, 'guard')), is-unequal(fall-kind, ''))
+                  and(is-equal(closure-last, 'guard'), is-unequal(fall-kind, ''))
                   and(is-unequal(fall-kind, 'unit'), not(rust-sees-divergence(last-statement(closure-body))))
                 hold
                   push(lines, 'unreachable!()')
@@ -6632,6 +6955,11 @@ task emit-closure
       save st.guard-label, outer-guard-label
       save st.guard-active, outer-guard-active
       save st.current-result, outer-result
+      save st.local-raising-slots, outer-local-raising-slots
+      save st.non-raising-closures, outer-non-raising-closures
+      save st.raising-slots, outer-raising-slots
+      save st.active-loops, outer-active-loops
+      save st.let-closure, outer-let-closure
       save st.current-async, previous-async
       save st.move-args, outer-move-args
       # each captured cell handle and local is cloned BEFORE the `move`, only where
@@ -8709,10 +9037,41 @@ task emit-let
           note-clone(let-type, st, facts)
           save made, emit-expr(let-init, st, facts)
           back 'let {mut-of(let-name, st)}{vname(let-name)} = {made}.downcast_ref::<{spell(let-type, facts)}\>().unwrap().clone();'
+      # a local closure handed to a raising record field or raising slot is emitted
+      # raising natively so errors propagate cleanly instead of unwinding to
+      # `__term_unhandled`
+      save let-slot, make none
+      fork test, is-form(let-init, 'closure')
+        hold
+          fork test, type-raises(let-type)
+            hold
+              save let-slot, let-type
+            miss
+              fork test, st.local-raising-slots.has(let-name)
+                hold
+                  save found-slot, st.local-raising-slots.get(let-name)
+                  save let-slot, make some, found-slot
+      save let-raising, type-raises(let-slot)
+      fork test, is-form(let-init, 'closure')
+        hold
+          fork test, let-raising
+            hold
+              st.raising-slots.set(let-name, true)
+              st.non-raising-closures.delete(let-name)
+            miss
+              st.non-raising-closures.set(let-name, true)
+              st.raising-slots.delete(let-name)
       # a mutated capture is declared as its `Rc<RefCell>` handle
       fork test, st.cell-vars.has(let-name)
         hold
-          back 'let {vname(let-name)} = std::rc::Rc::new(std::cell::RefCell::new({emit-expr(let-init, st, facts)}));'
+          fork test, let-raising
+            hold
+              save st.value-slot, let-slot
+              save st.let-closure, true
+          save cell-init, emit-expr(let-init, st, facts)
+          save st.value-slot, make none
+          save st.let-closure, false
+          back 'let {vname(let-name)} = std::rc::Rc::new(std::cell::RefCell::new({cell-init}));'
       # an async closure stored in a local spells its boxed-future type, so the
       # async block coerces to it
       save ann, ''
@@ -8743,6 +9102,9 @@ task emit-let
                   save nothing, 0
               save effects, make list
               push(effects, 'async')
+              fork test, let-raising
+                hold
+                  push(effects, 'halt failure')
               save made
                 make type.function
                   bind params, params
@@ -8756,7 +9118,11 @@ task emit-let
         and and(is-equal(ann, ''), st.assigned-vars.has(let-name))
           is-equal(kind-of(let-type), 'function')
         hold
-          save ann, ': {spell(let-type, facts)}'
+          fork test, and(let-raising, not(type-raises(let-type)))
+            hold
+              save ann, ': {spell(let-slot, facts)}'
+            miss
+              save ann, ': {spell(let-type, facts)}'
       # a local declared `like unknown` or `like dynamic` boxes its concrete init,
       # and a boxed init is boxed already,
       # an awaited call answering `unknown` too (held-kind-of-node,
@@ -8826,7 +9192,13 @@ task emit-let
       save infer
         and(is-unequal(mut-of(let-name, st), ''), is-form(let-init, 'record'))
       save st.infer-free, infer
+      fork test, let-raising
+        hold
+          save st.value-slot, let-slot
+          save st.let-closure, true
       save init-text, bare(owned(let-init, st, facts))
+      save st.value-slot, make none
+      save st.let-closure, false
       save st.infer-free, false
       back 'let {mut-of(let-name, st)}{vname(let-name)}{annotation} = {init-text};'
     miss back ''
@@ -9592,7 +9964,25 @@ task emit-return
       sift return-value
         case some
           link known
-          save native-return, is-native-call(known, facts)
+          save caught-text, false
+          sift known
+            case member
+              link target, name member-target
+              link name, name member-name
+              link index, name member-index
+              sift member-index
+                case none
+                  save target-name, variable-name-of(member-target)
+                  fork test
+                    and st.caught-names.has(target-name)
+                      or(is-equal(member-name, 'note'), is-equal(member-name, 'form'))
+                    hold
+                      save caught-text, true
+                case some
+                  save nothing, 0
+            miss save nothing, 0
+          save native-return
+            or(or(is-native-call(known, facts), is-caught-prop-expr(known)), caught-text)
         case none
           save nothing, 0
       save casted, value
@@ -9772,6 +10162,12 @@ task emit-while
       link label, name while-label
       save budget, budget-check(node, add(depth, 1), st)
       save named, loop-label(make(some, while-label))
+      fork test, and(is-equal(named, ''), is-above(st.active-loops.length, 0))
+        hold
+          save active-top, get(st.active-loops, subtract(st.active-loops.length, 1))
+          fork test, is-unequal(active-top, '')
+            hold
+              save named, '{active-top}: '
       # `while true` emits `loop`, which rustc knows diverges
       sift while-cond
         case boolean
@@ -9846,10 +10242,13 @@ task emit-guard
       save st.guard-label, outer-label
       save st.guard-depth, subtract(st.guard-depth, 1)
       # the caught value is bound only where the handler reads it
+      save body-diverges, block-diverges(guard-body)
+      save catch-diverges, false
       save handler, 'std::result::Result::Err(_) => \{\}'
       sift guard-catch
         case some
           link clause
+          save catch-diverges, block-diverges(clause.body)
           st.caught-names.set(clause.name, true)
           save handler-body, emit-block(clause.body, add(depth, 2), st, facts)
           st.caught-names.delete(clause.name)
@@ -9861,13 +10260,17 @@ task emit-guard
             'std::result::Result::Err({bound}) => \{\n{handler-body}\n{pad(add(depth, 1))}\}'
         case none
           save nothing, 0
+      save ok-arm, 'std::result::Result::Ok(()) => \{\}'
+      fork test, and(body-diverges, catch-diverges)
+        hold
+          save ok-arm, 'std::result::Result::Ok(()) => \{ unreachable!() \}'
       save guard-lines, make list
       push(guard-lines, 'match {label}: \{')
       push(guard-lines, body)
       push(guard-lines, '{pad(add(depth, 1))}#[allow(unreachable_code)]')
       push(guard-lines, '{pad(add(depth, 1))}std::result::Result::Ok::<(), TermException>(())')
       push(guard-lines, '{pad(depth)}\} \{')
-      push(guard-lines, '{pad(add(depth, 1))}std::result::Result::Ok(()) => \{\}')
+      push(guard-lines, '{pad(add(depth, 1))}{ok-arm}')
       push(guard-lines, '{pad(add(depth, 1))}{handler}')
       push(guard-lines, '{pad(depth)}\}')
       back join-texts(guard-lines, '\n')
@@ -10022,6 +10425,12 @@ task emit-parallel-for-each
     push(slot-kinds, skind)
   save has-index, is-unequal(for-each-index, '')
   save named, loop-label(make(some, for-each-label))
+  fork test, and(is-equal(named, ''), is-above(st.active-loops.length, 0))
+    hold
+      save active-top, get(st.active-loops, subtract(st.active-loops.length, 1))
+      fork test, is-unequal(active-top, '')
+        hold
+          save named, '{active-top}: '
 
   # 1. Emit the lifted turn function once per parallel walk key, with fully isolated
   # per-task state
@@ -10034,6 +10443,9 @@ task emit-parallel-for-each
       save prev-guard-active, st.guard-active
       save prev-guard-loops, st.guard-loops
       save prev-guard-exits, st.guard-exits
+      save prev-local-raising-slots, st.local-raising-slots
+      save prev-non-raising-closures, st.non-raising-closures
+      save prev-active-loops, st.active-loops
       save prev-result, st.current-result
       save prev-async, st.current-async
       save prev-closure-depth, st.closure-depth
@@ -10078,6 +10490,9 @@ task emit-parallel-for-each
       save st.guard-active, false
       save st.guard-loops, make list
       save st.guard-exits, make list
+      save st.local-raising-slots, collect-local-raising-slots(for-each-body, facts)
+      save st.non-raising-closures, make hash
+      save st.active-loops, make list
       save st.current-result, make none
       save st.current-async, false
       save st.closure-depth, 0
@@ -10109,6 +10524,9 @@ task emit-parallel-for-each
       save st.guard-active, prev-guard-active
       save st.guard-loops, prev-guard-loops
       save st.guard-exits, prev-guard-exits
+      save st.local-raising-slots, prev-local-raising-slots
+      save st.non-raising-closures, prev-non-raising-closures
+      save st.active-loops, prev-active-loops
       save st.current-result, prev-result
       save st.current-async, prev-async
       save st.closure-depth, prev-closure-depth
@@ -10489,6 +10907,12 @@ task emit-seq-for-each
   save is-array, is-equal(kind-of(iterable-type), 'array')
   save budget, budget-check(node, add(depth, 1), st)
   save named, loop-label(make(some, for-each-label))
+  fork test, and(is-equal(named, ''), is-above(st.active-loops.length, 0))
+    hold
+      save active-top, get(st.active-loops, subtract(st.active-loops.length, 1))
+      fork test, is-unequal(active-top, '')
+        hold
+          save named, '{active-top}: '
 
   # the item and index are locals, so a top-level task of the same name does not
   # capture a read
@@ -11449,7 +11873,7 @@ task emit-case-arm
         save already-bound, false
         walk locals
           take existing
-          fork test, is-equal(existing.field, extra-field)
+          fork test, or(is-equal(existing.field, extra-field), is-equal(existing.local, extra-field))
             hold
               save already-bound, true
         fork test, not(already-bound)
@@ -12970,6 +13394,9 @@ task emit-function
       # the parameters whose slot answers `Result`: a raising instance's, or a slot
       # that declares a set
       save previous-slots, st.raising-slots
+      save previous-local-raising-slots, st.local-raising-slots
+      save previous-non-raising-closures, st.non-raising-closures
+      save previous-active-loops, st.active-loops
       save own-slots, make hash
       walk fn-params
         take param
@@ -12977,6 +13404,9 @@ task emit-function
           hold
             own-slots.set(param.name, true)
       save st.raising-slots, own-slots
+      save st.local-raising-slots, collect-local-raising-slots(fn-body, facts)
+      save st.non-raising-closures, make hash
+      save st.active-loops, make list
       # names a nested closure assigns to are boxed in `Rc<RefCell>` for this whole
       # body
       save previous-cells, st.cell-vars
@@ -13079,6 +13509,9 @@ task emit-function
           save body-text, join-texts(parts, '\n')
       save st.tail-matches, previous-tail-matches
       save st.raising-slots, previous-slots
+      save st.local-raising-slots, previous-local-raising-slots
+      save st.non-raising-closures, previous-non-raising-closures
+      save st.active-loops, previous-active-loops
       save st.current-params, previous-params
       save st.current-raising, previous-raising
       save st.current-async, previous-async
@@ -13171,9 +13604,20 @@ task emit-statement
       link must, name while-must
       link down, name while-down
       link label, name while-label
+      save active-loop, ''
+      fork test, is-unequal(while-label, '')
+        hold
+          save active-loop, loop-name(while-label)
+        miss
+          fork test, body-has-guard(while-body)
+            hold
+              save st.loop-count, add(st.loop-count, 1)
+              save active-loop, '\'__loop_{to-text(st.loop-count)}'
+      push(st.active-loops, active-loop)
       push(st.guard-loops, while-label)
       save made, emit-while(node, depth, st, facts)
       save dropped, st.guard-loops.pop()
+      save dropped-loop, st.active-loops.pop()
       back made
     case guard
       back emit-guard(node, depth, st, facts)
@@ -13185,9 +13629,20 @@ task emit-statement
       link span, name for-each-span
       link must, name for-each-must
       link label, name for-each-label
+      save active-loop, ''
+      fork test, is-unequal(for-each-label, '')
+        hold
+          save active-loop, loop-name(for-each-label)
+        miss
+          fork test, body-has-guard(for-each-body)
+            hold
+              save st.loop-count, add(st.loop-count, 1)
+              save active-loop, '\'__loop_{to-text(st.loop-count)}'
+      push(st.active-loops, active-loop)
       push(st.guard-loops, for-each-label)
       save made, emit-for-each(node, depth, st, facts)
       save dropped, st.guard-loops.pop()
+      save dropped-loop, st.active-loops.pop()
       back made
     case match
       back emit-match(node, depth, st, facts)
@@ -13198,6 +13653,12 @@ task emit-statement
       fork test, is-unequal(break-label, '')
         hold
           back loop-exit('break {loop-name(break-label)};', break-label, st)
+      fork test, and(is-above(st.guard-depth, 0), is-above(st.active-loops.length, 0))
+        hold
+          save inner-loop, get(st.active-loops, subtract(st.active-loops.length, 1))
+          fork test, is-unequal(inner-loop, '')
+            hold
+              back loop-exit('break {inner-loop};', break-label, st)
       back loop-exit('break;', break-label, st)
     case continue
       link label, name continue-label
@@ -13205,6 +13666,12 @@ task emit-statement
         hold
           back
             loop-exit('continue {loop-name(continue-label)};', continue-label, st)
+      fork test, and(is-above(st.guard-depth, 0), is-above(st.active-loops.length, 0))
+        hold
+          save inner-loop, get(st.active-loops, subtract(st.active-loops.length, 1))
+          fork test, is-unequal(inner-loop, '')
+            hold
+              back loop-exit('continue {inner-loop};', continue-label, st)
       back loop-exit('continue;', continue-label, st)
     case exit
       back 'std::process::exit(0);'
