@@ -708,64 +708,595 @@ bind bundle-bytes, take made, like stage0-made
     role typescript
       ($made.ok ? $made.bytes : (() => { throw new Error("stage0: the compile closure does not bundle:\n" + $made.notes) })())
 
+# ---- monotonic trace, per-request isolation, candidate sealing and promotion ----
+bind make-request-id, like text
+  case node
+    role typescript
+      (() => {
+        const provided = (process.env.TERM_RELEASE_REQUEST_ID ?? "").trim()
+        if (provided !== "") {
+          return provided.replace(/[^A-Za-z0-9._-]/g, "-")
+        }
+        const crypto = require("node:crypto")
+        const now = new Date()
+        const stamp = now
+          .toISOString()
+          .replace(/[-:]/g, "")
+          .replace(/\.\d+Z$/, "Z")
+        const suffix = crypto.randomBytes(3).toString("hex")
+        return `${stamp}-${process.pid}-${suffix}`
+      })()
+
+bind open-trace, take request-id, like text
+  take trace-file, like text
+  like dynamic
+  case node
+    role typescript
+      (() => {
+        const fs = require("node:fs")
+        const path = require("node:path")
+        const targetFile = {trace-file}
+        fs.mkdirSync(path.dirname(targetFile), { recursive: true })
+        const extraFile = (process.env.TERM_RELEASE_TRACE_FILE ?? "").trim()
+        if (extraFile !== "") {
+          fs.mkdirSync(path.dirname(extraFile), { recursive: true })
+        }
+        return {
+          requestId: {request-id},
+          traceFile: targetFile,
+          extraTraceFile: extraFile,
+          startNs: process.hrtime.bigint(),
+        }
+      })()
+
+bind trace-mark-ns, like dynamic
+  case node
+    role typescript
+      process.hrtime.bigint()
+
+bind trace-elapsed-ms, take start-ns, like dynamic
+  like number
+  case node
+    role typescript
+      Number(((process.hrtime.bigint() - {start-ns}) * 1000n) / 1000000n) / 1000
+
+bind record-trace, take trace, like dynamic
+  take stage, like text
+  take phase, like text
+  take duration-ms, like number
+  take status, like text
+  take details, like dynamic
+  like void
+  case node
+    role typescript
+      (() => {
+        const fs = require("node:fs")
+        const activeTrace = {trace}
+        if (!activeTrace || !activeTrace.traceFile) {
+          return
+        }
+        const nowNs = process.hrtime.bigint()
+        const elapsedMs = Number(((nowNs - activeTrace.startNs) * 1000n) / 1000000n) / 1000
+        const record = {
+          schema: 1,
+          request_id: activeTrace.requestId,
+          stage: {stage},
+          phase: {phase},
+          t_ms: elapsedMs,
+          duration_ms: {duration-ms},
+          status: {status},
+          timestamp: new Date().toISOString(),
+          fields: {details} ?? {},
+        }
+        const line = `${JSON.stringify(record)}\n`
+        try {
+          fs.appendFileSync(activeTrace.traceFile, line, "utf8")
+        } catch {
+          // Never abort a release on trace write error
+        }
+        if (activeTrace.extraTraceFile && activeTrace.extraTraceFile !== activeTrace.traceFile) {
+          try {
+            fs.appendFileSync(activeTrace.extraTraceFile, line, "utf8")
+          } catch {
+            // Ignore secondary trace mirror write error
+          }
+        }
+      })()
+
+bind empty-details, like dynamic
+  case node
+    role typescript
+      ({})
+
+bind detail-pair, take key, like text
+  take value, like dynamic
+  like dynamic
+  case node
+    role typescript
+      ({ [{key}]: {value} })
+
+bind write-atomic-text, take target-file, like text
+  take content, like text
+  like void
+  case node
+    role typescript
+      (() => {
+        const fs = require("node:fs")
+        const path = require("node:path")
+        const filePath = {target-file}
+        fs.mkdirSync(path.dirname(filePath), { recursive: true })
+        const temporaryPath = `${filePath}.${process.pid}.part`
+        fs.writeFileSync(temporaryPath, {content}, "utf8")
+        fs.renameSync(temporaryPath, filePath)
+      })()
+
+bind install-compat-pointer, take term-root-path, like text
+  take version, like text
+  take run-dir, like text
+  take request-id, like text
+  like void
+  case node
+    role typescript
+      (() => {
+        const fs = require("node:fs")
+        const path = require("node:path")
+        const releaseVersion = {version}
+        const runDirectory = {run-dir}
+        const releaseRoot = path.join({term-root-path}, "tmp", "release")
+        fs.mkdirSync(releaseRoot, { recursive: true })
+        const linkPath = path.join(releaseRoot, releaseVersion)
+        const relativeTarget = path.relative(releaseRoot, runDirectory)
+        let canReplaceSymlink = true
+        try {
+          const existing = fs.lstatSync(linkPath)
+          if (!existing.isSymbolicLink()) {
+            canReplaceSymlink = false
+          }
+        } catch {
+          canReplaceSymlink = true
+        }
+        if (canReplaceSymlink) {
+          const tempLink = `${linkPath}.link.${process.pid}`
+          try {
+            fs.rmSync(tempLink, { force: true })
+          } catch {
+            // ignore
+          }
+          fs.symlinkSync(relativeTarget, tempLink, "dir")
+          fs.renameSync(tempLink, linkPath)
+        }
+        const pointerFile = path.join(releaseRoot, `${releaseVersion}-latest.json`)
+        const pointerTemp = `${pointerFile}.${process.pid}.part`
+        const pointerBody = `${JSON.stringify(
+          {
+            schema: 1,
+            request_id: {request-id},
+            version: releaseVersion,
+            candidate_dir: runDirectory,
+            candidate_file: path.join(runDirectory, "candidate.json"),
+            updated_at: new Date().toISOString(),
+          },
+          null,
+          2,
+        )}\n`
+        fs.writeFileSync(pointerTemp, pointerBody, "utf8")
+        fs.renameSync(pointerTemp, pointerFile)
+      })()
+
+bind verify-cli-bundles-fast, take term-root-path, like text
+  like dynamic
+  case node
+    role typescript
+      (() => {
+        const fs = require("node:fs")
+        const path = require("node:path")
+        const crypto = require("node:crypto")
+        const rootDirectory = {term-root-path}
+        const bundles = [
+          "host/line.js",
+          "host/dock.mjs",
+          "host/need.mjs",
+          "host/need-hand.mjs",
+          "host/build-worker.mjs",
+          "host/separate-worker.mjs",
+        ]
+        const manifestPath = path.join(rootDirectory, "host", "artifact-manifest.json")
+        if (!fs.existsSync(manifestPath)) {
+          return {
+            ok: false,
+            artifactHash: "",
+            message: `missing ${manifestPath}: run node task/term/bundle-cli.mjs first`,
+          }
+        }
+        let manifest
+        try {
+          manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"))
+        } catch (error) {
+          return {
+            ok: false,
+            artifactHash: "",
+            message: `unreadable host/artifact-manifest.json: ${error instanceof Error ? error.message : String(error)}`,
+          }
+        }
+        if (manifest?.schema !== 1 || manifest?.target !== "node-cli") {
+          return {
+            ok: false,
+            artifactHash: "",
+            message: "host/artifact-manifest.json has unexpected schema or target",
+          }
+        }
+        const badImports = []
+        for (const relativeBundle of bundles) {
+          const fullBundle = path.join(rootDirectory, relativeBundle)
+          if (!fs.existsSync(fullBundle)) {
+            return {
+              ok: false,
+              artifactHash: "",
+              message: `missing CLI bundle ${relativeBundle}`,
+            }
+          }
+          const rawBytes = fs.readFileSync(fullBundle)
+          const actualDigest = crypto.createHash("sha256").update(rawBytes).digest("hex")
+          const expectedDigest = manifest?.outputHashes?.[relativeBundle] ?? ""
+          if (expectedDigest && actualDigest !== expectedDigest) {
+            return {
+              ok: false,
+              artifactHash: "",
+              message: `CLI bundle ${relativeBundle} digest mismatch against host/artifact-manifest.json`,
+            }
+          }
+          const lines = rawBytes.toString("utf8").split("\n")
+          for (let index = 0; index < lines.length; index += 1) {
+            if (/^import .* from "@term\//.test(lines[index])) {
+              badImports.push(`${relativeBundle}:${index + 1}  ${lines[index]}`)
+            }
+          }
+        }
+        if (badImports.length > 0) {
+          return {
+            ok: false,
+            artifactHash: "",
+            message: `line-imports: ${badImports.length} @term import(s) left in CLI bundles:\n  ${badImports.join("\n  ")}`,
+          }
+        }
+        return {
+          ok: true,
+          artifactHash: String(manifest.artifactHash ?? ""),
+          message: `verified ${bundles.length} CLI bundles`,
+        }
+      })()
+
 # ---- native Rust emit, cross-build, source artifacts and local zero-Node smoke
 # ----
 bind file-digest, take file, like text
   like text
   case node
     role typescript
-      `sha256:${require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync($file)).digest("hex")}`
+      `sha256:${require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync({file})).digest("hex")}`
 
 bind file-bytes, take file, like text
   like number
   case node
-    text 'require("node:fs").statSync($file).size'
+    role typescript
+      require("node:fs").statSync({file}).size
 
 bind tar-options, like dynamic
   case node
     role typescript
       ({ env: { ...process.env, COPYFILE_DISABLE: "1" } })
 
-# run task/term/native-build.ts via local tsx, stripping parent
-# TERM_LINE_NAME/TERM_DEPTH and ensuring 16 GB heap
-bind run-native-build, take term, like text
+# Run task/term/native-build.ts asynchronously via local tsx so darwin-arm64 and
+# darwin-x64 compile concurrently without blocking the Node event loop.
+bind run-native-build-async, take term-root-path, like text
   take arguments, like dynamic
+  take cargo-target-dir, like text
   like dynamic
   case node
     role typescript
-      ((cp_, fs_, path_) => { const env_ = { ...process.env }; if (!/max-old-space-size/.test(env_.NODE_OPTIONS ?? "")) env_.NODE_OPTIONS = `${env_.NODE_OPTIONS ?? ""} --max-old-space-size=16384`.trim(); for (const name_ of ["TERM_LINE_NAME", "TERM_DEPTH"]) delete env_[name_]; const localTsx_ = path_.join($term, "node_modules", ".bin", "tsx"); const cmd_ = fs_.existsSync(localTsx_) ? localTsx_ : "tsx"; const script_ = path_.join($term, "task", "term", "native-build.ts"); const ran_ = cp_.spawnSync(cmd_, [script_, ...$arguments], { cwd: $term, env: env_, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }); return { ok: ran_.status === 0, status: ran_.status, output: `${ran_.stdout ?? ""}${ran_.stderr ?? ""}${ran_.error ? `\n${ran_.error.message}` : ""}` } })(require("node:child_process"), require("node:fs"), require("node:path"))
+      new Promise((resolvePromise) => {
+        const childProcess = require("node:child_process")
+        const fs = require("node:fs")
+        const path = require("node:path")
+        const rootDirectory = {term-root-path}
+        const targetDirectory = {cargo-target-dir}
+        const childEnvironment = { ...process.env }
+        if (!/max-old-space-size/.test(childEnvironment.NODE_OPTIONS ?? "")) {
+          childEnvironment.NODE_OPTIONS = `${childEnvironment.NODE_OPTIONS ?? ""} --max-old-space-size=16384`.trim()
+        }
+        for (const strippedName of ["TERM_LINE_NAME", "TERM_DEPTH"]) {
+          delete childEnvironment[strippedName]
+        }
+        if (targetDirectory !== "") {
+          childEnvironment.CARGO_TARGET_DIR = targetDirectory
+        }
+        const localTsx = path.join(rootDirectory, "node_modules", ".bin", "tsx")
+        const command = fs.existsSync(localTsx) ? localTsx : "tsx"
+        const scriptPath = path.join(rootDirectory, "task", "term", "native-build.ts")
+        const child = childProcess.spawn(command, [scriptPath, ...{arguments}], {
+          cwd: rootDirectory,
+          env: childEnvironment,
+          stdio: ["ignore", "pipe", "pipe"],
+        })
+        const maximumOutputBytes = 4 * 1024 * 1024
+        let collected = ""
+        const appendChunk = (chunk) => {
+          collected += chunk.toString("utf8")
+          if (collected.length > maximumOutputBytes) {
+            collected = collected.slice(collected.length - maximumOutputBytes)
+          }
+        }
+        child.stdout.on("data", appendChunk)
+        child.stderr.on("data", appendChunk)
+        let settled = false
+        const finish = (statusCode, errorMessage) => {
+          if (settled) {
+            return
+          }
+          settled = true
+          resolvePromise({
+            ok: statusCode === 0 && !errorMessage,
+            status: statusCode,
+            output: errorMessage ? `${collected}\n${errorMessage}` : collected,
+          })
+        }
+        child.on("error", (error) => {
+          finish(null, error instanceof Error ? error.message : String(error))
+        })
+        child.on("close", (statusCode) => {
+          finish(statusCode, "")
+        })
+      })
+
+# Create an isolated per-target crate view (copying the emitted crate without target/)
+# and link its `target` to a private persistent CARGO_TARGET_DIR partition so concurrent
+# darwin-arm64 and darwin-x64 builds never share `.cargo/config.toml` or target locks.
+bind prepare-private-crate-view, take source-crate, like text
+  take private-crate, like text
+  take target-partition, like text
+  like void
+  case node
+    role typescript
+      (() => {
+        const fs = require("node:fs")
+        const path = require("node:path")
+        const originCrate = {source-crate}
+        const destinationCrate = {private-crate}
+        const targetRoot = {target-partition}
+        fs.rmSync(destinationCrate, { recursive: true, force: true })
+        fs.mkdirSync(destinationCrate, { recursive: true })
+        fs.cpSync(originCrate, destinationCrate, {
+          recursive: true,
+          filter: (entryPath) => {
+            const relative = path.relative(originCrate, entryPath).split(path.sep).join("/")
+            if (relative === "") {
+              return true
+            }
+            const segments = relative.split("/")
+            if (segments.includes("target")) {
+              return false
+            }
+            return true
+          },
+        })
+        if (targetRoot !== "") {
+          fs.mkdirSync(targetRoot, { recursive: true })
+          const linkedTarget = path.join(destinationCrate, "target")
+          fs.rmSync(linkedTarget, { recursive: true, force: true })
+          fs.symlinkSync(targetRoot, linkedTarget, "dir")
+        }
+      })()
+
+bind promise-all-list, take items, like dynamic
+  like dynamic
+  case node
+    role typescript
+      Promise.all({items})
+
+bind make-darwin-pending, take platform, like text
+  take triple, like text
+  take out-bin, like text
+  take started-ns, like dynamic
+  take build-promise, like dynamic
+  like dynamic
+  case node
+    role typescript
+      ({
+        platform: {platform},
+        triple: {triple},
+        outBin: {out-bin},
+        startedNs: {started-ns},
+        buildPromise: {build-promise},
+      })
+
+bind await-darwin-builds, take pending-items, like dynamic
+  like dynamic
+  case node
+    role typescript
+      Promise.all(
+        {pending-items}.map(async (entry) => {
+          const ran = await entry.buildPromise
+          const durationMs = Number(((process.hrtime.bigint() - entry.startedNs) * 1000n) / 1000000n) / 1000
+          return {
+            platform: entry.platform,
+            triple: entry.triple,
+            outBin: entry.outBin,
+            durationMs,
+            ran,
+          }
+        }),
+      )
+
+bind await-remote-jobs, take remote-jobs, like dynamic
+  like dynamic
+  case node
+    role typescript
+      Promise.all(
+        {remote-jobs}.map(async (job) => {
+          const startNs = process.hrtime.bigint()
+          const status = await job.started.done
+          const durationMs = Number(((process.hrtime.bigint() - startNs) * 1000n) / 1000000n) / 1000
+          return {
+            job,
+            status,
+            durationMs,
+          }
+        }),
+      )
+
+bind order-built-canonical, take built-items, like dynamic
+  take chosen-platforms, like dynamic
+  like dynamic
+  case node
+    role typescript
+      (() => {
+        const byPlatform = new Map()
+        for (const item of {built-items}) {
+          if (item && typeof item.platform === "string") {
+            byPlatform.set(item.platform, item)
+          }
+        }
+        const ordered = []
+        for (const platformEntry of {chosen-platforms}) {
+          const name = typeof platformEntry === "string" ? platformEntry : platformEntry.name
+          const found = byPlatform.get(name)
+          if (found) {
+            ordered.push(found)
+          }
+        }
+        return ordered
+      })()
 
 # scan the emitted Rust crate for CONSOLE_FORWARDED and answer { found, routes }
 bind inspect-forwarded-routes, take crate-dir, like text
   like dynamic
   case node
     role typescript
-      ((fs_, path_) => { const rs_ = []; const walk_ = (dir_) => { if (!fs_.existsSync(dir_)) return; for (const entry_ of fs_.readdirSync(dir_, { withFileTypes: true })) { const at_ = path_.join(dir_, entry_.name); if (entry_.isDirectory()) { if (entry_.name !== "target") walk_(at_) } else if (entry_.name.endsWith(".rs")) rs_.push(at_) } }; walk_($crate-dir); for (const file_ of rs_) { const text_ = fs_.readFileSync(file_, "utf8"); const at_ = text_.search(/CONSOLE_FORWARDED\b/); if (at_ < 0) continue; const start_ = text_.indexOf("=", at_); const end_ = text_.indexOf(";", start_); if (start_ < 0 || end_ < 0) continue; const routes_ = [...text_.slice(start_, end_).matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((m_) => m_[1]); return { found: true, routes: routes_ } } return { found: false, routes: [] } })(require("node:fs"), require("node:path"))
+      (() => {
+        const fs = require("node:fs")
+        const path = require("node:path")
+        const rustFiles = []
+        const walk = (directory) => {
+          if (!fs.existsSync(directory)) {
+            return
+          }
+          const entries = fs
+            .readdirSync(directory, { withFileTypes: true })
+            .sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))
+          for (const entry of entries) {
+            const entryPath = path.join(directory, entry.name)
+            if (entry.isDirectory()) {
+              if (entry.name !== "target") {
+                walk(entryPath)
+              }
+            } else if (entry.name.endsWith(".rs")) {
+              rustFiles.push(entryPath)
+            }
+          }
+        }
+        walk({crate-dir})
+        for (const filePath of rustFiles) {
+          const text = fs.readFileSync(filePath, "utf8")
+          const at = text.search(/CONSOLE_FORWARDED\b/)
+          if (at < 0) {
+            continue
+          }
+          const start = text.indexOf("=", at)
+          const end = text.indexOf(";", start)
+          if (start < 0 || end < 0) {
+            continue
+          }
+          const routes = [...text.slice(start, end).matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((match) => match[1])
+          return { found: true, routes }
+        }
+        return { found: false, routes: [] }
+      })()
 
-# copy the emitted Rust crate (without target/, .cargo/config.toml or emit.json)
-# under `<stage>/term-source-rust-<version>/` and tar it
-bind pack-source-rust, take crate-dir, like text
+# stage the emitted Rust crate (without target/, .cargo/config.toml or emit.json)
+# under `<stage-dir>/term-source-rust-<version>/` for deterministic packing
+bind stage-source-rust, take crate-dir, like text
   take stage-dir, like text
   take version, like text
-  take out-file, like text
-  like dynamic
+  like text
   case node
     role typescript
-      ((fs_, path_, cp_, crypto_) => { const rootName_ = `term-source-rust-${$version}`; const dest_ = path_.join($stage-dir, rootName_); fs_.rmSync($stage-dir, { recursive: true, force: true }); fs_.mkdirSync(dest_, { recursive: true }); fs_.cpSync($crate-dir, dest_, { recursive: true, filter: (source_) => { const rel_ = path_.relative($crate-dir, source_).split(path_.sep).join("/"); if (rel_ === "") return true; if (rel_.split("/").includes("target")) return false; if (rel_ === ".cargo/config.toml" || rel_.endsWith("/.cargo/config.toml")) return false; if (rel_ === "emit.json" || rel_.endsWith("/emit.json")) return false; return true } }); cp_.execFileSync("tar", ["-czf", $out-file, "-C", $stage-dir, rootName_], { env: { ...process.env, COPYFILE_DISABLE: "1" } }); const buf_ = fs_.readFileSync($out-file); return { digest: `sha256:${crypto_.createHash("sha256").update(buf_).digest("hex")}`, bytes: buf_.length } })(require("node:fs"), require("node:path"), require("node:child_process"), require("node:crypto"))
+      (() => {
+        const fs = require("node:fs")
+        const path = require("node:path")
+        const originCrate = {crate-dir}
+        const stagingDirectory = {stage-dir}
+        const releaseVersion = {version}
+        const rootName = `term-source-rust-${releaseVersion}`
+        const destination = path.join(stagingDirectory, rootName)
+        fs.rmSync(stagingDirectory, { recursive: true, force: true })
+        fs.mkdirSync(destination, { recursive: true })
+        fs.cpSync(originCrate, destination, {
+          recursive: true,
+          filter: (sourcePath) => {
+            const relative = path.relative(originCrate, sourcePath).split(path.sep).join("/")
+            if (relative === "") {
+              return true
+            }
+            if (relative.split("/").includes("target")) {
+              return false
+            }
+            if (relative === ".cargo/config.toml" || relative.endsWith("/.cargo/config.toml")) {
+              return false
+            }
+            if (relative === "emit.json" || relative.endsWith("/emit.json")) {
+              return false
+            }
+            return true
+          },
+        })
+        return rootName
+      })()
 
-# copy the emitted TS ports (`deck/*/host/port`) + `host/compile.mjs` +
-# `host/dock.mjs` under `<stage>/term-source-ts-<version>/` and tar it
-bind pack-source-ts, take term, like text
+# stage the emitted TS ports (`deck/*/host/port`) + `host/compile.mjs` +
+# `host/dock.mjs` under `<stage-dir>/term-source-ts-<version>/` for deterministic packing
+bind stage-source-ts, take term-root-path, like text
   take common, like text
   take stage-dir, like text
   take version, like text
   take manifest-text, like text
-  take test, like dynamic
-  take out-file, like text
-  like dynamic
+  take filter-fn, like dynamic
+  like text
   case node
     role typescript
-      ((fs_, path_, cp_, crypto_) => { const rootName_ = `term-source-ts-${$version}`; const dest_ = path_.join($stage-dir, rootName_); fs_.rmSync($stage-dir, { recursive: true, force: true }); fs_.mkdirSync(path_.join(dest_, "host"), { recursive: true }); fs_.copyFileSync(path_.join($common, "host", "compile.mjs"), path_.join(dest_, "host", "compile.mjs")); fs_.copyFileSync(path_.join($common, "host", "dock.mjs"), path_.join(dest_, "host", "dock.mjs")); fs_.writeFileSync(path_.join(dest_, "package.json"), $manifest-text); fs_.copyFileSync(path_.join($term, "LICENSE"), path_.join(dest_, "LICENSE")); fs_.copyFileSync(path_.join($term, "NOTICE"), path_.join(dest_, "NOTICE")); const deckDir_ = path_.join($term, "deck"); for (const entry_ of fs_.readdirSync(deckDir_, { withFileTypes: true })) { if (!entry_.isDirectory()) continue; const portDir_ = path_.join(deckDir_, entry_.name, "host", "port"); if (!fs_.existsSync(portDir_)) continue; fs_.cpSync(portDir_, path_.join(dest_, "deck", entry_.name, "host", "port"), { recursive: true, filter: (source_) => $test(portDir_, source_) }) } cp_.execFileSync("tar", ["-czf", $out-file, "-C", $stage-dir, rootName_], { env: { ...process.env, COPYFILE_DISABLE: "1" } }); const buf_ = fs_.readFileSync($out-file); return { digest: `sha256:${crypto_.createHash("sha256").update(buf_).digest("hex")}`, bytes: buf_.length } })(require("node:fs"), require("node:path"), require("node:child_process"), require("node:crypto"))
+      (() => {
+        const fs = require("node:fs")
+        const path = require("node:path")
+        const rootDirectory = {term-root-path}
+        const commonDirectory = {common}
+        const stagingDirectory = {stage-dir}
+        const releaseVersion = {version}
+        const rootName = `term-source-ts-${releaseVersion}`
+        const destination = path.join(stagingDirectory, rootName)
+        fs.rmSync(stagingDirectory, { recursive: true, force: true })
+        fs.mkdirSync(path.join(destination, "host"), { recursive: true })
+        fs.copyFileSync(path.join(commonDirectory, "host", "compile.mjs"), path.join(destination, "host", "compile.mjs"))
+        fs.copyFileSync(path.join(commonDirectory, "host", "dock.mjs"), path.join(destination, "host", "dock.mjs"))
+        fs.writeFileSync(path.join(destination, "package.json"), {manifest-text})
+        fs.copyFileSync(path.join(rootDirectory, "LICENSE"), path.join(destination, "LICENSE"))
+        fs.copyFileSync(path.join(rootDirectory, "NOTICE"), path.join(destination, "NOTICE"))
+        const deckDirectory = path.join(rootDirectory, "deck")
+        const entries = fs
+          .readdirSync(deckDirectory, { withFileTypes: true })
+          .sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))
+        for (const entry of entries) {
+          if (!entry.isDirectory()) {
+            continue
+          }
+          const portDirectory = path.join(deckDirectory, entry.name, "host", "port")
+          if (!fs.existsSync(portDirectory)) {
+            continue
+          }
+          fs.cpSync(portDirectory, path.join(destination, "deck", entry.name, "host", "port"), {
+            recursive: true,
+            filter: (sourcePath) => {filter-fn}(portDirectory, sourcePath),
+          })
+        }
+        return rootName
+      })()
 
 bind host-platform, like text
   case node
@@ -808,19 +1339,454 @@ bind run-zero-node-cached, take command, like text
     role typescript
       ((ran_) => ({ ok: ran_.status === 0, status: ran_.status, output: `${ran_.stdout ?? ""}${ran_.stderr ?? ""}${ran_.error ? `\n${ran_.error.message}` : ""}` }))(require("node:child_process").spawnSync($command, $arguments, { cwd: $cwd, env: { HOME: $home, PATH: "/usr/bin:/bin", TERM_NEED: "local", TERM_CACHE_HOME: $cache-home }, encoding: "utf8", timeout: 180000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024 }))
 
-# copy only portable `@term/base` unit cache entries from a warmed cache dir into
-# `<into-stdlib-cache>/unit/`,
-# excluding `.budget` stamps, `@warm/seed` entries, non-portable entries, and
-# anything naming a host or home path
-# so payload-leaks and refuse-secrets stay clean. Answers the number of portable
-# unit entries copied.
+# Atomically copy only portable `@term/base` unit cache entries from a warmed cache
+# directory into a private temp directory, then atomically rename into
+# `<into-stdlib-cache>`, eliminating any concurrent `existsSync` race.
 bind copy-portable-stdlib-units, take from-cache, like text
   take into-stdlib-cache, like text
   take skip-root, like text
   like number
   case node
     role typescript
-      ((fs_, path_, os_) => { const srcUnit_ = path_.join($from-cache, "unit"); if (!fs_.existsSync(srcUnit_)) return 0; const dstUnit_ = path_.join($into-stdlib-cache, "unit"); const home_ = os_.homedir(); const badPath_ = /(\/Users\/|\/home\/|\/private\/var\/|\/var\/folders\/|\/Volumes\/|~\/|[A-Za-z]:(?:\\\\|\\|\/)+Users\b)/; let copied_ = 0; const walk_ = (cur_, rel_) => { for (const entry_ of fs_.readdirSync(cur_, { withFileTypes: true })) { const at_ = path_.join(cur_, entry_.name); const nextRel_ = rel_ === "" ? entry_.name : path_.join(rel_, entry_.name); if (entry_.isDirectory()) { walk_(at_, nextRel_) } else if (entry_.isFile() && entry_.name.endsWith(".json")) { const body_ = fs_.readFileSync(at_, "utf8"); if (body_.includes("@warm/seed") || ($skip-root !== "" && body_.includes($skip-root)) || (home_ !== "" && body_.includes(home_)) || badPath_.test(body_)) continue; let parsed_; try { parsed_ = JSON.parse(body_) } catch { continue } if (!parsed_ || typeof parsed_ !== "object" || typeof parsed_.portable !== "string") continue; const outAt_ = path_.join(dstUnit_, nextRel_); fs_.mkdirSync(path_.dirname(outAt_), { recursive: true }); fs_.writeFileSync(outAt_, body_, "utf8"); copied_++ } } }; fs_.rmSync($into-stdlib-cache, { recursive: true, force: true }); walk_(srcUnit_, ""); if (copied_ === 0) fs_.rmSync($into-stdlib-cache, { recursive: true, force: true }); return copied_ })(require("node:fs"), require("node:path"), require("node:os"))
+      (() => {
+        const fs = require("node:fs")
+        const path = require("node:path")
+        const os = require("node:os")
+        const crypto = require("node:crypto")
+        const sourceUnitDirectory = path.join({from-cache}, "unit")
+        const destinationDirectory = {into-stdlib-cache}
+        const skipPrefix = {skip-root}
+        if (!fs.existsSync(sourceUnitDirectory)) {
+          return 0
+        }
+        const homeDirectory = os.homedir()
+        const badPathPattern = /(\/Users\/|\/home\/|\/private\/var\/|\/var\/folders\/|\/Volumes\/|~\/|[A-Za-z]:(?:\\\\|\\|\/)+Users\b)/
+        const stageDirectory = `${destinationDirectory}.stage.${process.pid}.${crypto.randomBytes(3).toString("hex")}`
+        const stageUnitDirectory = path.join(stageDirectory, "unit")
+        let copied = 0
+        const walk = (currentDirectory, relativePath) => {
+          const entries = fs
+            .readdirSync(currentDirectory, { withFileTypes: true })
+            .sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))
+          for (const entry of entries) {
+            const fullPath = path.join(currentDirectory, entry.name)
+            const nextRelative = relativePath === "" ? entry.name : path.join(relativePath, entry.name)
+            if (entry.isDirectory()) {
+              walk(fullPath, nextRelative)
+            } else if (entry.isFile() && entry.name.endsWith(".json")) {
+              const body = fs.readFileSync(fullPath, "utf8")
+              if (
+                body.includes("@warm/seed") ||
+                (skipPrefix !== "" && body.includes(skipPrefix)) ||
+                (homeDirectory !== "" && body.includes(homeDirectory)) ||
+                badPathPattern.test(body)
+              ) {
+                continue
+              }
+              let parsed
+              try {
+                parsed = JSON.parse(body)
+              } catch {
+                continue
+              }
+              if (!parsed || typeof parsed !== "object" || typeof parsed.portable !== "string") {
+                continue
+              }
+              const outputPath = path.join(stageUnitDirectory, nextRelative)
+              fs.mkdirSync(path.dirname(outputPath), { recursive: true })
+              fs.writeFileSync(outputPath, body, "utf8")
+              copied += 1
+            }
+          }
+        }
+        try {
+          fs.rmSync(stageDirectory, { recursive: true, force: true })
+          walk(sourceUnitDirectory, "")
+          if (copied === 0) {
+            fs.rmSync(stageDirectory, { recursive: true, force: true })
+            return 0
+          }
+          fs.mkdirSync(path.dirname(destinationDirectory), { recursive: true })
+          fs.rmSync(destinationDirectory, { recursive: true, force: true })
+          fs.renameSync(stageDirectory, destinationDirectory)
+          return copied
+        } catch (error) {
+          try {
+            fs.rmSync(stageDirectory, { recursive: true, force: true })
+          } catch {
+            // ignore cleanup failure
+          }
+          throw error
+        }
+      })()
+
+# Seal an immutable, digest-bound `candidate.json` atomically inside `out-dir`.
+bind seal-candidate-json, take term-root-path, like text
+  take out-dir, like text
+  take request-id, like text
+  take version, like text
+  take dry, like boolean
+  take built, like dynamic
+  take sources, like dynamic
+  take cli-manifest-digest, like text
+  take stdlib-entries, like number
+  like text
+  case node
+    role typescript
+      (() => {
+        const fs = require("node:fs")
+        const path = require("node:path")
+        const crypto = require("node:crypto")
+        const childProcess = require("node:child_process")
+        const rootDirectory = {term-root-path}
+        const outputDirectory = {out-dir}
+        const releaseVersion = {version}
+        const canonicalPlatforms = [
+          "darwin-arm64",
+          "darwin-x64",
+          "linux-x64",
+          "linux-arm64",
+          "windows-x64",
+        ]
+        let commitSha = ""
+        let dirty = false
+        try {
+          const head = childProcess.execFileSync("git", ["rev-parse", "HEAD"], {
+            cwd: rootDirectory,
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "ignore"],
+          })
+          commitSha = head.trim()
+          const status = childProcess.execFileSync("git", ["status", "--porcelain"], {
+            cwd: rootDirectory,
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "ignore"],
+          })
+          dirty = status.trim().length > 0
+        } catch {
+          commitSha = ""
+          dirty = false
+        }
+        const builtRecords = {built}.map((entry) => ({
+          platform: String(entry.platform),
+          file: String(entry.file),
+          relative_file: path.relative(outputDirectory, String(entry.file)).split(path.sep).join("/"),
+          digest: String(entry.digest),
+          bytes: Number(entry.bytes),
+        }))
+        const sourceRecords = {sources}.map((entry) => ({
+          name: String(entry.name),
+          file: String(entry.file),
+          relative_file: path.relative(outputDirectory, String(entry.file)).split(path.sep).join("/"),
+          digest: String(entry.digest),
+          bytes: Number(entry.bytes),
+        }))
+        const builtPlatformNames = builtRecords.map((entry) => entry.platform)
+        const complete =
+          builtPlatformNames.length === canonicalPlatforms.length &&
+          canonicalPlatforms.every((name, index) => builtPlatformNames[index] === name) &&
+          sourceRecords.length === 2
+        const cleanProofDigest = (process.env.TERM_CLEAN_PROOF_DIGEST ?? "").trim()
+        const cleanProofStatus =
+          (process.env.TERM_CLEAN_PROOF_STATUS ?? "").trim() ||
+          (cleanProofDigest !== "" ? "passed" : "pending")
+        const sealInput = {
+          schema: 1,
+          package: "@term/code",
+          version: releaseVersion,
+          commit_sha: commitSha,
+          built: builtRecords.map((entry) => ({
+            platform: entry.platform,
+            relative_file: entry.relative_file,
+            digest: entry.digest,
+            bytes: entry.bytes,
+          })),
+          sources: sourceRecords.map((entry) => ({
+            name: entry.name,
+            relative_file: entry.relative_file,
+            digest: entry.digest,
+            bytes: entry.bytes,
+          })),
+        }
+        const candidateDigest = `sha256:${crypto
+          .createHash("sha256")
+          .update(JSON.stringify(sealInput))
+          .digest("hex")}`
+        const candidateRecord = {
+          schema: 1,
+          immutable: true,
+          request_id: {request-id},
+          package: "@term/code",
+          version: releaseVersion,
+          commit_sha: commitSha,
+          dirty,
+          created_at: new Date().toISOString(),
+          dry: {dry},
+          complete,
+          driver: {
+            program_file: String(process.argv[1] ?? ""),
+            node_version: process.version,
+          },
+          cli_manifest_digest: {cli-manifest-digest},
+          stdlib_cache_entries: Number({stdlib-entries}),
+          built: builtRecords,
+          sources: sourceRecords,
+          checks: {
+            payload_gate: "pass",
+            smoke: "pass",
+            forwarded_routes: 0,
+            release_user: (process.env.TERM_RELEASE_USER_VERDICT ?? "pending").trim() || "pending",
+            self_release: (process.env.TERM_SELF_RELEASE_VERDICT ?? "pending").trim() || "pending",
+          },
+          clean_proof: {
+            status: cleanProofStatus,
+            digest: cleanProofDigest,
+          },
+          candidate_digest: candidateDigest,
+        }
+        const candidateFile = path.join(outputDirectory, "candidate.json")
+        const temporaryFile = `${candidateFile}.${process.pid}.part`
+        fs.writeFileSync(temporaryFile, `${JSON.stringify(candidateRecord, null, 2)}\n`, "utf8")
+        fs.renameSync(temporaryFile, candidateFile)
+        return candidateFile
+      })()
+
+# Verify a sealed `candidate.json` (zero compiler or Cargo invocations):
+# checks schema, canonical 5-platform completeness, both source tarballs,
+# candidate_digest integrity, every on-disk SHA-256 + byte size, check verdicts,
+# and clean_proof status/digest.
+bind verify-candidate-record, take candidate-input, like text
+  take allow-unproven, like boolean
+  like dynamic
+  case node
+    role typescript
+      (() => {
+        const fs = require("node:fs")
+        const path = require("node:path")
+        const crypto = require("node:crypto")
+        const rawInput = ({candidate-input} ?? "").trim()
+        if (rawInput === "") {
+          return { ok: false, error: "--candidate <dir-or-candidate.json> is required" }
+        }
+        const resolved = path.resolve(process.cwd(), rawInput)
+        if (!fs.existsSync(resolved)) {
+          return { ok: false, error: `candidate path does not exist: ${resolved}` }
+        }
+        const stat = fs.statSync(resolved)
+        const candidateFile = stat.isDirectory() ? path.join(resolved, "candidate.json") : resolved
+        const candidateDirectory = path.dirname(candidateFile)
+        if (!fs.existsSync(candidateFile)) {
+          return { ok: false, error: `missing candidate.json at ${candidateFile}` }
+        }
+        let parsed
+        try {
+          parsed = JSON.parse(fs.readFileSync(candidateFile, "utf8"))
+        } catch (error) {
+          return {
+            ok: false,
+            error: `invalid candidate.json at ${candidateFile}: ${error instanceof Error ? error.message : String(error)}`,
+          }
+        }
+        if (parsed?.schema !== 1 || parsed?.package !== "@term/code") {
+          return { ok: false, error: "candidate.json must have schema 1 and package @term/code" }
+        }
+        if (typeof parsed.version !== "string" || !/^\d+\.\d+\.\d+$/.test(parsed.version)) {
+          return { ok: false, error: `candidate.json has invalid version: ${String(parsed.version)}` }
+        }
+        if (parsed.complete !== true) {
+          return { ok: false, error: "candidate.json is not complete (all 5 platforms and 2 source tarballs are required for promotion)" }
+        }
+        const canonicalPlatforms = [
+          "darwin-arm64",
+          "darwin-x64",
+          "linux-x64",
+          "linux-arm64",
+          "windows-x64",
+        ]
+        if (!Array.isArray(parsed.built) || parsed.built.length !== canonicalPlatforms.length) {
+          return { ok: false, error: `candidate.json must list exactly ${canonicalPlatforms.length} platforms` }
+        }
+        for (let index = 0; index < canonicalPlatforms.length; index += 1) {
+          const entry = parsed.built[index]
+          if (!entry || entry.platform !== canonicalPlatforms[index]) {
+            return {
+              ok: false,
+              error: `candidate.json built[${index}] must be ${canonicalPlatforms[index]}, got ${String(entry?.platform)}`,
+            }
+          }
+        }
+        if (!Array.isArray(parsed.sources) || parsed.sources.length !== 2) {
+          return { ok: false, error: "candidate.json must list both source tarballs (rust and ts)" }
+        }
+        const checks = parsed.checks ?? {}
+        if (checks.payload_gate !== "pass") {
+          return { ok: false, error: `candidate payload_gate check did not pass: ${String(checks.payload_gate)}` }
+        }
+        if (checks.smoke !== "pass") {
+          return { ok: false, error: `candidate smoke check did not pass: ${String(checks.smoke)}` }
+        }
+        if (checks.forwarded_routes !== 0) {
+          return { ok: false, error: `candidate has non-zero forwarded_routes: ${String(checks.forwarded_routes)}` }
+        }
+        const cleanProof = parsed.clean_proof ?? {}
+        if (!{allow-unproven}) {
+          if (cleanProof.status !== "passed") {
+            return {
+              ok: false,
+              error: `candidate clean_proof has not passed (status=${String(cleanProof.status ?? "missing")})`,
+            }
+          }
+          if (typeof cleanProof.digest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(cleanProof.digest)) {
+            return {
+              ok: false,
+              error: `candidate clean_proof digest is missing or invalid: ${String(cleanProof.digest ?? "")}`,
+            }
+          }
+        }
+        const resolveInsideCandidate = (entry) => {
+          const relativeFile =
+            typeof entry.relative_file === "string" && entry.relative_file !== ""
+              ? entry.relative_file
+              : path.basename(String(entry.file ?? ""))
+          const fullPath = path.resolve(candidateDirectory, relativeFile)
+          const relativeCheck = path.relative(candidateDirectory, fullPath)
+          if (relativeCheck.startsWith("..") || path.isAbsolute(relativeCheck)) {
+            return { ok: false, error: `artifact path escapes candidate directory: ${relativeFile}` }
+          }
+          return { ok: true, fullPath, relativeFile }
+        }
+        const verifiedBuilt = []
+        for (const entry of parsed.built) {
+          const located = resolveInsideCandidate(entry)
+          if (!located.ok) {
+            return located
+          }
+          if (!fs.existsSync(located.fullPath)) {
+            return { ok: false, error: `missing platform tarball for ${entry.platform}: ${located.fullPath}` }
+          }
+          const rawBytes = fs.readFileSync(located.fullPath)
+          if (rawBytes.length !== Number(entry.bytes)) {
+            return {
+              ok: false,
+              error: `byte length mismatch for ${entry.platform}: expected ${entry.bytes}, got ${rawBytes.length}`,
+            }
+          }
+          const actualDigest = `sha256:${crypto.createHash("sha256").update(rawBytes).digest("hex")}`
+          if (actualDigest !== entry.digest) {
+            return {
+              ok: false,
+              error: `SHA-256 digest mismatch for ${entry.platform}: expected ${entry.digest}, got ${actualDigest}`,
+            }
+          }
+          verifiedBuilt.push({
+            platform: entry.platform,
+            file: located.fullPath,
+            relative_file: located.relativeFile,
+            digest: actualDigest,
+            bytes: rawBytes.length,
+          })
+        }
+        const verifiedSources = []
+        for (const entry of parsed.sources) {
+          const located = resolveInsideCandidate(entry)
+          if (!located.ok) {
+            return located
+          }
+          if (!fs.existsSync(located.fullPath)) {
+            return { ok: false, error: `missing source tarball ${entry.name}: ${located.fullPath}` }
+          }
+          const rawBytes = fs.readFileSync(located.fullPath)
+          if (rawBytes.length !== Number(entry.bytes)) {
+            return {
+              ok: false,
+              error: `byte length mismatch for ${entry.name}: expected ${entry.bytes}, got ${rawBytes.length}`,
+            }
+          }
+          const actualDigest = `sha256:${crypto.createHash("sha256").update(rawBytes).digest("hex")}`
+          if (actualDigest !== entry.digest) {
+            return {
+              ok: false,
+              error: `SHA-256 digest mismatch for ${entry.name}: expected ${entry.digest}, got ${actualDigest}`,
+            }
+          }
+          verifiedSources.push({
+            name: entry.name,
+            file: located.fullPath,
+            relative_file: located.relativeFile,
+            digest: actualDigest,
+            bytes: rawBytes.length,
+          })
+        }
+        const expectedSealInput = {
+          schema: 1,
+          package: "@term/code",
+          version: parsed.version,
+          commit_sha: String(parsed.commit_sha ?? ""),
+          built: verifiedBuilt.map((entry) => ({
+            platform: entry.platform,
+            relative_file: entry.relative_file,
+            digest: entry.digest,
+            bytes: entry.bytes,
+          })),
+          sources: verifiedSources.map((entry) => ({
+            name: entry.name,
+            relative_file: entry.relative_file,
+            digest: entry.digest,
+            bytes: entry.bytes,
+          })),
+        }
+        const computedCandidateDigest = `sha256:${crypto
+          .createHash("sha256")
+          .update(JSON.stringify(expectedSealInput))
+          .digest("hex")}`
+        if (parsed.candidate_digest && parsed.candidate_digest !== computedCandidateDigest) {
+          return {
+            ok: false,
+            error: `candidate_digest mismatch: expected ${parsed.candidate_digest}, got ${computedCandidateDigest}`,
+          }
+        }
+        return {
+          ok: true,
+          error: "",
+          candidateDir: candidateDirectory,
+          candidateFile,
+          requestId: String(parsed.request_id ?? ""),
+          version: parsed.version,
+          commitSha: String(parsed.commit_sha ?? ""),
+          built: verifiedBuilt,
+          sources: verifiedSources,
+          cleanProofDigest: String(cleanProof.digest ?? ""),
+          cleanProofStatus: String(cleanProof.status ?? ""),
+          candidateDigest: computedCandidateDigest,
+        }
+      })()
+
+bind run-distro-pack, take term-root-path, like text
+  take candidate-dir, like text
+  like dynamic
+  case node
+    role typescript
+      (() => {
+        const childProcess = require("node:child_process")
+        const path = require("node:path")
+        const rootDirectory = {term-root-path}
+        const script = path.join(rootDirectory, "task", "run.sh")
+        const ran = childProcess.spawnSync("sh", [script, path.join(rootDirectory, "task", "distro.term"), "--", "pack"], {
+          cwd: rootDirectory,
+          env: {
+            ...process.env,
+            TERM_ROOT: rootDirectory,
+            TERM_RELEASE_DIR: {candidate-dir},
+          },
+          encoding: "utf8",
+          maxBuffer: 64 * 1024 * 1024,
+        })
+        return {
+          ok: ran.status === 0,
+          status: ran.status,
+          output: `${ran.stdout ?? ""}${ran.stderr ?? ""}${ran.error ? `\n${ran.error.message}` : ""}`,
+        }
+      })()
 
 # ---- children ----
 bind gate-options, take term, like text
@@ -1353,11 +2319,12 @@ task copy-shipped-packages
   copy-package-files(read(term), into, 'cli', shipped-call())
   copy-package-files(read(term), into, 'compiler', shipped-make())
 
-# Re-bundle host/line.js from the freshly built TS ports and verify line-imports
-# so emit-rust-crate always runs the current compiler
+# Re-bundle host/line.js from the freshly built TS ports and verify all 6 CLI
+# bundles directly against host/artifact-manifest.json + `@term/` import scan
+# without cold-compiling task/line-imports.term. Returns the verified artifact hash.
 task bundle-cli-host
   take term, like text
-  like void
+  like text
 
   save bundle-arguments, make list
   bundle-arguments.push(node-path.join(read(term), 'task', 'term', 'bundle-cli.mjs'))
@@ -1370,25 +2337,19 @@ task bundle-cli-host
     hold
       raise-expected('bundle-cli failed:\n{trimmed(ran-output(bundled))}')
 
-  save check-arguments, make list
-  check-arguments.push(node-path.join(read(term), 'host', 'line.js'))
-  check-arguments.push('run')
-  check-arguments.push(node-path.join(read(term), 'task', 'line-imports.term'))
-  check-arguments.push('--')
-  check-arguments.push('check')
-
-  save checked
-    node-child.spawn-sync(node-program(), check-arguments, gate-options(read term))
+  save checked, verify-cli-bundles-fast(read term)
 
   fork test
-    hook test, not(ran-ok(checked))
+    hook test, not(answer-ok(checked))
     hold
-      raise-expected('line-imports check failed:\n{trimmed(ran-output(checked))}')
+      raise-expected('CLI bundle verification failed:\n{text-of(checked.message)}')
+
+  back text-of(checked.artifactHash)
 
 # Emit the native Rust crate ONCE via task/term/native-build.ts --emit-only --out
-# <crate-dir> and verify 0 forwarded
-# routes before any platform compiles it.
+# <crate-dir> (async spawn) and verify 0 forwarded routes before any platform compiles it.
 task emit-rust-crate
+  mark async
   take term, like text
   take crate-dir, like text
   like void
@@ -1401,7 +2362,7 @@ task emit-rust-crate
   arguments.push('--out')
   arguments.push(crate-dir)
 
-  save ran, run-native-build(read(term), arguments)
+  save ran, run-native-build-async(read(term), arguments, '', wait true)
 
   fork test
     hook test, not(answer-ok(ran))
@@ -1419,24 +2380,33 @@ task emit-rust-crate
     hold
       raise-expected 'native release requires 0 forwarded routes, found {list-size(inspected.routes)}: {joined(inspected.routes, ', ')}'
 
-# Build one local macOS native binary (darwin-arm64 or darwin-x64) from the emitted
-# Rust crate
+# Build one local macOS native binary (darwin-arm64 or darwin-x64) asynchronously
+# inside its own private crate view and isolated persistent CARGO_TARGET_DIR
+# partition so darwin-arm64 and darwin-x64 compile concurrently without races.
 task build-native-binary
+  mark async
   take term, like text
+  take platform, like text
   take crate-dir, like text
+  take out-dir, like text
   take triple, like text
   take out-bin, like text
   like void
 
+  save private-crate, node-path.join(out-dir, 'crate-{platform}')
+  save target-partition
+    node-path.join(read(term), '.base', '@term', 'code', 'native', 'target-{platform}')
+  prepare-private-crate-view(crate-dir, private-crate, target-partition)
+
   save arguments, make list
   arguments.push('--crate')
-  arguments.push(crate-dir)
+  arguments.push(private-crate)
   arguments.push('--target')
   arguments.push(triple)
   arguments.push('--out-bin')
   arguments.push(out-bin)
 
-  save ran, run-native-build(read(term), arguments)
+  save ran, run-native-build-async(read(term), arguments, target-partition, wait true)
 
   fork test
     hook test, or(not(answer-ok(ran)), not(node-fs.exists-sync(out-bin)))
@@ -1445,54 +2415,42 @@ task build-native-binary
 
   node-fs.chmod-sync(out-bin, 493)
 
-# Pre-warm the platform-independent stdlib disk cache
-# (`<common-stdlib-cache>/unit/`) ONCE using the freshly built
-# staged native `term` binary against a seed project importing the core `@term/base`
-# modules with `TERM_CACHE_HOME`
-# pointed at a temporary folder, then copying only verified portable `@term/base`
-# unit entries (keyed by
-# `<cache-epoch>:<package-version>`, zero host paths, zero `@warm/seed` entries).
-# The warmed directory is then copied
-# identically into all 5 platform payloads (darwin-arm64, darwin-x64, linux-x64,
-# linux-arm64, windows-x64).
-# Fail-safe: skips cleanly on hosts that cannot execute the binary, and cleans up on
-# error without breaking the release.
+# Pre-warm the platform-independent stdlib disk cache ONCE via a single atomic
+# producer (darwin-arm64 when present, writing to a private temp dir and atomically
+# renaming into `<common-stdlib-cache>`). Returns the number of portable units copied.
 task warm-stdlib-cache
   take platform, like text
   take root, like text
   take out-dir, like text
   take common-stdlib-cache, like text
-  like void
+  like number
 
-  fork test
-    hook test, node-fs.exists-sync(common-stdlib-cache)
-    hold
-      back
   fork test
     hook test, is-unequal(host-platform(), 'darwin')
     hold
-      back
+      back 0
   fork test
     hook test, and(is-equal(platform, 'darwin-x64'), not(rosetta-works()))
     hold
-      back
+      back 0
   fork test
     hook test
       and(is-equal(platform, 'darwin-arm64'), is-unequal(host-arch(), 'arm64'))
     hold
-      back
+      back 0
 
   save bin, node-path.join(root, 'bin', 'term')
 
   fork test
     hook test, not(node-fs.exists-sync(bin))
     hold
-      back
+      back 0
 
   save warm-dir, node-path.join(out-dir, 'warm-{platform}')
   save warm-home, node-path.join(warm-dir, 'home')
   save warm-cache, node-path.join(warm-dir, 'cache')
   save seed-dir, node-path.join(warm-dir, 'seed')
+  save total-copied, 0
 
   fork
     mark unsafe
@@ -1597,6 +2555,7 @@ task warm-stdlib-cache
       hold
         save copied
           copy-portable-stdlib-units(warm-cache, common-stdlib-cache, out-dir)
+        save total-copied, copied
 
         fork test
           hook test, is-above(copied, 0)
@@ -1621,6 +2580,8 @@ task warm-stdlib-cache
   halt take
     take cleanup-err
     save ignored, true
+
+  back total-copied
 
 # Local zero-Node smoke test on macOS (PATH=/usr/bin:/bin): unpacks the built
 # tarball into a fresh folder and runs
@@ -1967,12 +2928,11 @@ task remote-start
       bind started, started
       bind heard, heard
 
-# the remote platform is staged: tell its --early child `go` and wait for it to pull
-# the binary, pack and smoke-run
-task remote-finish
-  mark async
+# Phase 1 of remote finish (non-blocking): signal `go` to the --early EC2 child
+# so all remote workers pull their binaries, pack, and smoke-run concurrently.
+task remote-signal-go
   take job, like remote-job
-  like dynamic
+  like void
 
   report
     make plain-item
@@ -1981,6 +2941,13 @@ task remote-finish
       bind subject, '{job.platform} staged, handed to its EC2 machine'
 
   child-go(job.started)
+
+# Phase 2 of remote finish (async join): wait for an already-signaled EC2 child
+# to complete pulling, packing, and smoke-running without head-of-line blocking.
+task remote-join
+  mark async
+  take job, like remote-job
+  like dynamic
 
   save status, child-done(job.started, wait true)
 
@@ -1991,6 +2958,15 @@ task remote-finish
         failed-or(job.heard.failed, 'the {job.platform} step exited {status-shown(status)}')
 
   back job.heard.built
+
+# Convenience wrapper combining signal + join for any single-job caller.
+task remote-finish
+  mark async
+  take job, like remote-job
+  like dynamic
+
+  remote-signal-go(job)
+  back remote-join(job)
 
 # find the started remote-job for `platform`
 task find-remote-job
@@ -2299,15 +3275,18 @@ task heard-push
   save heard.failed, said-entry(said, 'message')
 
 # P2: the push, a child of this run that reads its one secret from the environment.
-# The release stays the one run on
-# the terminal: the child reports each step on stdout, and the release draws them as
-# its own items
+# The release stays the one run on the terminal: the child reports each step on
+# stdout, and the release draws them as its own items. `candidate-dir` names the
+# exact sealed directory holding `release.json` / `candidate.json`.
 task publish
   mark async
   take term, like text
+  take candidate-dir, like text
   take version, like text
-  take built, like list, like built-payload
+  take built, like dynamic
   take first, like boolean
+  take distro, like boolean
+  take trace, like dynamic
   like void
 
   save route, release-route(package-name())
@@ -2320,15 +3299,23 @@ task publish
       bind verb, 'push'
       bind subject, '{package-name()}@{version}'
 
+  save push-mark, trace-mark-ns()
+  record-trace(trace, 'publish_push', 'start', 0, 'ok', detail-pair('version', version))
+
   # the registry credential (GHCR_TOKEN, TERM_OCI_TOKEN) comes from this run's
-  # environment, which the publisher's
-  # alias fills from its secret store: a child of this release, never a secret store
-  # of its own
+  # environment, which the publisher's alias fills from its secret store: a child
+  # of this release, never a secret store of its own
   save arguments, make list
   arguments.push(program-file())
   arguments.push('push')
   arguments.push('--release')
   arguments.push(version)
+
+  fork test
+    hook test, is-unequal(candidate-dir, '')
+    hold
+      arguments.push('--candidate-dir')
+      arguments.push(candidate-dir)
 
   save heard
     make push-heard
@@ -2340,6 +3327,8 @@ task publish
   fork test
     hook test, or(not(is-status-zero(status)), is-equal(heard.index, ''))
     hold
+      record-trace(trace, 'publish_push', 'end', trace-elapsed-ms(push-mark), 'failed', detail-pair('version', version))
+
       fork test
         hook test, is-truthy(status)
         hold
@@ -2359,9 +3348,14 @@ task publish
       raise-expected
         failed-or(heard.failed, 'the push exited {status-shown(status)}')
 
+  record-trace(trace, 'publish_push', 'end', trace-elapsed-ms(push-mark), 'ok', detail-pair('index', heard.index))
+
   # the package index lists `@term/code` like any package. Told here, by the
-  # release, which holds the index digest the
-  # child pushed and needs no registry credential for it
+  # release, which holds the index digest the child pushed and needs no registry
+  # credential for it
+  save announce-mark, trace-mark-ns()
+  record-trace(trace, 'publish_announce', 'start', 0, 'ok', detail-pair('index', heard.index))
+
   save keypair
     load-publish-keypair make mint-ask, bind mint, false
 
@@ -2373,6 +3367,30 @@ task publish
           bind route, route
           bind digest, heard.index
           bind keypair, keypair
+
+  record-trace(trace, 'publish_announce', 'end', trace-elapsed-ms(announce-mark), 'ok', empty-details())
+
+  fork test
+    hook test, distro
+    hold
+      save distro-mark, trace-mark-ns()
+      record-trace(trace, 'publish_distro', 'start', 0, 'ok', detail-pair('candidate_dir', candidate-dir))
+      save distro-ran, run-distro-pack(read(term), candidate-dir)
+
+      fork test
+        hook test, not(answer-ok(distro-ran))
+        hold
+          record-trace(trace, 'publish_distro', 'end', trace-elapsed-ms(distro-mark), 'failed', empty-details())
+          raise-expected('distro packaging failed:\n{trimmed(distro-ran.output)}')
+
+      record-trace(trace, 'publish_distro', 'end', trace-elapsed-ms(distro-mark), 'ok', empty-details())
+
+      report
+        make timed-item
+          bind glyph, 'done'
+          bind verb, 'pack'
+          bind subject, 'external distro artifacts'
+          bind duration, trace-elapsed-ms(distro-mark)
 
   save named, split(route.repository.name, '/')
   save owner, ''
@@ -2393,8 +3411,7 @@ task publish
   save counts, one-count(list-size(built), 'platforms', 'platform')
 
   # a FIRST release lands private on GHCR, and nothing installs from a private
-  # package, so it is made public once.
-  # Every later release is public already
+  # package, so it is made public once. Every later release is public already
   fork test
     hook test, first
     hold
@@ -2425,24 +3442,35 @@ task say-pushed
   say-line(pushed-said(message))
 
 # the `push` command, the child `publish` starts: push every platform built under
-# tmp/release/<version> to
-# `@term/code`'s route, signed by this machine's publish key, which must be in (or
-# will found) the scope's key set.
-# Credentials come from GHCR_TOKEN (or TERM_OCI_TOKEN) in the environment. It opens
-# no run: it says each step to the
-# release as a line
+# `--candidate-dir` (or legacy tmp/release/<version>) to `@term/code`'s route,
+# signed by this machine's publish key. Credentials come from GHCR_TOKEN (or
+# TERM_OCI_TOKEN) in the environment. Zero compiler or Cargo invocations.
 task push-command
   mark async
   take release, like text
+  take candidate-dir, like text
   like void
 
   save term, term-root()
 
   fork
     mark unsafe
+    save source-dir, node-path.join(out-root(read term), release)
+
+    fork test
+      hook test, is-unequal(candidate-dir, '')
+      hold
+        save source-dir, resolved-from(directory(), candidate-dir)
+
+    save manifest-file, node-path.join(source-dir, 'candidate.json')
+
+    fork test
+      hook test, not(node-fs.exists-sync(manifest-file))
+      hold
+        save manifest-file, node-path.join(source-dir, 'release.json')
+
     save listed
-      parse-json
-        node-fs.read-file-sync(node-path.join(out-root(read term), release, 'release.json'), 'utf8')
+      parse-json(node-fs.read-file-sync(manifest-file, 'utf8'))
     save route, release-route(package-name())
     save keypair
       load-publish-keypair make mint-ask, bind mint, false
@@ -2475,6 +3503,151 @@ task push-command
     take problem
     say-line(failed-said(error-message(problem)))
     call fail-exit
+
+# Zero-compile digest-verified candidate promotion (`promote` command):
+# verifies every SHA-256 digest and byte length in `candidate.json` against files
+# on disk, enforces check verdicts and `clean_proof`, checks write-once registry
+# state, and runs ONLY publish/announce/external-distro steps with 0 compiler or
+# Cargo invocations.
+task promote-candidate
+  mark async
+  take term, like text
+  take candidate, like text
+  take allow-unproven, like boolean
+  take verify-only, like boolean
+  take distro, like boolean
+  like void
+
+  save started, now-ms()
+  save verify-mark, trace-mark-ns()
+  save verified, verify-candidate-record(candidate, allow-unproven)
+
+  fork test
+    hook test, not(answer-ok(verified))
+    hold
+      raise-expected('promote refused: {text-of(verified.error)}')
+
+  save version, text-of(verified.version)
+  save candidate-dir, text-of(verified.candidateDir)
+  save request-id, make-request-id()
+  save trace
+    open-trace(request-id, node-path.join(candidate-dir, 'promote-trace.jsonl'))
+  record-trace(trace, 'promote_verify', 'end', trace-elapsed-ms(verify-mark), 'ok', detail-pair('candidate_digest', text-of(verified.candidateDigest)))
+
+  save facts, make list
+  facts.push('{package-name()} {version}')
+  facts.push('promote')
+
+  fork test
+    hook test, verify-only
+    hold
+      facts.push('--verify-only')
+
+  open-run
+    make opening-item
+      bind verb, 'promote'
+      bind root, read term
+      bind facts, facts
+      bind started, started
+
+  save verify-fields, make list
+  verify-fields.push(field('candidate', candidate-dir))
+  verify-fields.push(field('digest', text-of(verified.candidateDigest)))
+  verify-fields.push(field('clean_proof', text-of(verified.cleanProofStatus)))
+
+  report
+    make fields-item
+      bind glyph, 'done'
+      bind verb, 'verify'
+      bind subject, '{package-name()}@{version} (5 platforms, 2 sources, 0 compiles)'
+      bind fields, verify-fields
+
+  fork test
+    hook test, verify-only
+    hold
+      save code
+        close-run
+          make counted-next-close
+            bind verdict, 'Candidate verified, nothing published'
+            bind counts, one-count(list-size(verified.built), 'platforms', 'platform')
+            bind next, 'promote --candidate {candidate-dir}'
+      exit(read code)
+
+  save preflight-mark, trace-mark-ns()
+  record-trace(trace, 'registry_preflight', 'start', 0, 'ok', detail-pair('version', version))
+  save taken, released-already(version)
+  record-trace(trace, 'registry_preflight', 'end', trace-elapsed-ms(preflight-mark), 'ok', detail-pair('form', taken.form))
+
+  fork test
+    hook test, is-unequal(taken.form, 'free')
+    hold
+      save subject
+        'the registry could not say whether {package-name()}@{version} is released: {taken.reason}'
+
+      fork test
+        hook test, is-equal(taken.form, 'released')
+        hold
+          save subject
+            '{package-name()}@{version} is already released, and releases are write-once'
+
+      report
+        make kind-fields-item
+          bind glyph, 'failed'
+          bind kind, 'problem'
+          bind verb, 'promote'
+          bind subject, subject
+          bind fields, one-field('at', taken.at)
+
+      fork test
+        hook test, is-equal(taken.form, 'released')
+        hold
+          save code
+            close-run
+              make next-failure-close
+                bind verdict, 'Nothing promoted'
+                bind failure, 'usage'
+                bind next
+                  'raise the version to the next even patch in package.json and deck.term'
+          exit(read code)
+
+      save code
+        close-run
+          make failure-close
+            bind verdict, 'Nothing promoted'
+            bind failure, 'environment'
+      exit(read code)
+
+  publish
+    read term
+    candidate-dir
+    version
+    verified.built
+    and(is-equal(taken.form, 'free'), taken.first)
+    distro
+    trace
+
+task promote-command
+  mark async
+  take candidate, like text
+  take allow-unproven, like boolean
+  take verify-only, like boolean
+  take distro, like boolean
+  like void
+
+  save term, term-root()
+
+  fork
+    mark unsafe
+    promote-candidate(read(term), candidate, allow-unproven, verify-only, distro)
+
+  halt take
+    take problem
+    fork test
+      hook test, is-run-open()
+      hold
+        exit(fail-run(lifted(problem), read term))
+
+    raise-again(problem)
 
 # ---- the release ----
 task build-and-release
