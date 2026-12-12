@@ -1,0 +1,460 @@
+note 'Stdlib Audit P0 regression suite: 64-row file/handle open-modes matrix, handle close/error safety, incremental UTF-8 decoding, WebSocket fail-loud + browser client, and database safety.'
+
+load ../support/temp
+  find temp-folder
+
+load @term/base/bytes
+  find from-byte-list
+  find length, name bytes-length
+  find to-text, name bytes-to-text
+
+load @term/base/database/sqlite
+  find sql-param
+  find open-sqlite
+  find exec-sql
+  find with-transaction
+  find close-sqlite
+
+load @term/base/exception
+  find failure
+
+load @term/base/file/handle
+  find open, name handle-open
+  find close, name handle-close
+  find read, name handle-read
+  find read-bytes, name handle-read-bytes
+  find write, name handle-write
+  find seek, name handle-seek
+  find flush, name handle-flush
+  find clear, name handle-clear
+
+load @term/base/file/stream/reader
+  find create, name reader-create
+  find read-bytes, name reader-read-bytes
+  find close, name reader-close
+
+load @term/base/file/blocking
+  find read, name read-file
+  find write-path, name write-file
+  find exists, name file-exists
+
+load @term/base/file
+  find remove, name remove-file
+
+load @term/base/file/utf8
+  find make-utf8-decoder
+  find decode-chunk
+  find decode-finish
+  find decode-chunk-strict
+  find decode-finish-strict
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find is-none
+  find unwrap-or
+
+load @term/base/text
+  find contains
+
+# ---- helpers ----
+
+task bool-flag
+  take bit, like number
+  like boolean
+
+  back is-equal(bit, 1)
+
+task bit-is-set
+  take value, like number
+  take divisor, like number
+  like boolean
+
+  save rem, modulo(value, divisor)
+  save shifted, divide(subtract(value, rem), divisor)
+  back is-equal(modulo(shifted, 2), 1)
+
+task expected-open-outcome
+  take read-flag, like boolean
+  take write-flag, like boolean
+  take create-flag, like boolean
+  take append-flag, like boolean
+  take clear-flag, like boolean
+  take exists-flag, like boolean
+  like text
+
+  fork test, and(not(read-flag), not(write-flag))
+    hold
+      back 'reject'
+
+  fork test, and(not(write-flag), or(create-flag, or(append-flag, clear-flag)))
+    hold
+      back 'reject'
+
+  fork test, and(append-flag, clear-flag)
+    hold
+      back 'reject'
+
+  fork test, and(not(exists-flag), not(create-flag))
+    hold
+      back 'ENOENT'
+
+  fork test, and(not(exists-flag), create-flag)
+    hold
+      back 'empty'
+
+  fork test, clear-flag
+    hold
+      back 'empty'
+
+  back 'keep'
+
+task read-all-handle-chunks
+  mark async
+  take path, like text
+  take chunk-size, like number
+  like text
+
+  save opened, handle-open(path, true, false, false, false, false, wait true)
+  save out, ''
+  save done, false
+
+  walk test
+    hook test, not(done)
+    hook step
+      save part, handle-read(opened, chunk-size, wait true)
+      fork test, is-equal(part, '')
+        hold
+          save done, true
+        miss
+          save out, '{out}{part}'
+
+  handle-close(opened, wait true)
+  back out
+
+# ---- S-01: 64-row open-modes.csv truth table ----
+
+test 'S-01: all 64 file/handle open-modes combinations match open-modes.csv exactly'
+  save root, temp-folder('term-open-modes-')
+  save row-index, 0
+  save passed-rows, 0
+  save first-mismatch, ''
+
+  walk test
+    hook test, is-below(row-index, 64)
+    hook step
+      save read-flag, bit-is-set(row-index, 1)
+      save write-flag, bit-is-set(row-index, 2)
+      save create-flag, bit-is-set(row-index, 4)
+      save append-flag, bit-is-set(row-index, 8)
+      save clear-flag, bit-is-set(row-index, 16)
+      save exists-flag, bit-is-set(row-index, 32)
+
+      save expected
+        expected-open-outcome(read-flag, write-flag, create-flag, append-flag, clear-flag, exists-flag)
+      save target, '{root}/row-{row-index}.txt'
+
+      fork test, exists-flag
+        hold
+          write-file(target, 'KEEP-DATA')
+        miss
+          fork test, file-exists(target)
+            hold
+              remove-file(target, wait true)
+
+      save observed, ''
+      save opened-ok, false
+
+      fork
+        mark unsafe
+        save opened
+          handle-open(target, read-flag, write-flag, create-flag, append-flag, clear-flag, wait true)
+        save opened-ok, true
+        handle-close(opened, wait true)
+
+      halt take
+        take problem
+        save problem-form, problem.form
+        fork test, is-equal(problem-form, 'defect')
+          hold
+            save observed, 'reject'
+          miss
+            fork test, is-equal(problem-form, 'absence')
+              hold
+                save observed, 'ENOENT'
+              miss
+                save observed, 'error:{problem-form}'
+
+      fork test, opened-ok
+        hold
+          save content, read-file(target)
+          fork test, is-equal(content, 'KEEP-DATA')
+            hold
+              save observed, 'keep'
+            miss
+              fork test, is-equal(content, '')
+                hold
+                  save observed, 'empty'
+                miss
+                  save observed, 'unexpected:{content}'
+
+      save row-ok, is-equal(observed, expected)
+
+      # Ensure rejected / ENOENT calls never create a missing file or destroy an existing file.
+      fork test, and(row-ok, or(is-equal(expected, 'reject'), is-equal(expected, 'ENOENT')))
+        hold
+          fork test, exists-flag
+            hold
+              fork test, is-unequal(read-file(target), 'KEEP-DATA')
+                hold
+                  save row-ok, false
+            miss
+              fork test, file-exists(target)
+                hold
+                  save row-ok, false
+
+      fork test, row-ok
+        hold
+          save passed-rows, add(passed-rows, 1)
+        miss
+          fork test, is-equal(first-mismatch, '')
+            hold
+              save first-mismatch, 'row {row-index}: expected {expected}, got {observed}'
+
+      save row-index, add(row-index, 1)
+
+  want hold, is-equal(first-mismatch, '')
+  want hold, is-equal(passed-rows, 64)
+
+test 'S-01: append mode always appends at EOF even after seeking to start'
+  save root, temp-folder('term-open-append-')
+  save target, '{root}/append.txt'
+  write-file(target, 'HEAD-')
+
+  save opened, handle-open(target, true, true, false, true, false, wait true)
+  handle-seek(opened, 0, 'start', wait true)
+  save first, handle-read(opened, 5, wait true)
+  want hold, is-equal(first, 'HEAD-')
+
+  handle-seek(opened, 0, 'start', wait true)
+  save wrote, handle-write(opened, 'TAIL', wait true)
+  want hold, is-equal(wrote, 4)
+  handle-close(opened, wait true)
+
+  want hold, is-equal(read-file(target), 'HEAD-TAIL')
+
+# ---- S-02: Cross-backend handle safety, idempotent close, and error propagation ----
+
+test 'S-02: handle close is idempotent, aliases observe closed (outage), and read-only writes fail'
+  save root, temp-folder('term-handle-safety-')
+  save target, '{root}/safety.txt'
+  write-file(target, 'hello-world')
+
+  save primary, handle-open(target, true, false, false, false, false, wait true)
+  save alias, primary
+
+  # Writing to a read-only handle must fail instead of returning 0 silently.
+  save ro-write-failed, false
+  fork
+    mark unsafe
+    handle-write(primary, 'nope', wait true)
+  halt take
+    take problem
+    read problem
+    save ro-write-failed, true
+  want hold, ro-write-failed
+
+  # Double-close is idempotent.
+  handle-close(primary, wait true)
+  handle-close(alias, wait true)
+
+  # All operations on a closed handle (including via alias) raise outage('file-handle-closed').
+  save closed-read-form, ''
+  fork
+    mark unsafe
+    handle-read(alias, 4, wait true)
+  halt take
+    take problem
+    save closed-read-form, problem.form
+  want hold, is-equal(closed-read-form, 'outage')
+
+  save closed-read-bytes-form, ''
+  fork
+    mark unsafe
+    handle-read-bytes(alias, 4, wait true)
+  halt take
+    take problem
+    save closed-read-bytes-form, problem.form
+  want hold, is-equal(closed-read-bytes-form, 'outage')
+
+  save closed-write-form, ''
+  fork
+    mark unsafe
+    handle-write(alias, 'x', wait true)
+  halt take
+    take problem
+    save closed-write-form, problem.form
+  want hold, is-equal(closed-write-form, 'outage')
+
+  save closed-seek-form, ''
+  fork
+    mark unsafe
+    handle-seek(alias, 0, 'start', wait true)
+  halt take
+    take problem
+    save closed-seek-form, problem.form
+  want hold, is-equal(closed-seek-form, 'outage')
+
+  save closed-flush-form, ''
+  fork
+    mark unsafe
+    handle-flush(alias, wait true)
+  halt take
+    take problem
+    save closed-flush-form, problem.form
+  want hold, is-equal(closed-flush-form, 'outage')
+
+  save closed-clear-form, ''
+  fork
+    mark unsafe
+    handle-clear(alias, 0, wait true)
+  halt take
+    take problem
+    save closed-clear-form, problem.form
+  want hold, is-equal(closed-clear-form, 'outage')
+
+# ---- S-10: Incremental UTF-8 chunk decoding ----
+
+test 'S-10: file/handle.read and file/utf8 decode split multi-byte UTF-8 without U+FFFD corruption'
+  save root, temp-folder('term-utf8-split-')
+  save target, '{root}/utf8.txt'
+  save sample, 'Aé中𝄞🌊Z'
+  write-file(target, sample)
+
+  # Chunk sizes 1, 2, 3, and 5 split across 2-byte, 3-byte, and 4-byte UTF-8 scalars.
+  want hold, is-equal(read-all-handle-chunks(target, 1, wait true), sample)
+  want hold, is-equal(read-all-handle-chunks(target, 2, wait true), sample)
+  want hold, is-equal(read-all-handle-chunks(target, 3, wait true), sample)
+  want hold, is-equal(read-all-handle-chunks(target, 5, wait true), sample)
+
+  # Raw byte chunks from file/handle.read-bytes fed into pure-Term utf8-stream-decoder.
+  save opened, handle-open(target, true, false, false, false, false, wait true)
+  save decoder, make-utf8-decoder()
+  save rebuilt, ''
+  save done-bytes, false
+  save strict-ok, true
+
+  walk test
+    hook test, not(done-bytes)
+    hook step
+      save raw, handle-read-bytes(opened, 2, wait true)
+      fork test, is-equal(bytes-length(raw), 0)
+        hold
+          save done-bytes, true
+        miss
+          save decoded, decode-chunk-strict(decoder, raw)
+          fork test, is-none(decoded)
+            hold
+              save strict-ok, false
+          save piece, unwrap-or(decoded, '')
+          save rebuilt, '{rebuilt}{piece}'
+
+  handle-close(opened, wait true)
+  save finished, decode-finish-strict(decoder)
+  want hold, strict-ok
+  want hold, not(is-none(finished))
+  want hold, is-equal(rebuilt, sample)
+
+  # Stream reader read-bytes roundtrip.
+  save stream, reader-create(target, 0, 0, wait true)
+  save stream-chunk, reader-read-bytes(stream, wait true)
+  reader-close(stream, wait true)
+  want hold, is-equal(bytes-to-text(stream-chunk), sample)
+
+  # Truncated trailing UTF-8 sequence is rejected by strict finish and replaced in lossy finish.
+  save trunc-bytes, from-byte-list(make list(240, 157))
+  save strict-dec, make-utf8-decoder()
+  save strict-part, decode-chunk-strict(strict-dec, trunc-bytes)
+  want hold, is-equal(unwrap-or(strict-part, 'bad'), '')
+  want hold, is-none(decode-finish-strict(strict-dec))
+
+  save lossy-dec, make-utf8-decoder()
+  want hold, is-equal(decode-chunk(lossy-dec, trunc-bytes), '')
+  save replacement, bytes-to-text(from-byte-list(make list(255)))
+  want hold, is-equal(decode-finish(lossy-dec), replacement)
+
+# ---- S-03: WebSocket silent no-op removal and Browser network/websocket repair ----
+
+test 'S-03: websocket.term has zero silent no-ops and Browser network/websocket is active'
+  save ws-src, read-file('deck/base/code/websocket.term')
+  want hold, contains(ws-src, 'mark unstable')
+  want hold, contains(ws-src, 'websocket-events-unsupported')
+  want hold, contains(ws-src, 'websocket-server-unsupported')
+  want hold, not(contains(ws-src, '0 as Any'))
+  want hold, not(contains(ws-src, 'ServerSocket('))
+  want hold, not(contains(ws-src, 'TcpListener::bind'))
+  want hold, not(contains(ws-src, 'Unit.also'))
+  want hold, not(contains(ws-src, '$dock'))
+  want hold, not(contains(ws-src, '$payload'))
+
+  save browser-ws, read-file('deck/base/code/native/browser/network/websocket.term')
+  want hold, contains(browser-ws, 'task websocket-connect')
+  want hold, not(contains(browser-ws, 'note async'))
+  want hold, not(contains(browser-ws, 'mark draft'))
+
+  save browser-sock, read-file('deck/base/code/native/browser/network/websocket/socket.term')
+  want hold, contains(browser-sock, 'task websocket-socket-send')
+  want hold, contains(browser-sock, 'task websocket-socket-receive')
+  want hold, contains(browser-sock, 'task websocket-socket-close')
+  want hold, not(contains(browser-sock, 'mark draft'))
+
+  save browser-rt, read-file('deck/base/code/native/browser/network/runtime/websocket.ts')
+  want hold, contains(browser-rt, 'globalThis.WebSocket')
+  want hold, contains(browser-rt, 'dequeueFrame')
+
+# ---- S-04: Database safety, rollback surfacing, and zero Rust panics/NULL coercion ----
+
+test 'S-04: sqlite with-transaction surfaces rollback error alongside primary error'
+  save db, open-sqlite(':memory:')
+  save empty, like list, like sql-param
+    make list
+  call exec-sql
+    bind db, db
+    bind sql, 'CREATE TABLE t (id INTEGER PRIMARY KEY)'
+    bind params, empty
+
+  save broken-work
+    task
+      like number
+      close-sqlite(db)
+      halt failure
+        bind thing, 'primary-boom'
+      back 0
+
+  save caught-note, ''
+  fork
+    mark unsafe
+    with-transaction(db, broken-work)
+  halt take
+    take problem
+    save caught-note, problem.link.thing
+
+  want hold, contains(caught-note, 'primary-boom')
+  want hold, contains(caught-note, 'rollback also failed')
+
+test 'S-04: database modules have zero Rust .expect() panics, zero $param binds, and explicit Postgres decode errors'
+  save sqlite-src, read-file('deck/base/code/database/sqlite.term')
+  want hold, contains(sqlite-src, 'mark unstable')
+  want hold, not(contains(sqlite-src, '.expect('))
+  want hold, not(contains(sqlite-src, '$dock'))
+  want hold, not(contains(sqlite-src, '$sql'))
+
+  save pg-src, read-file('deck/base/code/database/postgres.term')
+  want hold, contains(pg-src, 'mark unstable')
+  want hold, contains(pg-src, 'decode failed:')
+  want hold, contains(pg-src, 'PgUuidText')
+  want hold, contains(pg-src, 'PgJsonText')
+  want hold, not(contains(pg-src, '.expect('))
+  want hold, not(contains(pg-src, '$dock'))
+  want hold, not(contains(pg-src, '$sql'))

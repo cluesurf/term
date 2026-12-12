@@ -6,6 +6,9 @@
 # and hidden.
 mark stable
 
+load @term/base/exception
+  find exclusion
+
 load @term/base/maybe
   find maybe
 
@@ -57,10 +60,9 @@ task decode-utf8-lossy
   back octets-to-text(value)
 
 # encode bytes to a text representation in the given base (16 = hex, 64 = base64).
-# The named `to-hex` / `to-base64`
-# forms below are the readable default; this verb is for a base chosen at runtime. A
-# constant base specializes to the
-# one native codec, so both spellings emit the same call.
+# Rejects any base other than 16 or 64 with `exclusion`.
+# The named `to-hex` / `to-base64` forms below are the readable default; this verb
+# is for a base chosen at runtime.
 task encode
   take value, like bytes
   take base, like number
@@ -70,10 +72,17 @@ task encode
     hook test, is-equal(read(base), 64)
     hold
       back octets-to-base64(value)
-    miss
+    hook test, is-equal(read(base), 16)
+    hold
       back octets-to-hex(value)
+    miss
+      halt exclusion
+        bind thing, 'base'
+        bind value, '{read(base)}'
+        bind accepted, make list('16', '64')
 
-# decode a text representation in the given base back to bytes
+# decode a text representation in the given base (16 = hex, 64 = base64) back to bytes.
+# Rejects any base other than 16 or 64 with `exclusion`.
 task decode
   take text, like text
   take base, like number
@@ -83,8 +92,14 @@ task decode
     hook test, is-equal(read(base), 64)
     hold
       back octets-from-base64(read text)
-    miss
+    hook test, is-equal(read(base), 16)
+    hold
       back octets-from-hex(read text)
+    miss
+      halt exclusion
+        bind thing, 'base'
+        bind value, '{read(base)}'
+        bind accepted, make list('16', '64')
 
 # named codec forms: the readable, primary surface. Each calls the native codec
 # directly, so it is optimal with no
@@ -182,18 +197,20 @@ task slice
 bind to-byte-list, take value, like bytes
   like list, like number
   case node
-    text 'Array.from($value)'
+    role typescript
+      Array.from({value})
   case browser
-    text 'Array.from($value)'
+    role typescript
+      Array.from({value})
   case rust
     role rust
-      std::rc::Rc::new(std::cell::RefCell::new($value.iter().map(|b| *b as i64).collect::<Vec<i64>>()))
+      std::rc::Rc::new(std::cell::RefCell::new({value}.iter().map(|octet| *octet as i64).collect::<Vec<i64>>()))
   case swift
     role swift
-      SeedList<Int>($value.map { Int($0) })
+      SeedList<Int>({value}.map { item in Int(item) })
   case kotlin
     role kotlin
-      $value.map { (it.toInt() and 255).toLong() }.toMutableList()
+      {value}.map { item -> (item.toInt() and 255).toLong() }.toMutableList()
 
 # bytes from a list of numbers; each number keeps its low eight bits (256 is 0, -1
 # is 255), on every backend
@@ -201,15 +218,219 @@ bind from-byte-list, take values, like list, like number
   like bytes
   case node
     role typescript
-      Uint8Array.from($values, function (n) { return n & 255 })
+      Uint8Array.from({values}, function (item) {
+        return item & 255
+      })
   case browser
     role typescript
-      Uint8Array.from($values, function (n) { return n & 255 })
+      Uint8Array.from({values}, function (item) {
+        return item & 255
+      })
   case rust
-    text '$values.borrow().iter().map(|n| (*n & 255) as u8).collect::<Vec<u8>>()'
+    role rust
+      {values}.borrow().iter().map(|item| (*item & 255) as u8).collect::<Vec<u8>>()
   case swift
     role swift
-      Data($values.data.map { UInt8(truncatingIfNeeded: $0) })
+      Data({values}.data.map { item in UInt8(truncatingIfNeeded: item) })
   case kotlin
     role kotlin
-      ByteArray($values.size) { ($values[it] and 255L).toByte() }
+      ByteArray({values}.size) { index -> ({values}[index] and 255L).toByte() }
+
+# Internal helper: find how many trailing bytes (0..3) of `chunk` form a valid
+# incomplete UTF-8 multi-byte prefix to carry into the next chunk.
+task utf8-incomplete-tail-length
+  mark private
+  take chunk, like bytes
+  like number
+
+  host total, octets-length(chunk)
+
+  fork test
+    hook test, is-equal(total, 0)
+    hold
+      back 0
+
+  save window-size, 3
+
+  fork test
+    hook test, is-below(total, window-size)
+    hold
+      save window-size, total
+
+  host tail, to-byte-list(bytes-slice(chunk, subtract(total, window-size), total))
+  host tail-length, tail.length
+  save step, 0
+
+  walk test
+    hook test, is-below(step, tail-length)
+    hook hold
+      host index, subtract(subtract(tail-length, 1), step)
+      host octet, tail.at(index)
+      host have, subtract(tail-length, index)
+
+      # ASCII byte ends any preceding sequence; nothing incomplete at the end.
+      fork test
+        hook test, is-below(octet, 128)
+        hold
+          back 0
+
+      # Continuation byte (0x80..0xBF): keep scanning left for its lead byte.
+      fork test
+        hook test, is-minimum(octet, 192)
+        hold
+          # Lead byte found at `index` with `have` bytes available (1..3).
+          save expected, 0
+
+          fork test
+            hook test, and(is-minimum(octet, 194), is-maximum(octet, 223))
+            hold
+              save expected, 2
+            hook test, and(is-minimum(octet, 224), is-maximum(octet, 239))
+            hold
+              save expected, 3
+            hook test, and(is-minimum(octet, 240), is-maximum(octet, 244))
+            hold
+              save expected, 4
+
+          fork test
+            hook test, or(is-equal(expected, 0), is-minimum(have, expected))
+            hold
+              back 0
+
+          # Verify any continuation bytes already present satisfy RFC 3629 bounds.
+          fork test
+            hook test, is-minimum(have, 2)
+            hold
+              host first-cont, tail.at(add(index, 1))
+              save low-bound, 128
+              save high-bound, 191
+
+              fork test
+                hook test, is-equal(octet, 224)
+                hold
+                  save low-bound, 160
+                hook test, is-equal(octet, 237)
+                hold
+                  save high-bound, 159
+                hook test, is-equal(octet, 240)
+                hold
+                  save low-bound, 144
+                hook test, is-equal(octet, 244)
+                hold
+                  save high-bound, 143
+
+              fork test
+                hook test, or(is-below(first-cont, low-bound), is-above(first-cont, high-bound))
+                hold
+                  back 0
+
+          fork test
+            hook test, is-minimum(have, 3)
+            hold
+              host second-cont, tail.at(add(index, 2))
+
+              fork test
+                hook test, or(is-below(second-cont, 128), is-above(second-cont, 191))
+                hold
+                  back 0
+
+          back have
+
+      save step, add(step, 1)
+
+  back 0
+
+# Incremental UTF-8 decoder retaining 1..3 incomplete trailing bytes across chunks
+# so multi-byte scalars split across read boundaries never corrupt text.
+form utf8-stream-decoder
+  mark shared
+  link pending, like bytes
+
+  # Push `chunk` and decode complete UTF-8 scalars strictly; returns `none` if any
+  # completed byte sequence is ill-formed.
+  task push-strict
+    take self
+    take chunk, like bytes
+    like maybe, head text
+
+    save combined, chunk
+
+    fork test
+      hook test, is-above(octets-length(self.pending), 0)
+      hold
+        save combined, bytes-concat(self.pending, chunk)
+
+    host total, octets-length(combined)
+    host tail-count, utf8-incomplete-tail-length(combined)
+    host cut, subtract(total, tail-count)
+    save self.pending, bytes-slice(combined, cut, total)
+
+    fork test
+      hook test, is-equal(cut, 0)
+      hold
+        back make some, bind value, ''
+
+    back decode-utf8(bytes-slice(combined, 0, cut))
+
+  # Push `chunk` and decode complete UTF-8 scalars lossily (U+FFFD on invalid bytes),
+  # carrying any incomplete trailing multi-byte sequence to the next chunk.
+  task push-lossy
+    take self
+    take chunk, like bytes
+    like text
+
+    save combined, chunk
+
+    fork test
+      hook test, is-above(octets-length(self.pending), 0)
+      hold
+        save combined, bytes-concat(self.pending, chunk)
+
+    host total, octets-length(combined)
+    host tail-count, utf8-incomplete-tail-length(combined)
+    host cut, subtract(total, tail-count)
+    save self.pending, bytes-slice(combined, cut, total)
+
+    fork test
+      hook test, is-equal(cut, 0)
+      hold
+        back ''
+
+    back octets-to-text(bytes-slice(combined, 0, cut))
+
+  # Finish strict decoding: returns `some('')` when no incomplete bytes remain,
+  # or `none` if the stream ended mid-scalar.
+  task finish-strict
+    take self
+    like maybe, head text
+
+    host leftover, octets-length(self.pending)
+    save self.pending, octets-from-text('')
+
+    fork test
+      hook test, is-above(leftover, 0)
+      hold
+        back make none
+
+    back make some, bind value, ''
+
+  # Finish lossy decoding: emits U+FFFD replacement text for any truncated tail.
+  task finish-lossy
+    take self
+    like text
+
+    host remaining, self.pending
+    save self.pending, octets-from-text('')
+
+    fork test
+      hook test, is-equal(octets-length(remaining), 0)
+      hold
+        back ''
+
+    back octets-to-text(remaining)
+
+# Create a fresh incremental UTF-8 stream decoder with no pending tail bytes.
+task make-utf8-stream-decoder
+  like utf8-stream-decoder
+
+  back make utf8-stream-decoder, bind pending, octets-from-text('')

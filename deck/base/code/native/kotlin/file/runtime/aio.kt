@@ -24,22 +24,33 @@ import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.PosixFilePermissions
 
 object aio {
-  // An open file: the channel plus the cursor. A class, not a data holder, because the emitted `file` record is a
-  // value and two copies of it must be two views of ONE open file rather than two cursors.
-  class Handle(val channel: FileChannel, var at: Long)
+  // An open file: the channel, cursor, append mode, streaming UTF-8 tail, and last OS refusal.
+  // `channel` is nulled under synchronized(file) before closing so double-close is idempotent and aliases observe closed.
+  class Handle(
+    var channel: FileChannel?,
+    var at: Long,
+    val append: Boolean,
+    var tail: ByteArray = ByteArray(0),
+    var refusal: MutableList<String> = kotlin.collections.mutableListOf("", "", ""),
+  )
 
   // A read stream: the channel, where it is, and how much of the window is left (null for "to the end").
   // `tail` holds the bytes of a character a chunk boundary split, until the next chunk completes it (decision 067
   // section 3, term-self-host-001-0380)
-  class Reader(val channel: FileChannel, var at: Long, var left: Long?, var tail: ByteArray = ByteArray(0))
+  class Reader(var channel: FileChannel?, var at: Long, var left: Long?, var tail: ByteArray = ByteArray(0))
 
-  // how many trailing bytes begin a character the bytes do not complete: 0 to 3
+  // how many trailing bytes begin a valid UTF-8 character the bytes do not complete: 0 to 3
   private fun incompleteTail(bytes: ByteArray, size: Int): Int {
     var back = 1
     while (back <= kotlin.comparisons.minOf(size, 3)) {
       val byte = bytes[size - back].toInt() and 0xFF
       if (byte and 0xC0 != 0x80) {
-        val need = if (byte >= 0xF0) 4 else if (byte >= 0xE0) 3 else if (byte >= 0xC0) 2 else 1
+        val need = when {
+          byte in 0xF0..0xF4 -> 4
+          byte in 0xE0..0xEF -> 3
+          byte in 0xC2..0xDF -> 2
+          else -> 1
+        }
         return if (need > back) back else 0
       }
       back += 1
@@ -359,6 +370,12 @@ object aio {
 
   // ---- handle ----
 
+  private fun closedRefusal(step: String): MutableList<String> =
+    kotlin.collections.mutableListOf("EBADF", step, "file handle is closed")
+
+  private fun invalidOpenRefusal(message: String): MutableList<String> =
+    kotlin.collections.mutableListOf("EINVAL", "open", message)
+
   suspend fun handleOpen(
     path: String,
     read: Boolean,
@@ -367,89 +384,206 @@ object aio {
     append: Boolean,
     clear: Boolean,
   ): Handle = termLoop.handBack {
+    if (!read && !write) {
+      return@handBack Handle(null, 0L, false, refusal = invalidOpenRefusal("read or write must be true"))
+    }
+    if (!write && (create || clear || append)) {
+      return@handBack Handle(null, 0L, false, refusal = invalidOpenRefusal("write must be true when create, clear, or append is true"))
+    }
+    if (append && clear) {
+      return@handBack Handle(null, 0L, false, refusal = invalidOpenRefusal("append and clear cannot both be true"))
+    }
+
     val options = kotlin.collections.mutableSetOf<StandardOpenOption>()
 
     if (read) options.add(StandardOpenOption.READ)
-    if (write || append) options.add(StandardOpenOption.WRITE)
+    if (write) options.add(StandardOpenOption.WRITE)
     if (create) options.add(StandardOpenOption.CREATE)
-    if (clear && !append) options.add(StandardOpenOption.TRUNCATE_EXISTING)
-    if (options.isEmpty()) options.add(StandardOpenOption.READ)
+    if (clear) options.add(StandardOpenOption.TRUNCATE_EXISTING)
 
-    val channel = FileChannel.open(at(path), options)
-    // appending starts at the end, everything else at the start, which is what the open flags mean elsewhere
-    Handle(channel, if (append) channel.size() else 0L)
+    try {
+      val channel = FileChannel.open(at(path), options)
+      Handle(channel, if (append) channel.size() else 0L, append, refusal = carried())
+    } catch (error: Throwable) {
+      Handle(null, 0L, append, refusal = refused(error, "open"))
+    }
+  }
+
+  fun handleRefusal(file: Handle): MutableList<String> = synchronized(file) {
+    file.refusal.toMutableList()
   }
 
   suspend fun handleClose(file: Handle) {
     termLoop.handBack {
-      try {
-        file.channel.close()
-      } catch (error: kotlin.Exception) {
-        null
+      val channel: FileChannel?
+      synchronized(file) {
+        file.refusal = carried()
+        file.tail = ByteArray(0)
+        channel = file.channel
+        file.channel = null
+      }
+      if (channel != null) {
+        try {
+          channel.close()
+        } catch (error: Throwable) {
+          synchronized(file) {
+            file.refusal = refused(error, "close")
+          }
+        }
       }
     }
   }
 
   suspend fun handleRead(file: Handle, size: Long): String = termLoop.handBack {
-    if (size <= 0L) return@handBack ""
+    synchronized(file) {
+      file.refusal = carried()
+      val channel = file.channel
+      if (channel == null) {
+        file.refusal = closedRefusal("read")
+        return@handBack ""
+      }
+      if (size <= 0L) return@handBack ""
 
-    try {
-      val buffer = java.nio.ByteBuffer.allocate(size.toInt())
-      val count = file.channel.read(buffer, file.at)
+      try {
+        while (true) {
+          val buffer = java.nio.ByteBuffer.allocate(size.toInt())
+          val count = channel.read(buffer, file.at)
 
-      if (count <= 0) return@handBack ""
+          if (count <= 0) {
+            val rest = file.tail
+            file.tail = ByteArray(0)
+            return@handBack String(rest, Charsets.UTF_8)
+          }
 
-      file.at += count.toLong()
-      String(buffer.array(), 0, count, Charsets.UTF_8)
-    } catch (error: kotlin.Exception) {
-      ""
+          file.at += count.toLong()
+          val bytes = file.tail + buffer.array().copyOfRange(0, count)
+          val keep = bytes.size - incompleteTail(bytes, bytes.size)
+          file.tail = bytes.copyOfRange(keep, bytes.size)
+
+          if (keep > 0) {
+            return@handBack String(bytes, 0, keep, Charsets.UTF_8)
+          }
+        }
+        ""
+      } catch (error: Throwable) {
+        file.refusal = refused(error, "read")
+        ""
+      }
+    }
+  }
+
+  suspend fun handleReadBytes(file: Handle, size: Long): ByteArray = termLoop.handBack {
+    synchronized(file) {
+      file.refusal = carried()
+      val channel = file.channel
+      if (channel == null) {
+        file.refusal = closedRefusal("read")
+        return@handBack ByteArray(0)
+      }
+      if (size <= 0L) return@handBack ByteArray(0)
+
+      try {
+        val buffer = java.nio.ByteBuffer.allocate(size.toInt())
+        val count = channel.read(buffer, file.at)
+        if (count <= 0) return@handBack ByteArray(0)
+        file.at += count.toLong()
+        buffer.array().copyOfRange(0, count)
+      } catch (error: Throwable) {
+        file.refusal = refused(error, "read")
+        ByteArray(0)
+      }
     }
   }
 
   suspend fun handleWrite(file: Handle, data: String): Long = termLoop.handBack {
-    try {
-      val bytes = data.toByteArray(Charsets.UTF_8)
-      val count = file.channel.write(java.nio.ByteBuffer.wrap(bytes), file.at)
-      file.at += count.toLong()
-      count.toLong()
-    } catch (error: kotlin.Exception) {
-      0L
+    synchronized(file) {
+      file.refusal = carried()
+      val channel = file.channel
+      if (channel == null) {
+        file.refusal = closedRefusal("write")
+        return@handBack 0L
+      }
+
+      try {
+        val bytes = data.toByteArray(Charsets.UTF_8)
+        val buffer = java.nio.ByteBuffer.wrap(bytes)
+        var position = if (file.append) channel.size() else file.at
+        var total = 0L
+        while (buffer.hasRemaining()) {
+          val written = channel.write(buffer, position)
+          if (written <= 0) break
+          position += written.toLong()
+          total += written.toLong()
+        }
+        file.at = position
+        total
+      } catch (error: Throwable) {
+        file.refusal = refused(error, "write")
+        0L
+      }
     }
   }
 
   // `frame` is "start" (absolute), "relative" (from the cursor) or "end" (back from the end)
   suspend fun handleSeek(file: Handle, offset: Long, frame: String) {
     termLoop.handBack {
-      try {
-        file.at =
-          when (frame) {
-            "relative" -> file.at + offset
-            "end" -> file.channel.size() - offset
-            else -> kotlin.comparisons.maxOf(0L, offset)
-          }
-      } catch (error: kotlin.Exception) {
-        null
+      synchronized(file) {
+        file.refusal = carried()
+        val channel = file.channel
+        if (channel == null) {
+          file.refusal = closedRefusal("seek")
+          return@handBack
+        }
+        try {
+          file.at =
+            when (frame) {
+              "relative" -> kotlin.comparisons.maxOf(0L, file.at + offset)
+              "end" -> kotlin.comparisons.maxOf(0L, channel.size() - offset)
+              else -> kotlin.comparisons.maxOf(0L, offset)
+            }
+          file.tail = ByteArray(0)
+        } catch (error: Throwable) {
+          file.refusal = refused(error, "seek")
+        }
       }
     }
   }
 
   suspend fun handleFlush(file: Handle) {
     termLoop.handBack {
-      try {
-        file.channel.force(false)
-      } catch (error: kotlin.Exception) {
-        null
+      synchronized(file) {
+        file.refusal = carried()
+        val channel = file.channel
+        if (channel == null) {
+          file.refusal = closedRefusal("flush")
+          return@handBack
+        }
+        try {
+          channel.force(false)
+        } catch (error: Throwable) {
+          file.refusal = refused(error, "flush")
+        }
       }
     }
   }
 
   suspend fun handleClear(file: Handle, size: Long) {
     termLoop.handBack {
-      try {
-        file.channel.truncate(kotlin.comparisons.maxOf(0L, size))
-        file.at = kotlin.comparisons.minOf(file.at, kotlin.comparisons.maxOf(0L, size))
-      } catch (error: kotlin.Exception) {
-        null
+      synchronized(file) {
+        file.refusal = carried()
+        val channel = file.channel
+        if (channel == null) {
+          file.refusal = closedRefusal("clear")
+          return@handBack
+        }
+        try {
+          val kept = kotlin.comparisons.maxOf(0L, size)
+          channel.truncate(kept)
+          file.at = kotlin.comparisons.minOf(file.at, kept)
+          file.tail = ByteArray(0)
+        } catch (error: Throwable) {
+          file.refusal = refused(error, "clear")
+        }
       }
     }
   }
@@ -458,7 +592,11 @@ object aio {
 
   suspend fun readerOpen(path: String, start: Long, size: Long): Reader =
     termLoop.handBack {
-      val channel = FileChannel.open(at(path), kotlin.collections.setOf(StandardOpenOption.READ))
+      val channel = try {
+        FileChannel.open(at(path), kotlin.collections.setOf(StandardOpenOption.READ))
+      } catch (error: Throwable) {
+        null
+      }
       Reader(channel, kotlin.comparisons.maxOf(0L, start), if (size > 0L) size else null)
     }
 
@@ -466,45 +604,77 @@ object aio {
   // character, held in `tail` for the next one; at the end the held bytes are flushed (as U+FFFD, being incomplete).
   // A chunk that decoded to nothing while bytes were read reads on, so the empty text only ever means the end
   suspend fun readerNext(stream: Reader): String = termLoop.handBack {
-    try {
-      while (true) {
+    synchronized(stream) {
+      val channel = stream.channel ?: return@handBack ""
+      try {
+        while (true) {
+          val left = stream.left
+          val want = if (left != null) kotlin.comparisons.maxOf(0L, kotlin.comparisons.minOf(left, 65536L)) else 65536L
+          val buffer = java.nio.ByteBuffer.allocate(want.toInt())
+          val count = if (want > 0L) channel.read(buffer, stream.at) else 0
+
+          if (count <= 0) {
+            val rest = stream.tail
+            stream.tail = ByteArray(0)
+            return@handBack String(rest, Charsets.UTF_8)
+          }
+
+          stream.at += count.toLong()
+
+          if (left != null) {
+            stream.left = left - count.toLong()
+          }
+
+          val bytes = stream.tail + buffer.array().copyOfRange(0, count)
+          val keep = bytes.size - incompleteTail(bytes, bytes.size)
+          stream.tail = bytes.copyOfRange(keep, bytes.size)
+
+          if (keep > 0) {
+            return@handBack String(bytes, 0, keep, Charsets.UTF_8)
+          }
+        }
+        ""
+      } catch (error: kotlin.Exception) {
+        ""
+      }
+    }
+  }
+
+  suspend fun readerNextBytes(stream: Reader): ByteArray = termLoop.handBack {
+    synchronized(stream) {
+      val channel = stream.channel ?: return@handBack ByteArray(0)
+      try {
         val left = stream.left
         val want = if (left != null) kotlin.comparisons.maxOf(0L, kotlin.comparisons.minOf(left, 65536L)) else 65536L
+        if (want <= 0L) return@handBack ByteArray(0)
         val buffer = java.nio.ByteBuffer.allocate(want.toInt())
-        val count = if (want > 0L) stream.channel.read(buffer, stream.at) else 0
-
-        if (count <= 0) {
-          val rest = stream.tail
-          stream.tail = ByteArray(0)
-          return@handBack String(rest, Charsets.UTF_8)
-        }
-
+        val count = channel.read(buffer, stream.at)
+        if (count <= 0) return@handBack ByteArray(0)
         stream.at += count.toLong()
-
         if (left != null) {
           stream.left = left - count.toLong()
         }
-
-        val bytes = stream.tail + buffer.array().copyOfRange(0, count)
-        val keep = bytes.size - incompleteTail(bytes, bytes.size)
-        stream.tail = bytes.copyOfRange(keep, bytes.size)
-
-        if (keep > 0) {
-          return@handBack String(bytes, 0, keep, Charsets.UTF_8)
-        }
+        buffer.array().copyOfRange(0, count)
+      } catch (error: kotlin.Exception) {
+        ByteArray(0)
       }
-      ""
-    } catch (error: kotlin.Exception) {
-      ""
     }
   }
 
   suspend fun readerClose(stream: Reader) {
     termLoop.handBack {
-      try {
-        stream.channel.close()
-      } catch (error: kotlin.Exception) {
-        null
+      val channel: FileChannel?
+      synchronized(stream) {
+        channel = stream.channel
+        stream.channel = null
+        stream.tail = ByteArray(0)
+      }
+      if (channel != null) {
+        try {
+          channel.close()
+        } catch (error: kotlin.Exception) {
+          null
+        }
       }
     }
   }

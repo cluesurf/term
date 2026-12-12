@@ -13,9 +13,12 @@ load @term/base/bit
   find shift-left
   find shift-right
 
+load @term/base/byte-builder
+  find byte-builder
+  find make-byte-builder
+
 load @term/base/bytes
   find bytes
-  find from-byte-list
   find length, name bytes-length
 
 load @term/base/float/bits
@@ -26,11 +29,21 @@ load @term/base/float/bits
 load @term/base/float-deterministic
   find canonicalize-float
 
-load @term/base/list
-  find list
+load @term/base/integer/big
+  find big-integer
+  find make-big-integer
+  find big-from-number
+  find big-add
+  find big-multiply
+  find big-divide
+  find big-remainder
+  find big-compare
 
 load @term/base/result
   find result
+
+load @term/base/text/number
+  find parse-integer
 
 # Explicit wire byte ordering.
 form byte-order
@@ -61,10 +74,10 @@ form wire-reader
   link limit, like number
   link order, like byte-order
 
-# Contiguous writer packing bounds-checked compact-width fields into bytes.
+# Contiguous writer packing bounds-checked compact-width fields into a growing byte builder.
 form wire-writer
   mark shared
-  link octets, like list, like number
+  link builder, like byte-builder
   link order, like byte-order
 
 # Internal zero-copy single-octet read after bounds verification.
@@ -72,15 +85,20 @@ bind read-raw-octet, take buffer, like bytes
   take offset, like number
   like number
   case node
-    text '($buffer)[$offset]'
+    role typescript
+      ({buffer})[{offset}]
   case browser
-    text '($buffer)[$offset]'
+    role typescript
+      ({buffer})[{offset}]
   case rust
-    text '(($buffer)[($offset) as usize] as i64)'
+    role rust
+      (({buffer})[({offset}) as usize] as i64)
   case swift
-    text 'Int(($buffer)[$offset])'
+    role swift
+      Int(({buffer})[({buffer}).startIndex + ({offset})])
   case kotlin
-    text '(($buffer)[($offset).toInt()].toInt() and 255).toLong()'
+    role kotlin
+      (({buffer})[({offset}).toInt()].toInt() and 255).toLong()
 
 # Create a zero-copy wire reader over the full `buffer` using `order`.
 task create-wire-reader
@@ -150,10 +168,9 @@ task create-wire-writer
   take order, like byte-order
   like wire-writer
 
-  save octets, make list
   back
     make wire-writer
-      bind octets, octets
+      bind builder, make-byte-builder()
       bind order, order
 
 # Return how many bytes have been written into `writer`.
@@ -161,14 +178,14 @@ task writer-length
   take writer, like wire-writer
   like number
 
-  back writer.octets.length
+  back writer.builder.length()
 
 # Materialize all written octets into a packed `bytes` value.
 task finish-wire-writer
   take writer, like wire-writer
   like bytes
 
-  back from-byte-list(writer.octets)
+  back writer.builder.finish()
 
 # Internal bounds helper ensuring `needed` bytes remain before advancing.
 task ensure-readable
@@ -228,11 +245,11 @@ task emit-two-octets
 
   fork case, writer.order
     case little-endian
-      writer.octets.push(low-octet)
-      writer.octets.push(high-octet)
+      writer.builder.append-byte(low-octet)
+      writer.builder.append-byte(high-octet)
     case big-endian
-      writer.octets.push(high-octet)
-      writer.octets.push(low-octet)
+      writer.builder.append-byte(high-octet)
+      writer.builder.append-byte(low-octet)
 
 # Internal helper emitting 4 bytes in writer byte order from unsigned 32-bit word.
 task emit-four-octets
@@ -248,15 +265,15 @@ task emit-four-octets
 
   fork case, writer.order
     case little-endian
-      writer.octets.push(octet-zero)
-      writer.octets.push(octet-one)
-      writer.octets.push(octet-two)
-      writer.octets.push(octet-three)
+      writer.builder.append-byte(octet-zero)
+      writer.builder.append-byte(octet-one)
+      writer.builder.append-byte(octet-two)
+      writer.builder.append-byte(octet-three)
     case big-endian
-      writer.octets.push(octet-three)
-      writer.octets.push(octet-two)
-      writer.octets.push(octet-one)
-      writer.octets.push(octet-zero)
+      writer.builder.append-byte(octet-three)
+      writer.builder.append-byte(octet-two)
+      writer.builder.append-byte(octet-one)
+      writer.builder.append-byte(octet-zero)
 
 # Internal helper decoding 4 bytes at `offset` in `order` as an unsigned 32-bit integer.
 task decode-four-octets
@@ -318,7 +335,7 @@ task write-unsigned-8
     case error
       back make error, bind value, check.value
     case okay
-      writer.octets.push(input)
+      writer.builder.append-byte(input)
       back make okay, bind value, 1
 
 # Read an unsigned 16-bit integer (0..65535) using `reader/order`.
@@ -505,7 +522,9 @@ task write-signed-32
       back make okay, bind value, 4
 
 # Read a two's-complement signed 64-bit integer using `reader/order`.
-# Exact across all backends for the full cross-platform safe integer range.
+# Validates portable safe-integer bounds (-9007199254740991..9007199254740991)
+# BEFORE advancing `reader/position` so out-of-range inputs fail atomically
+# without silently rounding on JavaScript or advancing the cursor.
 task read-signed-64
   take reader, like wire-reader
   like result
@@ -529,7 +548,6 @@ task read-signed-64
           bind buffer, reader.buffer
           bind offset, add(offset, 4)
           bind order, reader.order
-      save reader.position, add(offset, 8)
       save high-unsigned, 0
       save low-unsigned, 0
 
@@ -547,14 +565,46 @@ task read-signed-64
         hook test, is-minimum(high-unsigned, 2147483648)
         hold
           save high-signed, subtract(high-unsigned, 4294967296)
+
+      save out-of-range, false
+
+      fork test
+        hook test, is-below(high-signed, 0)
+        hold
+          fork test
+            hook test
+              or is-below(high-signed, -2097152)
+                and(is-equal(high-signed, -2097152), is-equal(low-unsigned, 0))
+            hold
+              save out-of-range, true
+        miss
+          fork test
+            hook test, is-above(high-signed, 2097151)
+            hold
+              save out-of-range, true
+
+      fork test
+        hook test, out-of-range
+        hold
+          back
+            make error
+              bind value
+                make value-out-of-range
+                  bind width, 'signed-64'
+                  bind value, high-signed
+                  bind minimum, -9007199254740991
+                  bind maximum, 9007199254740991
+
       fork test
         hook test, is-below(high-signed, 0)
         hold
           host shifted-high, multiply(add(high-signed, 1), 4294967296)
           host signed-low, subtract(low-unsigned, 4294967296)
+          save reader.position, add(offset, 8)
           back make okay, bind value, add(shifted-high, signed-low)
 
       host combined, add(multiply(high-signed, 4294967296), low-unsigned)
+      save reader.position, add(offset, 8)
       back make okay, bind value, combined
 
 # Write a two's-complement signed 64-bit integer after checking exact
@@ -589,6 +639,108 @@ task write-signed-64
           emit-four-octets(writer, low-word)
 
       back make okay, bind value, 8
+
+# Read a full-width two's-complement signed 64-bit integer (-2^63..2^63-1)
+# as an exact `big-integer` across every backend without 53-bit loss.
+task read-signed-64-big
+  take reader, like wire-reader
+  like result
+    head big-integer
+    head wire-error
+
+  host check, ensure-readable(reader, 8)
+
+  fork case, check
+    case error
+      back make error, bind value, check.value
+    case okay
+      host offset, check.value
+      host first-word
+        call decode-four-octets
+          bind buffer, reader.buffer
+          bind offset, offset
+          bind order, reader.order
+      host second-word
+        call decode-four-octets
+          bind buffer, reader.buffer
+          bind offset, add(offset, 4)
+          bind order, reader.order
+      save high-unsigned, 0
+      save low-unsigned, 0
+
+      fork case, reader.order
+        case little-endian
+          save low-unsigned, first-word
+          save high-unsigned, second-word
+        case big-endian
+          save high-unsigned, first-word
+          save low-unsigned, second-word
+
+      save high-signed, high-unsigned
+
+      fork test
+        hook test, is-minimum(high-unsigned, 2147483648)
+        hold
+          save high-signed, subtract(high-unsigned, 4294967296)
+
+      host two-32, make-big-integer('4294967296')
+      host combined
+        big-add
+          big-multiply(big-from-number(high-signed), two-32)
+          big-from-number(low-unsigned)
+      save reader.position, add(offset, 8)
+      back make okay, bind value, combined
+
+# Write a full-width two's-complement signed 64-bit `big-integer` after checking
+# exact signed 64-bit bounds (-9223372036854775808..9223372036854775807).
+task write-signed-64-big
+  take writer, like wire-writer
+  take input, like big-integer
+  like result
+    head number
+    head wire-error
+
+  host minimum-i64, make-big-integer('-9223372036854775808')
+  host maximum-i64, make-big-integer('9223372036854775807')
+
+  fork test
+    hook test
+      or is-below(big-compare(input, minimum-i64), 0)
+        is-above(big-compare(input, maximum-i64), 0)
+    hold
+      back
+        make error
+          bind value
+            make value-out-of-range
+              bind width, 'signed-64-big'
+              bind value, 0
+              bind minimum, -9007199254740991
+              bind maximum, 9007199254740991
+
+  host zero-big, big-from-number(0)
+  host two-64, make-big-integer('18446744073709551616')
+  host two-32, make-big-integer('4294967296')
+  save unsigned, input
+
+  fork test
+    hook test, is-below(big-compare(input, zero-big), 0)
+    hold
+      save unsigned, big-add(input, two-64)
+
+  host high-big, big-divide(unsigned, two-32)
+  host low-big, big-remainder(unsigned, two-32)
+  host high-word, parse-integer(high-big.text())
+  host low-word, parse-integer(low-big.text())
+
+  fork case, writer.order
+    case little-endian
+      emit-four-octets(writer, low-word)
+      emit-four-octets(writer, high-word)
+    case big-endian
+      emit-four-octets(writer, high-word)
+      emit-four-octets(writer, low-word)
+
+  back make okay, bind value, 8
 
 # Read a canonicalized IEEE-754 64-bit float using `reader/order`.
 task read-float-64

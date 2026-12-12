@@ -1,16 +1,25 @@
 # Typed split channels and bounded backpressure channels built cleanly over
-# `@term/base/channel` (portable across Node, Rust, Swift, and Kotlin with zero new
-# native shims).
+# `@term/base/channel`, `@term/base/list/deque`, and `@term/base/atomic`
+# (portable across Node, Browser, Rust, Swift, and Kotlin with zero new native shims).
 #
 # - `split-channel` separates a typed channel into a `sender t` and `receiver t`
 #   so producer and consumer capabilities are explicit in signatures.
-# - `bounded-channel t` enforces capacity backpressure using a token permit channel
-#   so `send` waits once `capacity` messages are buffered until `receive` drains one.
+# - `bounded-channel t` enforces capacity backpressure via a single ring buffer
+#   and waiter queues with O(1) initialization and single-commit-point handoff
+#   so `send` never preallocates O(capacity) tokens or leaks permits on cancel.
 mark stable
+
+load @term/base/atomic
+  find atomic
+  find make-atomic
 
 load @term/base/channel
   find channel
   find make-channel
+
+load @term/base/list/deque
+  find deque
+  find make-deque
 
 load @term/base/maybe
   find maybe
@@ -119,13 +128,61 @@ task split-channel
       bind sender, send-end
       bind receiver, receive-end
 
-# A typed channel with fixed buffer capacity `capacity >= 1`. `send` waits for a
-# permit token before enqueuing and `receive` returns a permit token after dequeuing.
+# Internal no-op for empty match arms.
+task channel-noop
+  mark private
+  like void
+
+  back
+
+# Queued blocked sender awaiting either buffer space or channel close.
+form sender-waiter
+  head t
+  link item, like t
+  link reply, like channel boolean
+
+# Queued blocked receiver awaiting either a direct item handoff or channel close.
+form receiver-waiter
+  head t
+  link reply, like channel t
+
+# A typed channel with fixed buffer capacity `capacity >= 1`. Uses a single ring
+# buffer and waiter queues resolved at one commit point: O(1) initialization
+# regardless of capacity and zero lost capacity when a waiting sender cancels.
 form bounded-channel
   head t
-  link items, like channel t
-  link permits, like channel boolean
   link capacity, like number
+  link buffer
+    like deque
+      head t
+  link receivers
+    like deque
+      like receiver-waiter
+        head t
+  link senders
+    like deque
+      like sender-waiter
+        head t
+  link closed, like atomic
+
+  # Promote the next blocked sender into a freed buffer slot atomically.
+  task promote-sender
+    mark private
+    take self
+    like void
+
+    fork test
+      hook test, is-below(self.buffer.length(), self.capacity)
+      hold
+        save next-sender, self.senders.pop-front()
+
+        fork case, next-sender
+          case some
+            link value, name waiting
+            self.buffer.push-back(waiting.item)
+            waiting.reply.try-send(true)
+          case none
+            channel-noop()
 
   # Send `item`, waiting when `capacity` messages are already buffered. Raises outage if closed.
   task send
@@ -135,85 +192,219 @@ form bounded-channel
     like void
 
     fork test
-      hook test, self.items.is-closed()
+      hook test, is-equal(self.closed.load(), 1)
       hold
         halt outage
           bind thing, 'channel-closed'
 
-    save permit, call self.permits.receive-maybe, wait true
+    save waiting-receiver, self.receivers.pop-front()
 
-    fork case, permit
+    fork case, waiting-receiver
+      case some
+        link value, name target
+        target.reply.try-send(item)
+        back
+      case none
+        channel-noop()
+
+    fork test
+      hook test, is-below(self.buffer.length(), self.capacity)
+      hold
+        self.buffer.push-back(item)
+        back
+
+    save reply, like channel boolean
+      make-channel()
+    save entry
+      make sender-waiter
+        bind item, item
+        bind reply, reply
+    self.senders.push-back(entry)
+
+    save accepted, call reply.receive-maybe, wait true
+
+    fork case, accepted
+      case some
+        link value, name committed
+        fork test
+          hook test, committed
+          hold
+            back
+          miss
+            halt outage
+              bind thing, 'channel-closed'
       case none
         halt outage
           bind thing, 'channel-closed'
-      case some
-        fork test
-          hook test, self.items.is-closed()
-          hold
-            halt outage
-              bind thing, 'channel-closed'
-        self.items.send item, wait true
 
-  # Receive the next message and release one buffer slot permit. Raises outage once closed and drained.
+  # Attempt a synchronous non-blocking send; answers false when closed or full.
+  task try-send
+    take self
+    take item, like t
+    like boolean
+
+    fork test
+      hook test, is-equal(self.closed.load(), 1)
+      hold
+        back false
+
+    save waiting-receiver, self.receivers.pop-front()
+
+    fork case, waiting-receiver
+      case some
+        link value, name target
+        target.reply.try-send(item)
+        back true
+      case none
+        channel-noop()
+
+    fork test
+      hook test, is-below(self.buffer.length(), self.capacity)
+      hold
+        self.buffer.push-back(item)
+        back true
+      miss
+        back false
+
+  # Receive the next message, waking the oldest blocked sender when space opens.
+  # Raises outage once closed and drained.
   task receive
     mark async
     take self
     like t
 
-    save item, call self.items.receive, wait true
-    self.permits.try-send(true)
+    save got, call self.receive-maybe, wait true
 
-    back item
+    fork case, got
+      case some
+        link value
+        back value
+      case none
+        halt outage
+          bind thing, 'channel-closed'
 
-  # Receive the next message and release a permit, or none once closed and drained.
+  # Receive the next message, or none once closed and drained.
   task receive-maybe
     mark async
     take self
     like maybe, head t
 
-    save got, call self.items.receive-maybe, wait true
+    save buffered, self.buffer.pop-front()
 
-    fork case, got
+    fork case, buffered
       case some
         link value
-        self.permits.try-send(true)
+        promote-sender(self)
         back make some, bind value, value
       case none
+        channel-noop()
+
+    save waiting-sender, self.senders.pop-front()
+
+    fork case, waiting-sender
+      case some
+        link value, name pending
+        pending.reply.try-send(true)
+        back make some, bind value, pending.item
+      case none
+        channel-noop()
+
+    fork test
+      hook test, is-equal(self.closed.load(), 1)
+      hold
         back make none
 
-  # Non-blocking receive of the next buffered message, releasing a permit if an item was taken.
+    save reply, like channel t
+      make-channel()
+    save entry
+      make receiver-waiter
+        bind reply, reply
+    self.receivers.push-back(entry)
+
+    back call reply.receive-maybe, wait true
+
+  # Non-blocking receive of the next buffered message, waking a blocked sender if space opens.
   task try-receive
     take self
     like maybe, head t
 
-    save got, self.items.try-receive()
+    save buffered, self.buffer.pop-front()
 
-    fork case, got
+    fork case, buffered
       case some
         link value
-        self.permits.try-send(true)
+        promote-sender(self)
         back make some, bind value, value
       case none
-        back make none
+        save waiting-sender, self.senders.pop-front()
 
-  # Close both the item queue and the permit queue.
+        fork case, waiting-sender
+          case some
+            link value, name pending
+            pending.reply.try-send(true)
+            back make some, bind value, pending.item
+          case none
+            back make none
+
+  # Close the bounded channel idempotently, draining blocked receivers with `none`
+  # and failing blocked senders with `outage('channel-closed')`. Buffered items
+  # remain readable until drained.
   task close
     mark async
     take self
     like void
 
-    call self.items.close, wait true
-    call self.permits.close, wait true
+    fork test
+      hook test, is-equal(self.closed.load(), 1)
+      hold
+        back
+
+    self.closed.store(1)
+
+    save receiver-count, self.receivers.length()
+    save receiver-index, 0
+
+    walk test
+      hook test, is-below(receiver-index, receiver-count)
+      hook hold
+        save next-receiver, self.receivers.pop-front()
+
+        fork case, next-receiver
+          case some
+            link value, name waiting
+            call waiting.reply.close, wait true
+          case none
+            channel-noop()
+
+        save receiver-index, add(receiver-index, 1)
+
+    save sender-count, self.senders.length()
+    save sender-index, 0
+
+    walk test
+      hook test, is-below(sender-index, sender-count)
+      hook hold
+        save next-sender, self.senders.pop-front()
+
+        fork case, next-sender
+          case some
+            link value, name waiting
+            waiting.reply.try-send(false)
+            call waiting.reply.close, wait true
+          case none
+            channel-noop()
+
+        save sender-index, add(sender-index, 1)
 
   # Whether the bounded channel has been closed.
   task is-closed
     take self
     like boolean
 
-    back self.items.is-closed()
+    back is-equal(self.closed.load(), 1)
 
 # Create a typed bounded channel holding at most `capacity` buffered items before
-# `send` applies backpressure. Permits are initialized synchronously with zero async hops.
+# `send` applies backpressure. Initialization is O(1) regardless of capacity.
 task make-bounded-channel
   mark async
   head t
@@ -226,18 +417,10 @@ task make-bounded-channel
       halt outage
         bind thing, 'bounded-channel'
 
-  save permits, like channel boolean
-    make-channel()
-  save filled, 0
-
-  walk test
-    hook test, is-below(filled, capacity)
-    hook hold
-      permits.try-send(true)
-      save filled, add(filled, 1)
-
   back
     make bounded-channel
-      bind items, make-channel()
-      bind permits, permits
       bind capacity, capacity
+      bind buffer, make-deque()
+      bind receivers, make-deque()
+      bind senders, make-deque()
+      bind closed, make-atomic(0)

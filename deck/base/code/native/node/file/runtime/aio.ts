@@ -11,14 +11,19 @@
 //
 // Reached only through the public file API. See note/project/term/stdlib/native-async-file-and-server.md.
 import * as fs from 'node:fs/promises'
+import { constants as fsConstants } from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { randomUUID as aioRandomUuid } from 'node:crypto'
 
-// an open file: the node handle plus the cursor. node's FileHandle DOES carry a position for `read()` with no
-// offset, but `write` at a position does not move it, so the cursor is kept here for the same reason swift and
-// kotlin keep one.
-type Handle = { file: fs.FileHandle; at: number }
+// an open file: the node handle plus cursor, append mode, closed flag, and streaming UTF-8 decoder.
+type Handle = {
+  file: fs.FileHandle | null
+  at: number
+  append: boolean
+  closed: boolean
+  decoder: TextDecoder
+}
 // a reader keeps one streaming decoder, so a character whose bytes a chunk boundary splits is held until the next
 // chunk completes it (decision 067 section 3, term-self-host-001-0380)
 type Reader = {
@@ -27,7 +32,7 @@ type Reader = {
   left: number | undefined
   decoder: TextDecoder
 }
-type Writer = Handle
+type Writer = { file: fs.FileHandle; at: number }
 
 const aio = {
   // ---- whole file ----
@@ -240,56 +245,106 @@ const aio = {
     append: boolean,
     clear: boolean,
   ): Promise<Handle> => {
-    // the five independent booleans, folded into the one mode string node wants. This is the ONLY place in the
-    // asynchronous surface a node mode string appears: it is a node spelling, not part of the API.
-    let flags = 'r'
+    if (!read && !write) {
+      throw new Error('Invalid open-mode: read or write must be true')
+    }
+    if (!write && (create || clear || append)) {
+      throw new Error('Invalid open-mode: write must be true when create, clear, or append is true')
+    }
+    if (append && clear) {
+      throw new Error('Invalid open-mode: append and clear cannot both be true')
+    }
 
+    let flags =
+      read && write
+        ? fsConstants.O_RDWR
+        : write
+          ? fsConstants.O_WRONLY
+          : fsConstants.O_RDONLY
+
+    if (create) {
+      flags |= fsConstants.O_CREAT
+    }
+    if (clear) {
+      flags |= fsConstants.O_TRUNC
+    }
     if (append) {
-      flags = read ? 'a+' : 'a'
-    } else if (write) {
-      flags = read ? (create ? 'w+' : 'r+') : 'w'
-    } else if (clear) {
-      flags = read ? 'w+' : 'w'
+      flags |= fsConstants.O_APPEND
     }
 
     const file = await fs.open(at, flags)
 
-    return { file, at: append ? (await file.stat()).size : 0 }
-  },
-
-  handleClose: async (held: Handle): Promise<void> => {
-    try {
-      await held.file.close()
-    } catch {
-      return
+    return {
+      file,
+      at: append ? (await file.stat()).size : 0,
+      append,
+      closed: false,
+      decoder: new TextDecoder('utf-8', { ignoreBOM: true }),
     }
   },
 
+  handleClose: async (held: Handle): Promise<void> => {
+    if (held.closed || !held.file) {
+      return
+    }
+    const opened = held.file
+    held.closed = true
+    held.file = null
+    await opened.close()
+  },
+
   handleRead: async (held: Handle, size: number): Promise<string> => {
+    if (held.closed || !held.file) {
+      throw new Error('EBADF: bad file descriptor, read')
+    }
     if (size <= 0) {
       return ''
     }
 
-    try {
+    while (true) {
       const buffer = Buffer.alloc(size)
       const got = await held.file.read(buffer, 0, size, held.at)
+      if (got.bytesRead === 0) {
+        return held.decoder.decode()
+      }
       held.at += got.bytesRead
-
-      return buffer.subarray(0, got.bytesRead).toString('utf8')
-    } catch {
-      return ''
+      const chunk = held.decoder.decode(buffer.subarray(0, got.bytesRead), {
+        stream: true,
+      })
+      if (chunk !== '') {
+        return chunk
+      }
     }
   },
 
-  handleWrite: async (held: Handle, data: string): Promise<number> => {
-    try {
-      const put = await held.file.write(data, held.at, 'utf8')
-      held.at += put.bytesWritten
-
-      return put.bytesWritten
-    } catch {
-      return 0
+  handleReadBytes: async (held: Handle, size: number): Promise<Uint8Array> => {
+    if (held.closed || !held.file) {
+      throw new Error('EBADF: bad file descriptor, read')
     }
+    if (size <= 0) {
+      return new Uint8Array(0)
+    }
+
+    const buffer = Buffer.alloc(size)
+    const got = await held.file.read(buffer, 0, size, held.at)
+    held.at += got.bytesRead
+
+    return new Uint8Array(buffer.buffer, buffer.byteOffset, got.bytesRead)
+  },
+
+  handleWrite: async (held: Handle, data: string): Promise<number> => {
+    if (held.closed || !held.file) {
+      throw new Error('EBADF: bad file descriptor, write')
+    }
+    if (held.append) {
+      const put = await held.file.write(data, null, 'utf8')
+      held.at = (await held.file.stat()).size
+      return put.bytesWritten
+    }
+    const put = await held.file.write(data, held.at, 'utf8')
+    held.at += put.bytesWritten
+
+    return put.bytesWritten
   },
 
   // `frame` is 'start' (absolute), 'relative' (from the cursor) or 'end' (back from the end)
@@ -298,34 +353,34 @@ const aio = {
     offset: number,
     frame: string,
   ): Promise<void> => {
-    try {
-      if (frame === 'relative') {
-        held.at += offset
-      } else if (frame === 'end') {
-        held.at = (await held.file.stat()).size - offset
-      } else {
-        held.at = Math.max(0, offset)
-      }
-    } catch {
-      return
+    if (held.closed || !held.file) {
+      throw new Error('EBADF: bad file descriptor, seek')
     }
+    if (frame === 'relative') {
+      held.at = Math.max(0, held.at + offset)
+    } else if (frame === 'end') {
+      held.at = Math.max(0, (await held.file.stat()).size - offset)
+    } else {
+      held.at = Math.max(0, offset)
+    }
+    held.decoder = new TextDecoder('utf-8', { ignoreBOM: true })
   },
 
   handleFlush: async (held: Handle): Promise<void> => {
-    try {
-      await held.file.datasync()
-    } catch {
-      return
+    if (held.closed || !held.file) {
+      throw new Error('EBADF: bad file descriptor, flush')
     }
+    await held.file.datasync()
   },
 
   handleClear: async (held: Handle, size: number): Promise<void> => {
-    try {
-      await held.file.truncate(Math.max(0, size))
-      held.at = Math.min(held.at, Math.max(0, size))
-    } catch {
-      return
+    if (held.closed || !held.file) {
+      throw new Error('EBADF: bad file descriptor, clear')
     }
+    const kept = Math.max(0, size)
+    await held.file.truncate(kept)
+    held.at = Math.min(held.at, kept)
+    held.decoder = new TextDecoder('utf-8', { ignoreBOM: true })
   },
 
   // ---- streams ----
@@ -380,6 +435,30 @@ const aio = {
       }
     } catch {
       return ''
+    }
+  },
+
+  readerReadBytes: async (stream: Reader): Promise<Uint8Array> => {
+    try {
+      if (stream.left !== undefined && stream.left <= 0) {
+        return new Uint8Array(0)
+      }
+      const want =
+        stream.left === undefined
+          ? 65536
+          : Math.min(stream.left, 65536)
+      const buffer = Buffer.alloc(want)
+      const got = await stream.file.read(buffer, 0, want, stream.at)
+      if (got.bytesRead === 0) {
+        return new Uint8Array(0)
+      }
+      stream.at += got.bytesRead
+      if (stream.left !== undefined) {
+        stream.left -= got.bytesRead
+      }
+      return new Uint8Array(buffer.buffer, buffer.byteOffset, got.bytesRead)
+    } catch {
+      return new Uint8Array(0)
     }
   },
 

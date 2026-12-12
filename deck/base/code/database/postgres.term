@@ -1,13 +1,17 @@
 # Typed, strictly parameterized PostgreSQL client over battle-tested platform
 # libraries.
 #
-# - Node: standard `pg` (`Pool`, loaded dynamically via `import("pg")` with a clear
-# install hint if absent).
-#   - Rust: `tokio_postgres` client and pool primitives.
+# Target availability:
+# - Node: standard `pg` (`Pool`, loaded dynamically via `import("pg")` with a
+#   clear install hint if absent).
+# - Rust: `tokio_postgres` client with explicit column decoding (never collapsing
+#   unsupported types into NULL) and typed Term failure propagation (no panics).
+# - Browser, Cloudflare Workers, Swift, Kotlin: not yet implemented; calls fail
+#   loudly with an explicit unsupported-target refusal.
 #
 # Every query uses positional `$1`, `$2`, ... placeholders with typed `sql-param`
 # values.
-mark stable
+mark unstable
 
 load @term/base/list
   find list
@@ -18,6 +22,7 @@ load @term/base/maybe
 
 load @term/base/exception
   find defect
+  find failure
 
 load ./sqlite
   find sql-param
@@ -25,6 +30,7 @@ load ./sqlite
   find sql-change
   find encode-postgres-params
   find decode-host-sql-rows
+  find sql-error-text
 
 # Connection pool settings for PostgreSQL.
 form postgres-config
@@ -54,6 +60,38 @@ task make-postgres-config
       bind idle-timeout-ms, idle-timeout-ms
 
 # ---- platform bindings ----
+bind pg-take-error-host, take dock, like dynamic
+  like text
+  case node
+    role typescript
+      ""
+  case browser
+    role typescript
+      ""
+  case cloudflare
+    role typescript
+      ""
+  case rust
+    role rust
+      {
+        match ({dock}).downcast_ref::<(String, i64, i64, std::cell::RefCell<Option<(tokio::runtime::Runtime, tokio_postgres::Client)>>, std::cell::RefCell<String>)>() {
+          Some(state) => std::mem::take(&mut *state.4.borrow_mut()),
+          None => "invalid postgres handle".to_string(),
+        }
+      }
+  case swift
+    role swift
+      ({ () -> String in
+        _ = {dock}
+        return ""
+      })()
+  case kotlin
+    role kotlin
+      kotlin.run {
+        {dock}
+        ""
+      }
+
 bind pg-make-pool-host, take url, like text
   take limit, like number
   take idle, like number
@@ -61,7 +99,12 @@ bind pg-make-pool-host, take url, like text
   case node
     role typescript
       ({
-        connectionString: $url, max: $limit, idleTimeoutMillis: $idle, pool: null, client: null, async ensure() {
+        connectionString: {url},
+        max: {limit},
+        idleTimeoutMillis: {idle},
+        pool: null,
+        client: null,
+        async ensure() {
           if (this.client) return this.client;
           if (!this.pool) {
             let pgMod;
@@ -74,10 +117,14 @@ bind pg-make-pool-host, take url, like text
             if (typeof PoolCtor !== "function") {
               throw new Error("The 'pg' package did not expose Pool");
             }
-            this.pool = new PoolCtor({ connectionString: this.connectionString, max: this.max, idleTimeoutMillis: this.idleTimeoutMillis });
+            this.pool = new PoolCtor({
+              connectionString: this.connectionString,
+              max: this.max,
+              idleTimeoutMillis: this.idleTimeoutMillis,
+            });
           }
           return this.pool;
-        }
+        },
       })
   case browser
     role typescript
@@ -91,19 +138,25 @@ bind pg-make-pool-host, take url, like text
       })()
   case rust
     role rust
-      std::rc::Rc::new((($url).clone(), $limit, $idle, std::cell::RefCell::new(None::<(tokio::runtime::Runtime, tokio_postgres::Client)>))) as std::rc::Rc<dyn std::any::Any>
+      std::rc::Rc::new((
+        ({url}).clone(),
+        {limit},
+        {idle},
+        std::cell::RefCell::new(None::<(tokio::runtime::Runtime, tokio_postgres::Client)>),
+        std::cell::RefCell::new(String::new()),
+      )) as std::rc::Rc<dyn std::any::Any>
   case swift
     role swift
       ({ () -> Any in
-        _ = ($url, $limit, $idle);
+        _ = ({url}, {limit}, {idle})
         fatalError("PostgreSQL native driver is not yet implemented on Swift")
       })()
   case kotlin
     role kotlin
       kotlin.run {
-        $url;
-        $limit;
-        $idle;
+        {url}
+        {limit}
+        {idle}
         throw UnsupportedOperationException("PostgreSQL native driver is not yet implemented on Kotlin")
       }
 
@@ -114,8 +167,8 @@ bind pg-query-all-host, take dock, like dynamic
   case node
     role typescript
       (await (async () => {
-        const runner = await $dock.ensure();
-        const res = await runner.query($sql, $params);
+        const runner = await ({dock}).ensure();
+        const res = await runner.query({sql}, {params});
         return Array.isArray(res?.rows) ? res.rows : [];
       })())
   case browser
@@ -131,78 +184,212 @@ bind pg-query-all-host, take dock, like dynamic
   case rust
     role rust
       {
-        let state = ($dock).downcast_ref::<(String, i64, i64, std::cell::RefCell<Option<(tokio::runtime::Runtime, tokio_postgres::Client)>>)>().expect("invalid postgres handle");
-        let mut slot = state.3.borrow_mut();
-        if slot.is_none() {
-          let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime build failed");
-          let (client, connection) = rt.block_on(tokio_postgres::connect(state.0.as_str(), tokio_postgres::NoTls)).expect("postgres connect failed");
-          rt.spawn(async move {
-            let _ = connection.await;
-          });
-          *slot = Some((rt, client));
-        }
-        let (rt, client) = slot.as_ref().expect("postgres client missing");
-        let boxed_params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync>> = ($params).borrow().iter().map(|item| -> Box<dyn tokio_postgres::types::ToSql + Sync> {
-          if let Some(s) = item.downcast_ref::<String>() { Box::new(s.clone()) } else if let Some(n) = item.downcast_ref::<i64>() { Box::new(*n) } else if let Some(f) = item.downcast_ref::<f64>() { Box::new(*f) } else if let Some(b) = item.downcast_ref::<bool>() { Box::new(*b) } else if let Some(raw) = item.downcast_ref::<Vec<u8>>() { Box::new(raw.clone()) } else { Box::new(Option::<String>::None) }
-        }).collect();
-        let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = boxed_params.iter().map(|p| p.as_ref()).collect();
-        let rows = rt.block_on(client.query(($sql).as_str(), &param_refs)).expect("postgres query failed");
-        let mut out: Vec<std::rc::Rc<dyn std::any::Any>> = Vec::with_capacity(rows.len());
-        for row in rows {
-          let mut entries: Vec<(String, std::rc::Rc<dyn std::any::Any>)> = Vec::with_capacity(row.columns().len());
-          for (idx, col) in row.columns().iter().enumerate() {
-            let val: std::rc::Rc<dyn std::any::Any> = match *col.type_() {
-              tokio_postgres::types::Type::BOOL => match row.try_get::<_, Option<bool>>(idx) {
-                Ok(Some(v)) => std::rc::Rc::new(v),
-                _ => std::rc::Rc::new(()),
-              },
-              tokio_postgres::types::Type::INT2 => match row.try_get::<_, Option<i16>>(idx) {
-                Ok(Some(v)) => std::rc::Rc::new(v as i64),
-                _ => std::rc::Rc::new(()),
-              },
-              tokio_postgres::types::Type::INT4 => match row.try_get::<_, Option<i32>>(idx) {
-                Ok(Some(v)) => std::rc::Rc::new(v as i64),
-                _ => std::rc::Rc::new(()),
-              },
-              tokio_postgres::types::Type::INT8 => match row.try_get::<_, Option<i64>>(idx) {
-                Ok(Some(v)) => std::rc::Rc::new(v),
-                _ => std::rc::Rc::new(()),
-              },
-              tokio_postgres::types::Type::FLOAT4 => match row.try_get::<_, Option<f32>>(idx) {
-                Ok(Some(v)) => std::rc::Rc::new(v as f64),
-                _ => std::rc::Rc::new(()),
-              },
-              tokio_postgres::types::Type::FLOAT8 => match row.try_get::<_, Option<f64>>(idx) {
-                Ok(Some(v)) => std::rc::Rc::new(v),
-                _ => std::rc::Rc::new(()),
-              },
-              tokio_postgres::types::Type::BYTEA => match row.try_get::<_, Option<Vec<u8>>>(idx) {
-                Ok(Some(v)) => std::rc::Rc::new(v),
-                _ => std::rc::Rc::new(()),
-              },
-              _ => match row.try_get::<_, Option<String>>(idx) {
-                Ok(Some(v)) => std::rc::Rc::new(v),
-                _ => std::rc::Rc::new(()),
-              },
-            };
-            entries.push((col.name().to_string(), val));
+        struct PgUuidText(String);
+        impl<'a> tokio_postgres::types::FromSql<'a> for PgUuidText {
+          fn from_sql(
+            _ty: &tokio_postgres::types::Type,
+            raw: &'a [u8],
+          ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+            if raw.len() != 16 {
+              return Err(format!("invalid uuid wire length: {}", raw.len()).into());
+            }
+            let hex: String = raw.iter().map(|b| format!("{:02x}", b)).collect();
+            Ok(PgUuidText(format!(
+              "{}-{}-{}-{}-{}",
+              &hex[0..8],
+              &hex[8..12],
+              &hex[12..16],
+              &hex[16..20],
+              &hex[20..32]
+            )))
           }
-          out.push(std::rc::Rc::new(entries) as std::rc::Rc<dyn std::any::Any>);
+          fn accepts(ty: &tokio_postgres::types::Type) -> bool {
+            *ty == tokio_postgres::types::Type::UUID
+          }
+        }
+
+        struct PgJsonText(String);
+        impl<'a> tokio_postgres::types::FromSql<'a> for PgJsonText {
+          fn from_sql(
+            ty: &tokio_postgres::types::Type,
+            raw: &'a [u8],
+          ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+            let slice = if *ty == tokio_postgres::types::Type::JSONB {
+              if raw.first() != Some(&1) {
+                return Err("unsupported jsonb binary version".into());
+              }
+              &raw[1..]
+            } else {
+              raw
+            };
+            let text = std::str::from_utf8(slice)?;
+            Ok(PgJsonText(text.to_string()))
+          }
+          fn accepts(ty: &tokio_postgres::types::Type) -> bool {
+            *ty == tokio_postgres::types::Type::JSON || *ty == tokio_postgres::types::Type::JSONB
+          }
+        }
+
+        let mut out: Vec<std::rc::Rc<dyn std::any::Any>> = Vec::new();
+        if let Some(state) = ({dock}).downcast_ref::<(String, i64, i64, std::cell::RefCell<Option<(tokio::runtime::Runtime, tokio_postgres::Client)>>, std::cell::RefCell<String>)>() {
+          state.4.borrow_mut().clear();
+          let mut slot = state.3.borrow_mut();
+          let mut connected = slot.is_some();
+          if !connected {
+            match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+              Ok(rt) => match rt.block_on(tokio_postgres::connect(state.0.as_str(), tokio_postgres::NoTls)) {
+                Ok((client, connection)) => {
+                  rt.spawn(async move {
+                    let _ = connection.await;
+                  });
+                  *slot = Some((rt, client));
+                  connected = true;
+                }
+                Err(err) => {
+                  *state.4.borrow_mut() = format!("postgres connect failed: {}", err);
+                }
+              },
+              Err(err) => {
+                *state.4.borrow_mut() = format!("tokio runtime build failed: {}", err);
+              }
+            }
+          }
+          if connected {
+            if let Some((rt, client)) = slot.as_ref() {
+              let boxed_params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync>> = ({params})
+                .borrow()
+                .iter()
+                .map(|item| -> Box<dyn tokio_postgres::types::ToSql + Sync> {
+                  if let Some(s) = item.downcast_ref::<String>() {
+                    Box::new(s.clone())
+                  } else if let Some(n) = item.downcast_ref::<i64>() {
+                    Box::new(*n)
+                  } else if let Some(f) = item.downcast_ref::<f64>() {
+                    Box::new(*f)
+                  } else if let Some(b) = item.downcast_ref::<bool>() {
+                    Box::new(*b)
+                  } else if let Some(raw) = item.downcast_ref::<Vec<u8>>() {
+                    Box::new(raw.clone())
+                  } else {
+                    Box::new(Option::<String>::None)
+                  }
+                })
+                .collect();
+              let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = boxed_params.iter().map(|p| p.as_ref()).collect();
+              match rt.block_on(client.query(({sql}).as_str(), &param_refs)) {
+                Ok(rows) => {
+                  out.reserve(rows.len());
+                  let mut decode_error: Option<String> = None;
+                  'row_loop: for row in rows {
+                    let mut entries: Vec<(String, std::rc::Rc<dyn std::any::Any>)> = Vec::with_capacity(row.columns().len());
+                    for (idx, col) in row.columns().iter().enumerate() {
+                      let decoded: Result<std::rc::Rc<dyn std::any::Any>, String> = match *col.type_() {
+                        tokio_postgres::types::Type::BOOL => match row.try_get::<_, Option<bool>>(idx) {
+                          Ok(Some(v)) => Ok(std::rc::Rc::new(v)),
+                          Ok(None) => Ok(std::rc::Rc::new(())),
+                          Err(err) => Err(err.to_string()),
+                        },
+                        tokio_postgres::types::Type::INT2 => match row.try_get::<_, Option<i16>>(idx) {
+                          Ok(Some(v)) => Ok(std::rc::Rc::new(v as i64)),
+                          Ok(None) => Ok(std::rc::Rc::new(())),
+                          Err(err) => Err(err.to_string()),
+                        },
+                        tokio_postgres::types::Type::INT4 => match row.try_get::<_, Option<i32>>(idx) {
+                          Ok(Some(v)) => Ok(std::rc::Rc::new(v as i64)),
+                          Ok(None) => Ok(std::rc::Rc::new(())),
+                          Err(err) => Err(err.to_string()),
+                        },
+                        tokio_postgres::types::Type::INT8 => match row.try_get::<_, Option<i64>>(idx) {
+                          Ok(Some(v)) => Ok(std::rc::Rc::new(v)),
+                          Ok(None) => Ok(std::rc::Rc::new(())),
+                          Err(err) => Err(err.to_string()),
+                        },
+                        tokio_postgres::types::Type::OID => match row.try_get::<_, Option<u32>>(idx) {
+                          Ok(Some(v)) => Ok(std::rc::Rc::new(v as i64)),
+                          Ok(None) => Ok(std::rc::Rc::new(())),
+                          Err(err) => Err(err.to_string()),
+                        },
+                        tokio_postgres::types::Type::FLOAT4 => match row.try_get::<_, Option<f32>>(idx) {
+                          Ok(Some(v)) => Ok(std::rc::Rc::new(v as f64)),
+                          Ok(None) => Ok(std::rc::Rc::new(())),
+                          Err(err) => Err(err.to_string()),
+                        },
+                        tokio_postgres::types::Type::FLOAT8 => match row.try_get::<_, Option<f64>>(idx) {
+                          Ok(Some(v)) => Ok(std::rc::Rc::new(v)),
+                          Ok(None) => Ok(std::rc::Rc::new(())),
+                          Err(err) => Err(err.to_string()),
+                        },
+                        tokio_postgres::types::Type::BYTEA => match row.try_get::<_, Option<Vec<u8>>>(idx) {
+                          Ok(Some(v)) => Ok(std::rc::Rc::new(v)),
+                          Ok(None) => Ok(std::rc::Rc::new(())),
+                          Err(err) => Err(err.to_string()),
+                        },
+                        tokio_postgres::types::Type::UUID => match row.try_get::<_, Option<PgUuidText>>(idx) {
+                          Ok(Some(v)) => Ok(std::rc::Rc::new(v.0)),
+                          Ok(None) => Ok(std::rc::Rc::new(())),
+                          Err(err) => Err(err.to_string()),
+                        },
+                        tokio_postgres::types::Type::JSON | tokio_postgres::types::Type::JSONB => match row.try_get::<_, Option<PgJsonText>>(idx) {
+                          Ok(Some(v)) => Ok(std::rc::Rc::new(v.0)),
+                          Ok(None) => Ok(std::rc::Rc::new(())),
+                          Err(err) => Err(err.to_string()),
+                        },
+                        tokio_postgres::types::Type::TEXT
+                        | tokio_postgres::types::Type::VARCHAR
+                        | tokio_postgres::types::Type::BPCHAR
+                        | tokio_postgres::types::Type::NAME
+                        | tokio_postgres::types::Type::UNKNOWN => match row.try_get::<_, Option<String>>(idx) {
+                          Ok(Some(v)) => Ok(std::rc::Rc::new(v)),
+                          Ok(None) => Ok(std::rc::Rc::new(())),
+                          Err(err) => Err(err.to_string()),
+                        },
+                        _ => match row.try_get::<_, Option<String>>(idx) {
+                          Ok(Some(v)) => Ok(std::rc::Rc::new(v)),
+                          Ok(None) => Ok(std::rc::Rc::new(())),
+                          Err(err) => Err(err.to_string()),
+                        },
+                      };
+                      match decoded {
+                        Ok(val) => entries.push((col.name().to_string(), val)),
+                        Err(err) => {
+                          decode_error = Some(format!(
+                            "postgres column '{}' ({}) decode failed: {}",
+                            col.name(),
+                            col.type_().name(),
+                            err
+                          ));
+                          break 'row_loop;
+                        }
+                      }
+                    }
+                    out.push(std::rc::Rc::new(entries) as std::rc::Rc<dyn std::any::Any>);
+                  }
+                  if let Some(err) = decode_error {
+                    out.clear();
+                    *state.4.borrow_mut() = err;
+                  }
+                }
+                Err(err) => {
+                  *state.4.borrow_mut() = format!("postgres query failed: {}", err);
+                }
+              }
+            }
+          }
         }
         std::rc::Rc::new(std::cell::RefCell::new(out))
       }
   case swift
     role swift
       ({ () -> SeedList<Any> in
-        _ = ($dock, $sql, $params);
+        _ = ({dock}, {sql}, {params})
         fatalError("PostgreSQL native driver is not yet implemented on Swift")
       })()
   case kotlin
     role kotlin
       kotlin.run {
-        $dock;
-        $sql;
-        $params;
+        {dock}
+        {sql}
+        {params}
         throw UnsupportedOperationException("PostgreSQL native driver is not yet implemented on Kotlin")
       }
 
@@ -213,8 +400,8 @@ bind pg-execute-host, take dock, like dynamic
   case node
     role typescript
       (await (async () => {
-        const runner = await $dock.ensure();
-        const res = await runner.query($sql, $params);
+        const runner = await ({dock}).ensure();
+        const res = await runner.query({sql}, {params});
         return Number(res?.rowCount ?? 0);
       })())
   case browser
@@ -230,35 +417,75 @@ bind pg-execute-host, take dock, like dynamic
   case rust
     role rust
       {
-        let state = ($dock).downcast_ref::<(String, i64, i64, std::cell::RefCell<Option<(tokio::runtime::Runtime, tokio_postgres::Client)>>)>().expect("invalid postgres handle");
-        let mut slot = state.3.borrow_mut();
-        if slot.is_none() {
-          let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime build failed");
-          let (client, connection) = rt.block_on(tokio_postgres::connect(state.0.as_str(), tokio_postgres::NoTls)).expect("postgres connect failed");
-          rt.spawn(async move {
-            let _ = connection.await;
-          });
-          *slot = Some((rt, client));
+        let mut count = 0_i64;
+        if let Some(state) = ({dock}).downcast_ref::<(String, i64, i64, std::cell::RefCell<Option<(tokio::runtime::Runtime, tokio_postgres::Client)>>, std::cell::RefCell<String>)>() {
+          state.4.borrow_mut().clear();
+          let mut slot = state.3.borrow_mut();
+          let mut connected = slot.is_some();
+          if !connected {
+            match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+              Ok(rt) => match rt.block_on(tokio_postgres::connect(state.0.as_str(), tokio_postgres::NoTls)) {
+                Ok((client, connection)) => {
+                  rt.spawn(async move {
+                    let _ = connection.await;
+                  });
+                  *slot = Some((rt, client));
+                  connected = true;
+                }
+                Err(err) => {
+                  *state.4.borrow_mut() = format!("postgres connect failed: {}", err);
+                }
+              },
+              Err(err) => {
+                *state.4.borrow_mut() = format!("tokio runtime build failed: {}", err);
+              }
+            }
+          }
+          if connected {
+            if let Some((rt, client)) = slot.as_ref() {
+              let boxed_params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync>> = ({params})
+                .borrow()
+                .iter()
+                .map(|item| -> Box<dyn tokio_postgres::types::ToSql + Sync> {
+                  if let Some(s) = item.downcast_ref::<String>() {
+                    Box::new(s.clone())
+                  } else if let Some(n) = item.downcast_ref::<i64>() {
+                    Box::new(*n)
+                  } else if let Some(f) = item.downcast_ref::<f64>() {
+                    Box::new(*f)
+                  } else if let Some(b) = item.downcast_ref::<bool>() {
+                    Box::new(*b)
+                  } else if let Some(raw) = item.downcast_ref::<Vec<u8>>() {
+                    Box::new(raw.clone())
+                  } else {
+                    Box::new(Option::<String>::None)
+                  }
+                })
+                .collect();
+              let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = boxed_params.iter().map(|p| p.as_ref()).collect();
+              match rt.block_on(client.execute(({sql}).as_str(), &param_refs)) {
+                Ok(n) => count = n as i64,
+                Err(err) => {
+                  *state.4.borrow_mut() = format!("postgres execute failed: {}", err);
+                }
+              }
+            }
+          }
         }
-        let (rt, client) = slot.as_ref().expect("postgres client missing");
-        let boxed_params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync>> = ($params).borrow().iter().map(|item| -> Box<dyn tokio_postgres::types::ToSql + Sync> {
-          if let Some(s) = item.downcast_ref::<String>() { Box::new(s.clone()) } else if let Some(n) = item.downcast_ref::<i64>() { Box::new(*n) } else if let Some(f) = item.downcast_ref::<f64>() { Box::new(*f) } else if let Some(b) = item.downcast_ref::<bool>() { Box::new(*b) } else if let Some(raw) = item.downcast_ref::<Vec<u8>>() { Box::new(raw.clone()) } else { Box::new(Option::<String>::None) }
-        }).collect();
-        let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = boxed_params.iter().map(|p| p.as_ref()).collect();
-        rt.block_on(client.execute(($sql).as_str(), &param_refs)).expect("postgres execute failed") as i64
+        count
       }
   case swift
     role swift
       ({ () -> Int in
-        _ = ($dock, $sql, $params);
+        _ = ({dock}, {sql}, {params})
         fatalError("PostgreSQL native driver is not yet implemented on Swift")
       })()
   case kotlin
     role kotlin
       kotlin.run {
-        $dock;
-        $sql;
-        $params;
+        {dock}
+        {sql}
+        {params}
         throw UnsupportedOperationException("PostgreSQL native driver is not yet implemented on Kotlin")
       }
 
@@ -267,14 +494,22 @@ bind pg-checkout-client-host, take dock, like dynamic
   case node
     role typescript
       (await (async () => {
-        const pool = await $dock.ensure();
+        const pool = await ({dock}).ensure();
         const client = typeof pool.connect === "function" ? await pool.connect() : pool;
         return {
-          connectionString: $dock.connectionString, max: 1, idleTimeoutMillis: 0, pool: null, client, async ensure() {
+          connectionString: ({dock}).connectionString,
+          max: 1,
+          idleTimeoutMillis: 0,
+          pool: null,
+          client,
+          async ensure() {
             return client;
-          }, release() { if (typeof client.release === "function") {
-            client.release();
-          } }
+          },
+          release() {
+            if (typeof client.release === "function") {
+              client.release();
+            }
+          },
         };
       })())
   case browser
@@ -290,19 +525,33 @@ bind pg-checkout-client-host, take dock, like dynamic
   case rust
     role rust
       {
-        let state = ($dock).downcast_ref::<(String, i64, i64, std::cell::RefCell<Option<(tokio::runtime::Runtime, tokio_postgres::Client)>>)>().expect("invalid postgres handle");
-        std::rc::Rc::new((state.0.clone(), 1_i64, 0_i64, std::cell::RefCell::new(None::<(tokio::runtime::Runtime, tokio_postgres::Client)>))) as std::rc::Rc<dyn std::any::Any>
+        match ({dock}).downcast_ref::<(String, i64, i64, std::cell::RefCell<Option<(tokio::runtime::Runtime, tokio_postgres::Client)>>, std::cell::RefCell<String>)>() {
+          Some(state) => std::rc::Rc::new((
+            state.0.clone(),
+            1_i64,
+            0_i64,
+            std::cell::RefCell::new(None::<(tokio::runtime::Runtime, tokio_postgres::Client)>),
+            std::cell::RefCell::new(String::new()),
+          )) as std::rc::Rc<dyn std::any::Any>,
+          None => std::rc::Rc::new((
+            String::new(),
+            1_i64,
+            0_i64,
+            std::cell::RefCell::new(None::<(tokio::runtime::Runtime, tokio_postgres::Client)>),
+            std::cell::RefCell::new("invalid postgres handle".to_string()),
+          )) as std::rc::Rc<dyn std::any::Any>,
+        }
       }
   case swift
     role swift
       ({ () -> Any in
-        _ = $dock;
+        _ = {dock}
         fatalError("PostgreSQL native driver is not yet implemented on Swift")
       })()
   case kotlin
     role kotlin
       kotlin.run {
-        $dock;
+        {dock}
         throw UnsupportedOperationException("PostgreSQL native driver is not yet implemented on Kotlin")
       }
 
@@ -310,9 +559,11 @@ bind pg-release-client-host, take dock, like dynamic
   like void
   case node
     role typescript
-      (() => { if ($dock && typeof $dock.release === "function") {
-        $dock.release();
-      } })()
+      (() => {
+        if ({dock} && typeof ({dock}).release === "function") {
+          ({dock}).release();
+        }
+      })()
   case browser
     role typescript
       (() => {
@@ -326,20 +577,20 @@ bind pg-release-client-host, take dock, like dynamic
   case rust
     role rust
       {
-        if let Some(state) = ($dock).downcast_ref::<(String, i64, i64, std::cell::RefCell<Option<(tokio::runtime::Runtime, tokio_postgres::Client)>>)>() {
+        if let Some(state) = ({dock}).downcast_ref::<(String, i64, i64, std::cell::RefCell<Option<(tokio::runtime::Runtime, tokio_postgres::Client)>>, std::cell::RefCell<String>)>() {
           *state.3.borrow_mut() = None;
         }
       }
   case swift
     role swift
       ({ () -> Void in
-        _ = $dock;
+        _ = {dock}
         fatalError("PostgreSQL native driver is not yet implemented on Swift")
       })()
   case kotlin
     role kotlin
       kotlin.run {
-        $dock;
+        {dock}
         throw UnsupportedOperationException("PostgreSQL native driver is not yet implemented on Kotlin")
       }
 
@@ -348,9 +599,9 @@ bind pg-close-host, take dock, like dynamic
   case node
     role typescript
       (await (async () => {
-        if ($dock?.pool && typeof $dock.pool.end === "function") {
-          await $dock.pool.end();
-          $dock.pool = null;
+        if (({dock})?.pool && typeof ({dock}).pool.end === "function") {
+          await ({dock}).pool.end();
+          ({dock}).pool = null;
         }
       })())
   case browser
@@ -366,22 +617,35 @@ bind pg-close-host, take dock, like dynamic
   case rust
     role rust
       {
-        if let Some(state) = ($dock).downcast_ref::<(String, i64, i64, std::cell::RefCell<Option<(tokio::runtime::Runtime, tokio_postgres::Client)>>)>() {
+        if let Some(state) = ({dock}).downcast_ref::<(String, i64, i64, std::cell::RefCell<Option<(tokio::runtime::Runtime, tokio_postgres::Client)>>, std::cell::RefCell<String>)>() {
           *state.3.borrow_mut() = None;
         }
       }
   case swift
     role swift
       ({ () -> Void in
-        _ = $dock;
+        _ = {dock}
         fatalError("PostgreSQL native driver is not yet implemented on Swift")
       })()
   case kotlin
     role kotlin
       kotlin.run {
-        $dock;
+        {dock}
         throw UnsupportedOperationException("PostgreSQL native driver is not yet implemented on Kotlin")
       }
+
+# Raise any host driver error recorded on the Postgres handle as a typed `failure`.
+task check-postgres-error
+  mark private
+  take dock, like dynamic
+  like void
+
+  save problem, pg-take-error-host(dock)
+
+  fork test, is-unequal(problem, '')
+    hold
+      halt failure
+        bind thing, problem
 
 # ---- public PostgreSQL API ----
 # Create a PostgreSQL connection pool from `url` and optional `max-connections`
@@ -456,11 +720,13 @@ task pg-query-all
       bind dock, pool.dock
       bind sql, sql
       bind params, bound
+  check-postgres-error(pool.dock)
 
   back decode-host-sql-rows(raw-rows)
 
 # Run a parameterized PostgreSQL query (`$1`, `$2`, ...) and return the first row,
-# or `none`.
+# or `none`. Note: this buffers the query's result set in memory before taking row
+# 0; include `LIMIT 1` in SQL queries over large tables.
 task pg-query-one
   mark async
   take pool, like postgres-pool
@@ -496,6 +762,7 @@ task pg-execute
       bind dock, pool.dock
       bind sql, sql
       bind params, bound
+  check-postgres-error(pool.dock)
 
   back
     make sql-change
@@ -503,8 +770,8 @@ task pg-execute
       bind last-insert-id, 0
 
 # Run async `work(tx)` inside a dedicated PostgreSQL client transaction (`BEGIN` /
-# `COMMIT` / `ROLLBACK`),
-# always releasing the checked-out client on both success and failure.
+# `COMMIT` / `ROLLBACK`), always releasing the checked-out client on both success
+# and failure. If `ROLLBACK` itself fails, both errors are surfaced.
 task pg-transaction
   mark async
   head t
@@ -519,6 +786,7 @@ task pg-transaction
   save empty, like list, like sql-param
     make list
   save tx-dock, pg-checkout-client-host(pool.dock)
+  check-postgres-error(tx-dock)
   save tx
     make postgres-pool
       bind dock, tx-dock
@@ -542,6 +810,9 @@ task pg-transaction
 
   halt take
     take problem
+    save rollback-failed, false
+    save rollback-note, ''
+
     fork
       mark unsafe
       call pg-execute
@@ -552,9 +823,16 @@ task pg-transaction
 
     halt take
       take rollback-error
-      read rollback-error
+      save rollback-failed, true
+      save rollback-note, sql-error-text(rollback-error)
 
     pg-release-client-host(tx-dock)
+
+    fork test, rollback-failed
+      hold
+        save primary-note, sql-error-text(problem)
+        halt failure
+          bind thing, 'transaction failed ({primary-note}); rollback also failed ({rollback-note})'
 
     halt kink
       read problem
