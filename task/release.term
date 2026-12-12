@@ -3659,6 +3659,8 @@ task build-and-release
   take out, like text
   like void
 
+  save driver-mark, trace-mark-ns()
+
   # `--local-only`: a $0 dry run on macOS building only darwin-arm64 and darwin-x64
   # (zero EC2 VMs)
   fork test
@@ -3666,9 +3668,8 @@ task build-and-release
     hold
       raise-error('--local-only is for a dry run: a release builds all 5 platforms')
   # `--platform <name>`: a dry run of one platform's payload only, asking the
-  # registry nothing (task/term/release-user.ts
-  # installs it as a person does). `--out <dir>` puts the build there instead of
-  # tmp/release/<version>
+  # registry nothing (task/term/release-user.ts installs it as a person does).
+  # `--out <dir>` puts the build there instead of tmp/release-runs/<request-id>
   fork test
     hook test, and(or(is-unequal(platform, ''), is-unequal(out, '')), not(dry))
     hold
@@ -3701,25 +3702,44 @@ task build-and-release
           raise-error '--local-only builds only local macOS platforms (darwin-arm64, darwin-x64), not {platform}'
 
   save version, read-version(read term)
-  save out-dir, node-path.join(out-root(read term), version)
+  save request-id, make-request-id()
+  save explicit-out, is-unequal(out, '')
+  save out-dir, node-path.join(read(term), 'tmp', 'release-runs', request-id)
 
   fork test
-    hook test, is-unequal(out, '')
+    hook test, explicit-out
     hold
       save out-dir, resolved-from(directory(), out)
+
+  # a folder `--out` named is never emptied: it must be new or empty
+  fork test
+    hook test, and(explicit-out, node-fs.exists-sync(out-dir))
+    hold
+      fork test
+        hook test, is-above(list-size(node-fs.readdir-sync(out-dir)), 0)
+        hold
+          raise-error('--out {out-dir} is not empty')
 
   save common, node-path.join(out-dir, 'common')
   save crate-dir, node-path.join(common, 'rust-crate')
   save started, now-ms()
+  save trace, open-trace(request-id, node-path.join(out-dir, 'trace.jsonl'))
+  record-trace(trace, 'driver_boot', 'event', trace-elapsed-ms(driver-mark), 'ok', detail-pair('version', version))
+
   # THE REGISTRY FIRST. A release is write-once, so a version already there is
-  # refused before anything is built. A
-  # dry run builds all the same, and says so at the end
+  # refused before anything is built. A dry run builds all the same, and says so
+  # at the end
+  save preflight-mark, trace-mark-ns()
+  record-trace(trace, 'registry_preflight', 'start', 0, 'ok', detail-pair('version', version))
   save taken, free-answer()
 
   fork test
     hook test, and(is-equal(platform, ''), not(local-only))
     hold
       save taken, released-already(version)
+
+  record-trace(trace, 'registry_preflight', 'end', trace-elapsed-ms(preflight-mark), 'ok', detail-pair('form', taken.form))
+
   fork test
     hook test, and(not(dry), is-unequal(taken.form, 'free'))
     hold
@@ -3765,16 +3785,7 @@ task build-and-release
             bind verdict, 'Nothing built, nothing released'
             bind failure, 'environment'
       exit(read code)
-  # a folder `--out` named is never emptied: it must be new or empty
-  fork test
-    hook test, and(is-unequal(out, ''), node-fs.exists-sync(out-dir))
-    hold
-      fork test
-        hook test, is-above(list-size(node-fs.readdir-sync(out-dir)), 0)
-        hold
-          raise-error('--out {out-dir} is not empty')
 
-  node-fs.rm-sync(out-dir, forced-options())
   node-fs.mkdir-sync(common, recursive-options())
 
   save chosen, make list
@@ -3800,6 +3811,7 @@ task build-and-release
   # the run opens BEFORE the port build, so it shows as a running step
   save facts, make list
   facts.push('{package-name()} {version}')
+  facts.push('request:{request-id}')
 
   fork test
     hook test, dry
@@ -3817,6 +3829,8 @@ task build-and-release
       bind facts, facts
       bind started, started
 
+  save port-mark, trace-mark-ns()
+  record-trace(trace, 'port_build', 'start', 0, 'ok', empty-details())
   show-step(step-of('port', 'toolchain modules', -1, -1, '', ''))
 
   save port, port-build-live(read term)
@@ -3836,6 +3850,8 @@ task build-and-release
     hook test, not(clean)
     hold
       save quote, port.lines
+
+  record-trace(trace, 'port_build', 'end', trace-elapsed-ms(port-mark), port-glyph(clean), detail-pair('built', port.built))
 
   report
     make port-item
@@ -3858,11 +3874,14 @@ task build-and-release
             bind next, 'pnpm run make:port'
       exit(read code)
 
-  # Re-bundle host/line.js from the freshly built TS ports so make:native always
-  # runs the current compiler rather than a stale pre-port host/line.js
+  # Re-bundle host/line.js from the freshly built TS ports and verify all 6 CLI
+  # bundles directly via host/artifact-manifest.json (zero cold line-imports.term).
   save bundled-line, now-ms()
+  save cli-bundle-mark, trace-mark-ns()
+  record-trace(trace, 'bundle_cli_host', 'start', 0, 'ok', empty-details())
   show-step(step-of('bundle', 'host/line.js', -1, -1, '', ''))
-  bundle-cli-host(read term)
+  save cli-manifest-digest, bundle-cli-host(read term)
+  record-trace(trace, 'bundle_cli_host', 'end', trace-elapsed-ms(cli-bundle-mark), 'ok', detail-pair('artifact_hash', cli-manifest-digest))
 
   report
     make timed-item
@@ -3872,10 +3891,13 @@ task build-and-release
       bind duration, subtract(now-ms(), bundled-line)
 
   # Emit the native Rust crate ONCE (verifying 0 forwarded routes) before starting
-  # parallel EC2 builds or local builds
+  # parallel EC2 builds or concurrent local macOS builds
   save emitted, now-ms()
+  save emit-mark, trace-mark-ns()
+  record-trace(trace, 'emit_rust_crate', 'start', 0, 'ok', empty-details())
   show-step(step-of('emit', 'native Rust crate', -1, -1, '', ''))
   emit-rust-crate(read(term), crate-dir)
+  record-trace(trace, 'emit_rust_crate', 'end', trace-elapsed-ms(emit-mark), 'ok', empty-details())
 
   report
     make timed-item
@@ -3885,9 +3907,8 @@ task build-and-release
       bind duration, subtract(now-ms(), emitted)
 
   # THE EARLY START: rent EC2 machines for every selected remote platform
-  # (linux-x64, linux-arm64, windows-x64) right
-  # now in parallel so their boots and cargo builds overlap with bundling, source
-  # packaging and local macOS builds
+  # (linux-x64, linux-arm64, windows-x64) right now in parallel so their boots and
+  # cargo builds overlap with bundling, source packaging and concurrent macOS builds
   save remote-jobs, make list
 
   walk chosen
@@ -3895,11 +3916,15 @@ task build-and-release
     fork test
       hook test, not(starts-with(one.name, 'darwin-'))
       hold
+        record-trace(trace, 'remote_start', 'event', 0, 'ok', detail-pair('platform', one.name))
         remote-jobs.push
           remote-start(read(term), one.name, crate-dir, node-path.join(out-dir, one.name), node-path.join(out-dir, 'term-{one.name}.tar.gz'))
 
   save bundled, now-ms()
+  save bundle-common-mark, trace-mark-ns()
+  record-trace(trace, 'bundle_common', 'start', 0, 'ok', empty-details())
   bundle(read(term), common)
+  record-trace(trace, 'bundle_common', 'end', trace-elapsed-ms(bundle-common-mark), 'ok', empty-details())
 
   report
     make timed-item
@@ -3908,24 +3933,24 @@ task build-and-release
       bind subject, bundle-subject()
       bind duration, subtract(now-ms(), bundled)
 
-  # Package the two "From nothing" source artifacts (emitted Rust crate + emitted TS
-  # ports with host/compile.mjs)
+  # Package the two "From nothing" source artifacts deterministically
   save sources, make list
   save rust-source-started, now-ms()
+  save rust-source-mark, trace-mark-ns()
   save rust-source-name, 'term-source-rust-{version}.tar.gz'
   save rust-source-file, node-path.join(out-dir, rust-source-name)
+  save rust-source-stage, node-path.join(common, 'source-rust-stage')
+  save rust-source-root, stage-source-rust(crate-dir, rust-source-stage, version)
   save rust-source-packed
-    pack-source-rust crate-dir
-      node-path.join(common, 'source-rust-stage')
-      version
-      rust-source-file
+    pack-directory-deterministic(rust-source-stage, rust-source-root, rust-source-file)
+  record-trace(trace, 'pack_source_rust', 'end', trace-elapsed-ms(rust-source-mark), 'ok', detail-pair('digest', rust-source-packed.digest))
 
   sources.push
     make source-artifact
       bind name, rust-source-name
       bind file, rust-source-file
-      bind digest, text-of(rust-source-packed.digest)
-      bind bytes, number-of(rust-source-packed.bytes)
+      bind digest, rust-source-packed.digest
+      bind bytes, rust-source-packed.bytes
 
   report
     make pack-item
@@ -3933,28 +3958,32 @@ task build-and-release
       bind verb, 'pack'
       bind subject, rust-source-name
       bind duration, subtract(now-ms(), rust-source-started)
-      bind bytes, number-of(rust-source-packed.bytes)
-      bind fields, one-field('digest', text-of(rust-source-packed.digest))
+      bind bytes, rust-source-packed.bytes
+      bind fields, one-field('digest', rust-source-packed.digest)
 
   save ts-source-started, now-ms()
+  save ts-source-mark, trace-mark-ns()
   save ts-source-name, 'term-source-ts-{version}.tar.gz'
   save ts-source-file, node-path.join(out-dir, ts-source-name)
-  save ts-source-packed
-    pack-source-ts
+  save ts-source-stage, node-path.join(common, 'source-ts-stage')
+  save ts-source-root
+    stage-source-ts
       read term
       common
-      node-path.join(common, 'source-ts-stage')
+      ts-source-stage
       version
       stage-manifest(version)
       is-shipped
-      ts-source-file
+  save ts-source-packed
+    pack-directory-deterministic(ts-source-stage, ts-source-root, ts-source-file)
+  record-trace(trace, 'pack_source_ts', 'end', trace-elapsed-ms(ts-source-mark), 'ok', detail-pair('digest', ts-source-packed.digest))
 
   sources.push
     make source-artifact
       bind name, ts-source-name
       bind file, ts-source-file
-      bind digest, text-of(ts-source-packed.digest)
-      bind bytes, number-of(ts-source-packed.bytes)
+      bind digest, ts-source-packed.digest
+      bind bytes, ts-source-packed.bytes
 
   report
     make pack-item
@@ -3962,21 +3991,15 @@ task build-and-release
       bind verb, 'pack'
       bind subject, ts-source-name
       bind duration, subtract(now-ms(), ts-source-started)
-      bind bytes, number-of(ts-source-packed.bytes)
-      bind fields, one-field('digest', text-of(ts-source-packed.digest))
+      bind bytes, ts-source-packed.bytes
+      bind fields, one-field('digest', ts-source-packed.digest)
 
-  save built, make list
-  save at, 0
+  # Phase 1: Stage common payload files for every chosen platform
+  save stage-common-mark, trace-mark-ns()
+  record-trace(trace, 'stage_common', 'start', 0, 'ok', detail-pair('platforms', list-size(chosen)))
 
   walk chosen
     take site, name one
-    save packed, now-ms()
-
-    # each platform is a running `pack` step with the platforms done so far, which
-    # its own item below replaces
-    show-step
-      step-of('pack', one.name, at, list-size(chosen), 'platforms', 'platform')
-
     save stage, node-path.join(out-dir, one.name)
     save root, node-path.join(stage, 'term')
 
@@ -3999,22 +4022,92 @@ task build-and-release
       node-path.join(root, 'NOTICE')
 
     node-fs.mkdir-sync(node-path.join(root, 'bin'), recursive-options())
-    save common-stdlib-cache, node-path.join(common, 'cache', 'stdlib')
-    save is-local-darwin, starts-with(one.name, 'darwin-')
 
+  record-trace(trace, 'stage_common', 'end', trace-elapsed-ms(stage-common-mark), 'ok', empty-details())
+
+  # Phase 2: Launch all selected local macOS native builds CONCURRENTLY in private
+  # crate views and isolated persistent CARGO_TARGET_DIR partitions (non-blocking async spawn)
+  save darwin-pending, make list
+  save darwin-group-mark, trace-mark-ns()
+  save warm-producer-platform, ''
+
+  walk chosen
+    take site, name one
     fork test
-      hook test, is-local-darwin
+      hook test, starts-with(one.name, 'darwin-')
       hold
-        build-native-binary
-          read term
-          crate-dir
-          one.triple
-          node-path.join(root, 'bin', 'term')
+        fork test
+          hook test, or(is-equal(one.name, 'darwin-arm64'), is-equal(warm-producer-platform, ''))
+          hold
+            save warm-producer-platform, one.name
 
-        warm-stdlib-cache(one.name, root, out-dir, common-stdlib-cache)
-    # copy the platform-independent pre-warmed stdlib cache into EVERY platform
-    # payload (darwin, linux, windows)
-    # before payload-leaks, hash.tree, and pack-payload run
+        save stage, node-path.join(out-dir, one.name)
+        save root, node-path.join(stage, 'term')
+        save out-bin, node-path.join(root, 'bin', 'term')
+        save private-crate, node-path.join(out-dir, 'crate-{one.name}')
+        save target-partition
+          node-path.join(read(term), '.base', '@term', 'code', 'native', 'target-{one.name}')
+        prepare-private-crate-view(crate-dir, private-crate, target-partition)
+
+        save build-arguments, make list
+        build-arguments.push('--crate')
+        build-arguments.push(private-crate)
+        build-arguments.push('--target')
+        build-arguments.push(one.triple)
+        build-arguments.push('--out-bin')
+        build-arguments.push(out-bin)
+
+        record-trace(trace, 'build_darwin', 'start', 0, 'ok', detail-pair('platform', one.name))
+        save build-promise
+          run-native-build-async(read(term), build-arguments, target-partition)
+        darwin-pending.push
+          make-darwin-pending(one.name, one.triple, out-bin, trace-mark-ns(), build-promise)
+
+  fork test
+    hook test, is-above(list-size(darwin-pending), 0)
+    hold
+      show-step(step-of('build', 'macOS native binaries', 0, list-size(darwin-pending), 'targets', 'target'))
+      save darwin-results, await-darwin-builds(darwin-pending, wait true)
+
+      walk darwin-results
+        take site, name done-item
+        save item-ran, done-item.ran
+        save item-bin, text-of(done-item.outBin)
+        save item-platform, text-of(done-item.platform)
+        save item-triple, text-of(done-item.triple)
+        save item-ms, number-of(done-item.durationMs)
+
+        fork test
+          hook test, or(not(answer-ok(item-ran)), not(node-fs.exists-sync(item-bin)))
+          hold
+            record-trace(trace, 'build_darwin', 'end', item-ms, 'failed', detail-pair('platform', item-platform))
+            raise-expected('native-build for {item-triple} failed:\n{trimmed(item-ran.output)}')
+
+        node-fs.chmod-sync(item-bin, 493)
+        record-trace(trace, 'build_darwin', 'end', item-ms, 'ok', detail-pair('platform', item-platform))
+
+  # Phase 3: Single atomic producer for shared portable stdlib cache (`darwin-arm64`
+  # whenever present), eliminating concurrent `existsSync` races
+  save common-stdlib-cache, node-path.join(common, 'cache', 'stdlib')
+  save stdlib-entries, 0
+
+  fork test
+    hook test, is-unequal(warm-producer-platform, '')
+    hold
+      save warm-mark, trace-mark-ns()
+      record-trace(trace, 'warm_stdlib_cache', 'start', 0, 'ok', detail-pair('producer', warm-producer-platform))
+      save producer-root, node-path.join(out-dir, warm-producer-platform, 'term')
+      save stdlib-entries
+        warm-stdlib-cache(warm-producer-platform, producer-root, out-dir, common-stdlib-cache)
+      record-trace(trace, 'warm_stdlib_cache', 'end', trace-elapsed-ms(warm-mark), 'ok', detail-pair('entries', stdlib-entries))
+
+  # Copy the verified atomic stdlib cache into every chosen platform stage and run
+  # the pre-pack payload gate on every stage
+  walk chosen
+    take site, name one
+    save stage, node-path.join(out-dir, one.name)
+    save root, node-path.join(stage, 'term')
+
     fork test
       hook test, node-fs.exists-sync(common-stdlib-cache)
       hold
@@ -4022,9 +4115,9 @@ task build-and-release
           node-path.join(root, 'cache', 'stdlib')
           recursive-options()
 
-    # the payload gate, before anything is packed or sent: a leak refuses the
-    # release here, with nothing published
+    save gate-mark, trace-mark-ns()
     save gate, payload-leaks(read(term), stage, 'oci')
+    record-trace(trace, 'payload_gate', 'end', trace-elapsed-ms(gate-mark), port-glyph(gate.ok), detail-pair('platform', one.name))
 
     fork test
       hook test, not(gate.ok)
@@ -4055,27 +4148,77 @@ task build-and-release
                 'node --experimental-strip-types task/term/self-contained.ts --payload {stage} --name oci'
         exit(read code)
 
-    save file, node-path.join(out-dir, 'term-{one.name}.tar.gz')
-    # the file list, the secrets check and the tar (task/release-pack.tree), here
-    # for darwin-* or by the remote EC2
-    # step once the machine has built the native binary
-    save made
-      make built-payload
-        bind platform, one.name
-        bind file, file
-        bind digest, ''
-        bind bytes, 0
+  # Phase 4: Non-blocking fan-out: signal `go` to ALL remote EC2 workers BEFORE
+  # joining any of them, so remote pull/pack/smoke overlaps across all 3 VMs AND
+  # overlaps with local macOS packing and zero-Node smoke tests
+  walk remote-jobs
+    take site, name job
+    record-trace(trace, 'remote_go', 'event', 0, 'ok', detail-pair('platform', job.platform))
+    remote-signal-go(job)
 
+  # Phase 5: Pack + smoke local macOS payloads while remote jobs finish, then join
+  # all remote EC2 jobs concurrently and reassemble `built[]` in canonical order
+  save built-unordered, make list
+  save at, 0
+
+  walk chosen
+    take site, name one
     fork test
-      hook test, is-local-darwin
+      hook test, starts-with(one.name, 'darwin-')
       hold
+        save packed, now-ms()
+        save pack-mark, trace-mark-ns()
+        show-step
+          step-of('pack', one.name, at, list-size(chosen), 'platforms', 'platform')
+
+        save stage, node-path.join(out-dir, one.name)
+        save file, node-path.join(out-dir, 'term-{one.name}.tar.gz')
         save sealed, pack-payload(stage, file)
-        save made.digest, sealed.digest
-        save made.bytes, sealed.bytes
+        record-trace(trace, 'pack_payload', 'end', trace-elapsed-ms(pack-mark), 'ok', detail-pair('platform', one.name))
+
+        save smoke-mark, trace-mark-ns()
         smoke-local-darwin(one.name, file, out-dir, sealed.digest)
-      miss
-        save job, find-remote-job(remote-jobs, one.name)
-        save heard, remote-finish(job)
+        record-trace(trace, 'smoke_local', 'end', trace-elapsed-ms(smoke-mark), 'ok', detail-pair('platform', one.name))
+
+        save made
+          make built-payload
+            bind platform, one.name
+            bind file, file
+            bind digest, sealed.digest
+            bind bytes, sealed.bytes
+
+        built-unordered.push(made)
+
+        report
+          make pack-item
+            bind glyph, 'done'
+            bind verb, 'pack'
+            bind subject, one.name
+            bind duration, subtract(now-ms(), packed)
+            bind bytes, made.bytes
+            bind fields, one-field('digest', made.digest)
+
+        save at, add(at, 1)
+
+  fork test
+    hook test, is-above(list-size(remote-jobs), 0)
+    hold
+      save joined-remotes, await-remote-jobs(remote-jobs, wait true)
+
+      walk joined-remotes
+        take site, name done-remote
+        save job, done-remote.job
+        save status, done-remote.status
+        save remote-ms, number-of(done-remote.durationMs)
+
+        fork test
+          hook test, or(not(is-status-zero(status)), not(is-truthy(job.heard.built)))
+          hold
+            record-trace(trace, 'remote_join', 'end', remote-ms, 'failed', detail-pair('platform', job.platform))
+            raise-expected
+              failed-or(job.heard.failed, 'the {job.platform} step exited {status-shown(status)}')
+
+        save heard, job.heard.built
         save made
           make built-payload
             bind platform, text-of(heard.platform)
@@ -4083,23 +4226,47 @@ task build-and-release
             bind digest, text-of(heard.digest)
             bind bytes, number-of(heard.bytes)
 
-    built.push(made)
+        record-trace(trace, 'remote_join', 'end', remote-ms, 'ok', detail-pair('platform', made.platform))
+        built-unordered.push(made)
 
-    # the digest is an identifier of 71 characters: a field, on its own line, not
-    # a fact
-    report
-      make pack-item
-        bind glyph, 'done'
-        bind verb, 'pack'
-        bind subject, one.name
-        bind duration, subtract(now-ms(), packed)
-        bind bytes, made.bytes
-        bind fields, one-field('digest', made.digest)
+        report
+          make pack-item
+            bind glyph, 'done'
+            bind verb, 'pack'
+            bind subject, made.platform
+            bind duration, remote-ms
+            bind bytes, made.bytes
+            bind fields, one-field('digest', made.digest)
 
-    save at, add(at, 1)
+        save at, add(at, 1)
 
-  node-fs.write-file-sync node-path.join(out-dir, 'release.json')
+  # Preserve deterministic canonical platform ordering in `built[]` regardless of
+  # async completion order
+  save built, order-built-canonical(built-unordered, chosen)
+
+  # Atomically write `release.json` and immutable digest-bound `candidate.json`
+  save seal-mark, trace-mark-ns()
+  write-atomic-text node-path.join(out-dir, 'release.json')
     release-json(version, built, sources)
+
+  save candidate-file
+    seal-candidate-json
+      read term
+      out-dir
+      request-id
+      version
+      dry
+      built
+      sources
+      cli-manifest-digest
+      stdlib-entries
+
+  fork test
+    hook test, not(explicit-out)
+    hold
+      install-compat-pointer(read(term), version, out-dir, request-id)
+
+  record-trace(trace, 'seal_candidate', 'end', trace-elapsed-ms(seal-mark), 'ok', detail-pair('candidate', candidate-file))
 
   fork test
     hook test, dry
@@ -4125,12 +4292,19 @@ task build-and-release
       save code
         close-run
           make counted-next-close
-            bind verdict, 'Built, nothing published'
+            bind verdict, 'Built and sealed candidate, nothing published'
             bind counts, one-count(list-size(built), 'platforms', 'platform')
-            bind next, 'ls {shown}'
+            bind next, 'node host/release.mjs promote --candidate {shown}'
       exit(read code)
 
-  publish read(term), version, built, and(is-equal(taken.form, 'free'), taken.first)
+  publish
+    read term
+    out-dir
+    version
+    built
+    and(is-equal(taken.form, 'free'), taken.first)
+    false
+    trace
 
 task port-glyph
   take clean, like boolean
@@ -4177,9 +4351,9 @@ task release-command
 
 # ---------------------------------------------------------------- the console
 # Build the native `term` binary for every platform and release it as `@term/code`.
-# --dry stops before publishing
+# --dry stops before publishing and seals an immutable candidate record
 hook release
-  # build tmp/release/<version>/term-<platform>.tar.gz and stop
+  # build tmp/release-runs/<request-id>/term-<platform>.tar.gz, seal candidate.json and stop
   take dry, like boolean
     bind code false
   # build only local macOS platforms (darwin-arm64, darwin-x64) with zero EC2 VMs,
@@ -4197,11 +4371,31 @@ hook release
     bind code false
   task release-command
 
+# Promote an already-sealed, digest-verified 5-platform candidate to the registry
+# with zero compiler or Cargo invocations
+hook promote
+  # path to a sealed candidate directory or candidate.json
+  take candidate, like text
+    bind ''
+  # skip requiring clean_proof.status == passed (verification/dry testing only)
+  take allow-unproven, like boolean
+    bind code false
+  # verify every digest, check verdict, and clean_proof without publishing
+  take verify-only, like boolean
+    bind code false
+  # run external distro packaging (`task/distro.term`) after publishing
+  take distro, like boolean
+    bind code false
+  task promote-command
+
 # Push the platforms a release built to the registry, saying each step as a JSON
 # line: the release's own child
 hook push
   # the version under tmp/release/
   take release, like text
+    bind ''
+  # explicit sealed candidate directory holding candidate.json / release.json
+  take candidate-dir, like text
     bind ''
   task push-command
 
