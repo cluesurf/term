@@ -1,6 +1,6 @@
 # Term CLI and Manifests Specification
 
-`term` is a single native binary (zero Node.js required) implementing the Term 3.5.0 CLI. Status items stream to standard error while requested outputs, lists, converted payloads, and `--json` results stream cleanly to standard output.
+`term` is a single native binary (zero Node.js required) implementing the Term 3.6.0 CLI. Status items stream to standard error while requested outputs, lists, converted payloads, and `--json` results stream cleanly to standard output.
 
 ## Manifests and project configuration
 
@@ -15,7 +15,7 @@ deck @alice/tools
   mind 'Alice Example', base 'alice@example.com'
   make 'text'
   boot ./code/boot
-  need @term/code, mark '3.5.x'
+  need @term/code, mark '3.6.x'
 
   base bob, 'ghcr.io/bobs-place/term'
   link @alice/format, mark '0.2.x'
@@ -63,7 +63,7 @@ role code
 lock '1'
 
 need @term/code
-  code '3.5.0'
+  code '3.6.0'
   hash 'sha256:15b82c51ab61513e6c19e370ff4a57dda24309b2f270443fa7ded431821b8318'
 
 deck @alice/tools
@@ -81,7 +81,7 @@ Used at the Term toolchain root to pin the verified stage0 compiler OCI artifact
 
 ```term
 boot
-  code '3.5.0'
+  code '3.6.0'
   site 'oci://ghcr.io/cluesurf/term/code@sha256:...'
 ```
 
@@ -114,7 +114,7 @@ Accepted by every `term` command (minimal quiet output by default, or pass `-v` 
 | `--service` | | text | Filter combined multi-service output to one service |
 | `--limit` | `-a` / `--all` *(unlimited)* | number or `all` | Cap shown diagnostics/list entries (`--all` shows all) |
 
-## Term 3.5.0 canonical commands
+## Term 3.6.0 canonical commands
 
 ### Project lifecycle
 
@@ -154,7 +154,7 @@ Accepted by every `term` command (minimal quiet output by default, or pass `-v` 
 
 | Command | Hidden Aliases | Key Flags & Purpose |
 | --- | --- | --- |
-| `term install [target]` | `i`, `add` | With no args, install `lock.term` deps into `link/` (`--clean`, `--offline`). With `@scope/pkg [ver]`, add to `deck.term` and install (`-g` installs CLI globally). With `<semver>` (e.g. `3.5.0`), install that Term toolchain release without switching active launcher |
+| `term install [target]` | `i`, `add` | With no args, install `lock.term` deps into `link/` (`--clean`, `--offline`). With `@scope/pkg [ver]`, add to `deck.term` and install (`-g` installs CLI globally). With `<semver>` (e.g. `3.6.0`), install that Term toolchain release without switching active launcher |
 | `term remove <target>` | `rm`, `uninstall` | Remove a dependency (`@scope/pkg`, `--dry-run`, `-g`) or an unused installed Term toolchain release (`<semver>`) |
 | `term upgrade [target]` | `up`, `update` | Upgrade Term to the newest verified release (or upgrade a `@scope/pkg` dependency, passing `--check` for a dry-run check) |
 | `term link [path]` | | Symlink local deck for development |
