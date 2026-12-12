@@ -130,7 +130,7 @@ object json {
     // the loose empty value goes into an object or array as JSON's null, so a read of it back answers is-null
     private fun held(value: Any): Any = if (value === Unit) JsonNull else value
     fun fromText(value: String): Any = value
-    fun fromNumber(value: Double): Any = value
+    fun fromNumber(value: Number): Any = value.toDouble()
     fun fromBoolean(value: Boolean): Any = value
     fun makeNull(): Any = JsonNull
     // the shape questions: what a parsed value is, so a reader can walk it without guessing

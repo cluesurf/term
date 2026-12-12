@@ -234,6 +234,7 @@ enum json {
     }
     static func fromText(_ value: String) -> Any { return value }
     static func fromNumber(_ value: Double) -> Any { return value }
+    static func fromNumber(_ value: Int) -> Any { return Double(value) }
     static func fromBoolean(_ value: Bool) -> Any { return value }
     static func makeNull() -> Any { return NSNull() }
     // the shape questions: what a parsed value is, so a reader can walk it without guessing
