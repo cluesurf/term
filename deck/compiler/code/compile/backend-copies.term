@@ -21,8 +21,8 @@ load @term/base/maybe
   find maybe
 
 load @term/base/text
-  find char-code-at
-  find char-count
+  find rune-code-at
+  find rune-count
 
 load ./node
   find type
@@ -151,7 +151,7 @@ task is-digits
 
   mark private
 
-  save size, char-count(name)
+  save size, rune-count(name)
 
   fork test, is-equal(size, 0)
     hold
@@ -161,7 +161,7 @@ task is-digits
   walk test
     hook test, is-below(at, size)
     hook hold
-      save code, char-code-at(name, at)
+      save code, rune-code-at(name, at)
       fork test, not(and(is-maximum(48, code), is-maximum(code, 57)))
         hold
           back false
@@ -1765,10 +1765,26 @@ form cursor-state
     like hash
       like text
       like number
+  link outer-binds
+    like hash
+      like text
+      like boolean
   link written
     like hash
       like text
       like boolean
+  link field-written
+    like hash
+      like text
+      like boolean
+  link escaped
+    like hash
+      like text
+      like boolean
+  link field-owners
+    like hash
+      like text
+      like text
   link looped, like list, like text
   link looped-seen
     like hash
@@ -1793,6 +1809,36 @@ task cursor-bind
       save count, st.binds.get(name)
   save st.binds.{name}, add(count, 1)
 
+task root-variable-name
+  take node, like expression
+
+  like maybe, like text
+
+  mark private
+
+  sift node
+    case variable
+      back make some, name
+    case member
+      back root-variable-name(target)
+    miss back make none
+
+task is-text-alias
+  take node, like expression
+  take candidates
+    like hash
+      like text
+      like boolean
+
+  like boolean
+
+  mark private
+
+  sift node
+    case variable
+      back candidates.has(name)
+    miss back false
+
 # the reads a cursor serves: `charAt`, `at`, `charCodeAt`, `substring`, `slice`
 task cursor-op
   take op, like text
@@ -1805,6 +1851,30 @@ task cursor-op
     or
       or(or(is-equal(op, 'charAt'), is-equal(op, 'at')), or(is-equal(op, 'charCodeAt'), is-equal(op, 'substring')))
       is-equal(op, 'slice')
+
+task record-cursor-read
+  take st, like cursor-state
+  take call-node, like expression
+  take cursor-key, like text
+  take loop, like boolean
+  take closure, like boolean
+
+  mark private
+
+  save found-read
+    make cursor-read
+      bind call, call-node
+      bind name, cursor-key
+  push(st.reads, found-read)
+  fork test, closure
+    hold
+      save st.closed.{cursor-key}, true
+    miss
+      fork test
+        and(loop, not(st.looped-seen.has(cursor-key)))
+        hold
+          save st.looped-seen.{cursor-key}, true
+          push(st.looped, cursor-key)
 
 task cursor-visit
   take handle, like node-handle
@@ -1831,7 +1901,16 @@ task cursor-visit
       sift node
         case let
           link name, name let-name
+          link init, name let-init
+          link type, name let-type
           cursor-bind(st, let-name)
+          fork test, and(not(loop), not(closure))
+            hold
+              save st.outer-binds.{let-name}, true
+              fork test
+                or(is-text(let-type-of(let-type, let-init)), is-text-alias(let-init, candidates))
+                hold
+                  save candidates.{let-name}, true
         case for-each
           link item, name each-item
           cursor-bind(st, each-item)
@@ -1846,12 +1925,22 @@ task cursor-visit
             walk arm.binds
               take one
               cursor-bind(st, one)
+              fork test, and(not(loop), not(closure))
+                hold
+                  save st.outer-binds.{one}, true
         case assign
           link target, name assign-target
           sift assign-target
             case variable
               link name, name target-name
               save st.written.{target-name}, true
+            case member
+              sift root-variable-name(assign-target)
+                case some
+                  link owner-name
+                  save st.field-written.{owner-name}, true
+                case none
+                  save nothing, 0
             miss save nothing, 0
         miss save nothing, 0
     case expression-handle
@@ -1863,37 +1952,77 @@ task cursor-visit
             take param
             cursor-bind(st, param.name)
           save in-closure, true
+        case variable
+          link name, name variable-name
+          fork test, closure
+            hold
+              save st.closed.{variable-name}, true
         case call
           link callee, name call-callee
+          link args, name call-arguments
+          walk call-arguments
+            take argument
+            sift argument
+              case variable
+                link name, name argument-name
+                save st.escaped.{argument-name}, true
+              miss save nothing, 0
+          save handled-cursor-call, false
           sift string-call(call-callee)
             case some
               link string-op
               save receiver, string-op.target
               fork test, cursor-op(string-op.op)
                 hold
-                  sift receiver
-                    case variable
-                      link name, name target-name
-                      fork test
-                        and(candidates.has(target-name), not(is-ascii(receiver)))
-                        hold
-                          save found-read
-                            make cursor-read
-                              bind call, node
-                              bind name, target-name
-                          push(st.reads, found-read)
-                          fork test, closure
+                  save handled-cursor-call, true
+                  fork test, not(is-ascii(receiver))
+                    hold
+                      sift receiver
+                        case variable
+                          link name, name target-name
+                          save eligible-variable
+                            or
+                              candidates.has(target-name)
+                              and(st.outer-binds.has(target-name), is-text(expression-type(receiver)))
+                          fork test, eligible-variable
                             hold
-                              save st.closed.{target-name}, true
-                            miss
-                              fork test
-                                and(loop, not(st.looped-seen.has(target-name)))
-                                hold
-                                  save st.looped-seen.{target-name}, true
-                                  push(st.looped, target-name)
-                    miss save nothing, 0
+                              record-cursor-read(st, node, target-name, loop, closure)
+                        case member
+                          link target, name member-target
+                          link name, name member-field
+                          link index, name member-index
+                          sift member-index
+                            case none
+                              sift member-target
+                                case variable
+                                  link name, name record-name
+                                  fork test
+                                    and(st.outer-binds.has(record-name), is-text(expression-type(receiver)))
+                                    hold
+                                      save field-key, 'field-{record-name}-{member-field}'
+                                      save st.field-owners.{field-key}, record-name
+                                      record-cursor-read(st, node, field-key, loop, closure)
+                                miss save nothing, 0
+                            case some
+                              save nothing, 0
+                        miss save nothing, 0
             case none
               save nothing, 0
+          fork test, not(handled-cursor-call)
+            hold
+              sift call-callee
+                case member
+                  link target, name receiver-target
+                  link name, name method-name
+                  fork test
+                    and(is-unequal(method-name, 'length'), is-unequal(method-name, 'is-empty'))
+                    hold
+                      sift receiver-target
+                        case variable
+                          link name, name receiver-name
+                          save st.escaped.{receiver-name}, true
+                        miss save nothing, 0
+                miss save nothing, 0
         miss save nothing, 0
     miss save nothing, 0
   walk node-children(handle, type-and-span())
@@ -1922,29 +2051,22 @@ task text-cursors-of
       link body, name fn-body
       save candidates, text-flags()
       save binds, text-number-table()
+      save outer-binds, text-flags()
       walk fn-params
         take param
         fork test, is-text(param.type)
           hold
             save candidates.{param.name}, true
         save binds.{param.name}, 1
-      walk fn-body
-        take one
-        sift one
-          case let
-            link name, name let-name
-            link init, name let-init
-            link mutable, name let-mutable
-            link span, name let-span
-            link type, name let-type
-            fork test, is-text(let-type-of(let-type, let-init))
-              hold
-                save candidates.{let-name}, true
-          miss save nothing, 0
+        save outer-binds.{param.name}, true
       save st
         make cursor-state
           bind binds, binds
+          bind outer-binds, outer-binds
           bind written, text-flags()
+          bind field-written, text-flags()
+          bind escaped, text-flags()
+          bind field-owners, make hash
           bind looped, make list
           bind looped-seen, text-flags()
           bind closed, text-flags()
@@ -1955,15 +2077,38 @@ task text-cursors-of
       save kept, text-flags()
       walk st.looped
         take name
-        save once, false
-        fork test, st.binds.has(name)
+        fork test, st.field-owners.has(name)
           hold
-            save once, is-equal(st.binds.get(name), 1)
-        fork test
-          and(and(once, not(st.written.has(name))), not(st.closed.has(name)))
-          hold
-            push(names, name)
-            save kept.{name}, true
+            save owner, st.field-owners.get(name)
+            save owner-once, false
+            fork test, st.binds.has(owner)
+              hold
+                save owner-once, is-equal(st.binds.get(owner), 1)
+            save owner-clean
+              and
+                and(owner-once, st.outer-binds.has(owner))
+                and(not(st.written.has(owner)), not(st.field-written.has(owner)))
+            save owner-unshared
+              and
+                and(not(st.escaped.has(owner)), not(st.closed.has(owner)))
+                and(not(st.closed.has(name)), not(kept.has(name)))
+            fork test, and(owner-clean, owner-unshared)
+              hold
+                push(names, name)
+                save kept.{name}, true
+          miss
+            save once, false
+            fork test, st.binds.has(name)
+              hold
+                save once, is-equal(st.binds.get(name), 1)
+            save variable-clean
+              and
+                and(once, st.outer-binds.has(name))
+                and(not(st.written.has(name)), not(st.closed.has(name)))
+            fork test, and(variable-clean, not(kept.has(name)))
+              hold
+                push(names, name)
+                save kept.{name}, true
       walk st.reads
         take one-read
         fork test, kept.has(one-read.name)

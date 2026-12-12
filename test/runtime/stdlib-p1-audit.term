@@ -1,0 +1,619 @@
+note 'Regression suite for Stdlib Audit P1 closures (S-05 through S-13): i64 bounds, wire signed-64 and byte-builder, bytes encode/decode base validation, incremental UTF-8 decoder, O(1) bounded-channel, scope cancellation settle, hash-indexed list.unique and lazy group-by, sealed arena freeze, and stdlib doc sync.'
+
+load @term/base/arena
+  find create-arena
+  find allocate
+  find replace-handle
+  find freeze-arena
+  find is-frozen
+  find frozen-length
+  find read-frozen
+
+load @term/base/bytes
+  find bytes
+  find from-text
+  find to-text
+  find encode
+  find decode
+  find to-hex
+  find from-hex
+  find to-base64
+  find from-base64
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find from-byte-list
+  find make-utf8-stream-decoder
+
+load @term/base/clock
+  find sleep
+
+load @term/base/concurrency/channel
+  find make-bounded-channel
+
+load @term/base/concurrency/scope
+  find task-group
+  find with-scope
+  find group-spawn
+
+load @term/base/exception
+  find exclusion
+  find outage
+
+load @term/base/file/blocking
+  find read, name read-file
+
+load @term/base/hash
+  find hash
+  find get, name hash-get
+
+load @term/base/integer/64
+  find i64-add
+  find i64-subtract
+  find i64-negate
+  find u64-minimum-value
+
+load @term/base/integer/big
+  find big-integer
+  find make-big-integer
+
+load @term/base/list
+  find list
+  find get
+  find unique
+  find group-by
+
+load @term/base/maybe
+  find maybe
+  find is-some
+  find is-none
+  find unwrap-or
+
+load @term/base/result
+  find result
+
+load @term/base/task
+  find handle
+  find spawn
+
+load @term/base/text
+  find contains, name text-contains
+
+load @term/base/text/unicode
+  find to-runes
+
+load @term/base/wire
+  find byte-order
+  find wire-error
+  find create-wire-reader
+  find create-wire-writer
+  find finish-wire-writer
+  find writer-length
+  find reader-position
+  find reader-remaining
+  find read-unsigned-8
+  find write-unsigned-8
+  find read-unsigned-32
+  find write-unsigned-32
+  find read-signed-64
+  find write-signed-64
+  find read-signed-64-big
+  find write-signed-64-big
+
+form pair-item
+  link group-key, like text
+  link tag, like number
+
+task is-wire-range-error
+  head t
+  take outcome
+    like result
+      head t
+      head wire-error
+  like boolean
+
+  fork case, outcome
+    case okay
+      back false
+    case error
+      fork case, outcome.value
+        case value-out-of-range
+          back true
+        miss
+          back false
+
+task unwrap-wire-number
+  take outcome
+    like result
+      head number
+      head wire-error
+  like number
+
+  fork case, outcome
+    case okay
+      back outcome.value
+    case error
+      halt 'unexpected wire error'
+
+task unwrap-wire-big
+  take outcome
+    like result
+      head big-integer
+      head wire-error
+  like big-integer
+
+  fork case, outcome
+    case okay
+      back outcome.value
+    case error
+      halt 'unexpected wire big error'
+
+# ---- 1. S-05: integer/64 checked arithmetic and overflow-free maximum identity ----
+
+test 'S-05: integer/64 checked arithmetic and -(min + 1) identity stay in bounds'
+  want hold, is-equal(i64-add(1000000000, 2000000000), 3000000000)
+  want hold, is-equal(i64-subtract(100, 42), 58)
+  want hold, is-equal(i64-negate(99), -99)
+  want hold, is-equal(u64-minimum-value(), 0)
+  # Verify -(min + 1) computes the exact signed max without negating min directly:
+  save signed-32-min, -2147483648
+  save signed-32-max, subtract(0, add(signed-32-min, 1))
+  want hold, is-equal(signed-32-max, 2147483647)
+
+# ---- 2. S-06: wire sliced buffer, read-signed-64 bounds-before-advance, big-64, byte-builder ----
+
+test 'S-06: wire reads cleanly from sliced bytes buffers with non-zero start offset'
+  save raw, from-hex('aabbccdd11223344')
+  save sliced, bytes-slice(raw, 2, 6)
+  save reader, create-wire-reader(sliced, make big-endian)
+  want hold, is-equal(unwrap-wire-number(read-unsigned-8(reader)), 204)
+  want hold, is-equal(unwrap-wire-number(read-unsigned-8(reader)), 221)
+  want hold, is-equal(unwrap-wire-number(read-unsigned-8(reader)), 17)
+  want hold, is-equal(unwrap-wire-number(read-unsigned-8(reader)), 34)
+  want hold, is-equal(reader-remaining(reader), 0)
+
+test 'S-06: read-signed-64 validates portable safe bounds BEFORE advancing cursor'
+  # Big-endian 9007199254740993 (2^53 + 1): must fail without advancing position.
+  save over-max-be, from-hex('0020000000000001')
+  save reader-over-be, create-wire-reader(over-max-be, make big-endian)
+  want hold, is-wire-range-error(read-signed-64(reader-over-be))
+  want hold, is-equal(reader-position(reader-over-be), 0)
+  want hold, is-equal(reader-remaining(reader-over-be), 8)
+
+  # Big-endian 9007199254740992 (2^53): must fail without advancing position.
+  save exact-two-53-be, from-hex('0020000000000000')
+  save reader-two-53, create-wire-reader(exact-two-53-be, make big-endian)
+  want hold, is-wire-range-error(read-signed-64(reader-two-53))
+  want hold, is-equal(reader-position(reader-two-53), 0)
+
+  # Big-endian -9007199254740992 (-2^53): must fail without advancing position.
+  save under-min-be, from-hex('ffe0000000000000')
+  save reader-under-be, create-wire-reader(under-min-be, make big-endian)
+  want hold, is-wire-range-error(read-signed-64(reader-under-be))
+  want hold, is-equal(reader-position(reader-under-be), 0)
+
+  # Little-endian 9007199254740993 (2^53 + 1): must fail without advancing position.
+  save over-max-le, from-hex('0100000000002000')
+  save reader-over-le, create-wire-reader(over-max-le, make little-endian)
+  want hold, is-wire-range-error(read-signed-64(reader-over-le))
+  want hold, is-equal(reader-position(reader-over-le), 0)
+
+  # Exact safe endpoints +9007199254740991 and -9007199254740991 MUST succeed and advance by 8.
+  save max-safe-be, from-hex('001fffffffffffff')
+  save reader-max-safe, create-wire-reader(max-safe-be, make big-endian)
+  want hold, is-equal(unwrap-wire-number(read-signed-64(reader-max-safe)), 9007199254740991)
+  want hold, is-equal(reader-position(reader-max-safe), 8)
+
+  save min-safe-be, from-hex('ffe0000000000001')
+  save reader-min-safe, create-wire-reader(min-safe-be, make big-endian)
+  want hold, is-equal(unwrap-wire-number(read-signed-64(reader-min-safe)), -9007199254740991)
+  want hold, is-equal(reader-position(reader-min-safe), 8)
+
+test 'S-06: read-signed-64-big and write-signed-64-big round-trip full signed 64-bit extremes'
+  save writer, create-wire-writer(make big-endian)
+  save big-above-safe, make-big-integer('9007199254740993')
+  save big-max, make-big-integer('9223372036854775807')
+  save big-min, make-big-integer('-9223372036854775808')
+  save big-minus-one, make-big-integer('-1')
+  save big-too-high, make-big-integer('9223372036854775808')
+  save big-too-low, make-big-integer('-9223372036854775809')
+
+  want hold, is-equal(unwrap-wire-number(write-signed-64-big(writer, big-above-safe)), 8)
+  want hold, is-equal(unwrap-wire-number(write-signed-64-big(writer, big-max)), 8)
+  want hold, is-equal(unwrap-wire-number(write-signed-64-big(writer, big-min)), 8)
+  want hold, is-equal(unwrap-wire-number(write-signed-64-big(writer, big-minus-one)), 8)
+  want hold, is-wire-range-error(write-signed-64-big(writer, big-too-high))
+  want hold, is-wire-range-error(write-signed-64-big(writer, big-too-low))
+  want hold, is-equal(writer-length(writer), 32)
+
+  save payload, finish-wire-writer(writer)
+  want hold, is-equal(to-hex(bytes-slice(payload, 0, 8)), '0020000000000001')
+  want hold, is-equal(to-hex(bytes-slice(payload, 8, 16)), '7fffffffffffffff')
+  want hold, is-equal(to-hex(bytes-slice(payload, 16, 24)), '8000000000000000')
+  want hold, is-equal(to-hex(bytes-slice(payload, 24, 32)), 'ffffffffffffffff')
+
+  save reader, create-wire-reader(payload, make big-endian)
+  want hold, is-equal(unwrap-wire-big(read-signed-64-big(reader)).text(), '9007199254740993')
+  want hold, is-equal(unwrap-wire-big(read-signed-64-big(reader)).text(), '9223372036854775807')
+  want hold, is-equal(unwrap-wire-big(read-signed-64-big(reader)).text(), '-9223372036854775808')
+  want hold, is-equal(unwrap-wire-big(read-signed-64-big(reader)).text(), '-1')
+  want hold, is-equal(reader-remaining(reader), 0)
+
+test 'S-06: wire-writer streams two thousand u32 values linearly through byte-builder'
+  save writer, create-wire-writer(make little-endian)
+  save i, 0
+
+  walk test
+    hook test, is-below(i, 2000)
+    hook hold
+      write-unsigned-32(writer, i)
+      save i, add(i, 1)
+
+  want hold, is-equal(writer-length(writer), 8000)
+  save packed, finish-wire-writer(writer)
+  want hold, is-equal(bytes-length(packed), 8000)
+
+  save reader, create-wire-reader(packed, make little-endian)
+  save j, 0
+  save all-ok, true
+
+  walk test
+    hook test, is-below(j, 2000)
+    hook hold
+      fork test
+        hook test, is-unequal(unwrap-wire-number(read-unsigned-32(reader)), j)
+        hold
+          save all-ok, false
+      save j, add(j, 1)
+
+  want hold, and(all-ok, is-equal(reader-remaining(reader), 0))
+
+# ---- 3. S-07: strict bytes encode/decode base validation ----
+
+test 'S-07: bytes encode and decode accept only base 16 and 64 and raise exclusion otherwise'
+  save sample, from-text('hello')
+  want hold, is-equal(encode(sample, 16), to-hex(sample))
+  want hold, is-equal(encode(sample, 64), to-base64(sample))
+  want hold, is-equal(to-text(decode(to-hex(sample), 16)), 'hello')
+  want hold, is-equal(to-text(decode(to-base64(sample), 64)), 'hello')
+
+  save bad-bases, make list(32, 10, 0, -1, 17)
+  save encode-rejected, 0
+  save decode-rejected, 0
+
+  walk bad-bases
+    take site, name bad-base
+    fork
+      mark unsafe
+      encode(sample, bad-base)
+    halt take
+      take problem
+      fork case, problem
+        case exclusion
+          save encode-rejected, add(encode-rejected, 1)
+        miss
+          save encode-rejected, encode-rejected
+
+    fork
+      mark unsafe
+      decode('deadbeef', bad-base)
+    halt take
+      take problem
+      fork case, problem
+        case exclusion
+          save decode-rejected, add(decode-rejected, 1)
+        miss
+          save decode-rejected, decode-rejected
+
+  want hold, is-equal(encode-rejected, 5)
+  want hold, is-equal(decode-rejected, 5)
+
+# ---- 4. S-10 (pure-Term decoder): incremental UTF-8 decoding across split chunks ----
+
+test 'S-10: utf8-stream-decoder preserves split 4-byte and 3-byte scalars across 1-byte chunks'
+  # 'a' (61) + '𝄞' (F0 9D 84 9E) + '中' (E4 B8 AD) + 'z' (7A)
+  save raw, from-hex('61f09d849ee4b8ad7a')
+  save decoder, make-utf8-stream-decoder()
+  save assembled, ''
+  save i, 0
+  save total, bytes-length(raw)
+  save all-valid, true
+
+  walk test
+    hook test, is-below(i, total)
+    hook hold
+      save one-byte, bytes-slice(raw, i, add(i, 1))
+      save part, decoder.push-strict(one-byte)
+
+      fork case, part
+        case some
+          link value
+          save assembled, '{assembled}{value}'
+        case none
+          save all-valid, false
+
+      save i, add(i, 1)
+
+  save ended, decoder.finish-strict()
+  want hold, all-valid
+  want hold, is-some(ended)
+  want hold, is-equal(assembled, 'a𝄞中z')
+
+test 'S-10: utf8-stream-decoder rejects truncated trailing bytes on strict finish and replaces on lossy finish'
+  save truncated, from-hex('61f09d')
+  save strict-decoder, make-utf8-stream-decoder()
+  save first-strict, strict-decoder.push-strict(truncated)
+  want hold, is-equal(unwrap-or(first-strict, ''), 'a')
+  want hold, is-none(strict-decoder.finish-strict())
+
+  save lossy-decoder, make-utf8-stream-decoder()
+  save first-lossy, lossy-decoder.push-lossy(truncated)
+  save tail-lossy, lossy-decoder.finish-lossy()
+  save tail-runes, to-runes(tail-lossy)
+  want hold, is-equal(first-lossy, 'a')
+  want hold, is-above(tail-runes.length, 0)
+  want hold, is-equal(tail-runes.0, 65533)
+
+# ---- 5. S-08: O(1)-init bounded-channel, backpressure, close, and zero permit leak ----
+
+test 'S-08: make-bounded-channel(1000000) initializes in O(1) without allocating capacity tokens'
+  save large, make-bounded-channel(1000000, wait true)
+  want hold, large.try-send(42)
+  want hold, large.try-send(99)
+  want hold, is-equal(unwrap-or(large.try-receive(), 0), 42)
+  want hold, is-equal(unwrap-or(large.try-receive(), 0), 99)
+  want hold, is-none(large.try-receive())
+  call large.close, wait true
+  want hold, large.is-closed()
+
+test 'S-08: bounded-channel enforces capacity, wakes blocked senders on close, and never leaks capacity on cancel'
+  save ch, make-bounded-channel(1, wait true)
+  want hold, ch.try-send(10)
+  want hold, is-equal(ch.try-send(20), false)
+
+  # Spawn a sender that blocks because capacity (1) is full, then cancel it and verify
+  # the channel retains full capacity (no lost permit deadlock).
+  save blocked
+    spawn
+      task
+        mark async
+        like number
+
+        fork
+          mark unsafe
+          ch.send 20, wait true
+        halt take
+          take ignored
+          back 0
+        back 1
+
+  sleep 5, wait true
+  blocked.cancel()
+
+  save first, call ch.receive, wait true
+  want hold, is-equal(first, 10)
+
+  # Even if the cancelled sender's queued item was promoted on receive, draining any
+  # promoted item leaves a full free slot and zero lost capacity.
+  save maybe-second, ch.try-receive()
+  want hold, or(is-none(maybe-second), is-equal(unwrap-or(maybe-second, 0), 20))
+  want hold, ch.try-send(30)
+  want hold, is-equal(unwrap-or(ch.try-receive(), 0), 30)
+
+  # Verify closing wakes a blocked sender with outage('channel-closed').
+  save ch-close, make-bounded-channel(1, wait true)
+  want hold, ch-close.try-send('filled')
+
+  save sender-saw-closed
+    with-scope
+      task
+        mark async
+        take group, like task-group
+        like boolean
+
+        save blocked-sender
+          group-spawn group
+            task
+              mark async
+              like boolean
+
+              fork
+                mark unsafe
+                ch-close.send 'overflow', wait true
+                back false
+              halt take
+                take problem
+                fork case, problem
+                  case outage
+                    back true
+                  miss
+                    back false
+
+        sleep 5, wait true
+        call ch-close.close, wait true
+        back call blocked-sender.wait, wait true
+      wait true
+
+  want hold, sender-saw-closed
+  want hold, is-equal(unwrap-or(ch-close.try-receive(), ''), 'filled')
+  want hold, is-none(call ch-close.receive-maybe, wait true)
+
+# ---- 6. S-09: concurrency/scope awaits settlement of cancelled children before rethrowing ----
+
+test 'S-09: with-scope cancels and settles sibling children before rethrowing child failure'
+  save sleeper-ref, make list
+  save caught, false
+
+  fork
+    mark unsafe
+    with-scope
+      task
+        mark async
+        take group, like task-group
+        like number
+
+        save sleeper
+          group-spawn group
+            task
+              mark async
+              like number
+
+              sleep 500, wait true
+              back 1
+
+        sleeper-ref.push(sleeper)
+
+        group-spawn group
+          task
+            mark async
+            like number
+
+            halt 'child-failed'
+
+        back 0
+      wait true
+  halt take
+    take problem
+    save caught, true
+
+  want hold, caught
+  want hold, is-equal(sleeper-ref.length, 1)
+  want hold, is-equal(get(sleeper-ref, 0).alive(), false)
+
+test 'S-09: with-scope cancels and settles spawned children before rethrowing body error'
+  save worker-ref, make list
+  save caught, false
+
+  fork
+    mark unsafe
+    with-scope
+      task
+        mark async
+        take group, like task-group
+        like number
+
+        save worker
+          group-spawn group
+            task
+              mark async
+              like number
+
+              sleep 500, wait true
+              back 7
+
+        worker-ref.push(worker)
+        halt 'body-failed'
+      wait true
+  halt take
+    take problem
+    save caught, true
+
+  want hold, caught
+  want hold, is-equal(worker-ref.length, 1)
+  want hold, is-equal(get(worker-ref, 0).alive(), false)
+
+# ---- 7. S-11: hash-indexed list.unique and lazy group-by ----
+
+test 'S-11: list.unique preserves first-occurrence order on both small and large lists'
+  save small, make list(3, 1, 2, 1, 3, 4)
+  save small-unique, unique(small)
+  want hold, is-equal(small-unique.length, 4)
+  want hold, is-equal(get(small-unique, 0), 3)
+  want hold, is-equal(get(small-unique, 1), 1)
+  want hold, is-equal(get(small-unique, 2), 2)
+  want hold, is-equal(get(small-unique, 3), 4)
+
+  # 2000 items cycling through 50 distinct values exercises the hash-indexed O(N) path.
+  save many, make list
+  save k, 0
+
+  walk test
+    hook test, is-below(k, 2000)
+    hook hold
+      many.push(modulo(add(k, 7), 50))
+      save k, add(k, 1)
+
+  save many-unique, unique(many)
+  want hold, is-equal(many-unique.length, 50)
+  want hold, is-equal(get(many-unique, 0), 7)
+  want hold, is-equal(get(many-unique, 49), 6)
+
+test 'S-11: group-by lazily allocates groups only on key misses and preserves order'
+  save items, make list
+  items.push(make pair-item, bind(group-key, 'b'), bind tag, 1)
+  items.push(make pair-item, bind(group-key, 'a'), bind tag, 2)
+  items.push(make pair-item, bind(group-key, 'b'), bind tag, 3)
+  items.push(make pair-item, bind(group-key, 'a'), bind tag, 4)
+  items.push(make pair-item, bind(group-key, 'b'), bind tag, 5)
+
+  save grouped
+    group-by items
+      task
+        take entry, like pair-item
+        like text
+
+        back entry.group-key
+
+  save group-keys, grouped.keys()
+  want hold, is-equal(group-keys.length, 2)
+  want hold, is-equal(get(group-keys, 0), 'b')
+  want hold, is-equal(get(group-keys, 1), 'a')
+
+  save b-items, unwrap-or(hash-get(grouped, 'b'), make list)
+  save a-items, unwrap-or(hash-get(grouped, 'a'), make list)
+  want hold, is-equal(b-items.length, 3)
+  want hold, is-equal(get(b-items, 0).tag, 1)
+  want hold, is-equal(get(b-items, 1).tag, 3)
+  want hold, is-equal(get(b-items, 2).tag, 5)
+  want hold, is-equal(a-items.length, 2)
+  want hold, is-equal(get(a-items, 0).tag, 2)
+  want hold, is-equal(get(a-items, 1).tag, 4)
+
+# ---- 8. S-12: arena.freeze-arena seals against post-freeze mutation through source ----
+
+test 'S-12: freeze-arena detaches source entries so post-freeze writes cannot mutate frozen-arena'
+  save source, create-arena()
+  save first-handle, allocate(source, 'alpha')
+  save second-handle, allocate(source, 'beta')
+  save frozen, freeze-arena(source)
+
+  want hold, is-frozen(source)
+  want hold, is-equal(frozen-length(frozen), 2)
+
+  # Direct tampering through `source.entries` after freeze must NOT affect `frozen`.
+  source.entries.push('intruder')
+  source.entries.set(0, 'corrupted')
+
+  want hold, is-equal(frozen-length(frozen), 2)
+  want hold, is-equal(unwrap-or(read-frozen(frozen, first-handle), ''), 'alpha')
+  want hold, is-equal(unwrap-or(read-frozen(frozen, second-handle), ''), 'beta')
+  want miss, replace-handle(source, first-handle, 'overwrite')
+
+  # Allocating or re-freezing a frozen arena must fail deterministically.
+  save alloc-failed, false
+  fork
+    mark unsafe
+    allocate(source, 'gamma')
+  halt take
+    take problem
+    save alloc-failed, true
+
+  save refreeze-failed, false
+  fork
+    mark unsafe
+    freeze-arena(source)
+  halt take
+    take problem
+    save refreeze-failed, true
+
+  want hold, alloc-failed
+  want hold, refreeze-failed
+
+# ---- 9. S-13: note/stdlib.md reflects rune-*, side unstable, find/send unstable, and target availability ----
+
+test 'S-13: note/stdlib.md stays synced with rune-*, side, find/send, and target availability'
+  save doc, read-file('note/stdlib.md')
+  want hold, text-contains(doc, '`rune-count(value) -> number`')
+  want hold, is-equal(text-contains(doc, '`char-count(value) -> number`'), false)
+  want hold, text-contains(doc, '`@term/base/side` (`start`, `end`, `both`) is `mark unstable`')
+  want hold, text-contains(doc, '`@term/base/find/send`')
+  want hold, text-contains(doc, '## Target Availability Summary')

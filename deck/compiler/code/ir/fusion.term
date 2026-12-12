@@ -19,6 +19,7 @@ load @term/base/maybe
   find maybe
 
 load @term/base/text
+  find ends-with
   find replace-all
   find to-lower-case
 
@@ -28,6 +29,7 @@ load ../parser/diagnostic
 load ../compile/node
   find assign-op
   find binary-op
+  find binding
   find closure-param
   find expression
   find expression-span
@@ -72,6 +74,8 @@ form fusion-stage
   link span, like span
   link element-type, like maybe, like type
     need false
+  link intrinsic-id, like text
+    need false
 
 # Unwound pipeline: source iterable expression plus ordered transformation stages.
 form collection-pipeline
@@ -100,6 +104,8 @@ form fusion-consumer
   link span, like span
   link result-type, like maybe, like type
     need false
+  link intrinsic-id, like text
+    need false
 
 # Summary returned by `fuse-collections-with-report`.
 form fusion-report
@@ -120,6 +126,10 @@ form fusion-state
       like text
       like statement
   link native-bindings
+    like hash
+      like text
+      like boolean
+  link method-overrides
     like hash
       like text
       like boolean
@@ -185,6 +195,32 @@ task copy-boolean-map
     output.set(key, source.get(key))
   back output
 
+task is-base-list-file
+  take file, like maybe, like text
+
+  like boolean
+
+  mark private
+
+  sift file
+    case some
+      link path
+      fork test, is-equal(path, '@term/base/list')
+        hold
+          back true
+      fork test, ends-with(path, '/base/code/list.term')
+        hold
+          back true
+      fork test, ends-with(path, '/base/code/list.tree')
+        hold
+          back true
+      fork test, is-equal(path, 'base/code/list.term')
+        hold
+          back true
+      back is-equal(path, 'deck/base/code/list.term')
+    case none
+      back false
+
 # Collect every name used in the program so synthesized loop locals never collide.
 task survey-program-names
   take program, like list, like statement
@@ -198,6 +234,14 @@ task survey-program-names
       case function
         state.functions.set(name, top)
         reserve-name(state, name)
+        sift method
+          case some
+            link method-info
+            fork test, not(is-base-list-file(span.file))
+              hold
+                state.method-overrides.set(method-info.name, true)
+          case none
+            save idle, 0
       case native
         state.native-bindings.set(alias, true)
         reserve-name(state, alias)
@@ -243,6 +287,20 @@ task survey-program-names
       miss save idle, 0
 
 # ---- Purity analysis ----
+task is-safe-nonzero-divisor
+  take node, like expression
+
+  like boolean
+
+  mark private
+
+  sift node
+    case integer
+      back or(is-above(value, 0), is-below(value, -1))
+    case float
+      back is-unequal(value, 0.0)
+    miss back false
+
 task is-known-pure-builtin
   take name, like text
 
@@ -257,15 +315,6 @@ task is-known-pure-builtin
     hold
       back true
   fork test, is-equal(name, 'multiply')
-    hold
-      back true
-  fork test, is-equal(name, 'divide')
-    hold
-      back true
-  fork test, is-equal(name, 'remainder')
-    hold
-      back true
-  fork test, is-equal(name, 'modulo')
     hold
       back true
   fork test, is-equal(name, 'negate')
@@ -334,10 +383,7 @@ task is-known-pure-member
   fork test, or(is-equal(name, 'length'), is-equal(name, 'size'))
     hold
       back true
-  fork test, or(is-equal(name, 'is-empty'), is-equal(name, 'at'))
-    hold
-      back true
-  fork test, or(is-equal(name, 'get'), is-equal(name, 'slice'))
+  fork test, is-equal(name, 'is-empty')
     hold
       back true
   fork test, or(is-equal(name, 'includes'), is-equal(name, 'contains'))
@@ -393,7 +439,15 @@ task expression-is-pure
     case binary
       save left-pure, expression-is-pure(left, locals, functions, visited)
       save right-pure, expression-is-pure(right, locals, functions, visited)
-      back and(left-pure, right-pure)
+      fork test, not(and(left-pure, right-pure))
+        hold
+          back false
+      sift op
+        case divide
+          back is-safe-nonzero-divisor(right)
+        case remainder
+          back is-safe-nonzero-divisor(right)
+        miss back true
     case unary
       back expression-is-pure(operand, locals, functions, visited)
     case array
@@ -430,8 +484,7 @@ task expression-is-pure
           back false
       sift index
         case some
-          link dynamic-index
-          back expression-is-pure(dynamic-index, locals, functions, visited)
+          back false
         case none
           back true
     case conditional
@@ -461,12 +514,22 @@ task expression-is-pure
             back false
       sift callee
         case variable
-          fork test, is-known-pure-builtin(name)
+          fork test, locals.has(name)
             hold
-              back true
+              back false
           fork test, functions.has(name)
             hold
               back function-is-pure(functions.get(name), functions, visited)
+          fork test
+            or(is-equal(name, 'divide'), or(is-equal(name, 'remainder'), is-equal(name, 'modulo')))
+            hold
+              fork test, is-equal(args.length, 2)
+                hold
+                  back is-safe-nonzero-divisor(get(args, 1))
+              back false
+          fork test, is-known-pure-builtin(name)
+            hold
+              back true
           back false
         case member
           fork test, not(expression-is-pure(target, locals, functions, visited))
@@ -583,12 +646,7 @@ task block-is-pure
           case none
             save idle, 0
       case while
-        fork test, not(expression-is-pure(cond, scoped, functions, visited))
-          hold
-            back false
-        fork test, not(block-is-pure(body, scoped, functions, visited))
-          hold
-            back false
+        back false
       case for-each
         fork test, not(expression-is-pure(iterable, scoped, functions, visited))
           hold
@@ -744,8 +802,115 @@ form matched-stage
   link inner, like expression
   link stage, like fusion-stage
 
+task stage-intrinsic-id
+  take kind, like fusion-stage-kind
+
+  like text
+
+  mark private
+
+  sift kind
+    case map-stage
+      back 'list.map'
+    case filter-stage
+      back 'list.filter'
+    case flat-map-stage
+      back 'list.flat-map'
+    case take-stage
+      back 'list.take'
+    case drop-stage
+      back 'list.drop'
+
+task is-list-or-untyped
+  take node, like expression
+
+  like boolean
+
+  mark private
+
+  sift expression-type(node)
+    case some
+      link known
+      sift known
+        case array
+          back true
+        miss back false
+    case none
+      back true
+
+task is-list-intrinsic-call
+  take callee, like expression
+  take callee-name, like text
+  take input, like expression
+  take locals
+    like hash
+      like text
+      like boolean
+  take state, like fusion-state
+
+  like boolean
+
+  mark private
+
+  fork test, locals.has(callee-name)
+    hold
+      back false
+  fork test, state.native-bindings.has(callee-name)
+    hold
+      back false
+  fork test, not(is-list-or-untyped(input))
+    hold
+      back false
+  sift callee
+    case variable
+      link binding, name resolved-binding
+      sift resolved-binding
+        case some
+          link found-binding
+          sift found-binding
+            case parameter
+              back false
+            case local
+              back false
+            case deferred
+              back false
+            case function
+              fork test, state.functions.has(callee-name)
+                hold
+                  save definition, state.functions.get(callee-name)
+                  back is-base-list-file(statement-span(definition).file)
+              back true
+            case builtin
+              back true
+        case none
+          fork test, state.functions.has(callee-name)
+            hold
+              save definition, state.functions.get(callee-name)
+              back is-base-list-file(statement-span(definition).file)
+          back true
+    miss back false
+
+task is-list-intrinsic-member
+  take receiver, like expression
+  take member-name, like text
+  take state, like fusion-state
+
+  like boolean
+
+  mark private
+
+  fork test, state.method-overrides.has(member-name)
+    hold
+      back false
+  back is-list-or-untyped(receiver)
+
 task match-pipeline-stage
   take node, like expression
+  take locals
+    like hash
+      like text
+      like boolean
+  take state, like fusion-state
 
   like maybe, like matched-stage
 
@@ -756,6 +921,7 @@ task match-pipeline-stage
       save call-span, span
       save call-type, type
       save call-args, args
+      save call-callee, callee
       sift callee
         case variable
           link name, name callee-name
@@ -765,6 +931,9 @@ task match-pipeline-stage
               fork test, is-equal(call-args.length, 2)
                 hold
                   save inner, get(call-args, 0)
+                  fork test, not(is-list-intrinsic-call(call-callee, callee-name, inner, locals, state))
+                    hold
+                      back make none
                   save payload, get(call-args, 1)
                   save stage
                     make fusion-stage
@@ -772,6 +941,7 @@ task match-pipeline-stage
                       bind payload, payload
                       bind span, call-span
                       bind element-type, element-type-of-list(call-type)
+                      bind intrinsic-id, stage-intrinsic-id(kind)
                   back
                     make some
                       make matched-stage
@@ -788,6 +958,9 @@ task match-pipeline-stage
               link kind
               fork test, is-equal(call-args.length, 1)
                 hold
+                  fork test, not(is-list-intrinsic-member(receiver, member-name, state))
+                    hold
+                      back make none
                   save payload, get(call-args, 0)
                   save stage
                     make fusion-stage
@@ -795,6 +968,7 @@ task match-pipeline-stage
                       bind payload, payload
                       bind span, call-span
                       bind element-type, element-type-of-list(call-type)
+                      bind intrinsic-id, stage-intrinsic-id(kind)
                   back
                     make some
                       make matched-stage
@@ -809,6 +983,11 @@ task match-pipeline-stage
 # Unwind nested stage calls into source expression + innermost-first stage list.
 task unwind-pipeline
   take node, like expression
+  take locals
+    like hash
+      like text
+      like boolean
+  take state, like fusion-state
 
   like collection-pipeline
 
@@ -821,7 +1000,7 @@ task unwind-pipeline
   walk test
     hook test, true
     hook hold
-      sift match-pipeline-stage(cursor)
+      sift match-pipeline-stage(cursor, locals, state)
         case some
           link found
           push(reversed-stages, found.stage)
@@ -844,6 +1023,11 @@ task unwind-pipeline
 
 task match-consumer-expression
   take node, like expression
+  take locals
+    like hash
+      like text
+      like boolean
+  take state, like fusion-state
 
   like maybe, like fusion-consumer
 
@@ -854,84 +1038,99 @@ task match-consumer-expression
       save call-span, span
       save call-type, type
       save call-args, args
+      save call-callee, callee
       sift callee
         case variable
           link name, name callee-name
           # reduce(xs, callback, initial)
           fork test, and(is-equal(callee-name, 'reduce'), is-equal(call-args.length, 3))
             hold
-              save pipeline, unwind-pipeline(get(call-args, 0))
-              fork test, is-above(pipeline.stages.length, 0)
+              save input-argument, get(call-args, 0)
+              fork test, is-list-intrinsic-call(call-callee, callee-name, input-argument, locals, state)
                 hold
-                  save callback-value, get(call-args, 1)
-                  save initial-value, get(call-args, 2)
-                  back
-                    make some
-                      make fusion-consumer
-                        bind kind, make reduce-consumer
-                        bind pipeline, pipeline
-                        bind callback, make some, callback-value
-                        bind initial, make some, initial-value
-                        bind span, call-span
-                        bind result-type, call-type
+                  save pipeline, unwind-pipeline(input-argument, locals, state)
+                  fork test, is-above(pipeline.stages.length, 0)
+                    hold
+                      save callback-value, get(call-args, 1)
+                      save initial-value, get(call-args, 2)
+                      back
+                        make some
+                          make fusion-consumer
+                            bind kind, make reduce-consumer
+                            bind pipeline, pipeline
+                            bind callback, make some, callback-value
+                            bind initial, make some, initial-value
+                            bind span, call-span
+                            bind result-type, call-type
+                            bind intrinsic-id, 'list.reduce'
           # fold(xs, initial, callback)
           fork test, and(is-equal(callee-name, 'fold'), is-equal(call-args.length, 3))
             hold
-              save pipeline, unwind-pipeline(get(call-args, 0))
-              fork test, is-above(pipeline.stages.length, 0)
+              save input-argument, get(call-args, 0)
+              fork test, is-list-intrinsic-call(call-callee, callee-name, input-argument, locals, state)
                 hold
-                  save callback-value, get(call-args, 2)
-                  save initial-value, get(call-args, 1)
-                  back
-                    make some
-                      make fusion-consumer
-                        bind kind, make fold-consumer
-                        bind pipeline, pipeline
-                        bind callback, make some, callback-value
-                        bind initial, make some, initial-value
-                        bind span, call-span
-                        bind result-type, call-type
+                  save pipeline, unwind-pipeline(input-argument, locals, state)
+                  fork test, is-above(pipeline.stages.length, 0)
+                    hold
+                      save callback-value, get(call-args, 2)
+                      save initial-value, get(call-args, 1)
+                      back
+                        make some
+                          make fusion-consumer
+                            bind kind, make fold-consumer
+                            bind pipeline, pipeline
+                            bind callback, make some, callback-value
+                            bind initial, make some, initial-value
+                            bind span, call-span
+                            bind result-type, call-type
+                            bind intrinsic-id, 'list.fold'
         case member
           link target, name receiver
           link name, name member-name
           # xs.reduce(callback, initial)
           fork test, and(is-equal(member-name, 'reduce'), is-equal(call-args.length, 2))
             hold
-              save pipeline, unwind-pipeline(receiver)
-              fork test, is-above(pipeline.stages.length, 0)
+              fork test, is-list-intrinsic-member(receiver, member-name, state)
                 hold
-                  save callback-value, get(call-args, 0)
-                  save initial-value, get(call-args, 1)
-                  back
-                    make some
-                      make fusion-consumer
-                        bind kind, make reduce-consumer
-                        bind pipeline, pipeline
-                        bind callback, make some, callback-value
-                        bind initial, make some, initial-value
-                        bind span, call-span
-                        bind result-type, call-type
+                  save pipeline, unwind-pipeline(receiver, locals, state)
+                  fork test, is-above(pipeline.stages.length, 0)
+                    hold
+                      save callback-value, get(call-args, 0)
+                      save initial-value, get(call-args, 1)
+                      back
+                        make some
+                          make fusion-consumer
+                            bind kind, make reduce-consumer
+                            bind pipeline, pipeline
+                            bind callback, make some, callback-value
+                            bind initial, make some, initial-value
+                            bind span, call-span
+                            bind result-type, call-type
+                            bind intrinsic-id, 'list.reduce'
           # xs.fold(initial, callback)
           fork test, and(is-equal(member-name, 'fold'), is-equal(call-args.length, 2))
             hold
-              save pipeline, unwind-pipeline(receiver)
-              fork test, is-above(pipeline.stages.length, 0)
+              fork test, is-list-intrinsic-member(receiver, member-name, state)
                 hold
-                  save callback-value, get(call-args, 1)
-                  save initial-value, get(call-args, 0)
-                  back
-                    make some
-                      make fusion-consumer
-                        bind kind, make fold-consumer
-                        bind pipeline, pipeline
-                        bind callback, make some, callback-value
-                        bind initial, make some, initial-value
-                        bind span, call-span
-                        bind result-type, call-type
+                  save pipeline, unwind-pipeline(receiver, locals, state)
+                  fork test, is-above(pipeline.stages.length, 0)
+                    hold
+                      save callback-value, get(call-args, 1)
+                      save initial-value, get(call-args, 0)
+                      back
+                        make some
+                          make fusion-consumer
+                            bind kind, make fold-consumer
+                            bind pipeline, pipeline
+                            bind callback, make some, callback-value
+                            bind initial, make some, initial-value
+                            bind span, call-span
+                            bind result-type, call-type
+                            bind intrinsic-id, 'list.fold'
         miss save idle, 0
     miss save idle, 0
   # Terminal list production: fuse any chain of 2 or more stages into one loop.
-  save terminal-pipeline, unwind-pipeline(node)
+  save terminal-pipeline, unwind-pipeline(node, locals, state)
 
   fork test, is-minimum(terminal-pipeline.stages.length, 2)
     hold
@@ -944,6 +1143,7 @@ task match-consumer-expression
             bind initial, make none
             bind span, expression-span(node)
             bind result-type, expression-type(node)
+            bind intrinsic-id, 'list.collect'
   back make none
 
 task pipeline-stages-are-pure
@@ -1443,6 +1643,10 @@ form fused-value-result
 task fuse-consumer-value
   take consumer, like fusion-consumer
   take state, like fusion-state
+  take locals
+    like hash
+      like text
+      like boolean
 
   like maybe, like fused-value-result
 
@@ -1458,6 +1662,16 @@ task fuse-consumer-value
     case some
       link reducer
       fork test, not(is-pure-callback(reducer, state.functions))
+        hold
+          save state.skipped-impure-count, add(state.skipped-impure-count, 1)
+          back make none
+    case none
+      save idle, 0
+  sift consumer.initial
+    case some
+      link initial-value
+      save empty-visited, make hash
+      fork test, not(expression-is-pure(initial-value, locals, state.functions, empty-visited))
         hold
           save state.skipped-impure-count, add(state.skipped-impure-count, 1)
           back make none
@@ -1588,21 +1802,26 @@ task fuse-consumer-value
 task fuse-statement-list
   take statements, like list, like statement
   take state, like fusion-state
+  take locals
+    like hash
+      like text
+      like boolean
 
   like list, like statement
 
   mark private
 
   save output, make list
+  save scoped, copy-boolean-map(locals)
 
   walk statements
     take current
     sift current
       case let
-        sift match-consumer-expression(init)
+        sift match-consumer-expression(init, scoped, state)
           case some
             link consumer
-            sift fuse-consumer-value(consumer, state)
+            sift fuse-consumer-value(consumer, state, scoped)
               case some
                 link fused
                 walk fused.statements
@@ -1614,14 +1833,15 @@ task fuse-statement-list
                 push(output, current)
           case none
             push(output, current)
+        scoped.set(name, true)
       case return
         sift value
           case some
             link returned
-            sift match-consumer-expression(returned)
+            sift match-consumer-expression(returned, scoped, state)
               case some
                 link consumer
-                sift fuse-consumer-value(consumer, state)
+                sift fuse-consumer-value(consumer, state, scoped)
                   case some
                     link fused
                     walk fused.statements
@@ -1639,10 +1859,10 @@ task fuse-statement-list
       case assign
         sift op
           case set
-            sift match-consumer-expression(value)
+            sift match-consumer-expression(value, scoped, state)
               case some
                 link consumer
-                sift fuse-consumer-value(consumer, state)
+                sift fuse-consumer-value(consumer, state, scoped)
                   case some
                     link fused
                     walk fused.statements
@@ -1657,8 +1877,13 @@ task fuse-statement-list
                 push(output, current)
           miss push(output, current)
       case for-each
-        save rewritten-body, fuse-statement-list(body, state)
-        save pipeline, unwind-pipeline(iterable)
+        save loop-locals, copy-boolean-map(scoped)
+        loop-locals.set(item, true)
+        fork test, is-unequal(index, '')
+          hold
+            loop-locals.set(index, true)
+        save rewritten-body, fuse-statement-list(body, state, loop-locals)
+        save pipeline, unwind-pipeline(iterable, scoped, state)
         fork test, and(not(parallel), is-above(pipeline.stages.length, 0))
           hold
             fork test, pipeline-stages-are-pure(pipeline.stages, state)
@@ -1713,47 +1938,57 @@ task fuse-statement-list
         save next-branches, make list
         walk branches
           take branch
-          save branch.body, fuse-statement-list(branch.body, state)
+          save branch.body, fuse-statement-list(branch.body, state, scoped)
           push(next-branches, branch)
         save current.branches, next-branches
         sift otherwise
           case some
             link fallback-body
-            save fused-fallback, fuse-statement-list(fallback-body, state)
+            save fused-fallback, fuse-statement-list(fallback-body, state, scoped)
             save current.otherwise, make some, fused-fallback
           case none
             save idle, 0
         push(output, current)
       case while
-        save current.body, fuse-statement-list(body, state)
+        save current.body, fuse-statement-list(body, state, scoped)
         push(output, current)
       case match
         save next-cases, make list
         walk cases
           take branch
-          save branch.body, fuse-statement-list(branch.body, state)
+          save arm-locals, copy-boolean-map(scoped)
+          walk branch.binds
+            take bound
+            arm-locals.set(bound, true)
+          save branch.body, fuse-statement-list(branch.body, state, arm-locals)
           push(next-cases, branch)
         save current.cases, next-cases
         sift otherwise
           case some
             link fallback-body
-            save fused-fallback, fuse-statement-list(fallback-body, state)
+            save fused-fallback, fuse-statement-list(fallback-body, state, scoped)
             save current.otherwise, make some, fused-fallback
           case none
             save idle, 0
         push(output, current)
       case guard
-        save current.body, fuse-statement-list(body, state)
+        save current.body, fuse-statement-list(body, state, scoped)
         sift catch
           case some
             link clause
-            save clause.body, fuse-statement-list(clause.body, state)
+            save catch-locals, copy-boolean-map(scoped)
+            catch-locals.set(clause.name, true)
+            save clause.body, fuse-statement-list(clause.body, state, catch-locals)
             save current.catch, make some, clause
           case none
             save idle, 0
         push(output, current)
       case function
-        save current.body, fuse-statement-list(body, state)
+        save function-locals, copy-boolean-map(scoped)
+        walk params
+          take parameter
+          function-locals.set(parameter.name, true)
+        save current.body, fuse-statement-list(body, state, function-locals)
         push(output, current)
       miss push(output, current)
   back output
@@ -1769,12 +2004,14 @@ task fuse-collections-with-report
       bind used-names, make hash
       bind functions, make hash
       bind native-bindings, make hash
+      bind method-overrides, make hash
       bind fused-count, 0
       bind skipped-impure-count, 0
       bind eliminated-stages, 0
       bind counter, 0
   survey-program-names(program, state)
-  save rewritten, fuse-statement-list(program, state)
+  save top-locals, make hash
+  save rewritten, fuse-statement-list(program, state, top-locals)
   back
     make fusion-report
       bind program, rewritten

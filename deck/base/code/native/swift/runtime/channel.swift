@@ -1,69 +1,137 @@
-// Channel runtime: an unbounded buffer and a queue of waiting receivers. `send` hands a value to the longest-waiting
-// receiver, or buffers it; `receive` takes the oldest buffered value, or SUSPENDS until a send arrives. A message is any
-// Term value, boxed as `Any`: the public `channel` form is what types it, by a cast on the way out. The opaque handle a
-// seed channel holds is this SeedChannel. Reached only through the public channel API.
-//
-// A receive used to block on a DispatchSemaphore, which parks a thread of Swift's cooperative pool for as long as the
-// channel is empty: one receiver per core and nothing else could run, the sender included (codegen-performance-0004).
-// The small lock here is taken only inside synchronous methods, never across a suspension.
-//
-// A receiver that waits leaves the program's loop (runtime/loop.swift), and the send that hands it a value wakes it
-// before resuming it, so a receive nothing will ever send to stops the program, as on Rust and Kotlin.
+// Channel runtime: an unbounded buffer and a queue of waiting receivers with O(1) head-index queues
+// and close semantics. `send` hands a value to the longest-waiting receiver, or buffers it; `receive`
+// takes the oldest buffered value, returns closed when drained and closed, or SUSPENDS until a send
+// or close arrives.
 import Foundation
+
+struct SeedDelivery: @unchecked Sendable {
+    let ok: Bool
+    let value: Any?
+}
 
 final class SeedChannel: @unchecked Sendable {
     private let state = NSLock()
-    private var buffer: [Any] = []
-    // the next unread buffered value: removing from the front of an array is O(n)
-    private var head = 0
-    // each waiting receiver, and whether the loop counts it
-    private var waiting: [(CheckedContinuation<Any, Never>, Bool)] = []
+    private var buffer: [Any?] = []
+    private var bufferHead = 0
+    private var waiting: [(CheckedContinuation<SeedDelivery, Never>, Bool)?] = []
+    private var waitHead = 0
+    private var closed = false
 
-    func send(_ item: Any) {
+    private func popBuffer() -> (Bool, Any?) {
+        guard bufferHead < buffer.count else {
+            return (false, nil)
+        }
+        let value = buffer[bufferHead]
+        buffer[bufferHead] = nil
+        bufferHead += 1
+        if bufferHead == buffer.count {
+            buffer.removeAll(keepingCapacity: false)
+            bufferHead = 0
+        } else if bufferHead > 32 && bufferHead * 2 > buffer.count {
+            buffer.removeFirst(bufferHead)
+            bufferHead = 0
+        }
+        return (true, value)
+    }
+
+    private func popWaiter() -> (CheckedContinuation<SeedDelivery, Never>, Bool)? {
+        guard waitHead < waiting.count else {
+            return nil
+        }
+        let entry = waiting[waitHead]
+        waiting[waitHead] = nil
+        waitHead += 1
+        if waitHead == waiting.count {
+            waiting.removeAll(keepingCapacity: false)
+            waitHead = 0
+        } else if waitHead > 32 && waitHead * 2 > waiting.count {
+            waiting.removeFirst(waitHead)
+            waitHead = 0
+        }
+        return entry
+    }
+
+    func send(_ item: Any) -> Bool {
         state.lock()
-
-        if waiting.isEmpty {
-            buffer.append(item)
+        if closed {
             state.unlock()
-        } else {
-            let (receiver, counted) = waiting.removeFirst()
+            return false
+        }
+        if let (receiver, counted) = popWaiter() {
             state.unlock()
             termLoop.wake(counted)
-            receiver.resume(returning: item)
+            receiver.resume(returning: SeedDelivery(ok: true, value: item))
+            return true
         }
+        buffer.append(item)
+        state.unlock()
+        return true
     }
 
-    // resumes the receiver with the oldest buffered value, or queues it for the next send
-    private func take(_ receiver: CheckedContinuation<Any, Never>) {
+    private func take(_ receiver: CheckedContinuation<SeedDelivery, Never>) {
         state.lock()
-
-        if head < buffer.count {
-            let value = buffer[head]
-            head += 1
-
-            // reclaim the read prefix once it is half the storage
-            if head > 32 && head * 2 > buffer.count {
-                buffer.removeFirst(head)
-                head = 0
-            }
-
+        let (hasItem, value) = popBuffer()
+        if hasItem {
             state.unlock()
-            receiver.resume(returning: value)
-        } else {
-            waiting.append((receiver, termLoop.counted))
+            receiver.resume(returning: SeedDelivery(ok: true, value: value))
+            return
+        }
+        if closed {
             state.unlock()
-            _ = termLoop.leave()
+            receiver.resume(returning: SeedDelivery(ok: false, value: nil))
+            return
+        }
+        waiting.append((receiver, termLoop.counted))
+        state.unlock()
+        _ = termLoop.leave()
+    }
+
+    func receive() async -> SeedDelivery {
+        await withCheckedContinuation { take($0) }
+    }
+
+    func tryReceive() -> SeedDelivery {
+        state.lock()
+        let (hasItem, value) = popBuffer()
+        state.unlock()
+        return hasItem ? SeedDelivery(ok: true, value: value) : SeedDelivery(ok: false, value: nil)
+    }
+
+    func close() {
+        state.lock()
+        if closed {
+            state.unlock()
+            return
+        }
+        closed = true
+        var pending: [(CheckedContinuation<SeedDelivery, Never>, Bool)] = []
+        while let entry = popWaiter() {
+            pending.append(entry)
+        }
+        state.unlock()
+        let closedDelivery = SeedDelivery(ok: false, value: nil)
+        for (receiver, counted) in pending {
+            termLoop.wake(counted)
+            receiver.resume(returning: closedDelivery)
         }
     }
 
-    func receive() async -> Any {
-        await withCheckedContinuation { take($0) }
+    func isClosed() -> Bool {
+        state.lock()
+        let value = closed
+        state.unlock()
+        return value
     }
 }
 
 enum channel {
     static func make() -> SeedChannel { SeedChannel() }
-    static func send(_ target: SeedChannel, _ item: Any) async { target.send(item) }
-    static func receive(_ source: SeedChannel) async -> Any { await source.receive() }
-    static func close(_ target: SeedChannel) async {}
+    static func send(_ target: SeedChannel, _ item: Any) async -> Bool { target.send(item) }
+    static func sendNow(_ target: SeedChannel, _ item: Any) -> Bool { target.send(item) }
+    static func receive(_ source: SeedChannel) async -> SeedDelivery { await source.receive() }
+    static func tryReceive(_ source: SeedChannel) -> SeedDelivery { source.tryReceive() }
+    static func close(_ target: SeedChannel) async { target.close() }
+    static func isClosed(_ target: SeedChannel) -> Bool { target.isClosed() }
+    static func deliveryOk(_ delivery: SeedDelivery) -> Bool { delivery.ok }
+    static func deliveryItem(_ delivery: SeedDelivery) -> Any { delivery.value! }
 }

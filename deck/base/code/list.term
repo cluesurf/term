@@ -11,6 +11,7 @@ load @term/base/pair
 
 load @term/base/hash
   find hash
+  find get, name hash-get
   find get-or-default
 
 load @term/base/ordering
@@ -376,19 +377,36 @@ form list
 
     back total
 
+  # Deduplicate elements preserving first-occurrence order. Uses a linear scan
+  # for tiny lists (< 16 items) and hash-indexed O(N) lookup for larger lists.
   task unique
     take self
     like list, like t
 
     save out, make list
 
+    fork test
+      hook test, is-below(self.length, 16)
+      hold
+        walk self
+          take item, name value
+          save seen, out.includes(value)
+
+          fork test
+            hook test, is-equal(seen, false)
+            hold
+              out.push(value)
+
+        back out
+
+    save seen-map, make hash
+
     walk self
       take item, name value
-      save seen, out.includes(value)
-
       fork test
-        hook test, is-equal(seen, false)
-        hold
+        hook test, seen-map.has(value)
+        miss
+          seen-map.set(value, true)
           out.push(value)
 
     back out
@@ -431,11 +449,12 @@ task flatten
   back out
 
 # one pass of `sort`: each run of `width` items, from the front, merged with the run
-# after it
+# after it into the preallocated `destination` buffer (zero per-pass list allocation)
 task merge-pass
   mark private
   head t
   take source, like list, like t
+  take destination, like list, like t
   take width, like number
   take compare
     like task
@@ -445,11 +464,9 @@ task merge-pass
 
   have call is-minimum, read(width), code 1
 
-  like list, like t
-
   save n, source.length
-  save merged, make list
   save low, 0
+  save out-index, 0
 
   walk test, must call is-minimum, read(low), code 0
     hook test, is-below(low, n)
@@ -471,45 +488,54 @@ task merge-pass
           call subtract
             call add, read(middle), read high
             call add, read(i), read j
-        # `compare` may reach `source`, so the list's own length is tested on every
-        # turn, not only `middle` and `high`
+        # `compare` may reach `source` or `destination`, so both lengths are tested
+        # on every turn
         hook test
-          and and(is-below(i, middle), is-below(j, high))
-            and(is-below(i, source.length), is-below(j, source.length))
+          and
+            and(is-below(i, middle), is-below(j, high))
+            and
+              and(is-below(i, source.length), is-below(j, source.length))
+              is-below(out-index, destination.length)
         hook step
           save left, get(source, i)
           save right, get(source, j)
           fork test
             hook test, is-greater(compare(left, right))
             hold
-              merged.push(right)
+              destination.set(out-index, right)
+              save out-index, add(out-index, 1)
               save j, add(j, 1)
             miss
-              merged.push(left)
+              destination.set(out-index, left)
+              save out-index, add(out-index, 1)
               save i, add(i, 1)
       walk test
-        hook test, and(is-below(i, middle), is-below(i, source.length))
+        hook test
+          and
+            and(is-below(i, middle), is-below(i, source.length))
+            is-below(out-index, destination.length)
         hook step
-          merged.push(get(source, i))
+          destination.set(out-index, get(source, i))
+          save out-index, add(out-index, 1)
           save i, add(i, 1)
       walk test
-        hook test, and(is-below(j, high), is-below(j, source.length))
+        hook test
+          and
+            and(is-below(j, high), is-below(j, source.length))
+            is-below(out-index, destination.length)
         hook step
-          merged.push(get(source, j))
+          destination.set(out-index, get(source, j))
+          save out-index, add(out-index, 1)
           save j, add(j, 1)
       save low, high
 
-  back merged
-
 # a new list holding the items in the order `compare` gives, STABLE: items it calls
 # equal keep the order they came in.
-# A bottom-up merge sort written in Term, so it is the same algorithm, the same
-# comparisons in the same order and the
-# same answer on every backend, which a host sort does not promise (none of them
-# says which equal item comes first,
-# and their text orders differ). `ordering/from-numbers` and `ordering/from-texts`
-# are the usual comparators; text
-# sorts by code point. The input is left as it was
+# A bottom-up two-buffer ping-pong merge sort written in Term, so it is the same
+# algorithm, the same comparisons in the same order and the same answer on every
+# backend, allocating only two buffers instead of O(log n) lists. `ordering/from-numbers`
+# and `ordering/from-texts` are the usual comparators; text sorts by code point.
+# The input is left as it was
 task sort
   head t
   take items, like list, like t
@@ -521,16 +547,18 @@ task sort
   like list, like t
 
   save source, make list
+  save destination, make list
 
   walk items
     take site, name item
     source.push(item)
+    destination.push(item)
 
   save total, source.length
   save width, 1
 
-  # each pass merges runs of `width` into runs of twice that, until one run is the
-  # whole list
+  # each pass merges runs of `width` into runs of twice that, ping-ponging between
+  # `source` and `destination` until one run is the whole list
   walk test, must call is-minimum, read(width), code 1
     must call is-maximum, read(width), call add, read(total), code 1
 
@@ -540,7 +568,10 @@ task sort
         read width
     hook test, is-below(width, total)
     hook step
-      save source, merge-pass(source, width, compare)
+      merge-pass(source, destination, width, compare)
+      save previous, source
+      save source, destination
+      save destination, previous
       # doubled, and capped at the whole list, which ends the walk the same way and
       # keeps its measure natural
       save doubled, multiply(width, 2)
@@ -555,25 +586,10 @@ task sort
 
   back source
 
-# orders two keyed items by their keys, for `sort-by`
-task by-first-key
-  head t
-  mark private
-  take left
-    like pair
-      head number
-      head t
-  take right
-    like pair
-      head number
-      head t
-  like ordering
-
-  back from-numbers(left.first, right.first)
-
 # a new list in the order of the number `key` gives each item, STABLE like `sort`,
-# which it is. `key` runs once per
-# item, not once per comparison. The input is left as it was
+# which it is. `key` runs once per item, not once per comparison. Sorts pure integer
+# indices over the precomputed key array to avoid pair allocations and item cloning
+# during merge passes. The input is left as it was
 task sort-by
   head t
   take items, like list, like t
@@ -583,21 +599,40 @@ task sort-by
       like number
   like list, like t
 
-  save keyed, make list
+  save keys, make list
+  save indices, make list
+  save position, 0
 
   walk items
     take site, name item
-    keyed.push
-      make pair
-        bind first, key(item)
-        bind second, item
+    keys.push(key(item))
+    indices.push(position)
+    save position, add(position, 1)
 
-  save sorted, sort(keyed, by-first-key)
+  save sorted-indices
+    sort indices
+      task
+        take left-index, like number
+        take right-index, like number
+        like ordering
+
+        fork test
+          hook test
+            and
+              and(is-minimum(left-index, 0), is-below(left-index, keys.length))
+              and(is-minimum(right-index, 0), is-below(right-index, keys.length))
+          hold
+            back from-numbers(get(keys, left-index), get(keys, right-index))
+        back from-numbers(left-index, right-index)
+
   save out, make list
 
-  walk sorted
-    take site, name entry
-    out.push(entry.second)
+  walk sorted-indices
+    take site, name index
+    fork test
+      hook test, and(is-minimum(index, 0), is-below(index, items.length))
+      hold
+        out.push(get(items, index))
 
   back out
 
@@ -726,7 +761,8 @@ task window
   back out
 
 # the items gathered by the key each one gives, in the order each key first
-# appeared; each group keeps the items' order
+# appeared; each group keeps the items' order and allocates a group list lazily
+# only when a key is first observed.
 task group-by
   head t
   head k
@@ -745,16 +781,14 @@ task group-by
     take site, name item
     save key, key-of(item)
 
-    fork test
-      hook test, out.has(key)
-      miss
-        out.set(key, take-first(items, 0))
-
-    # read back through the typed `get-or-default`, so the group is a list on
-    # every backend; the host `get`
-    # left it untyped and Swift could not push to it
-    save group, get-or-default(out, key, take-first(items, 0))
-    group.push(item)
+    fork case, hash-get(out, key)
+      case some
+        link value, name group
+        group.push(item)
+      case none
+        save fresh, take-first(items, 0)
+        fresh.push(item)
+        out.set(key, fresh)
 
   back out
 

@@ -1,0 +1,174 @@
+# Incremental UTF-8 decoder for chunked byte streams (files, sockets, pipes).
+# Holds 1 to 3 trailing bytes of a multi-byte scalar split across chunk
+# boundaries until the next chunk completes it, so multi-byte characters
+# never corrupt into U+FFFD on chunk boundaries.
+mark unstable
+
+load @term/base/bytes
+  find concat
+  find decode-utf8
+  find decode-utf8-lossy
+  find from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find to-byte-list
+
+load @term/base/list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+form utf8-stream-decoder
+  link pending, like bytes
+
+# Create a fresh incremental UTF-8 stream decoder with an empty pending buffer.
+task make-utf8-decoder
+  like utf8-stream-decoder
+
+  back make utf8-stream-decoder, bind pending, from-text('')
+
+# Count how many trailing bytes (0 to 3) at the end of `data` start an
+# incomplete valid UTF-8 sequence that needs more bytes from the next chunk.
+task incomplete-utf8-tail
+  take data, like bytes
+  like number
+
+  save total, bytes-length(data)
+
+  fork test, is-equal(total, 0)
+    hold
+      back 0
+
+  save window, 3
+
+  fork test, is-below(total, 3)
+    hold
+      save window, total
+
+  save tail-slice, bytes-slice(data, subtract(total, window), total)
+  save octets, to-byte-list(tail-slice)
+  save count, octets.length
+  save limit, add(count, 1)
+  save back-offset, 1
+
+  walk test
+    hook test, is-below(back-offset, limit)
+    hook step
+      save byte, get(octets, subtract(count, back-offset))
+      save is-continuation, and(is-minimum(byte, 128), is-maximum(byte, 191))
+
+      fork test, not(is-continuation)
+        hold
+          save needed, 1
+
+          fork test
+            hook test, and(is-minimum(byte, 240), is-maximum(byte, 244))
+            hold
+              save needed, 4
+            hook test, and(is-minimum(byte, 224), is-maximum(byte, 239))
+            hold
+              save needed, 3
+            hook test, and(is-minimum(byte, 194), is-maximum(byte, 223))
+            hold
+              save needed, 2
+
+          fork test, is-above(needed, back-offset)
+            hold
+              back back-offset
+            miss
+              back 0
+
+      save back-offset, add(back-offset, 1)
+
+  back 0
+
+# Decode one incoming byte chunk in lossy streaming mode, holding any
+# incomplete trailing multi-byte sequence inside `decoder.pending`.
+task decode-chunk
+  take decoder, like utf8-stream-decoder
+  take chunk, like bytes
+  like text
+
+  save combined, chunk
+
+  fork test, is-above(bytes-length(decoder.pending), 0)
+    hold
+      save combined, concat(decoder.pending, chunk)
+
+  save total, bytes-length(combined)
+
+  fork test, is-equal(total, 0)
+    hold
+      save decoder.pending, from-text('')
+      back ''
+
+  save tail, incomplete-utf8-tail(combined)
+  save keep, subtract(total, tail)
+  save decoder.pending, bytes-slice(combined, keep, total)
+
+  fork test, is-equal(keep, 0)
+    hold
+      back ''
+
+  back decode-utf8-lossy(bytes-slice(combined, 0, keep))
+
+# Flush any remaining trailing bytes at end-of-stream in lossy mode (replacing
+# truncated trailing bytes with U+FFFD).
+task decode-finish
+  take decoder, like utf8-stream-decoder
+  like text
+
+  save remaining, decoder.pending
+  save decoder.pending, from-text('')
+
+  fork test, is-equal(bytes-length(remaining), 0)
+    hold
+      back ''
+
+  back decode-utf8-lossy(remaining)
+
+# Decode one incoming byte chunk in strict mode, returning `none` if any
+# complete sequence is ill-formed UTF-8 while holding incomplete tail bytes.
+task decode-chunk-strict
+  take decoder, like utf8-stream-decoder
+  take chunk, like bytes
+  like maybe, like text
+
+  save combined, chunk
+
+  fork test, is-above(bytes-length(decoder.pending), 0)
+    hold
+      save combined, concat(decoder.pending, chunk)
+
+  save total, bytes-length(combined)
+
+  fork test, is-equal(total, 0)
+    hold
+      save decoder.pending, from-text('')
+      back make some, bind value, ''
+
+  save tail, incomplete-utf8-tail(combined)
+  save keep, subtract(total, tail)
+  save decoder.pending, bytes-slice(combined, keep, total)
+
+  fork test, is-equal(keep, 0)
+    hold
+      back make some, bind value, ''
+
+  back decode-utf8(bytes-slice(combined, 0, keep))
+
+# Finish strict streaming decode: returns `none` if truncated trailing bytes
+# remain uncompleted at end-of-stream.
+task decode-finish-strict
+  take decoder, like utf8-stream-decoder
+  like maybe, like text
+
+  save remaining, decoder.pending
+  save decoder.pending, from-text('')
+
+  fork test, is-above(bytes-length(remaining), 0)
+    hold
+      back make none
+
+  back make some, bind value, ''

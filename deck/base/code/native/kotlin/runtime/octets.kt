@@ -1,21 +1,229 @@
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 import java.util.Base64
+
+class TermByteBuilder(initialCapacity: Int = 256) {
+    private var buffer = ByteArray(if (initialCapacity < 256) 256 else initialCapacity)
+    var count: Int = 0
+
+    fun reserve(additional: Int) {
+        if (additional <= 0) {
+            return
+        }
+        val needed = count + additional
+        if (needed <= buffer.size) {
+            return
+        }
+        var capacity = if (buffer.size < 256) 256 else buffer.size
+        while (capacity < needed) {
+            capacity *= 2
+        }
+        buffer = buffer.copyOf(capacity)
+    }
+
+    fun append(chunk: ByteArray) {
+        reserve(chunk.size)
+        System.arraycopy(chunk, 0, buffer, count, chunk.size)
+        count += chunk.size
+    }
+
+    fun appendByte(byte: Long) {
+        reserve(1)
+        buffer[count] = (byte and 0xffL).toByte()
+        count += 1
+    }
+
+    fun appendText(text: String) {
+        if (text.isEmpty()) {
+            return
+        }
+        val encoded = text.toByteArray(Charsets.UTF_8)
+        append(encoded)
+    }
+
+    fun clear() {
+        count = 0
+    }
+
+    fun finish(): ByteArray = buffer.copyOf(count)
+}
 
 // Raw byte buffers over kotlin. The currency value is ByteArray.
 object octets {
-    fun fromText(text: String): ByteArray = text.toByteArray(Charsets.UTF_8)
-    fun toText(value: ByteArray): String = String(value, Charsets.UTF_8)
     private val digits = "0123456789abcdef".toCharArray()
-    // two digits per byte from a table into one CharArray: it formatted each byte with String.format, which parses
-    // the format string again for every byte
+    private val base64Table = IntArray(128) { -1 }.also { table ->
+        val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        for (i in alphabet.indices) {
+            table[alphabet[i].code] = i
+        }
+    }
+
+    private fun hexNibble(ch: Char): Int {
+        val code = ch.code
+        return when {
+            code in 48..57 -> code - 48
+            code in 65..70 -> code - 55
+            code in 97..102 -> code - 87
+            else -> -1
+        }
+    }
+
+    fun fromText(text: String): ByteArray = text.toByteArray(Charsets.UTF_8)
+
+    fun toText(value: ByteArray): String = String(value, Charsets.UTF_8)
+
+    fun isValidText(value: ByteArray): Boolean {
+        val decoder = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+        return try {
+            decoder.decode(ByteBuffer.wrap(value))
+            true
+        } catch (e: Throwable) {
+            false
+        }
+    }
+
     fun toHex(value: ByteArray): String {
         val out = CharArray(value.size * 2)
-        for (i in value.indices) { val b = value[i].toInt() and 0xff; out[i * 2] = digits[b ushr 4]; out[i * 2 + 1] = digits[b and 0xf] }
+        for (i in value.indices) {
+            val b = value[i].toInt() and 0xff
+            out[i * 2] = digits[b ushr 4]
+            out[i * 2 + 1] = digits[b and 0xf]
+        }
         return String(out)
     }
-    fun fromHex(text: String): ByteArray = ByteArray(text.length / 2) { ((Character.digit(text[it * 2], 16) shl 4) or Character.digit(text[it * 2 + 1], 16)).toByte() }
+
+    fun isValidHex(text: String): Boolean {
+        val len = text.length
+        if ((len and 1) != 0) {
+            return false
+        }
+        for (i in 0 until len) {
+            if (hexNibble(text[i]) < 0) {
+                return false
+            }
+        }
+        return true
+    }
+
+    fun fromHex(text: String): ByteArray {
+        val len = text.length
+        if (len == 0 || (len and 1) != 0) {
+            return ByteArray(0)
+        }
+        val out = ByteArray(len / 2)
+        for (i in out.indices) {
+            val hi = hexNibble(text[i * 2])
+            val lo = hexNibble(text[i * 2 + 1])
+            if (hi < 0 || lo < 0) {
+                return ByteArray(0)
+            }
+            out[i] = ((hi shl 4) or lo).toByte()
+        }
+        return out
+    }
+
     fun toBase64(value: ByteArray): String = Base64.getEncoder().encodeToString(value)
-    fun fromBase64(text: String): ByteArray = Base64.getDecoder().decode(text)
+
+    fun isValidBase64(text: String): Boolean {
+        val len = text.length
+        if (len == 0) {
+            return true
+        }
+        if ((len and 3) != 0) {
+            return false
+        }
+        val pad = if (text[len - 1] == '=') {
+            if (text[len - 2] == '=') 2 else 1
+        } else {
+            0
+        }
+        val dataEnd = len - pad
+        for (i in 0 until dataEnd) {
+            val code = text[i].code
+            if (code >= 128 || base64Table[code] < 0) {
+                return false
+            }
+        }
+        if (pad == 2) {
+            val v1 = base64Table[text[len - 3].code]
+            if ((v1 and 0x0f) != 0) {
+                return false
+            }
+        } else if (pad == 1) {
+            val v2 = base64Table[text[len - 2].code]
+            if ((v2 and 0x03) != 0) {
+                return false
+            }
+        }
+        return true
+    }
+
+    fun fromBase64(text: String): ByteArray {
+        if (text.isEmpty() || !isValidBase64(text)) {
+            return ByteArray(0)
+        }
+        return try {
+            Base64.getDecoder().decode(text)
+        } catch (e: Throwable) {
+            ByteArray(0)
+        }
+    }
+
     fun length(value: ByteArray): Long = value.size.toLong()
+
     fun concat(left: ByteArray, right: ByteArray): ByteArray = left + right
-    fun slice(value: ByteArray, start: Long, end: Long): ByteArray = value.copyOfRange(start.toInt(), end.toInt())
+
+    fun join(chunks: MutableList<ByteArray>): ByteArray {
+        var total = 0
+        for (chunk in chunks) {
+            total += chunk.size
+        }
+        val out = ByteArray(total)
+        var offset = 0
+        for (chunk in chunks) {
+            System.arraycopy(chunk, 0, out, offset, chunk.size)
+            offset += chunk.size
+        }
+        return out
+    }
+
+    fun slice(value: ByteArray, start: Long, end: Long): ByteArray {
+        val len = value.size
+        val lo = start.coerceIn(0L, len.toLong()).toInt()
+        val hi = end.coerceIn(lo.toLong(), len.toLong()).toInt()
+        if (lo >= hi) {
+            return ByteArray(0)
+        }
+        return value.copyOfRange(lo, hi)
+    }
+
+    fun builderMake(): TermByteBuilder = TermByteBuilder(256)
+
+    fun builderReserve(handle: TermByteBuilder, additional: Long) {
+        if (additional > 0L) {
+            handle.reserve(additional.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+        }
+    }
+
+    fun builderAppend(handle: TermByteBuilder, chunk: ByteArray) {
+        handle.append(chunk)
+    }
+
+    fun builderAppendByte(handle: TermByteBuilder, byte: Long) {
+        handle.appendByte(byte)
+    }
+
+    fun builderAppendText(handle: TermByteBuilder, text: String) {
+        handle.appendText(text)
+    }
+
+    fun builderLength(handle: TermByteBuilder): Long = handle.count.toLong()
+
+    fun builderClear(handle: TermByteBuilder) {
+        handle.clear()
+    }
+
+    fun builderFinish(handle: TermByteBuilder): ByteArray = handle.finish()
 }

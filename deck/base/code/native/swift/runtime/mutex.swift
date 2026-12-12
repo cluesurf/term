@@ -14,8 +14,26 @@ import Foundation
 final class SeedMutex: @unchecked Sendable {
     private let state = NSLock()
     private var held = false
-    // each waiter, and whether the loop counts it
-    private var waiting: [(CheckedContinuation<Void, Never>, Bool)] = []
+    // each waiter, and whether the loop counts it; O(1) head-index queue
+    private var waiting: [(CheckedContinuation<Void, Never>, Bool)?] = []
+    private var waitHead = 0
+
+    private func popWaiter() -> (CheckedContinuation<Void, Never>, Bool)? {
+        guard waitHead < waiting.count else {
+            return nil
+        }
+        let entry = waiting[waitHead]
+        waiting[waitHead] = nil
+        waitHead += 1
+        if waitHead == waiting.count {
+            waiting.removeAll(keepingCapacity: false)
+            waitHead = 0
+        } else if waitHead > 32 && waitHead * 2 > waiting.count {
+            waiting.removeFirst(waitHead)
+            waitHead = 0
+        }
+        return entry
+    }
 
     // takes the mutex and resumes at once, or queues the waiter for the unlock that hands it over
     private func acquire(_ waiter: CheckedContinuation<Void, Never>) {
@@ -39,15 +57,14 @@ final class SeedMutex: @unchecked Sendable {
     func unlock() {
         state.lock()
 
-        if waiting.isEmpty {
-            held = false
-            state.unlock()
-        } else {
+        if let (next, counted) = popWaiter() {
             // the mutex stays held: it passes to the next waiter
-            let (next, counted) = waiting.removeFirst()
             state.unlock()
             termLoop.wake(counted)
             next.resume()
+        } else {
+            held = false
+            state.unlock()
         }
     }
 }

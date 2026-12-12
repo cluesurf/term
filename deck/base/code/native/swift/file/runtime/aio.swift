@@ -35,15 +35,20 @@ enum aio {
     return answer
   }
 
-  // An open file: its descriptor and the cursor `seek` moves. Reads and writes are positional (pread / pwrite) at
-  // the cursor. A class, not a struct, because the emitted `file` record holds it and every emitted record is a
-  // value: two copies of the record must be two views of ONE open file, not two cursors.
+  // An open file: its descriptor, cursor, append mode, streaming UTF-8 tail, and last OS refusal guarded by NSLock.
+  // `descriptor` is cleared to -1 before closing so double-close can never close an unrelated reused OS fd.
   final class Handle: @unchecked Sendable {
-    let descriptor: Int32
+    let lock = NSLock()
+    var descriptor: Int32
     var at: Int64
-    init(descriptor: Int32, at: Int64) {
+    let append: Bool
+    var tail: [UInt8] = []
+    var refusal: [String]
+    init(descriptor: Int32, at: Int64, append: Bool, refusal: [String]) {
       self.descriptor = descriptor
       self.at = at
+      self.append = append
+      self.refusal = refusal
     }
   }
 
@@ -51,7 +56,8 @@ enum aio {
   // `tail` holds the bytes of a character a chunk boundary split, until the next chunk completes it (decision 067
   // section 3, term-self-host-001-0380)
   final class Reader: @unchecked Sendable {
-    let descriptor: Int32
+    let lock = NSLock()
+    var descriptor: Int32
     var at: Int64
     var left: Int64?
     var tail: [UInt8] = []
@@ -63,7 +69,8 @@ enum aio {
   }
 
   final class Writer: @unchecked Sendable {
-    let descriptor: Int32
+    let lock = NSLock()
+    var descriptor: Int32
     var at: Int64
     init(descriptor: Int32, at: Int64) {
       self.descriptor = descriptor
@@ -308,6 +315,14 @@ enum aio {
 
   // ---- handle ----
 
+  private static func closedRefusal(_ step: String) -> [String] {
+    ["EBADF", step, "file handle is closed"]
+  }
+
+  private static func invalidOpenRefusal(_ message: String) -> [String] {
+    ["EINVAL", "open", message]
+  }
+
   static func handleOpen(
     _ path: String,
     _ read: Bool,
@@ -317,68 +332,248 @@ enum aio {
     _ clear: Bool
   ) async -> Handle {
     await handBack {
-      var flags = O_RDWR
+      if !read && !write {
+        return Handle(descriptor: -1, at: 0, append: false, refusal: invalidOpenRefusal("read or write must be true"))
+      }
+      if !write && (create || clear || append) {
+        return Handle(descriptor: -1, at: 0, append: false, refusal: invalidOpenRefusal("write must be true when create, clear, or append is true"))
+      }
+      if append && clear {
+        return Handle(descriptor: -1, at: 0, append: false, refusal: invalidOpenRefusal("append and clear cannot both be true"))
+      }
+
+      var flags: Int32 = (read && write) ? O_RDWR : (write ? O_WRONLY : O_RDONLY)
       if create { flags |= O_CREAT }
-      if clear && !append { flags |= O_TRUNC }
+      if clear { flags |= O_TRUNC }
+      if append { flags |= O_APPEND }
 
       let descriptor = Foundation.open(path, flags, 0o644)
       if descriptor < 0 {
-        fatalError("file handle open: \(path)")
+        return Handle(descriptor: -1, at: 0, append: append, refusal: refused(errno, "open"))
       }
 
-      // appending starts at the end, everything else at the start, which is what the open flags mean elsewhere
-      let start: Int64 = append ? Int64(Foundation.lseek(descriptor, 0, SEEK_END)) : 0
+      // appending starts at the end, everything else at the start
+      var start: Int64 = 0
+      if append {
+        let end = Foundation.lseek(descriptor, 0, SEEK_END)
+        start = end >= 0 ? Int64(end) : 0
+      }
 
-      return Handle(descriptor: descriptor, at: start)
+      return Handle(descriptor: descriptor, at: start, append: append, refusal: carried())
     }
   }
 
+  static func handleRefusal(_ file: Handle) -> [String] {
+    file.lock.lock()
+    let current = file.refusal
+    file.lock.unlock()
+    return current
+  }
+
+  // Idempotent close: clears descriptor to -1 under lock before calling Foundation.close so a second close can never
+  // close an unrelated reused OS file descriptor.
   static func handleClose(_ file: Handle) async {
-    await handBack { _ = Foundation.close(file.descriptor) }
+    await handBack {
+      file.lock.lock()
+      file.refusal = carried()
+      file.tail = []
+      let fd = file.descriptor
+      file.descriptor = -1
+      file.lock.unlock()
+
+      if fd >= 0 {
+        if Foundation.close(fd) < 0 {
+          let err = errno
+          file.lock.lock()
+          file.refusal = refused(err, "close")
+          file.lock.unlock()
+        }
+      }
+    }
   }
 
   static func handleRead(_ file: Handle, _ size: Int) async -> String {
     await handBack {
-      let bytes = readAt(file.descriptor, size, at: file.at)
-      file.at += Int64(bytes.count)
-      return String(decoding: bytes, as: UTF8.self)
+      file.lock.lock()
+      defer { file.lock.unlock() }
+      file.refusal = carried()
+
+      let fd = file.descriptor
+      guard fd >= 0 else {
+        file.refusal = closedRefusal("read")
+        return ""
+      }
+
+      guard size > 0 else { return "" }
+
+      while true {
+        var buffer = [UInt8](repeating: 0, count: size)
+        let count = buffer.withUnsafeMutableBytes { chunk in
+          Foundation.pread(fd, chunk.baseAddress, size, off_t(file.at))
+        }
+        if count < 0 {
+          file.refusal = refused(errno, "read")
+          return ""
+        }
+        if count == 0 {
+          let rest = file.tail
+          file.tail = []
+          return String(decoding: rest, as: UTF8.self)
+        }
+        file.at += Int64(count)
+        let bytes = file.tail + Array(buffer[0..<count])
+        let keep = bytes.count - incompleteTail(bytes)
+        file.tail = Array(bytes[keep...])
+        if keep > 0 {
+          return String(decoding: bytes[..<keep], as: UTF8.self)
+        }
+      }
+    }
+  }
+
+  static func handleReadBytes(_ file: Handle, _ size: Int) async -> Data {
+    await handBack {
+      file.lock.lock()
+      defer { file.lock.unlock() }
+      file.refusal = carried()
+
+      let fd = file.descriptor
+      guard fd >= 0 else {
+        file.refusal = closedRefusal("read")
+        return Data()
+      }
+
+      guard size > 0 else { return Data() }
+
+      var buffer = [UInt8](repeating: 0, count: size)
+      let count = buffer.withUnsafeMutableBytes { chunk in
+        Foundation.pread(fd, chunk.baseAddress, size, off_t(file.at))
+      }
+      if count < 0 {
+        file.refusal = refused(errno, "read")
+        return Data()
+      }
+      if count == 0 {
+        return Data()
+      }
+      file.at += Int64(count)
+      return Data(buffer[0..<count])
     }
   }
 
   static func handleWrite(_ file: Handle, _ data: String) async -> Int {
     await handBack {
+      file.lock.lock()
+      defer { file.lock.unlock() }
+      file.refusal = carried()
+
+      let fd = file.descriptor
+      guard fd >= 0 else {
+        file.refusal = closedRefusal("write")
+        return 0
+      }
+
       let bytes = Array(data.utf8)
-      let count = writeAll(file.descriptor, bytes, at: file.at)
-      guard count == bytes.count else { return 0 }
-      file.at += Int64(count)
-      return count
+      var done = 0
+      while done < bytes.count {
+        let count = bytes[done...].withUnsafeBytes { chunk -> Int in
+          if file.append {
+            return Foundation.write(fd, chunk.baseAddress, chunk.count)
+          }
+          return Foundation.pwrite(fd, chunk.baseAddress, chunk.count, off_t(file.at + Int64(done)))
+        }
+        if count < 0 {
+          file.refusal = refused(errno, "write")
+          return 0
+        }
+        if count == 0 {
+          file.refusal = ["EIO", "write", "short write"]
+          return 0
+        }
+        done += count
+      }
+
+      if file.append {
+        var info = Foundation.stat()
+        if Foundation.fstat(fd, &info) == 0 {
+          file.at = Int64(info.st_size)
+        } else {
+          file.at += Int64(done)
+        }
+      } else {
+        file.at += Int64(done)
+      }
+      return done
     }
   }
 
   // `frame` is "start" (absolute), "relative" (from the cursor) or "end" (back from the end)
   static func handleSeek(_ file: Handle, _ offset: Int, _ frame: String) async {
     await handBack {
+      file.lock.lock()
+      defer { file.lock.unlock() }
+      file.refusal = carried()
+
+      let fd = file.descriptor
+      guard fd >= 0 else {
+        file.refusal = closedRefusal("seek")
+        return
+      }
+
       switch frame {
       case "relative":
-        file.at += Int64(offset)
+        file.at = max(0, file.at + Int64(offset))
       case "end":
         var info = Foundation.stat()
-        let size = Foundation.fstat(file.descriptor, &info) == 0 ? Int64(info.st_size) : 0
-        file.at = size - Int64(offset)
+        guard Foundation.fstat(fd, &info) == 0 else {
+          file.refusal = refused(errno, "seek")
+          return
+        }
+        file.at = max(0, Int64(info.st_size) - Int64(offset))
       default:
         file.at = Int64(max(0, offset))
       }
+      file.tail = []
     }
   }
 
   static func handleFlush(_ file: Handle) async {
-    await handBack { _ = Foundation.fsync(file.descriptor) }
+    await handBack {
+      file.lock.lock()
+      defer { file.lock.unlock() }
+      file.refusal = carried()
+
+      let fd = file.descriptor
+      guard fd >= 0 else {
+        file.refusal = closedRefusal("flush")
+        return
+      }
+
+      if Foundation.fsync(fd) < 0 {
+        file.refusal = refused(errno, "flush")
+      }
+    }
   }
 
   static func handleClear(_ file: Handle, _ size: Int) async {
     await handBack {
-      _ = Foundation.ftruncate(file.descriptor, off_t(max(0, size)))
-      file.at = min(file.at, Int64(max(0, size)))
+      file.lock.lock()
+      defer { file.lock.unlock() }
+      file.refusal = carried()
+
+      let fd = file.descriptor
+      guard fd >= 0 else {
+        file.refusal = closedRefusal("clear")
+        return
+      }
+
+      let kept = max(0, size)
+      if Foundation.ftruncate(fd, off_t(kept)) < 0 {
+        file.refusal = refused(errno, "clear")
+        return
+      }
+      file.at = min(file.at, Int64(kept))
+      file.tail = []
     }
   }
 
@@ -387,21 +582,26 @@ enum aio {
   static func readerOpen(_ path: String, _ start: Int, _ size: Int) async -> Reader {
     await handBack {
       let descriptor = Foundation.open(path, O_RDONLY)
-      if descriptor < 0 {
-        fatalError("file reader open: \(path)")
-      }
-
       return Reader(descriptor: descriptor, at: Int64(max(0, start)), left: size > 0 ? Int64(size) : nil)
     }
   }
 
-  // how many trailing bytes begin a character the bytes do not complete: 0 to 3
+  // how many trailing bytes begin a valid UTF-8 character the bytes do not complete: 0 to 3
   private static func incompleteTail(_ bytes: [UInt8]) -> Int {
     var back = 1
     while back <= min(bytes.count, 3) {
       let byte = bytes[bytes.count - back]
       if byte & 0xC0 != 0x80 {
-        let need = byte >= 0xF0 ? 4 : byte >= 0xE0 ? 3 : byte >= 0xC0 ? 2 : 1
+        let need: Int
+        if byte >= 0xF0 && byte <= 0xF4 {
+          need = 4
+        } else if byte >= 0xE0 && byte <= 0xEF {
+          need = 3
+        } else if byte >= 0xC2 && byte <= 0xDF {
+          need = 2
+        } else {
+          need = 1
+        }
         return need > back ? back : 0
       }
       back += 1
@@ -414,6 +614,10 @@ enum aio {
   // A chunk that decoded to nothing while bytes were read reads on, so the empty text only ever means the end
   static func readerNext(_ stream: Reader) async -> String {
     await handBack {
+      stream.lock.lock()
+      defer { stream.lock.unlock() }
+      guard stream.descriptor >= 0 else { return "" }
+
       while true {
         var want: Int64 = 65536
         if let left = stream.left {
@@ -445,18 +649,45 @@ enum aio {
     }
   }
 
+  static func readerNextBytes(_ stream: Reader) async -> Data {
+    await handBack {
+      stream.lock.lock()
+      defer { stream.lock.unlock() }
+      guard stream.descriptor >= 0 else { return Data() }
+
+      var want: Int64 = 65536
+      if let left = stream.left {
+        want = max(0, min(left, 65536))
+      }
+      let read = readAt(stream.descriptor, Int(want), at: stream.at)
+      if read.isEmpty {
+        return Data()
+      }
+      stream.at += Int64(read.count)
+      if let left = stream.left {
+        stream.left = left - Int64(read.count)
+      }
+      return Data(read)
+    }
+  }
+
   static func readerClose(_ stream: Reader) async {
-    await handBack { _ = Foundation.close(stream.descriptor) }
+    await handBack {
+      stream.lock.lock()
+      let fd = stream.descriptor
+      stream.descriptor = -1
+      stream.tail = []
+      stream.lock.unlock()
+      if fd >= 0 {
+        _ = Foundation.close(fd)
+      }
+    }
   }
 
   static func writerOpen(_ path: String, _ append: Bool) async -> Writer {
     await handBack {
       let descriptor = Foundation.open(path, O_WRONLY | O_CREAT | (append ? 0 : O_TRUNC), 0o644)
-      if descriptor < 0 {
-        fatalError("file writer open: \(path)")
-      }
-
-      let start: Int64 = append ? Int64(Foundation.lseek(descriptor, 0, SEEK_END)) : 0
+      let start: Int64 = (descriptor >= 0 && append) ? Int64(max(0, Foundation.lseek(descriptor, 0, SEEK_END))) : 0
 
       return Writer(descriptor: descriptor, at: start)
     }
@@ -464,6 +695,9 @@ enum aio {
 
   static func writerPush(_ stream: Writer, _ data: String) async {
     await handBack {
+      stream.lock.lock()
+      defer { stream.lock.unlock() }
+      guard stream.descriptor >= 0 else { return }
       let bytes = Array(data.utf8)
       let count = writeAll(stream.descriptor, bytes, at: stream.at)
       stream.at += Int64(count)
@@ -471,6 +705,14 @@ enum aio {
   }
 
   static func writerClose(_ stream: Writer) async {
-    await handBack { _ = Foundation.close(stream.descriptor) }
+    await handBack {
+      stream.lock.lock()
+      let fd = stream.descriptor
+      stream.descriptor = -1
+      stream.lock.unlock()
+      if fd >= 0 {
+        _ = Foundation.close(fd)
+      }
+    }
   }
 }

@@ -1,62 +1,157 @@
 // Channel runtime over a queue the program's one loop owns. The opaque handle a seed channel holds is a SeedChannel,
-// an Rc'd buffer of messages (Clone, so every holder shares the one queue). A message is any Term value, boxed as the
-// unknown (`Rc<dyn Any>`): the public `channel` form is what types it, by a downcast on the way out. send never blocks
-// (unbounded); receive waits for the next value. Reached only through the public channel API.
-//
-// The queue is the loop's own (note/project/term/decision/001-native-work-hands-back-to-the-loop.md), never a tokio
-// channel. `__term_block_on` polls every waiting future each round with a no-op waker and stops with the defect when a
-// round ends no wait. A tokio receive that took a message counted nothing, so two jobs passing messages back and forth
-// stopped there although each round moved a message (item 1155). A receive here counts as an ended wait.
+// an Rc'd buffer of messages with close state and waiter wakers. A message is any Term value, boxed as `Rc<dyn Any>`:
+// the public `channel` form types it by a downcast on the way out only when `delivery_ok` is true.
 mod channel {
     use std::any::Any;
     use std::cell::RefCell;
     use std::collections::VecDeque;
+    use std::future::Future;
+    use std::pin::Pin;
     use std::rc::Rc;
+    use std::task::{Context, Poll, Waker};
+
+    struct ChannelState {
+        queue: VecDeque<Rc<dyn Any>>,
+        waiters: VecDeque<Rc<RefCell<Option<Waker>>>>,
+        closed: bool,
+    }
 
     #[derive(Clone)]
     pub struct SeedChannel {
-        queue: Rc<RefCell<VecDeque<Rc<dyn Any>>>>,
+        state: Rc<RefCell<ChannelState>>,
+    }
+
+    #[derive(Clone)]
+    pub struct SeedDelivery {
+        item: Option<Rc<dyn Any>>,
     }
 
     pub fn make() -> SeedChannel {
         SeedChannel {
-            queue: Rc::new(RefCell::new(VecDeque::new())),
+            state: Rc::new(RefCell::new(ChannelState {
+                queue: VecDeque::new(),
+                waiters: VecDeque::new(),
+                closed: false,
+            })),
         }
     }
 
-    pub async fn send(target: SeedChannel, item: Rc<dyn Any>) {
-        target.queue.borrow_mut().push_back(item);
+    pub fn send_now(target: SeedChannel, item: Rc<dyn Any>) -> bool {
+        let waiter = {
+            let mut state = target.state.borrow_mut();
+            if state.closed {
+                return false;
+            }
+            state.queue.push_back(item);
+            let mut found = None;
+            while let Some(slot) = state.waiters.pop_front() {
+                if let Some(waker) = slot.borrow_mut().take() {
+                    found = Some(waker);
+                    break;
+                }
+            }
+            found
+        };
+        crate::__term_progressed();
+        if let Some(waker) = waiter {
+            waker.wake();
+        }
+        true
     }
 
-    // the next message, once one is queued: re-polled by the loop each round until then
+    pub async fn send(target: SeedChannel, item: Rc<dyn Any>) -> bool {
+        send_now(target, item)
+    }
+
     struct Next {
         source: SeedChannel,
+        ticket: Option<Rc<RefCell<Option<Waker>>>>,
     }
 
-    impl std::future::Future for Next {
-        type Output = Rc<dyn Any>;
-        fn poll(
-            self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Rc<dyn Any>> {
-            let item = self.source.queue.borrow_mut().pop_front();
-            match item {
-                Some(item) => {
-                    crate::__term_progressed();
-                    std::task::Poll::Ready(item)
+    impl Future for Next {
+        type Output = SeedDelivery;
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<SeedDelivery> {
+            let mut state = self.source.state.borrow_mut();
+            if let Some(item) = state.queue.pop_front() {
+                drop(state);
+                if let Some(ticket) = self.ticket.take() {
+                    ticket.borrow_mut().take();
                 }
-                None => {
-                    cx.waker().wake_by_ref();
-                    std::task::Poll::Pending
+                crate::__term_progressed();
+                return Poll::Ready(SeedDelivery { item: Some(item) });
+            }
+            if state.closed {
+                drop(state);
+                if let Some(ticket) = self.ticket.take() {
+                    ticket.borrow_mut().take();
                 }
+                crate::__term_progressed();
+                return Poll::Ready(SeedDelivery { item: None });
+            }
+            if let Some(ticket) = &self.ticket {
+                *ticket.borrow_mut() = Some(cx.waker().clone());
+            } else {
+                let ticket = Rc::new(RefCell::new(Some(cx.waker().clone())));
+                state.waiters.push_back(ticket.clone());
+                drop(state);
+                self.ticket = Some(ticket);
+            }
+            Poll::Pending
+        }
+    }
+
+    impl Drop for Next {
+        fn drop(&mut self) {
+            if let Some(ticket) = self.ticket.take() {
+                ticket.borrow_mut().take();
             }
         }
     }
 
-    // a receive nothing ever sends to waits for ever, so the loop reports it as a wait nothing can finish
-    pub async fn receive(source: SeedChannel) -> Rc<dyn Any> {
-        Next { source }.await
+    pub async fn receive(source: SeedChannel) -> SeedDelivery {
+        Next {
+            source,
+            ticket: None,
+        }
+        .await
     }
 
-    pub async fn close(_target: SeedChannel) {}
+    pub fn try_receive(source: SeedChannel) -> SeedDelivery {
+        let item = source.state.borrow_mut().queue.pop_front();
+        SeedDelivery { item }
+    }
+
+    pub async fn close(target: SeedChannel) {
+        let wakers: Vec<Waker> = {
+            let mut state = target.state.borrow_mut();
+            if state.closed {
+                return;
+            }
+            state.closed = true;
+            let mut list = Vec::with_capacity(state.waiters.len());
+            while let Some(slot) = state.waiters.pop_front() {
+                if let Some(waker) = slot.borrow_mut().take() {
+                    list.push(waker);
+                }
+            }
+            list
+        };
+        crate::__term_progressed();
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    pub fn is_closed(target: SeedChannel) -> bool {
+        target.state.borrow().closed
+    }
+
+    pub fn delivery_ok(delivery: SeedDelivery) -> bool {
+        delivery.item.is_some()
+    }
+
+    pub fn delivery_item(delivery: SeedDelivery) -> Rc<dyn Any> {
+        delivery.item.expect("channel delivery item read after close")
+    }
 }

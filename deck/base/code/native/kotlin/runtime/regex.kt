@@ -1,7 +1,29 @@
-// The one regex primitive over java.util.regex. The pattern arrives in a form this engine reads as Term does
-// (base/code/pattern/analyze.tree, `native-text`); this runs it and turns UTF-16 offsets into code point offsets.
+// The one regex primitive over java.util.regex, backed by a thread-safe 256-entry LRU cache.
+// The pattern arrives in a form this engine reads as Term does (base/code/pattern/analyze.tree,
+// `native-text`); this runs it and turns UTF-16 offsets into code point offsets.
 object regex {
-    private val compiled = HashMap<String, java.util.regex.Pattern>()
+    private const val CACHE_LIMIT = 256
+    private val cacheLock = Any()
+    private val compiled = object : java.util.LinkedHashMap<String, java.util.regex.Pattern>(CACHE_LIMIT, 0.75f, true) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<String, java.util.regex.Pattern>?
+        ): Boolean = size > CACHE_LIMIT
+    }
+
+    private fun getEngine(pattern: String): java.util.regex.Pattern? {
+        kotlin.synchronized(cacheLock) {
+            compiled[pattern]?.let { return it }
+        }
+        val made = try {
+            java.util.regex.Pattern.compile(pattern)
+        } catch (e: Throwable) {
+            return null
+        }
+        kotlin.synchronized(cacheLock) {
+            compiled[pattern] = made
+        }
+        return made
+    }
 
     // the code point offset of UTF-16 offset `at`, counted on from a known pair, or from the text's start for a group
     // a lookbehind found before it (counting backwards from the pair would throw)
@@ -10,12 +32,8 @@ object regex {
 
     fun search(pattern: String, text: String, from: Long): MutableList<Long> {
         val out = kotlin.collections.mutableListOf<Long>()
-        val engine = compiled[pattern] ?: try {
-            java.util.regex.Pattern.compile(pattern).also { compiled[pattern] = it }
-        } catch (e: Throwable) {
-            // an engine that refuses the pattern answers [-2], never "no match": Term answers it with its own tier
-            return kotlin.collections.mutableListOf(-2L)
-        }
+        // an engine that refuses the pattern answers [-2], never "no match": Term answers it with its own tier
+        val engine = getEngine(pattern) ?: return kotlin.collections.mutableListOf(-2L)
         val count = text.codePointCount(0, text.length)
         if (from < 0 || from > count) return out
         val unit = text.offsetByCodePoints(0, from.toInt())
@@ -39,12 +57,8 @@ object regex {
     // code point, as the Term search does, so every engine iterates alike.
     fun searchAll(pattern: String, text: String): MutableList<Long> {
         val out = kotlin.collections.mutableListOf(-1L)
-        val engine = compiled[pattern] ?: try {
-            java.util.regex.Pattern.compile(pattern).also { compiled[pattern] = it }
-        } catch (e: Throwable) {
-            // an engine that refuses the pattern answers [-2], never "no match": Term answers it with its own tier
-            return kotlin.collections.mutableListOf(-2L)
-        }
+        // an engine that refuses the pattern answers [-2], never "no match": Term answers it with its own tier
+        val engine = getEngine(pattern) ?: return kotlin.collections.mutableListOf(-2L)
         val found = engine.matcher(text)
         // a cursor: the code point count at a UTF-16 offset, moved forwards only
         var cursorUnit = 0

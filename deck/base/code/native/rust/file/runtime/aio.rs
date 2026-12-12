@@ -16,9 +16,16 @@ mod aio {
     use std::io::{Read, Seek, Write};
     use std::sync::{Arc, Mutex};
 
-    // an open file, shared so the emitted `file` struct stays Clone (every emitted struct derives it) and seek /
-    // read / write can still take &mut through the mutex, on whichever worker runs the call
-    pub type Handle = Arc<Mutex<std::fs::File>>;
+    // an open file, shared so the emitted `file` struct stays Clone (every emitted struct derives it) and close
+    // takes the OS File once so every alias immediately observes the handle as closed (`None`).
+    pub struct HandleState {
+        pub file: Option<std::fs::File>,
+        pub append: bool,
+        pub tail: Vec<u8>,
+        pub refusal: Vec<String>,
+    }
+
+    pub type Handle = Arc<Mutex<HandleState>>;
 
     // runtime-include: refusal.rs
 
@@ -367,6 +374,22 @@ mod aio {
 
     // ---- handle ----
 
+    fn closed_refusal(step: &str) -> Vec<String> {
+        vec![
+            "EBADF".to_string(),
+            step.to_string(),
+            "file handle is closed".to_string(),
+        ]
+    }
+
+    fn invalid_open_refusal(message: &str) -> Vec<String> {
+        vec![
+            "EINVAL".to_string(),
+            "open".to_string(),
+            message.to_string(),
+        ]
+    }
+
     pub async fn handle_open(
         path: String,
         read: bool,
@@ -375,6 +398,31 @@ mod aio {
         append: bool,
         clear: bool,
     ) -> Handle {
+        if !read && !write {
+            return Arc::new(Mutex::new(HandleState {
+                file: None,
+                append: false,
+                tail: Vec::new(),
+                refusal: invalid_open_refusal("read or write must be true"),
+            }));
+        }
+        if !write && (create || clear || append) {
+            return Arc::new(Mutex::new(HandleState {
+                file: None,
+                append: false,
+                tail: Vec::new(),
+                refusal: invalid_open_refusal("write must be true when create, clear, or append is true"),
+            }));
+        }
+        if append && clear {
+            return Arc::new(Mutex::new(HandleState {
+                file: None,
+                append: false,
+                tail: Vec::new(),
+                refusal: invalid_open_refusal("append and clear cannot both be true"),
+            }));
+        }
+
         let mut options = std::fs::OpenOptions::new();
         options.read(read);
 
@@ -384,19 +432,53 @@ mod aio {
             options.write(true);
         }
 
-        options.create(create).truncate(clear && !append);
+        options.create(create).truncate(clear);
 
-        let file = crate::__term_hand_back(move || options.open(&path)).await.expect("file handle open");
+        let opened = crate::__term_hand_back(move || options.open(&path)).await;
 
-        Arc::new(Mutex::new(file))
+        match opened {
+            Ok(file) => Arc::new(Mutex::new(HandleState {
+                file: Some(file),
+                append,
+                tail: Vec::new(),
+                refusal: carried(),
+            })),
+            Err(failure) => Arc::new(Mutex::new(HandleState {
+                file: None,
+                append,
+                tail: Vec::new(),
+                refusal: refused(&failure, "open"),
+            })),
+        }
     }
 
-    // std closes on drop and has no explicit close; flushing is the observable half of a close, so that is what
-    // this does rather than nothing
+    pub fn handle_refusal(file: Handle) -> Vec<String> {
+        match file.lock() {
+            Ok(state) => state.refusal.clone(),
+            Err(_) => vec![
+                "EIO".to_string(),
+                "handle".to_string(),
+                "file handle lock poisoned".to_string(),
+            ],
+        }
+    }
+
+    // Idempotent close: takes `Option<File>` once so the OS descriptor closes immediately and every alias observes
+    // `None` (EBADF) on subsequent operations.
     pub async fn handle_close(file: Handle) {
         crate::__term_hand_back(move || {
-            if let Ok(mut held) = file.lock() {
-                let _ = held.flush();
+            let mut state = match file.lock() {
+                Ok(state) => state,
+                Err(_) => return,
+            };
+            state.refusal = carried();
+            state.tail.clear();
+
+            if let Some(mut held) = state.file.take() {
+                if let Err(failure) = held.flush() {
+                    state.refusal = refused(&failure, "close");
+                }
+                drop(held);
             }
         })
         .await
@@ -404,21 +486,115 @@ mod aio {
 
     pub async fn handle_read(file: Handle, size: i64) -> String {
         crate::__term_hand_back(move || {
-            let mut buffer = vec![0u8; size.max(0) as usize];
-            let count = file.lock().map(|mut held| held.read(&mut buffer).unwrap_or(0)).unwrap_or(0);
+            let mut state = match file.lock() {
+                Ok(state) => state,
+                Err(_) => return String::new(),
+            };
+            state.refusal = carried();
 
-            String::from_utf8_lossy(&buffer[..count]).to_string()
+            if state.file.is_none() {
+                state.refusal = closed_refusal("read");
+                return String::new();
+            }
+
+            if size <= 0 {
+                return String::new();
+            }
+
+            let want = size as usize;
+
+            loop {
+                let mut buffer = vec![0u8; want];
+                let count = match state.file.as_mut() {
+                    Some(held) => match held.read(&mut buffer) {
+                        Ok(count) => count,
+                        Err(failure) => {
+                            state.refusal = refused(&failure, "read");
+                            return String::new();
+                        }
+                    },
+                    None => {
+                        state.refusal = closed_refusal("read");
+                        return String::new();
+                    }
+                };
+
+                if count == 0 {
+                    let rest = std::mem::take(&mut state.tail);
+                    return String::from_utf8_lossy(&rest).to_string();
+                }
+
+                let mut bytes = std::mem::take(&mut state.tail);
+                bytes.extend_from_slice(&buffer[..count]);
+                let keep = bytes.len() - incomplete_tail(&bytes);
+                state.tail = bytes.split_off(keep);
+
+                if !bytes.is_empty() {
+                    return String::from_utf8_lossy(&bytes).to_string();
+                }
+            }
+        })
+        .await
+    }
+
+    pub async fn handle_read_bytes(file: Handle, size: i64) -> Vec<u8> {
+        crate::__term_hand_back(move || {
+            let mut state = match file.lock() {
+                Ok(state) => state,
+                Err(_) => return Vec::new(),
+            };
+            state.refusal = carried();
+
+            let held = match state.file.as_mut() {
+                Some(held) => held,
+                None => {
+                    state.refusal = closed_refusal("read");
+                    return Vec::new();
+                }
+            };
+
+            if size <= 0 {
+                return Vec::new();
+            }
+
+            let mut buffer = vec![0u8; size as usize];
+            match held.read(&mut buffer) {
+                Ok(count) => {
+                    buffer.truncate(count);
+                    buffer
+                }
+                Err(failure) => {
+                    state.refusal = refused(&failure, "read");
+                    Vec::new()
+                }
+            }
         })
         .await
     }
 
     pub async fn handle_write(file: Handle, data: String) -> i64 {
         crate::__term_hand_back(move || {
-            let bytes = data.as_bytes();
+            let mut state = match file.lock() {
+                Ok(state) => state,
+                Err(_) => return 0,
+            };
+            state.refusal = carried();
 
-            match file.lock().map(|mut held| held.write_all(bytes)) {
-                Ok(Ok(())) => bytes.len() as i64,
-                _ => 0,
+            let held = match state.file.as_mut() {
+                Some(held) => held,
+                None => {
+                    state.refusal = closed_refusal("write");
+                    return 0;
+                }
+            };
+
+            let bytes = data.as_bytes();
+            match held.write_all(bytes) {
+                Ok(()) => bytes.len() as i64,
+                Err(failure) => {
+                    state.refusal = refused(&failure, "write");
+                    0
+                }
             }
         })
         .await
@@ -434,8 +610,23 @@ mod aio {
         };
 
         crate::__term_hand_back(move || {
-            if let Ok(mut held) = file.lock() {
-                let _ = held.seek(seek);
+            let mut state = match file.lock() {
+                Ok(state) => state,
+                Err(_) => return,
+            };
+            state.refusal = carried();
+
+            let held = match state.file.as_mut() {
+                Some(held) => held,
+                None => {
+                    state.refusal = closed_refusal("seek");
+                    return;
+                }
+            };
+
+            match held.seek(seek) {
+                Ok(_) => state.tail.clear(),
+                Err(failure) => state.refusal = refused(&failure, "seek"),
             }
         })
         .await
@@ -443,8 +634,22 @@ mod aio {
 
     pub async fn handle_flush(file: Handle) {
         crate::__term_hand_back(move || {
-            if let Ok(held) = file.lock() {
-                let _ = held.sync_data();
+            let mut state = match file.lock() {
+                Ok(state) => state,
+                Err(_) => return,
+            };
+            state.refusal = carried();
+
+            let held = match state.file.as_ref() {
+                Some(held) => held,
+                None => {
+                    state.refusal = closed_refusal("flush");
+                    return;
+                }
+            };
+
+            if let Err(failure) = held.sync_data() {
+                state.refusal = refused(&failure, "flush");
             }
         })
         .await
@@ -452,8 +657,23 @@ mod aio {
 
     pub async fn handle_clear(file: Handle, size: i64) {
         crate::__term_hand_back(move || {
-            if let Ok(held) = file.lock() {
-                let _ = held.set_len(size.max(0) as u64);
+            let mut state = match file.lock() {
+                Ok(state) => state,
+                Err(_) => return,
+            };
+            state.refusal = carried();
+
+            let held = match state.file.as_ref() {
+                Some(held) => held,
+                None => {
+                    state.refusal = closed_refusal("clear");
+                    return;
+                }
+            };
+
+            match held.set_len(size.max(0) as u64) {
+                Ok(()) => state.tail.clear(),
+                Err(failure) => state.refusal = refused(&failure, "clear"),
             }
         })
         .await
@@ -467,12 +687,12 @@ mod aio {
     pub type Reader = Arc<Mutex<ReaderState>>;
 
     pub struct ReaderState {
-        pub file: std::fs::File,
+        pub file: Option<std::fs::File>,
         pub left: Option<u64>,
         pub tail: Vec<u8>,
     }
 
-    // how many trailing bytes begin a character the bytes do not complete: 0 to 3
+    // how many trailing bytes begin a valid UTF-8 character the bytes do not complete: 0 to 3
     fn incomplete_tail(bytes: &[u8]) -> usize {
         for back in 1..=bytes.len().min(3) {
             let byte = bytes[bytes.len() - back];
@@ -481,7 +701,15 @@ mod aio {
                 continue;
             }
 
-            let need = if byte >= 0xF0 { 4 } else if byte >= 0xE0 { 3 } else if byte >= 0xC0 { 2 } else { 1 };
+            let need = if (0xF0..=0xF4).contains(&byte) {
+                4
+            } else if (0xE0..=0xEF).contains(&byte) {
+                3
+            } else if (0xC2..=0xDF).contains(&byte) {
+                2
+            } else {
+                1
+            };
 
             return if need > back { back } else { 0 };
         }
@@ -491,7 +719,7 @@ mod aio {
 
     pub async fn reader_open(path: String, start: i64, size: i64) -> Reader {
         let file = crate::__term_hand_back(move || {
-            std::fs::File::open(&path).map(|mut file| {
+            std::fs::File::open(&path).ok().map(|mut file| {
                 if start > 0 {
                     let _ = file.seek(std::io::SeekFrom::Start(start as u64));
                 }
@@ -499,8 +727,7 @@ mod aio {
                 file
             })
         })
-        .await
-        .expect("file reader open");
+        .await;
 
         Arc::new(Mutex::new(ReaderState {
             file,
@@ -526,7 +753,14 @@ mod aio {
                     None => 65536,
                 };
                 let mut buffer = vec![0u8; want];
-                let count = if want == 0 { 0 } else { state.file.read(&mut buffer).unwrap_or(0) };
+                let count = if want == 0 {
+                    0
+                } else {
+                    match state.file.as_mut() {
+                        Some(file) => file.read(&mut buffer).unwrap_or(0),
+                        None => 0,
+                    }
+                };
 
                 if count == 0 {
                     let rest = std::mem::take(&mut state.tail);
@@ -551,16 +785,49 @@ mod aio {
         .await
     }
 
+    pub async fn reader_next_bytes(stream: Reader) -> Vec<u8> {
+        crate::__term_hand_back(move || {
+            let mut state = match stream.lock() {
+                Ok(state) => state,
+                Err(_) => return Vec::new(),
+            };
+
+            let want = match state.left {
+                Some(0) => return Vec::new(),
+                Some(left) => left.min(65536) as usize,
+                None => 65536,
+            };
+            let mut buffer = vec![0u8; want];
+            let count = match state.file.as_mut() {
+                Some(file) => file.read(&mut buffer).unwrap_or(0),
+                None => 0,
+            };
+            if count == 0 {
+                return Vec::new();
+            }
+            if let Some(left) = state.left.as_mut() {
+                *left = left.saturating_sub(count as u64);
+            }
+            buffer.truncate(count);
+            buffer
+        })
+        .await
+    }
+
     pub async fn reader_close(stream: Reader) {
         crate::__term_hand_back(move || {
             if let Ok(mut state) = stream.lock() {
-                let _ = state.file.flush();
+                state.tail.clear();
+                if let Some(mut file) = state.file.take() {
+                    let _ = file.flush();
+                    drop(file);
+                }
             }
         })
         .await
     }
 
-    pub type Writer = Handle;
+    pub type Writer = Arc<Mutex<Option<std::fs::File>>>;
 
     pub async fn writer_open(path: String, append: bool) -> Writer {
         let file = crate::__term_hand_back(move || {
@@ -570,17 +837,19 @@ mod aio {
                 .append(append)
                 .truncate(!append)
                 .open(&path)
+                .ok()
         })
-        .await
-        .expect("file writer open");
+        .await;
 
         Arc::new(Mutex::new(file))
     }
 
     pub async fn writer_push(stream: Writer, data: String) {
         crate::__term_hand_back(move || {
-            if let Ok(mut held) = stream.lock() {
-                let _ = held.write_all(data.as_bytes());
+            if let Ok(mut guard) = stream.lock() {
+                if let Some(held) = guard.as_mut() {
+                    let _ = held.write_all(data.as_bytes());
+                }
             }
         })
         .await
@@ -588,8 +857,11 @@ mod aio {
 
     pub async fn writer_close(stream: Writer) {
         crate::__term_hand_back(move || {
-            if let Ok(mut held) = stream.lock() {
-                let _ = held.flush();
+            if let Ok(mut guard) = stream.lock() {
+                if let Some(mut held) = guard.take() {
+                    let _ = held.flush();
+                    drop(held);
+                }
             }
         })
         .await

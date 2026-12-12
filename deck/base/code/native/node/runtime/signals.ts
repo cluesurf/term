@@ -15,7 +15,8 @@ const RESIZE = 28
 
 const signals = (() => {
   // bytes read and not yet asked for, and the round waiting for them
-  const queue: string[] = []
+  let queue: (string | undefined)[] = []
+  let queueHead = 0
   let waiting: ((text: string) => void) | null = null
   // the last signal not yet taken, and the one that ended the program, 0 for none
   let pending = 0
@@ -23,6 +24,23 @@ const signals = (() => {
   let ended = false
   let reading = false
   const handlers = new Map<string, () => void>()
+
+  const popChunk = (): string | undefined => {
+    if (queueHead >= queue.length) {
+      return undefined
+    }
+    const chunk = queue[queueHead]
+    queue[queueHead] = undefined
+    queueHead += 1
+    if (queueHead === queue.length) {
+      queue.length = 0
+      queueHead = 0
+    } else if (queueHead >= 1024 && queueHead * 2 >= queue.length) {
+      queue = queue.slice(queueHead)
+      queueHead = 0
+    }
+    return chunk
+  }
 
   const deliver = (text: string): void => {
     if (waiting) {
@@ -67,8 +85,9 @@ const signals = (() => {
         })
       }
 
-      if (queue.length > 0) {
-        return Promise.resolve(queue.shift()!)
+      const buffered = popChunk()
+      if (buffered !== undefined) {
+        return Promise.resolve(buffered)
       }
 
       if (ended || pending !== 0) {

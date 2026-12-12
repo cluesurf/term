@@ -1,0 +1,601 @@
+note 'Runtime soundness and speed verification for fusion, Wasm allocator, Rust codegen, text, text-builder, and list sort'
+
+load ../support/compiling
+  find front-end
+  find compile-choice
+
+load @term/base/list
+  find list
+  find get
+  find join
+  find sort
+  find sort-by
+
+load @term/base/ordering
+  find ordering
+  find from-numbers
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/bytes
+  find bytes
+
+load @term/base/text
+  find contains, name text-contains
+  find rune-count
+  find char-count
+
+load @term/base/text-builder
+  find make-text-builder
+  find push-text
+  find push-line
+  find push-rune
+  find push-number
+  find push-all
+  find text-builder-length
+  find text-builder-is-empty
+  find clear-text-builder
+  find finish-text
+
+load @term/compiler/parser/diagnostic
+  find position, name source-position
+  find span
+
+load @term/compiler/compile/node
+  find binary-op
+  find closure-param
+  find expression
+  find function-param
+  find number-type
+  find statement
+  find type
+
+load @term/compiler/compile/node-walk
+  find expressions-in
+  find statements-in
+
+load @term/compiler/ir/fusion
+  find fuse-collections-with-report
+  find is-pure-callback
+
+load @term/compiler/compile/wasm
+  find emit-wasm-wat
+  find emit-wasm-binary
+
+load @term/compiler/compile/rust-program
+  find emit-rust
+
+load @term/compiler/compile/backend-copies
+  find text-cursors-of
+
+# Helper to instantiate a Wasm binary on Node and invoke an exported i64 -> i64 function,
+# returning the result and final linear memory size in bytes.
+bind run-wasm-alloc-check, take binary, like bytes
+  take count, like number
+  like list, like number
+  case node
+    role typescript
+      ((octets: Uint8Array, iterations: number): number[] => {
+        const mod = new WebAssembly.Module(octets)
+        const inst = new WebAssembly.Instance(mod)
+        const fn = inst.exports.alloc_many as (n: bigint) => bigint
+        const mem = inst.exports.memory as WebAssembly.Memory
+        const total = Number(fn(BigInt(iterations)))
+        return [total, mem.buffer.byteLength]
+      })($binary, $count)
+
+task test-span
+  like span
+
+  save origin
+    make source-position
+      bind line, 1
+      bind column, 1
+  back
+    make span
+      bind start, origin
+      bind end, origin
+
+task variable-node
+  take name, like text
+
+  like expression
+
+  back
+    make expression.variable
+      bind name, name
+      bind span, test-span()
+
+task integer-node
+  take value, like number
+
+  like expression
+
+  save whole-type, number-type()
+  back
+    make expression.integer
+      bind value, value
+      bind span, test-span()
+      bind type, make some, whole-type
+
+task binary-node
+  take operator, like binary-op
+  take left, like expression
+  take right, like expression
+
+  like expression
+
+  back
+    make expression.binary
+      bind op, operator
+      bind left, left
+      bind right, right
+      bind span, test-span()
+
+task call-node
+  take callee-name, like text
+  take arguments, like list, like expression
+
+  like expression
+
+  back
+    make expression.call
+      bind callee, variable-node(callee-name)
+      bind args, arguments
+      bind span, test-span()
+
+task member-call-node
+  take receiver, like expression
+  take method-name, like text
+  take arguments, like list, like expression
+
+  like expression
+
+  back
+    make expression.call
+      bind callee
+        make expression.member
+          bind target, receiver
+          bind name, method-name
+          bind span, test-span()
+      bind args, arguments
+      bind span, test-span()
+
+task unary-closure
+  take parameter-name, like text
+  take returned, like expression
+
+  like expression
+
+  save parameters, make list
+  push parameters
+    make closure-param
+      bind name, parameter-name
+  save body, make list
+  push body
+    make statement.return
+      bind value, make some, returned
+      bind span, test-span()
+  back
+    make expression.closure
+      bind params, parameters
+      bind body, body
+      bind span, test-span()
+
+task wrap-in-function
+  take function-name, like text
+  take parameter-name, like text
+  take body, like list, like statement
+
+  like list, like statement
+
+  save parameters, make list
+  push parameters
+    make function-param
+      bind name, parameter-name
+  save program, make list
+  push program
+    make statement.function
+      bind name, function-name
+      bind params, parameters
+      bind body, body
+      bind generics, make list
+      bind span, test-span()
+  back program
+
+task join-lines
+  take lines, like list, like text
+
+  like text
+
+  back join(lines, '\n')
+
+# ---- 1. Collection fusion soundness ----
+test 'fusion rejects trapping divide, remainder, modulo, at, get, slice, and while loops'
+  save div-op, make divide
+  save rem-op, make remainder
+
+  save div-by-var-args, make list
+  push(div-by-var-args, integer-node(10))
+  push(div-by-var-args, variable-node('x'))
+  save div-call-callback, unary-closure('x', call-node('divide', div-by-var-args))
+  save rem-call-callback, unary-closure('x', call-node('remainder', div-by-var-args))
+  save mod-call-callback, unary-closure('x', call-node('modulo', div-by-var-args))
+  save div-bin-callback, unary-closure('x', binary-node(div-op, integer-node(10), variable-node('x')))
+  save rem-bin-callback, unary-closure('x', binary-node(rem-op, integer-node(10), variable-node('x')))
+
+  save div-by-const-args, make list
+  push(div-by-const-args, variable-node('x'))
+  push(div-by-const-args, integer-node(2))
+  save safe-div-callback, unary-closure('x', call-node('divide', div-by-const-args))
+  save safe-bin-div-callback, unary-closure('x', binary-node(div-op, variable-node('x'), integer-node(2)))
+
+  save idx-args, make list
+  push(idx-args, variable-node('x'))
+  save at-callback, unary-closure('x', member-call-node(variable-node('items'), 'at', idx-args))
+  save get-callback, unary-closure('x', member-call-node(variable-node('items'), 'get', idx-args))
+  save slice-callback, unary-closure('x', member-call-node(variable-node('items'), 'slice', idx-args))
+
+  save while-params, make list
+  push while-params
+    make closure-param
+      bind name, 'x'
+  save while-body, make list
+  push while-body
+    make statement.while
+      bind cond, make(expression.boolean, bind value, true, bind span, test-span())
+      bind body, make list
+      bind span, test-span()
+  save while-return, variable-node('x')
+  push while-body
+    make statement.return
+      bind value, make some, while-return
+      bind span, test-span()
+  save diverging-callback
+    make expression.closure
+      bind params, while-params
+      bind body, while-body
+      bind span, test-span()
+
+  save empty-functions, make hash
+  want hold, not(is-pure-callback(div-call-callback, empty-functions))
+  want hold, not(is-pure-callback(rem-call-callback, empty-functions))
+  want hold, not(is-pure-callback(mod-call-callback, empty-functions))
+  want hold, not(is-pure-callback(div-bin-callback, empty-functions))
+  want hold, not(is-pure-callback(rem-bin-callback, empty-functions))
+  want hold, not(is-pure-callback(at-callback, empty-functions))
+  want hold, not(is-pure-callback(get-callback, empty-functions))
+  want hold, not(is-pure-callback(slice-callback, empty-functions))
+  want hold, not(is-pure-callback(diverging-callback, empty-functions))
+
+  # Safe constant nonzero divisor still fuses cleanly
+  want hold, is-pure-callback(safe-div-callback, empty-functions)
+  want hold, is-pure-callback(safe-bin-div-callback, empty-functions)
+
+  # End-to-end pipeline refusal for take(map(xs, x => 10 / x), 1)
+  save map-args, make list
+  push(map-args, variable-node('xs'))
+  push(map-args, div-bin-callback)
+  save take-args, make list
+  push(take-args, call-node('map', map-args))
+  push(take-args, integer-node(1))
+  save take-call, call-node('take', take-args)
+  save body, make list
+  push body
+    make statement.return
+      bind value, make some, take-call
+      bind span, test-span()
+  save program, wrap-in-function('trapping-pipeline', 'xs', body)
+  save report, fuse-collections-with-report(program)
+  want hold, is-equal(report.fused-count, 0)
+  want hold, is-equal(report.skipped-impure-count, 1)
+
+test 'fusion never hijacks user-defined functions named map or filter'
+  save plus-op, make plus
+  save user-params, make list
+  push user-params
+    make function-param
+      bind name, 'a'
+  push user-params
+    make function-param
+      bind name, 'b'
+  save user-sum, binary-node(plus-op, variable-node('a'), variable-node('b'))
+  save user-body, make list
+  push user-body
+    make statement.return
+      bind value, make some, user-sum
+      bind span, test-span()
+  save user-map
+    make statement.function
+      bind name, 'map'
+      bind params, user-params
+      bind body, user-body
+      bind generics, make list
+      bind span, test-span()
+
+  save first-args, make list
+  push(first-args, variable-node('x'))
+  push(first-args, integer-node(1))
+  save second-args, make list
+  push(second-args, call-node('map', first-args))
+  push(second-args, integer-node(2))
+  save second-call, call-node('map', second-args)
+  save caller-body, make list
+  push caller-body
+    make statement.return
+      bind value, make some, second-call
+      bind span, test-span()
+
+  save program, make list
+  push(program, user-map)
+  save caller-params, make list
+  push caller-params
+    make function-param
+      bind name, 'x'
+  push program
+    make statement.function
+      bind name, 'run-user-map'
+      bind params, caller-params
+      bind body, caller-body
+      bind generics, make list
+      bind span, test-span()
+
+  save report, fuse-collections-with-report(program)
+  want hold, is-equal(report.fused-count, 0)
+
+# ---- 2. WebAssembly 8-byte aligned allocator and memory.grow past 64 KiB ----
+test 'wasm allocator aligns to 8 bytes and grows linear memory past 64 KiB at runtime'
+  save lines, make list
+  push(lines, 'form triple')
+  push(lines, '  link first, like number')
+  push(lines, '  link second, like number')
+  push(lines, '  link third, like number')
+  push(lines, '')
+  push(lines, 'task alloc-many')
+  push(lines, '  take count, like number')
+  push(lines, '  like number')
+  push(lines, '  save index, 0')
+  push(lines, '  save total, 0')
+  push(lines, '  walk test')
+  push(lines, '    hook test, is-below(index, count)')
+  push(lines, '    hook hold')
+  push(lines, '      save item, make(triple, bind(first, index), bind(second, add(index, 1)), bind(third, add(index, 2)))')
+  push(lines, '      save total, add(total, add(item.first, add(item.second, item.third)))')
+  push(lines, '      save index, add(index, 1)')
+  push(lines, '  back total')
+
+  save checked, front-end(join-lines(lines), make(compile-choice, bind file, 'wasm-grow.term'))
+  save wat-gaps, make list
+  save wat, emit-wasm-wat(checked.program, wat-gaps)
+
+  want hold, is-equal(wat-gaps.length, 0)
+  want hold, text-contains(wat, '(memory (export "memory") 1 4096)')
+  want hold, text-contains(wat, '(func $__alloc (param $size i32) (result i32)')
+  want hold, text-contains(wat, 'call $__alloc')
+  want hold, text-contains(wat, 'memory.size')
+  want hold, text-contains(wat, 'memory.grow')
+  want hold, text-contains(wat, 'unreachable')
+
+  # 4000 records * 24 bytes = 96,000 bytes > 65,536 bytes (requires memory.grow to >= 2 pages)
+  save binary, emit-wasm-binary(checked.program)
+  save result, run-wasm-alloc-check(binary, 4000)
+  # sum_{i=0}^{3999} (3i + 3) = 3 * (3999*4000/2) + 3*4000 = 24,006,000
+  want hold, is-equal(get(result, 0), 24006000)
+  want hold, is-minimum(get(result, 1), 131072)
+
+# ---- 3. Rust Cow exception frames (zero Box::leak) and Copy derive for small scalar structs ----
+test 'rust emitter derives Copy on small scalar structs only and emits Cow exception frames without Box::leak'
+  save lines, make list
+  push(lines, 'form point')
+  push(lines, '  link x, like float')
+  push(lines, '  link y, like float')
+  push(lines, '')
+  push(lines, 'form shared-point')
+  push(lines, '  mark shared')
+  push(lines, '  link x, like float')
+  push(lines, '  link y, like float')
+  push(lines, '')
+  push(lines, 'form labeled')
+  push(lines, '  link name, like text')
+  push(lines, '  link score, like number')
+  push(lines, '')
+  push(lines, 'form oversized')
+  push(lines, '  link a, like number')
+  push(lines, '  link b, like number')
+  push(lines, '  link c, like number')
+  push(lines, '  link d, like number')
+  push(lines, '  link e, like number')
+  push(lines, '  link f, like number')
+  push(lines, '  link g, like number')
+  push(lines, '  link h, like number')
+  push(lines, '  link i, like number')
+  push(lines, '')
+  push(lines, 'task fail-once')
+  push(lines, '  like number')
+  push(lines, '  halt \'boom\'')
+  push(lines, '')
+  push(lines, 'task use-all')
+  push(lines, '  take p, like point')
+  push(lines, '  take s, like shared-point')
+  push(lines, '  take l, like labeled')
+  push(lines, '  take o, like oversized')
+  push(lines, '  like number')
+  push(lines, '  back add(l.score, o.a)')
+
+  save checked, front-end(join-lines(lines), make(compile-choice, bind file, 'rust-copy.term'))
+  save no-wake, make list
+  save emit-fail
+    task
+      take message, like text
+      like boolean
+      halt message
+      back false
+  save rust-code, emit-rust(checked.program, no-wake, false, emit-fail)
+
+  want hold, not(text-contains(rust-code, 'Box::leak'))
+  want hold, text-contains(rust-code, 'Vec<std::borrow::Cow<\'static, str>>')
+  want hold, text-contains(rust-code, 'std::borrow::Cow::Borrowed(site)')
+  want hold, text-contains(rust-code, 'Copy, PartialEq)]\nstruct Point')
+  want hold, not(text-contains(rust-code, 'Copy, PartialEq)]\nstruct SharedPoint'))
+  want hold, not(text-contains(rust-code, 'Copy)]\nstruct SharedPoint'))
+  want hold, not(text-contains(rust-code, 'Copy, PartialEq, Eq, Hash)]\nstruct Labeled'))
+  want hold, not(text-contains(rust-code, 'Copy, PartialEq)]\nstruct Labeled'))
+  want hold, not(text-contains(rust-code, 'Copy)]\nstruct Labeled'))
+  want hold, not(text-contains(rust-code, 'Copy, PartialEq, Eq, Hash)]\nstruct Oversized'))
+  want hold, not(text-contains(rust-code, 'Copy, PartialEq)]\nstruct Oversized'))
+  want hold, not(text-contains(rust-code, 'Copy)]\nstruct Oversized'))
+
+# ---- 4. Expanded text cursor eligibility ----
+test 'text-cursors-of recognizes nested non-loop lets and read-only record fields while rejecting loop-local lets'
+  save lines, make list
+  push(lines, 'form document')
+  push(lines, '  link body, like text')
+  push(lines, '')
+  push(lines, 'task scan-expanded')
+  push(lines, '  take doc, like document')
+  push(lines, '  take mutated-doc, like document')
+  push(lines, '  take flag, like boolean')
+  push(lines, '  like number')
+  push(lines, '  save count, 0')
+  push(lines, '  save mutated-doc.body, \'changed\'')
+  push(lines, '  fork test, flag')
+  push(lines, '    hold')
+  push(lines, '      save nested-text, doc.body')
+  push(lines, '      save i, 0')
+  push(lines, '      walk test')
+  push(lines, '        hook test, is-below(i, 3)')
+  push(lines, '        hook hold')
+  push(lines, '          save loop-local, doc.body')
+  push(lines, '          save ch, nested-text.char-at(i)')
+  push(lines, '          save ch2, doc.body.char-at(i)')
+  push(lines, '          save ch3, loop-local.char-at(i)')
+  push(lines, '          save ch4, mutated-doc.body.char-at(i)')
+  push(lines, '          save count, add(count, 1)')
+  push(lines, '          save i, add(i, 1)')
+  push(lines, '  back count')
+
+  save checked, front-end(join-lines(lines), make(compile-choice, bind file, 'cursor-expand.term'))
+  save never-ascii
+    task
+      take node, like expression
+      like boolean
+      back false
+
+  save found-nested, false
+  save found-field, false
+  save found-loop-local, false
+  save found-mutated-field, false
+  walk checked.program
+    take item
+    sift item
+      case function
+        fork test, is-equal(name, 'scan-expanded')
+          hold
+            save cursors, text-cursors-of(item, never-ascii)
+            walk cursors.names
+              take cursor-name
+              fork test, is-equal(cursor-name, 'nested-text')
+                hold
+                  save found-nested, true
+              fork test, is-equal(cursor-name, 'field-doc-body')
+                hold
+                  save found-field, true
+              fork test, is-equal(cursor-name, 'loop-local')
+                hold
+                  save found-loop-local, true
+              fork test, is-equal(cursor-name, 'field-mutated-doc-body')
+                hold
+                  save found-mutated-field, true
+      miss save idle, 0
+
+  want hold, found-nested
+  want hold, found-field
+  want hold, not(found-loop-local)
+  want hold, not(found-mutated-field)
+
+# ---- 5. Allocation-free non-ASCII rune-count and text-builder ----
+test 'rune-count handles ASCII, Devanagari, and astral Unicode scalar values accurately'
+  want hold, is-equal(rune-count(''), 0)
+  want hold, is-equal(rune-count('hello'), 5)
+  want hold, is-equal(rune-count('नमस्ते'), 6)
+  want hold, is-equal(rune-count('𝄞'), 1)
+  want hold, is-equal(char-count('a😀bनमस्ते𝄞'), 10)
+
+test 'text-builder accumulates chunks, runes, numbers, and lines in linear time'
+  save builder, make-text-builder()
+  want hold, text-builder-is-empty(builder)
+  want hold, is-equal(text-builder-length(builder), 0)
+
+  push-text(builder, 'hello ')
+  push-rune(builder, 119070)
+  push-text(builder, ' ')
+  push-number(builder, 42)
+  push-line(builder, '!')
+
+  save extras, make list
+  push(extras, 'end')
+  push-all(builder, extras)
+
+  want hold, not(text-builder-is-empty(builder))
+  want hold, is-equal(finish-text(builder), 'hello 𝄞 42!\nend')
+  want hold, is-equal(text-builder-length(builder), 15)
+
+  clear-text-builder(builder)
+  want hold, text-builder-is-empty(builder)
+  want hold, is-equal(finish-text(builder), '')
+
+# ---- 6. Two-buffer ping-pong sort and index-based sort-by ----
+form tagged-item
+  link key, like number
+  link label, like text
+
+test 'two-buffer sort and index-based sort-by preserve stability, determinism, and immutability of input'
+  save empty-numbers, make list
+  save sorted-empty, sort(empty-numbers, from-numbers)
+  want hold, is-equal(sorted-empty.length, 0)
+
+  save numbers, make list
+  push(numbers, 9)
+  push(numbers, 1)
+  push(numbers, 5)
+  push(numbers, 3)
+  push(numbers, 5)
+  push(numbers, 2)
+  push(numbers, 8)
+  push(numbers, 0)
+
+  save sorted-numbers, sort(numbers, from-numbers)
+  want hold, is-equal(get(numbers, 0), 9)
+  want hold, is-equal(get(sorted-numbers, 0), 0)
+  want hold, is-equal(get(sorted-numbers, 1), 1)
+  want hold, is-equal(get(sorted-numbers, 2), 2)
+  want hold, is-equal(get(sorted-numbers, 3), 3)
+  want hold, is-equal(get(sorted-numbers, 4), 5)
+  want hold, is-equal(get(sorted-numbers, 5), 5)
+  want hold, is-equal(get(sorted-numbers, 6), 8)
+  want hold, is-equal(get(sorted-numbers, 7), 9)
+
+  # Stability + single-evaluation key extraction for sort-by
+  save records, make list
+  push(records, make(tagged-item, bind(key, 2), bind(label, 'a')))
+  push(records, make(tagged-item, bind(key, 1), bind(label, 'b')))
+  push(records, make(tagged-item, bind(key, 2), bind(label, 'c')))
+  push(records, make(tagged-item, bind(key, 1), bind(label, 'd')))
+  push(records, make(tagged-item, bind(key, 2), bind(label, 'e')))
+
+  save key-calls, 0
+  save sorted-records
+    sort-by records
+      task
+        take entry, like tagged-item
+        like number
+        save key-calls, add(key-calls, 1)
+        back entry.key
+
+  want hold, is-equal(key-calls, 5)
+  want hold, is-equal(get(sorted-records, 0).label, 'b')
+  want hold, is-equal(get(sorted-records, 1).label, 'd')
+  want hold, is-equal(get(sorted-records, 2).label, 'a')
+  want hold, is-equal(get(sorted-records, 3).label, 'c')
+  want hold, is-equal(get(sorted-records, 4).label, 'e')
