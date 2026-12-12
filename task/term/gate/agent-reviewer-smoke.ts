@@ -166,11 +166,13 @@ function runCliSync(
   args: string[],
   cwd: string,
   input?: string,
+  extraEnv?: Record<string, string>,
 ): { status: number; stdout: string; stderr: string } {
   const outcome = spawnSync(spec.executable, [...spec.prefixArgs, ...args], {
     cwd,
     encoding: 'utf8',
     input,
+    env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
     timeout: 120_000,
     maxBuffer: 16 * 1024 * 1024,
   })
@@ -730,7 +732,7 @@ task safe-divide
     throw error
   }
 
-  // 7. Final prove after valid patch
+  // 7. Final prove after valid patch + AR-07 read-only --lock-specs & strict-zero-baseline checks
   const finalProveRun = runCliSync(spec, ['prove', 'code/math.term', '--force', '--json'], workspace)
   assertCondition(
     finalProveRun.status === 0,
@@ -741,7 +743,38 @@ task safe-divide
     Number(finalProveJson.proved) >= 1 && Number(finalProveJson.baselined) === 0,
     `Final prove counts unexpected: ${JSON.stringify(finalProveJson).slice(0, 300)}`,
   )
-  console.log('[pass] final prove --force --json after valid patch')
+
+  const lockFile = path.join(workspace, 'spec-lock.json')
+  const missingLockRun = runCliSync(
+    spec,
+    ['prove', 'code/math.term', '--lock-specs', 'spec-lock.json', '--write'],
+    workspace,
+  )
+  assertCondition(
+    missingLockRun.status !== 0 && !existsSync(lockFile),
+    '--lock-specs --write must fail closed and never create a missing spec-lock manifest',
+  )
+  const ownerLockRun = runCliSync(
+    spec,
+    ['prove', 'code/math.term', '--force'],
+    workspace,
+    undefined,
+    { TERM_WRITE_LOCK: 'spec-lock.json' },
+  )
+  assertCondition(
+    ownerLockRun.status === 0 && existsSync(lockFile),
+    `Owner lock creation failed: status=${ownerLockRun.status} stderr=${ownerLockRun.stderr}`,
+  )
+  const verifyLockRun = runCliSync(
+    spec,
+    ['prove', 'code/math.term', '--lock-specs', 'spec-lock.json', '--force'],
+    workspace,
+  )
+  assertCondition(
+    verifyLockRun.status === 0,
+    `Read-only --lock-specs verification failed: status=${verifyLockRun.status} stderr=${verifyLockRun.stderr}`,
+  )
+  console.log('[pass] final prove --force --json + read-only --lock-specs separation')
   console.log('PASS: agent-reviewer-smoke completed all checks with 0 failures.')
 }
 
