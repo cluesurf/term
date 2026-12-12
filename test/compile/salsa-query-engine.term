@@ -3,9 +3,18 @@ note 'Red-Green Salsa query engine, trivia-free CST hashes, incremental parse-re
 load @term/base/list
   find list
   find get
+  find join
+
+load @term/base/hash
+  find hash
+  find get-or-default
+
+load @term/base/maybe
+  find maybe
 
 load @term/base/text
   find replace, name text-replace
+  find contains
 
 load ../../deck/compiler/code/parser/token
   find token-source
@@ -25,18 +34,50 @@ load ../../deck/compiler/code/compile/loading-parses
 
 load ../../deck/compiler/code/compile/query-engine
   find query-database
+  find query-entry
   find make-query-database
   find set-query-input
   find read-query-input
   find query-memo
+  find query-entry-of
   find memo-decl-signature
   find memo-decl-body
   find read-decl-cst
+  find read-decl-signature
+  find read-decl-body
+  find read-file-declarations
   find sync-file-declarations
+  find declaration-key
+  find declaration-identity
+  find deleted-declaration-hash
+
+load ../../deck/compiler/code/compile/cache-store
+  find make-text-hashes
+
+load ../../deck/compiler/code/check/eliminate
+  find fresh-refine-state
 
 load ../../deck/compiler/code/compile/separate-units
   find record-source-cst
   find evaluate-unit-with-backdate
+  find unit-waves
+  find schedule-unit-waves
+  find portable-by
+  find portable-tasks
+  find portable-write
+  find portable-read
+  find unit-wave
+  find compile-separate
+  find separate-given
+  find separate-state
+  find separate-collected
+  find separate-milled
+  find separate-compiled
+  find unit-answer
+  find unit-build
+  find unit-job
+  find job-stored
+  find job-named-key
 
 host base-source
   text
@@ -247,3 +288,1470 @@ test 'Salsa query cycle guard detects cyclic query dependency without infinite r
 
         back '{value}'
   want hold, is-equal(cycle-result.value, true)
+
+# ---- Helpers for Section 6.6 Query-Engine and A4 Wave/Fast-Path Tests ----
+
+task parse-fixture
+  take file, like text
+  take body, like text
+
+  like parse-result
+
+  back
+    parse
+      make token-source
+        bind file, file
+        bind text, body
+
+task text-hash-of
+  take computed, like dynamic
+
+  like text
+
+  back '{computed}'
+
+form chain-counts
+  mark shared
+  link query-b, like number
+  link query-c, like number
+  link query-d, like number
+
+form single-counter
+  mark shared
+  link runs, like number
+
+form pair-counter
+  mark shared
+  link first-runs, like number
+  link second-runs, like number
+
+task render-waves
+  take waves, like list, like unit-wave
+
+  like text
+
+  save parts, make list
+  walk waves
+    take wave
+    push(parts, 'L{wave.level}:{join(wave.labels, ',')}')
+  back join(parts, ' | ')
+
+task render-wave-indices
+  take waves, like list, like unit-wave
+
+  like text
+
+  save parts, make list
+  walk waves
+    take wave
+    save indices, make list
+    walk wave.units
+      take unit-index
+      push(indices, '{unit-index}')
+    push(parts, 'L{wave.level}:{join(indices, ',')}')
+  back join(parts, ' | ')
+
+# Section 6.6 Case 1a & 1b: Transitive A -> B -> C -> D immediate query on D.
+test 'recursive verify-entry revalidates transitive chain A -> B -> C -> D when querying D directly'
+  save database, make-query-database()
+  save counts
+    make chain-counts
+      bind query-b, 0
+      bind query-c, 0
+      bind query-d, 0
+
+  set-query-input(database, 'input-a', 'alpha', 'alpha')
+
+  save compute-b
+    task
+      take state, like query-database
+
+      like dynamic
+
+      save counts.query-b, add(counts.query-b, 1)
+      sift read-query-input(state, 'input-a')
+        case some
+          link entry
+          back 'b:{entry.value}'
+        case none
+          back 'b:none'
+
+  save compute-c
+    task
+      take state, like query-database
+
+      like dynamic
+
+      save counts.query-c, add(counts.query-c, 1)
+      save upstream, query-memo(state, 'query-b', compute-b, text-hash-of)
+      back 'c:{upstream.value}'
+
+  save compute-d
+    task
+      take state, like query-database
+
+      like dynamic
+
+      save counts.query-d, add(counts.query-d, 1)
+      save upstream, query-memo(state, 'query-c', compute-c, text-hash-of)
+      back 'd:{upstream.value}'
+
+  save initial-d, query-memo(database, 'query-d', compute-d, text-hash-of)
+  want hold, is-equal('{initial-d.value}', 'd:c:b:alpha')
+  want hold, is-equal(counts.query-b, 1)
+  want hold, is-equal(counts.query-c, 1)
+  want hold, is-equal(counts.query-d, 1)
+
+  # Edit A and immediately query D WITHOUT querying B or C first.
+  set-query-input(database, 'input-a', 'beta', 'beta')
+  save updated-d, query-memo(database, 'query-d', compute-d, text-hash-of)
+  want hold, not(updated-d.reused)
+  want hold, is-equal('{updated-d.value}', 'd:c:b:beta')
+  want hold, is-equal(counts.query-b, 2)
+  want hold, is-equal(counts.query-c, 2)
+  want hold, is-equal(counts.query-d, 2)
+
+  # Backdating through recursive verify-entry: B recomputes to the SAME hash,
+  # so C and D stay green and never recompute even when querying D directly.
+  save backdate-db, make-query-database()
+  save backdate-counts
+    make chain-counts
+      bind query-b, 0
+      bind query-c, 0
+      bind query-d, 0
+
+  set-query-input(backdate-db, 'input-a', 'x1', 'x1')
+
+  save compute-b-stable
+    task
+      take state, like query-database
+
+      like dynamic
+
+      save backdate-counts.query-b, add(backdate-counts.query-b, 1)
+      sift read-query-input(state, 'input-a')
+        case some
+          link entry
+          # Normalize both x1 and x2 to the same public surface 'normalized'
+          back 'normalized'
+        case none
+          back 'missing'
+
+  save compute-c-stable
+    task
+      take state, like query-database
+
+      like dynamic
+
+      save backdate-counts.query-c, add(backdate-counts.query-c, 1)
+      save upstream, query-memo(state, 'query-b', compute-b-stable, text-hash-of)
+      back 'c:{upstream.value}'
+
+  save compute-d-stable
+    task
+      take state, like query-database
+
+      like dynamic
+
+      save backdate-counts.query-d, add(backdate-counts.query-d, 1)
+      save upstream, query-memo(state, 'query-c', compute-c-stable, text-hash-of)
+      back 'd:{upstream.value}'
+
+  save d-first, query-memo(backdate-db, 'query-d', compute-d-stable, text-hash-of)
+  want hold, is-equal('{d-first.value}', 'd:c:normalized')
+  want hold, is-equal(backdate-counts.query-b, 1)
+  want hold, is-equal(backdate-counts.query-c, 1)
+  want hold, is-equal(backdate-counts.query-d, 1)
+
+  # Edit input-a from x1 -> x2, then immediately query D directly:
+  # B recomputes and backdates, so C and D stay GREEN (0 extra runs).
+  set-query-input(backdate-db, 'input-a', 'x2', 'x2')
+  save d-second, query-memo(backdate-db, 'query-d', compute-d-stable, text-hash-of)
+  want hold, d-second.reused
+  want hold, is-equal('{d-second.value}', 'd:c:normalized')
+  want hold, is-equal(backdate-counts.query-b, 2)
+  want hold, is-equal(backdate-counts.query-c, 1)
+  want hold, is-equal(backdate-counts.query-d, 1)
+
+# Direct test of evaluate-unit-with-backdate revalidating real upstream evaluator.
+test 'evaluate-unit-with-backdate revalidates real upstream evaluator without stale dummy closures'
+  save database, make-query-database()
+  save counter
+    make compute-counter
+      bind upstream-runs, 0
+      bind downstream-runs, 0
+
+  save sig-v1
+    text
+      task alpha
+        take x, like number
+        like number
+        back add(x, 1)
+
+  save sig-v2
+    text
+      task alpha
+        take x, like text
+        like text
+        back x
+
+  save parsed-v1, parse-fixture('lib.term', sig-v1)
+  save parsed-v2, parse-fixture('lib.term', sig-v2)
+  record-source-cst(database, 'lib.term', parsed-v1)
+
+  save run-lib
+    task
+      take state, like query-database
+
+      like dynamic
+
+      save counter.upstream-runs, add(counter.upstream-runs, 1)
+      sift read-query-input(state, 'source-cst:lib.term')
+        case some
+          link entry
+          back 'surface:{entry.value-hash}'
+        case none
+          back 'surface:none'
+
+  save run-app
+    task
+      take state, like query-database
+
+      like dynamic
+
+      save counter.downstream-runs, add(counter.downstream-runs, 1)
+      sift query-entry-of(state, 'unit-surface:lib')
+        case some
+          link entry
+          back 'app-with-{entry.value}'
+        case none
+          back 'app-missing-lib'
+
+  save files-lib, make list('lib.term')
+  save deps-app, make list('lib')
+  evaluate-unit-with-backdate(database, 'lib', files-lib, make(list), run-lib, text-hash-of)
+  save app-1, evaluate-unit-with-backdate(database, 'app', make(list), deps-app, run-app, text-hash-of)
+  want hold, is-equal(counter.upstream-runs, 1)
+  want hold, is-equal(counter.downstream-runs, 1)
+
+  # Edit lib.term and immediately evaluate app WITHOUT evaluating lib first:
+  # evaluate-unit-with-backdate must re-run lib's real evaluator and invalidate app.
+  record-source-cst(database, 'lib.term', parsed-v2)
+  save app-2, evaluate-unit-with-backdate(database, 'app', make(list), deps-app, run-app, text-hash-of)
+  want hold, not(app-2.reused)
+  want hold, is-unequal('{app-2.value}', '{app-1.value}')
+  want hold, is-equal(counter.upstream-runs, 2)
+  want hold, is-equal(counter.downstream-runs, 2)
+
+# Revision-bump ordering regression: record-source-cst must bump database.revision
+# ONCE and BEFORE sync-file-declarations stamps changed declarations.
+test 'record-source-cst bumps revision before syncing declarations without double-bumping'
+  save database, make-query-database()
+  save beta-id, declaration-identity('task', 'beta', 0)
+
+  save rev-before-first, database.revision
+  record-source-cst(database, 'mod.term', parsed-base)
+  want hold, is-equal(database.revision, add(rev-before-first, 1))
+
+  save beta-cst-1, query-entry-of(database, declaration-key('decl-cst', 'mod.term', beta-id))
+  save beta-cst-1-ok, false
+  sift beta-cst-1
+    case some
+      link entry
+      save beta-cst-1-ok, is-equal(entry.changed-at, database.revision)
+    case none
+      save beta-cst-1-ok, false
+  want hold, beta-cst-1-ok
+
+  save consumer-runs
+    make single-counter
+      bind runs, 0
+
+  save compute-beta-consumer
+    task
+      take state, like query-database
+
+      like dynamic
+
+      save consumer-runs.runs, add(consumer-runs.runs, 1)
+      sift read-decl-cst(state, 'mod.term', beta-id)
+        case some
+          link entry
+          back 'hash:{entry.value-hash}'
+        case none
+          back 'deleted'
+
+  save first-out, query-memo(database, 'beta-consumer', compute-beta-consumer, text-hash-of)
+  want hold, is-equal(consumer-runs.runs, 1)
+
+  # Edit beta via record-source-cst: revision bumps by exactly 1, and beta's
+  # decl-cst.changed-at must equal the NEW revision (strictly above first-out.verified-at).
+  save rev-before-edit, database.revision
+  record-source-cst(database, 'mod.term', parsed-edited)
+  want hold, is-equal(database.revision, add(rev-before-edit, 1))
+
+  save beta-cst-2, query-entry-of(database, declaration-key('decl-cst', 'mod.term', beta-id))
+  save beta-cst-2-ok, false
+  sift beta-cst-2
+    case some
+      link entry
+      save beta-cst-2-ok, and(is-equal(entry.changed-at, database.revision), is-above(entry.changed-at, first-out.verified-at))
+    case none
+      save beta-cst-2-ok, false
+  want hold, beta-cst-2-ok
+
+  save second-out, query-memo(database, 'beta-consumer', compute-beta-consumer, text-hash-of)
+  want hold, not(second-out.reused)
+  want hold, is-unequal('{second-out.value}', '{first-out.value}')
+  want hold, is-equal(consumer-runs.runs, 2)
+
+# Section 6.6 Case 2: Body-only edit preserving signature reuses signature consumer.
+test 'body-only declaration edit backdates decl-signature and reuses signature consumer'
+  save database, make-query-database()
+  save beta-id, declaration-identity('task', 'beta', 0)
+  save counters
+    make pair-counter
+      bind first-runs, 0
+      bind second-runs, 0
+
+  record-source-cst(database, 'mod.term', parsed-base)
+
+  save compute-beta-signature
+    task
+      take state, like query-database
+
+      like dynamic
+
+      save counters.first-runs, add(counters.first-runs, 1)
+      sift read-decl-cst(state, 'mod.term', beta-id)
+        case some
+          link entry
+          # Signature depends only on parameter/return shape, not body constant 2 vs 99
+          back 'beta(number)->number'
+        case none
+          back 'missing'
+
+  save compute-caller
+    task
+      take state, like query-database
+
+      like dynamic
+
+      save counters.second-runs, add(counters.second-runs, 1)
+      save sig-outcome, memo-decl-signature(state, 'mod.term', beta-id, compute-beta-signature, text-hash-of)
+      back 'caller:{sig-outcome.value}'
+
+  save caller-1, query-memo(database, 'caller-of-beta', compute-caller, text-hash-of)
+  want hold, is-equal('{caller-1.value}', 'caller:beta(number)->number')
+  want hold, is-equal(counters.first-runs, 1)
+  want hold, is-equal(counters.second-runs, 1)
+
+  # Body-only edit on beta: decl-signature recomputes and backdates, caller stays GREEN.
+  record-source-cst(database, 'mod.term', parsed-edited)
+  save caller-2, query-memo(database, 'caller-of-beta', compute-caller, text-hash-of)
+  want hold, caller-2.reused
+  want hold, is-equal('{caller-2.value}', 'caller:beta(number)->number')
+  want hold, is-equal(counters.first-runs, 2)
+  want hold, is-equal(counters.second-runs, 1)
+
+# Section 6.6 Case 3: Delete declaration beta emits tombstone and invalidates all consumers.
+test 'deleting declaration emits tombstone and invalidates decl-cst, decl-signature, decl-body, and callers'
+  save database, make-query-database()
+  save beta-id, declaration-identity('task', 'beta', 0)
+  save caller-counts
+    make single-counter
+      bind runs, 0
+
+  save only-alpha-source
+    text
+      task alpha
+        take x, like number
+        like number
+        back add(x, 1)
+
+  save parsed-only-alpha, parse-fixture('mod.term', only-alpha-source)
+  record-source-cst(database, 'mod.term', parsed-base)
+
+  save compute-sig
+    task
+      take state, like query-database
+
+      like dynamic
+
+      sift read-decl-cst(state, 'mod.term', beta-id)
+        case some
+          link entry
+          back 'sig:beta'
+        case none
+          back 'sig:missing'
+
+  save compute-body
+    task
+      take state, like query-database
+
+      like dynamic
+
+      sift read-decl-cst(state, 'mod.term', beta-id)
+        case some
+          link entry
+          back 'body:{entry.value-hash}'
+        case none
+          back 'body:missing'
+
+  memo-decl-signature(database, 'mod.term', beta-id, compute-sig, text-hash-of)
+  memo-decl-body(database, 'mod.term', beta-id, compute-body, text-hash-of)
+
+  save compute-caller
+    task
+      take state, like query-database
+
+      like dynamic
+
+      save caller-counts.runs, add(caller-counts.runs, 1)
+      sift read-decl-signature(state, 'mod.term', beta-id)
+        case some
+          link entry
+          back 'uses:{entry.value}'
+        case none
+          back 'unresolved:beta'
+
+  save before-delete, query-memo(database, 'caller', compute-caller, text-hash-of)
+  want hold, is-equal('{before-delete.value}', 'uses:sig:beta')
+  want hold, is-equal(caller-counts.runs, 1)
+
+  # Delete beta from mod.term
+  record-source-cst(database, 'mod.term', parsed-only-alpha)
+
+  # Explicit tombstone exists in decl-cst with deleted-declaration-hash and new revision.
+  save tomb, query-entry-of(database, declaration-key('decl-cst', 'mod.term', beta-id))
+  save tomb-ok, false
+  sift tomb
+    case some
+      link entry
+      save tomb-ok, and(is-equal(entry.value-hash, deleted-declaration-hash), is-equal(entry.changed-at, database.revision))
+    case none
+      save tomb-ok, false
+  want hold, tomb-ok
+
+  # read-decl-cst hides tombstoned declaration as none, and decl-signature/body are cleared.
+  save read-hidden, false
+  sift read-decl-cst(database, 'mod.term', beta-id)
+    case some
+      save read-hidden, false
+    case none
+      save read-hidden, true
+  want hold, read-hidden
+
+  save sig-cleared, false
+  sift query-entry-of(database, declaration-key('decl-signature', 'mod.term', beta-id))
+    case some
+      save sig-cleared, false
+    case none
+      save sig-cleared, true
+  want hold, sig-cleared
+
+  save body-cleared, false
+  sift query-entry-of(database, declaration-key('decl-body', 'mod.term', beta-id))
+    case some
+      save body-cleared, false
+    case none
+      save body-cleared, true
+  want hold, body-cleared
+
+  # Downstream caller invalidates immediately.
+  save after-delete, query-memo(database, 'caller', compute-caller, text-hash-of)
+  want hold, not(after-delete.reused)
+  want hold, is-equal('{after-delete.value}', 'unresolved:beta')
+  want hold, is-equal(caller-counts.runs, 2)
+
+# Section 6.6 Case 4: Rename alpha -> gamma invalidates alpha and registers gamma.
+test 'renaming declaration alpha to gamma invalidates alpha and registers gamma'
+  save database, make-query-database()
+  save alpha-id, declaration-identity('task', 'alpha', 0)
+  save gamma-id, declaration-identity('task', 'gamma', 0)
+
+  save renamed-source
+    text
+      task gamma
+        take x, like number
+        like number
+        back add(x, 1)
+
+      task beta
+        take y, like number
+        like number
+        back multiply(y, 2)
+
+  save parsed-renamed, parse-fixture('mod.term', renamed-source)
+  record-source-cst(database, 'mod.term', parsed-base)
+
+  save lookup-alpha
+    task
+      take state, like query-database
+
+      like dynamic
+
+      sift read-decl-cst(state, 'mod.term', alpha-id)
+        case some
+          back 'present:alpha'
+        case none
+          back 'missing:alpha'
+
+  save lookup-gamma
+    task
+      take state, like query-database
+
+      like dynamic
+
+      sift read-decl-cst(state, 'mod.term', gamma-id)
+        case some
+          back 'present:gamma'
+        case none
+          back 'missing:gamma'
+
+  save a1, query-memo(database, 'q-alpha', lookup-alpha, text-hash-of)
+  save g1, query-memo(database, 'q-gamma', lookup-gamma, text-hash-of)
+  want hold, is-equal('{a1.value}', 'present:alpha')
+  want hold, is-equal('{g1.value}', 'missing:gamma')
+
+  record-source-cst(database, 'mod.term', parsed-renamed)
+  save a2, query-memo(database, 'q-alpha', lookup-alpha, text-hash-of)
+  save g2, query-memo(database, 'q-gamma', lookup-gamma, text-hash-of)
+  want hold, not(a2.reused)
+  want hold, not(g2.reused)
+  want hold, is-equal('{a2.value}', 'missing:alpha')
+  want hold, is-equal('{g2.value}', 'present:gamma')
+
+# Section 6.6 Case 5: Reordering alpha and beta keeps declaration identities and hashes stable.
+test 'reordering alpha and beta preserves declaration identities and keeps consumers green'
+  save database, make-query-database()
+  save alpha-id, declaration-identity('task', 'alpha', 0)
+  save beta-id, declaration-identity('task', 'beta', 0)
+  save counts
+    make pair-counter
+      bind first-runs, 0
+      bind second-runs, 0
+
+  save reordered-source
+    text
+      task beta
+        take y, like number
+        like number
+        back multiply(y, 2)
+
+      task alpha
+        take x, like number
+        like number
+        back add(x, 1)
+
+  save parsed-reordered, parse-fixture('mod.term', reordered-source)
+  record-source-cst(database, 'mod.term', parsed-base)
+
+  save read-alpha
+    task
+      take state, like query-database
+
+      like dynamic
+
+      save counts.first-runs, add(counts.first-runs, 1)
+      sift read-decl-cst(state, 'mod.term', alpha-id)
+        case some
+          link entry
+          back entry.value-hash
+        case none
+          back 'missing'
+
+  save read-beta
+    task
+      take state, like query-database
+
+      like dynamic
+
+      save counts.second-runs, add(counts.second-runs, 1)
+      sift read-decl-cst(state, 'mod.term', beta-id)
+        case some
+          link entry
+          back entry.value-hash
+        case none
+          back 'missing'
+
+  save alpha-1, query-memo(database, 'alpha-hash', read-alpha, text-hash-of)
+  save beta-1, query-memo(database, 'beta-hash', read-beta, text-hash-of)
+  want hold, is-equal(counts.first-runs, 1)
+  want hold, is-equal(counts.second-runs, 1)
+
+  record-source-cst(database, 'mod.term', parsed-reordered)
+  save alpha-2, query-memo(database, 'alpha-hash', read-alpha, text-hash-of)
+  save beta-2, query-memo(database, 'beta-hash', read-beta, text-hash-of)
+  want hold, alpha-2.reused
+  want hold, beta-2.reused
+  want hold, is-equal('{alpha-2.value}', '{alpha-1.value}')
+  want hold, is-equal('{beta-2.value}', '{beta-1.value}')
+  want hold, is-equal(counts.first-runs, 1)
+  want hold, is-equal(counts.second-runs, 1)
+
+# Section 6.6 Cases 6 & 7: Overloaded declarations, namespace separation, and overload removal.
+test 'overloaded declarations and type/value namespaces stay distinct and invalidate on add/remove'
+  save database, make-query-database()
+  save task-alpha-0, declaration-identity('task', 'alpha', 0)
+  save task-alpha-1, declaration-identity('task', 'alpha', 1)
+  save form-alpha-0, declaration-identity('form', 'alpha', 0)
+
+  want hold, is-equal(task-alpha-0, 'value:task:alpha#0')
+  want hold, is-equal(task-alpha-1, 'value:task:alpha#1')
+  want hold, is-equal(form-alpha-0, 'type:form:alpha#0')
+
+  save overloaded-source
+    text
+      form alpha
+        link value, like number
+
+      task alpha
+        take x, like number
+        like number
+        back add(x, 1)
+
+      task alpha
+        take x, like text
+        like text
+        back x
+
+  save single-overload-source
+    text
+      form alpha
+        link value, like number
+
+      task alpha
+        take x, like number
+        like number
+        back add(x, 1)
+
+  save parsed-overloaded, parse-fixture('over.term', overloaded-source)
+  save parsed-single, parse-fixture('over.term', single-overload-source)
+
+  record-source-cst(database, 'over.term', parsed-single)
+
+  save resolve-overloads
+    task
+      take state, like query-database
+
+      like dynamic
+
+      save identities, read-file-declarations(state, 'over.term')
+      back join(identities, ',')
+
+  save ov-1, query-memo(database, 'overloads', resolve-overloads, text-hash-of)
+  want hold, contains('{ov-1.value}', 'type:form:alpha#0')
+  want hold, contains('{ov-1.value}', 'value:task:alpha#0')
+  want hold, not(contains('{ov-1.value}', 'value:task:alpha#1'))
+
+  # Case 6: Add second overloaded `task alpha`
+  record-source-cst(database, 'over.term', parsed-overloaded)
+  save ov-2, query-memo(database, 'overloads', resolve-overloads, text-hash-of)
+  want hold, not(ov-2.reused)
+  want hold, contains('{ov-2.value}', 'value:task:alpha#0')
+  want hold, contains('{ov-2.value}', 'value:task:alpha#1')
+  want hold, contains('{ov-2.value}', 'type:form:alpha#0')
+
+  # Verify both task overloads and the form declaration have distinct CST hashes.
+  save distinct-hashes, false
+  sift read-decl-cst(database, 'over.term', task-alpha-0)
+    case some
+      link first-task
+      sift read-decl-cst(database, 'over.term', task-alpha-1)
+        case some
+          link second-task
+          sift read-decl-cst(database, 'over.term', form-alpha-0)
+            case some
+              link form-decl
+              save distinct-hashes
+                and
+                  is-unequal(first-task.value-hash, second-task.value-hash)
+                  is-unequal(first-task.value-hash, form-decl.value-hash)
+            case none
+              save distinct-hashes, false
+        case none
+          save distinct-hashes, false
+    case none
+      save distinct-hashes, false
+  want hold, distinct-hashes
+
+  # Case 7: Remove the second overload `task alpha`
+  record-source-cst(database, 'over.term', parsed-single)
+  save ov-3, query-memo(database, 'overloads', resolve-overloads, text-hash-of)
+  want hold, not(ov-3.reused)
+  want hold, not(contains('{ov-3.value}', 'value:task:alpha#1'))
+  save overload-removed, false
+  sift read-decl-cst(database, 'over.term', task-alpha-1)
+    case some
+      save overload-removed, false
+    case none
+      save overload-removed, true
+  want hold, overload-removed
+
+# Section 6.6 Case 8: Changing an import alias invalidates resolution query.
+test 'changing an import alias invalidates dependent resolution query'
+  save database, make-query-database()
+  save load-id, declaration-identity('load', './dep', 0)
+  save runs
+    make single-counter
+      bind runs, 0
+
+  save import-v1
+    text
+      load ./dep
+        find helper, name alias-one
+
+      task use
+        like number
+        back alias-one()
+
+  save import-v2
+    text
+      load ./dep
+        find helper, name alias-two
+
+      task use
+        like number
+        back alias-two()
+
+  record-source-cst(database, 'importer.term', parse-fixture('importer.term', import-v1))
+
+  save resolve-import
+    task
+      take state, like query-database
+
+      like dynamic
+
+      save runs.runs, add(runs.runs, 1)
+      sift read-decl-cst(state, 'importer.term', load-id)
+        case some
+          link entry
+          back 'load-hash:{entry.value-hash}'
+        case none
+          back 'no-load'
+
+  save res-1, query-memo(database, 'resolve-import', resolve-import, text-hash-of)
+  want hold, is-equal(runs.runs, 1)
+
+  record-source-cst(database, 'importer.term', parse-fixture('importer.term', import-v2))
+  save res-2, query-memo(database, 'resolve-import', resolve-import, text-hash-of)
+  want hold, not(res-2.reused)
+  want hold, is-unequal('{res-2.value}', '{res-1.value}')
+  want hold, is-equal(runs.runs, 2)
+
+# Section 6.6 Case 9: Edit A from 1 -> 2 -> 1 preserves revision monotonicity and exact reuse.
+test 'editing input 1 -> 2 -> 1 maintains revision monotonicity and exact equivalence reuse'
+  save database, make-query-database()
+  save counts
+    make pair-counter
+      bind first-runs, 0
+      bind second-runs, 0
+
+  save r1, set-query-input(database, 'a', '1', '1')
+  save compute-direct
+    task
+      take state, like query-database
+
+      like dynamic
+
+      save counts.first-runs, add(counts.first-runs, 1)
+      sift read-query-input(state, 'a')
+        case some
+          link entry
+          back 'direct:{entry.value}'
+        case none
+          back 'none'
+
+  save compute-parity
+    task
+      take state, like query-database
+
+      like dynamic
+
+      save counts.second-runs, add(counts.second-runs, 1)
+      sift read-query-input(state, 'a')
+        case some
+          link entry
+          fork test, is-equal('{entry.value}', '3')
+            hold
+              back 'three'
+          back 'not-three'
+        case none
+          back 'none'
+
+  save d1, query-memo(database, 'direct', compute-direct, text-hash-of)
+  save p1, query-memo(database, 'parity', compute-parity, text-hash-of)
+  want hold, is-equal('{d1.value}', 'direct:1')
+  want hold, is-equal('{p1.value}', 'not-three')
+
+  save r2, set-query-input(database, 'a', '2', '2')
+  want hold, is-above(r2.changed-at, r1.changed-at)
+  save d2, query-memo(database, 'direct', compute-direct, text-hash-of)
+  save p2, query-memo(database, 'parity', compute-parity, text-hash-of)
+  want hold, not(d2.reused)
+  want hold, is-equal('{d2.value}', 'direct:2')
+  want hold, p2.backdated
+  want hold, is-equal(p2.changed-at, p1.changed-at)
+
+  save r3, set-query-input(database, 'a', '1', '1')
+  want hold, is-above(r3.changed-at, r2.changed-at)
+  save d3, query-memo(database, 'direct', compute-direct, text-hash-of)
+  save p3, query-memo(database, 'parity', compute-parity, text-hash-of)
+  want hold, not(d3.reused)
+  want hold, is-equal('{d3.value}', 'direct:1')
+  want hold, p3.backdated
+  want hold, is-equal(p3.changed-at, p1.changed-at)
+  want hold, is-equal(counts.first-runs, 3)
+  want hold, is-equal(counts.second-runs, 3)
+
+# Section 6.6 Cases 10 & 11: Introduce dependency cycle, then remove it in next revision.
+test 'introducing a dependency cycle detects it deterministically and removing it recovers cleanly'
+  save database, make-query-database()
+  set-query-input(database, 'mode', 'acyclic', 'acyclic')
+
+  save run-cycle-x
+    task
+      take state, like query-database
+
+      like dynamic
+
+      save mode, 'acyclic'
+      sift read-query-input(state, 'mode')
+        case some
+          link entry
+          save mode, '{entry.value}'
+        case none
+          save mode, 'acyclic'
+      save nested
+        query-memo state, 'node-y'
+          task
+            take inner, like query-database
+
+            like dynamic
+
+            save inner-mode, 'acyclic'
+            sift read-query-input(inner, 'mode')
+              case some
+                link entry
+                save inner-mode, '{entry.value}'
+              case none
+                save inner-mode, 'acyclic'
+            fork test, is-equal(inner-mode, 'cyclic')
+              hold
+                save back-edge
+                  query-memo inner, 'node-x'
+                    task
+                      take ignored, like query-database
+
+                      like dynamic
+
+                      back 'unreachable'
+                    text-hash-of
+                fork test, back-edge.cycle-detected
+                  hold
+                    back 'cycle-hit'
+            back 'clean-y'
+          text-hash-of
+      back 'x:{nested.value}'
+
+  save ok-1, query-memo(database, 'node-x', run-cycle-x, text-hash-of)
+  want hold, is-equal('{ok-1.value}', 'x:clean-y')
+  want hold, not(ok-1.cycle-detected)
+
+  # Case 10: Introduce cycle in revision 3
+  set-query-input(database, 'mode', 'cyclic', 'cyclic')
+  save cyc-2, query-memo(database, 'node-x', run-cycle-x, text-hash-of)
+  want hold, is-equal('{cyc-2.value}', 'x:cycle-hit')
+  want hold, is-equal(database.active-stack.length, 0)
+  want hold, is-equal(database.active-keys.keys().length, 0)
+
+  # Case 11: Remove cycle in revision 4 and recover without rebuilding database
+  set-query-input(database, 'mode', 'acyclic', 'acyclic')
+  save ok-3, query-memo(database, 'node-x', run-cycle-x, text-hash-of)
+  want hold, not(ok-3.reused)
+  want hold, is-equal('{ok-3.value}', 'x:clean-y')
+  want hold, is-equal(database.active-stack.length, 0)
+  want hold, is-equal(database.active-keys.keys().length, 0)
+
+# Section 6.6 Case 12: Exception inside compute or hash-of unwinds active-stack and active-keys.
+test 'exception inside compute or hash-of cleans active-stack and active-keys so later queries succeed'
+  save database, make-query-database()
+  save caught-compute, false
+
+  fork
+    mark unsafe
+    query-memo database, 'boom-compute'
+      task
+        take state, like query-database
+
+        like dynamic
+
+        halt 'simulated compute failure'
+      text-hash-of
+  halt take
+    take problem
+    save caught-compute, true
+
+  want hold, caught-compute
+  want hold, is-equal(database.active-stack.length, 0)
+  want hold, not(database.active-keys.has('boom-compute'))
+
+  save recovered-compute
+    query-memo database, 'boom-compute'
+      task
+        take state, like query-database
+
+        like dynamic
+
+        back 'recovered'
+      text-hash-of
+  want hold, not(recovered-compute.cycle-detected)
+  want hold, is-equal('{recovered-compute.value}', 'recovered')
+
+  save caught-hash, false
+  fork
+    mark unsafe
+    query-memo database, 'boom-hash'
+      task
+        take state, like query-database
+
+        like dynamic
+
+        back 'value-before-hash-throw'
+      task
+        take computed, like dynamic
+
+        like text
+
+        halt 'simulated hash failure'
+  halt take
+    take problem
+    save caught-hash, true
+
+  want hold, caught-hash
+  want hold, is-equal(database.active-stack.length, 0)
+  want hold, not(database.active-keys.has('boom-hash'))
+
+  save recovered-hash
+    query-memo database, 'boom-hash'
+      task
+        take state, like query-database
+
+        like dynamic
+
+        back 'ok-after-hash-throw'
+      text-hash-of
+  want hold, not(recovered-hash.cycle-detected)
+  want hold, is-equal('{recovered-hash.value}', 'ok-after-hash-throw')
+
+# Section 6.6 Case 13: Changing compiler options invalidates option-dependent queries only.
+test 'changing compiler options input invalidates option-dependent query while keeping independent query green'
+  save database, make-query-database()
+  save counts
+    make pair-counter
+      bind first-runs, 0
+      bind second-runs, 0
+
+  set-query-input(database, 'compiler-options', 'strict=false', 'strict=false')
+  set-query-input(database, 'source-a', 'code-v1', 'code-v1')
+
+  save compute-opt-dependent
+    task
+      take state, like query-database
+
+      like dynamic
+
+      save counts.first-runs, add(counts.first-runs, 1)
+      save opts, ''
+      sift read-query-input(state, 'compiler-options')
+        case some
+          link entry
+          save opts, '{entry.value}'
+        case none
+          save opts, 'none'
+      back 'checked:{opts}'
+
+  save compute-independent
+    task
+      take state, like query-database
+
+      like dynamic
+
+      save counts.second-runs, add(counts.second-runs, 1)
+      sift read-query-input(state, 'source-a')
+        case some
+          link entry
+          back 'parsed:{entry.value}'
+        case none
+          back 'none'
+
+  save opt-1, query-memo(database, 'opt-query', compute-opt-dependent, text-hash-of)
+  save indep-1, query-memo(database, 'indep-query', compute-independent, text-hash-of)
+  want hold, is-equal('{opt-1.value}', 'checked:strict=false')
+  want hold, is-equal('{indep-1.value}', 'parsed:code-v1')
+
+  set-query-input(database, 'compiler-options', 'strict=true', 'strict=true')
+  save opt-2, query-memo(database, 'opt-query', compute-opt-dependent, text-hash-of)
+  save indep-2, query-memo(database, 'indep-query', compute-independent, text-hash-of)
+  want hold, not(opt-2.reused)
+  want hold, is-equal('{opt-2.value}', 'checked:strict=true')
+  want hold, indep-2.reused
+  want hold, is-equal(counts.first-runs, 2)
+  want hold, is-equal(counts.second-runs, 1)
+
+# Section 6.6 Case 14: Adding a previously missing declaration name invalidates negative lookup.
+test 'adding a previously missing declaration invalidates negative-lookup query'
+  save database, make-query-database()
+  save gamma-id, declaration-identity('task', 'gamma', 0)
+  save runs
+    make single-counter
+      bind runs, 0
+
+  save with-gamma-source
+    text
+      task alpha
+        take x, like number
+        like number
+        back add(x, 1)
+
+      task beta
+        take y, like number
+        like number
+        back multiply(y, 2)
+
+      task gamma
+        take z, like number
+        like number
+        back add(z, 3)
+
+  record-source-cst(database, 'mod.term', parsed-base)
+
+  save lookup-missing-gamma
+    task
+      take state, like query-database
+
+      like dynamic
+
+      save runs.runs, add(runs.runs, 1)
+      sift read-decl-cst(state, 'mod.term', gamma-id)
+        case some
+          link entry
+          back 'found:{entry.value-hash}'
+        case none
+          back 'missing'
+
+  save first, query-memo(database, 'lookup-gamma', lookup-missing-gamma, text-hash-of)
+  want hold, is-equal('{first.value}', 'missing')
+  want hold, is-equal(runs.runs, 1)
+
+  # Unchanged edit keeps negative lookup cached and green.
+  record-source-cst(database, 'mod.term', parsed-shifted)
+  save second, query-memo(database, 'lookup-gamma', lookup-missing-gamma, text-hash-of)
+  want hold, second.reused
+  want hold, is-equal('{second.value}', 'missing')
+  want hold, is-equal(runs.runs, 1)
+
+  # Adding gamma invalidates the negative lookup immediately.
+  record-source-cst(database, 'mod.term', parse-fixture('mod.term', with-gamma-source))
+  save third, query-memo(database, 'lookup-gamma', lookup-missing-gamma, text-hash-of)
+  want hold, not(third.reused)
+  want hold, contains('{third.value}', 'found:')
+  want hold, is-equal(runs.runs, 2)
+
+# A4 Test: Kahn O(V + E) unit-waves equivalence across orderings + deterministic cycle handling.
+test 'Kahn unit-waves matches canonical order across permutations and handles uncondensed cycles deterministically'
+  save held, portable-by(make(list))
+  save edges, make hash
+  edges.set('leaf-a.term', make list)
+  edges.set('leaf-b.term', make list)
+  edges.set('mid-x.term', make list('leaf-a.term'))
+  edges.set('mid-y.term', make list('leaf-a.term', 'leaf-b.term'))
+  edges.set('app.term', make list('mid-x.term', 'mid-y.term'))
+
+  save forward-order
+    make list
+      make list('leaf-a.term')
+      make list('leaf-b.term')
+      make list('mid-x.term')
+      make list('mid-y.term')
+      make list('app.term')
+  save reversed-order
+    make list
+      make list('app.term')
+      make list('mid-y.term')
+      make list('mid-x.term')
+      make list('leaf-b.term')
+      make list('leaf-a.term')
+
+  save forward-waves, unit-waves(forward-order, edges, held)
+  save reversed-waves, unit-waves(reversed-order, edges, held)
+  want hold, is-equal(render-waves(forward-waves), 'L0:leaf-a.term,leaf-b.term | L1:mid-x.term,mid-y.term | L2:app.term')
+  want hold, is-equal(render-waves(forward-waves), render-waves(reversed-waves))
+
+  # Single-pass schedule-unit-waves produces identical waves and canonical sequential unit indices.
+  save files-a, make list('app.term', 'mid-y.term', 'leaf-b.term', 'mid-x.term', 'leaf-a.term')
+  save files-b, make list('leaf-a.term', 'mid-x.term', 'leaf-b.term', 'mid-y.term', 'app.term')
+  save scheduled-a, schedule-unit-waves(files-a, edges, make(list))
+  save scheduled-b, schedule-unit-waves(files-b, edges, make(list))
+  want hold, is-equal(render-waves(scheduled-a), 'L0:leaf-a.term,leaf-b.term | L1:mid-x.term,mid-y.term | L2:app.term')
+  want hold, is-equal(render-waves(scheduled-a), render-waves(scheduled-b))
+  want hold, is-equal(render-wave-indices(scheduled-a), 'L0:0,1 | L1:2,3 | L2:4')
+  want hold, is-equal(render-wave-indices(scheduled-a), render-wave-indices(scheduled-b))
+
+  # Uncondensed cyclic input passed directly to unit-waves terminates deterministically.
+  save cyclic-edges, make hash
+  cyclic-edges.set('leaf.term', make list)
+  cyclic-edges.set('cyc-a.term', make list('leaf.term', 'cyc-b.term'))
+  cyclic-edges.set('cyc-b.term', make list('cyc-a.term'))
+  cyclic-edges.set('top.term', make list('cyc-b.term'))
+
+  save cyc-order-1
+    make list
+      make list('top.term')
+      make list('cyc-b.term')
+      make list('cyc-a.term')
+      make list('leaf.term')
+  save cyc-order-2
+    make list
+      make list('leaf.term')
+      make list('cyc-a.term')
+      make list('cyc-b.term')
+      make list('top.term')
+
+  save cyc-waves-1, unit-waves(cyc-order-1, cyclic-edges, held)
+  save cyc-waves-2, unit-waves(cyc-order-2, cyclic-edges, held)
+  want hold, is-equal(render-waves(cyc-waves-1), 'L0:leaf.term | L1:cyc-a.term | L2:cyc-b.term | L3:top.term')
+  want hold, is-equal(render-waves(cyc-waves-1), render-waves(cyc-waves-2))
+
+# A4 Test: answer-unit checks disk Step A (`surface:{key}`) BEFORE key-as-canonical,
+# so a warm raw disk hit executes 0 parses and 0 cst-file-hash calls for dependencies.
+test 'answer-unit raw disk fast-path hits before key-as-canonical with zero dependency parses'
+  save lib-source
+    make token-source
+      bind file, 'lib.term'
+      bind text, base-source
+  save app-text
+    text
+      task main
+        like number
+        back 42
+  save app-source
+    make token-source
+      bind file, 'app.term'
+      bind text, app-text
+
+  save disk-store
+    like hash
+      like text
+      like text
+    make hash
+  save answer-store
+    like hash
+      like text
+      like unit-answer
+    make hash
+  save parse-counts
+    like hash
+      like text
+      like number
+    make hash
+
+  save make-mock-given
+    task
+      like separate-given
+
+      save sources, make list(lib-source, app-source)
+      save edges
+        like hash
+          like text
+          like list, like text
+        make hash
+      edges.set('lib.term', make list)
+      edges.set('app.term', make list('lib.term'))
+
+      save collected
+        make separate-collected
+          bind sources, sources
+          bind diagnostics, make list
+          bind scope, make hash
+          bind edges, edges
+
+      back
+        make separate-given
+          bind collect
+            task
+              like separate-collected
+
+              back collected
+          bind deck-of
+            task
+              take file, like text
+
+              like maybe, like deck-root
+
+              back make none
+          bind role-of
+            task
+              take file, like text
+
+              like text
+
+              back ''
+          bind lean-of
+            task
+              take file, like text
+
+              like boolean
+
+              back false
+          bind module-of
+            task
+              take file, like text
+
+              like text
+
+              back file
+          bind parsed
+            task
+              take unit, like token-source
+
+              like parse-result
+
+              save current, get-or-default(parse-counts, unit.file, 0)
+              parse-counts.set(unit.file, add(current, 1))
+              back parse(unit)
+          bind milled
+            task
+              take unit, like token-source
+              take templates
+                like hash
+                  like text
+                  like dynamic
+              take template-key, like text
+
+              like separate-milled
+
+              back
+                make separate-milled
+                  bind ok, true
+                  bind program, make list
+                  bind twins, make list
+                  bind diagnostics, make list
+          bind compile-unit
+            task
+              take program, like list, like statement
+              take checked-as, like text
+              take scope
+                like hash
+                  like text
+                  like separate-scope
+              take naming, like text
+              take files, like list, like text
+
+              like separate-compiled
+
+              back
+                make separate-compiled
+                  bind ok, true
+                  bind diagnostics, make list
+                  bind program, make list
+                  bind checked, make list
+                  bind modules, make list
+                  bind warnings, make list
+                  bind roll, make none
+                  bind open-claims, make list
+                  bind obligations, make none
+                  bind trace, make list
+          bind has-stub-export
+            task
+              take one, like statement
+
+              like boolean
+
+              back false
+          bind portable-tasks
+            task
+              take held, like portable
+
+              like portable-tasks
+
+              back
+                make portable-tasks
+                  bind outward
+                    task
+                      take given-text, like text
+
+                      like text
+
+                      back portable-write(held, given-text)
+                  bind inward
+                    task
+                      take given-text, like text
+
+                      like text
+
+                      back portable-read(held, given-text)
+          bind switch-key
+            task
+              like text
+
+              back 'default'
+          bind env, 'node'
+          bind has-cache, true
+          bind unit-version
+            task
+              like text
+
+              back 'v-test'
+          bind cached-read
+            task
+              take slot, like text
+              take key, like text
+              take job, like unit-job
+
+              like maybe, like text
+
+              save full, '{slot}:{key}'
+              fork test, disk-store.has(full)
+                hold
+                  back make some, disk-store.get(full)
+              back make none
+          bind cached-built
+            task
+              take job, like unit-job
+
+              like text
+
+              fork
+                mark unsafe
+                back job-stored(job)
+              halt take
+                take ignored
+                back ''
+          bind cached-write
+            task
+              take slot, like text
+              take key, like text
+              take job, like unit-job
+              take value, like text
+
+              like boolean
+
+              disk-store.set('{slot}:{key}', value)
+              back true
+          bind cached-name-key
+            task
+              take key, like text
+              take job, like unit-job
+
+              like text
+
+              save full, 'name:{key}'
+              fork test, disk-store.has(full)
+                hold
+                  back disk-store.get(full)
+              save computed, ''
+              fork
+                mark unsafe
+                save computed, job-named-key(job)
+              halt take
+                take ignored
+                save computed, ''
+              disk-store.set(full, computed)
+              back computed
+          bind store
+            task
+              take answer, like unit-answer
+
+              like text
+
+              save token, 'stored:{answer-store.keys().length}'
+              answer-store.set(token, answer)
+              back token
+          bind restore
+            task
+              take stored, like text
+
+              like maybe, like unit-answer
+
+              fork test, answer-store.has(stored)
+                hold
+                  back make some, answer-store.get(stored)
+              back make none
+          bind has-units, true
+          bind units, make hash
+          bind has-explain, false
+          bind recall
+            task
+              take id, like text
+
+              like maybe, like unit-inputs
+
+              back make none
+          bind remember
+            task
+              take id, like text
+              take inputs, like unit-inputs
+
+              like boolean
+
+              back true
+          bind give-reasons
+            task
+              take label, like text
+              take reasons, like list, like text
+
+              like boolean
+
+              back true
+          bind keep-program, false
+          bind answer-as-import, false
+          bind under-proof-all, false
+          bind verify-hit
+            task
+              take key, like text
+
+              like boolean
+
+              back false
+          bind verify-twice, false
+          bind ledger, false
+          bind ledger-open
+            task
+              like boolean
+
+              back true
+          bind ledger-close
+            task
+              like list, like ledger-read
+
+              back make list
+          bind separator, '/'
+          bind state
+            make separate-state
+              bind refine, fresh-refine-state()
+              bind hashes, make-text-hashes()
+          bind proven-rules
+            task
+              like hash
+                like text
+                like text
+
+              back make hash
+          bind source-map, false
+
+  # Cold run populates the mock disk cache (`surface:{key}`, `trace:...`, `unit:...`).
+  save cold-answer, compile-separate(app-source, make-mock-given())
+  want hold, is-equal(cold-answer.built.length, 2)
+  want hold, is-equal(cold-answer.reused.length, 0)
+
+  # Reset parse counters and run again with a FRESH empty in-memory `units` map
+  # but the SAME warm mock disk cache: Step A must hit BEFORE key-as-canonical,
+  # executing 0 parses of `lib.term`!
+  parse-counts.set('lib.term', 0)
+  parse-counts.set('app.term', 0)
+  save warm-answer, compile-separate(app-source, make-mock-given())
+  want hold, is-equal(warm-answer.built.length, 0)
+  want hold, is-equal(warm-answer.reused.length, 2)
+  want hold, is-equal(get-or-default(parse-counts, 'lib.term', 0), 0)
