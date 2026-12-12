@@ -1106,6 +1106,63 @@ task inferred-result-of
       back make some, bind value, inferred-result
     miss back make none
 
+# extract inferred outer effects from an inferred function signature
+task inferred-effects-of
+  take inferred-signatures
+    like hash
+      like text
+      like type
+  take function-name, like text
+
+  like list, like text
+
+  mark private
+
+  save out, make list
+  fork test, not(inferred-signatures.has(function-name))
+    hold
+      back out
+  sift inferred-signatures.get(function-name)
+    case function
+      link effects, name inferred-effects
+      walk inferred-effects
+        take effect-name
+        push(out, effect-name)
+    miss save out, out
+  back out
+
+# collect all outer effects declared on an implementation function plus any
+# inferred effects
+task collect-outer-method-effects
+  take own-async, like boolean
+  take own-raises, like list, like text
+  take inferred-signatures
+    like hash
+      like text
+      like type
+  take own-name, like text
+  take use-inferred, like boolean
+
+  like list, like text
+
+  mark private
+
+  save out, make list
+  fork test, own-async
+    hold
+      push(out, 'async')
+  walk own-raises
+    take raised-name
+    push(out, 'halt {raised-name}')
+  fork test, use-inferred
+    hold
+      walk inferred-effects-of(inferred-signatures, own-name)
+        take effect-name
+        fork test, not(has-text(out, effect-name))
+          hold
+            push(out, effect-name)
+  back out
+
 task check-mask-task-signature
   take target, like text
   take mask-name, like text
@@ -1122,6 +1179,10 @@ task check-mask-task-signature
     like hash
       like text
       like boolean
+  take form-params-map
+    like hash
+      like text
+      like list, like text
   take mask-bindings, like trait-pattern-bindings
   take inferred-signatures
     like hash
@@ -1144,6 +1205,9 @@ task check-mask-task-signature
       link params, name own-params
       link body, name own-body
       link result, name own-result
+      link generics, name own-generics
+      link async, name own-async
+      link raises, name own-raises
       save wanted, mask-decl.signature.params.length
       save actual, own-params.length
       fork test, is-unequal(actual, wanted)
@@ -1155,11 +1219,50 @@ task check-mask-task-signature
           push diags
             refusal(make(type-mismatch), where-file, inst-span, '"{target}" wears "{mask-name}", whose "{mask-decl.name}" takes {wanted} input{plural}, self first, and this "{mask-decl.name}" takes {actual}', make none)
           back diags
+      # A2: verify outer method effects (sync/pure mask rejects async or raising
+      # implementations)
+      save own-raises-list, make list
+      walk own-raises
+        take raised-item
+        push(own-raises-list, raised-item)
+      save actual-outer-effects
+        collect-outer-method-effects own-async
+          own-raises-list
+          inferred-signatures
+          own-name
+          use-inferred
+      save expected-outer-effects, make list
+      save outer-effect-verdict
+        effects-compatible(actual-outer-effects, expected-outer-effects, make effect-mode.trait-signature)
+      fork test, not(comparison-is-equal(outer-effect-verdict))
+        hold
+          push diags
+            refusal(make(type-mismatch), where-file, inst-span, '"{target}" wears "{mask-name}", whose "{mask-decl.name}" effect contract is violated: {comparison-reason(outer-effect-verdict)}', make none)
+      # Build `self`: if `wear` omitted `target-args` on a generic `form`, seed
+      # each declared form parameter as a fresh pattern variable so strict arity
+      # holds while generic `wear` methods still bind `self` consistently.
+      save pattern-variable-set
+        make trait-name-set
+          bind names, make hash
+      save effective-target-args, make list
+      walk target-args
+        take target-argument
+        push(effective-target-args, target-argument)
+      fork test, and(is-equal(effective-target-args.length, 0), form-params-map.has(target))
+        hold
+          walk form-params-map.get(target)
+            take form-parameter-name
+            save self-parameter-var, '$self-param:{form-parameter-name}'
+            save pattern-variable-set.names.{self-parameter-var}, true
+            push effective-target-args
+              make type.named
+                bind name, self-parameter-var
+                bind args, make list
       save self-raw
         make type.named
           bind name, target
-          bind args, target-args
-      save self-ty, normalize-trait-type(self-raw, aliases, 0)
+          bind args, effective-target-args
+      save self-ty, normalize-trait-type(self-raw, aliases)
       save subst, make hash
       save self-key, 'self'
       save subst.{self-key}, self-ty
@@ -1186,11 +1289,10 @@ task check-mask-task-signature
                 save mh, get(mask-heads, hpos)
                 save subst.{mh.name}, ma
             save mi, add(mi, 1)
-      # collect mask-level unbound heads and method-level generic pattern
-      # variables; instance and method own-generics stay RIGID (never wildcards)
-      save pattern-variable-set
-        make trait-name-set
-          bind names, make hash
+      # A5: Separate mask-level unbound heads (existential pattern variables bound
+      # consistently across sibling methods of a `wear`) from method-level universal
+      # generics (instantiated as rigid Skolem constants `$skolem:<method>:<name>`
+      # so concrete `(number) -> number` cannot satisfy `∀a. a -> a`).
       save mask-head-names, make hash
       walk mask-heads
         take mh
@@ -1198,6 +1300,9 @@ task check-mask-task-signature
           hold
             save pattern-variable-set.names.{mh.name}, true
             save mask-head-names.{mh.name}, true
+      save method-universal-set
+        make trait-name-set
+          bind names, make hash
       walk mask-decl.signature.params
         take dp
         sift dp.type
@@ -1207,10 +1312,9 @@ task check-mask-task-signature
               dt
               known-types
               subst
-              pattern-variable-set
-              0
+              method-universal-set
           case none
-            save no-parameter-type, 0
+            save diags, diags
       sift mask-decl.signature.result
         case some
           link dr
@@ -1218,16 +1322,28 @@ task check-mask-task-signature
             dr
             known-types
             subst
-            pattern-variable-set
-            0
+            method-universal-set
         case none
-          save no-result-type, 0
+          save diags, diags
+      walk method-universal-set.names.keys()
+        take universal-name
+        fork test, not(mask-head-names.has(universal-name))
+          hold
+            save skolem-name, '$skolem:{mask-decl.name}:{universal-name}'
+            save subst.{universal-name}
+              make type.named
+                bind name, skolem-name
+                bind args, make list
+      # collect the implementation method's own declared `head` generics so
+      # polymorphic implementations (`head t / identity(t) -> t`) subsume rigid
+      # Skolemized mask methods while concrete implementations fail
+      save impl-generics, make hash
+      walk own-generics
+        take own-generic
+        save impl-generics.{own-generic.name}, true
       # start this method's substitution from any bindings already fixed for
       # mask-level heads on earlier methods of the same wear
-      save method-bindings
-        make trait-pattern-bindings
-          bind bindings, make hash
-          bind variable-bindings, make hash
+      save method-bindings, new-trait-pattern-bindings()
       walk mask-head-names.keys()
         take head-name
         fork test, mask-bindings.bindings.has(head-name)
@@ -1249,27 +1365,33 @@ task check-mask-task-signature
                     save actual-parameter-type
                       inferred-parameter-at(inferred-signatures, own-name, at)
               case some
-                save kept-declared-parameter, 0
+                save actual-parameter-type, actual-parameter-type
             sift actual-parameter-type
               case some
                 link ot
                 save expected, instantiate-pattern(dt, subst)
-                fork test
-                  not
-                    trait-types-compatible
-                      expected
-                      ot
-                      aliases
-                      pattern-variable-set.names
-                      method-bindings
-                      0
+                # callback parameters require invariant effect matching
+                save param-verdict
+                  trait-types-compatible expected
+                    ot
+                    aliases
+                    pattern-variable-set.names
+                    impl-generics
+                    method-bindings
+                    true
+                fork test, not(comparison-is-equal(param-verdict))
                   hold
-                    push diags
-                      refusal(make(type-mismatch), where-file, inst-span, '"{target}" wears "{mask-name}", whose "{mask-decl.name}" takes {show-type(expected)} as "{op.name}", and this one takes {show-type(ot)}', make none)
+                    fork test, comparison-is-blocked(param-verdict)
+                      hold
+                        push diags
+                          refusal(make(type-mismatch), where-file, inst-span, '"{target}" wears "{mask-name}", whose "{mask-decl.name}" parameter "{op.name}" exceeded type-checking complexity limit: {comparison-reason(param-verdict)}', make none)
+                      miss
+                        push diags
+                          refusal(make(type-mismatch), where-file, inst-span, '"{target}" wears "{mask-name}", whose "{mask-decl.name}" takes {show-type(expected)} as "{op.name}", and this one takes {show-type(ot)}', make none)
               case none
-                save nothing, 0
+                save diags, diags
           case none
-            save nothing, 0
+            save diags, diags
         save at, add(at, 1)
       sift mask-decl.signature.result
         case some
@@ -1282,27 +1404,32 @@ task check-mask-task-signature
                   save actual-result-type
                     inferred-result-of(inferred-signatures, own-name)
             case some
-              save kept-declared-result, 0
+              save actual-result-type, actual-result-type
           sift actual-result-type
             case some
               link or-ty
               save expected-ret, instantiate-pattern(dr, subst)
-              fork test
-                not
-                  trait-types-compatible
-                    expected-ret
-                    or-ty
-                    aliases
-                    pattern-variable-set.names
-                    method-bindings
-                    0
+              save result-verdict
+                trait-types-compatible expected-ret
+                  or-ty
+                  aliases
+                  pattern-variable-set.names
+                  impl-generics
+                  method-bindings
+                  false
+              fork test, not(comparison-is-equal(result-verdict))
                 hold
-                  push diags
-                    refusal(make(type-mismatch), where-file, inst-span, '"{target}" wears "{mask-name}", whose "{mask-decl.name}" answers {show-type(expected-ret)}, and this one answers {show-type(or-ty)}', make none)
+                  fork test, comparison-is-blocked(result-verdict)
+                    hold
+                      push diags
+                        refusal(make(type-mismatch), where-file, inst-span, '"{target}" wears "{mask-name}", whose "{mask-decl.name}" result exceeded type-checking complexity limit: {comparison-reason(result-verdict)}', make none)
+                    miss
+                      push diags
+                        refusal(make(type-mismatch), where-file, inst-span, '"{target}" wears "{mask-name}", whose "{mask-decl.name}" answers {show-type(expected-ret)}, and this one answers {show-type(or-ty)}', make none)
             case none
-              save nothing, 0
+              save diags, diags
         case none
-          save nothing, 0
+          save diags, diags
       # persist any mask-level head bindings discovered by this method across
       # sibling methods of the same (instance, mask) wear
       walk mask-head-names.keys()
@@ -1314,7 +1441,7 @@ task check-mask-task-signature
           hold
             save mask-bindings.bindings.{head-name}
               method-bindings.bindings.get(head-name)
-    miss save nothing, 0
+    miss save diags, diags
   back diags
 
 # resolve instantiated mask arguments for a mask and every inherited parent mask
@@ -1338,7 +1465,7 @@ task build-mask-substitution
     make type.named
       bind name, target
       bind args, target-args
-  save self-ty, normalize-trait-type(self-raw, aliases, 0)
+  save self-ty, normalize-trait-type(self-raw, aliases)
   save subst, make hash
   save self-key, 'self'
   save subst.{self-key}, self-ty
@@ -1367,70 +1494,11 @@ task build-mask-substitution
         save mask-arg-index, add(mask-arg-index, 1)
   back subst
 
-task collect-ancestor-mask-args
-  take mask-stmts
-    like hash
-      like text
-      like statement
-  take current-mask, like text
-  take target, like text
-  take target-args, like list, like type
-  take current-args, like list, like type
-  take aliases
-    like hash
-      like text
-      like type
-  take resolved
-    like hash
-      like text
-      like list, like type
-  take depth, like number
+form ancestor-work-item
+  link mask-name, like text
+  link current-args, like list, like type
 
-  mark private
-  mark roam
-
-  fork test, is-above(depth, 32)
-    hold
-      back
-  fork test, not(mask-stmts.has(current-mask))
-    hold
-      back
-  sift mask-stmts.get(current-mask)
-    case mask
-      link name, name decl-name
-      link methods, name decl-methods
-      link tasks, name decl-tasks
-      link stub-export, name decl-stub
-      link span, name decl-span
-      link place-row, name decl-row
-      link heads, name decl-heads
-      link parents, name decl-parents
-      save safe-heads, make list
-      walk decl-heads
-        take head-item
-        push(safe-heads, head-item)
-      save current-subst
-        build-mask-substitution(target, target-args, safe-heads, current-args, aliases)
-      walk decl-parents
-        take parent-entry
-        save instantiated-parent-args, make list
-        walk parent-entry.args
-          take parent-arg
-          push(instantiated-parent-args, instantiate-pattern(parent-arg, current-subst))
-        fork test, not(resolved.has(parent-entry.mask))
-          hold
-            save resolved.{parent-entry.mask}, instantiated-parent-args
-            collect-ancestor-mask-args
-              mask-stmts
-              parent-entry.mask
-              target
-              target-args
-              instantiated-parent-args
-              aliases
-              resolved
-              add(depth, 1)
-    miss save not-mask-node, 0
-
+# iterative worklist traversal of inherited parent-mask arguments (no depth-32 cutoff)
 task resolve-ancestor-mask-args
   take mask-stmts
     like hash
@@ -1450,6 +1518,7 @@ task resolve-ancestor-mask-args
     like list, like type
 
   mark private
+  mark roam
 
   save resolved, make hash
   save copied-start, make list
@@ -1457,7 +1526,51 @@ task resolve-ancestor-mask-args
     take argument-item
     push(copied-start, argument-item)
   save resolved.{start-mask}, copied-start
-  collect-ancestor-mask-args(mask-stmts, start-mask, target, target-args, copied-start, aliases, resolved, 0)
+  save queue, make list
+  push queue
+    make ancestor-work-item
+      bind mask-name, start-mask
+      bind current-args, copied-start
+  save cursor, 0
+
+  walk test
+    hook test, is-below(cursor, queue.length)
+    hook hold
+      save current, get(queue, cursor)
+      save cursor, add(cursor, 1)
+      fork test, not(mask-stmts.has(current.mask-name))
+        hold
+          turn next
+      sift mask-stmts.get(current.mask-name)
+        case mask
+          link name, name decl-name
+          link methods, name decl-methods
+          link tasks, name decl-tasks
+          link stub-export, name decl-stub
+          link span, name decl-span
+          link place-row, name decl-row
+          link heads, name decl-heads
+          link parents, name decl-parents
+          save safe-heads, make list
+          walk decl-heads
+            take head-item
+            push(safe-heads, head-item)
+          save current-subst
+            build-mask-substitution(target, target-args, safe-heads, current.current-args, aliases)
+          walk decl-parents
+            take parent-entry
+            save instantiated-parent-args, make list
+            walk parent-entry.args
+              take parent-arg
+              push(instantiated-parent-args, instantiate-pattern(parent-arg, current-subst))
+            fork test, not(resolved.has(parent-entry.mask))
+              hold
+                save resolved.{parent-entry.mask}, instantiated-parent-args
+                push queue
+                  make ancestor-work-item
+                    bind mask-name, parent-entry.mask
+                    bind current-args, instantiated-parent-args
+        miss save cursor, cursor
   back resolved
 
 task check-traits
@@ -1479,6 +1592,7 @@ task check-traits
   save aliases, make hash
   save worn-fns, make hash
   save known-types, collect-known-type-names(program)
+  save form-params-map, collect-form-params(program)
   save empty-inferred, make hash
 
   walk program
@@ -1718,10 +1832,7 @@ task check-traits
               walk ancestor-mask-args.get(m-name)
                 take mask-argument
                 push(active-mask-args, mask-argument)
-          save wear-bindings
-            make trait-pattern-bindings
-              bind bindings, make hash
-              bind variable-bindings, make hash
+          save wear-bindings, new-trait-pattern-bindings()
           sift m-stmt
             case mask
               link name, name m-decl-name
@@ -1751,6 +1862,7 @@ task check-traits
                         found-fn
                         aliases
                         known-types
+                        form-params-map
                         wear-bindings
                         empty-inferred
                         false
@@ -1810,6 +1922,7 @@ task check-inferred-trait-signatures
   save worn-fns, make hash
   save has-pair, make hash
   save known-types, collect-known-type-names(program)
+  save form-params-map, collect-form-params(program)
 
   walk program
     take statement-node
@@ -1885,10 +1998,7 @@ task check-inferred-trait-signatures
               walk ancestor-mask-args.get(current-mask-name)
                 take mask-argument
                 push(active-mask-args, mask-argument)
-          save wear-bindings
-            make trait-pattern-bindings
-              bind bindings, make hash
-              bind variable-bindings, make hash
+          save wear-bindings, new-trait-pattern-bindings()
           sift mask-statement
             case mask
               link name, name mask-decl-name
@@ -1920,6 +2030,7 @@ task check-inferred-trait-signatures
                             found-function
                             aliases
                             known-types
+                            form-params-map
                             wear-bindings
                             inferred-signatures
                             true
