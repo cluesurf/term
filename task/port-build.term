@@ -1635,32 +1635,32 @@ task compute-kind-fingerprints
 
   back make-kind-fingerprints(environment-print, orchestration-print, mill-print, check-print, ts-emit-print)
 
-bind make-kind-fingerprints, take environment-print, like text
-  take orchestration-print, like text
-  take mill-print, like text
-  take check-print, like text
-  take ts-emit-print, like text
+bind make-kind-fingerprints, take environment, like text
+  take orchestration, like text
+  take mill, like text
+  take check, like text
+  take emit, like text
   like dynamic
   case node
     role typescript
       ({
-        environment: $environment-print,
-        orchestration: $orchestration-print,
-        mill: $mill-print,
-        check: $check-print,
-        tsEmit: $ts-emit-print,
+        environment: $environment,
+        orchestration: $orchestration,
+        mill: $mill,
+        check: $check,
+        tsEmit: $emit,
       })
 
 # compare per-kind fingerprints; returns undefined when only orchestration changed
 # (or everything matches), otherwise names the specific semantic kind that moved
-bind fingerprints-change-reason, take previous-prints, like dynamic
-  take current-prints, like dynamic
+bind fingerprints-change-reason, take previous, like dynamic
+  take current, like dynamic
   like dynamic
   case node
     role typescript
       (() => {
-        const previous = $previous-prints
-        const current = $current-prints
+        const previous = $previous
+        const current = $current
         if (!previous || !current) {
           return "the fingerprint moved"
         }
@@ -1697,19 +1697,19 @@ task unit-namespace-for
 # bounded 3-namespace LRU cache maintenance for port-unit and port-unit-stage1:
 # promotes active-namespace to most-recent in lru.json and evicts only entries
 # beyond the cap (default 3) so branch switches stay warm
-bind prune-namespace-lru, take store-root, like text
-  take active-namespace, like text
-  take quiet-fs, like dynamic
-  take check-mode, like boolean
+bind prune-namespace-lru, take store, like text
+  take namespace, like text
+  take filesystem, like dynamic
+  take readonly, like boolean
   take limit, like number
   like number
   case node
     role typescript
       (() => {
         const pathMod = process.getBuiltinModule("node:path")
-        const fsApi = $quiet-fs
-        const root = $store-root
-        const active = $active-namespace
+        const fsApi = $filesystem
+        const root = $store
+        const active = $namespace
         const cap = Math.max(1, $limit || 3)
         if (!fsApi.existsSync(root)) {
           return 0
@@ -1757,7 +1757,7 @@ bind prune-namespace-lru, take store-root, like text
         const kept = nextOrder.slice(0, cap)
         const evicted = nextOrder.slice(cap)
         let dropped = 0
-        if (!$check-mode) {
+        if (!$readonly) {
           for (const staleName of evicted) {
             if (staleName !== active && dirSet.has(staleName)) {
               try {
@@ -5430,10 +5430,22 @@ bind make-units-manifest, take stage, like text
   take units, like dynamic
   take shims, like dynamic
   take deps, like dynamic
+  take fingerprints, like dynamic
+  take stats, like dynamic
   like dynamic
   case node
     role typescript
-      ({ schema: 3, stage0: $stage, fingerprint: $print, table: $table, units: $units, shims: $shims, ...($deps !== undefined ? { deps: $deps } : {}) })
+      ({
+        schema: 3,
+        stage0: $stage,
+        fingerprint: $print,
+        table: $table,
+        units: $units,
+        shims: $shims,
+        ...($deps !== undefined ? { deps: $deps } : {}),
+        ...($fingerprints !== undefined ? { fingerprints: $fingerprints } : {}),
+        ...($stats !== undefined ? { stats: $stats } : {}),
+      })
 
 bind never-table, like dynamic
   case node
@@ -5544,6 +5556,12 @@ task units-why
   take previous, like dynamic
   take stage0-id, like text
   take print, like dynamic
+  take kind-prints, like dynamic
+    fall build-nothing()
+  take hasher, like dynamic
+    fall build-nothing()
+  take observer, like dynamic
+    fall build-nothing()
   like dynamic
 
   fork test
@@ -5566,7 +5584,31 @@ task units-why
   fork test
     hook test, is-unequal(previous.fingerprint, print)
     hold
+      fork test
+        hook test, and(is-something(kind-prints), is-something(member(previous, 'fingerprints')))
+        hold
+          save kind-reason
+            fingerprints-change-reason(member(previous, 'fingerprints'), kind-prints)
+          fork test
+            hook test, is-something(kind-reason)
+            hold
+              back kind-reason
+          back 'orchestration fingerprint moved'
       back 'the fingerprint moved'
+
+  save active-hasher, hasher
+  fork test
+    hook test, is-nothing(active-hasher)
+    hold
+      save active-hasher
+        make-stat-hasher(member(previous, 'stats'), quiet(), sha, strict-content-hash-mode())
+
+  save active-observer, observer
+  fork test
+    hook test, is-nothing(active-observer)
+    hold
+      save active-observer
+        make-stat-observer(member(previous, 'stats'), quiet(), observe, strict-content-hash-mode())
 
   save shims, member(previous, 'shims')
   save chosen, new-set()
@@ -5588,8 +5630,8 @@ task units-why
           back '{module} has no good row'
       fork test
         hook test
-          or is-unequal(hash-of(shim-path), row.out)
-            and(is-something(row.run), is-unequal(hash-of(run-path-of(shim-path)), row.run))
+          or is-unequal(apply-one(active-hasher, shim-path), row.out)
+            and(is-something(row.run), is-unequal(apply-one(active-hasher, run-path-of(shim-path)), row.run))
         hold
           back '{key} is not what the last run wrote'
 
@@ -5630,7 +5672,7 @@ task units-why
 
     fork test
       hook test
-        is-unequal(hash-of(node-path.join(units-at, '{slug}.ts')), pair.1.out)
+        is-unequal(apply-one(active-hasher, node-path.join(units-at, '{slug}.ts')), pair.1.out)
       hold
         back 'host/unit/{slug}.ts is not what the last run wrote'
 
@@ -5663,7 +5705,7 @@ task units-why
       hold
         back 'the last run cannot key a skip (it saw a file move, failed, or chose entries)'
     fork test
-      hook test, is-unequal(observe(key-op(seen.0), key-path(seen.0)), seen.1)
+      hook test, is-unequal(apply-two(active-observer, key-op(seen.0), key-path(seen.0)), seen.1)
       hold
         save op, key-op(seen.0)
         save moved, node-path.relative(read(term), key-path(seen.0))
@@ -6131,8 +6173,13 @@ task units-main
 
       back
 
+  save strict-hash, strict-content-hash-mode()
+  save stat-hash, make-stat-hasher(member(previous, 'stats'), fs, sha, strict-hash)
+  save stat-obs, make-stat-observer(member(previous, 'stats'), fs, observe, strict-hash)
+  save kind-prints, compute-kind-fingerprints(read(term), stage0-id, stat-hash)
   save entries, entry-count(planned.decks)
-  save why, units-why(read(term), planned, only, previous, stage0-id, print)
+  save why
+    units-why read(term), planned, only, previous, stage0-id, print, kind-prints, stat-hash, stat-obs
 
   fork test
     hook test, is-nothing(why)
@@ -6173,19 +6220,28 @@ task units-main
         make-selector-item(one.root, planned-file.file, read(name), shim-key, shim-path, run-path-of(shim-path))
 
   save forced, force-full-flag()
-  save memo-hash, memoized-hash-fn(hash-of)
-  save memo-obs, memoized-observe-fn(observe)
+  save effective-print, print
+
+  fork test
+    hook test
+      and is-something(previous)
+        and is-unequal(previous.fingerprint, print)
+          and is-something(member(previous, 'fingerprints'))
+            is-nothing(fingerprints-change-reason(member(previous, 'fingerprints'), kind-prints))
+    hold
+      save effective-print, previous.fingerprint
+
   save selection
     select-dirty-entries
       read term
       selector-items
       previous
       stage0-id
-      print
+      effective-print
       is-something(forced)
       only
-      memo-obs
-      memo-hash
+      stat-obs
+      stat-hash
   save dirty-indices, selection.dirty
   save skipped-indices, selection.skipped
   save counts, new-counts()
@@ -6262,23 +6318,13 @@ task units-main
         hold
           raise-text 'stage0 {id} exports no {lacking}, which --units compiles with. Pin it again from this working tree: pnpm --dir {term} run stage0:pin'
 
-      save namespace, cut-to(sha('stage0 {id}\nport-build {print}'), 32)
+      save namespace, unit-namespace-for(id, print, kind-prints)
       save unit-store, project-home(read(term), 'port-unit')
       save store, node-path.join(unit-store, namespace)
-      save dropped, 0
 
-      # only the current namespace is kept: one that is not is a stage0 or a
-      # port-build nobody runs here any more
-      fork test
-        hook test, fs.exists-sync(unit-store)
-        hold
-          walk fs.readdir-sync(unit-store)
-            take site, name old
-            fork test
-              hook test, and(is-unequal(old, namespace), not(check))
-              hold
-                node-fs.rm-sync(node-path.join(unit-store, old), remove-options())
-                save dropped, add(dropped, 1)
+      # retain the 3 most recently used unit-store namespaces (bounded LRU) so
+      # branch and worktree switches reuse compiled units without cold rebuilds
+      save dropped, prune-namespace-lru(unit-store, namespace, fs, check, 3)
 
       save store-new, ' (new)'
 
@@ -6292,7 +6338,7 @@ task units-main
       fork test
         hook test, is-above(dropped, 0)
         hold
-          save store-dropped, ', {dropped} old namespace(s) removed'
+          save store-dropped, ', {dropped} old namespace(s) evicted (LRU cap 3)'
 
       save store-name, node-path.relative(read(term), store)
       log('  units store {store-name}{store-new}{store-dropped}')
@@ -6834,11 +6880,14 @@ task units-main
       unit-natives
       member(previous, 'deps')
 
+  save manifest-stats
+    collect-manifest-stats(read(term), fs, table, unit-rows, shim-rows)
+
   fork test
     hook test, not(check)
     hold
       write-units-manifest manifest-path
-        make-units-manifest(id, print, table, unit-rows, shim-rows, manifest-deps)
+        make-units-manifest(id, print, table, unit-rows, shim-rows, manifest-deps, kind-prints, manifest-stats)
 
   save written, 0
 
@@ -7060,16 +7109,7 @@ task stage-two-units
   save namespace, cut-to(sha(step-lines(step1)), 32)
   save stage-store, project-home(read(term), 'port-unit-stage1')
   save store, node-path.join(stage-store, namespace)
-
-  fork test
-    hook test, fs.exists-sync(stage-store)
-    hold
-      walk fs.readdir-sync(stage-store)
-        take site, name old
-        fork test
-          hook test, is-unequal(old, namespace)
-          hold
-            node-fs.rm-sync(node-path.join(stage-store, old), remove-options())
+  prune-namespace-lru(stage-store, namespace, fs, false, 3)
 
   save counts, stage-unit-counts()
   save made, new-map()
