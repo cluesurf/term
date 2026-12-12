@@ -12,6 +12,9 @@ load @term/base/channel
   find channel
   find make-channel
 
+load @term/base/maybe
+  find maybe
+
 load @term/base/exception
   find outage
 
@@ -20,7 +23,7 @@ form sender
   head t
   link inner, like channel t
 
-  # Send a message into the channel.
+  # Send a message into the channel; raises outage when closed.
   task send
     mark async
     take self
@@ -29,6 +32,14 @@ form sender
 
     self.inner.send item, wait true
 
+  # Attempt a synchronous non-blocking send; answers false when closed.
+  task try-send
+    take self
+    take item, like t
+    like boolean
+
+    back self.inner.try-send(item)
+
   # Close the underlying channel.
   task close
     mark async
@@ -37,12 +48,19 @@ form sender
 
     call self.inner.close, wait true
 
+  # Whether the underlying channel has been closed.
+  task is-closed
+    take self
+    like boolean
+
+    back self.inner.is-closed()
+
 # Read-only endpoint of a typed channel carrying messages of type `t`.
 form receiver
   head t
   link inner, like channel t
 
-  # Receive the next buffered message, waiting if none is queued yet.
+  # Receive the next buffered message, waiting if none is queued yet; raises outage once closed and drained.
   task receive
     mark async
     take self
@@ -50,6 +68,21 @@ form receiver
 
     back call self.inner.receive, wait true
 
+  # Receive the next buffered message, or none once closed and drained.
+  task receive-maybe
+    mark async
+    take self
+    like maybe, head t
+
+    back call self.inner.receive-maybe, wait true
+
+  # Non-blocking receive of the next buffered message, or none when empty.
+  task try-receive
+    take self
+    like maybe, head t
+
+    back self.inner.try-receive()
+
   # Close the underlying channel.
   task close
     mark async
@@ -57,6 +90,13 @@ form receiver
     like void
 
     call self.inner.close, wait true
+
+  # Whether the underlying channel has been closed.
+  task is-closed
+    take self
+    like boolean
+
+    back self.inner.is-closed()
 
 # Paired `sender t` and `receiver t` endpoints returned by `split-channel`.
 form channel-pair
@@ -86,26 +126,74 @@ form bounded-channel
   link permits, like channel boolean
   link capacity, like number
 
-  # Send `item`, waiting when `capacity` messages are already buffered.
+  # Send `item`, waiting when `capacity` messages are already buffered. Raises outage if closed.
   task send
     mark async
     take self
     take item, like t
     like void
 
-    call self.permits.receive, wait true
-    self.items.send item, wait true
+    fork test
+      hook test, self.items.is-closed()
+      hold
+        halt outage
+          bind thing, 'channel-closed'
 
-  # Receive the next message and release one buffer slot permit.
+    save permit, call self.permits.receive-maybe, wait true
+
+    fork case, permit
+      case none
+        halt outage
+          bind thing, 'channel-closed'
+      case some
+        fork test
+          hook test, self.items.is-closed()
+          hold
+            halt outage
+              bind thing, 'channel-closed'
+        self.items.send item, wait true
+
+  # Receive the next message and release one buffer slot permit. Raises outage once closed and drained.
   task receive
     mark async
     take self
     like t
 
     save item, call self.items.receive, wait true
-    self.permits.send true, wait true
+    self.permits.try-send(true)
 
     back item
+
+  # Receive the next message and release a permit, or none once closed and drained.
+  task receive-maybe
+    mark async
+    take self
+    like maybe, head t
+
+    save got, call self.items.receive-maybe, wait true
+
+    fork case, got
+      case some
+        link value
+        self.permits.try-send(true)
+        back make some, bind value, value
+      case none
+        back make none
+
+  # Non-blocking receive of the next buffered message, releasing a permit if an item was taken.
+  task try-receive
+    take self
+    like maybe, head t
+
+    save got, self.items.try-receive()
+
+    fork case, got
+      case some
+        link value
+        self.permits.try-send(true)
+        back make some, bind value, value
+      case none
+        back make none
 
   # Close both the item queue and the permit queue.
   task close
@@ -116,8 +204,15 @@ form bounded-channel
     call self.items.close, wait true
     call self.permits.close, wait true
 
+  # Whether the bounded channel has been closed.
+  task is-closed
+    take self
+    like boolean
+
+    back self.items.is-closed()
+
 # Create a typed bounded channel holding at most `capacity` buffered items before
-# `send` applies backpressure.
+# `send` applies backpressure. Permits are initialized synchronously with zero async hops.
 task make-bounded-channel
   mark async
   head t
@@ -137,7 +232,7 @@ task make-bounded-channel
   walk test
     hook test, is-below(filled, capacity)
     hook hold
-      permits.send true, wait true
+      permits.try-send(true)
       save filled, add(filled, 1)
 
   back
