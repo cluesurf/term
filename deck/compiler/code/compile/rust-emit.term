@@ -768,6 +768,7 @@ form rust-state
       like boolean
   link loop-count, like number
   link active-loops, like list, like text
+  link let-closure, like boolean
 
 # a shallow copy of an expression, at the same place: the raising instance's call
 bind rust-emit-copy-expression, take value, like expression
@@ -860,6 +861,7 @@ task new-rust-state
       bind non-raising-closures, make hash
       bind loop-count, 0
       bind active-loops, make list
+      bind let-closure, false
 
 # ---- hardware floating-point state isolation for native `dock` FFI ----
 
@@ -4877,6 +4879,33 @@ task collect-raising-slots-in
                           type-raises(make(some, one.type))
                         hold
                           out.set(var-name, one.type)
+                  miss
+                    # also unwrap `Maybe::some { value: fn-var }` into a `maybe<raising-fn>` field
+                    sift field.value
+                      case record
+                        link name, name inner-record-name
+                        link fields, name inner-fields
+                        fork test, and(is-equal(inner-record-name, 'some'), is-equal(inner-fields.length, 1))
+                          hold
+                            save wrapped-var, variable-name-of(get(inner-fields, 0).value)
+                            fork test, is-unequal(wrapped-var, '')
+                              hold
+                                walk declared
+                                  take one
+                                  fork test, is-equal(one.name, field.name)
+                                    hold
+                                      sift one.type
+                                        case named
+                                          link name, name type-name
+                                          link args, name type-args
+                                          fork test, and(is-equal(type-name, 'maybe'), is-equal(type-args.length, 1))
+                                            hold
+                                              save inner-type, get(type-args, 0)
+                                              fork test, type-raises(make(some, inner-type))
+                                                hold
+                                                  out.set(wrapped-var, inner-type)
+                                        miss save nothing, 0
+                      miss save nothing, 0
           fork test, facts.variant-types.has(record-name)
             hold
               save vtypes, facts.variant-types.get(record-name)
@@ -4916,6 +4945,27 @@ task collect-raising-slots-in
   walk node-children(handle, type-and-span())
     take child
     collect-raising-slots-in(child, facts, out)
+
+# whether every path through a statement block ends in `return`/`throw` or a
+# Rust-visible diverging statement
+task block-diverges
+  take body, like list, like statement
+
+  like boolean
+
+  mark private
+
+  save last, last-statement(body)
+  sift last
+    case some
+      link known
+      save form, statement-form(known)
+      back
+        or
+          or(is-equal(form, 'return'), is-equal(form, 'throw'))
+          rust-sees-divergence(last)
+    case none
+      back false
 
 # whether a loop body contains a `guard` block at the same closure level, so the
 # loop needs a label for unlabeled `break`/`continue` inside `'__guard_N` (E0695)
@@ -6634,7 +6684,9 @@ task emit-closure
       # rustc cannot type it (E0282, or `str`
       # off a `has` read, E0277; term-self-host-001-1109). One holding a generic
       # letter stays bare
-      save slot-typed, is-equal(kind-of(st.value-slot), 'function')
+      save slot-typed, and(is-equal(kind-of(st.value-slot), 'function'), not(st.let-closure))
+      save outer-let-closure, st.let-closure
+      save st.let-closure, false
       save names, make list
       save param-names, make hash
       walk closure-params
@@ -6873,8 +6925,6 @@ task emit-closure
                   not(rust-sees-divergence(last-statement(closure-body)))
                 hold
                   push(lines, 'unreachable!()')
-                miss
-                  push(lines, 'std::result::Result::Ok({fall-value})')
         miss
           save declared-fall-kind, kind-of(closure-result)
           save sync-dynamic-fall
@@ -6909,6 +6959,7 @@ task emit-closure
       save st.non-raising-closures, outer-non-raising-closures
       save st.raising-slots, outer-raising-slots
       save st.active-loops, outer-active-loops
+      save st.let-closure, outer-let-closure
       save st.current-async, previous-async
       save st.move-args, outer-move-args
       # each captured cell handle and local is cloned BEFORE the `move`, only where
@@ -9016,8 +9067,10 @@ task emit-let
           fork test, let-raising
             hold
               save st.value-slot, let-slot
+              save st.let-closure, true
           save cell-init, emit-expr(let-init, st, facts)
           save st.value-slot, make none
+          save st.let-closure, false
           back 'let {vname(let-name)} = std::rc::Rc::new(std::cell::RefCell::new({cell-init}));'
       # an async closure stored in a local spells its boxed-future type, so the
       # async block coerces to it
@@ -9142,8 +9195,10 @@ task emit-let
       fork test, let-raising
         hold
           save st.value-slot, let-slot
+          save st.let-closure, true
       save init-text, bare(owned(let-init, st, facts))
       save st.value-slot, make none
+      save st.let-closure, false
       save st.infer-free, false
       back 'let {mut-of(let-name, st)}{vname(let-name)}{annotation} = {init-text};'
     miss back ''
@@ -10187,10 +10242,13 @@ task emit-guard
       save st.guard-label, outer-label
       save st.guard-depth, subtract(st.guard-depth, 1)
       # the caught value is bound only where the handler reads it
+      save body-diverges, block-diverges(guard-body)
+      save catch-diverges, false
       save handler, 'std::result::Result::Err(_) => \{\}'
       sift guard-catch
         case some
           link clause
+          save catch-diverges, block-diverges(clause.body)
           st.caught-names.set(clause.name, true)
           save handler-body, emit-block(clause.body, add(depth, 2), st, facts)
           st.caught-names.delete(clause.name)
@@ -10202,13 +10260,17 @@ task emit-guard
             'std::result::Result::Err({bound}) => \{\n{handler-body}\n{pad(add(depth, 1))}\}'
         case none
           save nothing, 0
+      save ok-arm, 'std::result::Result::Ok(()) => \{\}'
+      fork test, and(body-diverges, catch-diverges)
+        hold
+          save ok-arm, 'std::result::Result::Ok(()) => \{ unreachable!() \}'
       save guard-lines, make list
       push(guard-lines, 'match {label}: \{')
       push(guard-lines, body)
       push(guard-lines, '{pad(add(depth, 1))}#[allow(unreachable_code)]')
       push(guard-lines, '{pad(add(depth, 1))}std::result::Result::Ok::<(), TermException>(())')
       push(guard-lines, '{pad(depth)}\} \{')
-      push(guard-lines, '{pad(add(depth, 1))}std::result::Result::Ok(()) => \{\}')
+      push(guard-lines, '{pad(add(depth, 1))}{ok-arm}')
       push(guard-lines, '{pad(add(depth, 1))}{handler}')
       push(guard-lines, '{pad(depth)}\}')
       back join-texts(guard-lines, '\n')
