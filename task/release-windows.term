@@ -213,14 +213,29 @@ bind crate-bin-name, take crate-root, like text
     role typescript
       ((toml_) => { const bin_ = /\[\[bin\]\][\s\S]*?\bname\s*=\s*"([^"]+)"/.exec(toml_); if (bin_) return bin_[1]; const pkg_ = /\[package\][\s\S]*?\bname\s*=\s*"([^"]+)"/.exec(toml_); return pkg_ ? pkg_[1] : "term" })(require("node:fs").readFileSync(require("node:path").join($crate-root, "Cargo.toml"), "utf8"))
 
-# copy the crate into a clean upload directory (leaving out any local target/,
-# .cargo/config.toml or emit.json)
+# copy the full multi-crate workspace into a clean upload directory (leaving out
+# any local target/, .cargo/config.toml or emit.json)
 bind prepare-crate-upload, take from, like text
   take into, like text
   like void
   case node
     role typescript
-      ((fs_, path_) => { fs_.rmSync($into, { recursive: true, force: true }); fs_.cpSync($from, $into, { recursive: true, filter: (source_) => { const rel_ = path_.relative($from, source_).split(path_.sep).join("/"); if (rel_ === "") return true; if (rel_ === "target" || rel_.startsWith("target/")) return false; if (rel_ === ".cargo/config.toml" || rel_ === "emit.json") return false; return true } }) })(require("node:fs"), require("node:path"))
+      ((fs_, path_) => {
+        const sourceRoot_ = {from}
+        const destinationRoot_ = {into}
+        fs_.rmSync(destinationRoot_, { recursive: true, force: true })
+        fs_.cpSync(sourceRoot_, destinationRoot_, {
+          recursive: true,
+          filter: (source_) => {
+            const rel_ = path_.relative(sourceRoot_, source_).split(path_.sep).join("/")
+            if (rel_ === "") return true
+            if (rel_.split("/").includes("target")) return false
+            if (rel_ === ".cargo/config.toml" || rel_.endsWith("/.cargo/config.toml")) return false
+            if (rel_ === "emit.json" || rel_.endsWith("/emit.json")) return false
+            return true
+          },
+        })
+      })(require("node:fs"), require("node:path"))
 
 # the library TERM_MACHINE_MODULE names, from the folder the person typed the
 # command in (INIT_CWD, which pnpm sets).
@@ -411,6 +426,90 @@ task wait-staged
 
       check-staged(context.stage, context.out)
 
+form windows-cargo-tuning
+  link jobs, like text
+  link codegen-units, like text
+  link opt-level, like text
+  link timings, like boolean
+
+task resolve-windows-cargo-tuning
+  like windows-cargo-tuning
+
+  save raw-jobs, trimmed(variable('TERM_EC2_CARGO_JOBS'))
+  save jobs, raw-jobs
+  fork test
+    hook test, is-equal(jobs, '')
+    hold
+      save jobs, 'auto'
+
+  save raw-cgu, trimmed(variable('TERM_EC2_CODEGEN_UNITS'))
+  save codegen-units, raw-cgu
+  fork test
+    hook test, is-equal(codegen-units, '')
+    hold
+      save codegen-units, 'auto'
+
+  save raw-opt, trimmed(variable('TERM_EC2_OPT_LEVEL'))
+  save opt-level, raw-opt
+  fork test
+    hook test, is-equal(opt-level, '')
+    hold
+      save opt-level, '2'
+
+  save raw-timings, trimmed(variable('TERM_EC2_CARGO_TIMINGS'))
+  save timings, and(is-unequal(raw-timings, '0'), is-unequal(raw-timings, 'false'))
+
+  back
+    make windows-cargo-tuning
+      bind jobs, jobs
+      bind codegen-units, codegen-units
+      bind opt-level, opt-level
+      bind timings, timings
+
+# build the Windows cargo command with parameterized jobs, codegen-units,
+# opt-level, and --timings (defaulting to vCPU-scaled %NUMBER_OF_PROCESSORS%).
+task build-command
+  take remote, like text
+  take tuning, like windows-cargo-tuning
+    fall resolve-windows-cargo-tuning()
+  like text
+
+  save parts, make list
+  parts.push('cd /d %USERPROFILE%\\{remote}\\crate')
+  parts.push('set "RUSTFLAGS=-Awarnings --remap-path-prefix=%USERPROFILE%=/term-build --remap-path-prefix=C:\\cargo=/cargo --remap-path-prefix=C:\\rustup=/rustup"')
+
+  fork test
+    hook test, is-unequal(tuning.opt-level, '')
+    hold
+      parts.push('set "CARGO_PROFILE_RELEASE_OPT_LEVEL={tuning.opt-level}"')
+
+  fork test
+    hook test, is-equal(tuning.jobs, 'auto')
+    hold
+      parts.push('set "CARGO_BUILD_JOBS=%NUMBER_OF_PROCESSORS%"')
+      parts.push('(if "%CARGO_BUILD_JOBS%"=="" set "CARGO_BUILD_JOBS=4")')
+    miss
+      parts.push('set "CARGO_BUILD_JOBS={tuning.jobs}"')
+
+  fork test
+    hook test, is-equal(tuning.codegen-units, 'auto')
+    hold
+      parts.push('set "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=%NUMBER_OF_PROCESSORS%"')
+      parts.push('(if "%CARGO_PROFILE_RELEASE_CODEGEN_UNITS%"=="" set "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8")')
+      parts.push('(if %CARGO_PROFILE_RELEASE_CODEGEN_UNITS% LSS 4 set "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4")')
+      parts.push('(if %CARGO_PROFILE_RELEASE_CODEGEN_UNITS% GTR 16 set "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16")')
+    miss
+      parts.push('set "CARGO_PROFILE_RELEASE_CODEGEN_UNITS={tuning.codegen-units}"')
+
+  save cargo-cmd, 'cargo build --release --locked'
+  fork test
+    hook test, tuning.timings
+    hold
+      save cargo-cmd, '{cargo-cmd} --timings'
+  parts.push(cargo-cmd)
+
+  back parts.join(' && ')
+
 # the smoke run's script, one PowerShell line each: strips Node from $env:Path so
 # term.exe runs purely natively
 task smoke-script
@@ -476,16 +575,27 @@ task work-on-windows
     'powershell -NoProfile -Command "try \{ Add-MpPreference -ExclusionPath $env:USERPROFILE,\'C:\\cargo\',\'C:\\rustup\',\'C:\\Windows\\Temp\'; Set-MpPreference -DisableRealtimeMonitoring $true \} catch \{\}"'
     120000
 
+  save tuning, resolve-windows-cargo-tuning()
   save built
     machine-run machines
       machine
-      'cd /d %USERPROFILE%\\{remote}\\crate && set RUSTFLAGS=-Awarnings --remap-path-prefix=%USERPROFILE%=/term-build --remap-path-prefix=C:\\cargo=/cargo --remap-path-prefix=C:\\rustup=/rustup&& set CARGO_PROFILE_RELEASE_OPT_LEVEL=2&& set CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8&& set CARGO_BUILD_JOBS=4&& cargo build --release --locked'
+      build-command(remote, tuning)
       5400000
 
   fork test
     hook test, not(is-exit-zero(built))
     hold
       raise-error 'term.exe was not built there:\n{tail-text('{ran-stdout(built)}{ran-stderr(built)}')}'
+
+  fork test
+    hook test, tuning.timings
+    hold
+      save timing-dest
+        node-path.join(node-path.dirname(context.stage), 'windows-x64-cargo-timing.html')
+      machine-ship-out machines
+        machine
+        '{remote}/crate/target/cargo-timings/cargo-timing.html'
+        timing-dest
 
   # with --early, the stage is only now staged: everything above ran while the
   # release built and packed
