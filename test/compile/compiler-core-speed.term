@@ -1,0 +1,943 @@
+note 'Compiler core speed verification: zero-JSON node-normalize, native program-emit TS skip, TERM_VERIFY_IMMUTABLE freeze gate, narrow template invalidation, single-pass canonical hashing, and cold-parse fast path'
+
+load @term/base/list
+  find list
+  find get
+  find join
+
+load @term/base/hash
+  find hash
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains
+
+load @term/base/environment
+  find has-variable
+  find variable
+  find set-variable
+  find remove-variable
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find parse
+  find parse-result
+  find root-cst-hash-trivia-free
+  find declaration-cst-hashes
+  find canonical-file-facts
+
+load @term/compiler/compile/node
+  find statement
+  find expression
+  find type
+
+load @term/compiler/compile/node-json
+  find program-json
+
+load @term/compiler/compile/node-normalize
+  find normalize-program
+  find verify-immutable-enabled
+  find freeze-if-verify-immutable
+
+load @term/compiler/compile/unit-mill
+  find unit-milled
+  find normalize-unit-milled
+  find clone-unit-milled-value
+  find graph-templates
+  find unit-template-key
+  find narrow-template-key
+  find mill-unit
+
+load @term/compiler/compile/cache-store
+  find hash-fields
+  find make-text-hashes
+  find make-compile-cache
+  find milled-unit
+  find cache-io
+  find cloned-unit
+
+load @term/compiler/compile/loading
+  find source, name module-source
+
+load @term/compiler/compile/loading-parses
+  find fresh-parse-memo
+  find fresh-one-shot-parse-memo
+  find parse-remembered
+
+load @term/compiler/compile/incremental-parsing
+  find incremental-parse-result
+
+load @term/compiler/compile/program-emit
+  find emit-given
+  find program-emit
+  find emit-typescript
+  find typescript-options
+  find wants-ts-output
+  find is-native-target
+  find pending-has-deferred-ts
+
+load @term/compiler/compile/program-entry
+  find compile-text
+  find text-request
+
+load @term/compiler/compile/rust-program
+  find emit-rust
+
+# ---- host test helpers (multi-line role blocks with {param} only) ----
+
+# Legacy JSON round-trip oracle with BigInt replacer/reviver for A2 parity checks.
+bind legacy-json-round-trip
+  take value, like unit-milled
+  like unit-milled
+  case node
+    role typescript
+      (JSON.parse(
+        JSON.stringify({value}, (_key, entry) =>
+          typeof entry === 'bigint'
+            ? { ['$' + 'bigint']: entry.toString() }
+            : entry
+        ),
+        (_key, entry) =>
+          entry !== null &&
+          typeof entry === 'object' &&
+          !Array.isArray(entry) &&
+          typeof entry['$' + 'bigint'] === 'string' &&
+          Object.keys(entry).length === 1
+            ? BigInt(entry['$' + 'bigint'])
+            : entry
+      ))
+  case browser
+    role typescript
+      (JSON.parse(
+        JSON.stringify({value}, (_key, entry) =>
+          typeof entry === 'bigint'
+            ? { ['$' + 'bigint']: entry.toString() }
+            : entry
+        ),
+        (_key, entry) =>
+          entry !== null &&
+          typeof entry === 'object' &&
+          !Array.isArray(entry) &&
+          typeof entry['$' + 'bigint'] === 'string' &&
+          Object.keys(entry).length === 1
+            ? BigInt(entry['$' + 'bigint'])
+            : entry
+      ))
+  case rust
+    role rust
+      ({value})
+  case swift
+    role swift
+      ({value})
+  case kotlin
+    role kotlin
+      ({value})
+
+# Build a synthetic unit containing undefined keys, shared object references,
+# non-finite numbers, -0, and native BigInt values to prove exact JSON parity.
+bind make-synthetic-bigint-unit
+  like unit-milled
+  case node
+    role typescript
+      ((() => {
+        const sharedType = { kind: 'number', width: undefined }
+        const sharedSpan = {
+          start: { line: 1, column: 1 },
+          end: { line: 1, column: 10 },
+          file: { form: 'some', value: 'synthetic.term' },
+        }
+        return {
+          ok: true,
+          program: [
+            {
+              form: 'let',
+              name: 'huge',
+              type: sharedType,
+              extraUndefined: undefined,
+              value: {
+                form: 'integer',
+                value: 9007199254740993n,
+                digits: '9007199254740993',
+                negZero: -0,
+                notFinite: Number.NaN,
+                span: sharedSpan,
+                type: sharedType,
+              },
+              span: sharedSpan,
+            },
+          ],
+          twins: undefined,
+          diagnostics: undefined,
+        }
+      })() as any)
+  case browser
+    role typescript
+      ((() => {
+        const sharedType = { kind: 'number', width: undefined }
+        const sharedSpan = {
+          start: { line: 1, column: 1 },
+          end: { line: 1, column: 10 },
+          file: { form: 'some', value: 'synthetic.term' },
+        }
+        return {
+          ok: true,
+          program: [
+            {
+              form: 'let',
+              name: 'huge',
+              type: sharedType,
+              extraUndefined: undefined,
+              value: {
+                form: 'integer',
+                value: 9007199254740993n,
+                digits: '9007199254740993',
+                negZero: -0,
+                notFinite: Number.NaN,
+                span: sharedSpan,
+                type: sharedType,
+              },
+              span: sharedSpan,
+            },
+          ],
+          twins: undefined,
+          diagnostics: undefined,
+        }
+      })() as any)
+  case rust
+    role rust
+      (UnitMilled {
+        ok: true,
+        program: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+        twins: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+        diagnostics: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+      })
+  case swift
+    role swift
+      (UnitMilled(ok: true, program: [], twins: [], diagnostics: []))
+  case kotlin
+    role kotlin
+      (UnitMilled(ok = true, program = mutableListOf(), twins = mutableListOf(), diagnostics = mutableListOf()))
+
+# Deep structural comparison including BigInt identity, key sets, and unshared references.
+bind verify-synthetic-parity
+  take actual, like unit-milled
+  take expected, like unit-milled
+  take original, like unit-milled
+  like boolean
+  case node
+    role typescript
+      (((left: any, right: any, raw: any) => {
+        const serialize = (input: any): string =>
+          JSON.stringify(input, (_key, entry) =>
+            typeof entry === 'bigint' ? `bigint:${entry.toString()}` : entry
+          )
+        if (serialize(left) !== serialize(right)) {
+          return false
+        }
+        if ('twins' in left || 'diagnostics' in left) {
+          return false
+        }
+        const first = left.program[0]
+        if ('extraUndefined' in first) {
+          return false
+        }
+        if (typeof first.value.value !== 'bigint' || first.value.value !== 9007199254740993n) {
+          return false
+        }
+        if (Object.is(first.value.negZero, -0) || first.value.negZero !== 0) {
+          return false
+        }
+        if (first.value.notFinite !== null) {
+          return false
+        }
+        if (first.type === first.value.type) {
+          return false
+        }
+        if (first === raw.program[0]) {
+          return false
+        }
+        return true
+      })({actual}, {expected}, {original}))
+  case browser
+    role typescript
+      (((left: any, right: any, raw: any) => {
+        const serialize = (input: any): string =>
+          JSON.stringify(input, (_key, entry) =>
+            typeof entry === 'bigint' ? `bigint:${entry.toString()}` : entry
+          )
+        if (serialize(left) !== serialize(right)) {
+          return false
+        }
+        if ('twins' in left || 'diagnostics' in left) {
+          return false
+        }
+        const first = left.program[0]
+        if ('extraUndefined' in first) {
+          return false
+        }
+        if (typeof first.value.value !== 'bigint' || first.value.value !== 9007199254740993n) {
+          return false
+        }
+        if (Object.is(first.value.negZero, -0) || first.value.negZero !== 0) {
+          return false
+        }
+        if (first.value.notFinite !== null) {
+          return false
+        }
+        if (first.type === first.value.type) {
+          return false
+        }
+        if (first === raw.program[0]) {
+          return false
+        }
+        return true
+      })({actual}, {expected}, {original}))
+  case rust
+    role rust
+      (true)
+  case swift
+    role swift
+      (true)
+  case kotlin
+    role kotlin
+      (true)
+
+# Attempt to mutate a nested AST property; returns true if frozen (threw TypeError),
+# false if mutation succeeded.
+bind mutation-rejected
+  take value, like dynamic
+  like boolean
+  case node
+    role typescript
+      (((target: any) => {
+        try {
+          if (target && Array.isArray(target.program) && target.program.length > 0) {
+            target.program[0].name = 'mutated'
+            return false
+          }
+          target.ok = false
+          return false
+        } catch {
+          return true
+        }
+      })({value}))
+  case browser
+    role typescript
+      (((target: any) => {
+        try {
+          if (target && Array.isArray(target.program) && target.program.length > 0) {
+            target.program[0].name = 'mutated'
+            return false
+          }
+          target.ok = false
+          return false
+        } catch {
+          return true
+        }
+      })({value}))
+  case rust
+    role rust
+      (true)
+  case swift
+    role swift
+      (true)
+  case kotlin
+    role kotlin
+      (true)
+
+bind is-node-runtime
+  like boolean
+  case node
+    role typescript
+      (true)
+  case browser
+    role typescript
+      (false)
+  case rust
+    role rust
+      (false)
+  case swift
+    role swift
+      (false)
+  case kotlin
+    role kotlin
+      (false)
+
+task make-token-source
+  take file, like text
+  take body, like text
+
+  like token-source
+
+  back
+    make token-source
+      bind file, file
+      bind text, body
+
+task parse-for-test
+  take unit, like token-source
+
+  like parse-result
+
+  back parse(unit)
+
+task fail-emit
+  take reason, like text
+
+  like boolean
+
+  halt '{reason}'
+
+task never-foreign
+  take given, like statement
+
+  like boolean
+
+  back false
+
+# =========================================================================
+# 1. A2: Zero-JSON `node-normalize` parity (BigInt + nested AST structures)
+# =========================================================================
+test 'A2: node-normalize matches legacy JSON round-trip identically on real ASTs and BigInt structures'
+  save sample-source
+    make-token-source 'sample.term'
+      text
+        form pair-box
+          link left, like number
+          link right, like text
+
+        task compute-large
+          take box, like pair-box
+          like number
+          save big, 9007199254740993
+          save sum, add(box.left, 42)
+          back sum
+
+  save no-templates, make hash
+  save raw-unit, mill-unit(sample-source, parse-for-test, no-templates, void, false)
+  want hold, raw-unit.ok
+
+  save normalized, normalize-unit-milled(raw-unit)
+  save legacy, legacy-json-round-trip(raw-unit)
+  save no-skip, make list
+  want hold, is-equal(program-json(no-skip, normalized.program), program-json(no-skip, legacy.program))
+
+  save synthetic-raw, make-synthetic-bigint-unit()
+  save synthetic-normalized, normalize-unit-milled(synthetic-raw)
+  save synthetic-legacy, legacy-json-round-trip(synthetic-raw)
+  want hold, verify-synthetic-parity(synthetic-normalized, synthetic-legacy, synthetic-raw)
+
+  save cloned-program, normalize-program(normalized.program)
+  want hold, is-equal(program-json(no-skip, cloned-program), program-json(no-skip, normalized.program))
+
+# =========================================================================
+# 2. A2: `TERM_VERIFY_IMMUTABLE=1` freeze gate & `milled-unit` clone paths
+# =========================================================================
+test 'A2: TERM_VERIFY_IMMUTABLE=1 freezes cached units and catches mutation while clones stay mutable'
+  save had-prior, has-variable('TERM_VERIFY_IMMUTABLE')
+  save prior-value, variable('TERM_VERIFY_IMMUTABLE')
+  set-variable('TERM_VERIFY_IMMUTABLE', '1')
+
+  save node-env, is-node-runtime()
+  want hold, or(not(node-env), verify-immutable-enabled())
+
+  save sample-source
+    make-token-source 'freeze-check.term'
+      text
+        task add-one
+          take n, like number
+          like number
+          back add(n, 1)
+
+  save no-templates, make hash
+  save raw-unit, mill-unit(sample-source, parse-for-test, no-templates, void, false)
+  want hold, raw-unit.ok
+  save normalized, normalize-unit-milled(raw-unit)
+  save frozen, freeze-if-verify-immutable(normalized)
+
+  # Mutating the frozen cached unit directly is caught cleanly
+  want hold, mutation-rejected(frozen)
+
+  # Cloning a frozen cached unit yields a fresh mutable copy
+  save fresh-copy, clone-unit-milled-value(frozen)
+  want hold, or(not(node-env), not(mutation-rejected(fresh-copy)))
+
+  # Verify milled-unit with mill-cap = 0 returns fresh uncloned unit on miss
+  # and with mill-cap = 8 caches frozen unit and returns mutable clones on hit
+  save version-of
+    task
+      take kind, like text
+      like text
+      back 'v-test'
+  save read-entry
+    task
+      take kind, like text
+      take key, like text
+      take shape, like text
+      like maybe, like unknown
+      back make none
+  save write-entry
+    task
+      take kind, like text
+      take key, like text
+      take value, like unknown
+      like boolean
+      back true
+  save clone-unit-fn
+    task
+      take unit, like unknown
+      like unknown
+      back cloned-unit(unit)
+  save io
+    make cache-io
+      bind version-of, version-of
+      bind read-entry, read-entry
+      bind write-entry, write-entry
+      bind clone-unit, clone-unit-fn
+
+  save cache-zero, make-compile-cache(io, 0, 0, make-text-hashes())
+  save build-once
+    task
+      like unknown
+      back normalize-unit-milled(raw-unit)
+  save uncached-res, milled-unit(cache-zero, 'freeze-check.term', sample-source.text, build-once)
+  want hold, is-equal(cache-zero.misses, 1)
+  want hold, is-equal(cache-zero.mills.length(), 0)
+  want hold, or(not(node-env), not(mutation-rejected(uncached-res)))
+
+  save cache-mem, make-compile-cache(io, 8, 8, make-text-hashes())
+  save first-hit, milled-unit(cache-mem, 'freeze-check.term', sample-source.text, build-once)
+  save second-hit, milled-unit(cache-mem, 'freeze-check.term', sample-source.text, build-once)
+  want hold, is-equal(cache-mem.misses, 1)
+  want hold, is-equal(cache-mem.hits, 1)
+  want hold, or(not(node-env), not(mutation-rejected(first-hit)))
+  want hold, or(not(node-env), not(mutation-rejected(second-hit)))
+
+  fork test, had-prior
+    hold
+      set-variable('TERM_VERIFY_IMMUTABLE', prior-value)
+    miss
+      remove-variable('TERM_VERIFY_IMMUTABLE')
+
+# =========================================================================
+# 3. A3 (#17): Native compilation skips ONLY duplicate TS branch
+# =========================================================================
+test 'A3: program-emit with native target skips duplicate TS branch while emitting byte-identical Rust and lazy TS'
+  save trait-source
+    text
+      mask describable
+        task score
+          take self
+          like number
+
+      form item
+        link weight, like number
+        wear describable
+          task score
+            take self
+            like number
+            back add(self.weight, 10)
+
+      task double-score
+        head t, need describable
+        take value, like t
+        like number
+        back add(score(value), score(value))
+
+      task main-score
+        like number
+        save one, make(item, bind(weight, 5))
+        back double-score(one)
+
+  # Compile for Node (needs-ts = true by default) vs Rust (needs-ts = false by default)
+  save req-node, text-request('traits.term', trait-source)
+  save req-node.env, 'node'
+  save res-node, compile-text(req-node)
+  want hold, res-node.ok
+
+  save req-rust, text-request('traits.term', trait-source)
+  save req-rust.env, 'rust'
+  save res-rust, compile-text(req-rust)
+  want hold, res-rust.ok
+
+  # Verify native target helper & wants-ts-output explicit flag override
+  want hold, is-native-target('rust')
+  want hold, is-native-target('swift')
+  want hold, is-native-target('kotlin')
+  want hold, not(is-native-target('node'))
+  want hold, not(is-native-target('browser'))
+
+  save given-rust-default
+    make emit-given
+      bind has-roots, false
+      bind roots, make list
+      bind cover, make none
+      bind has-modules, false
+      bind modules-url, void
+      bind scoped, false
+      bind home, 'traits.term'
+      bind emit-only, void
+      bind raw, false
+      bind env, 'rust'
+      bind foreign, never-foreign
+  want hold, not(wants-ts-output(given-rust-default))
+
+  save given-rust-multi
+    make emit-given
+      bind has-roots, false
+      bind roots, make list
+      bind cover, make none
+      bind has-modules, false
+      bind modules-url, void
+      bind scoped, false
+      bind home, 'traits.term'
+      bind emit-only, void
+      bind raw, false
+      bind env, 'rust'
+      bind foreign, never-foreign
+      bind needs-ts, make some, true
+  want hold, wants-ts-output(given-rust-multi)
+
+  save given-node-skip
+    make emit-given
+      bind has-roots, false
+      bind roots, make list
+      bind cover, make none
+      bind has-modules, false
+      bind modules-url, void
+      bind scoped, false
+      bind home, 'traits.term'
+      bind emit-only, void
+      bind raw, false
+      bind env, 'node'
+      bind foreign, never-foreign
+      bind needs-ts, make some, false
+  want hold, not(wants-ts-output(given-node-skip))
+
+  # Verify pending-emit deferred the duplicate TS copy on Rust and ran eagerly on Node
+  save has-node-pending, false
+  save has-rust-pending, false
+  save node-deferred, false
+  save rust-deferred, false
+  save node-ts-code, ''
+  save rust-ts-code, ''
+  save ts-opts
+    make typescript-options
+      bind env, make some, 'node'
+
+  sift res-node.pending
+    case some
+      link pending-node
+      save has-node-pending, true
+      save node-deferred, pending-has-deferred-ts(pending-node)
+      save node-ts-code, emit-typescript(pending-node, ts-opts)
+    case none
+      save has-node-pending, false
+
+  sift res-rust.pending
+    case some
+      link pending-rust
+      save has-rust-pending, true
+      save rust-deferred, pending-has-deferred-ts(pending-rust)
+      save rust-ts-code, emit-typescript(pending-rust, ts-opts)
+    case none
+      save has-rust-pending, false
+
+  want hold, has-node-pending
+  want hold, has-rust-pending
+  want hold, not(node-deferred)
+  want hold, rust-deferred
+
+  # Rust output from primary `program` is 100% byte-identical between Node and Rust compiles
+  save no-wake, make list
+  save rust-from-node, emit-rust(res-node.program, no-wake, false, fail-emit)
+  save rust-from-rust, emit-rust(res-rust.program, no-wake, false, fail-emit)
+  want hold, is-equal(rust-from-node, rust-from-rust)
+  want hold, contains(rust-from-rust, 'double_score')
+
+  # On-demand lazy TS materialization from the native pending-emit is byte-identical
+  want hold, is-equal(rust-ts-code, node-ts-code)
+  want hold, contains(rust-ts-code, 'doubleScore')
+
+# =========================================================================
+# 4. A5: Single-pass canonical hashing, O(N) `hash-fields`, & cold-parse fast path
+# =========================================================================
+test 'A5: canonical-file-facts matches legacy CST hashes and hash-fields handles astral Unicode cleanly'
+  save rich-source
+    text
+      # leading comment ignored by canonical hash
+      form point
+        link x, like number
+        link y, like number
+
+      task format-point
+        take p, like point
+        like text
+        save hex-val, 0x2a
+        save ratio, 3.14
+        back 'pt(\{p.x\},\{p.y\},\{hex-val\},\{ratio\})'
+
+  save parsed, parse(make-token-source('rich.term', rich-source))
+  want hold, parsed.ok
+
+  save facts, canonical-file-facts(parsed.tree)
+  save legacy-root, root-cst-hash-trivia-free(parsed.tree)
+  save legacy-decls, declaration-cst-hashes(parsed.tree)
+
+  want hold, is-equal(facts.root-hash, legacy-root)
+  want hold, is-equal(facts.declarations.length, legacy-decls.length)
+  want hold, is-equal(facts.declarations.length, 2)
+  want hold, is-equal(get(facts.declarations, 0).head, get(legacy-decls, 0).head)
+  want hold, is-equal(get(facts.declarations, 0).name, get(legacy-decls, 0).name)
+  want hold, is-equal(get(facts.declarations, 0).hash, get(legacy-decls, 0).hash)
+  want hold, is-equal(get(facts.declarations, 1).head, get(legacy-decls, 1).head)
+  want hold, is-equal(get(facts.declarations, 1).name, get(legacy-decls, 1).name)
+  want hold, is-equal(get(facts.declarations, 1).hash, get(legacy-decls, 1).hash)
+
+  # Boundary separation and astral Unicode stability in hash-fields
+  save h-ab-c, hash-fields(make list('ab', 'c'))
+  save h-a-bc, hash-fields(make list('a', 'bc'))
+  want hold, is-unequal(h-ab-c, h-a-bc)
+  save h-astral-1, hash-fields(make list('alpha', '😀', 'beta'))
+  save h-astral-2, hash-fields(make list('alpha', '😀', 'beta'))
+  save h-astral-3, hash-fields(make list('alpha', '😁', 'beta'))
+  want hold, is-equal(h-astral-1, h-astral-2)
+  want hold, is-unequal(h-astral-1, h-astral-3)
+
+test 'A5: cold-parse fast path produces identical CST and diagnostics as incremental parse'
+  save valid-text
+    text
+      task alpha
+        take x, like number
+        like number
+        back add(x, 1)
+
+      task beta
+        take y, like number
+        like number
+        back multiply(y, 2)
+
+  save edited-text
+    text
+      task alpha
+        take x, like number
+        like number
+        back add(x, 1)
+
+      task beta
+        take y, like number
+        like number
+        back multiply(y, 3)
+
+  save invalid-text
+    text
+      task broken
+        take x, like number
+        back add(x, )
+
+  # Cold one-shot memo bypasses block-split/incremental parsing while matching CST identically
+  save one-shot, fresh-one-shot-parse-memo(16)
+  save inc-memo, fresh-parse-memo(16)
+
+  save valid-src, make(module-source, bind(file, 'demo.term'), bind(text, valid-text))
+  save one-shot-valid, parse-remembered(one-shot, valid-src)
+  save inc-valid, parse-remembered(inc-memo, valid-src)
+
+  want hold, one-shot-valid.ok
+  want hold, inc-valid.ok
+  want hold, is-equal(root-cst-hash-trivia-free(one-shot-valid.tree), root-cst-hash-trivia-free(inc-valid.tree))
+  want hold, is-equal(one-shot.parsed-blocks, 0)
+  want hold, is-equal(one-shot.reused-blocks, 0)
+  want hold, is-equal(inc-memo.parsed-blocks, 2)
+
+  # Incremental memo still reuses unchanged block on second parse (no copy-cache)
+  save edited-src, make(module-source, bind(file, 'demo.term'), bind(text, edited-text))
+  save inc-edited, parse-remembered(inc-memo, edited-src)
+  save one-shot-edited, parse-remembered(one-shot, edited-src)
+  want hold, inc-edited.ok
+  want hold, one-shot-edited.ok
+  want hold, is-equal(inc-memo.reused-blocks, 1)
+  want hold, is-equal(root-cst-hash-trivia-free(one-shot-edited.tree), root-cst-hash-trivia-free(inc-edited.tree))
+
+  # Invalid syntax diagnostics match between one-shot cold parse and incremental fallback
+  save invalid-src, make(module-source, bind(file, 'bad.term'), bind(text, invalid-text))
+  save one-shot-bad, parse-remembered(one-shot, invalid-src)
+  save inc-bad, parse-remembered(inc-memo, invalid-src)
+  want hold, is-equal(one-shot-bad.ok, inc-bad.ok)
+  want hold, is-equal(one-shot-bad.diagnostics.length, inc-bad.diagnostics.length)
+
+# =========================================================================
+# 5. A6: Narrow template & enumeration invalidation
+# =========================================================================
+test 'A6: narrow template keys ignore unrelated body edits and machine paths while invalidating transitive and negative deps'
+  save button-v1
+    make-token-source '/machine-a/ui/button.term'
+      text
+        tree make-button
+          take label
+          hook fuse
+            task label
+              like number
+              back 1
+
+        task unrelated-helper
+          like number
+          back 100
+
+  # Edit ONLY the unrelated task body and comments AND move to a different machine path
+  save button-v2-unrelated
+    make-token-source '/machine-b/other-dir/button.term'
+      text
+        # added comment
+        tree make-button
+          take label
+          hook fuse
+            task label
+              like number
+              back 1
+
+        task unrelated-helper
+          like number
+          back 999
+
+  # Edit the `tree make-button` CST itself
+  save button-v3-changed
+    make-token-source '/machine-a/ui/button.term'
+      text
+        tree make-button
+          take label
+          hook fuse
+            task label
+              like number
+              back 2
+
+  save card-v1
+    make-token-source '/machine-a/ui/card.term'
+      text
+        tree make-card
+          take title
+          hook fuse
+            task title
+              like number
+              back 10
+
+  save card-v2-changed
+    make-token-source '/machine-a/ui/card.term'
+      text
+        tree make-card
+          take title
+          hook fuse
+            task title
+              like number
+              back 20
+
+  save consumer-button
+    make-token-source 'use-button.term'
+      text
+        fuse make-button, primary-btn
+
+  save consumer-card
+    make-token-source 'use-card.term'
+      text
+        fuse make-card, hero-card
+
+  save sources-v1, make list(button-v1, card-v1, consumer-button, consumer-card)
+  save sources-v2-unrelated, make list(button-v2-unrelated, card-v1, consumer-button, consumer-card)
+  save sources-v2-card, make list(button-v1, card-v2-changed, consumer-button, consumer-card)
+  save sources-v3-button, make list(button-v3-changed, card-v1, consumer-button, consumer-card)
+  save set-v1, graph-templates(sources-v1, parse-for-test)
+  save set-v2-unrelated, graph-templates(sources-v2-unrelated, parse-for-test)
+  save set-v2-card, graph-templates(sources-v2-card, parse-for-test)
+  save set-v3-button, graph-templates(sources-v3-button, parse-for-test)
+
+  # 1. Editing unrelated task body + moving path leaves BOTH global and narrow keys identical
+  want hold, is-equal(set-v1.template-key, set-v2-unrelated.template-key)
+  save btn-key-1, unit-template-key(consumer-button, parse-for-test, set-v1, '')
+  save btn-key-2-unrelated, unit-template-key(consumer-button, parse-for-test, set-v2-unrelated, '')
+  want hold, is-unequal(btn-key-1, '')
+  want hold, is-equal(btn-key-1, btn-key-2-unrelated)
+
+  # 2. Editing unrelated `tree make-card` leaves `use-button.term` key UNCHANGED
+  #    while changing `use-card.term` key
+  save btn-key-2-card, unit-template-key(consumer-button, parse-for-test, set-v2-card, '')
+  save card-key-1, unit-template-key(consumer-card, parse-for-test, set-v1, '')
+  save card-key-2-card, unit-template-key(consumer-card, parse-for-test, set-v2-card, '')
+  want hold, is-equal(btn-key-1, btn-key-2-card)
+  want hold, is-unequal(card-key-1, card-key-2-card)
+
+  # 3. Editing `tree make-button` itself invalidates `use-button.term`
+  save btn-key-3, unit-template-key(consumer-button, parse-for-test, set-v3-button, '')
+  want hold, is-unequal(btn-key-1, btn-key-3)
+
+  # 4. Transitive `fuse` dependency: editing `inner` invalidates consumer of `outer`
+  save inner-v1
+    make-token-source 'inner.term'
+      text
+        tree inner-tpl
+          take name
+          hook fuse
+            task name
+              like number
+              back 1
+  save inner-v2
+    make-token-source 'inner.term'
+      text
+        tree inner-tpl
+          take name
+          hook fuse
+            task name
+              like number
+              back 9
+  save outer-tpl
+    make-token-source 'outer.term'
+      text
+        tree outer-tpl
+          take name
+          hook fuse
+            fuse inner-tpl, name
+  save consumer-outer
+    make-token-source 'use-outer.term'
+      text
+        fuse outer-tpl, my-fn
+
+  save trans-sources-1, make list(inner-v1, outer-tpl, consumer-outer)
+  save trans-sources-2, make list(inner-v2, outer-tpl, consumer-outer)
+  save trans-v1, graph-templates(trans-sources-1, parse-for-test)
+  save trans-v2, graph-templates(trans-sources-2, parse-for-test)
+  save outer-key-1, unit-template-key(consumer-outer, parse-for-test, trans-v1, '')
+  save outer-key-2, unit-template-key(consumer-outer, parse-for-test, trans-v2, '')
+  want hold, is-unequal(outer-key-1, outer-key-2)
+
+  # 5. Negative lookup dependency: adding a previously missing template invalidates consumer,
+  #    while adding an unrelated template does not
+  save consumer-missing
+    make-token-source 'use-widget.term'
+      text
+        fuse make-widget, w1
+  save widget-def
+    make-token-source 'widget.term'
+      text
+        tree make-widget
+          take name
+          hook fuse
+            task name
+              like number
+              back 7
+
+  save neg-sources-empty, make list(consumer-missing)
+  save neg-sources-card, make list(card-v1, consumer-missing)
+  save neg-sources-widget, make list(card-v1, widget-def, consumer-missing)
+  save neg-empty, graph-templates(neg-sources-empty, parse-for-test)
+  save neg-with-card, graph-templates(neg-sources-card, parse-for-test)
+  save neg-with-widget, graph-templates(neg-sources-widget, parse-for-test)
+
+  save miss-key-empty, narrow-template-key(consumer-missing, parse-for-test, neg-empty.templates, neg-empty.template-key, '')
+  save miss-key-card, narrow-template-key(consumer-missing, parse-for-test, neg-with-card.templates, neg-with-card.template-key, '')
+  save miss-key-widget, narrow-template-key(consumer-missing, parse-for-test, neg-with-widget.templates, neg-with-widget.template-key, '')
+  want hold, is-unequal(miss-key-empty, '')
+  want hold, is-equal(miss-key-empty, miss-key-card)
+  want hold, is-unequal(miss-key-empty, miss-key-widget)
