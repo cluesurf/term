@@ -28,6 +28,16 @@ load @term/base/text
   find trim-end
   find index-of
 
+load @term/base/environment
+  find variable
+  find has-variable
+
+load ../parser/diagnostic
+  find diagnostic
+  find diagnose
+  find diagnostic-input
+  find span
+
 load ./ts-names
   find is-primary
 
@@ -296,6 +306,168 @@ task bind-target-of
 # - an argument the text reads more than once is evaluated once, into a temporary,
 # unless it is a plain name or
 #   number (term-compiler-0051)
+# Whether legacy `$param` holes in `bind` templates are refused.
+# Defaults to opt-in (`TERM_FORBID_DOLLAR_BIND=1`) while parallel worktrees finish
+# migrating remaining binds; flip `default-forbid-dollar-bind` to `true` after merge.
+task forbid-dollar-bind
+  like boolean
+
+  save default-forbid-dollar-bind, false
+  fork test, has-variable('TERM_FORBID_DOLLAR_BIND')
+    hold
+      save setting, variable('TERM_FORBID_DOLLAR_BIND')
+      fork test, is-equal(setting, '0')
+        hold
+          back false
+      fork test, is-equal(setting, '1')
+        hold
+          back true
+  back default-forbid-dollar-bind
+
+# Distinct declared parameter names referenced via legacy `$param` inside `template`.
+# Skips escaped `\{` sequences, `{param}` braced holes, and literal `$` tokens that do
+# not match a declared parameter (such as SQL `$1`, JS `${...}`, or regex `$`).
+task legacy-dollar-holes
+  take template, like text
+  take names, like list, like text
+
+  like list, like text
+
+  save found, make list
+  fork test, is-equal(names.length, 0)
+    hold
+      back found
+  save at, 0
+  save size, char-count(template)
+
+  walk test
+    hook test, is-below(at, size)
+    hook hold
+      save one, char-at(template, at)
+      fork test
+        and is-equal(one, '\\')
+          and(is-below(add(at, 1), size), is-equal(char-at(template, add(at, 1)), '{'))
+        hold
+          save at, add(at, 2)
+          turn next
+      fork test, is-equal(one, '{')
+        hold
+          save braced-hole, braced-hole-at(template, at, names)
+          fork test, is-minimum(braced-hole, 0)
+            hold
+              save at, add(at, add(2, char-count(get(names, braced-hole))))
+              turn next
+      fork test, is-equal(one, '$')
+        hold
+          save hole, hole-at(template, at, names)
+          fork test, is-minimum(hole, 0)
+            hold
+              save matched, get(names, hole)
+              save seen, false
+              walk found
+                take prior
+                fork test, is-equal(prior, matched)
+                  hold
+                    save seen, true
+              fork test, not(seen)
+                hold
+                  push(found, matched)
+              save at, add(at, add(1, char-count(matched)))
+              turn next
+      save at, add(at, 1)
+  back found
+
+task dollar-bind-diagnostic
+  take file, like text
+  take where, like span
+  take bind-name, like text
+  take target-environment, like text
+  take legacy, like list, like text
+
+  like diagnostic
+
+  mark private
+
+  save dollar-labels, make list
+  save braced-labels, make list
+  walk legacy
+    take param-name
+    push(dollar-labels, '`${param-name}`')
+    push(braced-labels, '`\{{param-name}\}`')
+  save listed-dollar, join(dollar-labels, ', ')
+  save listed-braced, join(braced-labels, ', ')
+  save message
+    'legacy {listed-dollar} interpolation in `bind {bind-name}` (`case {target-environment}`) is forbidden: use {listed-braced} instead'
+  save hint
+    'replace {listed-dollar} with {listed-braced} inside a `role <language>` block'
+  save input
+    make diagnostic-input
+      bind file, file
+      bind span, where
+      bind message, make some, message
+      bind hint, make some, hint
+  save kind, make syntax-error
+  back diagnose(kind, input)
+
+# Emit structured syntax diagnostics for any legacy `$param` holes in `bind` templates
+# owned by `file` when `strict` is true.
+task check-dollar-binds-in
+  take program, like list, like statement
+  take file, like text
+  take strict, like boolean
+
+  like list, like diagnostic
+
+  save errors, make list
+  fork test, not(strict)
+    hold
+      back errors
+
+  walk program
+    take one
+    sift one
+      case
+        bind
+        save owner, file
+        save mine, true
+        sift span.file
+          case some
+            link written
+            save owner, written
+            fork test, and(is-unequal(file, ''), is-unequal(written, file))
+              hold
+                save mine, false
+          case none
+            save nothing, 0
+        fork test, not(mine)
+          hold
+            turn next
+        save names, make list
+        walk params
+          take param
+          push(names, param.name)
+        fork test, is-equal(names.length, 0)
+          hold
+            turn next
+        walk targets
+          take target
+          save legacy, legacy-dollar-holes(target.expression, names)
+          fork test, is-above(legacy.length, 0)
+            hold
+              push errors
+                dollar-bind-diagnostic(owner, span, name, target.env, legacy)
+      miss save nothing, 0
+  back errors
+
+# Refuse legacy `$param` holes in `bind` templates when `forbid-dollar-bind` is active.
+task check-dollar-binds
+  take program, like list, like statement
+  take file, like text
+
+  like list, like diagnostic
+
+  back check-dollar-binds-in(program, file, forbid-dollar-bind())
+
 task render-bind
   take one, like statement
   take env, like text
@@ -321,6 +493,9 @@ task render-bind
               hold
                 save given, get(args, at)
             push(givens, given)
+          fork test, and(forbid-dollar-bind(), is-above(legacy-dollar-holes(out, names).length, 0))
+            hold
+              back make none
           save out, splice-holes(out, names, givens, env)
         miss save nothing, 0
       back make some, out
