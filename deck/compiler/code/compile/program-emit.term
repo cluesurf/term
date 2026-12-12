@@ -76,6 +76,9 @@ load ./node
   find statement
   find statement-span
 
+load ./node-normalize
+  find normalize-program
+
 load ./program-run
   find program-run
 
@@ -162,6 +165,10 @@ form emit-given
     like task
       take given, like statement
       like boolean
+  # explicit requested-output override for TypeScript lowering; when absent,
+  # derived from `env` (false for native rust/swift/kotlin builds, true otherwise)
+  link needs-ts, like maybe, like boolean
+    need false
 
 # which result the emit makes
 form emit-kind
@@ -169,6 +176,20 @@ form emit-kind
   case modules-emit
   case raw-emit
   case optimized-emit
+
+# Inputs retained lazily when TypeScript lowering was skipped on a native build,
+# so reading `.typescript` on demand still materializes exact TypeScript output.
+form deferred-ts-emit
+  link program, like list, like statement
+  link roots, like maybe, like list, like text
+  link foreign
+    like task
+      take given, like statement
+      like boolean
+  link runtime-names, like list, like runtime-bound
+  link scoped, like boolean
+  link home, like text
+  link traits, like boolean
 
 # what the result is built from: its kind, the program it holds, the program the
 # TypeScript is emitted from, the cover
@@ -180,6 +201,8 @@ form pending-emit
   link file, like text
   link cover, like maybe, like list, like text
   link modules, like maybe, like dynamic
+  link deferred-ts, like maybe, like deferred-ts-emit
+    need false
 
 # the refusal that stops the compile, or what the result is built from
 form emit-answer
@@ -187,28 +210,64 @@ form emit-answer
   link pending, like maybe, like pending-emit
 
 # ---- small helpers ----
-# a whole program, deep-copied, as the original's `structuredClone`. Natively a
+# a whole program, deep-copied in memory without `structuredClone`. Natively a
 # value is already a copy
-bind emit-copy-program, take value, like list, like statement
-  like list, like statement
-  case node
-    text 'structuredClone($value)'
-  case browser
-    text 'structuredClone($value)'
-  case rust
-    text '$value'
-  case swift
-    text '$value'
-  case kotlin
-    text '$value'
+task emit-copy-program
+  take value, like list, like statement
 
-task emit-pending
+  like list, like statement
+
+  mark private
+
+  back normalize-program(value)
+
+# Whether `env` targets a native backend whose primary output does not need
+# TypeScript dictionary-passing or duplicate TypeScript lowering.
+task is-native-target
+  take env, like text
+
+  like boolean
+
+  back
+    or is-equal(env, 'rust')
+      or(is-equal(env, 'swift'), is-equal(env, 'kotlin'))
+
+# Whether this emit request requires eager TypeScript lowering.
+task wants-ts-output
+  take given, like emit-given
+
+  like boolean
+
+  fork test, or(given.has-modules, given.raw)
+    hold
+      back true
+  sift given.needs-ts
+    case some
+      link requested
+      back requested
+    case none
+      back not(is-native-target(given.env))
+
+# Whether `pending` deferred the duplicate TypeScript lowering branch.
+task pending-has-deferred-ts
+  take pending, like pending-emit
+
+  like boolean
+
+  sift pending.deferred-ts
+    case some
+      back true
+    case none
+      back false
+
+task emit-pending-with-deferred
   take kind, like emit-kind
   take program, like list, like statement
   take ts-program, like list, like statement
   take file, like text
   take cover, like maybe, like list, like text
   take modules, like maybe, like dynamic
+  take deferred-ts, like maybe, like deferred-ts-emit
 
   like emit-answer
 
@@ -222,10 +281,25 @@ task emit-pending
       bind file, file
       bind cover, cover
       bind modules, modules
+      bind deferred-ts, deferred-ts
   back
     make emit-answer
       bind refused, make none
       bind pending, make some, pending
+
+task emit-pending
+  take kind, like emit-kind
+  take program, like list, like statement
+  take ts-program, like list, like statement
+  take file, like text
+  take cover, like maybe, like list, like text
+  take modules, like maybe, like dynamic
+
+  like emit-answer
+
+  mark private
+
+  back emit-pending-with-deferred(kind, program, ts-program, file, cover, modules, make none)
 
 # the statement with the file it is in, when it names none: the file a statement the
 # build made belongs to
@@ -623,6 +697,35 @@ task typescript-with-map-of
           trace-frames
           runtime-import
 
+# Materialize the lowered TypeScript program on demand when a native compile
+# skipped eager TypeScript dictionary passing and lowering.
+task materialize-ts-program
+  take pending, like pending-emit
+
+  like list, like statement
+
+  mark private
+
+  sift pending.deferred-ts
+    case none
+      back pending.ts-program
+    case some
+      link deferred
+      fork test, not(deferred.traits)
+        hold
+          back pending.ts-program
+      save ts-program, pass-dictionaries(emit-copy-program(deferred.program))
+      fork test, deferred.scoped
+        hold
+          save filed, make list
+          walk ts-program
+            take one
+            push(filed, filed-statement(one, deferred.home))
+          save ts-program, filed
+      save ts-optimized
+        hoist-lengths(fuse-collections(simplify(ts-program, deferred.roots, deferred.foreign)))
+      back lower-views(ts-optimized, deferred.runtime-names)
+
 # THE TYPESCRIPT AND OPTIONAL SOURCE MAP of a pending emit: raw emit keeps defaults,
 # optimized emit honors options and
 # places any trailing sourceMappingURL comment after entry form aliases
@@ -649,6 +752,7 @@ task emit-typescript-with-map
       save runtime-import, given-runtime
     case none
       save nothing, 0
+  save ts-program, materialize-ts-program(pending)
   sift pending.kind
     case raw-emit
       save raw-environment, 'node'
@@ -661,7 +765,7 @@ task emit-typescript-with-map
         case none
           save nothing, 0
       save raw-out
-        typescript-with-map-of pending.ts-program
+        typescript-with-map-of ts-program
           raw-environment
           false
           options.wake
@@ -697,14 +801,14 @@ task emit-typescript-with-map
           bind default-source, sm-req.default-source
           bind map-url, ''
       save built
-        typescript-with-map-of pending.ts-program
+        typescript-with-map-of ts-program
           env
           library
           options.wake
           inner-req
           trace-frames
           runtime-import
-      save aliases, entry-form-aliases(pending.ts-program, pending.file)
+      save aliases, entry-form-aliases(ts-program, pending.file)
       save code, '{built.code}{aliases}'
       fork test, and(sm-req.enabled, is-unequal(sm-req.map-url, ''))
         hold
@@ -1044,27 +1148,39 @@ task program-emit
   save run.program, program
 
   # trait-instance dictionary passing feeds ONLY the TypeScript emit, on a copy,
-  # leaving the program every native
-  # backend emits from with its trait calls intact
+  # leaving the program every native backend emits from with its trait calls intact.
+  # When TypeScript output is not requested (pure rust/swift/kotlin builds), skip
+  # ONLY the duplicate TS copy and TS lowering passes while keeping every primary
+  # native lowering pass and diagnostic untouched.
+  save wants-ts, wants-ts-output(given)
   save traits, has-trait-generics(program)
+  save eager-ts-traits, and(traits, wants-ts)
+  save pre-opt-program, program
   save ts-program, program
 
-  fork test, traits
+  fork test, eager-ts-traits
     hold
       save ts-program, pass-dictionaries(emit-copy-program(program))
   # a statement the build made rather than read has no file, and in a separate unit
   # it belongs to the unit
   fork test, given.scoped
     hold
-      save filed, make list
-      walk ts-program
-        take one
-        push(filed, filed-statement(one, given.home))
-      save ts-program, filed
-      fork test, not(traits)
+      fork test, eager-ts-traits
         hold
+          save filed, make list
+          walk ts-program
+            take one
+            push(filed, filed-statement(one, given.home))
+          save ts-program, filed
+        miss
+          save filed, make list
+          walk program
+            take one
+            push(filed, filed-statement(one, given.home))
           save program, filed
           save run.program, filed
+          save ts-program, filed
+          save pre-opt-program, filed
   # per-module mode: one ESM module per source file, from the checked (pre-simplify)
   # program
   fork test, given.has-modules
@@ -1103,19 +1219,19 @@ task program-emit
       back
         emit-pending(raw-kind, program, raw-lowered, file, cover-keys, no-modules)
   # the simplifier, collection pipeline fusion, the loop tests' lengths read once,
-  # then the view lowering, each over the TypeScript's copy too when the
-  # dictionaries made one
+  # then the view lowering, each over the TypeScript's copy ONLY when TypeScript
+  # output was requested and dictionaries made one
   save roots, simplify-roots(run, given, program)
   save optimized, hoist-lengths(fuse-collections(simplify(program, roots, given.foreign)))
   save ts-optimized, optimized
 
-  fork test, traits
+  fork test, eager-ts-traits
     hold
       save ts-optimized, hoist-lengths(fuse-collections(simplify(ts-program, roots, given.foreign)))
   save lowered, lower-views(optimized, run.runtime-names)
   save lowered-ts, lowered
 
-  fork test, traits
+  fork test, eager-ts-traits
     hold
       save lowered-ts, lower-views(ts-optimized, run.runtime-names)
   # a member call on a list or a map that no native backend lowers, refused before
@@ -1127,8 +1243,21 @@ task program-emit
         make emit-answer
           bind refused, make some, unlowered
           bind pending, make none
+  save deferred-ts, make none
+  fork test, and(traits, not(wants-ts))
+    hold
+      save deferred
+        make deferred-ts-emit
+          bind program, pre-opt-program
+          bind roots, roots
+          bind foreign, given.foreign
+          bind runtime-names, run.runtime-names
+          bind scoped, given.scoped
+          bind home, given.home
+          bind traits, true
+      save deferred-ts, make some, deferred
   save optimized-kind, make optimized-emit
   save none-modules, make none
 
   back
-    emit-pending optimized-kind, lowered, lowered-ts, file, cover-keys, none-modules
+    emit-pending-with-deferred optimized-kind, lowered, lowered-ts, file, cover-keys, none-modules, deferred-ts
