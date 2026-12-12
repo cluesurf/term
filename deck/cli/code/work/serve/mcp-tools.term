@@ -22,7 +22,9 @@ load @term/base/float
 
 load @term/base/text
   find starts-with
-  find char-count
+  find rune-count
+  find split
+  find trim
 
 load @term/base/path
   find join, name path-join
@@ -183,6 +185,9 @@ load @term/compiler/compile/program-entry
 load @term/compiler/compile/program-proofs
   find proofs-obligations
 
+load @term/compiler/check/hold-reach
+  find failed-obligation
+
 load @term/compiler/compile/memory-sources
   find memory-source
 
@@ -205,6 +210,7 @@ form mcp-handler-outcome
 
 # Extracted proof obligation snapshot from one `compile-result`.
 form proof-snapshot
+  link computed, like boolean
   link total, like number
   link proven, like number
   link failed-keys, like list, like text
@@ -945,6 +951,11 @@ task run-tool-patch
   save should-check, optional-boolean-field(arguments, 'check', true)
   save should-write, optional-boolean-field(arguments, 'write', true)
 
+  fork test, and(should-write, not(should-check))
+    hold
+      back
+        make invalid-params
+          bind message, 'term_patch requires check=true for writes. For an unchecked preview set write=false.'
   fork test, is-equal(given-path, '')
     hold
       back make invalid-params, bind message, 'term_patch requires path'
@@ -969,6 +980,7 @@ task run-tool-patch
       save missing, json-object()
       save missing, json-set(missing, 'ok', json-boolean(false))
       save missing, json-set(missing, 'written', json-boolean(false))
+      save missing, json-set(missing, 'checked', json-boolean(false))
       save missing, json-set(missing, 'path', json-text(display-file))
       save missing, json-set(missing, 'symbol', json-text(symbol-name))
       save missing, json-set(missing, 'error_code', json-text('file_not_found'))
@@ -991,6 +1003,7 @@ task run-tool-patch
       save refusal-payload, json-object()
       save refusal-payload, json-set(refusal-payload, 'ok', json-boolean(false))
       save refusal-payload, json-set(refusal-payload, 'written', json-boolean(false))
+      save refusal-payload, json-set(refusal-payload, 'checked', json-boolean(false))
       save refusal-payload, json-set(refusal-payload, 'path', json-text(display-file))
       save refusal-payload, json-set(refusal-payload, 'symbol', json-text(symbol-name))
       save refusal-payload, json-set(refusal-payload, 'error_code', json-text(patched.error-code))
@@ -1002,7 +1015,7 @@ task run-tool-patch
       save refusal-payload, json-set(refusal-payload, 'edit_scope', edit-scope-to-json(patched.edit-scope))
       save refusal-payload
         json-set(refusal-payload, 'diagnostics', diagnostics-to-json(root, patched.parse-diagnostics))
-      back make ok, bind(payload, refusal-payload), bind is-error, false
+      back make ok, bind(payload, refusal-payload), bind is-error, true
 
   save check-ok, true
   save diagnostics-json, json-array()
@@ -1022,7 +1035,7 @@ task run-tool-patch
 
   save written, false
 
-  fork test, and(should-write, patched.edit-scope.scope-clean)
+  fork test, and(should-write, and(should-check, and(check-ok, patched.edit-scope.scope-clean)))
     hold
       fork test, write-path(target-file, patched.patched-source)
         hold
@@ -1033,13 +1046,19 @@ task run-tool-patch
   save payload, json-object()
   save payload, json-set(payload, 'ok', json-boolean(check-ok))
   save payload, json-set(payload, 'written', json-boolean(written))
+  save payload, json-set(payload, 'checked', json-boolean(should-check))
+  fork test, not(check-ok)
+    hold
+      save payload, json-set(payload, 'error_code', json-text('check_failed'))
+      save payload
+        json-set(payload, 'error', json-text('Patched source failed type-checking; file on disk was not modified.'))
   save payload, json-set(payload, 'path', json-text(display-file))
   save payload, json-set(payload, 'symbol', json-text(symbol-name))
   save payload, json-set(payload, 'previous_hash', json-text(patched.previous-hash))
   save payload, json-set(payload, 'new_hash', json-text(patched.new-hash))
   save payload, json-set(payload, 'edit_scope', edit-scope-to-json(patched.edit-scope))
   save payload, json-set(payload, 'diagnostics', diagnostics-json)
-  back make ok, bind(payload, payload), bind is-error, false
+  back make ok, bind(payload, payload), bind is-error, not(check-ok)
 
 # ---- 3. term_speculate ----
 
@@ -1064,28 +1083,126 @@ task compile-in-memory-with-override
   save request.sources, overrides
   back compile-text(request)
 
+task normalize-canonical-text
+  take value, like text
+
+  like text
+
+  mark private
+
+  save pieces, like list, like text
+    make list
+
+  walk split(value, '\n')
+    take line
+    walk split(line, '\t')
+      take tab-part
+      walk split(tab-part, ' ')
+        take token
+        save clean, trim(token)
+        fork test, is-unequal(clean, '')
+          hold
+            pieces.push(clean)
+
+  back join(pieces, ' ')
+
+task build-declaration-identity-map
+  take source-text, like text
+
+  like hash
+    like text
+    like text
+
+  mark private
+
+  save identities
+    like hash
+      like text
+      like text
+    make hash
+
+  walk list-file-symbols(source-text)
+    take item, like file-symbol-entry
+    save signature-text, normalize-canonical-text(item.signature)
+    save identity, '{item.kind}:{item.name}[{signature-text}]'
+    save identities.{item.name}, identity
+
+  back identities
+
+task canonical-failure-key
+  take failure, like failed-obligation
+  take identities
+    like hash
+      like text
+      like text
+
+  like text
+
+  mark private
+
+  save declaration-identity, 'task:{failure.task}'
+
+  fork test, identities.has(failure.task)
+    hold
+      save declaration-identity, identities.get(failure.task)
+
+  save obligation-content, normalize-canonical-text(failure.diagnostic.message)
+  back '{declaration-identity}|{to-text(failure.origin)}|{failure.diagnostic.name}|{obligation-content}'
+
+task collect-rechecked-files
+  take root, like text
+  take display-file, like text
+  take compiled, like compile-result
+
+  like list, like text
+
+  mark private
+
+  save files, like list, like text
+    make list
+  files.push(display-file)
+
+  sift compiled.cover
+    case some
+      link covered-files
+      walk covered-files
+        take covered
+        save label, covered
+        fork test, not(starts-with(covered, '@'))
+          hold
+            save label, relative-path(root, covered)
+        fork test, and(is-unequal(label, ''), not(contains(files, label)))
+          hold
+            files.push(label)
+    case none
+      save files, files
+
+  back files
+
 task extract-proof-snapshot
   take compiled, like compile-result
+  take source-text, like text
 
   like proof-snapshot
 
   mark private
 
+  save computed, false
   save total, 0
   save proven, 0
-  save failed-keys, make list
+  save failed-keys, like list, like text
+    make list
+  save identities, build-declaration-identity-map(source-text)
   save raw-tally, compiled.obligations
 
   sift raw-tally
     case proofs-obligations
+      save computed, true
       save total, raw-tally.total
       save proven, raw-tally.proven
       walk raw-tally.failed
         take failure
-        save key, '{failure.task}:{to-text(failure.origin)}:{failure.ordinal}'
-        fork test, not(contains(failed-keys, key))
-          hold
-            failed-keys.push(key)
+        failed-keys.push(canonical-failure-key(failure, identities))
     miss save total, total
 
   save open-claims, make list
@@ -1098,6 +1215,7 @@ task extract-proof-snapshot
 
   back
     make proof-snapshot
+      bind computed, computed
       bind total, total
       bind proven, proven
       bind failed-keys, failed-keys
@@ -1111,6 +1229,7 @@ task proof-snapshot-to-json
   mark private
 
   save record, json-object()
+  save record, json-set(record, 'computed', json-boolean(snapshot.computed))
   save record, json-set(record, 'total', json-number(to-decimal(snapshot.total)))
   save record, json-set(record, 'proven', json-number(to-decimal(snapshot.proven)))
   save record, json-set(record, 'failed', json-number(to-decimal(snapshot.failed-keys.length)))
@@ -1229,6 +1348,7 @@ task run-tool-speculate
           save missing, json-object()
           save missing, json-set(missing, 'ok', json-boolean(false))
           save missing, json-set(missing, 'path', json-text(display-file))
+          save missing, json-set(missing, 'error_code', json-text('file_not_found'))
           save missing, json-set(missing, 'error', json-text('File not found: {given-path}'))
           back make ok, bind(payload, missing), bind is-error, true
 
@@ -1254,7 +1374,7 @@ task run-tool-speculate
           save failed-patch, json-set(failed-patch, 'edit_scope', edit-scope-to-json(patched.edit-scope))
           save failed-patch
             json-set(failed-patch, 'diagnostics', diagnostics-to-json(root, patched.parse-diagnostics))
-          back make ok, bind(payload, failed-patch), bind is-error, false
+          back make ok, bind(payload, failed-patch), bind is-error, true
       save candidate-source, patched.patched-source
 
   save reader, make-role-reader(root)
@@ -1331,26 +1451,87 @@ task run-tool-speculate
   save diagnostic-delta, json-set(diagnostic-delta, 'introduced', introduced-json)
   save diagnostic-delta, json-set(diagnostic-delta, 'remaining', remaining-json)
 
-  save before-proof, extract-proof-snapshot(baseline-compiled)
-  save after-proof, extract-proof-snapshot(candidate-compiled)
-  save new-failures, make list
-  save discharged-failures, make list
+  save before-proof, extract-proof-snapshot(baseline-compiled, baseline-source)
+  save after-proof, extract-proof-snapshot(candidate-compiled, candidate-source)
+  save new-failures, like list, like text
+    make list
+  save discharged-failures, like list, like text
+    make list
+
+  save before-failure-counts
+    like hash
+      like text
+      like number
+    make hash
+  walk before-proof.failed-keys
+    take key
+    save prior-count, 0
+    fork test, before-failure-counts.has(key)
+      hold
+        save prior-count, before-failure-counts.get(key)
+    save before-failure-counts.{key}, add(prior-count, 1)
 
   walk after-proof.failed-keys
     take key
-    fork test, not(contains(before-proof.failed-keys, key))
+    save matched-count, 0
+    fork test, before-failure-counts.has(key)
       hold
+        save matched-count, before-failure-counts.get(key)
+    fork test, is-above(matched-count, 0)
+      hold
+        save before-failure-counts.{key}, subtract(matched-count, 1)
+      miss
         new-failures.push(key)
+
+  save after-failure-counts
+    like hash
+      like text
+      like number
+    make hash
+  walk after-proof.failed-keys
+    take key
+    save prior-count, 0
+    fork test, after-failure-counts.has(key)
+      hold
+        save prior-count, after-failure-counts.get(key)
+    save after-failure-counts.{key}, add(prior-count, 1)
 
   walk before-proof.failed-keys
     take key
-    fork test, not(contains(after-proof.failed-keys, key))
+    save matched-count, 0
+    fork test, after-failure-counts.has(key)
       hold
+        save matched-count, after-failure-counts.get(key)
+    fork test, is-above(matched-count, 0)
+      hold
+        save after-failure-counts.{key}, subtract(matched-count, 1)
+      miss
         discharged-failures.push(key)
 
   save open-claims-delta
     subtract(after-proof.open-claims.length, before-proof.open-claims.length)
+  save proof-status, 'unknown'
+
+  fork test, and(before-proof.computed, after-proof.computed)
+    hold
+      fork test
+        and is-equal(new-failures.length, 0)
+          and is-equal(discharged-failures.length, 0)
+            and is-equal(open-claims-delta, 0)
+              and(is-equal(before-proof.total, after-proof.total), is-equal(before-proof.proven, after-proof.proven))
+        hold
+          save proof-status, 'unchanged'
+        miss
+          save proof-status, 'changed'
+    miss
+      fork test, and(not(before-proof.computed), not(after-proof.computed))
+        hold
+          save proof-status, 'uncomputed'
+
   save proof-delta, json-object()
+  save proof-delta, json-set(proof-delta, 'status', json-text(proof-status))
+  save proof-delta, json-set(proof-delta, 'before_computed', json-boolean(before-proof.computed))
+  save proof-delta, json-set(proof-delta, 'after_computed', json-boolean(after-proof.computed))
   save proof-delta, json-set(proof-delta, 'before', proof-snapshot-to-json(before-proof))
   save proof-delta, json-set(proof-delta, 'after', proof-snapshot-to-json(after-proof))
   save proof-delta, json-set(proof-delta, 'new_failures', text-list-to-json(new-failures))
@@ -1408,14 +1589,48 @@ task run-tool-speculate
     hold
       save overall-ok, false
 
+  save signature-diff-json, compute-signature-diff-json(baseline-source, candidate-source)
+  save rechecked-files, collect-rechecked-files(root, display-file, candidate-compiled)
+  save rechecked-files-json, text-list-to-json(rechecked-files)
+
+  save diagnostic-status, 'changed'
+  fork test, and(is-equal(json-array-size(fixed-json), 0), is-equal(json-array-size(introduced-json), 0))
+    hold
+      save diagnostic-status, 'unchanged'
+
+  save capability-status, 'changed'
+  fork test, and(is-equal(added-capabilities.length, 0), is-equal(removed-capabilities.length, 0))
+    hold
+      save capability-status, 'unchanged'
+
+  save signature-status, 'changed'
+  fork test
+    and is-equal(json-array-size(json-field(signature-diff-json, 'added')), 0)
+      and is-equal(json-array-size(json-field(signature-diff-json, 'removed')), 0)
+        is-equal(json-array-size(json-field(signature-diff-json, 'changed')), 0)
+    hold
+      save signature-status, 'unchanged'
+
+  save scope-object, json-object()
+  save scope-object, json-set(scope-object, 'target', json-text('node'))
+  save scope-object, json-set(scope-object, 'rechecked_files', rechecked-files-json)
+  save scope-object, json-set(scope-object, 'reverse_dependants', json-text('uncomputed'))
+  save scope-object, json-set(scope-object, 'other_targets', json-text('unknown'))
+  save scope-object, json-set(scope-object, 'proofs', json-text(proof-status))
+  save scope-object, json-set(scope-object, 'diagnostics', json-text(diagnostic-status))
+  save scope-object, json-set(scope-object, 'capabilities', json-text(capability-status))
+  save scope-object, json-set(scope-object, 'signatures', json-text(signature-status))
+
   save payload, json-object()
   save payload, json-set(payload, 'ok', json-boolean(overall-ok))
   save payload, json-set(payload, 'path', json-text(display-file))
+  save payload, json-set(payload, 'target', json-text('node'))
+  save payload, json-set(payload, 'rechecked_files', rechecked-files-json)
+  save payload, json-set(payload, 'scope', scope-object)
   save payload, json-set(payload, 'diagnostic_delta', diagnostic-delta)
   save payload, json-set(payload, 'proof_delta', proof-delta)
   save payload, json-set(payload, 'capability_delta', capability-delta)
-  save payload
-    json-set(payload, 'signature_diff', compute-signature-diff-json(baseline-source, candidate-source))
+  save payload, json-set(payload, 'signature_diff', signature-diff-json)
   back make ok, bind(payload, payload), bind is-error, false
 
 # ---- 4. term_context ----
@@ -1427,9 +1642,37 @@ task estimate-tokens
 
   mark private
 
-  save count, char-count(content)
+  save count, rune-count(content)
   save rounded, add(count, 3)
   back divide(subtract(rounded, modulo(rounded, 4)), 4)
+
+task build-continuation-json
+  take omitted-count, like number
+  take next-symbol, like text
+  take mode-label, like text
+
+  like dynamic
+
+  mark private
+
+  save has-more, is-above(omitted-count, 0)
+  save hint, ''
+
+  fork test, has-more
+    hold
+      fork test, is-unequal(next-symbol, '')
+        hold
+          save hint
+            'Omitted {omitted-count} entries. Request symbol "{next-symbol}" or pass a larger budget.'
+        miss
+          save hint
+            'Omitted {omitted-count} {mode-label} entries. Pass a larger budget to include more.'
+
+  save record, json-object()
+  save record, json-set(record, 'has_more', json-boolean(has-more))
+  save record, json-set(record, 'next_symbol', json-text(next-symbol))
+  save record, json-set(record, 'omitted_count', json-number(to-decimal(omitted-count)))
+  back json-set(record, 'hint', json-text(hint))
 
 task shown-item-to-json
   take name, like text
@@ -1501,15 +1744,18 @@ task load-source-for-place
 task run-context-symbol-mode
   take root, like text
   take symbol-name, like text
-  take budget, like number
+  take requested-budget, like number
+  take effective-budget, like number
 
   like mcp-handler-outcome
 
   mark private
 
-  save slice, context-of(root, symbol-name, budget)
+  save slice, context-of(root, symbol-name, effective-budget)
   save resolver, make-project-resolver(root, 'node', root)
   save definitions, json-array()
+  save revision-parts, like list, like text
+    make list
 
   walk slice.definitions
     take item, like shown-definition
@@ -1525,9 +1771,11 @@ task run-context-symbol-mode
     save symbol-hash, digest-sha256-text(item.text)
     save cst-hash, ''
     save end-line, item.line
+    save place-revision, symbol-hash
     sift load-source-for-place(root, resolver, item.place)
       case some
         link file-source
+        save place-revision, digest-sha256-text(file-source)
         save located, find-symbol-span(file-source, item.name, item.kind)
         sift located
           case none
@@ -1544,6 +1792,7 @@ task run-context-symbol-mode
             save symbol-hash, symbol-hash
       case none
         save symbol-hash, symbol-hash
+    revision-parts.push('{item.place}:{place-revision}')
     save entry, json-set(entry, 'end_line', json-number(to-decimal(end-line)))
     save entry, json-set(entry, 'symbol_hash', json-text(symbol-hash))
     save entry, json-set(entry, 'cst_hash', json-text(cst-hash))
@@ -1580,26 +1829,45 @@ task run-context-symbol-mode
   save omitted, json-set(omitted, 'uses', json-number(to-decimal(slice.omitted.uses)))
   save omitted, json-set(omitted, 'calls', json-number(to-decimal(slice.omitted.calls)))
   save omitted, json-set(omitted, 'bodies', json-number(to-decimal(slice.omitted.bodies)))
+  save omitted-total
+    add(slice.omitted.forms, add(slice.omitted.uses, add(slice.omitted.calls, slice.omitted.bodies)))
+  save source-revision, ''
+  fork test, is-above(revision-parts.length, 0)
+    hold
+      save source-revision, digest-sha256-text(join(revision-parts, '\n'))
 
   save payload, json-object()
   save payload, json-set(payload, 'ok', json-boolean(is-above(slice.definitions.length, 0)))
   save payload, json-set(payload, 'mode', json-text('symbol'))
   save payload, json-set(payload, 'name', json-text(slice.name))
-  save payload, json-set(payload, 'budget', json-number(slice.budget))
-  save payload, json-set(payload, 'used', json-number(to-decimal(slice.used)))
+  save payload, json-set(payload, 'budget', json-number(to-decimal(effective-budget)))
+  save payload, json-set(payload, 'requested_budget', json-number(to-decimal(requested-budget)))
+  save payload, json-set(payload, 'effective_budget', json-number(to-decimal(effective-budget)))
+  save payload, json-set(payload, 'estimator', json-text('rune-div-4-soft'))
+  save payload, json-set(payload, 'omitted_count', json-number(to-decimal(omitted-total)))
+  save payload, json-set(payload, 'continuation', build-continuation-json(omitted-total, '', 'symbol'))
+  save payload, json-set(payload, 'source_revision', json-text(source-revision))
   save payload, json-set(payload, 'definitions', definitions)
   save payload, json-set(payload, 'forms', forms)
   save payload, json-set(payload, 'uses', uses)
   save payload, json-set(payload, 'calls', calls)
   save payload, json-set(payload, 'unresolved', text-list-to-json(slice.unresolved))
   save payload, json-set(payload, 'omitted', omitted)
+  save payload, json-set(payload, 'used', json-number(0))
+  save payload, json-set(payload, 'estimated_tokens', json-number(0))
+  save payload, json-set(payload, 'over_budget', json-boolean(false))
+  save estimated-tokens, estimate-tokens(json-stringify(payload))
+  save payload, json-set(payload, 'used', json-number(to-decimal(estimated-tokens)))
+  save payload, json-set(payload, 'estimated_tokens', json-number(to-decimal(estimated-tokens)))
+  save payload, json-set(payload, 'over_budget', json-boolean(is-above(estimated-tokens, effective-budget)))
   back make ok, bind(payload, payload), bind is-error, false
 
 task run-context-path-mode
   take root, like text
   take given-path, like text
   take symbol-filter, like text
-  take budget, like number
+  take requested-budget, like number
+  take effective-budget, like number
 
   like mcp-handler-outcome
 
@@ -1632,9 +1900,10 @@ task run-context-path-mode
       save target-file, resolved
       save source-text, read-file-text(resolved)
 
+  save display-file, relative-path(root, target-file)
+  save source-revision, digest-sha256-text(source-text)
   save parsed, parse(make(token-source, bind(file, target-file), bind text, source-text))
   save imports-json, json-array()
-  save used-tokens, 0
 
   fork test, parsed.ok
     hold
@@ -1645,7 +1914,6 @@ task run-context-path-mode
         save import-entry, json-set(import-entry, 'path', json-text(item.path))
         save import-entry, json-set(import-entry, 'names', text-list-to-json(item.names))
         save import-entry, json-set(import-entry, 'bear', json-boolean(item.bear))
-        save used-tokens, add(used-tokens, estimate-tokens(json-stringify(import-entry)))
         save imports-json, json-push(imports-json, import-entry)
 
   save sandbox-audit
@@ -1655,9 +1923,20 @@ task run-context-path-mode
       bind policy, make-sandbox-policy('pure')
       bind deck, 'root'
   save capabilities, flatten-capabilities(sandbox-audit.audit)
+  save capabilities-json, text-list-to-json(capabilities)
   save all-symbols, list-file-symbols(source-text)
   save symbols-json, json-array()
   save omitted-symbols, 0
+  save first-omitted-symbol, ''
+
+  save base-envelope, json-object()
+  save base-envelope, json-set(base-envelope, 'ok', json-boolean(true))
+  save base-envelope, json-set(base-envelope, 'mode', json-text('path'))
+  save base-envelope, json-set(base-envelope, 'path', json-text(display-file))
+  save base-envelope, json-set(base-envelope, 'source_revision', json-text(source-revision))
+  save base-envelope, json-set(base-envelope, 'imports', imports-json)
+  save base-envelope, json-set(base-envelope, 'capabilities', capabilities-json)
+  save running-tokens, estimate-tokens(json-stringify(base-envelope))
 
   walk all-symbols
     take item, like file-symbol-entry
@@ -1666,23 +1945,39 @@ task run-context-path-mode
         turn next
     save entry, file-symbol-to-json(item)
     save entry-tokens, estimate-tokens(json-stringify(entry))
-    fork test, or(is-equal(json-array-size(symbols-json), 0), is-maximum(add(used-tokens, entry-tokens), budget))
+    fork test, or(is-equal(json-array-size(symbols-json), 0), is-maximum(add(running-tokens, entry-tokens), effective-budget))
       hold
         save symbols-json, json-push(symbols-json, entry)
-        save used-tokens, add(used-tokens, entry-tokens)
+        save running-tokens, add(running-tokens, entry-tokens)
       miss
+        fork test, is-equal(first-omitted-symbol, '')
+          hold
+            save first-omitted-symbol, item.name
         save omitted-symbols, add(omitted-symbols, 1)
 
   save payload, json-object()
   save payload, json-set(payload, 'ok', json-boolean(true))
   save payload, json-set(payload, 'mode', json-text('path'))
-  save payload, json-set(payload, 'path', json-text(relative-path(root, target-file)))
-  save payload, json-set(payload, 'budget', json-number(to-decimal(budget)))
-  save payload, json-set(payload, 'used', json-number(to-decimal(used-tokens)))
+  save payload, json-set(payload, 'path', json-text(display-file))
+  save payload, json-set(payload, 'budget', json-number(to-decimal(effective-budget)))
+  save payload, json-set(payload, 'requested_budget', json-number(to-decimal(requested-budget)))
+  save payload, json-set(payload, 'effective_budget', json-number(to-decimal(effective-budget)))
+  save payload, json-set(payload, 'estimator', json-text('rune-div-4-soft'))
+  save payload, json-set(payload, 'omitted_count', json-number(to-decimal(omitted-symbols)))
+  save payload
+    json-set(payload, 'continuation', build-continuation-json(omitted-symbols, first-omitted-symbol, 'path'))
+  save payload, json-set(payload, 'source_revision', json-text(source-revision))
   save payload, json-set(payload, 'imports', imports-json)
-  save payload, json-set(payload, 'capabilities', text-list-to-json(capabilities))
+  save payload, json-set(payload, 'capabilities', capabilities-json)
   save payload, json-set(payload, 'symbols', symbols-json)
   save payload, json-set(payload, 'omitted_symbols', json-number(to-decimal(omitted-symbols)))
+  save payload, json-set(payload, 'used', json-number(0))
+  save payload, json-set(payload, 'estimated_tokens', json-number(0))
+  save payload, json-set(payload, 'over_budget', json-boolean(false))
+  save estimated-tokens, estimate-tokens(json-stringify(payload))
+  save payload, json-set(payload, 'used', json-number(to-decimal(estimated-tokens)))
+  save payload, json-set(payload, 'estimated_tokens', json-number(to-decimal(estimated-tokens)))
+  save payload, json-set(payload, 'over_budget', json-boolean(is-above(estimated-tokens, effective-budget)))
   back make ok, bind(payload, payload), bind is-error, false
 
 task run-tool-context
@@ -1693,19 +1988,20 @@ task run-tool-context
 
   save given-symbol, optional-text-field(arguments, 'symbol')
   save given-path, optional-text-field(arguments, 'path')
-  save budget, optional-number-field(arguments, 'budget', 4000)
+  save requested-budget, optional-number-field(arguments, 'budget', 4000)
+  save effective-budget, requested-budget
 
-  fork test, is-below(budget, 100)
+  fork test, is-below(effective-budget, 1)
     hold
-      save budget, 4000
+      save effective-budget, 1
 
   fork test, and(is-equal(given-symbol, ''), is-equal(given-path, ''))
     hold
       back make invalid-params, bind message, 'term_context requires symbol or path'
   fork test, is-unequal(given-path, '')
     hold
-      back run-context-path-mode(root, given-path, given-symbol, budget)
-  back run-context-symbol-mode(root, given-symbol, budget)
+      back run-context-path-mode(root, given-path, given-symbol, requested-budget, effective-budget)
+  back run-context-symbol-mode(root, given-symbol, requested-budget, effective-budget)
 
 # ---- 5. term_run ----
 

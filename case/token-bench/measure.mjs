@@ -20,9 +20,8 @@ async function loadTokenizer(encoding) {
   } catch {
     const candidates = [
       process.env.GPT_TOKENIZER_DIR,
+      path.resolve(HERE, '../agent-bench/node_modules/gpt-tokenizer'),
       path.resolve(HERE, '../../node_modules/gpt-tokenizer'),
-      path.resolve(HERE, '../../../../../mesh/node_modules/gpt-tokenizer'),
-      path.resolve(HERE, '../../../../../../../mesh/node_modules/gpt-tokenizer'),
     ].filter(Boolean)
     for (const base of candidates) {
       const target = path.join(base, 'esm', 'encoding', `${encoding}.js`)
