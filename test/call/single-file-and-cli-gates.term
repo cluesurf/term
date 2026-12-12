@@ -1,0 +1,384 @@
+note 'single-file shebang stripping, term run capability and dry-run flag parsing, capability sandbox mapping, roll capability escalation, and proof bundle round-trip'
+
+load @term/base/list
+  find list
+  find get
+  find join
+  find contains
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find starts-with
+  find contains, name text-contains
+
+load @term/base/path
+  find join, name path-join
+  find directory, name parent-directory
+  find resolve-path
+
+load @term/base/environment
+  find current-directory
+
+load @term/base/file/blocking
+  find exists, name path-exists
+  find write-path
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/base/bytes
+  find to-text
+
+load @term/base/test/temp
+  find temp-folder
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
+load ../../deck/cli/code/work/build/build-input
+  find strip-shebang
+
+load ../../deck/cli/code/work/sandbox/os-sandbox
+  find capability-grant
+  find os-sandbox-policy
+  find default-os-sandbox-policy
+  find parse-capability-allow-spec
+  find os-sandbox-policy-with-capabilities
+
+load ../../deck/cli/code/roll-delta
+  find roll-entry
+  find roll-lists
+  find roll-diff
+  find diff-rolls
+  find capability-gains
+  find reach-gains
+
+load ../../deck/compiler/code/check/cert-tcb
+  find replay-artifact
+
+load ../../deck/compiler/code/check/proof-bundle
+  find assurance-obligations
+  find assurance-ledger
+  find assurance-lean
+  find build-assurance-manifest
+  find build-deck-proof-bundle
+  find encode-deck-proof-bundle
+  find verify-deck-proof-bundle
+  find build-spec-lock-manifest
+  find verify-spec-lock
+
+task has-text-item
+  take items, like list, like text
+  take wanted, like text
+
+  like boolean
+
+  walk items
+    take item
+    fork test, is-equal(item, wanted)
+      hold
+        back true
+  back false
+
+task maybe-text-or
+  take value, like maybe, like text
+  take fallback, like text
+
+  like text
+
+  sift value
+    case some
+      link text-value
+      back text-value
+    case none
+      back fallback
+
+task join-lines
+  take lines, like list, like text
+
+  like text
+
+  back join(lines, '\n')
+
+test 'strip-shebang replaces leading #! line with # while preserving line numbers'
+  save script-lines, like list, like text
+    make list
+  script-lines.push('#!/usr/bin/env term')
+  script-lines.push('task run')
+  script-lines.push('  back 0')
+  save script, join-lines(script-lines)
+  save expected-lines, like list, like text
+    make list
+  expected-lines.push('#')
+  expected-lines.push('task run')
+  expected-lines.push('  back 0')
+  save expected, join-lines(expected-lines)
+  save plain-lines, like list, like text
+    make list
+  plain-lines.push('task run')
+  plain-lines.push('  back 0')
+  save plain, join-lines(plain-lines)
+  save stripped, strip-shebang(script)
+  save only-shebang, '#!/usr/bin/env term'
+
+  want hold, is-equal(stripped, expected)
+  want hold, is-equal(strip-shebang(plain), plain)
+  want hold, is-equal(strip-shebang(only-shebang), '#')
+
+task find-repository-root
+  like text
+
+  save current, current-directory()
+  save steps, 0
+
+  walk test
+    hook test, is-below(steps, 12)
+    hook hold
+      fork test, path-exists(path-join(current, 'host/line.js'))
+        hold
+          back current
+      save parent, parent-directory(current)
+      fork test, is-equal(parent, current)
+        hold
+          back current
+      save current, parent
+      save steps, add(steps, 1)
+  back current
+
+test 'term run parses single-file script with --allow, --dry-run, --record, and forwarded args'
+  save repo-root, find-repository-root()
+  save folder, temp-folder('term-single-file-dry-run-')
+  save script-path, path-join(folder, 'hello.term')
+  save script-lines, like list, like text
+    make list
+  script-lines.push('#!/usr/bin/env term')
+  script-lines.push('task run')
+  script-lines.push('  like number')
+  script-lines.push('  back 0')
+  write-path(script-path, join-lines(script-lines))
+
+  save cli-args, like list, like text
+    make list
+  cli-args.push(path-join(repo-root, 'host/line.js'))
+  cli-args.push('--format')
+  cli-args.push('json')
+  cli-args.push('run')
+  cli-args.push(script-path)
+  cli-args.push('--allow')
+  cli-args.push('file/read:./data')
+  cli-args.push('--allow')
+  cli-args.push('model')
+  cli-args.push('--dry-run')
+  cli-args.push('--record')
+  cli-args.push('./recording')
+  cli-args.push('--')
+  cli-args.push('first-argument')
+
+  save ran, run-wait('node', cli-args, '', repo-root)
+  save out, to-text(ran.output)
+
+  want hold, is-equal(ran.code, 0)
+  want hold, text-contains(out, '"dry_run":true')
+  want hold, text-contains(out, 'file/read:./data')
+  want hold, text-contains(out, '"model"')
+  want hold, text-contains(out, '"record_directory"')
+  want hold, text-contains(out, 'recording')
+
+test 'os-sandbox-policy-with-capabilities maps capability grants into roots, network, and TERM_ALLOWED_CAPABILITIES'
+  save parsed-read, parse-capability-allow-spec('file/read:./data')
+  save parsed-model, parse-capability-allow-spec('model:claude')
+  save grants, like list, like text
+    make list
+  grants.push('file/read:./data')
+  grants.push('file/write:./out')
+  grants.push('net/http')
+  grants.push('env:API_KEY')
+  grants.push('model')
+  save policy
+    os-sandbox-policy-with-capabilities
+      bind policy, default-os-sandbox-policy('auto')
+      bind allow-capabilities, grants
+      bind root, '/workspace/demo'
+
+  want hold, is-equal(parsed-read.token, 'file/read')
+  want hold, is-equal(parsed-read.scope, './data')
+  want hold, is-equal(parsed-model.token, 'model')
+  want hold, is-equal(parsed-model.scope, 'claude')
+  want hold, has-text-item(policy.read-roots, resolve-path('/workspace/demo', './data'))
+  want hold, has-text-item(policy.write-roots, resolve-path('/workspace/demo', './out'))
+  want hold, policy.allow-net
+  want hold, has-text-item(policy.allow-env, 'API_KEY')
+  want hold, has-text-item(policy.allow-env, 'TERM_ALLOWED_CAPABILITIES=file/read:./data,file/write:./out,net/http,env:API_KEY,model')
+
+test 'roll-delta flags newly gained task capabilities for term list --diff --strict'
+  save before-caps, like list, like text
+    make list
+  before-caps.push('file/read')
+  save after-caps, like list, like text
+    make list
+  after-caps.push('file/read')
+  after-caps.push('net/http')
+  save no-items, like list, like text
+    make list
+  save before-entry
+    make roll-entry
+      bind host, '@demo/app'
+      bind name, 'fetch-report'
+      bind site, 'code/report.term:10'
+      bind reach, make some, no-items
+      bind halt, no-items
+      bind async, false
+      bind capabilities, make some, before-caps
+  save after-entry
+    make roll-entry
+      bind host, '@demo/app'
+      bind name, 'fetch-report'
+      bind site, 'code/report.term:10'
+      bind reach, make some, no-items
+      bind halt, no-items
+      bind async, false
+      bind capabilities, make some, after-caps
+  save before-tasks, like list, like roll-entry
+    make list
+  before-tasks.push(before-entry)
+  save after-tasks, like list, like roll-entry
+    make list
+  after-tasks.push(after-entry)
+  save empty-entries, like list, like roll-entry
+    make list
+  save before-roll
+    make roll-lists
+      bind task, before-tasks
+      bind exception, empty-entries
+      bind dock, empty-entries
+  save after-roll
+    make roll-lists
+      bind task, after-tasks
+      bind exception, empty-entries
+      bind dock, empty-entries
+  save diff, diff-rolls('HEAD', before-roll, after-roll, '@demo/app')
+  save unchanged, diff-rolls('HEAD', before-roll, before-roll, '@demo/app')
+
+  want hold, diff.capabilities
+  want hold, is-equal(capability-gains(diff), 1)
+  want hold, is-equal(reach-gains(diff), 1)
+  want hold, is-equal(capability-gains(unchanged), 0)
+  want hold, is-equal(reach-gains(unchanged), 0)
+
+test 'proof-bundle offline replay verifies intact bundle and detects source file hash drift'
+  save source-lines, like list, like text
+    make list
+  source-lines.push('task add-one')
+  source-lines.push('  take value, like number')
+  source-lines.push('  have is-minimum(value, 0)')
+  source-lines.push('  must is-above(back, 0)')
+  source-lines.push('  back add(value, 1)')
+  save source-text, join-lines(source-lines)
+  save file-hashes
+    like hash
+      like text
+      like text
+    make hash
+  file-hashes.set('code/math.term', digest-sha256-text(source-text))
+  save empty-texts, like list, like text
+    make list
+  save empty-text-map
+    like hash
+      like text
+      like text
+    make hash
+  save empty-capabilities
+    like hash
+      like text
+      like list, like text
+    make hash
+  save empty-artifacts, like list, like replay-artifact
+    make list
+  save manifest
+    build-assurance-manifest
+      '3.6.0'
+      file-hashes
+      make assurance-obligations
+        bind total, 1
+        bind proven, 1
+        bind baselined, 0
+        bind failed, 0
+        bind open, empty-texts
+      make assurance-ledger
+        bind native, empty-texts
+        bind axioms, empty-texts
+        bind unending, empty-texts
+        bind roaming, empty-texts
+      make assurance-lean
+        bind checked, 0
+        bind refused, 0
+        bind hygiene-ok, true
+        bind hygiene-findings, empty-texts
+        bind definition-hashes, empty-text-map
+        bind theorem-signatures, empty-text-map
+      empty-capabilities
+      empty-artifacts
+  save bundle, build-deck-proof-bundle(manifest)
+  save encoded, encode-deck-proof-bundle(bundle)
+  save valid, verify-deck-proof-bundle(encoded, file-hashes)
+
+  save drifted-lines, like list, like text
+    make list
+  drifted-lines.push('task add-one')
+  drifted-lines.push('  back 0')
+  save drifted-hashes
+    like hash
+      like text
+      like text
+    make hash
+  drifted-hashes.set('code/math.term', digest-sha256-text(join-lines(drifted-lines)))
+  save drifted, verify-deck-proof-bundle(encoded, drifted-hashes)
+
+  want hold, valid.ok
+  want hold, is-equal(valid.errors.length, 0)
+  want hold, not(drifted.ok)
+  want hold, is-above(drifted.errors.length, 0)
+
+test 'spec-lock manifest verifies unchanged have/must contracts and fails closed on drift'
+  save original-lines, like list, like text
+    make list
+  original-lines.push('task add-one')
+  original-lines.push('  take value, like number')
+  original-lines.push('  have is-minimum(value, 0)')
+  original-lines.push('  must is-above(back, 0)')
+  original-lines.push('  back add(value, 1)')
+  save locked-sources
+    like hash
+      like text
+      like text
+    make hash
+  locked-sources.set('code/math.term', join-lines(original-lines))
+  save empty-text-map
+    like hash
+      like text
+      like text
+    make hash
+  save lock-json, build-spec-lock-manifest(locked-sources, empty-text-map, empty-text-map)
+  save intact, verify-spec-lock(lock-json, locked-sources, empty-text-map, empty-text-map)
+
+  save changed-lines, like list, like text
+    make list
+  changed-lines.push('task add-one')
+  changed-lines.push('  take value, like number')
+  changed-lines.push('  have is-minimum(value, 0)')
+  changed-lines.push('  must is-minimum(back, 0)')
+  changed-lines.push('  back add(value, 1)')
+  save modified-sources
+    like hash
+      like text
+      like text
+    make hash
+  modified-sources.set('code/math.term', join-lines(changed-lines))
+  save drifted, verify-spec-lock(lock-json, modified-sources, empty-text-map, empty-text-map)
+
+  want hold, intact.ok
+  want hold, is-above(intact.locked-count, 0)
+  want hold, not(drifted.ok)
+  want hold, is-above(drifted.drifts.length, 0)

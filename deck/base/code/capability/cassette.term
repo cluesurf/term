@@ -1,0 +1,251 @@
+# Hash-chained capability cassette engine for deterministic recording and
+# tamper-evident offline replay (`term run --record` / `term replay`).
+mark stable
+
+load @term/base/list
+  find list
+  find get
+  find join
+
+load @term/base/text
+  find split
+  find trim
+
+load @term/base/float
+  find to-decimal
+  find to-number
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
+load @term/base/json
+  find parse, name parse-json
+  find stringify, name stringify-json
+  find make-object
+  find set-field
+  find get-field
+  find from-text
+  find from-number
+  find is-object
+  find is-text
+  find json-kind
+  find as-text
+  find as-number
+
+# Genesis previous-hash anchor for entry 0 of a hash-chained cassette.
+task cassette-genesis-hash
+  like text
+
+  back '0000000000000000000000000000000000000000000000000000000000000000'
+
+# One recorded capability boundary event linked into a SHA-256 hash chain.
+form cassette-entry
+  link sequence, like number
+  link capability, like text
+  link operation, like text
+  link input-hash, like text
+  link output-json, like text
+  link previous-hash, like text
+  link hash, like text
+
+# Verification outcome for a decoded capability cassette hash chain.
+form cassette-verdict
+  link ok, like boolean
+  link entry-count, like number
+  link errors, like list, like text
+
+# Canonical SHA-256 digest of a cassette entry payload (excluding `hash`).
+task cassette-entry-hash
+  take sequence, like number
+  take capability, like text
+  take operation, like text
+  take input-hash, like text
+  take output-json, like text
+  take previous-hash, like text
+
+  like text
+
+  save payload, make-object()
+  save payload, set-field(payload, 'sequence', from-number(to-decimal(sequence)))
+  save payload, set-field(payload, 'capability', from-text(capability))
+  save payload, set-field(payload, 'operation', from-text(operation))
+  save payload, set-field(payload, 'input_hash', from-text(input-hash))
+  save payload, set-field(payload, 'output_json', from-text(output-json))
+  save payload, set-field(payload, 'previous_hash', from-text(previous-hash))
+  back digest-sha256-text(stringify-json(payload))
+
+# Construct a hash-chained `cassette-entry` whose `hash` commits to all fields
+# and the preceding entry's hash.
+task make-cassette-entry
+  take sequence, like number
+  take capability, like text
+  take operation, like text
+  take input-hash, like text
+  take output-json, like text
+  take previous-hash, like text
+
+  like cassette-entry
+
+  save anchor, previous-hash
+
+  fork test, and(is-equal(sequence, 0), is-equal(anchor, ''))
+    hold
+      save anchor, cassette-genesis-hash()
+  save digest
+    cassette-entry-hash
+      bind sequence, sequence
+      bind capability, capability
+      bind operation, operation
+      bind input-hash, input-hash
+      bind output-json, output-json
+      bind previous-hash, anchor
+  back
+    make cassette-entry
+      bind sequence, sequence
+      bind capability, capability
+      bind operation, operation
+      bind input-hash, input-hash
+      bind output-json, output-json
+      bind previous-hash, anchor
+      bind hash, digest
+
+task encode-cassette-entry
+  take entry, like cassette-entry
+
+  like text
+
+  mark private
+
+  save object, make-object()
+  save object, set-field(object, 'sequence', from-number(to-decimal(entry.sequence)))
+  save object, set-field(object, 'capability', from-text(entry.capability))
+  save object, set-field(object, 'operation', from-text(entry.operation))
+  save object, set-field(object, 'input_hash', from-text(entry.input-hash))
+  save object, set-field(object, 'output_json', from-text(entry.output-json))
+  save object, set-field(object, 'previous_hash', from-text(entry.previous-hash))
+  save object, set-field(object, 'hash', from-text(entry.hash))
+  back stringify-json(object)
+
+# Serialize a sequence of cassette entries to newline-delimited JSON (JSONL).
+task encode-cassette-jsonl
+  take entries, like list, like cassette-entry
+
+  like text
+
+  fork test, is-equal(entries.length, 0)
+    hold
+      back ''
+  save lines, like list, like text
+    make list
+  walk entries
+    take entry
+    lines.push(encode-cassette-entry(entry))
+  back '{join(lines, '\n')}\n'
+
+task json-string-field
+  take object, like dynamic
+  take field-name, like text
+
+  like text
+
+  mark private
+
+  save value, get-field(object, field-name)
+
+  fork test, is-text(value)
+    hold
+      back as-text(value)
+  back ''
+
+task json-number-field
+  take object, like dynamic
+  take field-name, like text
+
+  like number
+
+  mark private
+
+  save value, get-field(object, field-name)
+
+  fork test, is-equal(json-kind(value), 'number')
+    hold
+      back to-number(as-number(value))
+  back -1
+
+# Deserialize newline-delimited JSON (JSONL) into cassette entries.
+task decode-cassette-jsonl
+  take content, like text
+
+  like list, like cassette-entry
+
+  save entries, like list, like cassette-entry
+    make list
+  save lines, split(content, '\n')
+
+  walk lines
+    take raw-line
+    save line, trim(raw-line)
+    fork test, is-equal(line, '')
+      hold
+        turn next
+    save parsed, parse-json(line)
+    fork test, not(is-object(parsed))
+      hold
+        halt 'cassette entry line is not a JSON object'
+    entries.push
+      make cassette-entry
+        bind sequence, json-number-field(parsed, 'sequence')
+        bind capability, json-string-field(parsed, 'capability')
+        bind operation, json-string-field(parsed, 'operation')
+        bind input-hash, json-string-field(parsed, 'input_hash')
+        bind output-json, json-string-field(parsed, 'output_json')
+        bind previous-hash, json-string-field(parsed, 'previous_hash')
+        bind hash, json-string-field(parsed, 'hash')
+  back entries
+
+# Verify sequence monotonicity, hash-chain linkage, and SHA-256 entry integrity
+# across every entry in a decoded cassette.
+task verify-cassette-chain
+  take entries, like list, like cassette-entry
+
+  like cassette-verdict
+
+  save errors, like list, like text
+    make list
+  save genesis, cassette-genesis-hash()
+  save expected-previous, genesis
+  save index, 0
+
+  walk entries
+    take entry
+    fork test, is-unequal(entry.sequence, index)
+      hold
+        errors.push('entry {index}: expected sequence {index}, found {entry.sequence}')
+    fork test, is-equal(index, 0)
+      hold
+        fork test
+          and(is-unequal(entry.previous-hash, genesis), is-unequal(entry.previous-hash, ''))
+          hold
+            errors.push('entry 0: invalid genesis previous hash')
+      miss
+        fork test, is-unequal(entry.previous-hash, expected-previous)
+          hold
+            errors.push('entry {index}: previous hash mismatch')
+    save expected-hash
+      cassette-entry-hash
+        bind sequence, entry.sequence
+        bind capability, entry.capability
+        bind operation, entry.operation
+        bind input-hash, entry.input-hash
+        bind output-json, entry.output-json
+        bind previous-hash, entry.previous-hash
+    fork test, is-unequal(entry.hash, expected-hash)
+      hold
+        errors.push('entry {index}: entry hash mismatch')
+    save expected-previous, entry.hash
+    save index, add(index, 1)
+  back
+    make cassette-verdict
+      bind ok, is-equal(errors.length, 0)
+      bind entry-count, entries.length
+      bind errors, errors

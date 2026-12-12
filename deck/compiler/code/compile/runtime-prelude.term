@@ -645,6 +645,14 @@ task native-prelude
       save program-code, emitted
     case none
       save nothing, 0
+  save parts-joined, join(parts, '\n')
+  fork test
+    and is-equal(to-text(env), 'rust')
+      or
+        or(has-word(program-code, 'term_deterministic'), has-word(parts-joined, 'term_deterministic'))
+        and(is-equal(program-code, ''), or(has-word(parts-joined, 'clock'), has-word(parts-joined, 'random')))
+    hold
+      push(parts, rust-deterministic-shim())
   save executor, shim-executor(join(parts, '\n'), program-code)
 
   fork test, is-unequal(executor, '')
@@ -1003,3 +1011,125 @@ task named-candidates
     push(out, replace-all(import-path, '\{platform\}', rung))
   push(out, replace-all(import-path, '/\{platform\}', ''))
   back out
+
+# Shared Rust deterministic world shim: virtual monotonic clock + bit-identical
+# SplitMix64 PRNG activated only when `TERM_DETERMINISTIC=1`.
+task rust-deterministic-shim
+  like text
+
+  mark private
+
+  back
+    role rust
+      #[allow(dead_code)]
+      mod term_deterministic {
+          use std::sync::{Mutex, OnceLock};
+
+          struct ClockState {
+              initialized: bool,
+              epoch_key: String,
+              milliseconds: i64,
+              nanoseconds: i64,
+          }
+
+          struct RandomState {
+              initialized: bool,
+              seed_key: String,
+              state: u64,
+          }
+
+          pub fn is_enabled() -> bool {
+              std::env::var("TERM_DETERMINISTIC")
+                  .map(|value| value == "1")
+                  .unwrap_or(false)
+          }
+
+          fn clock_state() -> &'static Mutex<ClockState> {
+              static STATE: OnceLock<Mutex<ClockState>> = OnceLock::new();
+              STATE.get_or_init(|| {
+                  Mutex::new(ClockState {
+                      initialized: false,
+                      epoch_key: String::new(),
+                      milliseconds: 1704067200000,
+                      nanoseconds: 0,
+                  })
+              })
+          }
+
+          fn ensure_clock(guard: &mut ClockState) {
+              let epoch_key = std::env::var("TERM_CLOCK_EPOCH_MS")
+                  .unwrap_or_else(|_| "1704067200000".to_string());
+              if !guard.initialized || guard.epoch_key != epoch_key {
+                  let parsed = epoch_key.parse::<i64>().unwrap_or(1704067200000);
+                  guard.initialized = true;
+                  guard.epoch_key = epoch_key;
+                  guard.milliseconds = parsed;
+                  guard.nanoseconds = 0;
+              }
+          }
+
+          pub fn clock_milliseconds() -> i64 {
+              let mut guard = clock_state().lock().unwrap();
+              ensure_clock(&mut guard);
+              guard.milliseconds
+          }
+
+          pub fn clock_nanoseconds() -> i64 {
+              let mut guard = clock_state().lock().unwrap();
+              ensure_clock(&mut guard);
+              guard.nanoseconds
+          }
+
+          pub fn clock_advance(milliseconds: i64) {
+              let mut guard = clock_state().lock().unwrap();
+              ensure_clock(&mut guard);
+              let delta = if milliseconds > 0 { milliseconds } else { 0 };
+              guard.milliseconds = guard.milliseconds.saturating_add(delta);
+              guard.nanoseconds = guard.nanoseconds.saturating_add(delta.saturating_mul(1_000_000));
+          }
+
+          fn random_state() -> &'static Mutex<RandomState> {
+              static STATE: OnceLock<Mutex<RandomState>> = OnceLock::new();
+              STATE.get_or_init(|| {
+                  Mutex::new(RandomState {
+                      initialized: false,
+                      seed_key: String::new(),
+                      state: 0,
+                  })
+              })
+          }
+
+          fn next_splitmix64() -> u64 {
+              let mut guard = random_state().lock().unwrap();
+              let seed_key = std::env::var("TERM_SEED").unwrap_or_else(|_| "0".to_string());
+              if !guard.initialized || guard.seed_key != seed_key {
+                  let parsed = seed_key
+                      .parse::<i64>()
+                      .map(|value| value as u64)
+                      .or_else(|_| seed_key.parse::<u64>())
+                      .unwrap_or(0);
+                  guard.initialized = true;
+                  guard.seed_key = seed_key;
+                  guard.state = parsed;
+              }
+              guard.state = guard.state.wrapping_add(0x9e3779b97f4a7c15);
+              let mut mixed = guard.state;
+              mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+              mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d049bb133111eb);
+              mixed ^ (mixed >> 31)
+          }
+
+          pub fn random_number() -> f64 {
+              let mixed = next_splitmix64();
+              ((mixed >> 11) as f64) / 9007199254740992.0
+          }
+
+          pub fn random_integer(low: i64, high: i64) -> i64 {
+              let span = high.saturating_sub(low).saturating_add(1);
+              if span <= 1 {
+                  return low;
+              }
+              let mixed = next_splitmix64();
+              low.saturating_add((mixed % (span as u64)) as i64)
+          }
+      }

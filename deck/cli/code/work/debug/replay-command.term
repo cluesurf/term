@@ -1,0 +1,604 @@
+# `term replay <directory> [--diff] [--environment node|rust]`: verify the
+# hash-chained capability cassette recorded by `term run --record <directory>`,
+# replay the recorded entry with `TERM_REPLAY_DIR=<directory>`, and under `--diff`
+# compare exit code, stdout hash, and boundary hashes against the recorded run.
+load @term/base/list
+  find list
+  find get
+  find join
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find trim
+  find to-lower-case
+
+load @term/base/path
+  find join, name path-join
+  find resolve-path
+
+load @term/base/float
+  find to-decimal
+  find to-number
+
+load @term/base/file/blocking
+  find exists, name path-exists
+  find read, name read-whole
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
+load @term/base/json
+  find parse, name parse-json
+  find stringify, name stringify-json
+  find make-object
+  find make-array
+  find set-field
+  find push-item
+  find get-field
+  find from-text
+  find from-number
+  find from-boolean
+  find is-object
+  find is-array
+  find is-text
+  find json-kind
+  find as-text
+  find as-number
+  find array-size
+  find array-item
+
+load @term/base/process/run
+  find run, name run-process
+
+load @term/base/process/current
+  find read, name current-process
+  find exit, name exit-process
+
+load @term/base/capability/cassette
+  find cassette-entry
+  find cassette-verdict
+  find cassette-genesis-hash
+  find make-cassette-entry
+  find decode-cassette-jsonl
+  find verify-cassette-chain
+
+load @term/cli/work/home
+  find root, name project-root
+
+load @term/cli/work/need/running-install
+  find find-running-cli
+
+load @term/cli/work/output/printer
+  find count
+  find field
+  find location
+  find output-options
+  find print-data
+  find run-opening
+  find open-typed-run
+  find item-input
+  find make-typed-item
+  find report-typed
+  find run-closing
+  find close-typed-run
+  find no-item-fields
+  find no-tallies
+
+# Metadata recorded beside `cassette.jsonl` in `meta.json`.
+form replay-meta
+  link entry, like text
+  link environment, like text
+  link arguments, like list, like text
+  link exit-code, like number
+  link stdout-hash, like text
+  link stderr-hash, like text
+  link boundary-hash, like text
+
+# Structural comparison between a recorded run and a replayed run.
+form replay-diff-report
+  link matches, like boolean
+  link exit-code-match, like boolean
+  link stdout-hash-match, like boolean
+  link boundary-hash-match, like boolean
+  link expected-exit-code, like number
+  link actual-exit-code, like number
+  link expected-stdout-hash, like text
+  link actual-stdout-hash, like text
+  link expected-boundary-hash, like text
+  link actual-boundary-hash, like text
+  link differences, like list, like text
+
+# Complete result of verifying and replaying a cassette directory.
+form replay-outcome
+  link ok, like boolean
+  link chain-ok, like boolean
+  link entry-count, like number
+  link exit-code, like number
+  link stdout, like text
+  link stderr, like text
+  link stdout-hash, like text
+  link boundary-hash, like text
+  link diff, like replay-diff-report
+  link errors, like list, like text
+
+task empty-diff-report
+  like replay-diff-report
+
+  mark private
+
+  back
+    make replay-diff-report
+      bind matches, true
+      bind exit-code-match, true
+      bind stdout-hash-match, true
+      bind boundary-hash-match, true
+      bind expected-exit-code, 0
+      bind actual-exit-code, 0
+      bind expected-stdout-hash, ''
+      bind actual-stdout-hash, ''
+      bind expected-boundary-hash, ''
+      bind actual-boundary-hash, ''
+      bind differences, make list
+
+task json-string-of
+  take object, like dynamic
+  take field-name, like text
+
+  like text
+
+  mark private
+
+  save value, get-field(object, field-name)
+
+  fork test, is-text(value)
+    hold
+      back as-text(value)
+  back ''
+
+task json-number-of
+  take object, like dynamic
+  take field-name, like text
+
+  like number
+
+  mark private
+
+  save value, get-field(object, field-name)
+
+  fork test, is-equal(json-kind(value), 'number')
+    hold
+      back to-number(as-number(value))
+  back 0
+
+task json-text-array-of
+  take object, like dynamic
+  take field-name, like text
+
+  like list, like text
+
+  mark private
+
+  save items, like list, like text
+    make list
+  save raw, get-field(object, field-name)
+
+  fork test, is-array(raw)
+    hold
+      save size, array-size(raw)
+      save index, 0
+      walk test
+        hook test, is-below(index, size)
+        hook hold
+          save element, array-item(raw, index)
+          fork test, is-text(element)
+            hold
+              items.push(as-text(element))
+          save index, add(index, 1)
+  back items
+
+task json-array-from-texts
+  take items, like list, like text
+
+  like dynamic
+
+  mark private
+
+  save array, make-array()
+
+  walk items
+    take item
+    save array, push-item(array, from-text(item))
+  back array
+
+# Read and verify `<directory>/cassette.jsonl` hash-chain integrity offline.
+task verify-cassette-directory
+  take directory, like text
+
+  like cassette-verdict
+
+  save cassette-path, path-join(directory, 'cassette.jsonl')
+  save errors, like list, like text
+    make list
+
+  fork test, not(path-exists(cassette-path))
+    hold
+      errors.push('cassette file not found: {cassette-path}')
+      back
+        make cassette-verdict
+          bind ok, false
+          bind entry-count, 0
+          bind errors, errors
+  fork
+    mark unsafe
+    save entries, decode-cassette-jsonl(read-whole(cassette-path))
+    back verify-cassette-chain(entries)
+  halt take
+    take problem
+    errors.push('cassette decode failed: {problem.note}')
+    back
+      make cassette-verdict
+        bind ok, false
+        bind entry-count, 0
+        bind errors, errors
+
+# Parse `<directory>/meta.json` into a typed `replay-meta` record.
+task read-replay-meta
+  take directory, like text
+
+  like maybe, like replay-meta
+
+  save meta-path, path-join(directory, 'meta.json')
+
+  fork test, not(path-exists(meta-path))
+    hold
+      back make none
+  fork
+    mark unsafe
+    save parsed, parse-json(read-whole(meta-path))
+    fork test, not(is-object(parsed))
+      hold
+        back make none
+    back
+      make some
+        make replay-meta
+          bind entry, json-string-of(parsed, 'entry')
+          bind environment, json-string-of(parsed, 'environment')
+          bind arguments, json-text-array-of(parsed, 'arguments')
+          bind exit-code, json-number-of(parsed, 'exit_code')
+          bind stdout-hash, json-string-of(parsed, 'stdout_hash')
+          bind stderr-hash, json-string-of(parsed, 'stderr_hash')
+          bind boundary-hash, json-string-of(parsed, 'boundary_hash')
+  halt take
+    take problem
+    back make none
+
+# Compute the deterministic boundary hash for a replayed execution so `--diff`
+# can compare boundary integrity directly against the recorded cassette.
+task replay-boundary-hash
+  take entry, like text
+  take environment, like text
+  take arguments, like list, like text
+  take exit-code, like number
+  take stdout-text, like text
+  take stderr-text, like text
+  take previous-hash, like text
+  take sequence, like number
+
+  like text
+
+  save input-payload, make-object()
+  save input-payload, set-field(input-payload, 'entry', from-text(entry))
+  save input-payload, set-field(input-payload, 'environment', from-text(environment))
+  save input-payload, set-field(input-payload, 'arguments', json-array-from-texts(arguments))
+  save output-payload, make-object()
+  save output-payload, set-field(output-payload, 'exit_code', from-number(to-decimal(exit-code)))
+  save output-payload, set-field(output-payload, 'stdout', from-text(stdout-text))
+  save output-payload, set-field(output-payload, 'stderr', from-text(stderr-text))
+  save recorded
+    make-cassette-entry
+      bind sequence, sequence
+      bind capability, 'process'
+      bind operation, 'run'
+      bind input-hash, digest-sha256-text(stringify-json(input-payload))
+      bind output-json, stringify-json(output-payload)
+      bind previous-hash, previous-hash
+  back recorded.hash
+
+# Compare a replayed run against recorded `replay-meta`.
+task compare-replay-run
+  take expected, like replay-meta
+  take actual-exit-code, like number
+  take actual-stdout, like text
+  take actual-boundary-hash, like text
+
+  like replay-diff-report
+
+  save actual-stdout-hash, digest-sha256-text(actual-stdout)
+  save exit-match, is-equal(expected.exit-code, actual-exit-code)
+  save stdout-match, is-equal(expected.stdout-hash, actual-stdout-hash)
+  save boundary-match
+    or is-equal(expected.boundary-hash, '')
+      is-equal(expected.boundary-hash, actual-boundary-hash)
+  save differences, like list, like text
+    make list
+
+  fork test, not(exit-match)
+    hold
+      differences.push('exit code mismatch: expected {expected.exit-code}, got {actual-exit-code}')
+  fork test, not(stdout-match)
+    hold
+      differences.push('stdout hash mismatch: expected {expected.stdout-hash}, got {actual-stdout-hash}')
+  fork test, not(boundary-match)
+    hold
+      differences.push('boundary hash mismatch: expected {expected.boundary-hash}, got {actual-boundary-hash}')
+  back
+    make replay-diff-report
+      bind matches, and(exit-match, and(stdout-match, boundary-match))
+      bind exit-code-match, exit-match
+      bind stdout-hash-match, stdout-match
+      bind boundary-hash-match, boundary-match
+      bind expected-exit-code, expected.exit-code
+      bind actual-exit-code, actual-exit-code
+      bind expected-stdout-hash, expected.stdout-hash
+      bind actual-stdout-hash, actual-stdout-hash
+      bind expected-boundary-hash, expected.boundary-hash
+      bind actual-boundary-hash, actual-boundary-hash
+      bind differences, differences
+
+# Verify a recorded cassette directory, replay its entry with `TERM_REPLAY_DIR`,
+# and compare exit code, stdout hash, and boundary hashes when `diff` is enabled.
+task replay-cassette-directory
+  take root, like text
+  take directory, like text
+  take diff, like boolean
+  take environment, like text
+
+  like replay-outcome
+
+  mark async
+  save resolved-directory, resolve-path(root, directory)
+  save verdict, verify-cassette-directory(resolved-directory)
+
+  fork test, not(verdict.ok)
+    hold
+      back
+        make replay-outcome
+          bind ok, false
+          bind chain-ok, false
+          bind entry-count, verdict.entry-count
+          bind exit-code, 1
+          bind stdout, ''
+          bind stderr, ''
+          bind stdout-hash, ''
+          bind boundary-hash, ''
+          bind diff, empty-diff-report()
+          bind errors, verdict.errors
+  save meta-maybe, read-replay-meta(resolved-directory)
+  save errors, like list, like text
+    make list
+
+  sift meta-maybe
+    case none
+      errors.push('replay metadata not found or invalid: {path-join(resolved-directory, 'meta.json')}')
+      back
+        make replay-outcome
+          bind ok, false
+          bind chain-ok, true
+          bind entry-count, verdict.entry-count
+          bind exit-code, 1
+          bind stdout, ''
+          bind stderr, ''
+          bind stdout-hash, ''
+          bind boundary-hash, ''
+          bind diff, empty-diff-report()
+          bind errors, errors
+    case some
+      link meta
+      save target-environment, to-lower-case(trim(environment))
+      fork test, is-equal(target-environment, '')
+        hold
+          save target-environment, meta.environment
+      fork test, is-equal(target-environment, '')
+        hold
+          save target-environment, 'node'
+      save running-cli, find-running-cli()
+      save executable, ''
+      save command-arguments, like list, like text
+        make list
+      fork test, is-unequal(running-cli, '')
+        hold
+          save executable, 'node'
+          command-arguments.push(running-cli)
+        miss
+          save executable, current-process().executable
+      fork test, is-equal(target-environment, 'rust')
+        hold
+          command-arguments.push('build')
+          command-arguments.push('--emit')
+          command-arguments.push('rust')
+          command-arguments.push('--run')
+          command-arguments.push(meta.entry)
+        miss
+          command-arguments.push('run')
+          command-arguments.push(meta.entry)
+          fork test, is-above(meta.arguments.length, 0)
+            hold
+              command-arguments.push('--')
+              walk meta.arguments
+                take argument
+                command-arguments.push(argument)
+      save child-environment
+        like hash
+          like text
+          like text
+        make hash
+      save key-replay, 'TERM_REPLAY_DIR'
+      save child-environment.{key-replay}, resolved-directory
+      fork
+        mark unsafe
+        save executed
+          call run-process
+            bind command, executable
+            bind argument-list, command-arguments
+            bind directory, root
+            bind environment, child-environment
+            wait true
+        save sequence-index, 0
+        fork test, is-above(verdict.entry-count, 0)
+          hold
+            save sequence-index, subtract(verdict.entry-count, 1)
+        save previous-hash, cassette-genesis-hash()
+        fork test, is-above(sequence-index, 0)
+          hold
+            save entries, decode-cassette-jsonl(read-whole(path-join(resolved-directory, 'cassette.jsonl')))
+            fork test, is-below(subtract(sequence-index, 1), entries.length)
+              hold
+                save prior-entry, get(entries, subtract(sequence-index, 1))
+                save previous-hash, prior-entry.hash
+        save actual-stdout-hash, digest-sha256-text(executed.output)
+        save actual-boundary-hash
+          replay-boundary-hash
+            bind entry, meta.entry
+            bind environment, target-environment
+            bind arguments, meta.arguments
+            bind exit-code, executed.code
+            bind stdout-text, executed.output
+            bind stderr-text, executed.error
+            bind previous-hash, previous-hash
+            bind sequence, sequence-index
+        save diff-report, compare-replay-run(meta, executed.code, executed.output, actual-boundary-hash)
+        save passed, is-equal(executed.code, meta.exit-code)
+        fork test, diff
+          hold
+            save passed, diff-report.matches
+        back
+          make replay-outcome
+            bind ok, passed
+            bind chain-ok, true
+            bind entry-count, verdict.entry-count
+            bind exit-code, executed.code
+            bind stdout, executed.output
+            bind stderr, executed.error
+            bind stdout-hash, actual-stdout-hash
+            bind boundary-hash, actual-boundary-hash
+            bind diff, diff-report
+            bind errors, diff-report.differences
+      halt take
+        take problem
+        errors.push('replay execution failed: {problem.note}')
+        back
+          make replay-outcome
+            bind ok, false
+            bind chain-ok, true
+            bind entry-count, verdict.entry-count
+            bind exit-code, 1
+            bind stdout, ''
+            bind stderr, ''
+            bind stdout-hash, ''
+            bind boundary-hash, ''
+            bind diff, empty-diff-report()
+            bind errors, errors
+
+task replay-outcome-json
+  take outcome, like replay-outcome
+  take diff-requested, like boolean
+
+  like text
+
+  mark private
+
+  save document, make-object()
+  save document, set-field(document, 'ok', from-boolean(outcome.ok))
+  save document, set-field(document, 'chain_ok', from-boolean(outcome.chain-ok))
+  save document, set-field(document, 'entry_count', from-number(to-decimal(outcome.entry-count)))
+  save document, set-field(document, 'exit_code', from-number(to-decimal(outcome.exit-code)))
+  save document, set-field(document, 'stdout_hash', from-text(outcome.stdout-hash))
+  save document, set-field(document, 'boundary_hash', from-text(outcome.boundary-hash))
+  save document, set-field(document, 'errors', json-array-from-texts(outcome.errors))
+
+  fork test, diff-requested
+    hold
+      save diff-object, make-object()
+      save diff-object, set-field(diff-object, 'matches', from-boolean(outcome.diff.matches))
+      save diff-object, set-field(diff-object, 'exit_code_match', from-boolean(outcome.diff.exit-code-match))
+      save diff-object, set-field(diff-object, 'stdout_hash_match', from-boolean(outcome.diff.stdout-hash-match))
+      save diff-object, set-field(diff-object, 'boundary_hash_match', from-boolean(outcome.diff.boundary-hash-match))
+      save diff-object, set-field(diff-object, 'expected_exit_code', from-number(to-decimal(outcome.diff.expected-exit-code)))
+      save diff-object, set-field(diff-object, 'actual_exit_code', from-number(to-decimal(outcome.diff.actual-exit-code)))
+      save diff-object, set-field(diff-object, 'expected_stdout_hash', from-text(outcome.diff.expected-stdout-hash))
+      save diff-object, set-field(diff-object, 'actual_stdout_hash', from-text(outcome.diff.actual-stdout-hash))
+      save diff-object, set-field(diff-object, 'expected_boundary_hash', from-text(outcome.diff.expected-boundary-hash))
+      save diff-object, set-field(diff-object, 'actual_boundary_hash', from-text(outcome.diff.actual-boundary-hash))
+      save diff-object, set-field(diff-object, 'differences', json-array-from-texts(outcome.diff.differences))
+      save document, set-field(document, 'diff', diff-object)
+  back '{stringify-json(document)}\n'
+
+# CLI handler for `term replay <directory> [--diff] [--environment node|rust]`.
+task replay-verb
+  mark async
+  take directory, like text
+  take diff, like boolean
+  take environment, like maybe, like text
+
+  like void
+
+  save root, project-root()
+  save target-environment, ''
+
+  sift environment
+    case some
+      link chosen
+      save target-environment, chosen
+    case none
+      save target-environment, ''
+  save options, output-options()
+  save as-json, or(options.json, is-equal(options.format, 'json'))
+  save outcome, replay-cassette-directory(root, directory, diff, target-environment)
+
+  fork test, as-json
+    hold
+      print-data(replay-outcome-json(outcome, diff))
+      fork test, not(outcome.ok)
+        hold
+          exit-process(1)
+      back
+  save facts, like list, like text
+    make list
+  facts.push(directory)
+
+  fork test, diff
+    hold
+      facts.push('--diff')
+  fork test, is-unequal(target-environment, '')
+    hold
+      facts.push(target-environment)
+  open-typed-run
+    make(run-opening, bind(verb, 'replay'), bind(root, root), bind(facts, facts), bind counts, no-tallies())
+  fork test, not(outcome.chain-ok)
+    hold
+      report-typed
+        make-typed-item(make(item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(verb, 'replay'), bind(subject, 'Cassette hash-chain verification failed'), bind(message, outcome.errors), bind fields, no-item-fields()))
+      exit-process
+        close-typed-run(make(run-closing, bind(verdict, 'Replay refused'), bind counts, no-tallies()))
+      back
+  fork test, and(not(diff), is-unequal(outcome.stdout, ''))
+    hold
+      print-data(outcome.stdout)
+  save fields, make list
+  fields.push(location(directory))
+  fields.push(field('entries', '{outcome.entry-count}'))
+  fields.push(field('exit', '{outcome.exit-code}'))
+
+  fork test, outcome.ok
+    hold
+      report-typed
+        make-typed-item(make(item-input, bind(glyph, 'done'), bind(verb, 'replay'), bind(subject, 'Cassette verified and replayed cleanly'), bind fields, fields))
+      exit-process
+        close-typed-run(make(run-closing, bind(verdict, 'Replayed'), bind counts, no-tallies()))
+    miss
+      report-typed
+        make-typed-item(make(item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(verb, 'replay'), bind(subject, 'Replay diverged from recorded cassette'), bind(message, outcome.errors), bind fields, fields))
+      exit-process
+        close-typed-run(make(run-closing, bind(verdict, 'Replay diverged'), bind counts, no-tallies()))

@@ -37,8 +37,10 @@ load @term/base/text
   find char-code-at
   find substring
   find starts-with
+  find ends-with
   find split
   find index-of
+  find last-index-of
   find contains
 
 load @term/base/text/unicode
@@ -99,13 +101,25 @@ task fixable
       save 'note-metadata', make sure
       save 'unknown-arm-field', make sure
       save 'bare-value-word', make sure
-      save 'unknown-name', make guess
+      save 'syntax-error', make sure
+      save 'unexpected-node', make sure
+      save 'type-mismatch', make sure
+      save 'unknown-name', make sure
+      save 'sole-unearned', make sure
+      save 'missing-wait', make sure
+      save 'effect-error', make sure
+      save 'async-argument', make sure
+      save 'raise-bound', make sure
+      save 'stale-tell', make sure
+      save 'dead-restart', make sure
+      save 'thin-catch-all', make sure
+      save 'stray-save', make sure
+      save 'unused-binding', make sure
+      save 'keyword-import', make sure
+      save 'redundant-mark-lean', make sure
       save 'typed-hole', make guess
       save 'non-exhaustive', make guess
       save 'incomplete-instance', make guess
-      save 'missing-wait', make guess
-      save 'effect-error', make guess
-      save 'async-argument', make guess
 
 # how many homes of one name are offered as imports. A name with more is a common
 # word, and the first few are the ones
@@ -521,10 +535,14 @@ task fixes-of
   like list, like fix
 
   save fixes, make list
+  save has-compiler-fix, false
 
   sift found.fixes
     case some
       link given
+      fork test, is-above(given.length, 0)
+        hold
+          save has-compiler-fix, true
       walk given
         take one
         push(fixes, one)
@@ -533,12 +551,17 @@ task fixes-of
   walk text-fixes(found.name, found.span, value)
     take one
     push(fixes, one)
+  save before-diagnostic, fixes.length
   walk diagnostic-fixes(found, value)
     take one
     push(fixes, one)
-  fork test, and(is-equal(found.name, 'unknown-name'), can-find)
+  save added-diagnostic-fix, is-above(fixes.length, before-diagnostic)
+  fork test, and(is-equal(found.name, 'unknown-name'), and(can-find, not(added-diagnostic-fix)))
     hold
-      walk import-fixes(value, found.span, find-export)
+      save has-local-typo
+        or has-compiler-fix
+          or(contains(found.message, 'did you mean'), contains(found.hint, 'did you mean'))
+      walk import-fixes-with-policy(value, found.span, find-export, not(has-local-typo))
         take one
         push(fixes, one)
   back fixes
@@ -727,21 +750,44 @@ task text-fixes
               push(fixes, written)
         case none
           save fixes, fixes
+  # obsolete `mark lean` line under `role code` (concise syntax is now the default)
+  fork test, is-equal(name, 'redundant-mark-lean')
+    hold
+      save lines, split(value, line-break-text())
+      save line-number, where.start.line
+      fork test, and(is-minimum(line-number, 0), is-below(line-number, lines.length))
+        hold
+          save cleaned, js-trim(strip-carriage-return(get(lines, line-number)))
+          fork test, is-equal(cleaned, 'mark lean')
+            hold
+              sift delete-line-range-edit(lines, units-of(value), line-number, line-number, where.file)
+                case some
+                  link removal
+                  save edits, make list
+                  push(edits, removal)
+                  push fixes
+                    make fix
+                      bind title, 'Remove redundant `mark lean` (concise syntax is the default)'
+                      bind sure, true
+                      bind edits, edits
+                case none
+                  save fixes, fixes
   back fixes
 
-# the name under an unknown-name span, imported: one fix per module that exports it,
-# none sure, since two modules may
-# define it (`join` is a path's and a text utility's) and the author may have meant
-# a local of a near spelling instead
-task import-fixes
+# import fixes with optional promotion to `sure = true` when a single `@term/base/*`
+# module exports the missing name and no local typo suggestion exists
+task import-fixes-with-policy
   take value, like text
   take where, like span
   take find-export
     like task
       take name, like text
       like list, like text
+  take allow-sure-base, like boolean
 
   like list, like fix
+
+  mark private
 
   save fixes, make list
 
@@ -756,6 +802,9 @@ task import-fixes
           hold
             seen.set(home, true)
             push(homes, home)
+      save unique-base
+        and allow-sure-base
+          and(is-equal(homes.length, 1), starts-with(get(homes, 0), '@term/base/'))
       walk homes
         take home
         take index
@@ -767,12 +816,25 @@ task import-fixes
         save offered
           make fix
             bind title, 'Import {name} from {home}'
-            bind sure, false
+            bind sure, unique-base
             bind edits, edits
         push(fixes, offered)
     case none
       back fixes
   back fixes
+
+# the name under an unknown-name span, imported: one fix per module that exports it
+task import-fixes
+  take value, like text
+  take where, like span
+  take find-export
+    like task
+      take name, like text
+      like list, like text
+
+  like list, like fix
+
+  back import-fixes-with-policy(value, where, find-export, false)
 
 # ---- applying ----
 # whether position `a` is before position `b`
@@ -1376,11 +1438,214 @@ task incomplete-instance-fixes
       back fixes
   back fixes
 
-task mark-async-fix
+# ---- shared deterministic fix helpers ----
+
+task make-span-range
+  take start-line, like number
+  take start-column, like number
+  take end-line, like number
+  take end-column, like number
+  take file-name, like maybe, like text
+
+  like span
+
+  mark private
+
+  save start-position
+    make position
+      bind line, start-line
+      bind column, start-column
+  save end-position
+    make position
+      bind line, end-line
+      bind column, end-column
+  sift file-name
+    case some
+      link kept-file
+      back
+        make span
+          bind start, start-position
+          bind end, end-position
+          bind file, make some, kept-file
+    case none
+      back
+        make span
+          bind start, start-position
+          bind end, end-position
+
+task text-between
+  take source-text, like text
+  take prefix-marker, like text
+  take suffix-marker, like text
+
+  like text
+
+  mark private
+
+  save after-prefix, text-after-marker(source-text, prefix-marker)
+  fork test, is-equal(after-prefix.length, 0)
+    hold
+      back ''
+  save end-index, index-of(after-prefix, suffix-marker)
+  fork test, is-below(end-index, 0)
+    hold
+      back ''
+  back substring(after-prefix, 0, end-index)
+
+task is-identifier-code
+  take code, like number
+
+  like boolean
+
+  mark private
+
+  save lower, and(is-minimum(code, 97), is-maximum(code, 122))
+  save upper, and(is-minimum(code, 65), is-maximum(code, 90))
+  save digit, and(is-minimum(code, 48), is-maximum(code, 57))
+  back or(or(lower, upper), or(digit, is-equal(code, 45)))
+
+# UTF-16 column offset of `target-text` inside `line-text` at or after `from-character`, or -1
+task utf16-column-of-substring
+  take line-text, like text
+  take target-text, like text
+  take from-character, like number
+
+  like number
+
+  mark private
+
+  fork test
+    or is-equal(target-text.length, 0)
+      or(is-below(from-character, 0), is-above(from-character, line-text.length))
+    hold
+      back -1
+  save tail, substring(line-text, from-character, line-text.length)
+  save relative, index-of(tail, target-text)
+  fork test, is-below(relative, 0)
+    hold
+      back -1
+  save character-index, add(from-character, relative)
+  back units-of(substring(line-text, 0, character-index)).length
+
+# UTF-16 column offset of `target-text` on identifier boundaries inside `line-text`, or -1
+task utf16-word-column
+  take line-text, like text
+  take target-text, like text
+  take from-character, like number
+
+  like number
+
+  mark private
+  mark roam
+
+  fork test
+    or is-equal(target-text.length, 0)
+      or(is-below(from-character, 0), is-above(from-character, line-text.length))
+    hold
+      back -1
+  save search-from, from-character
+
+  walk test
+    hook test, is-maximum(add(search-from, target-text.length), line-text.length)
+    hook hold
+      save tail, substring(line-text, search-from, line-text.length)
+      save relative, index-of(tail, target-text)
+      fork test, is-below(relative, 0)
+        hold
+          back -1
+      save character-index, add(search-from, relative)
+      save after-index, add(character-index, target-text.length)
+      save left-clear, true
+      fork test, is-above(character-index, 0)
+        hold
+          save left-clear, not(is-identifier-code(char-code-at(line-text, subtract(character-index, 1))))
+      save right-clear, true
+      fork test, is-below(after-index, line-text.length)
+        hold
+          save right-clear, not(is-identifier-code(char-code-at(line-text, after-index)))
+      fork test, and(left-clear, right-clear)
+        hold
+          back units-of(substring(line-text, 0, character-index)).length
+      save search-from, add(character-index, 1)
+  back -1
+
+# Build a validated whole-line deletion edit for lines `start-line..end-line` inclusive
+task delete-line-range-edit
+  take lines, like list, like text
+  take units, like list, like number
+  take start-line, like number
+  take end-line, like number
+  take file-name, like maybe, like text
+
+  like maybe, like edit
+
+  mark private
+
+  fork test
+    or is-below(start-line, 0)
+      or(is-below(end-line, start-line), is-minimum(end-line, lines.length))
+    hold
+      back make none
+  save delete-span
+    make-span-range(0, 0, 0, 0, file-name)
+  fork test, is-below(add(end-line, 1), lines.length)
+    hold
+      save delete-span
+        make-span-range(start-line, 0, add(end-line, 1), 0, file-name)
+    miss
+      fork test, is-above(start-line, 0)
+        hold
+          save previous-line, subtract(start-line, 1)
+          save previous-end, units-of(get(lines, previous-line)).length
+          save last-end, units-of(get(lines, end-line)).length
+          save delete-span
+            make-span-range(previous-line, previous-end, end-line, last-end, file-name)
+        miss
+          save last-end, units-of(get(lines, end-line)).length
+          save delete-span
+            make-span-range(0, 0, end-line, last-end, file-name)
+  sift units-at(units, delete-span)
+    case some
+      link was-text
+      save built
+        make edit
+          bind span, delete-span
+          bind text, ''
+          bind was, was-text
+      back make some, built
+    case none
+      back make none
+
+task validated-replace-edit
+  take units, like list, like number
+  take line-number, like number
+  take start-column, like number
+  take target-text, like text
+  take replacement-text, like text
+  take file-name, like maybe, like text
+
+  like maybe, like edit
+
+  mark private
+
+  save end-column, add(start-column, units-of(target-text).length)
+  save target-span
+    make-span-range(line-number, start-column, line-number, end-column, file-name)
+  fork test, text-at-is(units, target-span, target-text)
+    hold
+      save built
+        make edit
+          bind span, target-span
+          bind text, replacement-text
+          bind was, target-text
+      back make some, built
+  back make none
+
+task mark-async-edit
   take lines, like list, like text
   take where, like span
 
-  like maybe, like fix
+  like maybe, like edit
 
   mark private
 
@@ -1397,18 +1662,249 @@ task mark-async-fix
   save header-column, units-of(header-line).length
   save line-break, line-break-text()
   save insertion-span, empty-span-at(task-line, header-column, where.file)
-  save edits, make list
-  push edits
+  save built
     make edit
       bind span, insertion-span
       bind text, '{line-break}{header-indentation}  mark async'
       bind was, ''
-  save offered
-    make fix
-      bind title, 'Add `mark async` to enclosing task'
-      bind sure, false
-      bind edits, edits
-  back make some, offered
+  back make some, built
+
+task mark-async-fix
+  take lines, like list, like text
+  take where, like span
+  take sure-flag, like boolean
+
+  like maybe, like fix
+
+  mark private
+
+  sift mark-async-edit(lines, where)
+    case some
+      link change
+      save edits, make list
+      push(edits, change)
+      save offered
+        make fix
+          bind title, 'Add `mark async` to enclosing task'
+          bind sure, sure-flag
+          bind edits, edits
+      back make some, offered
+    case none
+      back make none
+
+# Locate `task <called>` in `lines` and insert `mark async` under parameter `<parameter-name>`'s `like task`
+task async-argument-fixes
+  take found, like diagnostic
+  take value, like text
+  take lines, like list, like text
+
+  like list, like fix
+
+  mark private
+  mark roam
+
+  save fixes, make list
+  save parameter-name, text-between(found.message, ' and `', '` of `')
+  save called-name, text-between(found.message, '` of `', '` takes a task that is not')
+
+  fork test, or(is-equal(parameter-name.length, 0), is-equal(called-name.length, 0))
+    hold
+      back fixes
+  save task-line, -1
+  save task-depth, 0
+
+  walk lines
+    take raw-line
+    take line-index
+    save cleaned, js-trim(strip-carriage-return(raw-line))
+    fork test
+      or is-equal(cleaned, 'task {called-name}')
+        starts-with(cleaned, 'task {called-name} ')
+      hold
+        save task-line, line-index
+        save task-depth, leading-spaces(raw-line).length
+        halt
+  fork test, is-below(task-line, 0)
+    hold
+      back fixes
+  save take-line, -1
+  save take-depth, 0
+  save scan-line, add(task-line, 1)
+
+  walk test
+    hook test, is-below(scan-line, lines.length)
+    hook hold
+      save candidate, strip-carriage-return(get(lines, scan-line))
+      save trimmed, js-trim(candidate)
+      fork test, is-above(trimmed.length, 0)
+        hold
+          save depth, leading-spaces(candidate).length
+          fork test, is-maximum(depth, task-depth)
+            hold
+              halt
+          fork test
+            and is-equal(depth, add(task-depth, 2))
+              or is-equal(trimmed, 'take {parameter-name}')
+                or(starts-with(trimmed, 'take {parameter-name},'), starts-with(trimmed, 'take {parameter-name} '))
+            hold
+              save take-line, scan-line
+              save take-depth, depth
+              halt
+      save scan-line, add(scan-line, 1)
+  fork test, is-below(take-line, 0)
+    hold
+      back fixes
+  save line-break, line-break-text()
+  save units, units-of(value)
+  save take-raw, strip-carriage-return(get(lines, take-line))
+  save take-trimmed, js-trim(take-raw)
+  save take-indentation, leading-spaces(take-raw)
+
+  # Shape 1: `take <param>, like task` or `take <param>, like task, like <ret>`
+  fork test, contains(take-trimmed, ', like task')
+    hold
+      save after-like-task, text-after-marker(take-trimmed, ', like task')
+      save has-inline-tail, starts-with(js-trim(after-like-task), ',')
+      fork test, has-inline-tail
+        hold
+          save tail-type, js-trim(text-after-marker(after-like-task, ','))
+          save replacement
+            '{take-indentation}take {parameter-name}{line-break}{take-indentation}  like task{line-break}{take-indentation}    mark async{line-break}{take-indentation}    {tail-type}'
+          sift validated-replace-edit(units, take-line, 0, take-raw, replacement, found.span.file)
+            case some
+              link change
+              save edits, make list
+              push(edits, change)
+              push fixes
+                make fix
+                  bind title, 'Add `mark async` to `{parameter-name}` callback signature of `{called-name}`'
+                  bind sure, true
+                  bind edits, edits
+            case none
+              save fixes, fixes
+          back fixes
+      save already-async, false
+      save child-indentation, '{take-indentation}  '
+      save child-line, add(take-line, 1)
+      save saw-child, false
+      walk test
+        hook test, is-below(child-line, lines.length)
+        hook hold
+          save child-raw, strip-carriage-return(get(lines, child-line))
+          save child-trimmed, js-trim(child-raw)
+          fork test, is-above(child-trimmed.length, 0)
+            hold
+              save child-depth, leading-spaces(child-raw).length
+              fork test, is-maximum(child-depth, take-depth)
+                hold
+                  halt
+              fork test, not(saw-child)
+                hold
+                  save child-indentation, leading-spaces(child-raw)
+                  save saw-child, true
+              fork test, is-equal(child-trimmed, 'mark async')
+                hold
+                  save already-async, true
+          save child-line, add(child-line, 1)
+      fork test, not(already-async)
+        hold
+          save insert-column, units-of(take-raw).length
+          save insertion-span, empty-span-at(take-line, insert-column, found.span.file)
+          save edits, make list
+          push edits
+            make edit
+              bind span, insertion-span
+              bind text, '{line-break}{child-indentation}mark async'
+              bind was, ''
+          push fixes
+            make fix
+              bind title, 'Add `mark async` to `{parameter-name}` callback signature of `{called-name}`'
+              bind sure, true
+              bind edits, edits
+      back fixes
+  # Shape 2: `like task` on an indented child line under `take <param>`
+  save like-line, -1
+  save like-depth, 0
+  save search-like, add(take-line, 1)
+
+  walk test
+    hook test, is-below(search-like, lines.length)
+    hook hold
+      save candidate, strip-carriage-return(get(lines, search-like))
+      save trimmed, js-trim(candidate)
+      fork test, is-above(trimmed.length, 0)
+        hold
+          save depth, leading-spaces(candidate).length
+          fork test, is-maximum(depth, take-depth)
+            hold
+              halt
+          fork test
+            or is-equal(trimmed, 'like task')
+              or(starts-with(trimmed, 'like task,'), starts-with(trimmed, 'like task '))
+            hold
+              save like-line, search-like
+              save like-depth, depth
+              halt
+      save search-like, add(search-like, 1)
+  fork test, is-below(like-line, 0)
+    hold
+      back fixes
+  save like-raw, strip-carriage-return(get(lines, like-line))
+  save like-trimmed, js-trim(like-raw)
+  save like-indentation, leading-spaces(like-raw)
+
+  fork test, starts-with(like-trimmed, 'like task,')
+    hold
+      save tail-type, js-trim(text-after-marker(like-trimmed, 'like task,'))
+      save replacement
+        '{like-indentation}like task{line-break}{like-indentation}  mark async{line-break}{like-indentation}  {tail-type}'
+      sift validated-replace-edit(units, like-line, 0, like-raw, replacement, found.span.file)
+        case some
+          link change
+          save edits, make list
+          push(edits, change)
+          push fixes
+            make fix
+              bind title, 'Add `mark async` to `{parameter-name}` callback signature of `{called-name}`'
+              bind sure, true
+              bind edits, edits
+        case none
+          save fixes, fixes
+      back fixes
+  save has-async, false
+  save check-line, add(like-line, 1)
+
+  walk test
+    hook test, is-below(check-line, lines.length)
+    hook hold
+      save candidate, strip-carriage-return(get(lines, check-line))
+      save trimmed, js-trim(candidate)
+      fork test, is-above(trimmed.length, 0)
+        hold
+          save depth, leading-spaces(candidate).length
+          fork test, is-maximum(depth, like-depth)
+            hold
+              halt
+          fork test, is-equal(trimmed, 'mark async')
+            hold
+              save has-async, true
+      save check-line, add(check-line, 1)
+  fork test, not(has-async)
+    hold
+      save insert-column, units-of(like-raw).length
+      save insertion-span, empty-span-at(like-line, insert-column, found.span.file)
+      save edits, make list
+      push edits
+        make edit
+          bind span, insertion-span
+          bind text, '{line-break}{like-indentation}  mark async'
+          bind was, ''
+      push fixes
+        make fix
+          bind title, 'Add `mark async` to `{parameter-name}` callback signature of `{called-name}`'
+          bind sure, true
+          bind edits, edits
+  back fixes
 
 task async-fixes
   take found, like diagnostic
@@ -1421,12 +1917,19 @@ task async-fixes
 
   save fixes, make list
   save name, found.name
+
+  fork test, is-equal(name, 'async-argument')
+    hold
+      back async-argument-fixes(found, value, lines)
   save wants-wait
-    or is-equal(name, 'missing-wait')
+    or
+      and is-equal(name, 'missing-wait')
+        not(contains(found.message, ' is read off the promise '))
       and(is-equal(name, 'async-mismatch'), contains(found.message, 'wait'))
   fork test, wants-wait
     hold
       save units, units-of(value)
+      save async-edit-option, mark-async-edit(lines, found.span)
       sift offset-of(units, found.span.start.line, found.span.start.column)
         case some
           link start-offset
@@ -1435,20 +1938,31 @@ task async-fixes
               found.span.start.line
               found.span.start.column
               found.span.file
-          save edits, make list
-          push edits
+          save wait-edit
             make edit
               bind span, insertion-span
               bind text, 'wait '
               bind was, ''
+          save edits, make list
+          push(edits, wait-edit)
+          save title, 'Insert `wait` before the asynchronous call'
+          sift async-edit-option
+            case some
+              link async-change
+              fork test, not(overlaps(wait-edit.span, async-change.span))
+                hold
+                  push(edits, async-change)
+                  save title, 'Insert `wait` and add `mark async` to enclosing task'
+            case none
+              save title, title
           push fixes
             make fix
-              bind title, 'Insert `wait` before the asynchronous call'
-              bind sure, false
+              bind title, title
+              bind sure, true
               bind edits, edits
         case none
           save fixes, fixes
-      sift mark-async-fix(lines, found.span)
+      sift mark-async-fix(lines, found.span, false)
         case some
           link async-offer
           push(fixes, async-offer)
@@ -1456,17 +1970,1127 @@ task async-fixes
           back fixes
       back fixes
   save wants-async-mark
-    or or(is-equal(name, 'async-mismatch'), is-equal(name, 'async-argument'))
+    or is-equal(name, 'async-mismatch')
       and is-equal(name, 'effect-error')
-        or(contains(found.message, 'async'), contains(found.message, 'await'))
+        or
+          contains(found.message, 'mark the task `mark async`')
+          contains(found.message, 'mark this task `mark async`')
   fork test, wants-async-mark
     hold
-      sift mark-async-fix(lines, found.span)
+      save is-sure, is-equal(name, 'effect-error')
+      sift mark-async-fix(lines, found.span, is-sure)
         case some
           link async-offer
           push(fixes, async-offer)
         case none
           save fixes, fixes
+  back fixes
+
+# Fix 5: legacy `a/b` member access -> `a.b`
+task slash-member-fixes
+  take found, like diagnostic
+  take value, like text
+  take lines, like list, like text
+
+  like list, like fix
+
+  mark private
+
+  save fixes, make list
+  fork test, not(starts-with(found.message, 'use \'.\' for member access: \''))
+    hold
+      back fixes
+  save suggested, text-between(found.message, 'use \'.\' for member access: \'', '\', not \'')
+  save slash-path, text-between(found.message, '\', not \'', '\'')
+  fork test, or(is-equal(suggested.length, 0), is-equal(slash-path.length, 0))
+    hold
+      back fixes
+  save units, units-of(value)
+  fork test, text-at-is(units, found.span, slash-path)
+    hold
+      save edits, make list
+      push edits
+        make edit
+          bind span, found.span
+          bind text, suggested
+          bind was, slash-path
+      push fixes
+        make fix
+          bind title, 'Replace `{slash-path}` with `{suggested}`'
+          bind sure, true
+          bind edits, edits
+      back fixes
+  save line-number, found.span.start.line
+  fork test, and(is-minimum(line-number, 0), is-below(line-number, lines.length))
+    hold
+      save line-text, strip-carriage-return(get(lines, line-number))
+      save column, utf16-column-of-substring(line-text, slash-path, 0)
+      fork test, is-minimum(column, 0)
+        hold
+          sift validated-replace-edit(units, line-number, column, slash-path, suggested, found.span.file)
+            case some
+              link change
+              save edits, make list
+              push(edits, change)
+              push fixes
+                make fix
+                  bind title, 'Replace `{slash-path}` with `{suggested}`'
+                  bind sure, true
+                  bind edits, edits
+            case none
+              save fixes, fixes
+  back fixes
+
+# Fixes 6, 7, 8, 11, 12 (`unexpected-node`)
+task unexpected-node-fixes
+  take found, like diagnostic
+  take value, like text
+  take lines, like list, like text
+
+  like list, like fix
+
+  mark private
+
+  save fixes, make list
+  save units, units-of(value)
+  save line-number, found.span.start.line
+  fork test, or(is-below(line-number, 0), is-minimum(line-number, lines.length))
+    hold
+      back fixes
+  save raw-line, strip-carriage-return(get(lines, line-number))
+  save line-break, line-break-text()
+
+  # Fix 5 can also arrive as `unexpected-node` from the mill/event bridge
+  fork test, starts-with(found.message, 'use \'.\' for member access: \'')
+    hold
+      back slash-member-fixes(found, value, lines)
+
+  # Fix 6: `find x as y` -> `find x, name y`
+  fork test, contains(found.message, ': an import alias is written "')
+    hold
+      save stray, text-between(found.message, '"find ', '" binds nothing:')
+      save replacement, text-between(found.message, ': an import alias is written "', '"')
+      fork test, and(is-above(stray.length, 0), is-above(replacement.length, 0))
+        hold
+          save target, 'find {stray}'
+          save column, utf16-column-of-substring(raw-line, target, 0)
+          fork test, is-minimum(column, 0)
+            hold
+              sift validated-replace-edit(units, line-number, column, target, replacement, found.span.file)
+                case some
+                  link change
+                  save edits, make list
+                  push(edits, change)
+                  push fixes
+                    make fix
+                      bind title, 'Write `{replacement}`'
+                      bind sure, true
+                      bind edits, edits
+                case none
+                  save fixes, fixes
+      back fixes
+
+  # Fix 7: `like hash, like K, like V` -> indented sibling `like K` / `like V`
+  fork test, starts-with(found.message, '`like hash` takes its key and value as indented sibling `like` lines')
+    hold
+      save hash-index, index-of(raw-line, 'like hash, like ')
+      fork test, is-minimum(hash-index, 0)
+        hold
+          save indentation, leading-spaces(raw-line)
+          save after-hash, substring(raw-line, add(hash-index, 16), raw-line.length)
+          save second-split, index-of(after-hash, ', like ')
+          fork test, is-above(second-split, 0)
+            hold
+              save key-type, js-trim(substring(after-hash, 0, second-split))
+              save value-type, js-trim(substring(after-hash, add(second-split, 7), after-hash.length))
+              save prefix-before, substring(raw-line, 0, hash-index)
+              save prefix-trimmed, js-trim(prefix-before)
+              save replacement, ''
+              fork test, is-equal(prefix-trimmed.length, 0)
+                hold
+                  save replacement
+                    '{indentation}like hash{line-break}{indentation}  like {key-type}{line-break}{indentation}  like {value-type}'
+                miss
+                  save head-part, prefix-trimmed
+                  fork test, ends-with(head-part, ',')
+                    hold
+                      save head-part, js-trim(substring(head-part, 0, subtract(head-part.length, 1)))
+                  save replacement
+                    '{indentation}{head-part}{line-break}{indentation}  like hash{line-break}{indentation}    like {key-type}{line-break}{indentation}    like {value-type}'
+              sift validated-replace-edit(units, line-number, 0, raw-line, replacement, found.span.file)
+                case some
+                  link change
+                  save edits, make list
+                  push(edits, change)
+                  push fixes
+                    make fix
+                      bind title, 'Indent `like hash` key and value as sibling lines'
+                      bind sure, true
+                      bind edits, edits
+                case none
+                  save fixes, fixes
+      back fixes
+
+  # Fix 8: Comma-chained `like T, like U` on non-generic `T` -> sibling indented `like` lines
+  fork test, contains(found.message, '` takes no type arguments: a comma after `like ')
+    hold
+      save type-name, text-between(found.message, '`', '` takes no type arguments:')
+      fork test, is-above(type-name.length, 0)
+        hold
+          save needle, 'like {type-name}, like '
+          save match-index, index-of(raw-line, needle)
+          fork test, is-minimum(match-index, 0)
+            hold
+              save indentation, leading-spaces(raw-line)
+              save rest-type, js-trim(substring(raw-line, add(match-index, needle.length), raw-line.length))
+              save prefix-before, substring(raw-line, 0, match-index)
+              save prefix-trimmed, js-trim(prefix-before)
+              save replacement, ''
+              fork test, is-equal(prefix-trimmed.length, 0)
+                hold
+                  save replacement
+                    '{indentation}like {type-name}{line-break}{indentation}like {rest-type}'
+                miss
+                  save head-part, prefix-trimmed
+                  fork test, ends-with(head-part, ',')
+                    hold
+                      save head-part, js-trim(substring(head-part, 0, subtract(head-part.length, 1)))
+                  fork test, starts-with(head-part, 'like ')
+                    hold
+                      save replacement
+                        '{indentation}{head-part}{line-break}{indentation}  like {type-name}{line-break}{indentation}  like {rest-type}'
+                    miss
+                      save comma-like, index-of(head-part, ', like ')
+                      fork test, is-minimum(comma-like, 0)
+                        hold
+                          save outer-head, js-trim(substring(head-part, 0, comma-like))
+                          save outer-like, js-trim(substring(head-part, add(comma-like, 2), head-part.length))
+                          save replacement
+                            '{indentation}{outer-head}{line-break}{indentation}  {outer-like}{line-break}{indentation}    like {type-name}{line-break}{indentation}    like {rest-type}'
+                        miss
+                          save replacement
+                            '{indentation}{head-part}{line-break}{indentation}  like {type-name}{line-break}{indentation}  like {rest-type}'
+              sift validated-replace-edit(units, line-number, 0, raw-line, replacement, found.span.file)
+                case some
+                  link change
+                  save edits, make list
+                  push(edits, change)
+                  push fixes
+                    make fix
+                      bind title, 'Split comma-chained `like {type-name}, like ...` into indented siblings'
+                      bind sure, true
+                      bind edits, edits
+                case none
+                  save fixes, fixes
+      back fixes
+
+  # Fix 11: `make find` -> `make hash`
+  fork test, starts-with(found.message, '`make find` is the older spelling of `make hash`')
+    hold
+      save column, utf16-word-column(raw-line, 'make find', 0)
+      fork test, is-minimum(column, 0)
+        hold
+          sift validated-replace-edit(units, line-number, column, 'make find', 'make hash', found.span.file)
+            case some
+              link change
+              save edits, make list
+              push(edits, change)
+              push fixes
+                make fix
+                  bind title, 'Replace `make find` with `make hash`'
+                  bind sure, true
+                  bind edits, edits
+            case none
+              save fixes, fixes
+      back fixes
+
+  # Fix 12: `save k, v` inside `make <record>` -> `bind k, v`
+  fork test
+    and starts-with(found.message, 'a `save` line under `make ')
+      contains(found.message, ' is not a field, so it would be dropped')
+    hold
+      save start-column, found.span.start.column
+      sift validated-replace-edit(units, line-number, start-column, 'save', 'bind', found.span.file)
+        case some
+          link change
+          save edits, make list
+          push(edits, change)
+          push fixes
+            make fix
+              bind title, 'Replace `save` with `bind`'
+              bind sure, true
+              bind edits, edits
+        case none
+          save column, utf16-word-column(raw-line, 'save', 0)
+          fork test, is-minimum(column, 0)
+            hold
+              sift validated-replace-edit(units, line-number, column, 'save', 'bind', found.span.file)
+                case some
+                  link fallback-change
+                  save edits, make list
+                  push(edits, fallback-change)
+                  push fixes
+                    make fix
+                      bind title, 'Replace `save` with `bind`'
+                      bind sure, true
+                      bind edits, edits
+                case none
+                  save fixes, fixes
+      back fixes
+  back fixes
+
+# Fixes 9 & 27 (`type-mismatch`)
+task type-mismatch-fixes
+  take found, like diagnostic
+  take value, like text
+  take lines, like list, like text
+
+  like list, like fix
+
+  mark private
+  mark roam
+
+  save fixes, make list
+  save units, units-of(value)
+
+  # Fix 9: `add(a, b)` on text -> template `'<joined>'`
+  fork test
+    and is-equal(found.message, '`add` adds two numbers, and this one is given text')
+      starts-with(found.hint, 'join texts with a template: \'')
+    hold
+      save template-text, text-after-marker(found.hint, 'join texts with a template: ')
+      fork test, and(starts-with(template-text, '\''), ends-with(template-text, '\''))
+        hold
+          sift units-at(units, found.span)
+            case some
+              link original-text
+              fork test, is-above(original-text.length, 0)
+                hold
+                  save edits, make list
+                  push edits
+                    make edit
+                      bind span, found.span
+                      bind text, template-text
+                      bind was, original-text
+                  push fixes
+                    make fix
+                      bind title, 'Join texts with template `{template-text}`'
+                      bind sure, true
+                      bind edits, edits
+            case none
+              save fixes, fixes
+      back fixes
+
+  # Fix 27: recursive generic missing type argument -> `like <name> <joined>`
+  fork test
+    and starts-with(found.message, 'the form `')
+      contains(found.message, '` names itself without its ')
+    hold
+      save form-name, text-between(found.message, 'the form `', '` names itself without its ')
+      save replacement, text-between(found.message, ': write `', '`')
+      fork test, and(is-above(form-name.length, 0), is-above(replacement.length, 0))
+        hold
+          save target, 'like {form-name}'
+          save start-line, found.span.start.line
+          save end-line, found.span.end.line
+          fork test, is-equal(end-line, start-line)
+            hold
+              sift block-end-anchor(lines, start-line)
+                case some
+                  link anchor
+                  save end-line, anchor.line-number
+                case none
+                  save end-line, end-line
+          save edits, make list
+          save scan-line, start-line
+          walk test
+            hook test, and(is-maximum(scan-line, end-line), is-below(scan-line, lines.length))
+            hook hold
+              save line-text, strip-carriage-return(get(lines, scan-line))
+              save match-column, utf16-word-column(line-text, target, 0)
+              fork test, is-minimum(match-column, 0)
+                hold
+                  save character-offset, index-of(line-text, target)
+                  save after-text, ''
+                  fork test, is-minimum(character-offset, 0)
+                    hold
+                      save after-text, js-trim(substring(line-text, add(character-offset, target.length), line-text.length))
+                  save bare-on-line
+                    or is-equal(after-text.length, 0)
+                      or(starts-with(after-text, ','), starts-with(after-text, ')'))
+                  # ensure the next non-blank line is not an indented type argument (`like` or `head`)
+                  save has-child-argument, false
+                  save current-depth, leading-spaces(line-text).length
+                  save next-line, add(scan-line, 1)
+                  walk test
+                    hook test, is-below(next-line, lines.length)
+                    hook hold
+                      save next-raw, strip-carriage-return(get(lines, next-line))
+                      save next-trimmed, js-trim(next-raw)
+                      fork test, is-above(next-trimmed.length, 0)
+                        hold
+                          save next-depth, leading-spaces(next-raw).length
+                          fork test
+                            and is-above(next-depth, current-depth)
+                              or(starts-with(next-trimmed, 'like '), starts-with(next-trimmed, 'head '))
+                            hold
+                              save has-child-argument, true
+                          halt
+                      save next-line, add(next-line, 1)
+                  fork test, and(bare-on-line, not(has-child-argument))
+                    hold
+                      sift validated-replace-edit(units, scan-line, match-column, target, replacement, found.span.file)
+                        case some
+                          link change
+                          push(edits, change)
+                        case none
+                          save edits, edits
+              save scan-line, add(scan-line, 1)
+          fork test, is-above(edits.length, 0)
+            hold
+              push fixes
+                make fix
+                  bind title, 'Write `{replacement}` with recursive type parameter(s)'
+                  bind sure, true
+                  bind edits, edits
+      back fixes
+  back fixes
+
+# Fixes 10 & 13 (`unknown-name`)
+task unknown-name-fixes
+  take found, like diagnostic
+  take value, like text
+  take lines, like list, like text
+
+  like list, like fix
+
+  mark private
+  mark roam
+
+  save fixes, make list
+  save units, units-of(value)
+
+  # Fix 10: `bind k, v` inside `make hash` -> `save k, v`
+  fork test, starts-with(found.message, 'a `make hash` entry is a `save <key>, <value>` line, not a `bind`')
+    hold
+      save start-line, found.span.start.line
+      fork test, and(is-minimum(start-line, 0), is-below(start-line, lines.length))
+        hold
+          save header-line, strip-carriage-return(get(lines, start-line))
+          save base-depth, leading-spaces(header-line).length
+          save child-depth, -1
+          save edits, make list
+          save scan-line, add(start-line, 1)
+          walk test
+            hook test, is-below(scan-line, lines.length)
+            hook hold
+              save candidate, strip-carriage-return(get(lines, scan-line))
+              save trimmed, js-trim(candidate)
+              fork test, is-above(trimmed.length, 0)
+                hold
+                  save depth, leading-spaces(candidate).length
+                  fork test, is-maximum(depth, base-depth)
+                    hold
+                      halt
+                  fork test, is-below(child-depth, 0)
+                    hold
+                      save child-depth, depth
+                  fork test, and(is-equal(depth, child-depth), starts-with(trimmed, 'bind '))
+                    hold
+                      sift validated-replace-edit(units, scan-line, depth, 'bind', 'save', found.span.file)
+                        case some
+                          link change
+                          push(edits, change)
+                        case none
+                          save edits, edits
+              save scan-line, add(scan-line, 1)
+          # fallback: inline `make hash, bind k, v` on the header line
+          fork test, is-equal(edits.length, 0)
+            hold
+              save inline-column, utf16-column-of-substring(header-line, 'make hash, bind ', 0)
+              fork test, is-minimum(inline-column, 0)
+                hold
+                  sift validated-replace-edit(units, start-line, add(inline-column, 11), 'bind', 'save', found.span.file)
+                    case some
+                      link inline-change
+                      push(edits, inline-change)
+                    case none
+                      save edits, edits
+          fork test, is-above(edits.length, 0)
+            hold
+              push fixes
+                make fix
+                  bind title, 'Replace `bind` with `save` under `make hash`'
+                  bind sure, true
+                  bind edits, edits
+      back fixes
+
+  # Fix 13: `like decimal` -> `like float`
+  fork test, starts-with(found.message, '`like decimal` is the old name of `like float`')
+    hold
+      save start-line, found.span.start.line
+      save end-line, found.span.end.line
+      fork test, is-equal(end-line, start-line)
+        hold
+          fork test, and(is-minimum(start-line, 0), is-below(start-line, lines.length))
+            hold
+              save first-line-text, strip-carriage-return(get(lines, start-line))
+              fork test, is-below(utf16-word-column(first-line-text, 'like decimal', 0), 0)
+                hold
+                  sift block-end-anchor(lines, start-line)
+                    case some
+                      link anchor
+                      save end-line, anchor.line-number
+                    case none
+                      save end-line, end-line
+      save edits, make list
+      save scan-line, start-line
+      walk test
+        hook test, and(is-maximum(scan-line, end-line), is-below(scan-line, lines.length))
+        hook hold
+          save line-text, strip-carriage-return(get(lines, scan-line))
+          save search-from, 0
+          walk test
+            hook test, is-below(search-from, line-text.length)
+            hook hold
+              save column, utf16-word-column(line-text, 'like decimal', search-from)
+              fork test, is-below(column, 0)
+                hold
+                  halt
+              sift validated-replace-edit(units, scan-line, column, 'like decimal', 'like float', found.span.file)
+                case some
+                  link change
+                  push(edits, change)
+                case none
+                  save edits, edits
+              save tail, substring(line-text, search-from, line-text.length)
+              save relative, index-of(tail, 'like decimal')
+              fork test, is-below(relative, 0)
+                hold
+                  halt
+              save search-from, add(add(search-from, relative), 12)
+          save scan-line, add(scan-line, 1)
+      fork test, is-above(edits.length, 0)
+        hold
+          push fixes
+            make fix
+              bind title, 'Replace `like decimal` with `like float`'
+              bind sure, true
+              bind edits, edits
+      back fixes
+  back fixes
+
+# Fix 15: `sole-unearned` -> insert `  mark sole` under enclosing `form`
+task sole-unearned-fixes
+  take found, like diagnostic
+  take lines, like list, like text
+
+  like list, like fix
+
+  mark private
+  mark roam
+
+  save fixes, make list
+  fork test, not(starts-with(found.hint, 'add `mark sole` to '))
+    hold
+      back fixes
+  save form-name, text-between(found.hint, 'add `mark sole` to ', ':')
+  fork test, is-equal(form-name.length, 0)
+    hold
+      back fixes
+  save from-line, found.span.start.line
+  fork test, or(is-below(from-line, 0), is-minimum(from-line, lines.length))
+    hold
+      back fixes
+  save start-depth, leading-spaces(get(lines, from-line)).length
+  save form-line, -1
+  save current-line, from-line
+
+  walk test
+    hook test, is-minimum(current-line, 0)
+    hook hold
+      save candidate, strip-carriage-return(get(lines, current-line))
+      save trimmed, js-trim(candidate)
+      save depth, leading-spaces(candidate).length
+      fork test
+        and
+          or(is-equal(trimmed, 'form {form-name}'), starts-with(trimmed, 'form {form-name} '))
+          or(is-equal(current-line, from-line), is-below(depth, start-depth))
+        hold
+          save form-line, current-line
+          halt
+      save current-line, subtract(current-line, 1)
+  fork test, is-below(form-line, 0)
+    hold
+      back fixes
+  save header-line, strip-carriage-return(get(lines, form-line))
+  save header-indentation, leading-spaces(header-line)
+  save header-depth, header-indentation.length
+  save already-sole, false
+  save check-line, add(form-line, 1)
+
+  walk test
+    hook test, is-below(check-line, lines.length)
+    hook hold
+      save candidate, strip-carriage-return(get(lines, check-line))
+      save trimmed, js-trim(candidate)
+      fork test, is-above(trimmed.length, 0)
+        hold
+          save depth, leading-spaces(candidate).length
+          fork test, is-maximum(depth, header-depth)
+            hold
+              halt
+          fork test, is-equal(trimmed, 'mark sole')
+            hold
+              save already-sole, true
+      save check-line, add(check-line, 1)
+  fork test, already-sole
+    hold
+      back fixes
+  save line-break, line-break-text()
+  save insert-column, units-of(header-line).length
+  save insertion-span, empty-span-at(form-line, insert-column, found.span.file)
+  save edits, make list
+  push edits
+    make edit
+      bind span, insertion-span
+      bind text, '{line-break}{header-indentation}  mark sole'
+      bind was, ''
+  push fixes
+    make fix
+      bind title, 'Add `mark sole` to `{form-name}`'
+      bind sure, true
+      bind edits, edits
+  back fixes
+
+# Fixes 19 & 20: `raise-bound` (insert missing `halt <exception>`, or remove dead `halt <exception>`)
+task raise-bound-fixes
+  take found, like diagnostic
+  take value, like text
+  take lines, like list, like text
+
+  like list, like fix
+
+  mark private
+  mark roam
+
+  save fixes, make list
+  save units, units-of(value)
+  save task-line, found.span.start.line
+  fork test, or(is-below(task-line, 0), is-minimum(task-line, lines.length))
+    hold
+      back fixes
+  save header-line, strip-carriage-return(get(lines, task-line))
+  save header-indentation, leading-spaces(header-line)
+  save header-depth, header-indentation.length
+  save line-break, line-break-text()
+
+  # Fix 19: missing `halt <exception>` in task signature
+  fork test, contains(found.message, ', which its signature does not declare')
+    hold
+      save listed-raw, text-between(found.message, '" can raise ', ', which its signature does not declare')
+      save exception-names, make list
+      walk split(listed-raw, ',')
+        take piece
+        save cleaned, js-trim(piece)
+        save through-offset, index-of(cleaned, ' (')
+        fork test, is-minimum(through-offset, 0)
+          hold
+            save cleaned, js-trim(substring(cleaned, 0, through-offset))
+        fork test, is-above(cleaned.length, 0)
+          hold
+            push(exception-names, cleaned)
+      fork test, is-above(exception-names.length, 0)
+        hold
+          save halt-lines, make list
+          walk exception-names
+            take exception-name
+            push(halt-lines, '{header-indentation}  halt {exception-name}')
+          save insert-column, units-of(header-line).length
+          save insertion-span, empty-span-at(task-line, insert-column, found.span.file)
+          save edits, make list
+          push edits
+            make edit
+              bind span, insertion-span
+              bind text, '{line-break}{join(halt-lines, line-break)}'
+              bind was, ''
+          save joined-names, join(exception-names, ', ')
+          push fixes
+            make fix
+              bind title, 'Declare `halt {joined-names}` on task signature'
+              bind sure, true
+              bind edits, edits
+      back fixes
+
+  # Fix 20: dead `halt <exception>` on task signature
+  fork test, contains(found.message, ', but nothing it calls raises "')
+    hold
+      save bound-name, text-between(found.message, ' declares "halt ', '" on its signature,')
+      fork test, is-above(bound-name.length, 0)
+        hold
+          save target-line, 'halt {bound-name}'
+          save scan-line, add(task-line, 1)
+          walk test
+            hook test, is-below(scan-line, lines.length)
+            hook hold
+              save candidate, strip-carriage-return(get(lines, scan-line))
+              save trimmed, js-trim(candidate)
+              fork test, is-above(trimmed.length, 0)
+                hold
+                  save depth, leading-spaces(candidate).length
+                  fork test, is-maximum(depth, header-depth)
+                    hold
+                      halt
+                  fork test, and(is-equal(depth, add(header-depth, 2)), is-equal(trimmed, target-line))
+                    hold
+                      sift delete-line-range-edit(lines, units, scan-line, scan-line, found.span.file)
+                        case some
+                          link removal
+                          save edits, make list
+                          push(edits, removal)
+                          push fixes
+                            make fix
+                              bind title, 'Remove unused `halt {bound-name}` from signature'
+                              bind sure, true
+                              bind edits, edits
+                        case none
+                          save fixes, fixes
+                      back fixes
+              save scan-line, add(scan-line, 1)
+      back fixes
+  back fixes
+
+# Fix 21: `stale-tell` -> delete unused `tell` block
+task stale-tell-fixes
+  take found, like diagnostic
+  take value, like text
+  take lines, like list, like text
+
+  like list, like fix
+
+  mark private
+
+  save fixes, make list
+  fork test, contains(found.message, 'Did you mean')
+    hold
+      back fixes
+  save start-line, found.span.start.line
+  sift block-end-anchor(lines, start-line)
+    case some
+      link anchor
+      sift delete-line-range-edit(lines, units-of(value), start-line, anchor.line-number, found.span.file)
+        case some
+          link removal
+          save edits, make list
+          push(edits, removal)
+          push fixes
+            make fix
+              bind title, 'Remove stale `tell` block'
+              bind sure, true
+              bind edits, edits
+        case none
+          save fixes, fixes
+    case none
+      save fixes, fixes
+  back fixes
+
+# Fix 22: `dead-restart` -> replace `transient` with `temporary`
+task dead-restart-fixes
+  take found, like diagnostic
+  take value, like text
+  take lines, like list, like text
+
+  like list, like fix
+
+  mark private
+  mark roam
+
+  save fixes, make list
+  save units, units-of(value)
+  save start-line, found.span.start.line
+  save end-line, found.span.end.line
+
+  sift block-end-anchor(lines, start-line)
+    case some
+      link anchor
+      fork test, is-above(anchor.line-number, end-line)
+        hold
+          save end-line, anchor.line-number
+    case none
+      save end-line, end-line
+  save scan-line, start-line
+
+  walk test
+    hook test, and(is-maximum(scan-line, end-line), is-below(scan-line, lines.length))
+    hook hold
+      save line-text, strip-carriage-return(get(lines, scan-line))
+      save column, utf16-word-column(line-text, 'transient', 0)
+      fork test, is-minimum(column, 0)
+        hold
+          sift validated-replace-edit(units, scan-line, column, 'transient', 'temporary', found.span.file)
+            case some
+              link change
+              save edits, make list
+              push(edits, change)
+              push fixes
+                make fix
+                  bind title, 'Replace `transient` with `temporary`'
+                  bind sure, true
+                  bind edits, edits
+              back fixes
+            case none
+              save fixes, fixes
+      save scan-line, add(scan-line, 1)
+  back fixes
+
+# Fix 23: `thin-catch-all` -> replace `miss` / `hook miss` with `case <only>`
+task thin-catch-all-fixes
+  take found, like diagnostic
+  take value, like text
+  take lines, like list, like text
+
+  like list, like fix
+
+  mark private
+  mark roam
+
+  save fixes, make list
+  save only-case, text-between(found.hint, 'write it as `case ', '`')
+  fork test, is-equal(only-case.length, 0)
+    hold
+      save only-case, text-between(found.message, '", `', '`')
+  fork test, is-equal(only-case.length, 0)
+    hold
+      back fixes
+  save start-line, found.span.start.line
+  fork test, or(is-below(start-line, 0), is-minimum(start-line, lines.length))
+    hold
+      back fixes
+  save end-line, found.span.end.line
+  sift block-end-anchor(lines, start-line)
+    case some
+      link anchor
+      fork test, is-above(anchor.line-number, end-line)
+        hold
+          save end-line, anchor.line-number
+    case none
+      save end-line, end-line
+  save header-raw, strip-carriage-return(get(lines, start-line))
+  save header-trimmed, js-trim(header-raw)
+  save header-depth, leading-spaces(header-raw).length
+  save require-arm-depth, starts-with(header-trimmed, 'sift ')
+  save expected-depth, add(header-depth, 2)
+  save units, units-of(value)
+  save scan-line, start-line
+
+  walk test
+    hook test, and(is-maximum(scan-line, end-line), is-below(scan-line, lines.length))
+    hook hold
+      save raw-line, strip-carriage-return(get(lines, scan-line))
+      save indentation, leading-spaces(raw-line)
+      save trimmed, js-trim(raw-line)
+      save depth-ok, or(not(require-arm-depth), is-equal(indentation.length, expected-depth))
+      fork test, depth-ok
+        hold
+          save start-column, units-of(indentation).length
+          fork test
+            or is-equal(trimmed, 'hook miss')
+              or(starts-with(trimmed, 'hook miss '), starts-with(trimmed, 'hook miss,'))
+            hold
+              sift validated-replace-edit(units, scan-line, start-column, 'hook miss', 'case {only-case}', found.span.file)
+                case some
+                  link change
+                  save edits, make list
+                  push(edits, change)
+                  push fixes
+                    make fix
+                      bind title, 'Replace catch-all with `case {only-case}`'
+                      bind sure, true
+                      bind edits, edits
+                  back fixes
+                case none
+                  save fixes, fixes
+          fork test
+            or is-equal(trimmed, 'miss')
+              or(starts-with(trimmed, 'miss '), starts-with(trimmed, 'miss,'))
+            hold
+              sift validated-replace-edit(units, scan-line, start-column, 'miss', 'case {only-case}', found.span.file)
+                case some
+                  link change
+                  save edits, make list
+                  push(edits, change)
+                  push fixes
+                    make fix
+                      bind title, 'Replace catch-all with `case {only-case}`'
+                      bind sure, true
+                      bind edits, edits
+                  back fixes
+                case none
+                  save fixes, fixes
+      save scan-line, add(scan-line, 1)
+  back fixes
+
+# Fix 24: `stray-save` -> rename misspelled local to `<meant>`
+task stray-save-fixes
+  take found, like diagnostic
+  take value, like text
+  take lines, like list, like text
+
+  like list, like fix
+
+  mark private
+
+  save fixes, make list
+  save bound-name, text-between(found.message, '"', '" is saved and never read')
+  save meant-name, text-between(found.message, 'is one letter from "', '", which is:')
+  fork test, or(is-equal(bound-name.length, 0), is-equal(meant-name.length, 0))
+    hold
+      back fixes
+  save line-number, found.span.start.line
+  fork test, or(is-below(line-number, 0), is-minimum(line-number, lines.length))
+    hold
+      back fixes
+  save raw-line, strip-carriage-return(get(lines, line-number))
+  save save-column, utf16-word-column(raw-line, 'save {bound-name}', 0)
+  fork test, is-below(save-column, 0)
+    hold
+      back fixes
+  save name-column, add(save-column, 5)
+  sift validated-replace-edit(units-of(value), line-number, name-column, bound-name, meant-name, found.span.file)
+    case some
+      link change
+      save edits, make list
+      push(edits, change)
+      push fixes
+        make fix
+          bind title, 'Rename `{bound-name}` to `{meant-name}`'
+          bind sure, true
+          bind edits, edits
+    case none
+      save fixes, fixes
+  back fixes
+
+# Whether a single-line `save` right-hand side is provably pure (literal or simple read)
+task is-pure-unused-rhs
+  take expression-text, like text
+
+  like boolean
+
+  mark private
+
+  save trimmed, js-trim(expression-text)
+  fork test, is-equal(trimmed.length, 0)
+    hold
+      back false
+  fork test
+    or is-equal(trimmed, 'true')
+      or is-equal(trimmed, 'false')
+        or is-equal(trimmed, 'make none')
+          or(is-equal(trimmed, 'make list'), is-equal(trimmed, 'make hash'))
+    hold
+      back true
+  # plain string literal with no interpolation
+  fork test
+    and is-minimum(trimmed.length, 2)
+      and starts-with(trimmed, '\'')
+        and ends-with(trimmed, '\'')
+          and not(contains(trimmed, '\{'))
+            is-equal(index-of(substring(trimmed, 1, subtract(trimmed.length, 1)), '\''), -1)
+    hold
+      back true
+  # numeric literal (integer or float, optional leading `-`)
+  save numeric-index, 0
+  fork test, starts-with(trimmed, '-')
+    hold
+      save numeric-index, 1
+  fork test, is-below(numeric-index, trimmed.length)
+    hold
+      save all-numeric, true
+      save saw-digit, false
+      save saw-dot, false
+      save position-index, numeric-index
+      walk test
+        hook test, is-below(position-index, trimmed.length)
+        hook hold
+          save code, char-code-at(trimmed, position-index)
+          fork test, and(is-minimum(code, 48), is-maximum(code, 57))
+            hold
+              save saw-digit, true
+            miss
+              fork test, and(is-equal(code, 46), not(saw-dot))
+                hold
+                  save saw-dot, true
+                miss
+                  save all-numeric, false
+          save position-index, add(position-index, 1)
+      fork test, and(all-numeric, saw-digit)
+        hold
+          back true
+  # bare identifier, dotted member read, or `read <identifier>`
+  save candidate, trimmed
+  fork test, starts-with(candidate, 'read ')
+    hold
+      save candidate, js-trim(substring(candidate, 5, candidate.length))
+  fork test, is-equal(candidate.length, 0)
+    hold
+      back false
+  save first-code, char-code-at(candidate, 0)
+  fork test, not(and(is-minimum(first-code, 97), is-maximum(first-code, 122)))
+    hold
+      back false
+  save index, 1
+  walk test
+    hook test, is-below(index, candidate.length)
+    hook hold
+      save code, char-code-at(candidate, index)
+      fork test, not(or(is-identifier-code(code), is-equal(code, 46)))
+        hold
+          back false
+      save index, add(index, 1)
+  back true
+
+# Fix 25: `unused-binding` -> delete pure whole-line dead `save` with literal/read RHS
+task unused-binding-fixes
+  take found, like diagnostic
+  take value, like text
+  take lines, like list, like text
+
+  like list, like fix
+
+  mark private
+  mark roam
+
+  save fixes, make list
+  fork test, starts-with(found.message, 'private "')
+    hold
+      back fixes
+  fork test, not(ends-with(found.message, '" is never used'))
+    hold
+      back fixes
+  save bound-name, text-between(found.message, '"', '" is never used')
+  fork test, is-equal(bound-name.length, 0)
+    hold
+      back fixes
+  save line-number, found.span.start.line
+  fork test, or(is-below(line-number, 0), is-minimum(line-number, lines.length))
+    hold
+      back fixes
+  save raw-line, strip-carriage-return(get(lines, line-number))
+  save base-depth, leading-spaces(raw-line).length
+  save trimmed, js-trim(raw-line)
+  save prefix, 'save {bound-name},'
+  fork test, not(starts-with(trimmed, prefix))
+    hold
+      back fixes
+  # refuse if the `save` has an indented multi-line body
+  save check-line, add(line-number, 1)
+  walk test
+    hook test, is-below(check-line, lines.length)
+    hook hold
+      save next-raw, strip-carriage-return(get(lines, check-line))
+      save next-trimmed, js-trim(next-raw)
+      fork test, is-above(next-trimmed.length, 0)
+        hold
+          fork test, is-above(leading-spaces(next-raw).length, base-depth)
+            hold
+              back fixes
+          halt
+      save check-line, add(check-line, 1)
+  save rhs-text, js-trim(substring(trimmed, prefix.length, trimmed.length))
+  fork test, not(is-pure-unused-rhs(rhs-text))
+    hold
+      back fixes
+  sift delete-line-range-edit(lines, units-of(value), line-number, line-number, found.span.file)
+    case some
+      link removal
+      save edits, make list
+      push(edits, removal)
+      push fixes
+        make fix
+          bind title, 'Remove unused binding `{bound-name}`'
+          bind sure, true
+          bind edits, edits
+    case none
+      save fixes, fixes
+  back fixes
+
+# Fix 26: `keyword-import` -> append `, name <word>-<module-tail>` on `find` line
+task keyword-import-fixes
+  take found, like diagnostic
+  take lines, like list, like text
+
+  like list, like fix
+
+  mark private
+  mark roam
+
+  save fixes, make list
+  save word, text-between(found.message, '`find ', '` is never reached by that name')
+  fork test, is-equal(word.length, 0)
+    hold
+      back fixes
+  save find-line, found.span.start.line
+  fork test, or(is-below(find-line, 0), is-minimum(find-line, lines.length))
+    hold
+      back fixes
+  save find-raw, strip-carriage-return(get(lines, find-line))
+  save find-trimmed, js-trim(find-raw)
+  save find-depth, leading-spaces(find-raw).length
+  fork test, or(not(starts-with(find-trimmed, 'find {word}')), contains(find-trimmed, ', name '))
+    hold
+      back fixes
+  # find enclosing `load <module-path>` line above `find-line`
+  save module-path, ''
+  save scan-line, subtract(find-line, 1)
+  walk test
+    hook test, is-minimum(scan-line, 0)
+    hook hold
+      save candidate, strip-carriage-return(get(lines, scan-line))
+      save trimmed, js-trim(candidate)
+      fork test, is-above(trimmed.length, 0)
+        hold
+          save depth, leading-spaces(candidate).length
+          fork test, is-below(depth, find-depth)
+            hold
+              fork test, starts-with(trimmed, 'load ')
+                hold
+                  save rest, js-trim(substring(trimmed, 5, trimmed.length))
+                  save space-at, index-of(rest, ' ')
+                  fork test, is-minimum(space-at, 0)
+                    hold
+                      save rest, substring(rest, 0, space-at)
+                  fork test, ends-with(rest, ',')
+                    hold
+                      save rest, substring(rest, 0, subtract(rest.length, 1))
+                  save module-path, rest
+              halt
+      save scan-line, subtract(scan-line, 1)
+  save module-tail, 'value'
+  fork test, is-above(module-path.length, 0)
+    hold
+      save slash-index, last-index-of(module-path, '/')
+      fork test, is-minimum(slash-index, 0)
+        hold
+          save tail-part, substring(module-path, add(slash-index, 1), module-path.length)
+          fork test, is-above(tail-part.length, 0)
+            hold
+              save module-tail, tail-part
+        miss
+          save module-tail, module-path
+  save alias-name, '{word}-{module-tail}'
+  save insert-column, units-of(find-raw).length
+  save insertion-span, empty-span-at(find-line, insert-column, found.span.file)
+  save edits, make list
+  push edits
+    make edit
+      bind span, insertion-span
+      bind text, ', name {alias-name}'
+      bind was, ''
+  push fixes
+    make fix
+      bind title, 'Alias keyword import as `name {alias-name}`'
+      bind sure, true
+      bind edits, edits
   back fixes
 
 task unknown-arm-field-fixes
@@ -1557,6 +3181,42 @@ task diagnostic-fixes
   fork test, is-equal(found.name, 'unknown-arm-field')
     hold
       back unknown-arm-field-fixes(found, value)
+  fork test, is-equal(found.name, 'syntax-error')
+    hold
+      back slash-member-fixes(found, value, lines)
+  fork test, is-equal(found.name, 'unexpected-node')
+    hold
+      back unexpected-node-fixes(found, value, lines)
+  fork test, is-equal(found.name, 'type-mismatch')
+    hold
+      back type-mismatch-fixes(found, value, lines)
+  fork test, is-equal(found.name, 'unknown-name')
+    hold
+      back unknown-name-fixes(found, value, lines)
+  fork test, is-equal(found.name, 'sole-unearned')
+    hold
+      back sole-unearned-fixes(found, lines)
+  fork test, is-equal(found.name, 'raise-bound')
+    hold
+      back raise-bound-fixes(found, value, lines)
+  fork test, is-equal(found.name, 'stale-tell')
+    hold
+      back stale-tell-fixes(found, value, lines)
+  fork test, is-equal(found.name, 'dead-restart')
+    hold
+      back dead-restart-fixes(found, value, lines)
+  fork test, is-equal(found.name, 'thin-catch-all')
+    hold
+      back thin-catch-all-fixes(found, value, lines)
+  fork test, is-equal(found.name, 'stray-save')
+    hold
+      back stray-save-fixes(found, value, lines)
+  fork test, is-equal(found.name, 'unused-binding')
+    hold
+      back unused-binding-fixes(found, value, lines)
+  fork test, is-equal(found.name, 'keyword-import')
+    hold
+      back keyword-import-fixes(found, lines)
   fork test, is-equal(found.name, 'non-exhaustive')
     hold
       back non-exhaustive-fixes(found, lines)

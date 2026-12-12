@@ -12,6 +12,8 @@ load @term/base/maybe
 
 load @term/base/text
   find contains
+  find starts-with
+  find ends-with
 
 load @term/base/text/unicode
   find to-runes
@@ -24,12 +26,16 @@ load ../parser/diagnostic
   find fix
   find diagnostic
 
+load ../compile/main-entry
+  find js-trim
+
 load ../compile/program-entry
   find compile-text
   find compile-request
+  find compile-resolver
   find no-deck
   find no-role
-  find no-lean
+  find default-lean
   find no-mark
   find compile-result
 
@@ -98,7 +104,7 @@ task repair-safety-allows-automatic
   back is-below(repair-safety-rank(safety), 5)
 
 # Whether any edit in a candidate fix introduces a proof-waiving or
-# soundness-weakening marker (`mark open`, `mark axiom`, `mark roam`).
+# soundness-weakening marker (`mark open`, `mark axiom`, `mark roam`, `axiom`, `base true`).
 task candidate-introduces-proof-waiver
   take candidate-fix, like fix
 
@@ -109,9 +115,17 @@ task candidate-introduces-proof-waiver
   walk candidate-fix.edits
     take change
     save replacement, change.text
+    save trimmed, js-trim(replacement)
     fork test
       or contains(replacement, 'mark open')
-        or(contains(replacement, 'mark axiom'), contains(replacement, 'mark roam'))
+        or
+          or(contains(replacement, 'mark axiom'), contains(replacement, 'mark roam'))
+          or contains(replacement, 'base true')
+            or
+              or(is-equal(trimmed, 'axiom'), starts-with(trimmed, 'axiom '))
+              or
+                or(contains(replacement, '\naxiom '), contains(replacement, '\naxiom\n'))
+                or(contains(replacement, '  axiom '), ends-with(trimmed, '\naxiom'))
       hold
         back true
   back false
@@ -139,7 +153,9 @@ task classify-repair-safety
           or is-equal(diagnostic-name, 'bare-value-word')
             or is-equal(diagnostic-name, 'dock-member-spelling')
               or is-equal(diagnostic-name, 'syntax-error')
-                is-equal(diagnostic-name, 'invalid-nesting')
+                or is-equal(diagnostic-name, 'invalid-nesting')
+                  or is-equal(diagnostic-name, 'unexpected-node')
+                    is-equal(diagnostic-name, 'redundant-mark-lean')
     hold
       back make syntax-spelling
   fork test
@@ -147,7 +163,11 @@ task classify-repair-safety
       or is-equal(diagnostic-name, 'unknown-type')
         or is-equal(diagnostic-name, 'maybe-to-dynamic')
           or is-equal(diagnostic-name, 'missing-back')
-            is-equal(diagnostic-name, 'missing-wait')
+            or is-equal(diagnostic-name, 'missing-wait')
+              or is-equal(diagnostic-name, 'raise-bound')
+                or is-equal(diagnostic-name, 'sole-unearned')
+                  or is-equal(diagnostic-name, 'effect-error')
+                    is-equal(diagnostic-name, 'async-argument')
     hold
       back make type-annotation
   fork test
@@ -163,9 +183,10 @@ task classify-repair-safety
         or is-equal(diagnostic-name, 'stray-save')
           or is-equal(diagnostic-name, 'private-name')
             or is-equal(diagnostic-name, 'typed-hole')
-              or is-equal(diagnostic-name, 'effect-error')
-                or is-equal(diagnostic-name, 'async-outside-task')
-                  is-equal(diagnostic-name, 'async-argument')
+              or is-equal(diagnostic-name, 'async-outside-task')
+                or is-equal(diagnostic-name, 'stale-tell')
+                  or is-equal(diagnostic-name, 'dead-restart')
+                    is-equal(diagnostic-name, 'thin-catch-all')
     hold
       back make semantic-local
   fork test
@@ -535,12 +556,16 @@ task fix-with-sure
       bind sure, sure-flag
       bind edits, candidate-fix.edits
 
-# Check a single source text in memory using the real compiler (fast editor
-# path with `optimize: false` so re-check trials avoid unnecessary IR lowering
-# and preserve checked declaration structure).
-task check-source-in-memory
+# Check a source text in memory with an explicit resolver and concise-mode lookup,
+# preserving project imports without touching disk.
+task check-source-with-request
   take file, like text
   take source-text, like text
+  take resolver, like maybe, like compile-resolver
+  take lean-of
+    like task
+      take path, like text
+      like boolean
 
   like compile-result
 
@@ -548,25 +573,47 @@ task check-source-in-memory
     make compile-request
       bind file, file
       bind source, make some, source-text
+      bind resolver, resolver
       bind deck-of, no-deck
       bind role-of, no-role
-      bind lean-of, no-lean
+      bind lean-of, lean-of
       bind mark-of, no-mark
       bind optimize, false
   back compile-text(request)
 
+# Check a single source text in memory using the real compiler with concise default
+# syntax (`default-lean`) and `optimize: false` for fast re-check trials.
+task check-source-in-memory
+  take file, like text
+  take source-text, like text
+
+  like compile-result
+
+  back
+    check-source-with-request
+      bind file, file
+      bind source-text, source-text
+      bind resolver, make none
+      bind lean-of, default-lean
+
 # Verify a candidate fix against pre-computed baseline diagnostics for a known
-# target diagnostic name. Promotes `sure = true` ONLY when:
+# target diagnostic name using an explicit project resolver and concise-mode lookup.
+# Promotes `sure = true` ONLY when:
 #   (a) the targeted diagnostic is eliminated,
 #   (b) zero new diagnostics are introduced, and
 #   (c) its repair-safety tier is strictly safer than behavioral-rewrite and
 #       proof-waiver.
-task verify-repair-with-baseline
+task verify-repair-with-context
   take file, like text
   take source-text, like text
   take baseline, like list, like diagnostic
   take target-name, like text
   take candidate-fix, like fix
+  take resolver, like maybe, like compile-resolver
+  take lean-of
+    like task
+      take path, like text
+      like boolean
 
   like repair-verification
 
@@ -598,7 +645,12 @@ task verify-repair-with-baseline
           bind reason, 'candidate edit did not match source text or overlapped'
     case some
       link edited-text
-      save recheck, check-source-in-memory(file, edited-text)
+      save recheck
+        check-source-with-request
+          bind file, file
+          bind source-text, edited-text
+          bind resolver, resolver
+          bind lean-of, lean-of
       save after-diagnostics, collect-result-diagnostics(recheck)
       save introduced, count-introduced-diagnostics(baseline, after-diagnostics)
       save eliminated, false
@@ -643,6 +695,59 @@ task verify-repair-with-baseline
           bind eliminated-target, true
           bind introduced-count, 0
           bind reason, 'verified by in-memory re-check'
+
+# Verify a candidate fix against pre-computed baseline diagnostics for a known
+# target diagnostic name in standalone concise mode.
+task verify-repair-with-baseline
+  take file, like text
+  take source-text, like text
+  take baseline, like list, like diagnostic
+  take target-name, like text
+  take candidate-fix, like fix
+
+  like repair-verification
+
+  back
+    verify-repair-with-context
+      bind file, file
+      bind source-text, source-text
+      bind baseline, baseline
+      bind target-name, target-name
+      bind candidate-fix, candidate-fix
+      bind resolver, make none
+      bind lean-of, default-lean
+
+# Verify a candidate fix inside a real workspace with full project imports and
+# project `lean-of` configuration.
+task verify-repair-in-project
+  take file, like text
+  take source-text, like text
+  take candidate-fix, like fix
+  take target-diagnostic, like diagnostic
+  take resolver, like maybe, like compile-resolver
+  take lean-of
+    like task
+      take path, like text
+      like boolean
+
+  like repair-verification
+
+  save baseline-result
+    check-source-with-request
+      bind file, file
+      bind source-text, source-text
+      bind resolver, resolver
+      bind lean-of, lean-of
+  save baseline, collect-result-diagnostics(baseline-result)
+  back
+    verify-repair-with-context
+      bind file, file
+      bind source-text, source-text
+      bind baseline, baseline
+      bind target-name, target-diagnostic.name
+      bind candidate-fix, candidate-fix
+      bind resolver, resolver
+      bind lean-of, lean-of
 
 # Verify a candidate fix targeting a specific diagnostic in `source-text`.
 task verify-repair-for-diagnostic

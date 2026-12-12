@@ -140,7 +140,23 @@ load @term/base/process/child
   find wait, name wait-child
 
 load @term/base/process/run
+  find run, name run-captured
   find run-attached, name run-on-terminal
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
+load @term/base/capability/cassette
+  find cassette-entry
+  find cassette-genesis-hash
+  find make-cassette-entry
+  find encode-cassette-jsonl
+  find decode-cassette-jsonl
+
+load @term/compiler/check/sandbox
+  find sandbox-unit
+  find make-sandbox-policy
+  find check-sandbox-graph
 
 load @term/base/process/tool
   find find-tool
@@ -255,6 +271,9 @@ load ../build/build-graph
   find entry-ask
   find document-of
 
+load ../build/build-input
+  find strip-shebang
+
 load ../build/tree-watching
   find watch-tree-files
 
@@ -362,7 +381,10 @@ load ../sandbox/os-sandbox
   find default-os-sandbox-policy
   find os-sandbox-policy-with-roots
   find os-sandbox-policy-with-network
+  find os-sandbox-policy-with-environment
+  find os-sandbox-policy-with-capabilities
   find prepare-os-sandbox-launch
+  find run-os-sandboxed
   find run-os-sandboxed-attached
   find run-sandboxed-wasm
 
@@ -433,6 +455,10 @@ form boot-ask
     fall make list
   link allow-net, like boolean, fall false
   link source-map, like boolean, fall false
+  link allow, like list, like text
+    fall make list
+  link dry-run, like boolean, fall false
+  link record, like text, fall ''
 
 # live dev SSE HMR hub: holds connected browsers on `/__hmr`, serves the HMR
 # client at `/__hmr/client.mjs`, answers `/base/__id` for backward compatibility,
@@ -2279,7 +2305,8 @@ task is-boot-sandboxed
       back true
   back
     or is-above(input.allow-read.length, 0)
-      or(is-above(input.allow-write.length, 0), input.allow-net)
+      or is-above(input.allow-write.length, 0)
+        or(input.allow-net, is-above(input.allow.length, 0))
 
 # build the `os-sandbox-policy` for a sandboxed `term run` invocation, granting only
 # explicit user
@@ -2333,6 +2360,21 @@ task boot-sandbox-policy
   save pol, default-os-sandbox-policy(mode)
   save pol, os-sandbox-policy-with-roots(pol, reads, writes)
   save pol, os-sandbox-policy-with-network(pol, input.allow-net)
+  fork test, is-above(input.allow.length, 0)
+    hold
+      save pol, os-sandbox-policy-with-capabilities(pol, input.allow, input.root)
+  fork test, is-unequal(input.record, '')
+    hold
+      save record-directory, resolve-path(input.root, input.record)
+      save record-writes, make list
+      walk pol.write-roots
+        take existing-write
+        record-writes.push(existing-write)
+      record-writes.push(record-directory)
+      save pol, os-sandbox-policy-with-roots(pol, pol.read-roots, record-writes)
+      save record-env, make list
+      record-env.push('TERM_RECORD_DIR={record-directory}')
+      save pol, os-sandbox-policy-with-environment(pol, record-env)
 
   back
     make os-sandbox-policy
@@ -2704,6 +2746,10 @@ task call-boot
           bind allow-read, input.allow-read
           bind allow-write, input.allow-write
           bind allow-net, input.allow-net
+          bind source-map, input.source-map
+          bind allow, input.allow
+          bind dry-run, input.dry-run
+          bind record, input.record
       fork
         mark unsafe
         boot-entry(asked, owned, extra-slot)
@@ -2789,6 +2835,10 @@ task boot-entry
               bind allow-read, input.allow-read
               bind allow-write, input.allow-write
               bind allow-net, input.allow-net
+              bind source-map, input.source-map
+              bind allow, input.allow
+              bind dry-run, input.dry-run
+              bind record, input.record
   fork test, there
     hold
       # Direct WebAssembly execution via `--sandbox=wasm` on a `.wasm` entry
@@ -2896,7 +2946,9 @@ task boot-found
   # build graph, bundler, and port probe
   fork test
     and not(is-boot-sandboxed(input))
-      and(is-equal(input.out, ''), and(is-equal(input.remote, ''), and(is-equal(env, 'node'), not(boot-merged-forced()))))
+      and not(input.dry-run)
+        and is-equal(input.record, '')
+          and(is-equal(input.out, ''), and(is-equal(input.remote, ''), and(is-equal(env, 'node'), not(boot-merged-forced()))))
     hold
       sift
         read-boot-latest boot-latest-path-for(project-root, script-home)
@@ -3095,6 +3147,10 @@ task boot-built
       finish(run, 'Build failed')
     case some
       link made
+      fork test, input.dry-run
+        hold
+          report-boot-dry-run(run, made.run)
+          back
       fork test, is-unequal(input.out, '')
         hold
           # `--out`: the bundle is the product. Nothing runs
@@ -3134,7 +3190,55 @@ task boot-built
 # passes TERM and HUP on, puts every disposition back when the child ends, and
 # answers 128 plus a signal's number
 # (item term-self-host-001-1541, where four process listeners stood)
-task run-command-line
+task boot-json-text-array
+  take items, like list, like text
+
+  like dynamic
+
+  mark private
+
+  save array, json-array()
+
+  walk items
+    take item, like text
+    save array, json-push(array, json-text(item))
+  back array
+
+task audit-entry-capabilities
+  take entry, like text
+
+  like list, like text
+
+  mark private
+
+  save discovered, like list, like text
+    make list
+  fork
+    mark unsafe
+    save unit
+      make sandbox-unit
+        bind file, entry
+        bind deck, 'root'
+        bind source, strip-shebang(read-whole(entry))
+        bind module-id, entry
+    save units, like list, like sandbox-unit
+      make list
+    units.push(unit)
+    save checked, check-sandbox-graph(units, make-sandbox-policy('pure'))
+    walk checked.audit
+      take package-entry
+      walk package-entry.capabilities
+        take capability
+        fork test, not(discovered.contains(capability))
+          hold
+            discovered.push(capability)
+  halt take
+    take problem
+    save discovered, discovered
+  back discovered
+
+# Print resolved grant and confinement plan for `term run --dry-run` and exit 0.
+task report-boot-dry-run
   take run, like boot-run
   take run-path, like text
 
@@ -3143,29 +3247,202 @@ task run-command-line
   mark async
   mark private
 
-  finish-silent(run, '{run.bin-name} built')
+  save input, run.input
+  save node-bin, resolve-node-executable()
+  save policy, boot-sandbox-policy(input, run-path, run.cwd, node-bin)
+  save required, audit-entry-capabilities(run.entry)
+  save sandbox-mode, parse-sandbox-mode(input.sandbox)
+
+  fork test, and(is-equal(sandbox-mode, 'off'), is-boot-sandboxed(input))
+    hold
+      save sandbox-mode, policy.mode
+  save options, output-options()
+
+  fork test, or(options.json, is-equal(options.format, 'json'))
+    hold
+      save document, json-object()
+      save document, json-set(document, 'ok', json-boolean(true))
+      save document, json-set(document, 'dry_run', json-boolean(true))
+      save document, json-set(document, 'entry', json-text(shown-entry(run)))
+      save document, json-set(document, 'environment', json-text(run.env))
+      save document, json-set(document, 'sandbox_mode', json-text(sandbox-mode))
+      save document, json-set(document, 'allowed_capabilities', boot-json-text-array(input.allow))
+      save document, json-set(document, 'required_capabilities', boot-json-text-array(required))
+      save document, json-set(document, 'read_roots', boot-json-text-array(policy.read-roots))
+      save document, json-set(document, 'write_roots', boot-json-text-array(policy.write-roots))
+      save document, json-set(document, 'allow_net', json-boolean(policy.allow-net))
+      save document, json-set(document, 'record_directory', json-text(input.record))
+      print-data-out('{json-stringify(document)}\n')
+      finish-silent(run, 'Dry run complete')
+      end-boot(0)
+      back
+  save fields, make list
+  fields.push(location(shown-entry(run)))
+  fields.push(field('sandbox', sandbox-mode))
+
+  fork test, is-above(input.allow.length, 0)
+    hold
+      fields.push(field('allow', list-join(input.allow, ', ')))
+  fork test, is-above(required.length, 0)
+    hold
+      fields.push(field('required', list-join(required, ', ')))
+  fork test, is-above(policy.read-roots.length, 0)
+    hold
+      fields.push(field('read', list-join(policy.read-roots, ', ')))
+  fork test, is-above(policy.write-roots.length, 0)
+    hold
+      fields.push(field('write', list-join(policy.write-roots, ', ')))
+  fork test, policy.allow-net
+    hold
+      fields.push(field('network', 'allowed'))
+    miss
+      fields.push(field('network', 'denied'))
+  fork test, is-unequal(input.record, '')
+    hold
+      fields.push(field('record', input.record))
+  report-typed
+    make-typed-item(make(item-input, bind(glyph, 'done'), bind(verb, 'plan'), bind(subject, 'Resolved grant and confinement plan'), bind fields, fields))
+  finish(run, 'Dry run complete')
+  end-boot(0)
+
+# Write `<record-directory>/meta.json` and append/ensure `<record-directory>/cassette.jsonl`
+# with a SHA-256 hash-chained process boundary entry.
+task write-recorded-cassette
+  take run, like boot-run
+  take record-directory, like text
+  take exit-code, like number
+  take stdout-text, like text
+  take stderr-text, like text
+
+  like void
+
+  mark private
+
+  make-folder(record-directory)
+  save cassette-path, path-join(record-directory, 'cassette.jsonl')
+  save existing-entries, like list, like cassette-entry
+    make list
+  fork test, path-exists(cassette-path)
+    hold
+      fork
+        mark unsafe
+        save existing-entries, decode-cassette-jsonl(read-whole(cassette-path))
+      halt take
+        take problem
+        save existing-entries, make list
+  save previous-hash, cassette-genesis-hash()
+
+  fork test, is-above(existing-entries.length, 0)
+    hold
+      save last-entry, list-get(existing-entries, subtract(existing-entries.length, 1))
+      save previous-hash, last-entry.hash
+  save input-payload, json-object()
+  save input-payload, json-set(input-payload, 'entry', json-text(run.entry))
+  save input-payload, json-set(input-payload, 'environment', json-text(run.env))
+  save input-payload, json-set(input-payload, 'arguments', boot-json-text-array(run.input.args))
+  save output-payload, json-object()
+  save output-payload, json-set(output-payload, 'exit_code', json-from-number(to-decimal(exit-code)))
+  save output-payload, json-set(output-payload, 'stdout', json-text(stdout-text))
+  save output-payload, json-set(output-payload, 'stderr', json-text(stderr-text))
+  save boundary-entry
+    make-cassette-entry
+      bind sequence, existing-entries.length
+      bind capability, 'process'
+      bind operation, 'run'
+      bind input-hash, digest-sha256-text(json-stringify(input-payload))
+      bind output-json, json-stringify(output-payload)
+      bind previous-hash, previous-hash
+  existing-entries.push(boundary-entry)
+  write-path(cassette-path, encode-cassette-jsonl(existing-entries))
+  save meta, json-object()
+  save meta, json-set(meta, 'schema_version', json-from-number(to-decimal(1)))
+  save meta, json-set(meta, 'entry', json-text(run.entry))
+  save meta, json-set(meta, 'environment', json-text(run.env))
+  save meta, json-set(meta, 'arguments', boot-json-text-array(run.input.args))
+  save meta, json-set(meta, 'allowed_capabilities', boot-json-text-array(run.input.allow))
+  save meta, json-set(meta, 'exit_code', json-from-number(to-decimal(exit-code)))
+  save meta, json-set(meta, 'stdout_hash', json-text(digest-sha256-text(stdout-text)))
+  save meta, json-set(meta, 'stderr_hash', json-text(digest-sha256-text(stderr-text)))
+  save meta, json-set(meta, 'cassette_entries', json-from-number(to-decimal(existing-entries.length)))
+  save meta, json-set(meta, 'boundary_hash', json-text(boundary-entry.hash))
+  save meta, json-set(meta, 'recorded_at', json-from-number(to-decimal(clock-now())))
+  write-path(path-join(record-directory, 'meta.json'), '{json-stringify(meta)}\n')
+
+task run-command-line
+  take boot-session, like boot-run
+  take run-path, like text
+
+  like void
+
+  mark async
+  mark private
+
+  finish-silent(boot-session, '{boot-session.bin-name} built')
 
   save words
     node-run-args
       bind run-path, run-path
-      bind program-args, run.input.args
+      bind program-args, boot-session.input.args
       bind node-options, env-variable('NODE_OPTIONS')
-  fork test, is-boot-sandboxed(run.input)
+  save recording, is-unequal(boot-session.input.record, '')
+  save record-directory, ''
+
+  fork test, recording
     hold
-      fork test, is-equal(parse-sandbox-mode(run.input.sandbox), 'wasm')
+      save record-directory, resolve-path(boot-session.cwd, boot-session.input.record)
+      make-folder(record-directory)
+      set-env-variable('TERM_RECORD_DIR', record-directory)
+  fork test, is-above(boot-session.input.allow.length, 0)
+    hold
+      set-env-variable('TERM_ALLOWED_CAPABILITIES', list-join(boot-session.input.allow, ','))
+  fork test, is-boot-sandboxed(boot-session.input)
+    hold
+      fork test, is-equal(parse-sandbox-mode(boot-session.input.sandbox), 'wasm')
         hold
           print-raw-error '--sandbox=wasm requires a .wasm module (compile with `term build --emit wasm <file.term>` or use `--sandbox=os` for OS-level confinement)\n'
           end-boot(2)
           back
       save node-bin, resolve-node-executable()
-      save pol, boot-sandbox-policy(run.input, run-path, run.input.root, node-bin)
+      save pol, boot-sandbox-policy(boot-session.input, run-path, boot-session.input.root, node-bin)
+      fork test, recording
+        hold
+          save sb-recorded, run-os-sandboxed(node-bin, words, pol)
+          fork test, is-unequal(sb-recorded.stdout, '')
+            hold
+              print-data-out(sb-recorded.stdout)
+          fork test, is-unequal(sb-recorded.stderr, '')
+            hold
+              print-raw-error(sb-recorded.stderr)
+          fork test, and(not(sb-recorded.ok), and(is-unequal(sb-recorded.error, ''), is-equal(sb-recorded.stderr, '')))
+            hold
+              print-raw-error('{sb-recorded.error}\n')
+          write-recorded-cassette(boot-session, record-directory, sb-recorded.exit-code, sb-recorded.stdout, sb-recorded.stderr)
+          end-boot(sb-recorded.exit-code)
+          back
       save sb-res, run-os-sandboxed-attached(node-bin, words, pol)
       fork test, and(not(sb-res.ok), is-unequal(sb-res.error, ''))
         hold
           print-raw-error('{sb-res.error}\n')
       end-boot(sb-res.exit-code)
       back
-  save code, run-on-terminal('node', words, run.input.root)
+  fork test, recording
+    hold
+      save captured
+        call run-captured
+          bind command, 'node'
+          bind argument-list, words
+          bind directory, boot-session.input.root
+          wait true
+      fork test, is-unequal(captured.output, '')
+        hold
+          print-data-out(captured.output)
+      fork test, is-unequal(captured.error, '')
+        hold
+          print-raw-error(captured.error)
+      write-recorded-cassette(boot-session, record-directory, captured.code, captured.output, captured.error)
+      end-boot(captured.code)
+      back
+  save code, run-on-terminal('node', words, boot-session.input.root)
   end-boot(code)
 
 task run-server
@@ -3607,7 +3884,7 @@ task unit-plan
   # through the process's build graph (decision 094 rule 1): the entry as it is on
   # disk, the app's env, its resolver,
   # and the checked program handed back for the command routes
-  save entry-text, read-whole(run.entry)
+  save entry-text, strip-shebang(read-whole(run.entry))
   save ask
     entry-ask
       bind file, run.entry
@@ -3745,7 +4022,7 @@ task whole-plan
   save result
     compile-boot-file
       bind file, run.entry
-      bind text, read-whole(run.entry)
+      bind text, strip-shebang(read-whole(run.entry))
       bind resolver, run.resolver
       bind store, boot-store
       bind parsed, process-parse()
