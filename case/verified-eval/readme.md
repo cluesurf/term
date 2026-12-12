@@ -15,13 +15,13 @@ Three-file ownership showcase separating human-owned specifications and immutabl
 Run owner setup once (or in CI outside the agent's writable roots) to record the immutable specification lock for `code/spec.term` and `code/law.term`:
 
 ```sh
-term prove code/spec.term code/law.term --force --lock-specs spec-lock.json --write
+term prove code/spec.term code/law.term --force --write-lock spec-lock.json
 ```
 
-During agent evaluation, keep `code/spec.term`, `code/law.term`, and `spec-lock.json` read-only and verify candidate edits to `code/proof.term` without `--write`:
+During agent evaluation, keep `code/spec.term`, `code/law.term`, and `spec-lock.json` read-only and verify candidate edits to `code/proof.term` without `--write-lock`:
 
 ```sh
-term prove code/proof.term --force --lock-specs spec-lock.json --json
+term prove code/proof.term --force --lock-specs spec-lock.json --strict-zero-baseline --json
 ```
 
 Add `--lean` to export kernel-only rules to Lean 4 and verify zero axioms via `#print axioms`:

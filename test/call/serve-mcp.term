@@ -197,6 +197,32 @@ test 'initialize returns protocolVersion, capabilities.tools, and serverInfo'
             and is-unequal(json-as-text(json-field(server-notice, 'version')), '')
               json-is-object(json-field(capabilities, 'tools'))
 
+test 'initialize negotiates supported protocol versions and falls back to latest on unknown version'
+  save workspace, make-fixture-workspace()
+  save latest-params, json-object()
+  save latest-params, json-set(latest-params, 'protocolVersion', json-text('2025-11-25'))
+  save latest-reply, json-parse(unwrap-some(handle-mcp-request(build-request(101, 'initialize', latest-params), workspace)))
+  save latest-version, json-as-text(json-field(json-field(latest-reply, 'result'), 'protocolVersion'))
+
+  save mid-params, json-object()
+  save mid-params, json-set(mid-params, 'protocolVersion', json-text('2025-06-18'))
+  save mid-reply, json-parse(unwrap-some(handle-mcp-request(build-request(102, 'initialize', mid-params), workspace)))
+  save mid-version, json-as-text(json-field(json-field(mid-reply, 'result'), 'protocolVersion'))
+
+  save unknown-params, json-object()
+  save unknown-params, json-set(unknown-params, 'protocolVersion', json-text('1999-01-01'))
+  save unknown-reply, json-parse(unwrap-some(handle-mcp-request(build-request(103, 'initialize', unknown-params), workspace)))
+  save unknown-version, json-as-text(json-field(json-field(unknown-reply, 'result'), 'protocolVersion'))
+
+  save empty-reply, json-parse(unwrap-some(handle-mcp-request(build-request(104, 'initialize', json-object()), workspace)))
+  save empty-version, json-as-text(json-field(json-field(empty-reply, 'result'), 'protocolVersion'))
+
+  want hold
+    and is-equal(latest-version, '2025-11-25')
+      and is-equal(mid-version, '2025-06-18')
+        and is-equal(unknown-version, '2025-11-25')
+          is-equal(empty-version, '2025-11-25')
+
 test 'notifications/initialized returns none response'
   save workspace, make-fixture-workspace()
   save notification, '{"jsonrpc":"2.0","method":"notifications/initialized"}'
@@ -557,6 +583,217 @@ test 'term_context returns ready-to-patch SHA-256 symbol_hash in both path and s
                 and is-equal(symbol-hash, path-hash)
                   is-equal(symbol-cst-hash, path-cst-hash)
 
+test 'term_patch leaves bytes unchanged on type failure, refuses unchecked writes, and sets isError consistently'
+  save workspace, make-fixture-workspace()
+  save math-file, path-join(workspace, 'code/math.term')
+
+  save context-arguments, json-object()
+  save context-arguments, json-set(context-arguments, 'path', json-text('code/math.term'))
+  save context-arguments, json-set(context-arguments, 'symbol', json-text('double-value'))
+  save context-reply
+    json-parse(unwrap-some(handle-mcp-request(build-tool-call(80, 'term_context', context-arguments), workspace)))
+  save context-payload, json-field(json-field(context-reply, 'result'), 'structuredContent')
+  save initial-hash
+    json-as-text(json-field(json-array-item(json-field(context-payload, 'symbols'), 0), 'symbol_hash'))
+
+  save before, read-file-text(math-file)
+  save invalid-replacement
+    text
+      task double-value
+        take value, like number
+
+        like number
+
+        back 'not a number'
+
+  # 1. write=true with check=false must fail closed with JSON-RPC -32602
+  save unchecked-write-arguments, json-object()
+  save unchecked-write-arguments, json-set(unchecked-write-arguments, 'path', json-text('code/math.term'))
+  save unchecked-write-arguments, json-set(unchecked-write-arguments, 'symbol', json-text('double-value'))
+  save unchecked-write-arguments, json-set(unchecked-write-arguments, 'replacement', json-text(invalid-replacement))
+  save unchecked-write-arguments, json-set(unchecked-write-arguments, 'expected_hash', json-text(initial-hash))
+  save unchecked-write-arguments, json-set(unchecked-write-arguments, 'check', json-boolean(false))
+  save unchecked-write-arguments, json-set(unchecked-write-arguments, 'write', json-boolean(true))
+  save unchecked-write-reply
+    json-parse(unwrap-some(handle-mcp-request(build-tool-call(81, 'term_patch', unchecked-write-arguments), workspace)))
+  save unchecked-write-code
+    to-number(json-as-number(json-field(json-field(unchecked-write-reply, 'error'), 'code')))
+
+  # 2. write=false with check=false is allowed as an explicit unchecked preview
+  save preview-arguments, json-object()
+  save preview-arguments, json-set(preview-arguments, 'path', json-text('code/math.term'))
+  save preview-arguments, json-set(preview-arguments, 'symbol', json-text('double-value'))
+  save preview-arguments, json-set(preview-arguments, 'replacement', json-text(invalid-replacement))
+  save preview-arguments, json-set(preview-arguments, 'expected_hash', json-text(initial-hash))
+  save preview-arguments, json-set(preview-arguments, 'check', json-boolean(false))
+  save preview-arguments, json-set(preview-arguments, 'write', json-boolean(false))
+  save preview-reply
+    json-parse(unwrap-some(handle-mcp-request(build-tool-call(82, 'term_patch', preview-arguments), workspace)))
+  save preview-result, json-field(preview-reply, 'result')
+  save preview-payload, json-field(preview-result, 'structuredContent')
+
+  # 3. Type-invalid patch with write=true, check=true must refuse write and preserve disk bytes
+  save invalid-arguments, json-object()
+  save invalid-arguments, json-set(invalid-arguments, 'path', json-text('code/math.term'))
+  save invalid-arguments, json-set(invalid-arguments, 'symbol', json-text('double-value'))
+  save invalid-arguments, json-set(invalid-arguments, 'replacement', json-text(invalid-replacement))
+  save invalid-arguments, json-set(invalid-arguments, 'expected_hash', json-text(initial-hash))
+  save invalid-reply
+    json-parse(unwrap-some(handle-mcp-request(build-tool-call(83, 'term_patch', invalid-arguments), workspace)))
+  save invalid-result, json-field(invalid-reply, 'result')
+  save invalid-payload, json-field(invalid-result, 'structuredContent')
+  save after-disk, read-file-text(math-file)
+
+  want hold
+    and is-equal(unchecked-write-code, -32602)
+      and is-equal(json-as-boolean(json-field(preview-payload, 'written')), false)
+        and is-equal(json-as-boolean(json-field(preview-payload, 'checked')), false)
+          and is-equal(json-as-boolean(json-field(preview-result, 'isError')), false)
+            and is-equal(json-as-boolean(json-field(invalid-payload, 'ok')), false)
+              and is-equal(json-as-boolean(json-field(invalid-payload, 'written')), false)
+                and is-equal(json-as-boolean(json-field(invalid-payload, 'checked')), true)
+                  and is-equal(json-as-text(json-field(invalid-payload, 'error_code')), 'check_failed')
+                    and is-equal(json-as-boolean(json-field(invalid-result, 'isError')), true)
+                      and is-above(json-array-size(json-field(invalid-payload, 'diagnostics')), 0)
+                        is-equal(before, after-disk)
+
+test 'term_context honors tiny budgets, Unicode runes, and reports full soft-budget metadata'
+  save workspace, make-fixture-workspace()
+  save unicode-source
+    text
+      # नमस्ते 𝄞 αβγ — first symbol
+      task alpha-symbol
+        take value, like number
+
+        like number
+
+        back add(value, 1)
+
+      # नमस्ते 𝄞 αβγ — second symbol
+      task beta-symbol
+        take value, like number
+
+        like number
+
+        back add(value, 2)
+
+      # नमस्ते 𝄞 αβγ — third symbol
+      task gamma-symbol
+        take value, like number
+
+        like number
+
+        back add(value, 3)
+  write-path(path-join(workspace, 'code/unicode.term'), unicode-source)
+
+  save tiny-arguments, json-object()
+  save tiny-arguments, json-set(tiny-arguments, 'path', json-text('code/unicode.term'))
+  save tiny-arguments, json-set(tiny-arguments, 'budget', json-number(64))
+  save tiny-reply
+    json-parse(unwrap-some(handle-mcp-request(build-tool-call(84, 'term_context', tiny-arguments), workspace)))
+  save tiny-payload, json-field(json-field(tiny-reply, 'result'), 'structuredContent')
+  save continuation, json-field(tiny-payload, 'continuation')
+
+  save symbol-arguments, json-object()
+  save symbol-arguments, json-set(symbol-arguments, 'symbol', json-text('alpha-symbol'))
+  save symbol-arguments, json-set(symbol-arguments, 'budget', json-number(40))
+  save symbol-reply
+    json-parse(unwrap-some(handle-mcp-request(build-tool-call(85, 'term_context', symbol-arguments), workspace)))
+  save symbol-payload, json-field(json-field(symbol-reply, 'result'), 'structuredContent')
+
+  want hold
+    and is-equal(to-number(json-as-number(json-field(tiny-payload, 'requested_budget'))), 64)
+      and is-equal(to-number(json-as-number(json-field(tiny-payload, 'effective_budget'))), 64)
+        and is-equal(json-as-text(json-field(tiny-payload, 'estimator')), 'rune-div-4-soft')
+          and is-above(to-number(json-as-number(json-field(tiny-payload, 'estimated_tokens'))), 64)
+            and is-equal(json-as-boolean(json-field(tiny-payload, 'over_budget')), true)
+              and is-equal(to-number(json-as-number(json-field(tiny-payload, 'omitted_count'))), 2)
+                and is-equal(json-as-boolean(json-field(continuation, 'has_more')), true)
+                  and is-equal(json-as-text(json-field(continuation, 'next_symbol')), 'beta-symbol')
+                    and is-equal(json-as-text(json-field(tiny-payload, 'source_revision')).length, 64)
+                      and is-equal(to-number(json-as-number(json-field(symbol-payload, 'requested_budget'))), 40)
+                        and is-equal(to-number(json-as-number(json-field(symbol-payload, 'effective_budget'))), 40)
+                          is-equal(json-as-text(json-field(symbol-payload, 'source_revision')).length, 64)
+
+test 'term_speculate proof deltas stay invariant under reorder and disclose target and scope'
+  save workspace, make-fixture-workspace()
+  save order-file, path-join(workspace, 'code/order.term')
+  save baseline-order
+    text
+      task first-div
+        take numerator, like number
+        take denominator, like number
+
+        like number
+
+        back divide(numerator, denominator)
+
+      task second-div
+        take numerator, like number
+        take denominator, like number
+
+        like number
+
+        have is-above(denominator, 0)
+        back divide(numerator, denominator)
+  write-path(order-file, baseline-order)
+
+  save swapped-order
+    text
+      task second-div
+        take numerator, like number
+        take denominator, like number
+
+        like number
+
+        have is-above(denominator, 0)
+        back divide(numerator, denominator)
+
+      task first-div
+        take numerator, like number
+        take denominator, like number
+
+        like number
+
+        back divide(numerator, denominator)
+
+  save swap-arguments, json-object()
+  save swap-arguments, json-set(swap-arguments, 'path', json-text('code/order.term'))
+  save swap-arguments, json-set(swap-arguments, 'source', json-text(swapped-order))
+  save swap-reply
+    json-parse(unwrap-some(handle-mcp-request(build-tool-call(86, 'term_speculate', swap-arguments), workspace)))
+  save swap-payload, json-field(json-field(swap-reply, 'result'), 'structuredContent')
+  save swap-proof, json-field(swap-payload, 'proof_delta')
+  save swap-scope, json-field(swap-payload, 'scope')
+
+  save broken-candidate
+    text
+      task first-div
+        take numerator, like number
+        take denominator, like number
+
+        like number
+
+        back 'broken'
+  save broken-arguments, json-object()
+  save broken-arguments, json-set(broken-arguments, 'path', json-text('code/order.term'))
+  save broken-arguments, json-set(broken-arguments, 'source', json-text(broken-candidate))
+  save broken-reply
+    json-parse(unwrap-some(handle-mcp-request(build-tool-call(87, 'term_speculate', broken-arguments), workspace)))
+  save broken-payload, json-field(json-field(broken-reply, 'result'), 'structuredContent')
+  save broken-proof, json-field(broken-payload, 'proof_delta')
+
+  want hold
+    and is-equal(json-as-text(json-field(swap-payload, 'target')), 'node')
+      and is-above(json-array-size(json-field(swap-payload, 'rechecked_files')), 0)
+        and is-equal(json-as-text(json-field(swap-scope, 'reverse_dependants')), 'uncomputed')
+          and is-equal(json-as-text(json-field(swap-scope, 'other_targets')), 'unknown')
+            and is-equal(json-as-text(json-field(swap-proof, 'status')), 'unchanged')
+              and is-equal(json-array-size(json-field(swap-proof, 'new_failures')), 0)
+                and is-equal(json-array-size(json-field(swap-proof, 'discharged_failures')), 0)
+                  and is-equal(json-as-boolean(json-field(broken-proof, 'after_computed')), false)
+                    is-equal(json-as-text(json-field(broken-proof, 'status')), 'unknown')
+
 test 'term_patch enforces SHA-256 hash guard, CST sibling scope proof, and clean symbol edits'
   save workspace, make-fixture-workspace()
   save math-file, path-join(workspace, 'code/math.term')
@@ -588,7 +825,8 @@ test 'term_patch enforces SHA-256 hash guard, CST sibling scope proof, and clean
   save patch-arguments, json-set(patch-arguments, 'expected_hash', json-text(initial-hash))
   save patch-reply
     json-parse(unwrap-some(handle-mcp-request(build-tool-call(35, 'term_patch', patch-arguments), workspace)))
-  save patch-payload, json-field(json-field(patch-reply, 'result'), 'structuredContent')
+  save patch-result, json-field(patch-reply, 'result')
+  save patch-payload, json-field(patch-result, 'structuredContent')
   save patch-scope, json-field(patch-payload, 'edit_scope')
   save updated-hash, json-as-text(json-field(patch-payload, 'new_hash'))
   save after-clean-disk, read-file-text(math-file)
@@ -601,7 +839,8 @@ test 'term_patch enforces SHA-256 hash guard, CST sibling scope proof, and clean
   save stale-arguments, json-set(stale-arguments, 'expected_hash', json-text(initial-hash))
   save stale-reply
     json-parse(unwrap-some(handle-mcp-request(build-tool-call(36, 'term_patch', stale-arguments), workspace)))
-  save stale-payload, json-field(json-field(stale-reply, 'result'), 'structuredContent')
+  save stale-result, json-field(stale-reply, 'result')
+  save stale-payload, json-field(stale-result, 'structuredContent')
 
   # 3. Replacement that injects a sibling declaration must fail closed with scope_violation
   save sibling-injection
@@ -624,26 +863,30 @@ test 'term_patch enforces SHA-256 hash guard, CST sibling scope proof, and clean
   save scope-arguments, json-set(scope-arguments, 'expected_hash', json-text(updated-hash))
   save scope-reply
     json-parse(unwrap-some(handle-mcp-request(build-tool-call(37, 'term_patch', scope-arguments), workspace)))
-  save scope-payload, json-field(json-field(scope-reply, 'result'), 'structuredContent')
+  save scope-result, json-field(scope-reply, 'result')
+  save scope-payload, json-field(scope-result, 'structuredContent')
   save scope-report, json-field(scope-payload, 'edit_scope')
   save disk-after-refusal, read-file-text(math-file)
 
   want hold
     and json-as-boolean(json-field(patch-payload, 'ok'))
       and json-as-boolean(json-field(patch-payload, 'written'))
-        and json-as-boolean(json-field(patch-scope, 'scope_clean'))
-          and is-equal(to-number(json-as-number(json-field(patch-scope, 'untouched_count'))), 2)
-            and is-unequal(updated-hash, initial-hash)
-              and text-contains(after-clean-disk, 'multiply(value, 2)')
-                and text-contains(after-clean-disk, 'form counter')
-                  and is-equal(json-as-boolean(json-field(stale-payload, 'ok')), false)
-                    and is-equal(json-as-text(json-field(stale-payload, 'error_code')), 'hash_mismatch')
-                      and is-equal(json-as-boolean(json-field(scope-payload, 'ok')), false)
-                        and is-equal(json-as-boolean(json-field(scope-payload, 'written')), false)
-                          and is-equal(json-as-text(json-field(scope-payload, 'error_code')), 'scope_violation')
-                            and is-equal(json-as-boolean(json-field(scope-report, 'scope_clean')), false)
-                              and text-contains(json-stringify(json-field(scope-report, 'changed_symbols')), 'sneaky-sibling')
-                                is-equal(disk-after-refusal, after-clean-disk)
+        and is-equal(json-as-boolean(json-field(patch-result, 'isError')), false)
+          and json-as-boolean(json-field(patch-scope, 'scope_clean'))
+            and is-equal(to-number(json-as-number(json-field(patch-scope, 'untouched_count'))), 2)
+              and is-unequal(updated-hash, initial-hash)
+                and text-contains(after-clean-disk, 'multiply(value, 2)')
+                  and text-contains(after-clean-disk, 'form counter')
+                    and is-equal(json-as-boolean(json-field(stale-payload, 'ok')), false)
+                      and is-equal(json-as-boolean(json-field(stale-result, 'isError')), true)
+                        and is-equal(json-as-text(json-field(stale-payload, 'error_code')), 'hash_mismatch')
+                          and is-equal(json-as-boolean(json-field(scope-payload, 'ok')), false)
+                            and is-equal(json-as-boolean(json-field(scope-payload, 'written')), false)
+                              and is-equal(json-as-boolean(json-field(scope-result, 'isError')), true)
+                                and is-equal(json-as-text(json-field(scope-payload, 'error_code')), 'scope_violation')
+                                  and is-equal(json-as-boolean(json-field(scope-report, 'scope_clean')), false)
+                                    and text-contains(json-stringify(json-field(scope-report, 'changed_symbols')), 'sneaky-sibling')
+                                      is-equal(disk-after-refusal, after-clean-disk)
 
 test 'term_speculate computes diagnostic, proof, capability, and signature deltas with zero disk writes'
   save workspace, make-fixture-workspace()
