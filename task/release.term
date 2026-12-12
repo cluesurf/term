@@ -734,6 +734,14 @@ bind run-native-build, take term, like text
     role typescript
       ((cp_, fs_, path_) => { const env_ = { ...process.env }; if (!/max-old-space-size/.test(env_.NODE_OPTIONS ?? "")) env_.NODE_OPTIONS = `${env_.NODE_OPTIONS ?? ""} --max-old-space-size=16384`.trim(); for (const name_ of ["TERM_LINE_NAME", "TERM_DEPTH"]) delete env_[name_]; const localTsx_ = path_.join($term, "node_modules", ".bin", "tsx"); const cmd_ = fs_.existsSync(localTsx_) ? localTsx_ : "tsx"; const script_ = path_.join($term, "task", "term", "native-build.ts"); const ran_ = cp_.spawnSync(cmd_, [script_, ...$arguments], { cwd: $term, env: env_, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }); return { ok: ran_.status === 0, status: ran_.status, output: `${ran_.stdout ?? ""}${ran_.stderr ?? ""}${ran_.error ? `\n${ran_.error.message}` : ""}` } })(require("node:child_process"), require("node:fs"), require("node:path"))
 
+# re-bundle host/line.js from freshly built TS ports and verify line-imports before
+# emitting the native Rust crate (prevents stale host/line.js from running make:native)
+bind run-bundle-cli, take term, like text
+  like dynamic
+  case node
+    role typescript
+      ((cp_, path_) => { const bundle_ = cp_.spawnSync(process.execPath, [path_.join($term, "task", "term", "bundle-cli.mjs")], { cwd: $term, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }); if (bundle_.status !== 0) return { ok: false, status: bundle_.status, output: `${bundle_.stdout ?? ""}${bundle_.stderr ?? ""}${bundle_.error ? `\n${bundle_.error.message}` : ""}` }; const check_ = cp_.spawnSync(process.execPath, [path_.join($term, "host", "line.js"), "run", path_.join($term, "task", "line-imports.term"), "--", "check"], { cwd: $term, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }); return { ok: check_.status === 0, status: check_.status, output: `${bundle_.stdout ?? ""}${bundle_.stderr ?? ""}${check_.stdout ?? ""}${check_.stderr ?? ""}${check_.error ? `\n${check_.error.message}` : ""}` } })(require("node:child_process"), require("node:path"))
+
 # scan the emitted Rust crate for CONSOLE_FORWARDED and answer { found, routes }
 bind inspect-forwarded-routes, take crate-dir, like text
   like dynamic
@@ -2651,6 +2659,24 @@ task build-and-release
             bind verdict, 'Nothing released'
             bind next, 'pnpm run make:port'
       exit(read code)
+
+  # Re-bundle host/line.js from the freshly built TS ports so make:native always
+  # runs the current compiler rather than a stale pre-port host/line.js
+  save bundled-line, now-ms()
+  show-step(step-of('bundle', 'host/line.js', -1, -1, '', ''))
+  save bundled-cli, run-bundle-cli(read term)
+
+  fork test
+    hook test, not(answer-ok(bundled-cli))
+    hold
+      raise-expected('bundle-cli failed:\n{trimmed(bundled-cli.output)}')
+
+  report
+    make timed-item
+      bind glyph, 'done'
+      bind verb, 'bundle'
+      bind subject, 'host/line.js'
+      bind duration, subtract(now-ms(), bundled-line)
 
   # Emit the native Rust crate ONCE (verifying 0 forwarded routes) before starting
   # parallel EC2 builds or local builds
