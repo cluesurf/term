@@ -147,11 +147,25 @@ load ./checker-switches
 load ./substitution
   find holds-loose-clash
   find is-width-clash
+  find snapshot-substitution
+  find rollback-substitution
+  find unify-types-deep
+
+load ./type-transform
+  find map-type-children
+
+load ./type-relations
+  find effect-mode
+  find comparison-is-equal
+  find effects-compatible
+  find value-args-compare
+  find substitute-value-expression
+  find substitute-type-value-args
 
 load ./instance-search
   find instance-goal
   find local-bound
-  find resolve-instance
+  find resolve-instance-outcome
 
 load ./inferring-state
   find infer-state
@@ -2755,6 +2769,32 @@ task function-of
     make type.function
       bind params, params
       bind result, found-result
+
+# a function type carrying outer effects when present (A2)
+task function-of-effects
+  take params, like list, like type
+  take found-result, like type
+  take effect-entries, like list, like text
+
+  like type
+
+  mark private
+
+  save copied-effects, make list
+  walk effect-entries
+    take effect-name
+    push(copied-effects, effect-name)
+  save built
+    make type.function
+      bind params, params
+      bind result, found-result
+  sift built
+    case function
+      fork test, is-above(copied-effects.length, 0)
+        hold
+          save built.effects, copied-effects
+    miss save built, built
+  back built
 
 # an environment copied, its entries in their order
 task copy-env
@@ -7752,24 +7792,38 @@ task fits-type
     case named
       link name, name a-name
       link args, name a-args
+      link value-args, name a-values
+      link alias, name a-alias
       sift p
         case named
           link name, name p-name
           link args, name p-args
+          link value-args, name p-values
+          link alias, name p-alias
           fork test, is-unequal(a-name, p-name)
             hold
               back false
-          fork test
-            and st.switches.widths
-              and(is-above(a-args.length, 0), is-equal(a-args.length, p-args.length))
+          save left-values, make list
+          walk a-values
+            take value-expression
+            push(left-values, value-expression)
+          save right-values, make list
+          walk p-values
+            take value-expression
+            push(right-values, value-expression)
+          fork test, not(comparison-is-equal(value-args-compare(left-values, right-values)))
             hold
-              save arg-idx, 0
-              walk a-args
-                take a-arg
-                fork test, not(fits-type(st, a-arg, get(p-args, arg-idx)))
-                  hold
-                    back false
-                save arg-idx, add(arg-idx, 1)
+              back false
+          fork test, is-unequal(a-args.length, p-args.length)
+            hold
+              back false
+          save arg-idx, 0
+          walk a-args
+            take a-arg
+            fork test, not(fits-type(st, a-arg, get(p-args, arg-idx)))
+              hold
+                back false
+            save arg-idx, add(arg-idx, 1)
           back true
         miss back false
     case array
@@ -7794,24 +7848,37 @@ task fits-type
     case function
       link params, name a-params
       link result, name a-result
+      link effects, name a-effects
+      link param-names, name a-param-names
       sift p
         case function
           link params, name p-params
           link result, name p-result
+          link effects, name p-effects
+          link param-names, name p-param-names
           fork test, is-unequal(a-params.length, p-params.length)
             hold
               back false
-          fork test, st.switches.widths
+          save actual-effects, make list
+          walk a-effects
+            take effect-name
+            push(actual-effects, effect-name)
+          save wanted-effects, make list
+          walk p-effects
+            take effect-name
+            push(wanted-effects, effect-name)
+          fork test
+            not(comparison-is-equal(effects-compatible(actual-effects, wanted-effects, make effect-mode.sub-effect)))
             hold
-              save fn-idx, 0
-              walk a-params
-                take a-param
-                fork test, not(fits-type(st, a-param, get(p-params, fn-idx)))
-                  hold
-                    back false
-                save fn-idx, add(fn-idx, 1)
-              back fits-type(st, a-result, p-result)
-          back true
+              back false
+          save fn-idx, 0
+          walk a-params
+            take a-param
+            fork test, not(fits-type(st, a-param, get(p-params, fn-idx)))
+              hold
+                back false
+            save fn-idx, add(fn-idx, 1)
+          back fits-type(st, a-result, p-result)
         miss back false
     miss
       fork test, and(st.switches.widths, is-width-clash(st.sub, a, p))
@@ -7834,7 +7901,9 @@ task is-wild
       back true
     miss back false
 
-# whether every argument fits its parameter
+# whether every argument fits its parameter jointly via transactional trial
+# unification (A4/A6: catches repeated generic conflicts like `combine<a>(a, a)`
+# called with `(number, text)` and rolls back all speculative mutations cleanly)
 task all-fit
   take st, like infer-state
   take arg-types, like list, like type
@@ -7844,15 +7913,22 @@ task all-fit
 
   mark private
 
+  save snap, snapshot-substitution(st.sub)
   save at, 0
+  save ok, true
 
   walk arg-types
     take arg-type
-    fork test, not(fits-type(st, arg-type, get(params, at)))
+    fork test, ok
       hold
-        back false
+        save left-side, unfold-held(st, arg-type)
+        save right-side, unfold-held(st, get(params, at))
+        fork test, not(unify-types-deep(st.sub, left-side, right-side))
+          hold
+            save ok, false
     save at, add(at, 1)
-  back true
+  rollback-substitution(st.sub, snap)
+  back ok
 
 # whether every argument and its parameter are both settled: no variable or unknown
 # on either side
@@ -8013,7 +8089,7 @@ task infer-expression
                   bind span, expression-span(node)
                   bind file, st.current-file
               push(st.pending-bounds, pending)
-          save found-type, function-of(signature.params, signature.result)
+          save found-type, function-of-effects(signature.params, signature.result, signature.effects)
           back inferred-of(found-type, with-type(node, found-type))
       # a module ANOTHER file docks, reached here through `load` and `find` (the
       # flat merge binds the name to that
@@ -9063,6 +9139,10 @@ task infer-construction-with
               save declared, fields-of(st.variant-fields, record-name)
             miss
               save declared, fields-of(st.records, record-name)
+      save field-value-bindings, make hash
+      walk record-fields
+        take bound-field
+        save field-value-bindings.{bound-field.name}, bound-field.value
       save fields-out, make list
       walk record-fields
         take field
@@ -9076,7 +9156,9 @@ task infer-construction-with
                 fork test, wanted-fields.has(field.name)
                   hold
                     save seeded-field
-                      seed-given-type(st, wanted-fields.get(field.name), by-generic)
+                      substitute-type-value-args
+                        seed-given-type(st, wanted-fields.get(field.name), by-generic)
+                        field-value-bindings
                     save field-wanted, make some, seeded-field
               case none
                 save nothing, 0
@@ -9095,9 +9177,9 @@ task infer-construction-with
                     expect(st, value-found.type, seeded, value-span, 'field value')
                   case none
                     save seeded
-                      seed-given-type st
-                        declared-fields.get(field.name)
-                        by-generic
+                      substitute-type-value-args
+                        seed-given-type(st, declared-fields.get(field.name), by-generic)
+                        field-value-bindings
                     expect(st, value-found.type, seeded, value-span, 'field value')
               miss
                 # A FIELD THE FORM DOES NOT DECLARE: a construction knows its own
@@ -9249,6 +9331,19 @@ task infer-construction-with
         make type.named
           bind name, enum-name
           bind args, args
+      save variant-index-key, '{enum-name}/{record-name}'
+      fork test, st.variant-index-values.has(variant-index-key)
+        hold
+          save evaluated-indices, make list
+          walk st.variant-index-values.get(variant-index-key)
+            take index-expression
+            push(evaluated-indices, substitute-value-expression(index-expression, field-value-bindings))
+          sift found-type
+            case named
+              fork test, is-above(evaluated-indices.length, 0)
+                hold
+                  save found-type.value-args, evaluated-indices
+            miss save found-type, found-type
       back inferred-of(found-type, with-type(node, found-type))
     miss back infer-expression(st, node, env)
 
@@ -10613,15 +10708,26 @@ task infer-call
           save poisoned, error-type()
           back inferred-of(poisoned, with-type(current, poisoned))
         miss
+          save call-value-bindings, make hash
+          save bind-at, 0
+          walk args
+            take call-argument
+            fork test
+              and(not(contains(left-out, bind-at)), is-below(bind-at, signature.names.length))
+              hold
+                save call-value-bindings.{get(signature.names, bind-at)}, call-argument
+            save bind-at, add(bind-at, 1)
           save at, 0
           walk arg-types
             take arg-type
             fork test, not(contains(left-out, at))
               hold
+                save expected-param
+                  substitute-type-value-args(get(signature.params, at), call-value-bindings)
                 save raw-why
                   raw-entry-refusal st
                     get(args, at)
-                    get(signature.params, at)
+                    expected-param
                     name
                 fork test, is-equal(raw-why, '')
                   hold
@@ -10629,7 +10735,7 @@ task infer-call
                       try-coerce-cast st
                         get(args, at)
                         arg-type
-                        get(signature.params, at)
+                        expected-param
                         expression-span(get(args, at))
                       case some
                         link coerced
@@ -10638,7 +10744,7 @@ task infer-call
                       case none
                         expect st
                           arg-type
-                          get(signature.params, at)
+                          expected-param
                           expression-span(get(args, at))
                           'argument'
                   miss
@@ -10650,7 +10756,18 @@ task infer-call
       # INSTANCE RESOLUTION (tabled, cycle-checked, supporting multi-parent masks,
       # conditional suits, out/semi-out, priority)
       verify-trait-bounds(st, signature.bounds, st.current-bounds, call-span)
-      back inferred-of(signature.result, with-type(current, signature.result))
+      save call-result-bindings, make hash
+      save result-bind-at, 0
+      walk args
+        take call-argument
+        fork test
+          and(not(contains(left-out, result-bind-at)), is-below(result-bind-at, signature.names.length))
+          hold
+            save call-result-bindings.{get(signature.names, result-bind-at)}, call-argument
+        save result-bind-at, add(result-bind-at, 1)
+      save resolved-call-result
+        substitute-type-value-args(signature.result, call-result-bindings)
+      back inferred-of(resolved-call-result, with-type(current, resolved-call-result))
   # the RESULT of a native collection method, which has no Term signature: used only
   # where the callee has no type of
   # its own. A native collection method constrains the element (key, value) type of
@@ -10828,7 +10945,8 @@ task is-deferred-call-argument
     miss back false
 
 # recursively zonk every type variable inside `ty` so conditional `suit` matching
-# sees concrete nested args like `pair(box, pair(box, box))`
+# sees concrete nested args while preserving width, value-args, effects,
+# param-names, and alias via canonical `map-type-children` (A2)
 task resolve-deep
   take st, like infer-state
   take ty, like type
@@ -10836,79 +10954,15 @@ task resolve-deep
   like type
 
   mark private
+  mark roam
 
   save cur, resolve-held(st, ty)
-
-  sift cur
-    case named
-      link name
-      link args
-      fork test, is-equal(args.length, 0)
-        hold
-          back cur
-      save new-args, make list
-      walk args
-        take a
-        push(new-args, resolve-deep(st, a))
-      back
-        make type.named
-          bind name, name
-          bind args, new-args
-    case array
-      link element
-      back make type.array, bind element, resolve-deep(st, element)
-    case map
-      link key
-      link value
-      back
-        make type.map
-          bind key, resolve-deep(st, key)
-          bind value, resolve-deep(st, value)
-    case function
-      link params, name function-parameters
-      link result, name function-result
-      link effects, name function-effects
-      link param-names, name function-parameter-names
-      save resolved-parameters, make list
-      walk function-parameters
-        take function-parameter
-        push(resolved-parameters, resolve-deep(st, function-parameter))
-      save resolved-result, resolve-deep(st, function-result)
-      save effects-out, make list
-      walk function-effects
-        take effect-item
-        push(effects-out, effect-item)
-      save names-out, make list
-      walk function-parameter-names
-        take name-item
-        push(names-out, name-item)
-      fork test, and(is-above(effects-out.length, 0), is-above(names-out.length, 0))
-        hold
-          back
-            make type.function
-              bind params, resolved-parameters
-              bind result, resolved-result
-              bind effects, effects-out
-              bind param-names, names-out
-      fork test, is-above(effects-out.length, 0)
-        hold
-          back
-            make type.function
-              bind params, resolved-parameters
-              bind result, resolved-result
-              bind effects, effects-out
-      fork test, is-above(names-out.length, 0)
-        hold
-          back
-            make type.function
-              bind params, resolved-parameters
-              bind result, resolved-result
-              bind param-names, names-out
-      back
-        make type.function
-          bind params, resolved-parameters
-          bind result, resolved-result
-    miss back cur
+  back
+    map-type-children cur
+      task
+        take child, like type
+        like type
+        back resolve-deep(st, child)
 
 # A MASK'S TASK called on a type that needs the mask: typed by the signature the
 # mask declares, its arguments after
@@ -11038,7 +11092,8 @@ task verify-trait-bounds
       case dynamic
         turn next
       case variable
-        sift resolve-instance(st.search-table, goal, locals)
+        save var-outcome, resolve-instance-outcome(st.search-table, goal, locals)
+        sift var-outcome.solution
           case some
             link sol
             save out-args, make list
@@ -11061,10 +11116,18 @@ task verify-trait-bounds
                   unify-at(st, ba, get(out-args, si), at-span)
               save bi, add(bi, 1)
           case none
-            say st
-              make(no-instance)
-              at-span
-              'the type variable here is not known to implement "{bound.mask}"; add a "need {bound.mask}" bound'
+            fork test, var-outcome.incomplete
+              hold
+                say-hinted st
+                  make(no-instance)
+                  at-span
+                  'instance search for "{bound.mask}" exceeded the search depth limit (incomplete)'
+                  'simplify recursive conditional suit instances or break the trait search cycle'
+              miss
+                say st
+                  make(no-instance)
+                  at-span
+                  'the type variable here is not known to implement "{bound.mask}"; add a "need {bound.mask}" bound'
       miss
         save target-label, show-type(concrete)
         sift concrete
@@ -11072,7 +11135,8 @@ task verify-trait-bounds
             link name, name concrete-name
             save target-label, concrete-name
           miss save nothing, 0
-        sift resolve-instance(st.search-table, goal, locals)
+        save concrete-outcome, resolve-instance-outcome(st.search-table, goal, locals)
+        sift concrete-outcome.solution
           case some
             link sol
             save out-args, make list
@@ -11097,7 +11161,15 @@ task verify-trait-bounds
                   unify-at(st, ba, get(out-args, si), at-span)
               save bi, add(bi, 1)
           case none
-            say st
-              make(no-instance)
-              at-span
-              'no "{bound.mask}" instance for "{target-label}"'
+            fork test, concrete-outcome.incomplete
+              hold
+                say-hinted st
+                  make(no-instance)
+                  at-span
+                  'instance search for "{bound.mask}" on "{target-label}" exceeded the search depth limit (incomplete)'
+                  'simplify recursive conditional suit instances or break the trait search cycle'
+              miss
+                say st
+                  make(no-instance)
+                  at-span
+                  'no "{bound.mask}" instance for "{target-label}"'

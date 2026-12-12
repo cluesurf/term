@@ -75,6 +75,9 @@ load ./erasure-check
 load ./traits
   find check-inferred-trait-signatures
 
+load ./type-transform
+  find map-type-children
+
 load ./checker-switches
   find checker-switches
 
@@ -129,6 +132,7 @@ task infer-program
     make-infer-state program, file, merged, only, switches, profile, overload-groups
   save previous-shared-forms, set-shared-forms(st.program)
   fill-tables(st)
+  populate-soundness-tables(st)
   check-module-bindings(st)
   check-bodies(st)
   check-pending-bounds(st)
@@ -162,9 +166,56 @@ task infer-program
       save incremental-only, 0
   back st
 
+# Populate `st.sub.shared-forms` (A5), `st.variant-index-values` (A10), and
+# outer `signature.effects` on `st.functions` (A2) right after `fill-tables`
+task populate-soundness-tables
+  take st, like infer-state
+
+  mark private
+
+  walk st.program
+    take one
+    sift one
+      case record-type
+        link name, name form-name
+        link variants, name form-variants
+        link shared, name is-shared-form
+        fork test, is-shared-form
+          hold
+            save st.sub.shared-forms.{form-name}, true
+        walk form-variants
+          take variant
+          save copied-indices, make list
+          walk variant.index-values
+            take index-expression
+            push(copied-indices, index-expression)
+          fork test, is-above(copied-indices.length, 0)
+            hold
+              save pair-key, '{form-name}/{variant.name}'
+              save st.variant-index-values.{pair-key}, copied-indices
+      case function
+        link name, name task-name
+        link async, name is-async
+        link raises, name declared-raises
+        fork test, st.functions.has(task-name)
+          hold
+            save task-effects, make list
+            fork test, is-async
+              hold
+                push(task-effects, 'async')
+            walk declared-raises
+              take raised-name
+              push(task-effects, 'halt {raised-name}')
+            fork test, is-above(task-effects.length, 0)
+              hold
+                save signature, st.functions.get(task-name)
+                save signature.effects, task-effects
+                save st.functions.{task-name}, signature
+      miss save one, one
+
 # resolve a signature's type replacing generic variable identifiers with their
-# declared generic names so post-inference trait signature checks distinguish
-# distinct rigid generics
+# declared generic names while preserving width, value-args, effects,
+# param-names, and alias via canonical `map-type-children`
 task resolve-inferred-signature-type
   take st, like infer-state
   take given, like type
@@ -188,36 +239,13 @@ task resolve-inferred-signature-type
               bind name, generic-names.get(id)
               bind args, make list
       back resolved
-    case array
+    miss
       back
-        make type.array
-          bind element, resolve-inferred-signature-type(st, element, generic-names)
-    case map
-      back
-        make type.map
-          bind key, resolve-inferred-signature-type(st, key, generic-names)
-          bind value, resolve-inferred-signature-type(st, value, generic-names)
-    case function
-      save resolved-parameters, make list
-      walk params
-        take parameter-type
-        push(resolved-parameters, resolve-inferred-signature-type(st, parameter-type, generic-names))
-      back
-        make type.function
-          bind params, resolved-parameters
-          bind result, resolve-inferred-signature-type(st, result, generic-names)
-    case named
-      link name, name named-text
-      link args, name named-arguments
-      save resolved-arguments, make list
-      walk named-arguments
-        take argument-type
-        push(resolved-arguments, resolve-inferred-signature-type(st, argument-type, generic-names))
-      back
-        make type.named
-          bind name, named-text
-          bind args, resolved-arguments
-    miss back resolved
+        map-type-children resolved
+          task
+            take child, like type
+            like type
+            back resolve-inferred-signature-type(st, child, generic-names)
 
 task build-inferred-signatures
   take st, like infer-state
@@ -238,10 +266,21 @@ task build-inferred-signatures
       push(resolved-parameters, resolve-inferred-signature-type(st, parameter-type, signature.generic-names))
     save resolved-result
       resolve-inferred-signature-type(st, signature.result, signature.generic-names)
-    save signatures.{function-name}
+    save signature-effects, make list
+    walk signature.effects
+      take effect-name
+      push(signature-effects, effect-name)
+    save built
       make type.function
         bind params, resolved-parameters
         bind result, resolved-result
+    sift built
+      case function
+        fork test, is-above(signature-effects.length, 0)
+          hold
+            save built.effects, signature-effects
+      miss save built, built
+    save signatures.{function-name}, built
   back signatures
 
 # THE VARIABLES EVERY TASK SIGNATURE HOLDS, its generics and every variable still
@@ -543,6 +582,31 @@ task refuse-untyped-params
           save at, add(at, 1)
       miss save nothing, 0
 
+# Whether `task-name` fills a `rule`, `theorem`, or `axiom` claim in the program
+task is-claim-proof
+  take st, like infer-state
+  take task-name, like text
+
+  like boolean
+
+  mark private
+
+  walk st.program
+    take one
+    sift one
+      case function
+        link name, name fn-name
+        link claim, name fn-claim
+        link theorem, name fn-theorem
+        link axiom, name fn-axiom
+        fork test
+          and is-equal(fn-name, task-name)
+            or(fn-claim, or(fn-theorem, fn-axiom))
+          hold
+            back true
+      miss save skip-claim, 0
+  back false
+
 # ---- a task ----
 # ONE TASK'S BODY CHECKED against its signature, answered as the statement to keep.
 # A separate-compilation stub carries
@@ -561,8 +625,12 @@ task check-function
       link params
       link body
       link stub
+      link claim
+      link theorem
+      link axiom
       save task-params, params
       save task-body, body
+      save is-kernel-proof, or(claim, or(theorem, or(axiom, is-claim-proof(st, name))))
       fork test, stub
         hold
           back node
@@ -603,7 +671,10 @@ task check-function
         save env.{param.name}, bound-scheme(st, no-vars, param-type)
         save at, add(at, 1)
       check-fallbacks(st, task-params, signature.params)
+      save prev-defer, st.sub.defer-symbolic-indices
+      save st.sub.defer-symbolic-indices, is-kernel-proof
       save node.body, check-body(st, task-body, env, signature.result)
+      save st.sub.defer-symbolic-indices, prev-defer
       save st.current-bounds, make list
       save st.current-generic-names, make hash
       back node

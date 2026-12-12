@@ -51,15 +51,21 @@ load ../compile/node-walk
   find expressions-in
   find statements-in
 
+load ./checker-switches
+  find width-limit
+  find width-limits
+  find width-limit-of
+  find runtime-width-limit-of
+  find is-javascript-target
+
 form literal-findings
   link errors, like list, like diagnostic
   link warnings, like list, like diagnostic
 
-# a width alias of `number` and its exact decimal range (matching `checker-switches.term`)
-form width-range
-  link name, like text
-  link low, like text
-  link high, like text
+# `mark shared` collector so helper writes share one list across all backends (D1)
+form width-diagnostic-sink
+  mark shared
+  link items, like list, like diagnostic
 
 # the width-typed parameters of one task: every parameter's name, and its width or
 # `<>`
@@ -68,36 +74,17 @@ form width-task
   link params, like list, like text
   link widths, like list, like text
 
-task width-ranges
-  like list, like width-range
+task width-hint-for
+  take width, like text
+
+  like text
 
   mark private
 
-  save out, make list
-  push(out, range-of('u8', '0', '255'))
-  push(out, range-of('u16', '0', '65535'))
-  push(out, range-of('u32', '0', '4294967295'))
-  push(out, range-of('u64', '0', '18446744073709551615'))
-  push(out, range-of('i8', '-128', '127'))
-  push(out, range-of('i16', '-32768', '32767'))
-  push(out, range-of('i32', '-2147483648', '2147483647'))
-  push(out, range-of('i64', '-9223372036854775808', '9223372036854775807'))
-  back out
-
-task range-of
-  take name, like text
-  take low, like text
-  take high, like text
-
-  like width-range
-
-  mark private
-
-  back
-    make width-range
-      bind name, name
-      bind low, low
-      bind high, high
+  fork test, or(is-equal(width, 'u128'), is-equal(width, 'i128'))
+    hold
+      back 'use `@term/base/integer/big` (`make-big-integer(\'...\')`) or `@term/base/integer/128` for 128-bit values'
+  back 'use `@term/base/integer/big` (`make-big-integer(\'...\')`) for values outside runtime `number` bounds'
 
 task is-in-file
   take at, like span
@@ -162,6 +149,7 @@ task mismatch
 task check-widths
   take program, like list, like statement
   take file, like text
+  take env, like text
 
   like list, like diagnostic
 
@@ -222,8 +210,9 @@ task check-widths
                 bind widths, widths
             push(tasks, entry)
       miss turn next
-  save out, make list
-  save ranges, width-ranges()
+  save sink
+    make width-diagnostic-sink
+      bind items, make list
 
   # a list literal declared a list of a width (`save ys, like list, like u8 / make
   # list(3, 300)`), or returned as the
@@ -241,24 +230,24 @@ task check-widths
           take inner
           sift inner
             case let
-              check-list-items(ranges, list-width(type), name, init, file, out)
+              check-list-items(list-width(type), name, init, file, env, sink)
             case return
               sift value
                 case some
                   link returned
-                  check-list-items ranges
-                    result-width
+                  check-list-items result-width
                     'the result'
                     returned
                     file
-                    out
+                    env
+                    sink
                 case none
                   save nothing, 0
             miss turn next
       miss turn next
   fork test, and(is-equal(tasks.length, 0), not(any-field))
     hold
-      back out
+      back sink.items
   walk program
     take one
     sift one
@@ -279,21 +268,21 @@ task check-widths
                   walk names
                     take arg-name
                     push(arg-names, arg-name)
-                  check-call(tasks, ranges, called, args, arg-names, file, out)
+                  check-call(tasks, called, args, arg-names, file, env, sink)
                 miss turn next
             case record
               walk fields
                 take field
                 check-field field-table
-                  ranges
                   '{name}/{field.name}'
                   field.name
                   field.value
                   file
-                  out
+                  env
+                  sink
             miss turn next
       miss turn next
-  back out
+  back sink.items
 
 # one key of the field table, answering whether the width is one. Two definitions
 # that give one key different widths
@@ -312,9 +301,9 @@ task note-field-width
 
   save known, false
 
-  walk width-ranges()
-    take range
-    fork test, is-equal(range.name, width)
+  walk width-limits()
+    take limit
+    fork test, is-equal(limit.width, width)
       hold
         save known, true
   fork test, known
@@ -334,12 +323,12 @@ task check-field
     like hash
       like text
       like text
-  take ranges, like list, like width-range
   take key, like text
   take field-name, like text
   take given, like expression
   take file, like text
-  take out, like list, like diagnostic
+  take env, like text
+  take sink, like width-diagnostic-sink
 
   like void
 
@@ -352,17 +341,18 @@ task check-field
       save width, table.get(key)
   fork test, is-unequal(width, '')
     hold
-      check-in-width(ranges, width, field-name, given, file, out)
+      check-in-width(width, field-name, given, file, env, sink)
 
-# a literal is inside the width of what it is put in, named `name`. Anything but an
-# integer literal is not checked here
+# a literal is inside both the mathematical width AND the honest runtime-backed
+# range of `width` on `env`, so checked programs never silently truncate `u64`,
+# `u128`, or `i128` at runtime
 task check-in-width
-  take ranges, like list, like width-range
   take width, like text
   take name, like text
   take given, like expression
   take file, like text
-  take out, like list, like diagnostic
+  take env, like text
+  take sink, like width-diagnostic-sink
 
   like void
 
@@ -371,19 +361,40 @@ task check-in-width
   sift given
     case integer
       save exact, exact-of(value, digits)
-      walk ranges
-        take range
-        fork test, is-equal(range.name, width)
-          hold
-            save low, make-big-integer(range.low)
-            save high, make-big-integer(range.high)
-            fork test
-              or is-below(big-compare(exact, low), 0)
-                is-above(big-compare(exact, high), 0)
-              hold
-                save shown, exact.text()
-                push out
-                  mismatch(file, span, '{shown} is outside `{width}` ({range.low} to {range.high}), the width of "{name}"', '')
+      sift width-limit-of(width)
+        case some
+          link math-limit
+          save math-low, make-big-integer(math-limit.low)
+          save math-high, make-big-integer(math-limit.high)
+          fork test
+            or is-below(big-compare(exact, math-low), 0)
+              is-above(big-compare(exact, math-high), 0)
+            hold
+              save shown, exact.text()
+              push sink.items
+                mismatch(file, span, '{shown} is outside `{width}` ({math-limit.low} to {math-limit.high}), the width of "{name}"', '')
+              back
+          sift runtime-width-limit-of(width, env)
+            case some
+              link runtime-limit
+              save runtime-low, make-big-integer(runtime-limit.low)
+              save runtime-high, make-big-integer(runtime-limit.high)
+              fork test
+                or is-below(big-compare(exact, runtime-low), 0)
+                  is-above(big-compare(exact, runtime-high), 0)
+                hold
+                  save shown, exact.text()
+                  save cap-hint, width-hint-for(width)
+                  push sink.items
+                    mismatch
+                      file
+                      span
+                      '{shown} exceeds the runtime-representable `{width}` range ({runtime-limit.low} to {runtime-limit.high}) of "{name}"'
+                      cap-hint
+            case none
+              save no-runtime-limit, 0
+        case none
+          save no-math-limit, 0
     miss save nothing, 0
 
 # the width of a list type's element when it is a number of a width (`like list,
@@ -410,12 +421,12 @@ task list-width
 
 # each literal item of a list literal built as a list of a width is inside the width
 task check-list-items
-  take ranges, like list, like width-range
   take width, like text
   take name, like text
   take given, like expression
   take file, like text
-  take out, like list, like diagnostic
+  take env, like text
+  take sink, like width-diagnostic-sink
 
   like void
 
@@ -428,19 +439,19 @@ task check-list-items
     case array
       walk items
         take item
-        check-in-width(ranges, width, name, item, file, out)
+        check-in-width(width, name, item, file, env, sink)
     miss save nothing, 0
 
 task check-call
   take tasks, like list, like width-task
-  take ranges, like list, like width-range
   take called, like text
   take args, like list, like expression
   take labels, like list, like text
   take file, like text
-  take out, like list, like diagnostic
+  take env, like text
+  take sink, like width-diagnostic-sink
 
-  like list, like diagnostic
+  like void
 
   mark private
 
@@ -454,7 +465,7 @@ task check-call
         save found, index
   fork test, is-below(found, 0)
     hold
-      back out
+      back
   save target, get(tasks, found)
   save position, 0
 
@@ -478,25 +489,8 @@ task check-call
     fork test, is-equal(width, '')
       hold
         turn next
-    sift arg
-      case integer
-        save exact, exact-of(value, digits)
-        walk ranges
-          take range
-          fork test, is-equal(range.name, width)
-            hold
-              save low, make-big-integer(range.low)
-              save high, make-big-integer(range.high)
-              fork test
-                or is-below(big-compare(exact, low), 0)
-                  is-above(big-compare(exact, high), 0)
-                hold
-                  save shown, exact.text()
-                  save param-name, get(target.params, index)
-                  push out
-                    mismatch(file, span, '{shown} is outside `{width}` ({range.low} to {range.high}), the width of "{param-name}"', '')
-      miss turn next
-  back out
+    save param-name, get(target.params, index)
+    check-in-width(width, param-name, arg, file, env, sink)
 
 # a literal's exact value: its digits when it has them (past 2^53 too), else its
 # number
@@ -526,9 +520,7 @@ task check-literals
 
   like literal-findings
 
-  save javascript
-    or is-equal(env, '')
-      or(is-equal(env, 'node'), or(is-equal(env, 'browser'), or(is-equal(env, 'cloudflare'), is-equal(env, 'webview'))))
+  save javascript, is-javascript-target(env)
   save errors, make list
   save warnings, make list
   save past-safe, make-big-integer('9007199254740991')
@@ -584,7 +576,7 @@ task check-literals
                 save found.severity, make warning
                 push(warnings, found)
       miss turn next
-  walk check-widths(program, file)
+  walk check-widths(program, file, env)
     take one
     push(errors, one)
   back
