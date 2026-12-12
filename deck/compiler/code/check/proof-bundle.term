@@ -130,6 +130,12 @@ form proof-replay-verdict
   link bundle-digest, like text
   link replayed-count, like number
   link failed-count, like number
+  link skipped-count, like number
+    need false
+  link assumed-count, like number
+    need false
+  link total-obligations, like number
+    need false
   link errors, like list, like text
 
 form spec-lock-verdict
@@ -874,14 +880,17 @@ task encode-deck-proof-bundle
   save out, set-field(out, 'manifest', encode-manifest-object(bundle.manifest))
   back json-stringify(out)
 
-task verify-deck-proof-bundle
+task verify-deck-proof-bundle-with-policy
   take bundle-json, like text
   take live-file-hashes
     like hash
       like text
       like text
+  take require-full-replay, like boolean
 
   like proof-replay-verdict
+
+  mark private
 
   save errors, like list, like text
     make list
@@ -904,6 +913,9 @@ task verify-deck-proof-bundle
           bind bundle-digest, ''
           bind replayed-count, 0
           bind failed-count, 0
+          bind skipped-count, 0
+          bind assumed-count, 0
+          bind total-obligations, 0
           bind errors, errors
   save digest-value, get-field(parsed, 'bundleDigest')
   save manifest-value, get-field(parsed, 'manifest')
@@ -917,6 +929,9 @@ task verify-deck-proof-bundle
           bind bundle-digest, ''
           bind replayed-count, 0
           bind failed-count, 0
+          bind skipped-count, 0
+          bind assumed-count, 0
+          bind total-obligations, 0
           bind errors, errors
   save claimed-digest, as-text(digest-value)
   save decoded, make none
@@ -938,6 +953,9 @@ task verify-deck-proof-bundle
           bind bundle-digest, claimed-digest
           bind replayed-count, 0
           bind failed-count, 0
+          bind skipped-count, 0
+          bind assumed-count, 0
+          bind total-obligations, 0
           bind errors, errors
   sift decoded
     case none
@@ -948,6 +966,9 @@ task verify-deck-proof-bundle
           bind bundle-digest, claimed-digest
           bind replayed-count, 0
           bind failed-count, 0
+          bind skipped-count, 0
+          bind assumed-count, 0
+          bind total-obligations, 0
           bind errors, errors
     case some
       link manifest
@@ -958,7 +979,11 @@ task verify-deck-proof-bundle
       fork test, not(manifest.lean.hygiene-ok)
         hold
           errors.push('lean export failed anti-tamper hygiene gate (lean.hygiene-ok is false)')
-      walk sort-text-list(manifest.files.keys())
+      save file-keys, sort-text-list(manifest.files.keys())
+      fork test, is-equal(file-keys.length, 0)
+        hold
+          errors.push('deck.proof protects an empty file set (0 files)')
+      walk file-keys
         take file-path
         save expected-hash, manifest.files.get(file-path)
         fork test, not(live-file-hashes.has(file-path))
@@ -988,13 +1013,72 @@ task verify-deck-proof-bundle
             save failed, add(failed, 1)
             errors.push('replay artifact #{artifact-index} failed exact BigInt cert-tcb verification')
         save artifact-index, add(artifact-index, 1)
+
+      # explicit obligation accounting: replayed vs skipped vs assumed
+      save total-obligations, manifest.obligations.total
+      save assumed
+        add
+          manifest.obligations.baselined
+          add
+            manifest.ledger.axioms.length
+            add(manifest.ledger.unending.length, manifest.ledger.roaming.length)
+      save backed-count, add(replayed, manifest.lean.checked)
+      save skipped, 0
+      fork test, is-above(manifest.obligations.proven, backed-count)
+        hold
+          save skipped, subtract(manifest.obligations.proven, backed-count)
+
+      # refuse empty obligation subsets and failed/open obligations
+      fork test
+        and
+          is-maximum(total-obligations, 0)
+          and(is-equal(manifest.replay-artifacts.length, 0), is-equal(manifest.lean.checked, 0))
+        hold
+          errors.push('deck.proof contains an empty obligation subset (0 total obligations, 0 replay artifacts, 0 Lean proofs)')
+      fork test, or(is-above(manifest.obligations.failed, 0), is-above(manifest.obligations.open.length, 0))
+        hold
+          errors.push('deck.proof reports unresolved obligations ({manifest.obligations.failed} failed, {manifest.obligations.open.length} open)')
+      fork test, require-full-replay
+        hold
+          fork test, is-above(skipped, 0)
+            hold
+              errors.push('deck.proof has {skipped} proven obligation(s) skipped from exact replay or Lean verification')
+          fork test, is-above(assumed, 0)
+            hold
+              errors.push('deck.proof relies on {assumed} assumed/baselined/waived ledger item(s)')
       back
         make proof-replay-verdict
           bind ok, and(is-equal(errors.length, 0), is-equal(failed, 0))
           bind bundle-digest, claimed-digest
           bind replayed-count, replayed
           bind failed-count, failed
+          bind skipped-count, skipped
+          bind assumed-count, assumed
+          bind total-obligations, total-obligations
           bind errors, errors
+
+task verify-deck-proof-bundle
+  take bundle-json, like text
+  take live-file-hashes
+    like hash
+      like text
+      like text
+
+  like proof-replay-verdict
+
+  back verify-deck-proof-bundle-with-policy(bundle-json, live-file-hashes, false)
+
+# strict offline verifier requiring zero skipped obligations and zero assumed/baselined items
+task verify-deck-proof-bundle-strict
+  take bundle-json, like text
+  take live-file-hashes
+    like hash
+      like text
+      like text
+
+  like proof-replay-verdict
+
+  back verify-deck-proof-bundle-with-policy(bundle-json, live-file-hashes, true)
 
 # ---- human-owned `--lock-specs` extraction & verification ----
 task cst-canonical-node
@@ -1100,13 +1184,70 @@ task cst-second-word
       back ''
     miss back ''
 
-task collect-specs-from-file
-  take file-path, like text
-  take source-text, like text
-  take out
+task is-rule-spec-clause
+  take head, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or
+      is-equal(head, 'head')
+      or
+        is-equal(head, 'seat')
+        or
+          is-equal(head, 'have')
+          or(is-equal(head, 'show'), is-equal(head, 'mark'))
+
+task is-task-signature-clause
+  take head, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or
+      is-equal(head, 'head')
+      or
+        is-equal(head, 'take')
+        or
+          is-equal(head, 'slot')
+          or
+            is-equal(head, 'like')
+            or(is-equal(head, 'need'), is-equal(head, 'mark'))
+
+task is-form-shape-clause
+  take head, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or
+      is-equal(head, 'head')
+      or
+        is-equal(head, 'like')
+        or
+          is-equal(head, 'link')
+          or
+            is-equal(head, 'slot')
+            or(is-equal(head, 'case'), is-equal(head, 'mark'))
+
+# `mark shared` collector for extracted spec hashes (D1 value-semantics safe)
+form spec-hash-sink
+  mark shared
+  link entries
     like hash
       like text
       like text
+
+task collect-specs-from-file
+  take file-path, like text
+  take source-text, like text
+  take sink, like spec-hash-sink
 
   like void
 
@@ -1121,7 +1262,7 @@ task collect-specs-from-file
   fork test, not(parsed.ok)
     hold
       save fallback-key, '{file-path}::__unparseable__'
-      save out.{fallback-key}, digest-sha256-text(trim(replace-all(source-text, '\r', '')))
+      save sink.entries.{fallback-key}, digest-sha256-text(trim(replace-all(source-text, '\r', '')))
       back
   save rule-counter, 0
 
@@ -1131,6 +1272,8 @@ task collect-specs-from-file
       walk root-nodes
         take top
         save top-head, cst-node-head(top)
+        # 1. Rules: lock the rule statement (`head`, `seat`, `have`, `show`, `mark`)
+        #    separately from agent-editable proof body steps (`fold`, `step`, `use`, `cite`)
         fork test, is-equal(top-head, 'rule')
           hold
             save rule-name, cst-second-word(top)
@@ -1138,8 +1281,54 @@ task collect-specs-from-file
               hold
                 save rule-name, 'rule_{rule-counter}'
             save rule-counter, add(rule-counter, 1)
+            save statement-parts, like list, like text
+              make list
+            statement-parts.push('rule:{rule-name}')
+            sift top
+              case group
+                link nodes, name rule-nodes
+                save child-index, 2
+                walk test
+                  hook test, is-below(child-index, rule-nodes.length)
+                  hook hold
+                    save child, get(rule-nodes, child-index)
+                    save child-head, cst-node-head(child)
+                    fork test, is-rule-spec-clause(child-head)
+                      hold
+                        statement-parts.push(cst-canonical-node(child))
+                    save child-index, add(child-index, 1)
+              miss save no-rule-group, 0
             save key, '{file-path}::rule::{rule-name}'
-            save out.{key}, digest-sha256-text(cst-canonical-node(top))
+            save sink.entries.{key}, digest-sha256-text(join(statement-parts, '|'))
+        # 2. Forms: lock field, slot, variant case, type parameter, and mark shapes
+        #    separately from `wear` method implementation bodies
+        fork test, is-equal(top-head, 'form')
+          hold
+            save form-name, cst-second-word(top)
+            fork test, is-unequal(form-name, '')
+              hold
+                save shape-parts, like list, like text
+                  make list
+                shape-parts.push('form:{form-name}')
+                sift top
+                  case group
+                    link nodes, name form-nodes
+                    save child-index, 2
+                    walk test
+                      hook test, is-below(child-index, form-nodes.length)
+                      hook hold
+                        save child, get(form-nodes, child-index)
+                        save child-head, cst-node-head(child)
+                        fork test, is-form-shape-clause(child-head)
+                          hold
+                            shape-parts.push(cst-canonical-node(child))
+                        save child-index, add(child-index, 1)
+                  miss save no-form-group, 0
+                save key, '{file-path}::form::{form-name}'
+                save sink.entries.{key}, digest-sha256-text(join(shape-parts, '|'))
+        # 3. Tasks: lock task signature (`head`/`take`/`slot`/`like`/`need`/`mark`),
+        #    every `have`/`must`/`down` contract clause, AND the exact clause counts
+        #    separately from executable body statements
         fork test, is-equal(top-head, 'task')
           hold
             save task-name, cst-second-word(top)
@@ -1149,31 +1338,42 @@ task collect-specs-from-file
             sift top
               case group
                 link nodes, name task-nodes
+                save signature-parts, like list, like text
+                  make list
+                signature-parts.push('task:{task-name}')
                 save have-index, 0
                 save must-index, 0
                 save down-index, 0
-                save child-index, 1
+                save child-index, 2
                 walk test
                   hook test, is-below(child-index, task-nodes.length)
                   hook hold
                     save child, get(task-nodes, child-index)
                     save child-head, cst-node-head(child)
+                    fork test, is-task-signature-clause(child-head)
+                      hold
+                        signature-parts.push(cst-canonical-node(child))
                     fork test, is-equal(child-head, 'have')
                       hold
                         save key, '{file-path}::task::{task-name}::have[{have-index}]'
-                        save out.{key}, digest-sha256-text(cst-canonical-node(child))
+                        save sink.entries.{key}, digest-sha256-text(cst-canonical-node(child))
                         save have-index, add(have-index, 1)
                     fork test, is-equal(child-head, 'must')
                       hold
                         save key, '{file-path}::task::{task-name}::must[{must-index}]'
-                        save out.{key}, digest-sha256-text(cst-canonical-node(child))
+                        save sink.entries.{key}, digest-sha256-text(cst-canonical-node(child))
                         save must-index, add(must-index, 1)
                     fork test, is-equal(child-head, 'down')
                       hold
                         save key, '{file-path}::task::{task-name}::down[{down-index}]'
-                        save out.{key}, digest-sha256-text(cst-canonical-node(child))
+                        save sink.entries.{key}, digest-sha256-text(cst-canonical-node(child))
                         save down-index, add(down-index, 1)
                     save child-index, add(child-index, 1)
+                save signature-key, '{file-path}::task::{task-name}::signature'
+                save sink.entries.{signature-key}, digest-sha256-text(join(signature-parts, '|'))
+                save counts-key, '{file-path}::task::{task-name}::contract-counts'
+                save sink.entries.{counts-key}
+                  digest-sha256-text('have={have-index}|must={must-index}|down={down-index}')
               miss save task-name, task-name
 
 task extract-spec-hashes
@@ -1186,17 +1386,13 @@ task extract-spec-hashes
     like text
     like text
 
-  mark private
-
-  save out
-    like hash
-      like text
-      like text
-    make hash
+  save sink
+    make spec-hash-sink
+      bind entries, make hash
   walk sort-text-list(file-sources.keys())
     take file-path
-    collect-specs-from-file(file-path, file-sources.get(file-path), out)
-  back out
+    collect-specs-from-file(file-path, file-sources.get(file-path), sink)
+  back sink.entries
 
 task compute-spec-lock-digest
   take spec-hashes
@@ -1211,6 +1407,10 @@ task compute-spec-lock-digest
     like hash
       like text
       like text
+  take immutable-file-hashes
+    like hash
+      like text
+      like text
 
   like text
 
@@ -1220,7 +1420,55 @@ task compute-spec-lock-digest
   save body, set-field(body, 'specHashes', encode-text-map(spec-hashes))
   save body, set-field(body, 'leanDefinitionHashes', encode-text-map(lean-definition-hashes))
   save body, set-field(body, 'theoremSignatures', encode-text-map(theorem-signatures))
+  fork test, is-above(immutable-file-hashes.keys().length, 0)
+    hold
+      save body, set-field(body, 'immutableFileHashes', encode-text-map(immutable-file-hashes))
   back digest-sha256-text('term-spec-lock/1|{json-stringify(body)}')
+
+task build-spec-lock-manifest-with-immutable-files
+  take file-sources
+    like hash
+      like text
+      like text
+  take immutable-file-paths, like list, like text
+  take lean-definition-hashes
+    like hash
+      like text
+      like text
+  take theorem-signatures
+    like hash
+      like text
+      like text
+
+  like text
+
+  save spec-hashes, extract-spec-hashes(file-sources)
+  save sorted-definitions, copy-sorted-text-hash(lean-definition-hashes)
+  save sorted-signatures, copy-sorted-text-hash(theorem-signatures)
+  save immutable-hashes
+    like hash
+      like text
+      like text
+    make hash
+  walk sort-text-list(immutable-file-paths)
+    take file-path
+    fork test, file-sources.has(file-path)
+      hold
+        save normalized, replace-all(file-sources.get(file-path), '\r', '')
+        save immutable-hashes.{file-path}, digest-sha256-text(normalized)
+  save lock-digest
+    compute-spec-lock-digest(spec-hashes, sorted-definitions, sorted-signatures, immutable-hashes)
+
+  save out, make-object()
+  save out, set-field(out, 'schemaVersion', from-text('term-spec-lock/1'))
+  save out, set-field(out, 'lockDigest', from-text(lock-digest))
+  save out, set-field(out, 'specHashes', encode-text-map(spec-hashes))
+  save out, set-field(out, 'leanDefinitionHashes', encode-text-map(sorted-definitions))
+  save out, set-field(out, 'theoremSignatures', encode-text-map(sorted-signatures))
+  fork test, is-above(immutable-hashes.keys().length, 0)
+    hold
+      save out, set-field(out, 'immutableFileHashes', encode-text-map(immutable-hashes))
+  back json-stringify(out)
 
 task build-spec-lock-manifest
   take file-sources
@@ -1238,18 +1486,14 @@ task build-spec-lock-manifest
 
   like text
 
-  save spec-hashes, extract-spec-hashes(file-sources)
-  save sorted-definitions, copy-sorted-text-hash(lean-definition-hashes)
-  save sorted-signatures, copy-sorted-text-hash(theorem-signatures)
-  save lock-digest, compute-spec-lock-digest(spec-hashes, sorted-definitions, sorted-signatures)
-
-  save out, make-object()
-  save out, set-field(out, 'schemaVersion', from-text('term-spec-lock/1'))
-  save out, set-field(out, 'lockDigest', from-text(lock-digest))
-  save out, set-field(out, 'specHashes', encode-text-map(spec-hashes))
-  save out, set-field(out, 'leanDefinitionHashes', encode-text-map(sorted-definitions))
-  save out, set-field(out, 'theoremSignatures', encode-text-map(sorted-signatures))
-  back json-stringify(out)
+  save empty-immutable, like list, like text
+    make list
+  back
+    build-spec-lock-manifest-with-immutable-files
+      bind file-sources, file-sources
+      bind immutable-file-paths, empty-immutable
+      bind lean-definition-hashes, lean-definition-hashes
+      bind theorem-signatures, theorem-signatures
 
 task verify-spec-lock
   take lock-json, like text
@@ -1292,12 +1536,14 @@ task verify-spec-lock
   save locked-specs, decode-text-map(get-field(parsed, 'specHashes'))
   save locked-definitions, decode-text-map(get-field(parsed, 'leanDefinitionHashes'))
   save locked-signatures, decode-text-map(get-field(parsed, 'theoremSignatures'))
+  save locked-immutable, decode-text-map(get-field(parsed, 'immutableFileHashes'))
   save claimed-digest-value, get-field(parsed, 'lockDigest')
 
   fork test, is-text(claimed-digest-value)
     hold
       save claimed-digest, as-text(claimed-digest-value)
-      save expected-digest, compute-spec-lock-digest(locked-specs, locked-definitions, locked-signatures)
+      save expected-digest
+        compute-spec-lock-digest(locked-specs, locked-definitions, locked-signatures, locked-immutable)
       fork test, is-unequal(claimed-digest, expected-digest)
         hold
           drifts.push('spec-lock digest mismatch: claimed {claimed-digest}, recomputed {expected-digest}')
@@ -1307,7 +1553,7 @@ task verify-spec-lock
   save locked-count, 0
   save checked-count, 0
 
-  # 1. Human-owned `have` / `must` / `down` / `rule` AST hashes
+  # 1. Human-owned `have` / `must` / `down` / `rule` / task signature / form shape AST hashes
   walk sort-text-list(locked-specs.keys())
     take key
     save locked-count, add(locked-count, 1)
@@ -1321,7 +1567,22 @@ task verify-spec-lock
         fork test, is-unequal(actual, expected)
           hold
             drifts.push('spec drift on {key}: expected {expected}, got {actual}')
-  # 2. Lean definition SHA-256 hashes
+  # 2. Human-owned immutable file digests (separate from agent-editable proof bodies)
+  walk sort-text-list(locked-immutable.keys())
+    take file-path
+    save locked-count, add(locked-count, 1)
+    save checked-count, add(checked-count, 1)
+    save expected, locked-immutable.get(file-path)
+    fork test, not(live-file-sources.has(file-path))
+      hold
+        drifts.push('immutable spec file missing: {file-path}')
+      miss
+        save normalized, replace-all(live-file-sources.get(file-path), '\r', '')
+        save actual, digest-sha256-text(normalized)
+        fork test, is-unequal(actual, expected)
+          hold
+            drifts.push('immutable spec file drift on {file-path}: expected {expected}, got {actual}')
+  # 3. Lean definition SHA-256 hashes
   walk sort-text-list(locked-definitions.keys())
     take key
     save locked-count, add(locked-count, 1)
@@ -1335,7 +1596,7 @@ task verify-spec-lock
         fork test, is-unequal(actual, expected)
           hold
             drifts.push('lean definition hash drift on {key}: expected {expected}, got {actual}')
-  # 3. Theorem signature locks
+  # 4. Theorem signature locks
   walk sort-text-list(locked-signatures.keys())
     take key
     save locked-count, add(locked-count, 1)
@@ -1349,6 +1610,10 @@ task verify-spec-lock
         fork test, is-unequal(actual, expected)
           hold
             drifts.push('theorem signature drift on {key}: expected "{expected}", got "{actual}"')
+  # 5. Refuse empty expected lock sets (fail-closed)
+  fork test, is-equal(locked-count, 0)
+    hold
+      drifts.push('spec-lock manifest contains an empty expected lock set (0 locked items)')
   back
     make spec-lock-verdict
       bind ok, is-equal(drifts.length, 0)
