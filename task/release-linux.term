@@ -215,14 +215,29 @@ bind crate-bin-name, take crate-root, like text
     role typescript
       ((toml_) => { const bin_ = /\[\[bin\]\][\s\S]*?\bname\s*=\s*"([^"]+)"/.exec(toml_); if (bin_) return bin_[1]; const pkg_ = /\[package\][\s\S]*?\bname\s*=\s*"([^"]+)"/.exec(toml_); return pkg_ ? pkg_[1] : "term" })(require("node:fs").readFileSync(require("node:path").join($crate-root, "Cargo.toml"), "utf8"))
 
-# copy the crate into a clean upload directory (leaving out any local target/,
-# .cargo/config.toml or emit.json)
+# copy the full multi-crate workspace into a clean upload directory (leaving out
+# any local target/, .cargo/config.toml or emit.json)
 bind prepare-crate-upload, take from, like text
   take into, like text
   like void
   case node
     role typescript
-      ((fs_, path_) => { fs_.rmSync($into, { recursive: true, force: true }); fs_.cpSync($from, $into, { recursive: true, filter: (source_) => { const rel_ = path_.relative($from, source_).split(path_.sep).join("/"); if (rel_ === "") return true; if (rel_ === "target" || rel_.startsWith("target/")) return false; if (rel_ === ".cargo/config.toml" || rel_ === "emit.json") return false; return true } }) })(require("node:fs"), require("node:path"))
+      ((fs_, path_) => {
+        const sourceRoot_ = {from}
+        const destinationRoot_ = {into}
+        fs_.rmSync(destinationRoot_, { recursive: true, force: true })
+        fs_.cpSync(sourceRoot_, destinationRoot_, {
+          recursive: true,
+          filter: (source_) => {
+            const rel_ = path_.relative(sourceRoot_, source_).split(path_.sep).join("/")
+            if (rel_ === "") return true
+            if (rel_.split("/").includes("target")) return false
+            if (rel_ === ".cargo/config.toml" || rel_.endsWith("/.cargo/config.toml")) return false
+            if (rel_ === "emit.json" || rel_.endsWith("/emit.json")) return false
+            return true
+          },
+        })
+      })(require("node:fs"), require("node:path"))
 
 # the library TERM_MACHINE_MODULE names, from the folder the person typed the
 # command in (INIT_CWD, which pnpm sets)
@@ -425,21 +440,92 @@ task tools-script
 
   back lines.join('\n')
 
-# compile the emitted Rust crate in release mode inside `rust:1-bookworm` (Debian
-# 12, glibc <= 2.36) when Docker is
-# available, failing closed if any linked GLIBC symbol exceeds 2.36; falls back
-# cleanly to host cargo if Docker is off
+form linux-cargo-tuning
+  link jobs, like text
+  link codegen-units, like text
+  link opt-level, like text
+  link timings, like boolean
+
+task resolve-linux-cargo-tuning
+  like linux-cargo-tuning
+
+  save raw-jobs, trimmed(variable('TERM_EC2_CARGO_JOBS'))
+  save jobs, raw-jobs
+  fork test
+    hook test, is-equal(jobs, '')
+    hold
+      save jobs, 'auto'
+
+  save raw-cgu, trimmed(variable('TERM_EC2_CODEGEN_UNITS'))
+  save codegen-units, raw-cgu
+  fork test
+    hook test, is-equal(codegen-units, '')
+    hold
+      save codegen-units, 'auto'
+
+  save opt-level, trimmed(variable('TERM_EC2_OPT_LEVEL'))
+  save raw-timings, trimmed(variable('TERM_EC2_CARGO_TIMINGS'))
+  save timings, and(is-unequal(raw-timings, '0'), is-unequal(raw-timings, 'false'))
+
+  back
+    make linux-cargo-tuning
+      bind jobs, jobs
+      bind codegen-units, codegen-units
+      bind opt-level, opt-level
+      bind timings, timings
+
+# compile the emitted Rust workspace in release mode inside `rust:1-bookworm`
+# (Debian 12, glibc <= 2.36) when Docker is available, failing closed if any
+# linked GLIBC symbol exceeds 2.36; falls back cleanly to host cargo if Docker
+# is off. Cargo parallelism, codegen units, opt-level, and --timings are
+# parameterized by TERM_EC2_CARGO_JOBS / TERM_EC2_CODEGEN_UNITS /
+# TERM_EC2_OPT_LEVEL (defaulting to vCPU-scaled nproc values).
 task build-script
   take bin-name, like text
+  take tuning, like linux-cargo-tuning
+    fall resolve-linux-cargo-tuning()
   like text
 
   save remote, remote-folder()
+  save timings-flag, ''
+  fork test
+    hook test, tuning.timings
+    hold
+      save timings-flag, ' --timings'
+
+  save docker-opt-env, ''
+  save host-opt-env, ''
+  fork test
+    hook test, is-unequal(tuning.opt-level, '')
+    hold
+      save docker-opt-env, ' -e CARGO_PROFILE_RELEASE_OPT_LEVEL={tuning.opt-level}'
+      save host-opt-env, ' CARGO_PROFILE_RELEASE_OPT_LEVEL={tuning.opt-level}'
+
   save lines, make list
   lines.push('set -eu')
   lines.push('root="$HOME/{remote}"')
+  lines.push('host_cpus=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)')
+
+  fork test
+    hook test, is-equal(tuning.jobs, 'auto')
+    hold
+      lines.push('cargo_jobs="$host_cpus"')
+    miss
+      lines.push('cargo_jobs="{tuning.jobs}"')
+
+  fork test
+    hook test, is-equal(tuning.codegen-units, 'auto')
+    hold
+      lines.push('cargo_cgu="$cargo_jobs"')
+      lines.push('if [ "$cargo_cgu" -lt 4 ] 2>/dev/null; then cargo_cgu=4; fi')
+      lines.push('if [ "$cargo_cgu" -gt 16 ] 2>/dev/null; then cargo_cgu=16; fi')
+    miss
+      lines.push('cargo_cgu="{tuning.codegen-units}"')
+
+  lines.push('echo "cargo tuning: cpus=$host_cpus jobs=$cargo_jobs cgu=$cargo_cgu opt={tuning.opt-level} timings={tuning.timings}"')
   lines.push 'if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then'
   lines.push('  mkdir -p "$root/cargo"')
-  lines.push '  docker run --rm -u "$(id -u):$(id -g)" -v "$root/crate:/term-build/crate" -v "$root/cargo:/term-build/cargo" -w /term-build/crate -e HOME=/term-build -e CARGO_HOME=/term-build/cargo -e RUSTFLAGS="-Awarnings --remap-path-prefix=/term-build=/term-build" -e CARGO_BUILD_JOBS=2 -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4 rust:1-bookworm cargo build --release --locked --quiet'
+  lines.push '  docker run --rm -u "$(id -u):$(id -g)" -v "$root/crate:/term-build/crate" -v "$root/cargo:/term-build/cargo" -w /term-build/crate -e HOME=/term-build -e CARGO_HOME=/term-build/cargo -e RUSTFLAGS="-Awarnings --remap-path-prefix=/term-build=/term-build" -e CARGO_BUILD_JOBS="$cargo_jobs" -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS="$cargo_cgu"{docker-opt-env} rust:1-bookworm cargo build --release --locked --quiet{timings-flag}'
   lines.push('  bin_path="$root/crate/target/release/{bin-name}"')
   lines.push '  if [ ! -f "$bin_path" ] && [ -f "$root/crate/target/release/term" ]; then bin_path="$root/crate/target/release/term"; fi'
   lines.push '  max_glibc=$(readelf -sW "$bin_path" 2>/dev/null | grep -oE \'GLIBC_[0-9]+\\.[0-9]+\' | sed \'s/^GLIBC_//\' | sort -Vu | tail -n 1 || true)'
@@ -448,7 +534,7 @@ task build-script
   lines.push('    exit 1')
   lines.push('  fi')
   lines.push('else')
-  lines.push '  cd "$root/crate" && RUSTFLAGS="-Awarnings --remap-path-prefix=$HOME=/term-build" CARGO_BUILD_JOBS=2 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4 cargo build --release --locked --quiet'
+  lines.push '  cd "$root/crate" && RUSTFLAGS="-Awarnings --remap-path-prefix=$HOME=/term-build" CARGO_BUILD_JOBS="$cargo_jobs" CARGO_PROFILE_RELEASE_CODEGEN_UNITS="$cargo_cgu"{host-opt-env} cargo build --release --locked --quiet{timings-flag}'
   lines.push('fi')
 
   back lines.join('\n')
@@ -523,13 +609,24 @@ task work-on-linux
 
   # 3 build the native binary with cargo in release mode inside Debian 12 Bookworm
   # (glibc <= 2.36), or host fallback
+  save tuning, resolve-linux-cargo-tuning()
   save built
-    machine-run(machines, machine, build-script(context.bin-name), 2400000)
+    machine-run(machines, machine, build-script(context.bin-name, tuning), 2400000)
 
   fork test
     hook test, not(is-exit-zero(built))
     hold
       raise-error 'term was not built on {context.platform}:\n{tail-text('{ran-stdout(built)}{ran-stderr(built)}')}'
+
+  fork test
+    hook test, tuning.timings
+    hold
+      save timing-dest
+        node-path.join(node-path.dirname(context.stage), '{context.platform}-cargo-timing.html')
+      machine-ship-out machines
+        machine
+        '{remote}/crate/target/cargo-timings/cargo-timing.html'
+        timing-dest
 
   # with --early, the stage is only now staged: everything above ran while the
   # release built and packed
