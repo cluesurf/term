@@ -588,6 +588,11 @@ form swift-state
       like text
   # proof-driven overflow and bounds elision state (computed once per module)
   link elision, like elision-facts
+  # local closures handed to a raising record field or raising call slot
+  link local-raising-slots
+    like hash
+      like text
+      like boolean
 
 task new-swift-state
   take needs
@@ -644,6 +649,7 @@ task new-swift-state
       bind parallel-index, ''
       bind parallel-slots, make hash
       bind elision, empty-elision-facts()
+      bind local-raising-slots, make hash
 
 # ---- zero-cost proof / Prop / mult-0 erasure predicates ----
 task swift-is-erased-record-type
@@ -2540,6 +2546,96 @@ task async-value-call
       save nothing, 0
   back false
 
+# local variables passed into a raising record field or raising call slot in the
+# current body so a `save f, task ...` closure is emitted `throws` natively
+task collect-swift-raising-slots
+  take body, like list, like statement
+  take facts, like swift-facts
+
+  like hash
+    like text
+    like boolean
+
+  mark private
+
+  save out, make hash
+  walk block-handles(body)
+    take handle
+    collect-swift-raising-in(handle, facts, out)
+  back out
+
+task collect-swift-raising-in
+  take handle, like node-handle
+  take facts, like swift-facts
+  take out
+    like hash
+      like text
+      like boolean
+
+  mark private
+
+  sift handle
+    case expression-handle
+      link held
+      sift held
+        case closure
+          back
+        case record
+          link name, name record-name
+          link fields, name record-fields
+          fork test, facts.record-fields.has(record-name)
+            hold
+              save declared, facts.record-fields.get(record-name)
+              walk record-fields
+                take field
+                save var-name, variable-name-of(field.value)
+                fork test, is-unequal(var-name, '')
+                  hold
+                    walk declared
+                      take one
+                      fork test
+                        and is-equal(one.name, field.name)
+                          type-raises(make(some, one.type))
+                        hold
+                          out.set(var-name, true)
+          fork test, facts.variant-case-fields.has(record-name)
+            hold
+              save declared, facts.variant-case-fields.get(record-name)
+              walk record-fields
+                take field
+                save var-name, variable-name-of(field.value)
+                fork test, is-unequal(var-name, '')
+                  hold
+                    walk declared
+                      take one
+                      fork test
+                        and is-equal(one.name, field.name)
+                          type-raises(make(some, one.type))
+                        hold
+                          out.set(var-name, true)
+        case call
+          link callee, name call-callee
+          link args, name call-args
+          save callee-name, variable-name-of(call-callee)
+          fork test, and(is-unequal(callee-name, ''), facts.function-params.has(callee-name))
+            hold
+              save params, facts.function-params.get(callee-name)
+              walk call-args
+                take arg
+                take at
+                save var-name, variable-name-of(arg)
+                fork test, and(is-unequal(var-name, ''), is-below(at, params.length))
+                  hold
+                    save param, get(params, at)
+                    fork test, type-raises(param.type)
+                      hold
+                        out.set(var-name, true)
+        miss save nothing, 0
+    miss save nothing, 0
+  walk node-children(handle, type-and-span())
+    take child
+    collect-swift-raising-in(child, facts, out)
+
 # WHETHER A VALUE PUT IN A TASK-TYPED PLACE CAN RAISE when called: too wide only
 # adds a `try` to a call that never throws
 task value-raises
@@ -2577,7 +2673,10 @@ task value-raises
           back true
       walk names-in(block-handles(closure-body))
         take name
-        fork test, or(facts.throwing.has(name), st.raising-slots.has(name))
+        fork test
+          or
+            and(not(is-bound(name, st)), facts.throwing.has(name))
+            st.raising-slots.has(name)
           hold
             back true
       back body-throws-with(closure-body, facts.is-proven)
@@ -3691,7 +3790,7 @@ task emit-call
       save call-text, '{callee-text}({joined})'
       save throws, false
       fork test
-        and is-unequal(callee-name, '')
+        and and(free, is-unequal(callee-name, ''))
           or(facts.throwing.has(callee-name), pass-call-throws(callee-name, args, st, facts))
         hold
           save throws, true
@@ -6026,7 +6125,9 @@ task emit-let
           fork test
             and
               and(not(init-async), value-raises(let-init, st, facts))
-              and(or(is-equal(annotation, ''), type-raises(let-type)), or(or(st.current-throws, is-above(st.guard-depth, 0)), type-raises(let-type)))
+              and
+                or(is-equal(annotation, ''), type-raises(let-type))
+                or(or(or(st.current-throws, is-above(st.guard-depth, 0)), type-raises(let-type)), st.local-raising-slots.has(let-name))
             hold
               save local-throws, true
         miss save nothing, 0
@@ -8330,7 +8431,9 @@ task emit-function
 
       save st.current-throws, is-unequal(throws-mark, '')
       save previous-slots-raising, st.raising-slots
+      save previous-local-raising-slots, st.local-raising-slots
       save st.raising-slots, own-slots
+      save st.local-raising-slots, collect-swift-raising-slots(fn-body, facts)
       save st.bound-names, copy-texts(inputs)
       # a reassigned parameter is shadowed by a mutable local
       save shadows, make list
@@ -8457,6 +8560,7 @@ task emit-function
 
       save st.spares, previous-spares
       save st.raising-slots, previous-slots-raising
+      save st.local-raising-slots, previous-local-raising-slots
       save st.current-assigned, previous-assigned
       save st.fn-returns-array, previous-returns-array
       save st.current-async, previous-async
