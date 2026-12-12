@@ -30,12 +30,21 @@
 # every backend.
 load @term/base/list
   find list
+  find get
+  find join
+  find contains
   find sort, name list-sort
 
 load @term/base/text
   find starts-with
+  find ends-with
   find contains, name text-contains
   find split
+  find trim
+  find substring
+  find index-of
+  find char-count
+  find replace-all
 
 load @term/base/text/unicode
   find to-runes
@@ -141,6 +150,19 @@ load @term/cli/boot-plan
 
 load @term/cli/make-plan
   find shim-export
+  find uses-shared-runtime
+
+load @term/cli/unit-shim
+  find docked-of
+  find offered-of
+  find rewrite-docked
+  find prelude-module
+  find export-name
+  find runtime-exports, name unit-kept-by-place
+
+load @term/compiler/compile/ts-preludes
+  find emit-shared-runtime-ts
+  find shared-runtime-path
 
 load ../need/running-install
   find find-install-root
@@ -168,6 +190,7 @@ load ../build/project-search
 
 load ../build/unit-naming
   find unit-slug
+  find entry-shim
 
 load ../build/build-graph
   find build-graph
@@ -253,6 +276,8 @@ load @term/base/maybe
 load ../bundle/bundling
   find bundle-options, name bundle-asked
   find build-bundle
+  find transform-code
+  find transform-ask
   find notes-said
 
 load ../bundle/bundling/pin
@@ -379,6 +404,12 @@ form run-ask
   # run test child in a deterministic virtual world (virtual clock, seeded PRNG, network denied)
   link deterministic, like boolean
     need false
+  # force monolithic esbuild bundling instead of shared unit-linked ESM modules (`--bundle`)
+  link force-bundle, like boolean
+    need false
+  # isolated per-file TMPDIR injected into the child process for batched manifest runs
+  link temporary-directory, like text
+    need false
 
 # a test as `--case` asks of it
 form case-ask
@@ -397,6 +428,9 @@ form test-units
   # the run's one build graph (decision 094 rule 1): every test file is built
   # through its `build-request`
   link graph, like build-graph
+  # force monolithic esbuild bundling when true (`--bundle`)
+  link force-bundle, like boolean
+    need false
 
 form source-ask
   link file, like text
@@ -2149,6 +2183,458 @@ task run-folder
   make-folder(runs)
   back new-folder(join-path(runs, '{substring(key, 0, 16)}-'))
 
+# result of rewriting relative import specifiers inside a single transpiled ESM unit
+form unit-link-rewrite
+  link ok, like boolean
+  link code, like text
+
+# whether a bare specifier matches any tsconfig `paths` mapping that must be inlined from TS source
+task matches-tsconfig-path-key
+  take specifier, like text
+  take path-keys, like list, like text
+
+  like boolean
+
+  mark private
+
+  walk path-keys
+    take pattern, like text
+    fork test, text-contains(pattern, '*')
+      hold
+        save segments, split(pattern, '*')
+        save prefix, segments.0
+        fork test, starts-with(specifier, prefix)
+          hold
+            back true
+      miss
+        fork test, is-equal(specifier, pattern)
+          hold
+            back true
+  back false
+
+# normalize a relative slug import (e.g. from `deck/term/cli/code/a` to `../base/text`)
+task resolve-unit-slug-target
+  take source-slug, like text
+  take relative-specifier, like text
+
+  like text
+
+  mark private
+
+  save cleaned, relative-specifier
+  fork test, ends-with(cleaned, '.mjs')
+    hold
+      save cleaned, substring(cleaned, 0, subtract(char-count(cleaned), 4))
+    miss
+      fork test, ends-with(cleaned, '.ts')
+        hold
+          save cleaned, substring(cleaned, 0, subtract(char-count(cleaned), 3))
+        miss
+          fork test, ends-with(cleaned, '.js')
+            hold
+              save cleaned, substring(cleaned, 0, subtract(char-count(cleaned), 3))
+  save base-segments, split(source-slug, '/')
+  save stack, like list, like text
+    make list
+  save index, 0
+  save directory-limit, subtract(base-segments.length, 1)
+  walk test
+    hook test, is-below(index, directory-limit)
+    hook hold
+      save segment, get(base-segments, index)
+      fork test, is-unequal(segment, '')
+        hold
+          stack.push(segment)
+      save index, add(index, 1)
+  walk split(cleaned, '/')
+    take piece, like text
+    fork test, or(is-equal(piece, ''), is-equal(piece, '.'))
+      hold
+        turn next
+    fork test, is-equal(piece, '..')
+      hold
+        fork test, is-equal(stack.length, 0)
+          hold
+            back ''
+        save trimmed, like list, like text
+          make list
+        save keep-index, 0
+        save keep-limit, subtract(stack.length, 1)
+        walk test
+          hook test, is-below(keep-index, keep-limit)
+          hook hold
+            trimmed.push(get(stack, keep-index))
+            save keep-index, add(keep-index, 1)
+        save stack, trimmed
+      miss
+        stack.push(piece)
+  back join(stack, '/')
+
+# append `.mjs` to a relative specifier unless it already ends in `.mjs`
+task ensure-mjs-specifier
+  take specifier, like text
+
+  like text
+
+  mark private
+
+  fork test, ends-with(specifier, '.mjs')
+    hold
+      back specifier
+  fork test, ends-with(specifier, '.ts')
+    hold
+      back '{substring(specifier, 0, subtract(char-count(specifier), 3))}.mjs'
+  fork test, ends-with(specifier, '.js')
+    hold
+      back '{substring(specifier, 0, subtract(char-count(specifier), 3))}.mjs'
+  back '{specifier}.mjs'
+
+# rewrite a single ESM import/export line if it ends with `from "..."` / `from '...'` or is `import "..."`
+task rewrite-esm-import-line
+  take line, like text
+  take module-slug, like text
+  take known-slugs
+    like hash
+      like text
+      like boolean
+  take tsconfig-keys, like list, like text
+  take host-unit-directory, like text
+
+  like unit-link-rewrite
+
+  mark private
+
+  save trimmed-line, trim(line)
+  save is-import-or-export
+    or starts-with(trimmed-line, 'import ')
+      or(starts-with(trimmed-line, 'import{'), or(starts-with(trimmed-line, 'export '), starts-with(trimmed-line, 'export{')))
+  fork test, not(is-import-or-export)
+    hold
+      back make unit-link-rewrite, bind(ok, true), bind(code, line)
+  save quote, ''
+  save marker-index, -1
+  save double-from, index-of(line, ' from "')
+  save single-from, index-of(line, ' from \'')
+  save specifier-start, -1
+  fork test, not(is-below(double-from, 0))
+    hold
+      save quote, '"'
+      save marker-index, double-from
+      save specifier-start, add(double-from, 7)
+    miss
+      fork test, not(is-below(single-from, 0))
+        hold
+          save quote, '\''
+          save marker-index, single-from
+          save specifier-start, add(single-from, 7)
+        miss
+          fork test, starts-with(trimmed-line, 'import "')
+            hold
+              save quote, '"'
+              save marker-index, index-of(line, 'import "')
+              save specifier-start, add(marker-index, 8)
+            miss
+              fork test, starts-with(trimmed-line, 'import \'')
+                hold
+                  save quote, '\''
+                  save marker-index, index-of(line, 'import \'')
+                  save specifier-start, add(marker-index, 8)
+  fork test, is-below(specifier-start, 0)
+    hold
+      back make unit-link-rewrite, bind(ok, true), bind(code, line)
+  save tail, substring(line, specifier-start)
+  save end-offset, index-of(tail, quote)
+  fork test, is-below(end-offset, 0)
+    hold
+      back make unit-link-rewrite, bind(ok, true), bind(code, line)
+  save specifier, substring(tail, 0, end-offset)
+  save rest, substring(tail, end-offset)
+  fork test, or(starts-with(specifier, './'), starts-with(specifier, '../'))
+    hold
+      save target-slug, resolve-unit-slug-target(module-slug, specifier)
+      fork test, is-equal(target-slug, '')
+        hold
+          back make unit-link-rewrite, bind(ok, false), bind(code, '')
+      fork test, known-slugs.has(target-slug)
+        hold
+          save next-specifier, ensure-mjs-specifier(specifier)
+          save prefix, substring(line, 0, specifier-start)
+          back make unit-link-rewrite, bind(ok, true), bind(code, '{prefix}{next-specifier}{rest}')
+      save prebuilt-mjs, join-path(host-unit-directory, '{target-slug}.mjs')
+      fork test, and(is-unequal(host-unit-directory, ''), exists(prebuilt-mjs))
+        hold
+          save prefix, substring(line, 0, specifier-start)
+          back make unit-link-rewrite, bind(ok, true), bind(code, '{prefix}{file-url(prebuilt-mjs)}{rest}')
+      back make unit-link-rewrite, bind(ok, false), bind(code, '')
+  fork test, matches-tsconfig-path-key(specifier, tsconfig-keys)
+    hold
+      back make unit-link-rewrite, bind(ok, false), bind(code, '')
+  back make unit-link-rewrite, bind(ok, true), bind(code, line)
+
+# rewrite every runtime import/export line in transpiled ESM JavaScript to point to `.mjs` sibling units
+task rewrite-esm-unit-imports
+  take javascript-code, like text
+  take module-slug, like text
+  take known-slugs
+    like hash
+      like text
+      like boolean
+  take tsconfig-keys, like list, like text
+  take host-unit-directory, like text
+
+  like unit-link-rewrite
+
+  mark private
+
+  fork test
+    or
+      or(text-contains(javascript-code, 'import("./'), text-contains(javascript-code, 'import("../'))
+      or(text-contains(javascript-code, 'import(\'./'), text-contains(javascript-code, 'import(\'../'))
+    hold
+      back make unit-link-rewrite, bind(ok, false), bind(code, '')
+  fork test
+    or
+      or(text-contains(javascript-code, 'require("./'), text-contains(javascript-code, 'require("../'))
+      or(text-contains(javascript-code, 'require(\'./'), text-contains(javascript-code, 'require(\'../'))
+    hold
+      back make unit-link-rewrite, bind(ok, false), bind(code, '')
+  save rewritten-lines, like list, like text
+    make list
+  walk split(javascript-code, '\n')
+    take line, like text
+    save updated, rewrite-esm-import-line(line, module-slug, known-slugs, tsconfig-keys, host-unit-directory)
+    fork test, not(updated.ok)
+      hold
+        back make unit-link-rewrite, bind(ok, false), bind(code, '')
+    rewritten-lines.push(updated.code)
+  back make unit-link-rewrite, bind(ok, true), bind(code, join(rewritten-lines, '\n'))
+
+# transpile one TypeScript unit to ESM JavaScript, cached by content hash under `<esm-root>/obj/`
+task transpile-unit-cached
+  take object-directory, like text
+  take unit-version, like text
+  take unit-name, like text
+  take typescript-code, like text
+  take banner-prefix, like text
+
+  like text
+
+  mark private
+
+  save key
+    hash-key('esm-obj-1\nesbuild@{bundler-version()}\n{unit-version}\n{banner-prefix}\n{typescript-code}')
+  save bucket, substring(key, 0, 2)
+  save bucket-directory, join-path(object-directory, bucket)
+  save object-path, join-path(bucket-directory, '{key}.mjs')
+  fork test, exists(object-path)
+    hold
+      fork
+        mark unsafe
+        back read-path(object-path)
+      halt take
+        take problem
+        save ignored, problem
+  save transformed
+    transform-code
+      make transform-ask
+        bind code, typescript-code
+        bind loader, 'ts'
+        bind format, 'esm'
+        bind target, 'node20'
+        bind entry-name, '{unit-name}.ts'
+        bind store, ''
+  fork test, not(transformed.ok)
+    hold
+      back ''
+  save output-code, transformed.code
+  fork test, is-unequal(banner-prefix, '')
+    hold
+      save output-code, '{banner-prefix}\n{output-code}'
+  fork
+    mark unsafe
+    make-folder(bucket-directory)
+    write-whole(object-path, output-code)
+  halt take
+    take problem
+    save ignored, problem
+  back output-code
+
+# Link a unit-compiled test closure against shared content-addressed thin ESM units instead of
+# re-bundling all transitive dependencies with esbuild on every test file. Returns empty text
+# whenever the closure requires monolithic bundling so the caller falls back safely to `bundle-units`.
+task link-units
+  take built, like units-built
+  take prelude, like text
+  take root, like text
+  take units, like test-units
+
+  like text
+
+  mark async
+  mark private
+
+  save choice, dock-options(root)
+  save tsconfig-keys, like list, like text
+    make list
+  fork test, is-unequal(choice.tsconfig, '')
+    hold
+      save tsconfig-keys, tsconfig-path-keys(choice.tsconfig)
+  save kept, units.bundles
+  save version, version-for(compile-cache-state(units.cache), 'unit')
+  save docks, dock-key(root)
+  save closure-link-key
+    hash-key('esm-link-1\nesbuild@{bundler-version()}\n{version}\n{docks}\n{built.closure-key}\n{prelude}')
+  save esm-root, join-path(kept, 'esm-unit')
+  save object-directory, join-path(esm-root, 'obj')
+  save link-directory, join-path(join-path(esm-root, 'link'), closure-link-key)
+  save ready-marker, join-path(link-directory, '__ready')
+
+  save module-entries, entries-of(built.modules)
+  save make-slug, built.names
+  save codes, like list, like text
+    make list
+  save known-slugs
+    like hash
+      like text
+      like boolean
+    make hash
+  save needs-runtime, false
+  save app-taken, false
+  save entry-code, ''
+
+  walk module-entries
+    take pair
+    save module-file, json-as-text(json-item(pair, 0))
+    save module-code, json-field-text(json-item(pair, 1), 'code')
+    codes.push(module-code)
+    fork test, uses-shared-runtime(module-code)
+      hold
+        save needs-runtime, true
+    save slugged, make-slug(module-file)
+    fork test, is-equal(slugged, 'app')
+      hold
+        save app-taken, true
+    save known-slugs.{slugged}, true
+    fork test, is-equal(module-file, built.entry)
+      hold
+        save entry-code, module-code
+
+  save app-name, 'app'
+  fork test, app-taken
+    hold
+      save app-name, '__term_entry'
+  save app-output-path, join-path(link-directory, '{app-name}.mjs')
+  fork test, and(exists(ready-marker), exists(app-output-path))
+    hold
+      link-install-modules(link-directory)
+      back app-output-path
+
+  known-slugs.set('prelude', true)
+  save runtime-slug, shared-runtime-path()
+  fork test, needs-runtime
+    hold
+      known-slugs.set(runtime-slug, true)
+
+  save host-unit-directory, join-path(join-path(root, 'host'), 'unit')
+  save banner, project-banner(root)
+  save docked, docked-of(codes)
+  save offered, offered-of(prelude, docked)
+  save prelude-ts, prelude-module(prelude, offered)
+  save prelude-js, transpile-unit-cached(object-directory, version, 'prelude', prelude-ts, banner)
+  fork test, is-equal(prelude-js, '')
+    hold
+      back ''
+  save prelude-rewritten, rewrite-esm-unit-imports(prelude-js, 'prelude', known-slugs, tsconfig-keys, host-unit-directory)
+  fork test, not(prelude-rewritten.ok)
+    hold
+      back ''
+
+  save runtime-js, ''
+  fork test, needs-runtime
+    hold
+      save runtime-ts, emit-shared-runtime-ts()
+      save runtime-js, transpile-unit-cached(object-directory, version, runtime-slug, runtime-ts, '')
+      fork test, is-equal(runtime-js, '')
+        hold
+          back ''
+
+  make-folder(link-directory)
+  write-whole(join-path(link-directory, 'prelude.mjs'), prelude-rewritten.code)
+  fork test, needs-runtime
+    hold
+      save runtime-output-path, join-path(link-directory, '{runtime-slug}.mjs')
+      make-folder(directory(runtime-output-path))
+      write-whole(runtime-output-path, runtime-js)
+
+  save prelude-base, join-path(link-directory, 'prelude')
+  walk module-entries
+    take pair
+    save module-file, json-as-text(json-item(pair, 0))
+    save module-code, json-field-text(json-item(pair, 1), 'code')
+    save slugged, make-slug(module-file)
+    save unit-output-path, join-path(link-directory, '{slugged}.mjs')
+    save unit-parent, directory(unit-output-path)
+    save prelude-relative, relative-path(unit-parent, prelude-base)
+    fork test
+      not(or(starts-with(prelude-relative, './'), starts-with(prelude-relative, '../')))
+      hold
+        save prelude-relative, './{prelude-relative}'
+    save docked-rewritten, rewrite-docked(module-code, offered, prelude-relative)
+    save unit-banner, ''
+    fork test, text-contains(docked-rewritten, 'require(')
+      hold
+        save unit-banner, banner
+    save unit-js, transpile-unit-cached(object-directory, version, slugged, docked-rewritten, unit-banner)
+    fork test, is-equal(unit-js, '')
+      hold
+        back ''
+    save rewritten-unit, rewrite-esm-unit-imports(unit-js, slugged, known-slugs, tsconfig-keys, host-unit-directory)
+    fork test, not(rewritten-unit.ok)
+      hold
+        back ''
+    make-folder(unit-parent)
+    write-whole(unit-output-path, rewritten-unit.code)
+
+  save export-names, like list, like export-name
+    make list
+  walk built.exports
+    take one-export
+    export-names.push(make(export-name, bind(name, one-export.name), bind file, one-export.file))
+  save camel-fn
+    task
+      take name, like text
+      like text
+      back to-camel(name)
+  save kept-flags, unit-kept-by-place(built.entry, entry-code, export-names, make list, camel-fn)
+  save kept-exports, like list, like shim-export
+    make list
+  save export-index, 0
+  walk built.exports
+    take one-export
+    fork test, kept-flags.{export-index}
+      hold
+        kept-exports.push(one-export)
+    save export-index, add(export-index, 1)
+
+  save slug-lookup
+    task
+      take module-path, like text
+      like text
+      back make-slug(module-path)
+  save shim-ts, entry-shim(link-directory, join-path(link-directory, '{app-name}.term'), kept-exports, slug-lookup)
+  save shim-js, transpile-unit-cached(object-directory, version, app-name, shim-ts, '')
+  fork test, is-equal(shim-js, '')
+    hold
+      back ''
+  save shim-rewritten, rewrite-esm-unit-imports(shim-js, app-name, known-slugs, tsconfig-keys, host-unit-directory)
+  fork test, not(shim-rewritten.ok)
+    hold
+      back ''
+  write-whole(app-output-path, shim-rewritten.code)
+  write-whole(ready-marker, 'ok\n')
+  link-install-modules(link-directory)
+  back app-output-path
+
 # Every module of a unit build written beside one another, and bundled from the test
 # file's own into one module with
 # the native prelude in front of it. A bundle is decided by the test file's closure,
@@ -2485,8 +2971,20 @@ task run-test-file
   sift built-units
     case some
       link units-built-rec
-      save out
-        bundle-units(units-built-rec, prelude, root, test-units-of(input.units))
+      save units-record, test-units-of(input.units)
+      save force-bundle
+        or is-truthy(input.force-bundle)
+          or(is-truthy(units-record.force-bundle), is-equal(env-variable('TERM_TEST_FORCE_BUNDLE'), '1'))
+      fork test, not(force-bundle)
+        hold
+          save linked-output, link-units(units-built-rec, prelude, root, units-record)
+          fork test, is-unequal(linked-output, '')
+            hold
+              save out, linked-output
+      fork test, is-equal(out, '')
+        hold
+          save out
+            bundle-units(units-built-rec, prelude, root, units-record)
     case none
       sift built-whole
         case some
@@ -2539,6 +3037,11 @@ task run-test-file
       extra-environment.push(make(environment-pair, bind(name, 'TERM_SEED'), bind value, '0'))
       extra-environment.push(make(environment-pair, bind(name, 'TERM_CLOCK_EPOCH_MS'), bind value, '1704067200000'))
       extra-environment.push(make(environment-pair, bind(name, 'TERM_DENY_NET'), bind value, '1'))
+  fork test, and(is-truthy(input.temporary-directory), is-unequal(input.temporary-directory, ''))
+    hold
+      extra-environment.push(make(environment-pair, bind(name, 'TMPDIR'), bind value, input.temporary-directory))
+      extra-environment.push(make(environment-pair, bind(name, 'TMP'), bind value, input.temporary-directory))
+      extra-environment.push(make(environment-pair, bind(name, 'TEMP'), bind value, input.temporary-directory))
   save ran, run-reported-with-environment(command, root, file, input.limit, extra-environment)
   save results, make list
 
