@@ -1,28 +1,55 @@
 mod regex {
-    // The one regex primitive over the regex crate. The pattern arrives in a form this engine reads as Term does
-    // (base/code/pattern/analyze.tree, `native-text`); this runs it and turns byte offsets into code point offsets.
+    // The one regex primitive over the regex crate, backed by a bounded 256-entry LRU cache.
+    // The pattern arrives in a form this engine reads as Term does (base/code/pattern/analyze.tree,
+    // `native-text`); this runs it and turns byte offsets into code point offsets.
     use std::cell::RefCell;
     use std::collections::HashMap;
 
+    const CACHE_LIMIT: usize = 256;
+
+    struct RegexCache {
+        entries: HashMap<String, (u64, ::regex::Regex)>,
+        tick: u64,
+    }
+
+    impl RegexCache {
+        fn new() -> Self {
+            Self {
+                entries: HashMap::new(),
+                tick: 0,
+            }
+        }
+
+        fn get_or_compile(&mut self, pattern: &str) -> Option<::regex::Regex> {
+            self.tick = self.tick.wrapping_add(1);
+            let stamp = self.tick;
+            if let Some(entry) = self.entries.get_mut(pattern) {
+                entry.0 = stamp;
+                return Some(entry.1.clone());
+            }
+            let made = ::regex::Regex::new(pattern).ok()?;
+            if self.entries.len() >= CACHE_LIMIT {
+                if let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (used, _))| *used)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.entries.remove(&oldest_key);
+                }
+            }
+            self.entries.insert(pattern.to_string(), (stamp, made.clone()));
+            Some(made)
+        }
+    }
+
     thread_local! {
-        static COMPILED: RefCell<HashMap<String, ::regex::Regex>> = RefCell::new(HashMap::new());
+        static COMPILED: RefCell<RegexCache> = RefCell::new(RegexCache::new());
     }
 
     pub fn search(pattern: String, text: String, from: i64) -> Vec<i64> {
         let mut out: Vec<i64> = Vec::new();
-        let engine = COMPILED.with(|compiled| {
-            let mut compiled = compiled.borrow_mut();
-            if let Some(found) = compiled.get(&pattern) {
-                return Some(found.clone());
-            }
-            match ::regex::Regex::new(&pattern) {
-                Ok(made) => {
-                    compiled.insert(pattern.clone(), made.clone());
-                    Some(made)
-                }
-                Err(_) => None,
-            }
-        });
+        let engine = COMPILED.with(|compiled| compiled.borrow_mut().get_or_compile(&pattern));
         // an engine that refuses the pattern answers [-2], never "no match": Term answers it with its own tier
         let engine = match engine {
             Some(engine) => engine,
@@ -66,19 +93,7 @@ mod regex {
     // one differs from JavaScript's; this loop is the same on every backend.
     pub fn search_all(pattern: String, text: String) -> Vec<i64> {
         let mut out: Vec<i64> = vec![-1];
-        let engine = COMPILED.with(|compiled| {
-            let mut compiled = compiled.borrow_mut();
-            if let Some(found) = compiled.get(&pattern) {
-                return Some(found.clone());
-            }
-            match ::regex::Regex::new(&pattern) {
-                Ok(made) => {
-                    compiled.insert(pattern.clone(), made.clone());
-                    Some(made)
-                }
-                Err(_) => None,
-            }
-        });
+        let engine = COMPILED.with(|compiled| compiled.borrow_mut().get_or_compile(&pattern));
         // an engine that refuses the pattern answers [-2], never "no match": Term answers it with its own tier
         let engine = match engine {
             Some(engine) => engine,

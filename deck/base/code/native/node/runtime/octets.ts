@@ -1,25 +1,208 @@
-// Raw byte buffers over the node host. The currency value is a Uint8Array. Buffer is a Uint8Array subclass, so the
-// node hex and base64 codecs come for free with zero copy at the boundary.
-const octets = {
-  fromText: (text: string): Uint8Array =>
-    new TextEncoder().encode(text),
-  toText: (value: Uint8Array): string =>
-    new TextDecoder().decode(value),
-  toHex: (value: Uint8Array): string =>
-    Buffer.from(value).toString('hex'),
-  fromHex: (text: string): Uint8Array =>
-    new Uint8Array(Buffer.from(text, 'hex')),
-  toBase64: (value: Uint8Array): string =>
-    Buffer.from(value).toString('base64'),
-  fromBase64: (text: string): Uint8Array =>
-    new Uint8Array(Buffer.from(text, 'base64')),
-  length: (value: Uint8Array): number => value.length,
-  concat: (left: Uint8Array, right: Uint8Array): Uint8Array => {
-    const out = new Uint8Array(left.length + right.length)
-    out.set(left, 0)
-    out.set(right, left.length)
-    return out
-  },
-  slice: (value: Uint8Array, start: number, end: number): Uint8Array =>
-    value.slice(start, end),
+// Raw byte buffers over the node host. The currency value is a Uint8Array.
+// Uses zero-copy Buffer views over Uint8Array backing memory, strict cross-backend hex/base64
+// validation, clamped slicing, single-allocation join, and a geometric ByteBuilder.
+type SeedByteBuilder = {
+  buffer: Uint8Array
+  length: number
 }
+
+const octets = (() => {
+  const utf8Encoder = new TextEncoder()
+  const utf8Decoder = new TextDecoder('utf-8', { fatal: false })
+  const utf8StrictDecoder = new TextDecoder('utf-8', { fatal: true })
+
+  const base64Table = new Uint8Array(128).fill(255)
+  const base64Alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+  for (let i = 0; i < base64Alphabet.length; i++) {
+    base64Table[base64Alphabet.charCodeAt(i)] = i
+  }
+
+  const isHexCode = (code: number): boolean =>
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 70) ||
+    (code >= 97 && code <= 102)
+
+  const isValidHex = (text: string): boolean => {
+    const len = text.length
+    if ((len & 1) !== 0) {
+      return false
+    }
+    for (let i = 0; i < len; i++) {
+      if (!isHexCode(text.charCodeAt(i))) {
+        return false
+      }
+    }
+    return true
+  }
+
+  const isValidBase64 = (text: string): boolean => {
+    const len = text.length
+    if (len === 0) {
+      return true
+    }
+    if ((len & 3) !== 0) {
+      return false
+    }
+    let pad = 0
+    if (text.charCodeAt(len - 1) === 61) {
+      pad = 1
+      if (text.charCodeAt(len - 2) === 61) {
+        pad = 2
+      }
+    }
+    const dataEnd = len - pad
+    for (let i = 0; i < dataEnd; i++) {
+      const code = text.charCodeAt(i)
+      if (code >= 128 || base64Table[code] === 255) {
+        return false
+      }
+    }
+    if (pad === 2) {
+      const v1 = base64Table[text.charCodeAt(len - 3)]!
+      if ((v1 & 0x0f) !== 0) {
+        return false
+      }
+    } else if (pad === 1) {
+      const v2 = base64Table[text.charCodeAt(len - 2)]!
+      if ((v2 & 0x03) !== 0) {
+        return false
+      }
+    }
+    return true
+  }
+
+  const isValidText = (value: Uint8Array): boolean => {
+    try {
+      utf8StrictDecoder.decode(value)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  const ensureCapacity = (handle: SeedByteBuilder, additional: number): void => {
+    if (additional <= 0) {
+      return
+    }
+    const needed = handle.length + additional
+    if (needed <= handle.buffer.length) {
+      return
+    }
+    let capacity = handle.buffer.length < 256 ? 256 : handle.buffer.length
+    while (capacity < needed) {
+      capacity *= 2
+    }
+    const grown = new Uint8Array(capacity)
+    grown.set(handle.buffer.subarray(0, handle.length), 0)
+    handle.buffer = grown
+  }
+
+  return {
+    fromText: (text: string): Uint8Array => utf8Encoder.encode(text),
+
+    toText: (value: Uint8Array): string => utf8Decoder.decode(value),
+
+    isValidText,
+
+    toHex: (value: Uint8Array): string =>
+      Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('hex'),
+
+    fromHex: (text: string): Uint8Array => {
+      if (text.length === 0 || !isValidHex(text)) {
+        return new Uint8Array(0)
+      }
+      const buf = Buffer.from(text, 'hex')
+      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+    },
+
+    isValidHex,
+
+    toBase64: (value: Uint8Array): string =>
+      Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('base64'),
+
+    fromBase64: (text: string): Uint8Array => {
+      if (text.length === 0 || !isValidBase64(text)) {
+        return new Uint8Array(0)
+      }
+      const buf = Buffer.from(text, 'base64')
+      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+    },
+
+    isValidBase64,
+
+    length: (value: Uint8Array): number => value.length,
+
+    concat: (left: Uint8Array, right: Uint8Array): Uint8Array => {
+      const out = new Uint8Array(left.length + right.length)
+      out.set(left, 0)
+      out.set(right, left.length)
+      return out
+    },
+
+    join: (chunks: Uint8Array[]): Uint8Array => {
+      let total = 0
+      for (let i = 0; i < chunks.length; i++) {
+        total += chunks[i]!.length
+      }
+      const out = new Uint8Array(total)
+      let offset = 0
+      for (let i = 0; i < chunks.length; i++) {
+        const chunk = chunks[i]!
+        out.set(chunk, offset)
+        offset += chunk.length
+      }
+      return out
+    },
+
+    slice: (value: Uint8Array, start: number, end: number): Uint8Array => {
+      const len = value.length
+      const lo = start < 0 ? 0 : start > len ? len : Math.trunc(start)
+      const hi = end < lo ? lo : end > len ? len : Math.trunc(end)
+      return value.slice(lo, hi)
+    },
+
+    builderMake: (): SeedByteBuilder => ({
+      buffer: new Uint8Array(256),
+      length: 0,
+    }),
+
+    builderReserve: (handle: SeedByteBuilder, additional: number): void => {
+      ensureCapacity(handle, Math.trunc(additional))
+    },
+
+    builderAppend: (handle: SeedByteBuilder, chunk: Uint8Array): void => {
+      ensureCapacity(handle, chunk.length)
+      handle.buffer.set(chunk, handle.length)
+      handle.length += chunk.length
+    },
+
+    builderAppendByte: (handle: SeedByteBuilder, byte: number): void => {
+      ensureCapacity(handle, 1)
+      handle.buffer[handle.length] = byte & 0xff
+      handle.length += 1
+    },
+
+    builderAppendText: (handle: SeedByteBuilder, text: string): void => {
+      if (text.length === 0) {
+        return
+      }
+      const byteLength = Buffer.byteLength(text, 'utf8')
+      ensureCapacity(handle, byteLength)
+      const view = Buffer.from(
+        handle.buffer.buffer,
+        handle.buffer.byteOffset,
+        handle.buffer.byteLength,
+      )
+      handle.length += view.write(text, handle.length, byteLength, 'utf8')
+    },
+
+    builderLength: (handle: SeedByteBuilder): number => handle.length,
+
+    builderClear: (handle: SeedByteBuilder): void => {
+      handle.length = 0
+    },
+
+    builderFinish: (handle: SeedByteBuilder): Uint8Array =>
+      handle.buffer.slice(0, handle.length),
+  }
+})()

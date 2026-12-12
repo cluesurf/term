@@ -1,54 +1,295 @@
-// Raw byte buffers over rust. The currency value is Vec<u8>, passed by value (a move, so zero copy). Hex and base64
-// are inlined: base64 went through the base64 crate, so any program whose imports reached the text module (a number
-// read, a slider) failed to build with a bare rustc (test/view/terminal-words.ts). Standard alphabet, padded
-// (RFC 4648 section 4); malformed input decodes to nothing, as the crate's `unwrap_or_default` did.
+// Raw byte buffers over rust. The currency value is Vec<u8>. Read-only operations accept
+// `impl AsRef<[u8]>` / `impl AsRef<str>` so borrowed slices avoid cloning while owned calls remain
+// compatible. Standard RFC 4648 padded base64 and strict ASCII hex codecs with lookup tables,
+// lossy U+FFFD UTF-8 decoding, clamped slicing, single-allocation join, and SeedByteBuilder.
 mod octets {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
-    pub fn from_text(text: String) -> Vec<u8> { text.into_bytes() }
-    pub fn to_text(value: Vec<u8>) -> String { String::from_utf8(value).unwrap_or_default() }
-    pub fn to_hex(value: Vec<u8>) -> String { value.iter().map(|byte| format!("{:02x}", byte)).collect() }
-    pub fn from_hex(text: String) -> Vec<u8> {
-        (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap_or(0)).collect()
+    const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+    const BASE64_ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    const fn make_hex_decode_table() -> [u8; 256] {
+        let mut table = [0xFFu8; 256];
+        let mut i = 0usize;
+        while i < 10 {
+            table[(b'0' as usize) + i] = i as u8;
+            i += 1;
+        }
+        let mut j = 0usize;
+        while j < 6 {
+            table[(b'A' as usize) + j] = (10 + j) as u8;
+            table[(b'a' as usize) + j] = (10 + j) as u8;
+            j += 1;
+        }
+        table
     }
-    pub fn to_base64(value: Vec<u8>) -> String {
-        let mut out = String::with_capacity(value.len().div_ceil(3) * 4);
-        for chunk in value.chunks(3) {
+
+    const fn make_base64_decode_table() -> [u8; 256] {
+        let mut table = [0xFFu8; 256];
+        let mut i = 0usize;
+        while i < 64 {
+            table[BASE64_ALPHABET[i] as usize] = i as u8;
+            i += 1;
+        }
+        table[b'=' as usize] = 0xFE;
+        table
+    }
+
+    const HEX_DECODE: [u8; 256] = make_hex_decode_table();
+    const BASE64_DECODE: [u8; 256] = make_base64_decode_table();
+
+    #[derive(Clone)]
+    pub struct SeedByteBuilder {
+        data: Rc<RefCell<Vec<u8>>>,
+    }
+
+    pub fn from_text(text: impl AsRef<str>) -> Vec<u8> {
+        text.as_ref().as_bytes().to_vec()
+    }
+
+    pub fn to_text(value: impl AsRef<[u8]>) -> String {
+        String::from_utf8_lossy(value.as_ref()).into_owned()
+    }
+
+    pub fn is_valid_text(value: impl AsRef<[u8]>) -> bool {
+        std::str::from_utf8(value.as_ref()).is_ok()
+    }
+
+    pub fn to_hex(value: impl AsRef<[u8]>) -> String {
+        let bytes = value.as_ref();
+        let mut out = Vec::with_capacity(bytes.len() * 2);
+        for &byte in bytes {
+            out.push(HEX_LOWER[(byte >> 4) as usize]);
+            out.push(HEX_LOWER[(byte & 0x0f) as usize]);
+        }
+        // Safe because HEX_LOWER contains only ASCII bytes
+        String::from_utf8(out).unwrap()
+    }
+
+    pub fn is_valid_hex(text: impl AsRef<str>) -> bool {
+        let bytes = text.as_ref().as_bytes();
+        if (bytes.len() & 1) != 0 {
+            return false;
+        }
+        for &byte in bytes {
+            if HEX_DECODE[byte as usize] == 0xFF {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn from_hex(text: impl AsRef<str>) -> Vec<u8> {
+        let bytes = text.as_ref().as_bytes();
+        if bytes.is_empty() || (bytes.len() & 1) != 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(bytes.len() / 2);
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let hi = HEX_DECODE[bytes[i] as usize];
+            let lo = HEX_DECODE[bytes[i + 1] as usize];
+            if hi == 0xFF || lo == 0xFF {
+                return Vec::new();
+            }
+            out.push((hi << 4) | lo);
+            i += 2;
+        }
+        out
+    }
+
+    pub fn to_base64(value: impl AsRef<[u8]>) -> String {
+        let bytes = value.as_ref();
+        let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
             let a = chunk[0] as u32;
             let b = *chunk.get(1).unwrap_or(&0) as u32;
             let c = *chunk.get(2).unwrap_or(&0) as u32;
             let joined = (a << 16) | (b << 8) | c;
-            out.push(ALPHABET[(joined >> 18) as usize & 63] as char);
-            out.push(ALPHABET[(joined >> 12) as usize & 63] as char);
-            out.push(if chunk.len() > 1 { ALPHABET[(joined >> 6) as usize & 63] as char } else { '=' });
-            out.push(if chunk.len() > 2 { ALPHABET[joined as usize & 63] as char } else { '=' });
+            out.push(BASE64_ALPHABET[((joined >> 18) as usize) & 63]);
+            out.push(BASE64_ALPHABET[((joined >> 12) as usize) & 63]);
+            out.push(if chunk.len() > 1 {
+                BASE64_ALPHABET[((joined >> 6) as usize) & 63]
+            } else {
+                b'='
+            });
+            out.push(if chunk.len() > 2 {
+                BASE64_ALPHABET[(joined as usize) & 63]
+            } else {
+                b'='
+            });
         }
-        out
+        String::from_utf8(out).unwrap()
     }
-    pub fn from_base64(text: String) -> Vec<u8> {
-        let bytes: Vec<u8> = text.bytes().filter(|byte| *byte != b'=').collect();
-        let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
-        let mut joined: u32 = 0;
-        let mut held = 0;
-        for byte in bytes {
-            let Some(index) = ALPHABET.iter().position(|letter| *letter == byte) else { return Vec::new() };
-            joined = (joined << 6) | index as u32;
-            held += 6;
-            if held >= 8 {
-                held -= 8;
-                out.push((joined >> held) as u8);
-                joined &= (1 << held) - 1;
+
+    pub fn is_valid_base64(text: impl AsRef<str>) -> bool {
+        let bytes = text.as_ref().as_bytes();
+        let len = bytes.len();
+        if len == 0 {
+            return true;
+        }
+        if (len & 3) != 0 {
+            return false;
+        }
+        let pad = if bytes[len - 1] == b'=' {
+            if bytes[len - 2] == b'=' { 2 } else { 1 }
+        } else {
+            0
+        };
+        let data_end = len - pad;
+        for &byte in &bytes[..data_end] {
+            let val = BASE64_DECODE[byte as usize];
+            if val >= 64 {
+                return false;
+            }
+        }
+        if pad == 2 {
+            let v1 = BASE64_DECODE[bytes[len - 3] as usize];
+            if (v1 & 0x0f) != 0 {
+                return false;
+            }
+        } else if pad == 1 {
+            let v2 = BASE64_DECODE[bytes[len - 2] as usize];
+            if (v2 & 0x03) != 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn from_base64(text: impl AsRef<str>) -> Vec<u8> {
+        let bytes = text.as_ref().as_bytes();
+        let len = bytes.len();
+        if len == 0 || (len & 3) != 0 {
+            return Vec::new();
+        }
+        let pad = if bytes[len - 1] == b'=' {
+            if bytes[len - 2] == b'=' { 2 } else { 1 }
+        } else {
+            0
+        };
+        let mut out = Vec::with_capacity((len / 4) * 3 - pad);
+        let full_groups = (len / 4) - if pad > 0 { 1 } else { 0 };
+        for group in 0..full_groups {
+            let base = group * 4;
+            let v0 = BASE64_DECODE[bytes[base] as usize];
+            let v1 = BASE64_DECODE[bytes[base + 1] as usize];
+            let v2 = BASE64_DECODE[bytes[base + 2] as usize];
+            let v3 = BASE64_DECODE[bytes[base + 3] as usize];
+            if (v0 | v1 | v2 | v3) >= 64 {
+                return Vec::new();
+            }
+            let joined = ((v0 as u32) << 18)
+                | ((v1 as u32) << 12)
+                | ((v2 as u32) << 6)
+                | (v3 as u32);
+            out.push((joined >> 16) as u8);
+            out.push(((joined >> 8) & 0xff) as u8);
+            out.push((joined & 0xff) as u8);
+        }
+        if pad > 0 {
+            let base = len - 4;
+            let v0 = BASE64_DECODE[bytes[base] as usize];
+            let v1 = BASE64_DECODE[bytes[base + 1] as usize];
+            if v0 >= 64 || v1 >= 64 {
+                return Vec::new();
+            }
+            if pad == 2 {
+                if (v1 & 0x0f) != 0 {
+                    return Vec::new();
+                }
+                out.push(((v0 as u32) << 2 | ((v1 as u32) >> 4)) as u8);
+            } else {
+                let v2 = BASE64_DECODE[bytes[base + 2] as usize];
+                if v2 >= 64 || (v2 & 0x03) != 0 {
+                    return Vec::new();
+                }
+                let joined = ((v0 as u32) << 12) | ((v1 as u32) << 6) | (v2 as u32);
+                out.push(((joined >> 10) & 0xff) as u8);
+                out.push(((joined >> 2) & 0xff) as u8);
             }
         }
         out
     }
-    pub fn length(value: Vec<u8>) -> i64 { value.len() as i64 }
+
+    pub fn length(value: impl AsRef<[u8]>) -> i64 {
+        value.as_ref().len() as i64
+    }
+
     pub fn concat(left: Vec<u8>, right: Vec<u8>) -> Vec<u8> {
-        let mut out = left;
-        out.extend(right);
+        let mut out = Vec::with_capacity(left.len() + right.len());
+        out.extend_from_slice(&left);
+        out.extend_from_slice(&right);
         out
     }
-    pub fn slice(value: Vec<u8>, start: i64, end: i64) -> Vec<u8> {
-        value[start as usize..end as usize].to_vec()
+
+    pub fn join(chunks: Rc<RefCell<Vec<Vec<u8>>>>) -> Vec<u8> {
+        let list = chunks.borrow();
+        let total: usize = list.iter().map(|chunk| chunk.len()).sum();
+        let mut out = Vec::with_capacity(total);
+        for chunk in list.iter() {
+            out.extend_from_slice(chunk);
+        }
+        out
+    }
+
+    pub fn slice(value: impl AsRef<[u8]>, start: i64, end: i64) -> Vec<u8> {
+        let bytes = value.as_ref();
+        let len = bytes.len();
+        let lo = if start <= 0 {
+            0usize
+        } else {
+            (start as usize).min(len)
+        };
+        let hi = if end <= 0 {
+            0usize
+        } else {
+            (end as usize).min(len)
+        };
+        if lo >= hi {
+            return Vec::new();
+        }
+        bytes[lo..hi].to_vec()
+    }
+
+    pub fn builder_make() -> SeedByteBuilder {
+        SeedByteBuilder {
+            data: Rc::new(RefCell::new(Vec::with_capacity(256))),
+        }
+    }
+
+    pub fn builder_reserve(handle: SeedByteBuilder, additional: i64) {
+        if additional > 0 {
+            handle.data.borrow_mut().reserve(additional as usize);
+        }
+    }
+
+    pub fn builder_append(handle: SeedByteBuilder, chunk: impl AsRef<[u8]>) {
+        handle.data.borrow_mut().extend_from_slice(chunk.as_ref());
+    }
+
+    pub fn builder_append_byte(handle: SeedByteBuilder, byte: i64) {
+        handle.data.borrow_mut().push((byte & 0xff) as u8);
+    }
+
+    pub fn builder_append_text(handle: SeedByteBuilder, text: impl AsRef<str>) {
+        handle
+            .data
+            .borrow_mut()
+            .extend_from_slice(text.as_ref().as_bytes());
+    }
+
+    pub fn builder_length(handle: SeedByteBuilder) -> i64 {
+        handle.data.borrow().len() as i64
+    }
+
+    pub fn builder_clear(handle: SeedByteBuilder) {
+        handle.data.borrow_mut().clear();
+    }
+
+    pub fn builder_finish(handle: SeedByteBuilder) -> Vec<u8> {
+        handle.data.borrow().clone()
     }
 }

@@ -24,7 +24,7 @@ load @term/base/maybe
   find maybe
 
 load @term/base/text
-  find char-code-at
+  find rune-code-at
   find replace-all
 
 load @term/base/bytes
@@ -140,6 +140,8 @@ form wasm-module-state
       like wasm-function-signature
   link function-order, like list, like wasm-function-signature
   link uses-memory, like boolean
+  link uses-alloc, like boolean
+  link alloc-function-index, like number
 
 form octet-buffer
   mark shared
@@ -456,7 +458,7 @@ task push-utf8-name
   walk test
     hook test, is-below(index, name.length)
     hook hold
-      push(buffer.octets, bitwise-and(char-code-at(name, index), 255))
+      push(buffer.octets, bitwise-and(rune-code-at(name, index), 255))
       save index, add(index, 1)
 
 task push-section
@@ -1067,19 +1069,222 @@ task emit-bump-allocate
   mark private
 
   save context.module-state.uses-memory, true
+  save context.module-state.uses-alloc, true
   save pointer-slot, allocate-scratch-local(context, 'record_ptr', make i32-type)
-  push(context.wat-lines, '    global.get $__heap')
-  push(context.bytecode.octets, 35)
-  push-unsigned-leb128(context.bytecode, 0)
-  emit-local-set(context, pointer-slot)
-  emit-local-get(context, pointer-slot)
   emit-i32-const(context, byte-count)
-  push(context.wat-lines, '    i32.add')
-  push(context.bytecode.octets, 106)
-  push(context.wat-lines, '    global.set $__heap')
-  push(context.bytecode.octets, 36)
-  push-unsigned-leb128(context.bytecode, 0)
+  push(context.wat-lines, '    call $__alloc')
+  push(context.bytecode.octets, 16)
+  push-unsigned-leb128(context.bytecode, context.module-state.alloc-function-index)
+  emit-local-set(context, pointer-slot)
   back pointer-slot
+
+# Build the internal checked 8-byte-aligned bump allocator `$__alloc(size: i32) -> i32`.
+# Grows linear memory on demand via `memory.grow` and traps deterministically on OOM or overflow.
+task build-alloc-function
+  take function-index, like number
+
+  like compiled-wasm-function
+
+  mark private
+
+  save parameter-names, make list
+  push(parameter-names, 'size')
+  save parameter-types, make list
+  push(parameter-types, make i32-type)
+  save signature
+    make wasm-function-signature
+      bind name, '__alloc'
+      bind index, function-index
+      bind type-index, function-index
+      bind parameter-names, parameter-names
+      bind parameter-types, parameter-types
+      bind result-type, make i32-type
+      bind exported, false
+
+  save extra-locals, make list
+  push extra-locals
+    make wasm-local-slot
+      bind name, 'aligned'
+      bind index, 1
+      bind value-type, make i32-type
+  push extra-locals
+    make wasm-local-slot
+      bind name, 'ptr'
+      bind index, 2
+      bind value-type, make i32-type
+  push extra-locals
+    make wasm-local-slot
+      bind name, 'next'
+      bind index, 3
+      bind value-type, make i32-type
+  push extra-locals
+    make wasm-local-slot
+      bind name, 'current_bytes'
+      bind index, 4
+      bind value-type, make i32-type
+  push extra-locals
+    make wasm-local-slot
+      bind name, 'needed_pages'
+      bind index, 5
+      bind value-type, make i32-type
+
+  save wat-lines, make list
+  save bytecode, new-octet-buffer()
+
+  # Guard negative or oversized request: if (size >u 0x7FFFFFF0) unreachable
+  push(wat-lines, '    local.get $size')
+  push(bytecode.octets, 32)
+  push-unsigned-leb128(bytecode, 0)
+  push(wat-lines, '    i32.const 2147483632')
+  push(bytecode.octets, 65)
+  push-signed-leb128(bytecode, 2147483632)
+  push(wat-lines, '    i32.gt_u')
+  push(bytecode.octets, 75)
+  push(wat-lines, '    if')
+  push(bytecode.octets, 4)
+  push(bytecode.octets, 64)
+  push(wat-lines, '      unreachable')
+  push(bytecode.octets, 0)
+  push(wat-lines, '    end')
+  push(bytecode.octets, 11)
+
+  # Round size up to an 8-byte boundary: aligned = (size + 7) & -8
+  push(wat-lines, '    local.get $size')
+  push(bytecode.octets, 32)
+  push-unsigned-leb128(bytecode, 0)
+  push(wat-lines, '    i32.const 7')
+  push(bytecode.octets, 65)
+  push-signed-leb128(bytecode, 7)
+  push(wat-lines, '    i32.add')
+  push(bytecode.octets, 106)
+  push(wat-lines, '    i32.const -8')
+  push(bytecode.octets, 65)
+  push-signed-leb128(bytecode, -8)
+  push(wat-lines, '    i32.and')
+  push(bytecode.octets, 113)
+  push(wat-lines, '    local.set $aligned')
+  push(bytecode.octets, 33)
+  push-unsigned-leb128(bytecode, 1)
+
+  # Compute ptr = $__heap and next = ptr + aligned, trapping on u32 wraparound
+  push(wat-lines, '    global.get $__heap')
+  push(bytecode.octets, 35)
+  push-unsigned-leb128(bytecode, 0)
+  push(wat-lines, '    local.set $ptr')
+  push(bytecode.octets, 33)
+  push-unsigned-leb128(bytecode, 2)
+  push(wat-lines, '    local.get $ptr')
+  push(bytecode.octets, 32)
+  push-unsigned-leb128(bytecode, 2)
+  push(wat-lines, '    local.get $aligned')
+  push(bytecode.octets, 32)
+  push-unsigned-leb128(bytecode, 1)
+  push(wat-lines, '    i32.add')
+  push(bytecode.octets, 106)
+  push(wat-lines, '    local.set $next')
+  push(bytecode.octets, 33)
+  push-unsigned-leb128(bytecode, 3)
+  push(wat-lines, '    local.get $next')
+  push(bytecode.octets, 32)
+  push-unsigned-leb128(bytecode, 3)
+  push(wat-lines, '    local.get $ptr')
+  push(bytecode.octets, 32)
+  push-unsigned-leb128(bytecode, 2)
+  push(wat-lines, '    i32.lt_u')
+  push(bytecode.octets, 73)
+  push(wat-lines, '    if')
+  push(bytecode.octets, 4)
+  push(bytecode.octets, 64)
+  push(wat-lines, '      unreachable')
+  push(bytecode.octets, 0)
+  push(wat-lines, '    end')
+  push(bytecode.octets, 11)
+
+  # Current linear memory size in bytes: current_bytes = memory.size << 16
+  push(wat-lines, '    memory.size')
+  push(bytecode.octets, 63)
+  push(bytecode.octets, 0)
+  push(wat-lines, '    i32.const 16')
+  push(bytecode.octets, 65)
+  push-signed-leb128(bytecode, 16)
+  push(wat-lines, '    i32.shl')
+  push(bytecode.octets, 116)
+  push(wat-lines, '    local.set $current_bytes')
+  push(bytecode.octets, 33)
+  push-unsigned-leb128(bytecode, 4)
+
+  # Grow memory when next >u current_bytes; trap if memory.grow returns -1
+  push(wat-lines, '    local.get $next')
+  push(bytecode.octets, 32)
+  push-unsigned-leb128(bytecode, 3)
+  push(wat-lines, '    local.get $current_bytes')
+  push(bytecode.octets, 32)
+  push-unsigned-leb128(bytecode, 4)
+  push(wat-lines, '    i32.gt_u')
+  push(bytecode.octets, 75)
+  push(wat-lines, '    if')
+  push(bytecode.octets, 4)
+  push(bytecode.octets, 64)
+  push(wat-lines, '      local.get $next')
+  push(bytecode.octets, 32)
+  push-unsigned-leb128(bytecode, 3)
+  push(wat-lines, '      local.get $current_bytes')
+  push(bytecode.octets, 32)
+  push-unsigned-leb128(bytecode, 4)
+  push(wat-lines, '      i32.sub')
+  push(bytecode.octets, 107)
+  push(wat-lines, '      i32.const 65535')
+  push(bytecode.octets, 65)
+  push-signed-leb128(bytecode, 65535)
+  push(wat-lines, '      i32.add')
+  push(bytecode.octets, 106)
+  push(wat-lines, '      i32.const 16')
+  push(bytecode.octets, 65)
+  push-signed-leb128(bytecode, 16)
+  push(wat-lines, '      i32.shr_u')
+  push(bytecode.octets, 118)
+  push(wat-lines, '      local.set $needed_pages')
+  push(bytecode.octets, 33)
+  push-unsigned-leb128(bytecode, 5)
+  push(wat-lines, '      local.get $needed_pages')
+  push(bytecode.octets, 32)
+  push-unsigned-leb128(bytecode, 5)
+  push(wat-lines, '      memory.grow')
+  push(bytecode.octets, 64)
+  push(bytecode.octets, 0)
+  push(wat-lines, '      i32.const -1')
+  push(bytecode.octets, 65)
+  push-signed-leb128(bytecode, -1)
+  push(wat-lines, '      i32.eq')
+  push(bytecode.octets, 70)
+  push(wat-lines, '      if')
+  push(bytecode.octets, 4)
+  push(bytecode.octets, 64)
+  push(wat-lines, '        unreachable')
+  push(bytecode.octets, 0)
+  push(wat-lines, '      end')
+  push(bytecode.octets, 11)
+  push(wat-lines, '    end')
+  push(bytecode.octets, 11)
+
+  # Advance $__heap and return original aligned pointer
+  push(wat-lines, '    local.get $next')
+  push(bytecode.octets, 32)
+  push-unsigned-leb128(bytecode, 3)
+  push(wat-lines, '    global.set $__heap')
+  push(bytecode.octets, 36)
+  push-unsigned-leb128(bytecode, 0)
+  push(wat-lines, '    local.get $ptr')
+  push(bytecode.octets, 32)
+  push-unsigned-leb128(bytecode, 2)
+  push(bytecode.octets, 11)
+
+  back
+    make compiled-wasm-function
+      bind signature, signature
+      bind extra-locals, extra-locals
+      bind wat-lines, wat-lines
+      bind bytecode, bytecode.octets
 
 task find-field-layout
   take node, like expression
@@ -1630,8 +1835,11 @@ task compile-wasm-module
       bind functions, make hash
       bind function-order, make list
       bind uses-memory, false
+      bind uses-alloc, false
+      bind alloc-function-index, 0
   register-record-layouts(program, state)
   register-function-signatures(program, state)
+  save state.alloc-function-index, state.function-order.length
 
   save compiled-functions, make list
 
@@ -1690,6 +1898,9 @@ task compile-wasm-module
       miss
         save at, statement-span(current)
         record-wasm-gap(state, current.form, make some, at)
+  fork test, state.uses-alloc
+    hold
+      push(compiled-functions, build-alloc-function(state.alloc-function-index))
   back
     make compiled-wasm-module
       bind state, state
@@ -1714,7 +1925,7 @@ task emit-wasm-wat
         ';; SEED-UNSUPPORTED on WebAssembly (outside the numeric/ADT fragment): {listed}\n'
   save lines, make list
   push(lines, '(module')
-  push(lines, '  (memory (export "memory") 1)')
+  push(lines, '  (memory (export "memory") 1 4096)')
   push(lines, '  (global $__heap (mut i32) (i32.const 1024))')
 
   walk compiled.functions
@@ -1799,11 +2010,12 @@ task emit-wasm-octets
     hold
       push-section(output, 3, function-section)
 
-  # Section 5: Memory section (1 page = 64 KiB linear memory).
+  # Section 5: Memory section (1 initial page = 64 KiB, max 4096 pages = 256 MiB).
   save memory-section, new-octet-buffer()
   push-unsigned-leb128(memory-section, 1)
-  write-octet(memory-section, 0)
+  write-octet(memory-section, 1)
   push-unsigned-leb128(memory-section, 1)
+  push-unsigned-leb128(memory-section, 4096)
   push-section(output, 5, memory-section)
 
   # Section 6: Global section (mutable i32 $__heap initialized to 1024).
