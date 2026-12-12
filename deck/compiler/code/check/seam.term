@@ -32,9 +32,14 @@ load ../parser/diagnostic
 load ../compile/node
   find expression
   find type
+  find is-error-type
 
 load ../compile/type-text
   find show-type
+
+load ./alias
+  find type-alias
+  find unfold-alias
 
 load ./substitution
   find resolve-type
@@ -166,8 +171,8 @@ task type-test-of
       back make none
     miss back make none
 
-# a type a value of its own goes into: not the gradual pair, and not a variable
-# still being solved
+# a type a value of its own goes into: not the gradual pair, not an error type,
+# and not a variable still being solved
 task typed
   take given, like type
 
@@ -179,6 +184,8 @@ task typed
     case unknown
       back false
     case dynamic
+      back false
+    case error
       back false
     case variable
       back false
@@ -193,8 +200,121 @@ task is-unknown
 
   sift given
     case unknown
-      back true
+      link poisoned, name poisoned-flag
+      back not(poisoned-flag)
     miss back false
+
+# polarity of a structural position during recursive `unknown-seam` checking:
+# - `covariant`: outer expressions and function results (`unknown` -> settled refused)
+# - `contravariant`: function inputs (settled -> `unknown` refused)
+# - `invariant`: mutable lists, hashes, and generic container args (both directions refused)
+form seam-polarity
+  mark text
+  case covariant
+  case contravariant
+  case invariant
+
+# summary of `dynamic` boundary crossings for `--audit-dynamic` metadata reporting
+form dynamic-boundary-summary
+  link entered-count, like number
+  link unvalidated-count, like number
+  link sites, like list, like text
+
+task flip-polarity
+  take polarity, like seam-polarity
+
+  like seam-polarity
+
+  mark private
+
+  sift polarity
+    case covariant
+      back make seam-polarity.contravariant
+    case contravariant
+      back make seam-polarity.covariant
+    case invariant
+      back make seam-polarity.invariant
+
+task contains-dynamic-type
+  take sub, like substitution
+  take given, like type
+  take depth, like number
+
+  like boolean
+
+  mark private
+
+  fork test, is-above(depth, 64)
+    hold
+      back false
+  save resolved, resolve-type(sub, given)
+
+  sift resolved
+    case dynamic
+      back true
+    case array
+      back contains-dynamic-type(sub, element, add(depth, 1))
+    case map
+      back
+        or
+          contains-dynamic-type(sub, key, add(depth, 1))
+          contains-dynamic-type(sub, value, add(depth, 1))
+    case function
+      walk params
+        take param
+        fork test, contains-dynamic-type(sub, param, add(depth, 1))
+          hold
+            back true
+      back contains-dynamic-type(sub, result, add(depth, 1))
+    case named
+      walk args
+        take arg
+        fork test, contains-dynamic-type(sub, arg, add(depth, 1))
+          hold
+            back true
+      back false
+    miss back false
+
+# audit a set of `(actual, wanted, site-label)` flows for `dynamic` boundary crossings
+task audit-dynamic-boundaries
+  take sub, like substitution
+  take actual-types, like list, like type
+  take wanted-types, like list, like type
+  take site-labels, like list, like text
+
+  like dynamic-boundary-summary
+
+  save entered, 0
+  save unvalidated, 0
+  save sites, like list, like text
+    make list
+  save index, 0
+
+  walk actual-types
+    take actual
+    save has-dynamic, contains-dynamic-type(sub, actual, 0)
+    fork test, has-dynamic
+      hold
+        save entered, add(entered, 1)
+        save label, ''
+        fork test, is-below(index, site-labels.length)
+          hold
+            save label, get(site-labels, index)
+        fork test, is-below(index, wanted-types.length)
+          hold
+            save wanted, resolve-type(sub, get(wanted-types, index))
+            fork test, and(typed(wanted), not(contains-dynamic-type(sub, wanted, 0)))
+              hold
+                save unvalidated, add(unvalidated, 1)
+                fork test, is-unequal(label, '')
+                  hold
+                    push(sites, label)
+    save index, add(index, 1)
+  back
+    make dynamic-boundary-summary
+      bind entered-count, entered
+      bind unvalidated-count, unvalidated
+      bind sites, sites
 
 # actionable `sift`-narrowing migration hint tailored to the wanted type shape
 task narrowing-migration-hint
@@ -245,8 +365,269 @@ task narrowing-migration-hint
       back
         '{article} {shown} cannot be told apart inside an unknown on every backend: take `like {shown}` where the value is made, or give it a form with a case per kind and narrow with `sift`'
 
+task article-for
+  take shown, like text
+
+  like text
+
+  mark private
+
+  fork test, is-above(shown.length, 0)
+    hold
+      fork test, has-text(split('aeiou', ''), substring(shown, 0, 1))
+        hold
+          back 'an'
+  back 'a'
+
+task emit-unknown-seam-diagnostic
+  take resolved, like type
+  take at, like span
+  take what, like text
+  take file, like text
+  take reversed, like boolean
+  take out, like list, like diagnostic
+
+  like void
+
+  mark private
+
+  save shown, show-type(resolved)
+  save article, article-for(shown)
+  save hint, narrowing-migration-hint(resolved, shown, article)
+  save text-message
+    '{what}: an unknown value where {article} {shown} is wanted. An unknown can hold any value, so it is narrowed first, by a `sift` over its type'
+
+  fork test, reversed
+    hold
+      save text-message
+        '{what}: {article} {shown} cannot flow where an unknown is expected in a contravariant or invariant position because an unknown caller value may violate `{shown}`'
+  save input
+    make diagnostic-input
+      bind file, file
+      bind span, at
+      bind message, make some, text-message
+      bind hint, make some, hint
+  save kind, make type-mismatch
+  push(out, diagnose(kind, input))
+
+task check-unknown-seam-walk
+  take sub, like substitution
+  take aliases
+    like hash
+      like text
+      like type-alias
+  take actual, like type
+  take wanted, like type
+  take polarity, like seam-polarity
+  take at, like span
+  take what, like text
+  take file, like text
+  take depth, like number
+  take out, like list, like diagnostic
+
+  like void
+
+  mark private
+
+  fork test, is-above(depth, 64)
+    hold
+      back
+  save resolved-actual, resolve-type(sub, unfold-alias(resolve-type(sub, actual), aliases))
+  save resolved-wanted, resolve-type(sub, unfold-alias(resolve-type(sub, wanted), aliases))
+
+  # poisoned error types already reported their root cause; never emit cascading seam errors
+  fork test, or(is-error-type(resolved-actual), is-error-type(resolved-wanted))
+    hold
+      back
+  # `dynamic` is the explicit FFI boundary and bypasses the gradual `unknown` seam
+  fork test
+    or
+      is-equal(resolved-actual.kind, 'dynamic')
+      is-equal(resolved-wanted.kind, 'dynamic')
+    hold
+      back
+  save actual-unknown, is-unknown(resolved-actual)
+  save wanted-unknown, is-unknown(resolved-wanted)
+
+  # leaf polarity checks
+  sift polarity
+    case covariant
+      fork test, and(actual-unknown, typed(resolved-wanted))
+        hold
+          emit-unknown-seam-diagnostic(resolved-wanted, at, what, file, false, out)
+          back
+    case contravariant
+      fork test, and(wanted-unknown, typed(resolved-actual))
+        hold
+          emit-unknown-seam-diagnostic(resolved-actual, at, what, file, true, out)
+          back
+    case invariant
+      fork test, and(actual-unknown, typed(resolved-wanted))
+        hold
+          emit-unknown-seam-diagnostic(resolved-wanted, at, what, file, false, out)
+          back
+      fork test, and(wanted-unknown, typed(resolved-actual))
+        hold
+          emit-unknown-seam-diagnostic(resolved-actual, at, what, file, true, out)
+          back
+
+  # recursive structural walk across containers, functions, and generic named forms
+  sift resolved-actual
+    case array
+      link element, name actual-element
+      sift resolved-wanted
+        case array
+          link element, name wanted-element
+          check-unknown-seam-walk
+            bind sub, sub
+            bind aliases, aliases
+            bind actual, actual-element
+            bind wanted, wanted-element
+            bind polarity, make seam-polarity.invariant
+            bind at, at
+            bind what, '{what} (list element)'
+            bind file, file
+            bind depth, add(depth, 1)
+            bind out, out
+        miss back
+    case map
+      link key, name actual-key
+      link value, name actual-value
+      sift resolved-wanted
+        case map
+          link key, name wanted-key
+          link value, name wanted-value
+          check-unknown-seam-walk
+            bind sub, sub
+            bind aliases, aliases
+            bind actual, actual-key
+            bind wanted, wanted-key
+            bind polarity, make seam-polarity.invariant
+            bind at, at
+            bind what, '{what} (hash key)'
+            bind file, file
+            bind depth, add(depth, 1)
+            bind out, out
+          check-unknown-seam-walk
+            bind sub, sub
+            bind aliases, aliases
+            bind actual, actual-value
+            bind wanted, wanted-value
+            bind polarity, make seam-polarity.invariant
+            bind at, at
+            bind what, '{what} (hash value)'
+            bind file, file
+            bind depth, add(depth, 1)
+            bind out, out
+        miss back
+    case function
+      link params, name actual-params
+      link result, name actual-result
+      sift resolved-wanted
+        case function
+          link params, name wanted-params
+          link result, name wanted-result
+          save param-polarity, flip-polarity(polarity)
+          save limit, actual-params.length
+          fork test, is-below(wanted-params.length, limit)
+            hold
+              save limit, wanted-params.length
+          save param-index, 0
+          walk test
+            hook test, is-below(param-index, limit)
+            hook hold
+              save position-number, add(param-index, 1)
+              check-unknown-seam-walk
+                bind sub, sub
+                bind aliases, aliases
+                bind actual, get(actual-params, param-index)
+                bind wanted, get(wanted-params, param-index)
+                bind polarity, param-polarity
+                bind at, at
+                bind what, '{what} (parameter {position-number})'
+                bind file, file
+                bind depth, add(depth, 1)
+                bind out, out
+              save param-index, add(param-index, 1)
+          check-unknown-seam-walk
+            bind sub, sub
+            bind aliases, aliases
+            bind actual, actual-result
+            bind wanted, wanted-result
+            bind polarity, polarity
+            bind at, at
+            bind what, '{what} (return value)'
+            bind file, file
+            bind depth, add(depth, 1)
+            bind out, out
+        miss back
+    case named
+      link name, name actual-name
+      link args, name actual-args
+      sift resolved-wanted
+        case named
+          link name, name wanted-name
+          link args, name wanted-args
+          fork test, and(is-equal(actual-name, wanted-name), is-equal(actual-args.length, wanted-args.length))
+            hold
+              save arg-index, 0
+              walk test
+                hook test, is-below(arg-index, actual-args.length)
+                hook hold
+                  save arg-number, add(arg-index, 1)
+                  check-unknown-seam-walk
+                    bind sub, sub
+                    bind aliases, aliases
+                    bind actual, get(actual-args, arg-index)
+                    bind wanted, get(wanted-args, arg-index)
+                    bind polarity, make seam-polarity.invariant
+                    bind at, at
+                    bind what, '{what} ({actual-name} type argument {arg-number})'
+                    bind file, file
+                    bind depth, add(depth, 1)
+                    bind out, out
+                  save arg-index, add(arg-index, 1)
+        miss back
+    miss back
+
+# recursive polarity-aware `unknown` seam check unfolding transparent `aliases`
+task unknown-seam-with-aliases
+  take on, like boolean
+  take sub, like substitution
+  take aliases
+    like hash
+      like text
+      like type-alias
+  take actual, like type
+  take wanted, like type
+  take at, like span
+  take what, like text
+  take file, like text
+
+  like list, like diagnostic
+
+  save out, like list, like diagnostic
+    make list
+
+  fork test, not(on)
+    hold
+      back out
+  check-unknown-seam-walk
+    bind sub, sub
+    bind aliases, aliases
+    bind actual, actual
+    bind wanted, wanted
+    bind polarity, make seam-polarity.covariant
+    bind at, at
+    bind what, what
+    bind file, file
+    bind depth, 0
+    bind out, out
+  back out
+
 # the refusal of an `unknown` handed to a typed place, when the seam is `on` and the
-# two sides already unified
+# two sides already unified (recursively checks nested containers and contravariant
+# function parameters)
 task unknown-seam
   take on, like boolean
   take sub, like substitution
@@ -258,36 +639,18 @@ task unknown-seam
 
   like list, like diagnostic
 
-  save out, make list
-
-  fork test, not(on)
-    hold
-      back out
-  fork test, not(is-unknown(resolve-type(sub, actual)))
-    hold
-      back out
-  save resolved, resolve-type(sub, wanted)
-
-  fork test, not(typed(resolved))
-    hold
-      back out
-  save shown, show-type(resolved)
-  save article, 'a'
-
-  fork test, is-above(shown.length, 0)
-    hold
-      fork test, has-text(split('aeiou', ''), substring(shown, 0, 1))
-        hold
-          save article, 'an'
-  save hint, narrowing-migration-hint(resolved, shown, article)
-  save input
-    make diagnostic-input
+  save empty-aliases
+    like hash
+      like text
+      like type-alias
+    make hash
+  back
+    unknown-seam-with-aliases
+      bind on, on
+      bind sub, sub
+      bind aliases, empty-aliases
+      bind actual, actual
+      bind wanted, wanted
+      bind at, at
+      bind what, what
       bind file, file
-      bind span, at
-      bind message
-        make some
-          '{what}: an unknown value where {article} {shown} is wanted. An unknown can hold any value, so it is narrowed first, by a `sift` over its type'
-      bind hint, make some, hint
-  save kind, make type-mismatch
-  push(out, diagnose(kind, input))
-  back out
