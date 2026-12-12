@@ -113,6 +113,10 @@ load @term/compiler/compile/main-entry
 load @term/compiler/compile/unit-split
   find mark-unit
 
+load @term/compiler/compile/rust-assemble
+  find has-rust-runtime-block
+  find strip-rust-runtime-for-crate
+
 load @term/compiler/compile/target-source
   find file-text
   find unit-files
@@ -1498,19 +1502,59 @@ task multi-crate-workspace-section
   lines.push('resolver = "2"')
   back '{join(lines, '\n')}\n\n'
 
+# Extract the shared main-file body (without unit `include!` lines or the
+# `term_runtime` block) so multi-crate eligibility can be checked BEFORE running
+# Tarjan SCC partitioning.
+task shared-unit-body-for-check
+  take units, like unit-files
+
+  like text
+
+  mark private
+
+  walk units.files
+    take entry, like file-text
+    fork test, is-equal(entry.name, units.main)
+      hold
+        save shared, strip-unit-includes(entry.text)
+        fork test, has-rust-runtime-block(shared)
+          hold
+            save shared, strip-rust-runtime-for-crate(shared)
+        back shared
+  back ''
+
+# Return true when `units` has split module files and can safely partition into
+# acyclic Tarjan-SCC member crates (or `force-multi-crate` explicitly overrides
+# the non-runtime shared-body guard).
+task can-plan-multi-crate
+  take units, like unit-files
+  take force-multi-crate, like boolean
+    fall false
+
+  like boolean
+
+  fork test, is-maximum(units.files.length, 1)
+    hold
+      back false
+  fork test, force-multi-crate
+    hold
+      back true
+  save shared-body, shared-unit-body-for-check(units)
+  back not(shared-body-has-non-runtime-code(shared-body))
+
 # Build a Tarjan-SCC multi-crate Cargo workspace plan from emitted `unit-files`.
 task prepare-rust-multi-crate-plan
   take units, like unit-files
   take binary, like text
   take main-suffix, like text
     fall ''
+  take edges, like list, like module-edge
+    fall make list
 
   like rust-multi-crate-layout
 
   save marked, marked-source-from-units(units)
-  save no-edges, like list, like module-edge
-    make list
-  back rust-multi-crate-workspace(marked, no-edges, binary, main-suffix)
+  back rust-multi-crate-workspace(marked, edges, binary, main-suffix)
 
 # build `source` (the emitted program, prelude and all, no main) for `target` into
 # `folder`, as `name`
@@ -1622,12 +1666,15 @@ task build-native-typed
       save stdlib-cargo-toml, cargo-toml-text()
       save crates, crates-named(crate-scan, stdlib-cargo-toml)
       save locked-mode, cargo-flag-enabled('TERM_CARGO_LOCKED')
-      save use-workspace-runtime, and(not(emit-only), not(locked-mode))
+      save single-crate-mode, cargo-flag-enabled('TERM_RUST_SINGLE_CRATE')
+      save force-multi-crate, cargo-flag-enabled('TERM_RUST_MULTI_CRATE')
+      save use-workspace-runtime, and(not(locked-mode), not(single-crate-mode))
+      save use-external-runtime, and(is-fast-profile, not(emit-only))
       save wants-multi-crate-cargo
         and has-units
           and use-workspace-runtime
             and is-above(input.unit-files.length, 2)
-              and not(cargo-flag-enabled('TERM_RUST_SINGLE_CRATE')), have('cargo')
+              and not(single-crate-mode), or(emit-only, have('cargo'))
       # a program that names a crate, emit-only mode, or a multi-unit workspace build
       # runs through Cargo
       fork test, or(or(is-above(crates.length, 0), emit-only), wants-multi-crate-cargo)
@@ -1662,70 +1709,63 @@ task build-native-typed
           fork test, use-workspace-runtime
             hold
               save emitted-multi-crate, false
-              fork test, and(has-units, not(cargo-flag-enabled('TERM_RUST_SINGLE_CRATE')))
+              fork test, and(has-units, not(single-crate-mode))
                 hold
                   save umain, input.unit-main
                   fork test, is-equal(umain, '')
                     hold
                       save umain, 'main.rs'
                   save typed-units, unit-files-from-pairs(umain, input.unit-files)
-                  save multi-layout, prepare-rust-multi-crate-plan(typed-units, binary, main)
-                  save shared-without-main, multi-layout.main-source
-                  save split-main-at, index-of(shared-without-main, 'fn main()', 0)
-                  fork test, is-minimum(split-main-at, 0)
+                  fork test, can-plan-multi-crate(typed-units, force-multi-crate)
                     hold
-                      save shared-without-main, substring(shared-without-main, 0, split-main-at)
-                  save can-split-crates
-                    and is-above(multi-layout.crates.length, 0)
-                      or cargo-flag-enabled('TERM_RUST_MULTI_CRATE')
-                        not(shared-body-has-non-runtime-code(shared-without-main))
-                  fork test, can-split-crates
-                    hold
-                      save emitted-multi-crate, true
-                      save runtime-relative-path, '../../term_runtime'
-                      save local-runtime, not(is-fast-profile)
-                      fork test, multi-layout.uses-runtime-crate
+                      save multi-layout, prepare-rust-multi-crate-plan(typed-units, binary, main)
+                      fork test, is-above(multi-layout.crates.length, 0)
                         hold
-                          fork test, is-fast-profile
+                          save emitted-multi-crate, true
+                          save runtime-relative-path, '../../term_runtime'
+                          save local-runtime, not(use-external-runtime)
+                          fork test, multi-layout.uses-runtime-crate
                             hold
-                              save runtime-dir, path-join(effective-target-dir, 'term-runtime')
-                              write-rust-runtime-crate
-                                runtime-dir
-                                multi-layout.runtime-manifest
-                                multi-layout.runtime-lib
-                                true
-                              save runtime-relative-path, toml-path(runtime-dir)
-                              dep-lines.push 'term_runtime = \{ path = "{runtime-relative-path}" \}'
-                            miss
-                              save runtime-dir, path-join(project, 'term_runtime')
-                              write-rust-runtime-crate
-                                runtime-dir
-                                multi-layout.runtime-manifest
-                                multi-layout.runtime-lib
-                                false
-                              dep-lines.push 'term_runtime = \{ path = "term_runtime" \}'
-                      walk multi-layout.crates
-                        take component, like rust-scc-crate
-                        save crate-directory, path-join(project, component.path)
-                        save crate-source-directory, path-join(crate-directory, 'src')
-                        make-folder(crate-source-directory)
-                        save component-external
-                          lean-crates(crates-named(component.source, stdlib-cargo-toml))
-                        save member-manifest
-                          multi-crate-member-manifest
-                            component
-                            multi-layout.uses-runtime-crate
-                            runtime-relative-path
-                            component-external
-                        write-text-if-changed(path-join(crate-directory, 'Cargo.toml'), member-manifest)
-                        write-text-if-changed(path-join(crate-source-directory, 'lib.rs'), component.source)
-                        dep-lines.push '{component.name} = \{ path = "{component.path}" \}'
-                      save workspace-section
-                        multi-crate-workspace-section
-                          multi-layout.uses-runtime-crate
-                          local-runtime
-                          multi-layout.crates
-                      write-text-if-changed(path-join(source-dir, 'main.rs'), multi-layout.main-source)
+                              fork test, use-external-runtime
+                                hold
+                                  save runtime-dir, path-join(effective-target-dir, 'term-runtime')
+                                  write-rust-runtime-crate
+                                    runtime-dir
+                                    multi-layout.runtime-manifest
+                                    multi-layout.runtime-lib
+                                    true
+                                  save runtime-relative-path, toml-path(runtime-dir)
+                                  dep-lines.push 'term_runtime = \{ path = "{runtime-relative-path}" \}'
+                                miss
+                                  save runtime-dir, path-join(project, 'term_runtime')
+                                  write-rust-runtime-crate
+                                    runtime-dir
+                                    multi-layout.runtime-manifest
+                                    multi-layout.runtime-lib
+                                    false
+                                  dep-lines.push 'term_runtime = \{ path = "term_runtime" \}'
+                          walk multi-layout.crates
+                            take component, like rust-scc-crate
+                            save crate-directory, path-join(project, component.path)
+                            save crate-source-directory, path-join(crate-directory, 'src')
+                            make-folder(crate-source-directory)
+                            save component-external
+                              lean-crates(crates-named(component.source, stdlib-cargo-toml))
+                            save member-manifest
+                              multi-crate-member-manifest
+                                component
+                                multi-layout.uses-runtime-crate
+                                runtime-relative-path
+                                component-external
+                            write-text-if-changed(path-join(crate-directory, 'Cargo.toml'), member-manifest)
+                            write-text-if-changed(path-join(crate-source-directory, 'lib.rs'), component.source)
+                            dep-lines.push '{component.name} = \{ path = "{component.path}" \}'
+                          save workspace-section
+                            multi-crate-workspace-section
+                              multi-layout.uses-runtime-crate
+                              local-runtime
+                              multi-layout.crates
+                          write-text-if-changed(path-join(source-dir, 'main.rs'), multi-layout.main-source)
               fork test, not(emitted-multi-crate)
                 hold
                   save ws, rust-workspace-from-source(full)
@@ -1741,7 +1781,7 @@ task build-native-typed
                           main
                   fork test, ws.uses-runtime-crate
                     hold
-                      fork test, is-fast-profile
+                      fork test, use-external-runtime
                         hold
                           save runtime-dir, path-join(effective-target-dir, 'term-runtime')
                           write-rust-runtime-crate
@@ -1759,7 +1799,7 @@ task build-native-typed
                             ws.runtime-lib
                             false
                           dep-lines.push 'term_runtime = \{ path = "term_runtime" \}'
-                          save workspace-section, '[workspace]\nmembers = ["term_runtime"]\n\n'
+                          save workspace-section, '[workspace]\nmembers = ["term_runtime"]\nresolver = "2"\n\n'
                   walk ws.src-files
                     take src-file, like file-text
                     write-text-if-changed(path-join(source-dir, src-file.name), src-file.text)

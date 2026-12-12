@@ -13,12 +13,15 @@
 // The default build writes under .base/@term/code/native/ (its Rust and its cargo target) and host/native/. Nothing else.
 
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   chmodSync,
   closeSync,
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -28,7 +31,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { CALLER_CWD, TERM_ROOT } from './root'
 
 const LINE = join(TERM_ROOT, 'host', 'line.js')
@@ -36,7 +39,6 @@ const ENTRY = 'code/line/base.term'
 const CALL = join(TERM_ROOT, 'deck', 'cli')
 const WORK = join(TERM_ROOT, '.base', '@term', 'code', 'native')
 const BUILD = join(WORK, 'build')
-const EMIT_STAGE = join(WORK, 'emit')
 const HOST = join(TERM_ROOT, 'host', 'native')
 const BINARY = join(HOST, process.platform === 'win32' ? 'term.exe' : 'term')
 const RECORD = join(HOST, 'build.json')
@@ -56,12 +58,55 @@ export type NativeRecord = {
   target?: string
 }
 
+export type NativeEmitTimings = {
+  emit_ms: number
+  inspect_ms: number
+  copy_ms: number
+  lock_ms: number
+  metadata_ms: number
+}
+
+export type EffectiveCargoFlags = {
+  rustflags: string
+  cargo_build_jobs: string
+  codegen_units: string
+  opt_level: string
+  lto: string
+  target_dir: string
+  rust_toolchain: string
+  single_crate: boolean
+  multi_crate: boolean
+  locked: boolean
+}
+
 export type NativeEmitRecord = {
   entry: string
   crateDir: string
   nativeTasks: string[]
   forwardedTasks: string[]
   forwarded: string[]
+  artifact_hash?: string
+  timings?: NativeEmitTimings
+  cargo_flags?: EffectiveCargoFlags
+  workspace_members?: string[]
+}
+
+export type HostFreshnessResult = {
+  ok: boolean
+  artifactHash: string
+  manifestPresent: boolean
+  reason?: string
+}
+
+export type WorkspaceScanResult = {
+  rsFiles: string[]
+  forwardedFound: boolean
+  forwarded: string[]
+  forwardedLocations: Array<{ file: string; routes: string[] }>
+  armsFound: boolean
+  nativeTasks: string[]
+  forwardedTasks: string[]
+  pathLeaks: Array<{ file: string; match: string }>
 }
 
 const PE_CPU: Record<number, string> = {
@@ -272,6 +317,357 @@ function parsePackageName(cargoTomlPath: string): string {
   return match?.[1] ?? 'base'
 }
 
+function sha256File(filePath: string): string {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex')
+}
+
+function flagEnabled(env: NodeJS.ProcessEnv, name: string): boolean {
+  const raw = (env[name] ?? '').trim().toLowerCase()
+  return raw !== '' && raw !== '0' && raw !== 'false'
+}
+
+// Create an isolated per-run emit staging directory under `<root>/tmp/native-emit/` so
+// concurrent release or test runs never collide on a shared emit folder.
+export function makeEmitStageDir(baseTmpDir = join(TERM_ROOT, 'tmp', 'native-emit')): string {
+  mkdirSync(baseTmpDir, { recursive: true })
+  return mkdtempSync(join(baseTmpDir, `run-${process.pid}-`))
+}
+
+// Verify `host/line.js` freshness against `host/artifact-manifest.json` (and `.base/@term/code/port-build.json`
+// when present) before emitting a release Rust workspace.
+export function verifyHostLineFreshness(
+  rootDir: string,
+  options?: { strict?: boolean },
+): HostFreshnessResult {
+  const linePath = join(rootDir, 'host', 'line.js')
+  if (!existsSync(linePath)) {
+    return {
+      ok: false,
+      artifactHash: '',
+      manifestPresent: false,
+      reason: `there is no node build at ${linePath}: run pnpm run make:line first`,
+    }
+  }
+  const lineHash = sha256File(linePath)
+  const manifestPath = join(rootDir, 'host', 'artifact-manifest.json')
+  if (!existsSync(manifestPath)) {
+    if (options?.strict) {
+      return {
+        ok: false,
+        artifactHash: lineHash,
+        manifestPresent: false,
+        reason: 'host/artifact-manifest.json is missing under TERM_VERIFY_STRICT=1: run pnpm run make:cli',
+      }
+    }
+    return {
+      ok: true,
+      artifactHash: lineHash,
+      manifestPresent: false,
+    }
+  }
+
+  let manifest: Record<string, any>
+  try {
+    manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<string, any>
+  } catch {
+    return {
+      ok: false,
+      artifactHash: lineHash,
+      manifestPresent: true,
+      reason: 'host/artifact-manifest.json is unreadable or corrupt: run pnpm run make:cli',
+    }
+  }
+
+  if (!manifest || manifest.schema !== 1 || manifest.target !== 'node-cli') {
+    return {
+      ok: false,
+      artifactHash: lineHash,
+      manifestPresent: true,
+      reason: 'host/artifact-manifest.json has unsupported schema or target: run pnpm run make:cli',
+    }
+  }
+
+  const expectedLineHash = manifest.outputHashes?.['host/line.js']
+  if (typeof expectedLineHash !== 'string' || expectedLineHash !== lineHash) {
+    return {
+      ok: false,
+      artifactHash: lineHash,
+      manifestPresent: true,
+      reason: 'host/line.js does not match host/artifact-manifest.json (stale CLI bundle): run pnpm run make:cli',
+    }
+  }
+
+  const portManifestPath = join(rootDir, '.base', '@term', 'code', 'port-build.json')
+  if (
+    existsSync(portManifestPath) &&
+    typeof manifest.portManifestHash === 'string' &&
+    manifest.portManifestHash.length > 0
+  ) {
+    const livePortHash = sha256File(portManifestPath)
+    if (livePortHash !== manifest.portManifestHash) {
+      return {
+        ok: false,
+        artifactHash: lineHash,
+        manifestPresent: true,
+        reason: 'host/artifact-manifest.json is stale relative to .base/@term/code/port-build.json: run pnpm run make:cli',
+      }
+    }
+  }
+
+  const artifactHash =
+    typeof manifest.artifactHash === 'string' && manifest.artifactHash.length > 0
+      ? manifest.artifactHash
+      : lineHash
+
+  return {
+    ok: true,
+    artifactHash,
+    manifestPresent: true,
+  }
+}
+
+const HOST_PATH_LEAK_PATTERN =
+  /(\/Users\/[A-Za-z0-9._-]+\/|\/home\/[A-Za-z0-9._-]+\/|\/Volumes\/[A-Za-z0-9._-]+\/|[A-Za-z]:(?:\\\\|\\|\/)Users(?:\\\\|\\|\/)[A-Za-z0-9._-]+)/g
+
+// Recursively scan every `.rs` file in an emitted Cargo workspace (skipping any `target/` directory)
+// for `CONSOLE_FORWARDED` routes, `console_call` arms, and leaked host/developer absolute paths.
+export function scanEmittedRustWorkspace(
+  crateDir: string,
+  options?: { termRoot?: string; homeDir?: string },
+): WorkspaceScanResult {
+  const rsPaths = filesUnder(crateDir)
+    .filter(filePath => filePath.endsWith('.rs'))
+    .sort((left, right) => relative(crateDir, left).localeCompare(relative(crateDir, right)))
+
+  const rsFiles: string[] = []
+  const forwarded: string[] = []
+  const forwardedLocations: Array<{ file: string; routes: string[] }> = []
+  const nativeTasks: string[] = []
+  const forwardedTasks: string[] = []
+  const pathLeaks: Array<{ file: string; match: string }> = []
+  let forwardedFound = false
+  let armsFound = false
+
+  const explicitPrefixes = [options?.termRoot, options?.homeDir]
+    .filter((value): value is string => typeof value === 'string' && value.length > 3)
+    .map(value => value.replace(/\\/g, '/'))
+
+  for (const filePath of rsPaths) {
+    const relPath = relative(crateDir, filePath).split('\\').join('/')
+    rsFiles.push(relPath)
+    const content = readFileSync(filePath, 'utf8')
+
+    const routes = forwardedOf(content)
+    if (routes !== undefined) {
+      forwardedFound = true
+      if (routes.length > 0) {
+        forwardedLocations.push({ file: relPath, routes })
+        forwarded.push(...routes)
+      }
+    }
+
+    const arms = armsOf(content)
+    if (arms !== undefined) {
+      armsFound = true
+      nativeTasks.push(...arms.native)
+      forwardedTasks.push(...arms.forwarded)
+    }
+
+    const seenInFile = new Set<string>()
+    const normalizedContent = content.replace(/\\/g, '/')
+    for (const prefix of explicitPrefixes) {
+      if (normalizedContent.includes(prefix) && !seenInFile.has(prefix)) {
+        seenInFile.add(prefix)
+        pathLeaks.push({ file: relPath, match: prefix })
+      }
+    }
+    HOST_PATH_LEAK_PATTERN.lastIndex = 0
+    for (const hit of content.matchAll(HOST_PATH_LEAK_PATTERN)) {
+      const matched = hit[1]!
+      if (!seenInFile.has(matched)) {
+        seenInFile.add(matched)
+        pathLeaks.push({ file: relPath, match: matched })
+      }
+    }
+  }
+
+  return {
+    rsFiles,
+    forwardedFound,
+    forwarded,
+    forwardedLocations,
+    armsFound,
+    nativeTasks,
+    forwardedTasks,
+    pathLeaks,
+  }
+}
+
+// Copy an entire emitted Cargo workspace (root manifests, `src/`, optional `term_runtime/`,
+// and optional `crates/` member crates) while skipping any `target/` directories.
+export function exportRustWorkspace(
+  stagedDir: string,
+  outDir: string,
+): { workspaceMembers: string[] } {
+  const skipTargetFilter = (sourcePath: string): boolean => {
+    const rel = relative(stagedDir, sourcePath).split('\\').join('/')
+    if (rel === '') return true
+    return !rel.split('/').includes('target')
+  }
+
+  mkdirSync(outDir, { recursive: true })
+  const rootCargoToml = join(stagedDir, 'Cargo.toml')
+  if (!existsSync(rootCargoToml)) fail(`expected Cargo.toml in emitted workspace ${stagedDir}`)
+  copyFileSync(rootCargoToml, join(outDir, 'Cargo.toml'))
+
+  const stagedLock = join(stagedDir, 'Cargo.lock')
+  if (!existsSync(stagedLock)) fail(`expected Cargo.lock in emitted crate ${stagedDir}`)
+  copyFileSync(stagedLock, join(outDir, 'Cargo.lock'))
+
+  const stagedToolchain = join(stagedDir, 'rust-toolchain.toml')
+  if (existsSync(stagedToolchain)) {
+    copyFileSync(stagedToolchain, join(outDir, 'rust-toolchain.toml'))
+  }
+
+  const stagedSrc = join(stagedDir, 'src')
+  if (!existsSync(stagedSrc)) fail(`expected src/ directory in emitted crate ${stagedDir}`)
+  cpSync(stagedSrc, join(outDir, 'src'), { recursive: true, force: true, filter: skipTargetFilter })
+
+  const workspaceMembers: string[] = []
+  const stagedRuntime = join(stagedDir, 'term_runtime')
+  if (existsSync(stagedRuntime) && statSync(stagedRuntime).isDirectory()) {
+    cpSync(stagedRuntime, join(outDir, 'term_runtime'), {
+      recursive: true,
+      force: true,
+      filter: skipTargetFilter,
+    })
+    if (existsSync(join(outDir, 'term_runtime', 'Cargo.toml'))) {
+      workspaceMembers.push('term_runtime')
+    }
+  }
+
+  const stagedCrates = join(stagedDir, 'crates')
+  if (existsSync(stagedCrates) && statSync(stagedCrates).isDirectory()) {
+    cpSync(stagedCrates, join(outDir, 'crates'), {
+      recursive: true,
+      force: true,
+      filter: skipTargetFilter,
+    })
+    for (const entry of readdirSync(join(outDir, 'crates'), { withFileTypes: true })) {
+      if (entry.isDirectory() && existsSync(join(outDir, 'crates', entry.name, 'Cargo.toml'))) {
+        workspaceMembers.push(`crates/${entry.name}`)
+      }
+    }
+  }
+
+  workspaceMembers.sort()
+  return { workspaceMembers }
+}
+
+// Verify `Cargo.lock` exists, is non-empty, and contains valid lockfile package entries.
+export function verifyCargoLockFile(crateDir: string): { ok: boolean; reason?: string } {
+  const lockPath = join(crateDir, 'Cargo.lock')
+  if (!existsSync(lockPath)) {
+    return { ok: false, reason: `missing Cargo.lock in ${crateDir}` }
+  }
+  const text = readFileSync(lockPath, 'utf8')
+  if (text.trim().length === 0) {
+    return { ok: false, reason: `empty Cargo.lock in ${crateDir}` }
+  }
+  if (!/\[\[package\]\]/.test(text) || !/^\s*version\s*=/m.test(text)) {
+    return { ok: false, reason: `malformed Cargo.lock in ${crateDir} (missing [[package]] or version)` }
+  }
+  return { ok: true }
+}
+
+export function collectEffectiveCargoFlags(
+  env: NodeJS.ProcessEnv,
+  crateDir: string,
+): EffectiveCargoFlags {
+  return {
+    rustflags: (env.RUSTFLAGS ?? '').trim(),
+    cargo_build_jobs: (env.CARGO_BUILD_JOBS ?? '').trim() || 'default',
+    codegen_units: (env.CARGO_PROFILE_RELEASE_CODEGEN_UNITS ?? '').trim() || 'profile-default',
+    opt_level: (env.CARGO_PROFILE_RELEASE_OPT_LEVEL ?? '').trim() || 'profile-default',
+    lto: (env.CARGO_PROFILE_RELEASE_LTO ?? '').trim() || 'profile-default',
+    target_dir: (env.CARGO_TARGET_DIR ?? '').trim() || join(crateDir, 'target'),
+    rust_toolchain: (env.TERM_RUST_TOOLCHAIN ?? '').trim() || 'default',
+    single_crate: flagEnabled(env, 'TERM_RUST_SINGLE_CRATE'),
+    multi_crate: flagEnabled(env, 'TERM_RUST_MULTI_CRATE'),
+    locked: flagEnabled(env, 'TERM_CARGO_LOCKED'),
+  }
+}
+
+// Discover the compiled binary path from Cargo JSON messages (`--message-format=json-render-diagnostics`)
+// or by resolving the effective `CARGO_TARGET_DIR` (never hardcoding `<crateDir>/target`).
+export function discoverBuiltBinary(options: {
+  crateDir: string
+  packageName: string
+  target?: string
+  profileDir?: string
+  cargoTargetDir?: string
+  messageJsonStdout?: string
+}): string | undefined {
+  if (options.messageJsonStdout) {
+    let fallbackExecutable: string | undefined
+    for (const rawLine of options.messageJsonStdout.split('\n')) {
+      const trimmed = rawLine.trim()
+      if (!trimmed.startsWith('{')) continue
+      try {
+        const event = JSON.parse(trimmed) as {
+          reason?: string
+          executable?: string | null
+          target?: { name?: string; kind?: string[] }
+        }
+        if (
+          event.reason === 'compiler-artifact' &&
+          typeof event.executable === 'string' &&
+          event.executable.length > 0 &&
+          existsSync(event.executable) &&
+          statSync(event.executable).isFile()
+        ) {
+          const isBin = Array.isArray(event.target?.kind) && event.target.kind.includes('bin')
+          if (isBin && event.target?.name === options.packageName) {
+            return event.executable
+          }
+          if (isBin) {
+            fallbackExecutable = event.executable
+          }
+        }
+      } catch {
+        // Ignore non-JSON stdout lines
+      }
+    }
+    if (fallbackExecutable) return fallbackExecutable
+  }
+
+  const profileDir = options.profileDir ?? 'release'
+  const targetRoot =
+    options.cargoTargetDir && options.cargoTargetDir.trim() !== ''
+      ? resolve(options.crateDir, options.cargoTargetDir.trim())
+      : join(options.crateDir, 'target')
+  const windowsTarget = options.target ? isWindowsTarget(options.target) : process.platform === 'win32'
+  const binName =
+    windowsTarget && !options.packageName.endsWith('.exe')
+      ? `${options.packageName}.exe`
+      : options.packageName
+
+  const candidates = options.target
+    ? [join(targetRoot, options.target, profileDir, binName)]
+    : [join(targetRoot, profileDir, binName)]
+
+  if (!binName.endsWith('.exe')) {
+    candidates.push(`${candidates[0]}.exe`)
+  }
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate) && statSync(candidate).isFile()) {
+      return candidate
+    }
+  }
+  return undefined
+}
+
 function resolveCrateDir(given: string): string {
   const root = resolve(CALLER_CWD, given)
   if (existsSync(join(root, 'Cargo.toml'))) return root
@@ -302,26 +698,27 @@ function readEmitMetadata(crateDir: string): {
       }
     }
   }
-  const mainRs = join(crateDir, 'src', 'main.rs')
-  if (!existsSync(mainRs)) fail(`no emit.json or src/main.rs found under ${crateDir}`)
-  const rust = readFileSync(mainRs, 'utf8')
-  const forwarded = forwardedOf(rust)
-  const arms = armsOf(rust)
-  if (forwarded === undefined) fail('the console-forwarded record does not read')
-  if (arms === undefined) fail('the console-call match does not read')
+  const scanned = scanEmittedRustWorkspace(crateDir)
+  if (scanned.rsFiles.length === 0) fail(`no emit.json or .rs files found under ${crateDir}`)
+  if (!scanned.forwardedFound) fail('the console-forwarded record does not read')
+  if (!scanned.armsFound) fail('the console-call match does not read')
   return {
     entry: `deck/cli/${ENTRY}`,
-    forwarded,
-    nativeTasks: arms.native,
-    forwardedTasks: arms.forwarded,
+    forwarded: scanned.forwarded,
+    nativeTasks: scanned.nativeTasks,
+    forwardedTasks: scanned.forwardedTasks,
   }
 }
 
-function emitCrateOnly(options: { out: string; toolchain?: string }): void {
-  if (!existsSync(LINE)) fail(`there is no node build at ${LINE}: run pnpm run make:line first`)
+function emitCrateOnly(options: { out: string; toolchain?: string; units?: boolean }): void {
+  const freshness = verifyHostLineFreshness(TERM_ROOT, {
+    strict: process.env.TERM_VERIFY_STRICT === '1',
+  })
+  if (!freshness.ok) fail(freshness.reason ?? 'host/line.js freshness verification failed')
+
   const outDir = resolve(CALLER_CWD, options.out)
   mkdirSync(WORK, { recursive: true })
-  mkdirSync(EMIT_STAGE, { recursive: true })
+  const emitStage = makeEmitStageDir()
   const env = cleanTermEnv({
     TERM_CARGO_EMIT_ONLY: '1',
     ...(options.toolchain ? { TERM_RUST_TOOLCHAIN: options.toolchain } : {}),
@@ -329,69 +726,114 @@ function emitCrateOnly(options: { out: string; toolchain?: string }): void {
   if (!/max-old-space-size/.test(env.NODE_OPTIONS ?? '')) {
     env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ''} --max-old-space-size=16384`.trim()
   }
+
+  const useUnits = Boolean(options.units || flagEnabled(env, 'TERM_RUST_MULTI_CRATE'))
+  const buildArgs = [LINE, 'build', ENTRY, '--emit', 'rust']
+  if (useUnits) buildArgs.push('--units')
+  buildArgs.push('--compile', '--output', emitStage, '--color', 'never', '--no-progress')
+
   const started = Date.now()
-  console.log(`make:native: emitting pinned Rust crate (${ENTRY}) into ${outDir}`)
-  const emitted = spawnSync(
-    'node',
-    [LINE, 'build', ENTRY, '--emit', 'rust', '--compile', '--output', EMIT_STAGE, '--color', 'never', '--no-progress'],
-    { cwd: CALL, env, stdio: 'inherit' },
-  )
+  const emitStart = performance.now()
+  console.log(`make:native: emitting pinned Rust workspace (${ENTRY}${useUnits ? ' --units' : ''}) into ${outDir}`)
+  const emitted = spawnSync('node', buildArgs, { cwd: CALL, env, stdio: 'inherit' })
+  const emitMs = Math.round(performance.now() - emitStart)
   if (emitted.status !== 0) fail(`term build --emit rust exited ${emitted.status ?? emitted.signal}`)
 
-  const stagedCrates = readdirSync(EMIT_STAGE)
+  const inspectStart = performance.now()
+  const stagedCrates = readdirSync(emitStage)
     .filter(name => name.endsWith('-cargo'))
-    .map(name => join(EMIT_STAGE, name))
+    .map(name => join(emitStage, name))
     .filter(path => existsSync(join(path, 'Cargo.toml')) && existsSync(join(path, 'src', 'main.rs')))
-  if (stagedCrates.length !== 1) fail(`expected one emitted cargo crate under ${EMIT_STAGE}, found ${stagedCrates.length}`)
+  if (stagedCrates.length !== 1) fail(`expected one emitted cargo crate under ${emitStage}, found ${stagedCrates.length}`)
   const staged = stagedCrates[0]!
 
-  const rust = readFileSync(join(staged, 'src', 'main.rs'), 'utf8')
-  const forwarded = forwardedOf(rust)
-  const arms = armsOf(rust)
-  if (forwarded === undefined) fail('the console-forwarded record does not read')
-  if (arms === undefined) fail('the console-call match does not read')
-  if (forwarded.length !== 0) {
-    fail(`CONSOLE_FORWARDED is not empty (${forwarded.length} forwarded routes: ${forwarded.join(', ')})`)
+  const scanned = scanEmittedRustWorkspace(staged, {
+    termRoot: TERM_ROOT,
+    homeDir: homedir(),
+  })
+  const inspectMs = Math.round(performance.now() - inspectStart)
+  if (!scanned.forwardedFound) fail('the console-forwarded record does not read')
+  if (!scanned.armsFound) fail('the console-call match does not read')
+  if (scanned.forwarded.length !== 0) {
+    const locations = scanned.forwardedLocations
+      .map(entry => `${entry.file}: ${entry.routes.join(', ')}`)
+      .join('; ')
+    fail(`CONSOLE_FORWARDED is not empty (${scanned.forwarded.length} forwarded routes: ${locations})`)
   }
-  if (arms.forwarded.length !== 0) {
-    fail(`console_call still forwards ${arms.forwarded.length} tasks (${arms.forwarded.join(', ')})`)
+  if (scanned.forwardedTasks.length !== 0) {
+    fail(`console_call still forwards ${scanned.forwardedTasks.length} tasks (${scanned.forwardedTasks.join(', ')})`)
+  }
+  if (scanned.pathLeaks.length !== 0) {
+    const leakList = scanned.pathLeaks
+      .slice(0, 5)
+      .map(leak => `${leak.file} (${leak.match})`)
+      .join(', ')
+    fail(`emitted Rust workspace leaks host paths (${scanned.pathLeaks.length}): ${leakList}`)
   }
 
-  mkdirSync(join(outDir, 'src'), { recursive: true })
-  copyFileSync(join(staged, 'Cargo.toml'), join(outDir, 'Cargo.toml'))
-  copyFileSync(join(staged, 'src', 'main.rs'), join(outDir, 'src', 'main.rs'))
-  const stagedLock = join(staged, 'Cargo.lock')
-  if (!existsSync(stagedLock)) fail(`expected Cargo.lock in emitted crate ${staged}`)
-  copyFileSync(stagedLock, join(outDir, 'Cargo.lock'))
-  const stagedToolchain = join(staged, 'rust-toolchain.toml')
-  if (existsSync(stagedToolchain)) {
-    copyFileSync(stagedToolchain, join(outDir, 'rust-toolchain.toml'))
-  }
+  const copyStart = performance.now()
+  const exported = exportRustWorkspace(staged, outDir)
   writeCargoConfig(outDir, env)
+  const copyMs = Math.round(performance.now() - copyStart)
 
-  // Reconcile the copied stdlib Cargo.lock against the emitted crate's Cargo.toml so subsequent
+  // Reconcile the copied stdlib Cargo.lock against the emitted workspace Cargo.toml so subsequent
   // `cargo build --release --locked --target <triple>` invocations succeed on every OS/architecture.
-  const meta = spawnSync('cargo', ['metadata', '--format-version', '1'], {
+  const lockStart = performance.now()
+  const lockUpdate = spawnSync('cargo', ['metadata', '--format-version', '1'], {
     cwd: outDir,
     env,
     stdio: ['ignore', 'ignore', 'pipe'],
     encoding: 'utf8',
   })
-  if (meta.error) fail(`could not run cargo metadata to lock Cargo.lock: ${meta.error.message}`)
-  if (meta.status !== 0) {
-    fail(`cargo metadata exited ${meta.status ?? meta.signal}: ${(meta.stderr ?? '').trim()}`)
+  const lockMs = Math.round(performance.now() - lockStart)
+  if (lockUpdate.error) fail(`could not run cargo metadata to lock Cargo.lock: ${lockUpdate.error.message}`)
+  if (lockUpdate.status !== 0) {
+    fail(`cargo metadata exited ${lockUpdate.status ?? lockUpdate.signal}: ${(lockUpdate.stderr ?? '').trim()}`)
   }
 
+  const lockCheck = verifyCargoLockFile(outDir)
+  if (!lockCheck.ok) fail(lockCheck.reason ?? 'Cargo.lock verification failed')
+
+  const metadataStart = performance.now()
+  const lockedMeta = spawnSync('cargo', ['metadata', '--locked', '--format-version', '1', '--no-deps'], {
+    cwd: outDir,
+    env,
+    stdio: ['ignore', 'ignore', 'pipe'],
+    encoding: 'utf8',
+  })
+  const metadataMs = Math.round(performance.now() - metadataStart)
+  if (lockedMeta.error) fail(`could not verify locked Cargo.lock metadata: ${lockedMeta.error.message}`)
+  if (lockedMeta.status !== 0) {
+    fail(`cargo metadata --locked exited ${lockedMeta.status ?? lockedMeta.signal}: ${(lockedMeta.stderr ?? '').trim()}`)
+  }
+
+  const timings: NativeEmitTimings = {
+    emit_ms: emitMs,
+    inspect_ms: inspectMs,
+    copy_ms: copyMs,
+    lock_ms: lockMs,
+    metadata_ms: metadataMs,
+  }
   const emitRecord: NativeEmitRecord = {
     entry: `deck/cli/${ENTRY}`,
     crateDir: outDir,
-    nativeTasks: arms.native,
-    forwardedTasks: arms.forwarded,
-    forwarded,
+    nativeTasks: scanned.nativeTasks,
+    forwardedTasks: scanned.forwardedTasks,
+    forwarded: scanned.forwarded,
+    artifact_hash: freshness.artifactHash,
+    timings,
+    cargo_flags: collectEffectiveCargoFlags(env, outDir),
+    workspace_members: exported.workspaceMembers,
   }
   writeFileSync(join(outDir, 'emit.json'), `${JSON.stringify(emitRecord, null, 2)}\n`)
-  console.log(`make:native: emitted pinned crate at ${outDir} in ${Math.round((Date.now() - started) / 1000)} s`)
-  console.log(`make:native: ${emitRecord.nativeTasks.length} native verbs, ${emitRecord.forwarded.length} forwarded routes`)
+  console.log(
+    `make:native: emitted pinned workspace at ${outDir} in ${Math.round((Date.now() - started) / 1000)} s ` +
+      `(emit=${emitMs}ms inspect=${inspectMs}ms copy=${copyMs}ms lock=${lockMs}ms metadata=${metadataMs}ms, ` +
+      `artifact=${freshness.artifactHash.slice(0, 12)}, members=${exported.workspaceMembers.length})`,
+  )
+  console.log(
+    `make:native: ${emitRecord.nativeTasks.length} native verbs, ${emitRecord.forwarded.length} forwarded routes, ${scanned.rsFiles.length} .rs files scanned`,
+  )
 }
 
 function buildFromCrate(options: { crateDir: string; target: string; outBin: string; record?: string }): void {
@@ -399,27 +841,41 @@ function buildFromCrate(options: { crateDir: string; target: string; outBin: str
   const outBin = resolve(CALLER_CWD, options.outBin)
   const triple = options.target
   const cargoToml = join(crateDir, 'Cargo.toml')
-  const cargoLock = join(crateDir, 'Cargo.lock')
-  if (!existsSync(cargoLock)) fail(`missing Cargo.lock in ${crateDir}: emit the crate with --emit-only first`)
+  const lockCheck = verifyCargoLockFile(crateDir)
+  if (!lockCheck.ok) fail(`${lockCheck.reason}: emit the crate with --emit-only first`)
 
   const env = cleanTermEnv()
   writeCargoConfig(crateDir, env)
 
   const started = Date.now()
   console.log(`make:native: cargo build --release --locked --target ${triple} (${crateDir})`)
-  const built = spawnSync('cargo', ['build', '--release', '--locked', '--target', triple], {
-    cwd: crateDir,
-    env,
-    stdio: 'inherit',
-  })
+  const built = spawnSync(
+    'cargo',
+    ['build', '--release', '--locked', '--target', triple, '--message-format=json-render-diagnostics'],
+    {
+      cwd: crateDir,
+      env,
+      stdio: ['ignore', 'pipe', 'inherit'],
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+    },
+  )
   if (built.error) fail(`could not run cargo build: ${built.error.message}`)
   if (built.status !== 0) fail(`cargo build --target ${triple} exited ${built.status ?? built.signal}`)
 
   const pkgName = parsePackageName(cargoToml)
-  const binName = isWindowsTarget(triple) ? `${pkgName}.exe` : pkgName
-  const builtBin = join(crateDir, 'target', triple, 'release', binName)
-  if (!existsSync(builtBin) || !statSync(builtBin).isFile()) {
-    fail(`expected release binary at ${builtBin}`)
+  const builtBin = discoverBuiltBinary({
+    crateDir,
+    packageName: pkgName,
+    target: triple,
+    profileDir: 'release',
+    cargoTargetDir: env.CARGO_TARGET_DIR,
+    messageJsonStdout: built.stdout ?? '',
+  })
+  if (!builtBin) {
+    const binName = isWindowsTarget(triple) ? `${pkgName}.exe` : pkgName
+    const targetRoot = env.CARGO_TARGET_DIR?.trim() || join(crateDir, 'target')
+    fail(`expected release binary ${binName} for ${triple} under ${targetRoot}`)
   }
 
   const arches = binaryArches(builtBin)
@@ -472,7 +928,10 @@ function buildFromCrate(options: { crateDir: string; target: string; outBin: str
 }
 
 function buildLocalDefault(): void {
-  if (!existsSync(LINE)) fail(`there is no node build at ${LINE}: run pnpm run make:line first`)
+  const freshness = verifyHostLineFreshness(TERM_ROOT, {
+    strict: process.env.TERM_VERIFY_STRICT === '1',
+  })
+  if (!freshness.ok) fail(freshness.reason ?? 'host/line.js freshness verification failed')
   mkdirSync(WORK, { recursive: true })
   const env = cleanTermEnv()
   // the whole CLI's closure is read in one process: the default heap is too small for it
@@ -482,12 +941,21 @@ function buildLocalDefault(): void {
   const built = spawnSync('node', [LINE, 'build', ENTRY, '--emit', 'rust', '--compile', '--output', BUILD, '--color', 'never', '--no-progress'], { cwd: CALL, env, stdio: 'inherit' })
   if (built.status !== 0) fail(`term build exited ${built.status ?? built.signal}`)
 
-  const files = filesUnder(BUILD)
-  const exeSuffix = process.platform === 'win32' ? '.exe' : ''
-  const binaries = readdirSync(BUILD)
+  const cargoDirs = readdirSync(BUILD)
     .filter(name => name.endsWith('-cargo'))
-    .map(name => join(BUILD, name, 'target', 'release', `${name.slice(0, -'-cargo'.length)}${exeSuffix}`))
-    .filter(path => existsSync(path) && statSync(path).isFile())
+    .map(name => join(BUILD, name))
+    .filter(dirPath => existsSync(join(dirPath, 'Cargo.toml')))
+  const binaries = cargoDirs
+    .map(dirPath => {
+      const packageName = parsePackageName(join(dirPath, 'Cargo.toml'))
+      return discoverBuiltBinary({
+        crateDir: dirPath,
+        packageName,
+        profileDir: 'release',
+        cargoTargetDir: env.CARGO_TARGET_DIR,
+      })
+    })
+    .filter((binPath): binPath is string => typeof binPath === 'string')
   if (binaries.length !== 1) fail(`expected one release binary under ${BUILD}, found ${binaries.length}`)
   // cargo builds for its default toolchain's host, which need not be this machine's (an x86_64 rustup default on an
   // arm64 Mac): the binary must run here natively, never through a translator (item term-self-host-001-2106)
@@ -495,13 +963,9 @@ function buildLocalDefault(): void {
   if (arches !== undefined && !arches.includes(process.arch)) {
     fail(`cargo built ${binaries[0]} for ${arches.join(', ')}, and this machine is ${process.arch}: make the ${process.arch} toolchain cargo's default (rustup default stable) and run pnpm make:native again`)
   }
-  const sources = files.filter(path => path.endsWith('.rs')).filter(path => /CONSOLE_FORWARDED\b/.test(readFileSync(path, 'utf8')))
-  if (sources.length === 0) fail(`no emitted Rust under ${BUILD} holds console-forwarded: the console was not lowered`)
-  const rust = readFileSync(sources[0]!, 'utf8')
-  const forwarded = forwardedOf(rust)
-  const arms = armsOf(rust)
-  if (forwarded === undefined) fail('the console-forwarded record does not read')
-  if (arms === undefined) fail('the console-call match does not read')
+  const scanned = scanEmittedRustWorkspace(cargoDirs[0]!)
+  if (!scanned.forwardedFound) fail(`no emitted Rust under ${BUILD} holds console-forwarded: the console was not lowered`)
+  if (!scanned.armsFound) fail('the console-call match does not read')
 
   mkdirSync(HOST, { recursive: true })
   copyFileSync(binaries[0]!, BINARY)
@@ -511,9 +975,9 @@ function buildLocalDefault(): void {
   const record: NativeRecord = {
     entry: `deck/cli/${ENTRY}`,
     bytes: statSync(BINARY).size,
-    forwarded,
-    nativeTasks: arms.native,
-    forwardedTasks: arms.forwarded,
+    forwarded: scanned.forwarded,
+    nativeTasks: scanned.nativeTasks,
+    forwardedTasks: scanned.forwardedTasks,
     version: (asked.stdout ?? '').trim(),
   }
   writeFileSync(RECORD, `${JSON.stringify(record, null, 2)}\n`)
@@ -524,6 +988,7 @@ function buildLocalDefault(): void {
 
 type CliOptions = {
   emitOnly: boolean
+  units: boolean
   out?: string
   toolchain?: string
   crateDir?: string
@@ -533,7 +998,7 @@ type CliOptions = {
 }
 
 function parseCliArgs(argv: string[]): CliOptions {
-  const opts: CliOptions = { emitOnly: false }
+  const opts: CliOptions = { emitOnly: false, units: false }
   const takeValue = (flag: string, inline: string | undefined, index: number): { value: string; nextIndex: number } => {
     if (inline !== undefined) return { value: inline, nextIndex: index }
     const next = argv[index + 1]
@@ -547,6 +1012,8 @@ function parseCliArgs(argv: string[]): CliOptions {
     const inline = eq >= 0 ? raw.slice(eq + 1) : undefined
     if (flag === '--emit-only') {
       opts.emitOnly = true
+    } else if (flag === '--units') {
+      opts.units = true
     } else if (flag === '--out') {
       const taken = takeValue(flag, inline, i)
       opts.out = taken.value
@@ -588,7 +1055,7 @@ function main(): void {
   if (opts.emitOnly) {
     if (!opts.out) fail('--emit-only requires --out <dir>')
     if (opts.crateDir || opts.target || opts.outBin) fail('--emit-only cannot be combined with --crate, --target, or --out-bin')
-    emitCrateOnly({ out: opts.out, toolchain: opts.toolchain })
+    emitCrateOnly({ out: opts.out, toolchain: opts.toolchain, units: opts.units })
     return
   }
   if (opts.crateDir || opts.target || opts.outBin || opts.record) {

@@ -21,7 +21,7 @@ import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, extname, join, relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const ROOT = process.cwd()
@@ -50,16 +50,76 @@ function isCacheDisabledValue(value) {
   return normalized === 'off' || normalized === '0' || normalized === 'false'
 }
 
-if (
-  rest.includes('--no-cache') ||
-  isCacheDisabledValue(process.env.TERM_MEMO) ||
-  isCacheDisabledValue(process.env.TERM_LAUNCH_CACHE)
-) {
+let bypassReason = ''
+if (rawArguments[0] === '--no-cache' || rest.includes('--no-cache')) {
   bypassCache = true
+  bypassReason = '--no-cache flag'
+} else if (isCacheDisabledValue(process.env.TERM_MEMO)) {
+  bypassCache = true
+  bypassReason = `TERM_MEMO=${process.env.TERM_MEMO}`
+} else if (isCacheDisabledValue(process.env.TERM_LAUNCH_CACHE)) {
+  bypassCache = true
+  bypassReason = `TERM_LAUNCH_CACHE=${process.env.TERM_LAUNCH_CACHE}`
 }
 
-const traceCache = process.env.TERM_LAUNCH_TRACE === '1'
+const traceCache =
+  process.env.TERM_LAUNCH_TRACE === '1' ||
+  process.env.TERM_LAUNCH_TIMINGS === '1' ||
+  rest.includes('--timings')
 const sha = data => createHash('sha256').update(data).digest('hex')
+
+const NON_BUILD_TERM_ENV_VARS = new Set([
+  'TERM_LAUNCH_TRACE',
+  'TERM_LAUNCH_TIMINGS',
+  'TERM_LAUNCH_CACHE',
+  'TERM_MEMO',
+  'TERM_TASK_PROGRAM',
+  'TERM_STAGE0',
+  'TERM_PROGRAM',
+  'TERM_PROGRAM_VERSION',
+  'TERM_SESSION_ID',
+  'TERM_FEATURES',
+  'TERM_COLOR',
+])
+
+function captureBuildEnv(env) {
+  const snapshot = {}
+  const keys = Object.keys(env).sort()
+  for (const key of keys) {
+    const value = env[key]
+    if (typeof value !== 'string') {
+      continue
+    }
+    if (key === 'NODE_ENV') {
+      snapshot[key] = value
+      continue
+    }
+    if (key.startsWith('TERM_') && !NON_BUILD_TERM_ENV_VARS.has(key)) {
+      snapshot[key] = value
+    }
+  }
+  return snapshot
+}
+
+function firstEnvDiffReason(previousEnv, currentEnv) {
+  const prev = previousEnv && typeof previousEnv === 'object' ? previousEnv : {}
+  const curr = currentEnv && typeof currentEnv === 'object' ? currentEnv : {}
+  const allKeys = [...new Set([...Object.keys(prev), ...Object.keys(curr)])].sort()
+  for (const key of allKeys) {
+    if (prev[key] !== curr[key]) {
+      return `env ${key} changed`
+    }
+  }
+  return undefined
+}
+
+function displayPath(filePath) {
+  if (typeof filePath !== 'string' || filePath.length === 0) {
+    return '<empty>'
+  }
+  const rel = relative(ROOT, filePath)
+  return rel && !rel.startsWith('..') ? rel : filePath
+}
 
 function writeAtomic(targetPath, content) {
   mkdirSync(dirname(targetPath), { recursive: true })
@@ -106,16 +166,20 @@ function fileMatchesEntry(filePath, entry, expectedHash) {
   }
 }
 
-function recordNearestDeckManifests(filePath, recordedInputs) {
+function recordNearestDeckManifests(filePath, recordedInputs, absentProbes) {
   let current = dirname(filePath)
   while (true) {
     for (const manifestName of ['deck.term', 'deck.tree']) {
       const candidate = join(current, manifestName)
-      if (!recordedInputs.has(candidate) && existsSync(candidate)) {
-        try {
-          recordedInputs.set(candidate, makeStatEntry(candidate))
-        } catch {
-          // Ignore unreadable ancestor file
+      if (!recordedInputs.has(candidate)) {
+        if (existsSync(candidate)) {
+          try {
+            recordedInputs.set(candidate, makeStatEntry(candidate))
+          } catch {
+            // Ignore unreadable ancestor file
+          }
+        } else if (absentProbes) {
+          absentProbes.add(candidate)
         }
       }
     }
@@ -130,7 +194,7 @@ function recordNearestDeckManifests(filePath, recordedInputs) {
   }
 }
 
-function recordInputFile(filePath, recordedInputs) {
+function recordInputFile(filePath, recordedInputs, absentProbes) {
   if (typeof filePath !== 'string' || filePath.length === 0) {
     return
   }
@@ -139,66 +203,117 @@ function recordInputFile(filePath, recordedInputs) {
   }
   try {
     recordedInputs.set(filePath, makeStatEntry(filePath))
-    recordNearestDeckManifests(filePath, recordedInputs)
+    recordNearestDeckManifests(filePath, recordedInputs, absentProbes)
+    if (absentProbes && filePath.endsWith('.tree')) {
+      const termSibling = `${filePath.slice(0, -'.tree'.length)}.term`
+      if (!existsSync(termSibling)) {
+        absentProbes.add(termSibling)
+      }
+    }
   } catch {
     // Skip non-regular or vanished paths
   }
 }
 
-function tryBootstrapCacheHit(manifestPath, expected) {
+function recordMissingResolverProbes(spec, from, absentProbes) {
+  if (typeof spec !== 'string' || spec.length === 0 || typeof from !== 'string' || from.length === 0) {
+    return
+  }
+  if (!spec.startsWith('./') && !spec.startsWith('../')) {
+    return
+  }
+  const baseDir = dirname(from)
+  const rawTarget = resolve(baseDir, spec)
+  const candidates = extname(rawTarget)
+    ? [rawTarget]
+    : [
+        `${rawTarget}.term`,
+        `${rawTarget}.tree`,
+        join(rawTarget, 'base.term'),
+        join(rawTarget, 'base.tree'),
+      ]
+  for (const candidate of candidates) {
+    if (!existsSync(candidate)) {
+      absentProbes.add(candidate)
+    }
+  }
+}
+
+function checkBootstrapCache(manifestPath, expected) {
   if (!existsSync(manifestPath)) {
-    return undefined
+    return { hit: false, reason: 'manifest missing' }
   }
   let manifest
   try {
     manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
   } catch {
-    return undefined
+    return { hit: false, reason: 'manifest unreadable' }
   }
   if (!manifest || manifest.schema !== 1) {
-    return undefined
+    return { hit: false, reason: `manifest schema mismatch (${manifest?.schema})` }
   }
-  if (
-    manifest.stage0Id !== expected.stage0Id ||
-    manifest.launcherHash !== expected.launcherHash ||
-    manifest.taskFile !== expected.taskFile ||
-    manifest.stdlib !== expected.stdlib
-  ) {
-    return undefined
+  if (manifest.stage0Id !== expected.stage0Id) {
+    return {
+      hit: false,
+      reason: `stage0Id changed (${String(manifest.stage0Id ?? '').slice(0, 8)} -> ${expected.stage0Id.slice(0, 8)})`,
+    }
+  }
+  if (manifest.launcherHash !== expected.launcherHash) {
+    return { hit: false, reason: 'launcher hash changed' }
+  }
+  if (manifest.taskFile !== expected.taskFile) {
+    return { hit: false, reason: `taskFile changed (${displayPath(manifest.taskFile)} -> ${displayPath(expected.taskFile)})` }
+  }
+  if (manifest.stdlib !== expected.stdlib) {
+    return { hit: false, reason: 'TERM_STDLIB changed' }
+  }
+  if (!manifest.envSnapshot || typeof manifest.envSnapshot !== 'object') {
+    return { hit: false, reason: 'manifest missing envSnapshot' }
+  }
+  const envDiff = firstEnvDiffReason(manifest.envSnapshot, expected.envSnapshot)
+  if (envDiff) {
+    return { hit: false, reason: envDiff }
   }
   if (!fileMatchesEntry(expected.bundlePath, manifest.bundle, expected.stage0Id)) {
-    return undefined
+    return { hit: false, reason: 'stage0 bundle changed' }
   }
   if (
     typeof manifest.programPath !== 'string' ||
     typeof manifest.programHash !== 'string' ||
     !fileMatchesEntry(manifest.programPath, manifest.programStat, manifest.programHash)
   ) {
-    return undefined
+    return { hit: false, reason: 'cached program missing or changed' }
   }
   if (!manifest.inputs || typeof manifest.inputs !== 'object') {
-    return undefined
+    return { hit: false, reason: 'manifest missing inputs' }
   }
   for (const [inputPath, entry] of Object.entries(manifest.inputs)) {
     if (!fileMatchesEntry(inputPath, entry)) {
-      return undefined
+      return { hit: false, reason: `input changed: ${displayPath(inputPath)}` }
     }
   }
   if (manifest.runtimeShims && typeof manifest.runtimeShims === 'object') {
     for (const [shimPath, entry] of Object.entries(manifest.runtimeShims)) {
       if (!fileMatchesEntry(shimPath, entry)) {
-        return undefined
+        return { hit: false, reason: `runtime shim changed: ${displayPath(shimPath)}` }
       }
     }
   }
   if (Array.isArray(manifest.absentShims)) {
     for (const absentPath of manifest.absentShims) {
       if (existsSync(absentPath)) {
-        return undefined
+        return { hit: false, reason: `absent shim now exists: ${displayPath(absentPath)}` }
       }
     }
   }
-  return manifest
+  if (Array.isArray(manifest.absentProbes)) {
+    for (const probePath of manifest.absentProbes) {
+      if (existsSync(probePath)) {
+        return { hit: false, reason: `absent probe now exists: ${displayPath(probePath)}` }
+      }
+    }
+  }
+  return { hit: true, manifest }
 }
 
 function runCompiledTask(programPath) {
@@ -257,22 +372,26 @@ const launcherPath = fileURLToPath(import.meta.url)
 const launcherHash = sha(readFileSync(launcherPath))
 const taskDirectory = join(ROOT, '.base', '@term', 'code', 'task', name)
 const manifestPath = join(taskDirectory, 'manifest.json')
+const envSnapshot = captureBuildEnv(process.env)
 
-// Fast path: reuse previously compiled task program when every input and stage0 pin still holds
+// Fast path: reuse previously compiled task program when every input, env var, absent probe, and stage0 pin still holds
+let missReason = bypassCache ? `cache bypassed (${bypassReason})` : ''
 if (!bypassCache) {
-  const cached = tryBootstrapCacheHit(manifestPath, {
+  const checked = checkBootstrapCache(manifestPath, {
     stage0Id: jsId,
     launcherHash,
     taskFile: file,
     stdlib: process.env.TERM_STDLIB,
     bundlePath: bundle,
+    envSnapshot,
   })
-  if (cached) {
+  if (checked.hit) {
     if (traceCache) {
-      console.error(`launch: cache hit for ${name} (${cached.programHash.slice(0, 12)})`)
+      console.error(`launch: cache hit for ${name} (${checked.manifest.programHash.slice(0, 12)})`)
     }
-    runCompiledTask(cached.programPath)
+    runCompiledTask(checked.manifest.programPath)
   }
+  missReason = checked.reason
 }
 
 if (!existsSync(bundle) || sha(readFileSync(bundle)) !== jsId) {
@@ -282,17 +401,26 @@ if (!existsSync(bundle) || sha(readFileSync(bundle)) !== jsId) {
 
 const stage0 = await import(pathToFileURL(bundle).href)
 
-// 2. the task, compiled whole (recording every resolved input and runtime shim for the input-keyed manifest)
+// 2. the task, compiled whole (recording every resolved input, absent probe, and runtime shim for the input-keyed manifest)
 const recordedInputs = new Map()
-recordInputFile(file, recordedInputs)
+const absentProbes = new Set()
+if (file.endsWith('.tree')) {
+  const preferredTerm = `${file.slice(0, -'.tree'.length)}.term`
+  if (!existsSync(preferredTerm)) {
+    absentProbes.add(preferredTerm)
+  }
+}
+recordInputFile(file, recordedInputs, absentProbes)
 
 const baseResolve = stage0.projectResolver(ROOT)
 const trackedResolve = (spec, from, how) => {
   const found = baseResolve(spec, from, how)
   if (found && typeof found.file === 'string') {
-    recordInputFile(found.file, recordedInputs)
+    recordInputFile(found.file, recordedInputs, absentProbes)
   } else if (typeof found === 'string') {
-    recordInputFile(found, recordedInputs)
+    recordInputFile(found, recordedInputs, absentProbes)
+  } else {
+    recordMissingResolverProbes(spec, from, absentProbes)
   }
   return found
 }
@@ -301,20 +429,27 @@ const baseLeanOf = stage0.projectLeanOf(ROOT)
 const trackedLeanOf = (...args) => {
   const found = baseLeanOf(...args)
   if (found && typeof found.file === 'string') {
-    recordInputFile(found.file, recordedInputs)
+    recordInputFile(found.file, recordedInputs, absentProbes)
   } else if (typeof found === 'string' && existsSync(found)) {
-    recordInputFile(found, recordedInputs)
+    recordInputFile(found, recordedInputs, absentProbes)
+  } else if (typeof args[0] === 'string') {
+    const leanCandidate = args[0].replace(/\.(term|tree)$/, '.lean')
+    if (leanCandidate !== args[0] && !existsSync(leanCandidate)) {
+      absentProbes.add(leanCandidate)
+    }
   }
   return found
 }
 
+const compileStartMs = performance.now()
 const result = stage0.compile(
   { file, text: readFileSync(file, 'utf8') },
   { resolve: trackedResolve, leanOf: trackedLeanOf },
 )
+const compileMs = Math.round((performance.now() - compileStartMs) * 10) / 10
 
 if (!result.ok) {
-  console.error(`launch: ${file.startsWith(ROOT) ? file.slice(ROOT.length + 1) : file} does not compile`)
+  console.error(`launch: ${file.startsWith(ROOT) ? file.slice(ROOT.length + 1) : file} does not compile (stage0.compile=${compileMs}ms)`)
 
   for (const d of result.diagnostics.slice(0, 5)) {
     const at = d.file ? ` (${d.file.startsWith(ROOT) ? d.file.slice(ROOT.length + 1) : d.file}${d.span ? `:${d.span.start.line + 1}` : ''})` : ''
@@ -367,10 +502,14 @@ try {
     launcherHash,
     taskFile: file,
     stdlib: process.env.TERM_STDLIB,
+    envSnapshot,
     bundle: makeStatEntry(bundle, jsId),
     inputs: Object.fromEntries([...recordedInputs.entries()].sort(([a], [b]) => a.localeCompare(b))),
     runtimeShims: Object.fromEntries([...recordedShims.entries()].sort(([a], [b]) => a.localeCompare(b))),
     absentShims: [...absentShims].sort(),
+    absentProbes: [...absentProbes].sort(),
+    compileMs,
+    missReason,
     programPath: program,
     programHash,
     programStat: makeStatEntry(program, programHash),
@@ -381,7 +520,7 @@ try {
 }
 
 if (traceCache) {
-  console.error(`launch: cache miss for ${name} (${programHash.slice(0, 12)})`)
+  console.error(`launch: cache miss for ${name} (${programHash.slice(0, 12)}) reason=${missReason} stage0.compile=${compileMs}ms`)
 }
 
 runCompiledTask(program)

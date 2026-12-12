@@ -110,6 +110,49 @@ bind raised-words, take cause, like dynamic
   case node
     text 'String($cause instanceof Error ? $cause.message : $cause).slice(0, 1600)'
 
+# Resolve an explicit payload path override from `--from <path>` / `--from=<path>`
+# on process.argv or `TERM_SELF_RELEASE_FROM`, supporting either a direct `.tar.gz`
+# file or a candidate directory containing `term-<platform>.tar.gz`.
+bind resolve-payload-override, take platform, like text
+  take fallback-file, like text
+  like text
+  case node
+    role typescript
+      (() => {
+        const fs = require("node:fs")
+        const path = require("node:path")
+        const targetPlatform = {platform}
+        const defaultFile = {fallback-file}
+        let override = ""
+        const argv = process.argv.slice(2)
+        for (let index = 0; index < argv.length; index += 1) {
+          const token = argv[index]
+          if (token === "--from" && index + 1 < argv.length) {
+            override = argv[index + 1]
+            break
+          }
+          if (token.startsWith("--from=")) {
+            override = token.slice("--from=".length)
+            break
+          }
+        }
+        if (override === "" && typeof process.env.TERM_SELF_RELEASE_FROM === "string") {
+          override = process.env.TERM_SELF_RELEASE_FROM.trim()
+        }
+        if (override === "") {
+          return defaultFile
+        }
+        const resolved = path.resolve(process.cwd(), override)
+        try {
+          if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+            return path.join(resolved, `term-${targetPlatform}.tar.gz`)
+          }
+        } catch {
+          // Fall through and let the caller validate file existence
+        }
+        return resolved
+      })()
+
 host parent, variable('TERM_PARENT_ROOT')
 
 host version
@@ -335,13 +378,14 @@ task make-no-node-path
           halt
   back dir
 
-# the arguments of `env` that make a fresh machine: its own HOME, minimal zero-Node
-# PATH, trust pins and store
+# the arguments of `env` that make a fresh machine: its own HOME, isolated TMPDIR,
+# minimal zero-Node PATH, trust pins and store
 task machine
   like list, like text
 
   save out, make list
   out.push('HOME={now.home}')
+  out.push('TMPDIR={now.home}/tmp')
   out.push('PATH={now.no-node-path}')
   out.push('TERM_RELEASE_REGISTRY=oci://{now.host}/cluesurf/term')
   out.push('TERM_OCI_HOST={now.host}')
@@ -455,11 +499,13 @@ task run-steps
       save platform, named
     case none
       save platform, ''
-  save payload-file
+  save default-payload
     self-path.join(term-root(), 'tmp', 'release', version, 'term-{platform}.tar.gz')
+  save payload-file
+    resolve-payload-override(platform, default-payload)
   fork test, or(is-equal(platform, ''), not(is-there(payload-file)))
     hold
-      halt 'self-release: no payload at {payload-file}: run `pnpm run release --dry` first'
+      halt 'self-release: no payload at {payload-file}: pass --from <path>, set TERM_SELF_RELEASE_FROM, or run `pnpm run release --dry` first'
   # built before the registry starts, as the original built them
   save first-bytes, payload-of(payload-file, version)
   save next-bytes, payload-of(payload-file, next)
@@ -497,6 +543,8 @@ task run-steps
   # pointed at the loopback registry
   save home, temp-folder('term-self-')
   save now.home, home
+  self-file.mkdir-sync self-path.join(home, 'tmp')
+    make-record(make(list, 'recursive', true))
   save now.no-node-path, make-no-node-path()
   save base, self-path.join(home, '.base', '@term', 'code')
   save now.base, base
