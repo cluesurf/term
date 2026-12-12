@@ -24,10 +24,25 @@ import { performance } from 'node:perf_hooks'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = process.env.TERM_ROOT ? resolve(process.cwd(), process.env.TERM_ROOT) : process.cwd()
-const ENTRY_RELATIVE = 'task/release.term'
-const OUTFILE_RELATIVE = 'host/release.mjs'
-const MANIFEST_RELATIVE = 'host/release-manifest.json'
-const STAGE_DIR_RELATIVE = '.base/@term/code/release-driver-stage'
+
+function flagValue(flagName, fallbackValue) {
+  const argv = process.argv.slice(2)
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index]
+    if (token === flagName && index + 1 < argv.length) {
+      return argv[index + 1]
+    }
+    if (token.startsWith(`${flagName}=`)) {
+      return token.slice(flagName.length + 1)
+    }
+  }
+  return fallbackValue
+}
+
+const ENTRY_RELATIVE = flagValue('--entry', 'task/release.term')
+const OUTFILE_RELATIVE = flagValue('--outfile', 'host/release.mjs')
+const MANIFEST_RELATIVE = flagValue('--manifest', 'host/release-manifest.json')
+const STAGE_DIR_RELATIVE = flagValue('--stage-dir', '.base/@term/code/release-driver-stage')
 
 const cliArguments = new Set(process.argv.slice(2))
 const forceRebuild =
@@ -332,8 +347,8 @@ function canSkipReleaseBundle(previous, expected) {
   if (typeof previous.outputHash !== 'string' || previous.outputHash.length === 0) {
     return false
   }
-  const outfilePath = join(ROOT, OUTFILE_RELATIVE)
-  if (!fileMatchesTuple(outfilePath, previous.outputStat, previous.outputHash)) {
+  const targetOutfile = isAbsolute(OUTFILE_RELATIVE) ? OUTFILE_RELATIVE : join(ROOT, OUTFILE_RELATIVE)
+  if (!fileMatchesTuple(targetOutfile, previous.outputStat, previous.outputHash)) {
     return false
   }
   if (!previous.inputStats || typeof previous.inputStats !== 'object') {
@@ -348,10 +363,10 @@ function canSkipReleaseBundle(previous, expected) {
 }
 
 const started = performance.now()
-const entryFile = join(ROOT, ENTRY_RELATIVE)
-const outfilePath = join(ROOT, OUTFILE_RELATIVE)
-const manifestPath = join(ROOT, MANIFEST_RELATIVE)
-const stageDir = join(ROOT, STAGE_DIR_RELATIVE)
+const entryFile = isAbsolute(ENTRY_RELATIVE) ? ENTRY_RELATIVE : join(ROOT, ENTRY_RELATIVE)
+const outfilePath = isAbsolute(OUTFILE_RELATIVE) ? OUTFILE_RELATIVE : join(ROOT, OUTFILE_RELATIVE)
+const manifestPath = isAbsolute(MANIFEST_RELATIVE) ? MANIFEST_RELATIVE : join(ROOT, MANIFEST_RELATIVE)
+const stageDir = isAbsolute(STAGE_DIR_RELATIVE) ? STAGE_DIR_RELATIVE : join(ROOT, STAGE_DIR_RELATIVE)
 const bundlerPath = fileURLToPath(import.meta.url)
 
 if (!existsSync(entryFile)) {

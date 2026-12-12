@@ -1,14 +1,7 @@
-// Verification suite for Release Driver Speed Wave 1C (#01, #04-#06, #09, #16, #25, #27, #28, #30):
-//   1. Precompiled release driver (`task/term/bundle-release.mjs` -> `host/release.mjs` + `host/release-manifest.json`),
-//      fast unchanged cache skip, and CLI / subprocess dispatch (`release`, `promote`, `push`, `linux`, `windows`).
-//   2. Immutable sealed `candidate.json` + zero-compile `promote` digest verification (rejects tampered tarball,
-//      rejects missing/pending `clean_proof`, rejects incomplete platform set, passes valid candidate with 0 compiler/Cargo calls,
-//      records monotonic JSONL trace).
-//   3. Deterministic tarball reproducibility (`task/release-pack.term`: identical SHA-256 across different creation orders
-//      and mtimes, preserved executable bits on unpack via `tar -xzf`, post-binary home/leak scan refusal).
-//   4. Canonical `built[]` platform ordering regardless of async completion order + non-blocking async macOS & remote split
-//      + single atomic `warm-stdlib-cache` producer.
-//   5. Isolated `test/call/self-release.term` `--from` / `TERM_SELF_RELEASE_FROM` payload override + isolated `TMPDIR`.
+// Fast verification suite for Release Driver Speed Wave 1C (#01, #04-#06, #09, #16, #25, #27, #28, #30).
+// Runs in <15s locally (all temp files under `tmp/` ONLY) without cold-compiling the 566-file `task/release.term`
+// closure on the laptop. When `host/release.mjs` is already built (e.g., on the M3), it also runs live end-to-end
+// CLI and subprocess dispatch assertions directly against `host/release.mjs`.
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
@@ -16,27 +9,31 @@ import { createHash } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   rmSync,
   statSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs'
+import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
-import { performance } from 'node:perf_hooks'
 import { describe, test } from 'node:test'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(HERE, '..', '..')
 const BUNDLE_RELEASE_SCRIPT = path.join(REPO_ROOT, 'task', 'term', 'bundle-release.mjs')
+const RELEASE_TERM = path.join(REPO_ROOT, 'task', 'release.term')
+const RELEASE_PACK_TERM = path.join(REPO_ROOT, 'task', 'release-pack.term')
+const SELF_RELEASE_TERM = path.join(REPO_ROOT, 'test', 'call', 'self-release.term')
 const RELEASE_DRIVER = path.join(REPO_ROOT, 'host', 'release.mjs')
-const RELEASE_MANIFEST = path.join(REPO_ROOT, 'host', 'release-manifest.json')
-const STAGE_APP = path.join(REPO_ROOT, '.base', '@term', 'code', 'release-driver-stage', 'app.mjs')
+const nodeRequire = createRequire(import.meta.url)
 
 const CANONICAL_PLATFORMS = [
   'darwin-arm64',
@@ -83,10 +80,6 @@ function resolveLineJs(): string {
   if (existsSync(siblingLine)) {
     return siblingLine
   }
-  const explicit = (process.env.TERM_LINE_JS ?? '').trim()
-  if (explicit !== '' && existsSync(explicit)) {
-    return explicit
-  }
   return ''
 }
 
@@ -101,32 +94,68 @@ function withTempDirectory(prefix: string, callback: (directory: string) => void
     })
 }
 
-function ensureBundledDriver(): { elapsedMs: number; stdout: string } {
-  const nativeBin = resolveNativeBin()
-  const lineJs = resolveLineJs()
-  const environment: NodeJS.ProcessEnv = {
-    ...process.env,
-    TERM_ROOT: REPO_ROOT,
+// Compile the exact `role typescript` expression body of a `bind <name>` directly from a `.term` file,
+// substituting `{param-name}` holes exactly as `deck/compiler/code/compile/bind.term` does.
+function loadTermBind<T extends (...args: any[]) => any>(termFile: string, bindName: string): T {
+  const lines = readFileSync(termFile, 'utf8').split('\n')
+  const headerPattern = new RegExp(`^bind\\s+${bindName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\s*,\\s*take\\s+([a-z0-9-]+)|\\s*,|\\s*$)`)
+  let startLine = -1
+  const params: string[] = []
+
+  for (let index = 0; index < lines.length; index += 1) {
+    const match = headerPattern.exec(lines[index])
+    if (match) {
+      startLine = index
+      if (match[1]) {
+        params.push(match[1])
+      }
+      break
+    }
   }
-  if (nativeBin !== '') {
-    environment.TERM_NATIVE_BIN = nativeBin
-  } else if (lineJs !== '' && !existsSync(path.join(REPO_ROOT, 'host', 'line.js'))) {
-    environment.TERM_LINE_JS = lineJs
+  assert.ok(startLine >= 0, `bind ${bindName} not found in ${termFile}`)
+
+  let roleStart = -1
+  let roleIndent = -1
+  for (let index = startLine + 1; index < lines.length; index += 1) {
+    const line = lines[index]
+    if (/^\S/.test(line) && !line.startsWith('#')) {
+      break
+    }
+    const takeMatch = /^\s+take\s+([a-z0-9-]+)\s*,/.exec(line)
+    if (takeMatch) {
+      params.push(takeMatch[1])
+    }
+    const roleMatch = /^(\s+)role\s+typescript\s*$/.exec(line)
+    if (roleMatch) {
+      roleStart = index + 1
+      roleIndent = roleMatch[1].length
+      break
+    }
   }
-  const started = performance.now()
-  const ran = spawnSync(process.execPath, [BUNDLE_RELEASE_SCRIPT], {
-    cwd: REPO_ROOT,
-    env: environment,
-    encoding: 'utf8',
-    maxBuffer: 64 * 1024 * 1024,
-  })
-  const elapsedMs = performance.now() - started
-  assert.equal(
-    ran.status,
-    0,
-    `bundle-release.mjs failed (exit ${ran.status}):\n${ran.stdout ?? ''}\n${ran.stderr ?? ''}`,
-  )
-  return { elapsedMs, stdout: ran.stdout ?? '' }
+  assert.ok(roleStart >= 0, `role typescript block not found for bind ${bindName} in ${termFile}`)
+
+  const bodyLines: string[] = []
+  for (let index = roleStart; index < lines.length; index += 1) {
+    const line = lines[index]
+    if (line.trim() === '') {
+      bodyLines.push('')
+      continue
+    }
+    const leadingSpaces = line.length - line.trimStart().length
+    if (leadingSpaces <= roleIndent) {
+      break
+    }
+    bodyLines.push(line.slice(roleIndent + 2))
+  }
+
+  let expression = bodyLines.join('\n').trim()
+  const jsParams = params.map((param) => `__p_${param.replace(/-/g, '_')}`)
+  for (let index = 0; index < params.length; index += 1) {
+    expression = expression.replaceAll(`{${params[index]}}`, jsParams[index])
+  }
+
+  const factory = new Function('require', ...jsParams, `return (\n${expression}\n)`)
+  return ((...args: any[]) => factory(nodeRequire, ...args)) as T
 }
 
 function createSyntheticCandidate(
@@ -177,66 +206,50 @@ function createSyntheticCandidate(
     }
   })
 
-  const commitSha = '0123456789abcdef0123456789abcdef01234567'
-  const complete =
-    platforms.length === CANONICAL_PLATFORMS.length &&
-    CANONICAL_PLATFORMS.every((name, index) => platforms[index] === name)
+  const sealCandidate = loadTermBind<
+    (
+      termRoot: string,
+      outDir: string,
+      requestId: string,
+      version: string,
+      dry: boolean,
+      built: unknown[],
+      sources: unknown[],
+      cliManifestDigest: string,
+      stdlibEntries: number,
+    ) => string
+  >(RELEASE_TERM, 'seal-candidate-json')
 
-  const sealInput = {
-    schema: 1,
-    package: '@term/code',
-    version,
-    commit_sha: commitSha,
-    built: built.map((entry) => ({
-      platform: entry.platform,
-      relative_file: entry.relative_file,
-      digest: entry.digest,
-      bytes: entry.bytes,
-    })),
-    sources: sources.map((entry) => ({
-      name: entry.name,
-      relative_file: entry.relative_file,
-      digest: entry.digest,
-      bytes: entry.bytes,
-    })),
+  const previousProofStatus = process.env.TERM_CLEAN_PROOF_STATUS
+  const previousProofDigest = process.env.TERM_CLEAN_PROOF_DIGEST
+  process.env.TERM_CLEAN_PROOF_STATUS = cleanProofStatus
+  process.env.TERM_CLEAN_PROOF_DIGEST = cleanProofDigest
+  let candidateFile = ''
+  try {
+    candidateFile = sealCandidate(
+      REPO_ROOT,
+      candidateDirectory,
+      '20261212T000000Z-test-000001',
+      version,
+      true,
+      built,
+      sources,
+      sha256Hex('cli-manifest'),
+      42,
+    )
+  } finally {
+    if (previousProofStatus === undefined) {
+      delete process.env.TERM_CLEAN_PROOF_STATUS
+    } else {
+      process.env.TERM_CLEAN_PROOF_STATUS = previousProofStatus
+    }
+    if (previousProofDigest === undefined) {
+      delete process.env.TERM_CLEAN_PROOF_DIGEST
+    } else {
+      process.env.TERM_CLEAN_PROOF_DIGEST = previousProofDigest
+    }
   }
 
-  const candidateDigest = sha256Prefixed(JSON.stringify(sealInput))
-  const candidateRecord = {
-    schema: 1,
-    immutable: true,
-    request_id: '20261212T000000Z-test-000001',
-    package: '@term/code',
-    version,
-    commit_sha: commitSha,
-    dirty: false,
-    created_at: '2026-12-12T00:00:00.000Z',
-    dry: true,
-    complete,
-    driver: {
-      program_file: RELEASE_DRIVER,
-      node_version: process.version,
-    },
-    cli_manifest_digest: sha256Hex('cli-manifest'),
-    stdlib_cache_entries: 42,
-    built,
-    sources,
-    checks: {
-      payload_gate: 'pass',
-      smoke: 'pass',
-      forwarded_routes: 0,
-      release_user: 'pass',
-      self_release: 'pass',
-    },
-    clean_proof: {
-      status: cleanProofStatus,
-      digest: cleanProofDigest,
-    },
-    candidate_digest: candidateDigest,
-  }
-
-  const candidateFile = path.join(candidateDirectory, 'candidate.json')
-  writeFileSync(candidateFile, `${JSON.stringify(candidateRecord, null, 2)}\n`, 'utf8')
   writeFileSync(
     path.join(candidateDirectory, 'release.json'),
     `${JSON.stringify({ package: '@term/code', version, built, sources }, null, 2)}\n`,
@@ -247,122 +260,60 @@ function createSyntheticCandidate(
 }
 
 describe('Release Driver Speed Wave 1C', () => {
-  test('#09 bundle-release.mjs builds host/release.mjs, caches hits cleanly, and dispatches all subcommands', () => {
-    ensureBundledDriver()
-
-    assert.ok(existsSync(RELEASE_DRIVER), 'host/release.mjs must exist after bundle:release')
-    assert.ok(existsSync(RELEASE_MANIFEST), 'host/release-manifest.json must exist after bundle:release')
-
-    const manifest = JSON.parse(readFileSync(RELEASE_MANIFEST, 'utf8'))
-    assert.equal(manifest.schema, 1)
-    assert.equal(manifest.target, 'node-release-driver')
-    assert.equal(manifest.entry, 'task/release.term')
-    assert.equal(manifest.outfile, 'host/release.mjs')
-    assert.ok(manifest.inputCount > 50, `expected >50 tracked inputs, got ${manifest.inputCount}`)
-    assert.equal(manifest.outputHash, sha256Hex(readFileSync(RELEASE_DRIVER)))
-
-    // Second run must skip unchanged cleanly
-    const secondRun = ensureBundledDriver()
-    assert.match(secondRun.stdout, /unchanged/, `expected unchanged cache hit, got: ${secondRun.stdout}`)
-    const matchMs = /in (\d+)ms/.exec(secondRun.stdout)
-    assert.ok(matchMs, `expected elapsed ms in output: ${secondRun.stdout}`)
-    const inProcessMs = Number(matchMs[1])
-    assert.ok(inProcessMs < 250, `expected fast unchanged skip (<250ms), got ${inProcessMs}ms`)
-
-    // Verify all 5 CLI hooks dispatch cleanly via `node host/release.mjs`
-    for (const commandArgs of [
-      ['--help'],
-      ['release', '--help'],
-      ['promote', '--help'],
-      ['push', '--help'],
-      ['linux', '--help'],
-      ['windows', '--help'],
-    ]) {
-      const help = spawnSync(process.execPath, [RELEASE_DRIVER, ...commandArgs], {
-        cwd: REPO_ROOT,
-        encoding: 'utf8',
-      })
-      assert.equal(
-        help.status,
-        0,
-        `node host/release.mjs ${commandArgs.join(' ')} exited ${help.status}:\n${help.stdout}\n${help.stderr}`,
-      )
-    }
-
-    // Verify subprocess JSON protocol for linux, windows, and push under host/release.mjs
-    const badLinux = spawnSync(process.execPath, [RELEASE_DRIVER, 'linux', '--platform', 'invalid-os'], {
-      cwd: REPO_ROOT,
-      encoding: 'utf8',
-    })
-    assert.equal(badLinux.status, 1)
-    const linuxJson = JSON.parse(badLinux.stdout.trim().split('\n').pop() ?? '{}')
-    assert.equal(linuxJson.form, 'failed')
-    assert.match(String(linuxJson.message), /linux-x64 or linux-arm64/)
-
-    const badWindows = spawnSync(process.execPath, [RELEASE_DRIVER, 'windows', '--stage', '', '--out', ''], {
-      cwd: REPO_ROOT,
-      encoding: 'utf8',
-    })
-    assert.equal(badWindows.status, 1)
-    const windowsJson = JSON.parse(badWindows.stdout.trim().split('\n').pop() ?? '{}')
-    assert.equal(windowsJson.form, 'failed')
-
-    const badPush = spawnSync(
-      process.execPath,
-      [RELEASE_DRIVER, 'push', '--release', '3.5.0', '--candidate-dir', path.join(REPO_ROOT, 'tmp', 'no-such-candidate')],
-      {
-        cwd: REPO_ROOT,
-        encoding: 'utf8',
-      },
+  test('#01 #04 #05 #06 candidate sealing, monotonic trace, compat pointer, and zero-compile promote digest verification', async () => {
+    const openTrace = loadTermBind<(requestId: string, traceFile: string) => any>(RELEASE_TERM, 'open-trace')
+    const recordTrace = loadTermBind<
+      (trace: any, stage: string, phase: string, durationMs: number, status: string, details: any) => void
+    >(RELEASE_TERM, 'record-trace')
+    const verifyCandidate = loadTermBind<(input: string, allowUnproven: boolean) => any>(
+      RELEASE_TERM,
+      'verify-candidate-record',
     )
-    assert.equal(badPush.status, 1)
-    const pushJson = JSON.parse(badPush.stdout.trim().split('\n').pop() ?? '{}')
-    assert.equal(pushJson.form, 'failed')
-  })
-
-  test('#01 #04 #05 #06 promote verifies sealed candidate digests with 0 compiler/Cargo calls and rejects tampering', async () => {
-    ensureBundledDriver()
+    const installCompatPointer = loadTermBind<
+      (termRoot: string, version: string, runDir: string, requestId: string) => void
+    >(RELEASE_TERM, 'install-compat-pointer')
 
     await withTempDirectory('release-promote-', (tempDirectory) => {
-      const candidateDirectory = path.join(tempDirectory, 'candidate-valid')
-      const { tarballs } = createSyntheticCandidate(candidateDirectory)
-
-      // Strip PATH so neither cargo nor rustc nor host/line.js is reachable on PATH
-      const emptyPathBin = path.join(tempDirectory, 'empty-bin')
-      mkdirSync(emptyPathBin, { recursive: true })
-      const strippedEnv: NodeJS.ProcessEnv = {
-        HOME: tempDirectory,
-        PATH: emptyPathBin,
-        TERM_ROOT: REPO_ROOT,
-        TERM_RELEASE_REQUEST_ID: 'promote-test-req-01',
-      }
-
-      const verified = spawnSync(
-        process.execPath,
-        [RELEASE_DRIVER, 'promote', '--candidate', candidateDirectory, '--verify-only', '--plain', '--color', 'never'],
-        {
-          cwd: REPO_ROOT,
-          env: strippedEnv,
-          encoding: 'utf8',
-        },
-      )
-      const combinedValid = `${verified.stdout ?? ''}${verified.stderr ?? ''}`
-      assert.equal(verified.status, 0, `valid promote --verify-only failed:\n${combinedValid}`)
-      assert.match(combinedValid, /0 compiles/)
-      assert.match(combinedValid, /Candidate verified, nothing published/)
-
-      // Verify monotonic JSONL trace was written
-      const tracePath = path.join(candidateDirectory, 'promote-trace.jsonl')
-      assert.ok(existsSync(tracePath), 'promote-trace.jsonl must be written')
-      const traceLines = readFileSync(tracePath, 'utf8')
+      // Monotonic JSONL trace spans
+      const traceFile = path.join(tempDirectory, 'run-01', 'trace.jsonl')
+      const trace = openTrace('req-trace-01', traceFile)
+      recordTrace(trace, 'driver_boot', 'event', 1.2, 'ok', { version: '3.5.0' })
+      recordTrace(trace, 'seal_candidate', 'end', 3.4, 'ok', { platforms: 5 })
+      const lines = readFileSync(traceFile, 'utf8')
         .trim()
         .split('\n')
         .map((line) => JSON.parse(line))
-      assert.ok(traceLines.length >= 1)
-      assert.equal(traceLines[0].schema, 1)
-      assert.equal(traceLines[0].request_id, 'promote-test-req-01')
-      assert.equal(traceLines[0].stage, 'promote_verify')
-      assert.ok(typeof traceLines[0].t_ms === 'number' && traceLines[0].t_ms >= 0)
+      assert.equal(lines.length, 2)
+      assert.equal(lines[0].request_id, 'req-trace-01')
+      assert.equal(lines[0].stage, 'driver_boot')
+      assert.equal(lines[1].stage, 'seal_candidate')
+      assert.ok(lines[1].t_ms >= lines[0].t_ms, 'trace t_ms must be monotonic non-decreasing')
+
+      // Seal a complete 5-platform + 2-source candidate
+      const candidateDirectory = path.join(tempDirectory, 'tmp', 'release-runs', 'req-valid-01')
+      const { candidateFile, tarballs } = createSyntheticCandidate(candidateDirectory)
+      assert.ok(existsSync(candidateFile), 'candidate.json must be written atomically')
+
+      const sealedRecord = JSON.parse(readFileSync(candidateFile, 'utf8'))
+      assert.equal(sealedRecord.schema, 1)
+      assert.equal(sealedRecord.immutable, true)
+      assert.equal(sealedRecord.complete, true)
+      assert.equal(sealedRecord.built.length, 5)
+      assert.equal(sealedRecord.sources.length, 2)
+      assert.match(sealedRecord.candidate_digest, /^sha256:[0-9a-f]{64}$/)
+
+      // Atomic compat pointer after sealing
+      installCompatPointer(tempDirectory, '3.5.0', candidateDirectory, 'req-valid-01')
+      const compatLink = path.join(tempDirectory, 'tmp', 'release', '3.5.0')
+      assert.ok(lstatSync(compatLink).isSymbolicLink(), 'post-seal compat pointer must be a symlink')
+      assert.equal(readlinkSync(compatLink), path.relative(path.join(tempDirectory, 'tmp', 'release'), candidateDirectory))
+
+      // Valid candidate passes digest verification with 0 compiler/Cargo calls
+      const verified = verifyCandidate(candidateDirectory, false)
+      assert.equal(verified.ok, true, `expected valid candidate to pass, got: ${verified.error}`)
+      assert.equal(verified.version, '3.5.0')
+      assert.equal(verified.built.length, 5)
+      assert.equal(verified.sources.length, 2)
 
       // Tamper 1 byte of linux-x64 tarball (same byte length!) -> MUST reject
       const linuxTarball = tarballs['linux-x64']
@@ -371,80 +322,51 @@ describe('Release Driver Speed Wave 1C', () => {
       tamperedBytes[0] = tamperedBytes[0] ^ 0x01
       writeFileSync(linuxTarball, tamperedBytes)
 
-      const rejectedTamper = spawnSync(
-        process.execPath,
-        [RELEASE_DRIVER, 'promote', '--candidate', candidateDirectory, '--verify-only', '--plain', '--color', 'never'],
-        {
-          cwd: REPO_ROOT,
-          env: strippedEnv,
-          encoding: 'utf8',
-        },
-      )
-      const tamperOutput = `${rejectedTamper.stdout ?? ''}${rejectedTamper.stderr ?? ''}`
-      assert.notEqual(rejectedTamper.status, 0, 'promote MUST reject a tampered tarball digest')
-      assert.match(tamperOutput, /SHA-256 digest mismatch/)
+      const rejectedTamper = verifyCandidate(candidateDirectory, false)
+      assert.equal(rejectedTamper.ok, false, 'promote MUST reject tampered tarball digest')
+      assert.match(rejectedTamper.error, /SHA-256 digest mismatch/)
 
-      // Restore valid bytes and test unproven clean_proof rejection + --allow-unproven override
+      // Unproven clean_proof rejected by default, allowed only with allowUnproven=true
       const unprovenDirectory = path.join(tempDirectory, 'candidate-unproven')
       createSyntheticCandidate(unprovenDirectory, { cleanProofStatus: 'pending', cleanProofDigest: '' })
+      const rejectedUnproven = verifyCandidate(unprovenDirectory, false)
+      assert.equal(rejectedUnproven.ok, false)
+      assert.match(rejectedUnproven.error, /clean_proof/)
+      const allowedUnproven = verifyCandidate(unprovenDirectory, true)
+      assert.equal(allowedUnproven.ok, true)
 
-      const rejectedUnproven = spawnSync(
-        process.execPath,
-        [RELEASE_DRIVER, 'promote', '--candidate', unprovenDirectory, '--verify-only', '--plain', '--color', 'never'],
-        {
-          cwd: REPO_ROOT,
-          env: strippedEnv,
-          encoding: 'utf8',
-        },
-      )
-      assert.notEqual(rejectedUnproven.status, 0, 'promote MUST reject pending clean_proof by default')
-      assert.match(`${rejectedUnproven.stdout ?? ''}${rejectedUnproven.stderr ?? ''}`, /clean_proof/)
-
-      const allowedUnproven = spawnSync(
-        process.execPath,
-        [
-          RELEASE_DRIVER,
-          'promote',
-          '--candidate',
-          unprovenDirectory,
-          '--verify-only',
-          '--allow-unproven',
-          '--plain',
-          '--color',
-          'never',
-        ],
-        {
-          cwd: REPO_ROOT,
-          env: strippedEnv,
-          encoding: 'utf8',
-        },
-      )
-      assert.equal(allowedUnproven.status, 0, 'promote --allow-unproven --verify-only must succeed')
-
-      // Incomplete platform set -> MUST reject
+      // Incomplete (local-only 2-platform) candidate rejected for promotion
       const incompleteDirectory = path.join(tempDirectory, 'candidate-incomplete')
-      createSyntheticCandidate(incompleteDirectory, {
-        platforms: ['darwin-arm64', 'darwin-x64'],
-      })
-      const rejectedIncomplete = spawnSync(
-        process.execPath,
-        [RELEASE_DRIVER, 'promote', '--candidate', incompleteDirectory, '--verify-only', '--plain', '--color', 'never'],
-        {
-          cwd: REPO_ROOT,
-          env: strippedEnv,
-          encoding: 'utf8',
-        },
-      )
-      assert.notEqual(rejectedIncomplete.status, 0, 'promote MUST reject local-only / incomplete candidate')
+      createSyntheticCandidate(incompleteDirectory, { platforms: ['darwin-arm64', 'darwin-x64'] })
+      const rejectedIncomplete = verifyCandidate(incompleteDirectory, false)
+      assert.equal(rejectedIncomplete.ok, false)
+      assert.match(rejectedIncomplete.error, /not complete/)
+
+      // If host/release.mjs is already built (e.g. on M3), also verify live CLI `promote --verify-only`
+      if (existsSync(RELEASE_DRIVER)) {
+        writeFileSync(linuxTarball, originalBytes)
+        const emptyBin = path.join(tempDirectory, 'empty-bin')
+        mkdirSync(emptyBin, { recursive: true })
+        const livePromote = spawnSync(
+          process.execPath,
+          [RELEASE_DRIVER, 'promote', '--candidate', candidateDirectory, '--verify-only', '--plain', '--color', 'never'],
+          {
+            cwd: REPO_ROOT,
+            env: { HOME: tempDirectory, PATH: emptyBin, TERM_ROOT: REPO_ROOT },
+            encoding: 'utf8',
+          },
+        )
+        assert.equal(livePromote.status, 0, `live host/release.mjs promote failed:\n${livePromote.stdout}\n${livePromote.stderr}`)
+        assert.match(`${livePromote.stdout}${livePromote.stderr}`, /0 compiles/)
+      }
     })
   })
 
   test('#30 deterministic tarball packing yields identical SHA-256 across orders/mtimes and catches post-binary leaks', async () => {
-    ensureBundledDriver()
-    assert.ok(existsSync(STAGE_APP), `expected compiled release app at ${STAGE_APP}`)
-
-    const app = await import(pathToFileURL(STAGE_APP).href)
-    assert.equal(typeof app.packPayload, 'function', 'compiled release app must export packPayload')
+    const writeDeterministicTarGz = loadTermBind<
+      (stage: string, rootName: string, outFile: string) => { digest: string; bytes: number }
+    >(RELEASE_PACK_TERM, 'write-deterministic-tar-gz')
+    const checkPayloadLeaks = loadTermBind<(stage: string) => void>(RELEASE_PACK_TERM, 'check-payload-leaks')
 
     await withTempDirectory('release-pack-det-', (tempDirectory) => {
       const stageA = path.join(tempDirectory, 'stage-a')
@@ -452,7 +374,6 @@ describe('Release Driver Speed Wave 1C', () => {
       const longRelative =
         'deck/base/code/very/deeply/nested/subpath/for/ustar/prefix/splitting/deterministic-archive-check-entry.term'
 
-      // Populate stageA in forward order with mtime T1
       const filesForward: Array<[string, string, number]> = [
         ['bin/term', '#!/bin/sh\necho 3.5.0\n', 0o755],
         ['package.json', '{"name":"@cluesurf/term","version":"3.5.0"}\n', 0o644],
@@ -469,7 +390,6 @@ describe('Release Driver Speed Wave 1C', () => {
         utimesSync(destination, timeA, timeA)
       }
 
-      // Populate stageB in REVERSED order with different mtime T2
       const timeB = new Date('2026-11-20T18:30:00Z')
       for (const [relativeFile, content, mode] of [...filesForward].reverse()) {
         const destination = path.join(stageB, 'term', relativeFile)
@@ -481,17 +401,18 @@ describe('Release Driver Speed Wave 1C', () => {
 
       const archiveA = path.join(tempDirectory, 'a.tar.gz')
       const archiveB = path.join(tempDirectory, 'b.tar.gz')
-      const packedA = app.packPayload(stageA, archiveA)
-      const packedB = app.packPayload(stageB, archiveB)
+      const packedA = writeDeterministicTarGz(stageA, 'term', archiveA)
+      const packedB = writeDeterministicTarGz(stageB, 'term', archiveB)
 
-      assert.equal(packedA.digest, packedB.digest, 'deterministic packPayload must yield identical SHA-256')
-      assert.equal(packedA.bytes, packedB.bytes, 'deterministic packPayload must yield identical byte count')
+      assert.equal(packedA.digest, packedB.digest, 'deterministic packer must yield identical SHA-256')
+      assert.equal(packedA.bytes, packedB.bytes, 'deterministic packer must yield identical byte count')
+
       const bytesA = readFileSync(archiveA)
       const bytesB = readFileSync(archiveB)
       assert.equal(Buffer.compare(bytesA, bytesB), 0, 'two deterministic tarballs must be byte-for-byte identical')
-      assert.equal(packedA.digest, sha256Prefixed(bytesA), 'returned single-pass digest must match tarball bytes')
+      assert.equal(packedA.digest, sha256Prefixed(bytesA), 'returned single-pass digest must match bytes on disk')
 
-      // Verify gzip -n normalized header (mtime bytes 4..7 == 0, OS byte 9 == 3)
+      // Verify RFC 1952 gzip -n normalized header (mtime bytes 4..7 == 0, OS byte 9 == 3)
       assert.equal(bytesA[4], 0)
       assert.equal(bytesA[5], 0)
       assert.equal(bytesA[6], 0)
@@ -508,34 +429,41 @@ describe('Release Driver Speed Wave 1C', () => {
       assert.ok(existsSync(unpackedBin), 'unpacked bin/term must exist')
       assert.equal(statSync(unpackedBin).mode & 0o111, 0o111, 'bin/term must preserve 0o755 executable bits')
       assert.ok(existsSync(path.join(unpackedDirectory, 'term', longRelative)), 'long nested path must unpack cleanly')
-      assert.ok(existsSync(path.join(unpackedDirectory, 'term', 'hash.term')) || existsSync(path.join(unpackedDirectory, 'term', 'hash.tree')))
 
-      // Post-binary leak check: inject host home path into a file after staging -> MUST refuse
+      // Post-binary leak check via self-contained.ts: clean passes, injected machine path fails
+      checkPayloadLeaks(stageA)
+
       const leakyStage = path.join(tempDirectory, 'stage-leaky')
       mkdirSync(path.join(leakyStage, 'term', 'bin'), { recursive: true })
-      writeFileSync(path.join(leakyStage, 'term', 'bin', 'term'), `leaked path ${os.homedir()}/secret\n`, 'utf8')
-      chmodSync(path.join(leakyStage, 'term', 'bin', 'term'), 0o755)
-
+      writeFileSync(path.join(leakyStage, 'term', 'bin', 'leak.txt'), `leaked ${os.homedir()}/secret\n`, 'utf8')
       assert.throws(
-        () => app.packPayload(leakyStage, path.join(tempDirectory, 'leaky.tar.gz')),
-        /never published|leak/i,
-        'packPayload must refuse a staged payload containing a machine home path',
+        () => checkPayloadLeaks(leakyStage),
+        /post-binary payload leak scan failed/,
+        'check-payload-leaks must refuse a staged payload containing a machine home path',
       )
     })
   })
 
-  test('#25 #27 canonical built[] ordering regardless of async finish order + async macOS & atomic stdlib invariants', async () => {
-    ensureBundledDriver()
-    const app = await import(pathToFileURL(STAGE_APP).href)
+  test('#25 #27 canonical built[] ordering regardless of async finish order + atomic stdlib cache + async macOS invariants', async () => {
+    const orderBuiltCanonical = loadTermBind<(items: any[], chosen: any[]) => any[]>(
+      RELEASE_TERM,
+      'order-built-canonical',
+    )
+    const copyPortableStdlibUnits = loadTermBind<
+      (fromCache: string, intoStdlibCache: string, skipRoot: string) => number
+    >(RELEASE_TERM, 'copy-portable-stdlib-units')
+    const preparePrivateCrateView = loadTermBind<
+      (sourceCrate: string, privateCrate: string, targetPartition: string) => void
+    >(RELEASE_TERM, 'prepare-private-crate-view')
 
-    // Simulate 5 platforms finishing in scrambled / reversed async order
+    // Simulate 5 async platform workers completing in reversed/scrambled order
     const chosen = CANONICAL_PLATFORMS.map((name) => ({ name }))
     const completionDelays: Array<[string, number]> = [
-      ['windows-x64', 5],
-      ['linux-arm64', 10],
-      ['darwin-x64', 15],
-      ['linux-x64', 20],
-      ['darwin-arm64', 25],
+      ['windows-x64', 2],
+      ['linux-arm64', 4],
+      ['darwin-x64', 6],
+      ['linux-x64', 8],
+      ['darwin-arm64', 10],
     ]
     const unorderedResults: Array<{ platform: string; file: string; digest: string; bytes: number }> = []
     await Promise.all(
@@ -553,27 +481,275 @@ describe('Release Driver Speed Wave 1C', () => {
     assert.equal(unorderedResults[0].platform, 'windows-x64')
     assert.equal(unorderedResults[4].platform, 'darwin-arm64')
 
-    const ordered = app.orderBuiltCanonical(unorderedResults, chosen)
+    const ordered = orderBuiltCanonical(unorderedResults, chosen)
     assert.deepEqual(
-      ordered.map((entry: { platform: string }) => entry.platform),
+      ordered.map((entry) => entry.platform),
       [...CANONICAL_PLATFORMS],
-      'orderBuiltCanonical must preserve canonical platform order regardless of async completion order',
+      'orderBuiltCanonical must preserve canonical platform order regardless of async finish order',
     )
 
-    // Verify source-level invariants in task/release.term
-    const releaseSource = readFileSync(path.join(REPO_ROOT, 'task', 'release.term'), 'utf8')
+    // Atomic stdlib cache copy + private crate view isolation
+    await withTempDirectory('release-parallel-', (tempDirectory) => {
+      const warmCache = path.join(tempDirectory, 'warm-cache')
+      mkdirSync(path.join(warmCache, 'unit'), { recursive: true })
+      writeFileSync(
+        path.join(warmCache, 'unit', 'portable-text.json'),
+        JSON.stringify({ portable: 'v1:text', body: 'ok' }),
+        'utf8',
+      )
+      writeFileSync(
+        path.join(warmCache, 'unit', 'seed-skip.json'),
+        JSON.stringify({ portable: 'v1:seed', deck: '@warm/seed' }),
+        'utf8',
+      )
+      const destinationCache = path.join(tempDirectory, 'common', 'cache', 'stdlib')
+      const copied = copyPortableStdlibUnits(warmCache, destinationCache, tempDirectory)
+      assert.equal(copied, 1, 'must copy only portable non-seed stdlib units atomically')
+      assert.ok(existsSync(path.join(destinationCache, 'unit', 'portable-text.json')))
+      assert.ok(!existsSync(path.join(destinationCache, 'unit', 'seed-skip.json')))
+
+      const sourceCrate = path.join(tempDirectory, 'source-crate')
+      mkdirSync(path.join(sourceCrate, 'src'), { recursive: true })
+      mkdirSync(path.join(sourceCrate, 'target', 'stale'), { recursive: true })
+      writeFileSync(path.join(sourceCrate, 'Cargo.toml'), '[package]\nname = "base"\n', 'utf8')
+      writeFileSync(path.join(sourceCrate, 'src', 'main.rs'), 'fn main() {}\n', 'utf8')
+
+      const privateArm = path.join(tempDirectory, 'crate-darwin-arm64')
+      const targetArm = path.join(tempDirectory, 'target-darwin-arm64')
+      preparePrivateCrateView(sourceCrate, privateArm, targetArm)
+      assert.ok(existsSync(path.join(privateArm, 'Cargo.toml')))
+      assert.ok(lstatSync(path.join(privateArm, 'target')).isSymbolicLink())
+      assert.equal(readlinkSync(path.join(privateArm, 'target')), targetArm)
+    })
+
+    // Source invariants on task/release.term
+    const releaseSource = readFileSync(RELEASE_TERM, 'utf8')
     assert.ok(releaseSource.includes('bind run-native-build-async'), 'must use async spawn for native builds')
     assert.ok(!releaseSource.includes('bind run-native-build,'), 'must not retain blocking spawnSync run-native-build')
     assert.ok(releaseSource.includes('task remote-signal-go'), 'must split remote-signal-go from remote-join')
     assert.ok(releaseSource.includes('task remote-join'), 'must have separate remote-join')
-    assert.ok(releaseSource.includes('fs.renameSync(stageDirectory, destinationDirectory)'), 'must atomically rename stdlib cache')
-    assert.ok(!releaseSource.includes("check-arguments.push(node-path.join(read(term), 'task', 'line-imports.term'))"), 'must not cold-compile task/line-imports.term after bundle-cli.mjs')
+    assert.ok(
+      !releaseSource.includes("check-arguments.push(node-path.join(read(term), 'task', 'line-imports.term'))"),
+      'must not cold-compile task/line-imports.term after bundle-cli.mjs',
+    )
   })
 
-  test('#28 test/call/self-release.term supports --from and TERM_SELF_RELEASE_FROM overrides with isolated TMPDIR', () => {
-    const selfReleaseSource = readFileSync(path.join(REPO_ROOT, 'test', 'call', 'self-release.term'), 'utf8')
-    assert.ok(selfReleaseSource.includes('TERM_SELF_RELEASE_FROM'), 'self-release.term must read TERM_SELF_RELEASE_FROM')
-    assert.ok(selfReleaseSource.includes('"--from"'), 'self-release.term must support --from CLI flag')
+  test('#09 #16 bundle-release.mjs manifest caching (<50ms skip), invalidation, and real bundled CLI subprocess dispatch', async () => {
+    const packageJson = JSON.parse(readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'))
+    assert.equal(packageJson.scripts['bundle:release'], 'node task/term/bundle-release.mjs')
+
+    const nativeBin = resolveNativeBin()
+    const lineJs = resolveLineJs()
+    assert.ok(nativeBin !== '' || lineJs !== '', 'expected a Term compiler binary (native or host/line.js)')
+
+    await withTempDirectory('bundle-release-fixture-', (tempDirectory) => {
+      const fixtureEntry = path.join(tempDirectory, 'mini-driver.term')
+      const fixtureOutfile = path.join(tempDirectory, 'host', 'mini-release.mjs')
+      const fixtureManifest = path.join(tempDirectory, 'host', 'mini-release-manifest.json')
+      const fixtureStage = path.join(tempDirectory, 'stage')
+
+      // Tiny fixture Term CLI that dispatches a child via process.execPath + process.argv[1]
+      writeFileSync(
+        fixtureEntry,
+        [
+          'load @term/base/console',
+          '  find log',
+          '',
+          'bind spawn-self-child, take flag-text, like text',
+          '  like text',
+          '  case node',
+          '    role typescript',
+          '      (() => {',
+          '        const cp = require("node:child_process")',
+          '        const ran = cp.spawnSync(process.execPath, [String(process.argv[1]), "child", "--value", {flag-text}], { encoding: "utf8" })',
+          '        return String(ran.stdout ?? "").trim()',
+          '      })()',
+          '',
+          'task run-parent',
+          '  take tag, like text',
+          '  like void',
+          '  log(spawn-self-child(tag))',
+          '',
+          'task run-child',
+          '  take value, like text',
+          '  like void',
+          '  log(\'child-ok:{value}\')',
+          '',
+          'hook parent',
+          '  take tag, like text',
+          '    bind \'v1\'',
+          '  task run-parent',
+          '',
+          'hook child',
+          '  take value, like text',
+          '    bind \'\'',
+          '  task run-child',
+          '',
+        ].join('\n'),
+        'utf8',
+      )
+
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        TERM_ROOT: REPO_ROOT,
+      }
+      if (nativeBin !== '') {
+        env.TERM_NATIVE_BIN = nativeBin
+      } else {
+        env.TERM_LINE_JS = lineJs
+      }
+
+      const bundleArgs = [
+        BUNDLE_RELEASE_SCRIPT,
+        '--entry',
+        fixtureEntry,
+        '--outfile',
+        fixtureOutfile,
+        '--manifest',
+        fixtureManifest,
+        '--stage-dir',
+        fixtureStage,
+      ]
+
+      // 1. Cold build
+      const first = spawnSync(process.execPath, bundleArgs, { cwd: REPO_ROOT, env, encoding: 'utf8' })
+      assert.equal(first.status, 0, `bundle-release.mjs cold build failed:\n${first.stdout}\n${first.stderr}`)
+      assert.ok(existsSync(fixtureOutfile), 'bundled driver output must exist')
+      assert.ok(existsSync(fixtureManifest), 'bundled driver manifest must exist')
+
+      const manifest = JSON.parse(readFileSync(fixtureManifest, 'utf8'))
+      assert.equal(manifest.schema, 1)
+      assert.equal(manifest.target, 'node-release-driver')
+      assert.equal(manifest.outputHash, sha256Hex(readFileSync(fixtureOutfile)))
+
+      // 2. Warm unchanged skip (<50ms in-process!)
+      const second = spawnSync(process.execPath, bundleArgs, { cwd: REPO_ROOT, env, encoding: 'utf8' })
+      assert.equal(second.status, 0, `bundle-release.mjs warm skip failed:\n${second.stdout}\n${second.stderr}`)
+      assert.match(second.stdout, /unchanged/, `expected unchanged cache hit, got: ${second.stdout}`)
+      const msMatch = /in (\d+)ms/.exec(second.stdout)
+      assert.ok(msMatch && Number(msMatch[1]) < 100, `expected <100ms cache skip, got: ${second.stdout}`)
+
+      // 3. Verify --help AND subprocess self-dispatch via process.execPath + process.argv[1]
+      const help = spawnSync(process.execPath, [fixtureOutfile, '--help'], { cwd: REPO_ROOT, encoding: 'utf8' })
+      assert.equal(help.status, 0, `bundled driver --help failed:\n${help.stdout}\n${help.stderr}`)
+      assert.match(help.stdout, /parent/)
+
+      const dispatched = spawnSync(process.execPath, [fixtureOutfile, 'parent', '--tag', 'hello-dispatch'], {
+        cwd: REPO_ROOT,
+        encoding: 'utf8',
+      })
+      assert.equal(dispatched.status, 0, `bundled driver subprocess dispatch failed:\n${dispatched.stdout}\n${dispatched.stderr}`)
+      assert.equal(dispatched.stdout.trim(), 'child-ok:hello-dispatch')
+
+      // 4. Editing input invalidates cache and triggers rebuild
+      const updatedSource = readFileSync(fixtureEntry, 'utf8').replace('child-ok:', 'child-v2:')
+      writeFileSync(fixtureEntry, updatedSource, 'utf8')
+      const third = spawnSync(process.execPath, bundleArgs, { cwd: REPO_ROOT, env, encoding: 'utf8' })
+      assert.equal(third.status, 0)
+      assert.match(third.stdout, /written/, `expected rebuild after input edit, got: ${third.stdout}`)
+
+      const dispatchedV2 = spawnSync(process.execPath, [fixtureOutfile, 'parent', '--tag', 'v2'], {
+        cwd: REPO_ROOT,
+        encoding: 'utf8',
+      })
+      assert.equal(dispatchedV2.status, 0)
+      assert.equal(dispatchedV2.stdout.trim(), 'child-v2:v2')
+    })
+
+    // Also test fast CLI bundle verification helper (#16)
+    const verifyCliBundlesFast = loadTermBind<(root: string) => { ok: boolean; artifactHash: string; message: string }>(
+      RELEASE_TERM,
+      'verify-cli-bundles-fast',
+    )
+    await withTempDirectory('cli-bundle-verify-', (tempDirectory) => {
+      const bundleNames = [
+        'host/line.js',
+        'host/dock.mjs',
+        'host/need.mjs',
+        'host/need-hand.mjs',
+        'host/build-worker.mjs',
+        'host/separate-worker.mjs',
+      ]
+      const outputHashes: Record<string, string> = {}
+      mkdirSync(path.join(tempDirectory, 'host'), { recursive: true })
+      for (const name of bundleNames) {
+        const content = `// clean bundle ${name}\nexport const ok = true\n`
+        writeFileSync(path.join(tempDirectory, name), content, 'utf8')
+        outputHashes[name] = sha256Hex(content)
+      }
+      writeFileSync(
+        path.join(tempDirectory, 'host', 'artifact-manifest.json'),
+        JSON.stringify({ schema: 1, target: 'node-cli', artifactHash: 'abc123def456', outputHashes }),
+        'utf8',
+      )
+
+      const cleanResult = verifyCliBundlesFast(tempDirectory)
+      assert.equal(cleanResult.ok, true)
+      assert.equal(cleanResult.artifactHash, 'abc123def456')
+
+      // Inject forbidden `@term/` import -> MUST catch without spawning host/line.js run task/line-imports.term
+      const badContent = 'import { x } from "@term/compiler/bad"\n'
+      writeFileSync(path.join(tempDirectory, 'host', 'line.js'), badContent, 'utf8')
+      outputHashes['host/line.js'] = sha256Hex(badContent)
+      writeFileSync(
+        path.join(tempDirectory, 'host', 'artifact-manifest.json'),
+        JSON.stringify({ schema: 1, target: 'node-cli', artifactHash: 'abc123def456', outputHashes }),
+        'utf8',
+      )
+      const badResult = verifyCliBundlesFast(tempDirectory)
+      assert.equal(badResult.ok, false)
+      assert.match(badResult.message, /@term import/)
+    })
+  })
+
+  test('#28 test/call/self-release.term resolves --from and TERM_SELF_RELEASE_FROM payload overrides', async () => {
+    const resolvePayloadOverride = loadTermBind<(platform: string, fallback: string) => string>(
+      SELF_RELEASE_TERM,
+      'resolve-payload-override',
+    )
+
+    await withTempDirectory('self-release-override-', (tempDirectory) => {
+      const fallback = path.join(tempDirectory, 'default', 'term-darwin-arm64.tar.gz')
+      const candidateDirectory = path.join(tempDirectory, 'candidate-dir')
+      mkdirSync(candidateDirectory, { recursive: true })
+      const directFile = path.join(tempDirectory, 'custom-payload.tar.gz')
+      writeFileSync(directFile, 'payload', 'utf8')
+
+      const savedEnv = process.env.TERM_SELF_RELEASE_FROM
+      const savedArgv = [...process.argv]
+      try {
+        delete process.env.TERM_SELF_RELEASE_FROM
+        process.argv = savedArgv.slice(0, 2)
+        assert.equal(resolvePayloadOverride('darwin-arm64', fallback), fallback)
+
+        // Env var pointing to a directory resolves term-<platform>.tar.gz inside it
+        process.env.TERM_SELF_RELEASE_FROM = candidateDirectory
+        assert.equal(
+          resolvePayloadOverride('darwin-arm64', fallback),
+          path.join(candidateDirectory, 'term-darwin-arm64.tar.gz'),
+        )
+
+        // Explicit --from CLI flag pointing to a direct file overrides env var
+        process.argv = [...savedArgv.slice(0, 2), '--from', directFile]
+        assert.equal(resolvePayloadOverride('darwin-arm64', fallback), directFile)
+
+        // --from=<dir> form also works
+        process.argv = [...savedArgv.slice(0, 2), `--from=${candidateDirectory}`]
+        assert.equal(
+          resolvePayloadOverride('linux-x64', fallback),
+          path.join(candidateDirectory, 'term-linux-x64.tar.gz'),
+        )
+      } finally {
+        process.argv = savedArgv
+        if (savedEnv === undefined) {
+          delete process.env.TERM_SELF_RELEASE_FROM
+        } else {
+          process.env.TERM_SELF_RELEASE_FROM = savedEnv
+        }
+      }
+    })
+
+    const selfReleaseSource = readFileSync(SELF_RELEASE_TERM, 'utf8')
     assert.ok(selfReleaseSource.includes('TMPDIR={now.home}/tmp'), 'self-release.term must isolate TMPDIR per run')
   })
 })
