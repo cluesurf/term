@@ -3852,75 +3852,56 @@ task statement-lines
       '{pad(add(depth, 1))}{guard-start(emit-statement(one, add(depth, 1), st, facts))}'
   back lines
 
-# A CHECKED VALUE WRITTEN TO A NAME IS TESTED WHERE IT STANDS: a value that IS one
-# `__termInt(...)` from its first
-# character to its last becomes a temporary, the test, then the write
+# A CHECKED VALUE WRITTEN TO A NAME IS TESTED WHERE IT STANDS: a checked integer
+# sum or difference expression becomes a temporary, a safe-integer guard, and `-0`
+# normalization directly from its AST node without scanning rendered `__termInt(...)`
+# text.
 form tested
   link lines, like text
   link name, like text
 
 task tested-in-place
-  take text, like text
+  take node, like expression
   take st, like emit-state
+  take facts, like emit-facts
 
   like maybe, like tested
 
   mark private
 
-  save head, '__termInt('
-  save size, char-count(text)
-
-  fork test, or(not(starts-with(text, head)), not(ends-with(text, ')')))
-    hold
-      back make none
-  save depth, 0
-  save quote, ''
-  save i, subtract(char-count(head), 1)
-
-  walk test
-    hook test, is-below(i, size)
-    hook hold
-      save c, char-at(text, i)
-      fork test, is-unequal(quote, '')
+  sift node
+    case binary
+      link op, name binary-op
+      link left
+      link right
+      save op-text, to-text(binary-op)
+      # Keep integer multiplication routed through `__termInt` so `-5 * 0` normalizes
+      # `-0` to `0` without inlining `*`.
+      fork test, not(or(is-equal(op-text, '+'), is-equal(op-text, '-')))
         hold
-          fork test, is-equal(c, '\\')
-            hold
-              save i, add(i, 1)
-            miss
-              fork test, is-equal(c, quote)
-                hold
-                  save quote, ''
-        miss
-          fork test, or(or(is-equal(c, '"'), is-equal(c, '\'')), is-equal(c, '`'))
-            hold
-              save quote, c
-            miss
-              fork test, is-equal(c, '(')
-                hold
-                  save depth, add(depth, 1)
-                miss
-                  fork test, is-equal(c, ')')
-                    hold
-                      save depth, subtract(depth, 1)
-                      fork test
-                        and(is-equal(depth, 0), is-unequal(i, subtract(size, 1)))
-                        hold
-                          back make none
-      save i, add(i, 1)
-  save inner, substring(text, char-count(head), subtract(size, 1))
-  # Keep integer multiplication routed through `__termInt` so `-5 * 0` normalizes `-0` to `0`
-  fork test, is-minimum(index-of(inner, '*'), 0)
-    hold
-      back make none
-  save name, '__n{st.tested-count}'
-  save st.tested-count, add(st.tested-count, 1)
-
-  save found
-    make tested
-      bind lines
-        'const {name}Raw = {inner}; if (!Number.isSafeInteger({name}Raw)) __termIntStop({name}Raw); const {name} = {name}Raw === 0 ? 0 : {name}Raw'
-      bind name, name
-  back make some, found
+          back make none
+      save elided-arith, is-arith-elided(st.elision, expression-span(node))
+      fork test
+        not
+          and
+            integer-division(node)
+            and(and(not(facts.is-proven(node)), not(st.unchecked-ints)), not(elided-arith))
+        hold
+          back make none
+      save precedence, precedence-of(op-text)
+      save left-text, emit-expression(left, precedence, st, facts)
+      save right-text, emit-expression(right, add(precedence, 1), st, facts)
+      save st.int-used, true
+      save inner, '{left-text} {op-text} {right-text}'
+      save name, '__n{st.tested-count}'
+      save st.tested-count, add(st.tested-count, 1)
+      save found
+        make tested
+          bind lines
+            'const {name}Raw = {inner}; if (!Number.isSafeInteger({name}Raw)) __termIntStop({name}Raw); const {name} = {name}Raw === 0 ? 0 : {name}Raw'
+          bind name, name
+      back make some, found
+    miss back make none
 
 # ---- statements ----
 task ts-field-of
@@ -4426,29 +4407,34 @@ task emit-let
           save st.host-used, true
 
       save alias, facts.copy-of-let(node)
-      save written, emit-expression(let-init, 0, st, facts)
       save is-alias, false
 
       sift alias
         case some
           save is-alias, true
-          save written, copy-of-value(written, let-init, facts)
         case none
           save nothing, 0
+
+      fork test, and(not(is-alias), is-equal(host-kind, ''))
+        hold
+          sift tested-in-place(let-init, st, facts)
+            case some
+              link checked
+              back '{checked.lines}; {keyword} {to-camel(let-name)}{declared} = {checked.name}'
+            case none
+              save nothing, 0
+
+      save written, emit-expression(let-init, 0, st, facts)
+
+      fork test, is-alias
+        hold
+          save written, copy-of-value(written, let-init, facts)
 
       save init, written
 
       fork test, is-unequal(host-kind, '')
         hold
           save init, '__termHost({written}, "{host-kind}", {json-quote(let-name)})'
-      fork test, not(is-alias)
-        hold
-          sift tested-in-place(init, st)
-            case some
-              link checked
-              back '{checked.lines}; {keyword} {to-camel(let-name)}{declared} = {checked.name}'
-            case none
-              save nothing, 0
 
       back '{keyword} {to-camel(let-name)}{declared} = {init}'
     miss
@@ -4716,16 +4702,16 @@ task emit-assign
                         miss save nothing, 0
                 miss save nothing, 0
             miss save nothing, 0
-          save value, written-value(assign-target, assign-value, st, facts)
           sift assign-target
             case variable
-              sift tested-in-place(value, st)
+              sift tested-in-place(assign-value, st, facts)
                 case some
                   link checked
                   back '{checked.lines}; {target} = {checked.name}'
                 case none
                   save nothing, 0
             miss save nothing, 0
+          save value, written-value(assign-target, assign-value, st, facts)
           back '{target} = {value}'
       back '{target} {op} {emit-expression(assign-value, 0, st, facts)}'
     miss back ''
@@ -4910,12 +4896,12 @@ task emit-return
       sift return-value
         case some
           link returned
-          save value, emit-expression(returned, 0, st, facts)
-          sift tested-in-place(value, st)
+          sift tested-in-place(returned, st, facts)
             case some
               link checked
               back '{checked.lines}; return {checked.name}'
             case none
+              save value, emit-expression(returned, 0, st, facts)
               back 'return {value}'
         case none
           back 'return'
