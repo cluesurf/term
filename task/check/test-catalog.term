@@ -1,0 +1,430 @@
+# Validate the Term test catalog against the live repository tree.
+#
+# Checks every entry returned by `task/test.term -- test --list-json` (or `--catalog-json`):
+#   1. Schema validity (`id`, `path`, `group`, `cache`, `requires`) and unique `id`.
+#   2. Every `tree` and `script` target exists on disk (skipping `TERM_PARENT_ROOT`
+#      targets only when `TERM_PARENT_ROOT` is unset).
+#   3. Every `test/**/*.term` file on disk is explicitly classified as one of:
+#      - registered in `task/test.term`
+#      - owned by `term:base-gate` (`test/tree/`)
+#      - classified fixture (`test/fixture/`, `*-fixture/`, `test/assurance/{library,notes,twin}/`,
+#        `test/parser/file/`, `test/server/fixture/`, compile sub-fixtures, child fixtures)
+#      - classified support helper (must declare zero `test ` blocks)
+#
+# Exits 0 only when there are 0 schema errors, 0 duplicate IDs, 0 missing targets,
+# 0 unclassified files, and 0 misclassified helpers with test declarations.
+
+load @term/base/console
+  find log
+  find error
+
+load @term/base/environment
+  find variable
+  find has-variable
+
+load @term/base/process
+  find exit
+
+load @term/base/text
+  find trim
+
+load ../test
+  find build-suite-catalog
+  find format-suite-catalog-json
+
+dock load
+  load 'node:fs', name node-fs
+  load 'node:path', name node-path
+
+# locate the repository base directory containing deck/compiler/deck.term
+bind locate-workspace-path
+  like text
+  case node
+    role typescript
+      (() => {
+        const fs = process.getBuiltinModule("node:fs")
+        const path = process.getBuiltinModule("node:path")
+        const explicit = String(process.env.TERM_ROOT ?? "").trim()
+        if (explicit) {
+          return path.resolve(process.cwd(), explicit)
+        }
+        let current = process.cwd()
+        for (let depth = 0; depth < 32; depth += 1) {
+          if (
+            fs.existsSync(path.join(current, "deck", "compiler", "deck.term")) ||
+            fs.existsSync(path.join(current, "deck", "compiler", "deck.tree"))
+          ) {
+            return current
+          }
+          const parent = path.dirname(current)
+          if (parent === current) {
+            break
+          }
+          current = parent
+        }
+        return process.cwd()
+      })()
+
+# load catalog JSON from --catalog-json, from live `task/test.term -- test --list-json`
+# when a built runner is present, or directly from build-suite-catalog as fallback
+bind load-catalog-json
+  take workspace-path, like text
+  take parent-workspace, like text
+  take catalog-json-path, like text
+  like text
+  case node
+    role typescript
+      (() => {
+        const fs = process.getBuiltinModule("node:fs")
+        const path = process.getBuiltinModule("node:path")
+        const childProcess = process.getBuiltinModule("node:child_process")
+        const explicitPath = String({catalog-json-path} ?? "").trim()
+        if (explicitPath) {
+          const resolved = path.resolve(process.cwd(), explicitPath)
+          if (!fs.existsSync(resolved)) {
+            return JSON.stringify({ __loadError: `catalog file not found: ${resolved}` })
+          }
+          return fs.readFileSync(resolved, "utf8")
+        }
+        const nativeExecutable = path.join(
+          {workspace-path},
+          "host",
+          "native",
+          process.platform === "win32" ? "term.exe" : "term",
+        )
+        const nodeBundle = path.join({workspace-path}, "host", "line.js")
+        const taskPath = path.join({workspace-path}, "task", "test.term")
+        const invocation = fs.existsSync(nativeExecutable)
+          ? { command: nativeExecutable, argumentsList: ["run", taskPath, "--", "test", "--list-json"] }
+          : fs.existsSync(nodeBundle)
+            ? { command: process.execPath, argumentsList: [nodeBundle, "run", taskPath, "--", "test", "--list-json"] }
+            : null
+        if (invocation !== null) {
+          const child = childProcess.spawnSync(invocation.command, invocation.argumentsList, {
+            cwd: {workspace-path},
+            env: {
+              ...process.env,
+              TERM_ROOT: {workspace-path},
+              TERM_STDLIB: path.join({workspace-path}, "deck", "base"),
+            },
+            encoding: "utf8",
+            maxBuffer: 32 * 1024 * 1024,
+            timeout: 120000,
+          })
+          if (child.status === 0) {
+            const rawStdout = String(child.stdout ?? "").trim()
+            const startIndex = rawStdout.indexOf("[")
+            if (startIndex >= 0) {
+              return rawStdout.slice(startIndex)
+            }
+          }
+        }
+        return ""
+      })()
+
+# audit the parsed catalog entries against every test/**/*.term file on disk
+bind audit-catalog-json
+  take workspace-path, like text
+  take parent-workspace, like text
+  take raw-json, like text
+  like dynamic
+  case node
+    role typescript
+      (() => {
+        const fs = process.getBuiltinModule("node:fs")
+        const path = process.getBuiltinModule("node:path")
+
+        const schemaErrors = []
+        const duplicateIdentifiers = []
+        const missingTargets = []
+        const unclassifiedFiles = []
+        const misclassifiedHelpers = []
+        const counts = {
+          catalogEntries: 0,
+          registeredFiles: 0,
+          baseGateFiles: 0,
+          fixtureFiles: 0,
+          supportHelperFiles: 0,
+          totalTestTermFiles: 0,
+        }
+
+        let entries
+        try {
+          entries = JSON.parse(String({raw-json} ?? ""))
+        } catch (parseError) {
+          schemaErrors.push(`invalid catalog JSON: ${String(parseError?.message ?? parseError)}`)
+          return { ok: false, counts, schemaErrors, duplicateIdentifiers, missingTargets, unclassifiedFiles, misclassifiedHelpers }
+        }
+
+        if (entries && typeof entries === "object" && !Array.isArray(entries) && typeof entries.__loadError === "string") {
+          schemaErrors.push(entries.__loadError)
+          return { ok: false, counts, schemaErrors, duplicateIdentifiers, missingTargets, unclassifiedFiles, misclassifiedHelpers }
+        }
+
+        if (!Array.isArray(entries) || entries.length === 0) {
+          schemaErrors.push("catalog JSON must be a non-empty array")
+          return { ok: false, counts, schemaErrors, duplicateIdentifiers, missingTargets, unclassifiedFiles, misclassifiedHelpers }
+        }
+
+        counts.catalogEntries = entries.length
+        const seenIdentifiers = new Set()
+        const registeredTargets = new Set()
+        const hasParentWorkspace = String({parent-workspace} ?? "").trim() !== ""
+
+        const normalizeRelative = (targetPath) => {
+          const normalized = String(targetPath ?? "").replace(/\\/g, "/").replace(/^\.\//, "")
+          return normalized
+        }
+
+        for (let index = 0; index < entries.length; index += 1) {
+          const entry = entries[index]
+          if (!entry || typeof entry !== "object") {
+            schemaErrors.push(`entry[${index}] is not an object`)
+            continue
+          }
+          if (typeof entry.id !== "string" || entry.id.trim() === "") {
+            schemaErrors.push(`entry[${index}] has missing or empty id`)
+          } else if (seenIdentifiers.has(entry.id)) {
+            duplicateIdentifiers.push(entry.id)
+          } else {
+            seenIdentifiers.add(entry.id)
+          }
+          if (typeof entry.path !== "string") {
+            schemaErrors.push(`entry[${index}] (${entry.id ?? "?"}) has non-string path`)
+          }
+          if (typeof entry.group !== "string" || entry.group.trim() === "") {
+            schemaErrors.push(`entry[${index}] (${entry.id ?? "?"}) has missing or empty group`)
+          }
+          if (typeof entry.cache !== "boolean") {
+            schemaErrors.push(`entry[${index}] (${entry.id ?? "?"}) has non-boolean cache`)
+          }
+          if (!Array.isArray(entry.requires)) {
+            schemaErrors.push(`entry[${index}] (${entry.id ?? "?"}) has non-array requires`)
+          }
+
+          const kind = typeof entry.kind === "string" ? entry.kind : ""
+          const targetPath = normalizeRelative(entry.path)
+          const requiresParent = Array.isArray(entry.requires) && entry.requires.includes("TERM_PARENT_ROOT")
+
+          if ((kind === "tree" || kind === "script") && targetPath !== "") {
+            const fullPath = path.isAbsolute(targetPath)
+              ? targetPath
+              : path.resolve({workspace-path}, targetPath)
+            if (fs.existsSync(fullPath)) {
+              const relativeTarget = normalizeRelative(path.relative({workspace-path}, fullPath))
+              if (!relativeTarget.startsWith("..")) {
+                registeredTargets.add(relativeTarget)
+              }
+            } else if (!requiresParent || hasParentWorkspace) {
+              missingTargets.push(`${entry.id} -> ${targetPath}`)
+            }
+          }
+        }
+
+        const walkTermFiles = (directoryPath, collected) => {
+          if (!fs.existsSync(directoryPath)) {
+            return
+          }
+          for (const item of fs.readdirSync(directoryPath, { withFileTypes: true })) {
+            const fullPath = path.join(directoryPath, item.name)
+            if (item.isDirectory()) {
+              if (
+                item.name === "node_modules" ||
+                item.name === ".base" ||
+                item.name === "host" ||
+                item.name === "tmp" ||
+                item.name === ".unit" ||
+                item.name.endsWith("-cache")
+              ) {
+                continue
+              }
+              walkTermFiles(fullPath, collected)
+            } else if (item.isFile() && item.name.endsWith(".term")) {
+              collected.push(normalizeRelative(path.relative({workspace-path}, fullPath)))
+            }
+          }
+        }
+
+        const fixturePrefixes = [
+          "test/fixture/",
+          "test/parser/file/",
+          "test/server/fixture/",
+          "test/assurance/library/",
+          "test/assurance/notes/",
+          "test/assurance/twin/",
+          "test/compile/block-scope/",
+          "test/compile/inspect-native/",
+          "test/compile/meaning-native/",
+          "test/compile/raise-again-native/",
+          "test/compile/raise-flow-native/",
+          "test/compile/shared/",
+          "test/compile/sift-call-bound/",
+          "test/compile/walk-item-scope/",
+        ]
+
+        const explicitFixtures = new Set([
+          "test/support/children-leave.term",
+          "test/item/emit-child.term",
+          "test/item/follow-child.term",
+          "test/item/minimal-child.term",
+          "test/item/progress-child.term",
+        ])
+
+        const explicitSupportHelpers = new Set([
+          "test/base.term",
+          "test/memo.term",
+          "test/zz-0904-probe.term",
+          "test/check/caught-form-split-forms.term",
+          "test/check/parallel-walk-kinds.term",
+          "test/check/zz-0900-probe.term",
+          "test/compile/host-code-term.term",
+          "test/compile/guide-gaps/shared.term",
+          "test/compile/roundtrip/shared.term",
+          "test/format/sweep-verdicts.term",
+          "test/item/cards.term",
+          "test/item/cards-part-1.term",
+          "test/item/cards-part-2.term",
+          "test/item/cards-support.term",
+          "test/item/mockup.term",
+          "test/item/unit-support.term",
+          "test/proof/interactive-walkthrough.term",
+          "test/support/browsing.term",
+          "test/support/building.term",
+          "test/support/children.term",
+          "test/support/cli.term",
+          "test/support/compiling.term",
+          "test/support/importing.term",
+          "test/support/judge-kernel.term",
+          "test/support/judging.term",
+          "test/support/reading.term",
+          "test/support/running.term",
+          "test/support/separate-compiling.term",
+          "test/support/temp.term",
+          "test/support/walking.term",
+          "test/support/device/android-log.term",
+          "test/support/device/beat-term-app.term",
+          "test/support/device/compose-android.term",
+          "test/support/device/compose-build.term",
+          "test/support/device/compose-remote.term",
+          "test/support/device/hold.term",
+          "test/support/device/host-fields.term",
+          "test/support/device/layout-rows.term",
+          "test/support/device/photo-sample.term",
+          "test/support/device/simulator.term",
+          "test/support/device/springboard-taps.term",
+          "test/support/device/toolkit-run.term",
+        ])
+
+        const isFixturePath = (relativePath) => {
+          if (explicitFixtures.has(relativePath)) {
+            return true
+          }
+          if (fixturePrefixes.some((prefix) => relativePath.startsWith(prefix))) {
+            return true
+          }
+          const segments = relativePath.split("/")
+          return segments.some(
+            (segment) => segment === "fixture" || segment === "fixtures" || segment.endsWith("-fixture"),
+          )
+        }
+
+        const countTestDeclarations = (relativePath) => {
+          const content = fs.readFileSync(path.join({workspace-path}, relativePath), "utf8")
+          const matches = content.match(/^test\s+/gm)
+          return matches ? matches.length : 0
+        }
+
+        const allTermFiles = []
+        walkTermFiles(path.join({workspace-path}, "test"), allTermFiles)
+        allTermFiles.sort()
+        counts.totalTestTermFiles = allTermFiles.length
+
+        for (const relativePath of allTermFiles) {
+          if (registeredTargets.has(relativePath)) {
+            counts.registeredFiles += 1
+          } else if (relativePath.startsWith("test/tree/")) {
+            counts.baseGateFiles += 1
+          } else if (isFixturePath(relativePath)) {
+            counts.fixtureFiles += 1
+          } else if (explicitSupportHelpers.has(relativePath)) {
+            const declaredTests = countTestDeclarations(relativePath)
+            if (declaredTests > 0) {
+              misclassifiedHelpers.push(`${relativePath} declares ${declaredTests} test block(s)`)
+            } else {
+              counts.supportHelperFiles += 1
+            }
+          } else {
+            const declaredTests = countTestDeclarations(relativePath)
+            unclassifiedFiles.push(`${relativePath} (${declaredTests} test blocks)`)
+          }
+        }
+
+        const ok =
+          schemaErrors.length === 0 &&
+          duplicateIdentifiers.length === 0 &&
+          missingTargets.length === 0 &&
+          unclassifiedFiles.length === 0 &&
+          misclassifiedHelpers.length === 0
+
+        return {
+          ok,
+          counts,
+          schemaErrors,
+          duplicateIdentifiers,
+          missingTargets,
+          unclassifiedFiles,
+          misclassifiedHelpers,
+        }
+      })()
+
+task print-problem-group
+  mark private
+  take heading, like text
+  take items, like list, like text
+  like void
+
+  fork test, is-above(items.length, 0)
+    hold
+      error '{heading} ({items.length}):'
+      walk items
+        take item
+        error '  - {item}'
+
+task check-test-catalog-command
+  take catalog-json, like text
+  like void
+
+  save workspace-path, locate-workspace-path()
+  save parent-workspace, ''
+  fork test, has-variable('TERM_PARENT_ROOT')
+    hold
+      save parent-workspace, trim(variable('TERM_PARENT_ROOT'))
+
+  save raw-json, load-catalog-json(workspace-path, parent-workspace, catalog-json)
+  fork test, is-equal(raw-json, '')
+    hold
+      save catalog-entries, build-suite-catalog(workspace-path, parent-workspace)
+      save raw-json, format-suite-catalog-json(catalog-entries)
+
+  save report, audit-catalog-json(workspace-path, parent-workspace, raw-json)
+  log 'test-catalog: entries={report.counts.catalog-entries} total_files={report.counts.total-test-term-files} registered={report.counts.registered-files} base_gate={report.counts.base-gate-files} fixtures={report.counts.fixture-files} helpers={report.counts.support-helper-files} unclassified={report.unclassified-files.length} missing={report.missing-targets.length} duplicates={report.duplicate-identifiers.length}'
+
+  fork test, report.ok
+    hold
+      log 'test-catalog: PASS'
+      exit 0
+
+  print-problem-group('schema errors', report.schema-errors)
+  print-problem-group('duplicate suite IDs', report.duplicate-identifiers)
+  print-problem-group('missing catalog targets', report.missing-targets)
+  print-problem-group('unclassified test/**/*.term files', report.unclassified-files)
+  print-problem-group('support helpers containing test declarations', report.misclassified-helpers)
+  error 'test-catalog: FAIL'
+  exit 1
+
+# Validate every registered suite and classify every test/**/*.term file
+hook test-catalog
+  # optional path to a pre-generated --list-json catalog file
+  take catalog-json, like text
+    bind ''
+  task check-test-catalog-command
