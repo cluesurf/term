@@ -25,6 +25,7 @@
 //   npx tsx task/term/release-user.ts --build            build this platform's payload here and check it
 //   npx tsx task/term/release-user.ts --from <x>       check a payload already built (a .tar.gz, or a folder holding
 //                                                        term/, such as an install's code/<version>)
+//   npx tsx task/term/release-user.ts --strict         fail non-zero instead of skipping when the payload is missing
 //   npx tsx task/term/release-user.ts --keep             keep the temporary folder and print its path
 //
 // Prints `release-user: N pass, M fail`, exits 1 on a failure.
@@ -268,12 +269,21 @@ function payload(work: string): string | undefined {
 }
 
 async function main(): Promise<void> {
+  const strictMode = process.argv.includes('--strict') || process.env.TERM_RELEASE_STRICT === '1'
+
   // the payload is built by `pnpm run release --dry`, never here by default: building it takes as long as the board
   // gives this whole suite, and the board has no step that writes it (a fresh clone has none). So a missing one is a
-  // skip, said in one line at once, as a suite missing its device or toolchain is (task/term/test.ts reads a clean
-  // exit with no counts and a `skip` line as skipped, never as a pass). --from and --build name their payload, so a
-  // missing one there still fails below
+  // skip unless --strict (or TERM_RELEASE_STRICT=1) is active, in which case a missing release payload fails non-zero.
+  // --from and --build name their payload, so a missing one there always fails below.
   if (flagValue('--from') === undefined && !process.argv.includes('--build') && !existsSync(payloadFile())) {
+    if (strictMode) {
+      console.log(`FAIL  no release payload at ${payloadFile()} (--strict refuses silent skip): run \`pnpm run release --dry\` or pass --from <tarball>`)
+      console.log('\nrelease-user: 0 pass, 1 fail')
+      process.exitCode = 1
+
+      return
+    }
+
     console.log(`skip  no release payload at ${payloadFile()}: \`pnpm run release --dry\` writes it`)
 
     return
@@ -314,7 +324,7 @@ async function main(): Promise<void> {
 
   console.log(`\nrelease-user: ${pass} pass, ${fail} fail`)
 
-  if (fail > 0) {
+  if (fail > 0 || (strictMode && pass === 0)) {
     process.exitCode = 1
   }
 }

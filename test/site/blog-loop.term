@@ -1,25 +1,15 @@
-# the blog API answers /posts and /posts/:id over real HTTP, from Postgres through the trie router and hono
+# the blog API answers /posts and /posts/:id over real HTTP, from Postgres through the trie router
 
-# Ported from test/site/blog-loop.ts by statement (item term-self-host-001-0679),
-# one test per ok in its order.
 # Full-stack loop: compile the blog API (trie router + Postgres repository) with
-# both runtime shims (Postgres + hono),
-# start it on a port, seed two posts into Postgres, then fetch `/posts` and
-# `/posts/:id` over real HTTP and see the JSON
-# come back through hono, the trie router and Postgres. This is the complete backend
-# loop end to end. Without
-# DATABASE_URL every test skips: the database is the one DATABASE_URL names, never a
-# default.
+# both runtime shims (Postgres + HTTP), bind port 0 atomically in the driver and
+# poll readiness without probe-and-release port races or fixed sleeps, verify the
+# disposable database marker + per-run nonce before resetting, seed two posts into
+# Postgres, then fetch `/posts` and `/posts/:id` over real HTTP and verify the JSON.
 #
-# The original bundled the API with esbuild, the drivers left out, imported it,
-# started it on port 38571 and fetched it
-# from the suite. Here a driver program loads the API and runs in a child
-# (run-text), in a folder under this repository
-# so node finds the drivers in its node_modules. It starts the API on a port this
-# suite held a moment ago and let go (no
-# fixed port, T-1595), seeds, fetches both paths itself, writes each answer and ends
-# the process: the server would hold
-# node's loop.
+# Uses ONLY TERM_TEST_BLOG_LOOP_URL (never DATABASE_URL). Without
+# TERM_TEST_BLOG_LOOP_URL the live loop tests skip while the safety guard tests
+# always run and verify refusal on bare DATABASE_URL or unmarked databases.
+
 load ../support/running
   find run-text
   find ran-program
@@ -41,19 +31,13 @@ load @term/base/process/current
 load @term/base/environment
   find variable
 
-load @term/base/network/server
-  find start, name serve-start
-  find stop, name serve-stop
-
-load @term/base/network/server/request
-  find request
-
-load @term/base/network/server/response
-  find response
-  find make-status
+load @term/base/hash
+  find hash
 
 load @term/base/text
   find split, name text-split
+  find contains, name text-contains
+  find index-of
 
 load @term/base/text/hex
   find decode-hex
@@ -70,64 +54,343 @@ load @term/base/pattern
 
 host entry, 'deck/application/test/site/hook/blog.term'
 
-# the driver for the API on `port`: start, reset, seed, then each path's status and
-# body (hex) as `<status>|<body>`, a
-# line each
-task driver
-  take port, like number
+# the driver: verify TERM_TEST_BLOG_LOOP_URL + disposable marker + per-run nonce,
+# bind port 0 atomically through start(url, 0), wait for the listening socket and
+# readiness poll, reset, seed, fetch both paths, write each answer and exit
+host driver
+  role term
+    load @term/application/test/site/hook/blog
+      find start
+      find reset
+      find seed-post
 
-  like text
+    load @term/application/base/postgres
+      find connect
+      find query, name query-sql
+      find run, name run-sql
+      find field, name row-field
 
+    load @term/base/network/http
+      find fetch
+
+    load @term/base/list
+      find list
+      find join
+
+    load @term/base/text/hex
+      find encode-hex
+
+    load @term/base/environment
+      find variable
+
+    load @term/base/clock
+      find now, name clock-now
+      find sleep
+
+    load @term/base/console
+      find write, name write-out
+      find error, name write-error
+
+    load @term/base/process/current
+      find read, name process-now
+      find exit
+
+    host disposable-marker-value, 'term-disposable-test-db'
+
+    # capture the atomic kernel-assigned port when start(url, 0) binds node:http
+    bind arm-ephemeral-port-capture
+      like dynamic
+      case node
+        role typescript
+          (() => \{
+            const httpModule = process.getBuiltinModule('node:http') as typeof import('node:http')
+            const originalListen = httpModule.Server.prototype.listen
+            let resolvePort!: (port: number) => void
+            let rejectPort!: (error: Error) => void
+            const portPromise = new Promise<number>((resolve, reject) => \{
+              resolvePort = resolve
+              rejectPort = reject
+            \})
+            httpModule.Server.prototype.listen = function (this: any, ...listenArguments: any[]) \{
+              httpModule.Server.prototype.listen = originalListen
+              this.once('listening', () => \{
+                const address = this.address()
+                if (address && typeof address === 'object' && typeof address.port === 'number' && address.port > 0) \{
+                  resolvePort(address.port)
+                \} else \{
+                  rejectPort(new Error('server did not report an ephemeral numeric port'))
+                \}
+              \})
+              this.once('error', (error: Error) => \{
+                rejectPort(error)
+              \})
+              return originalListen.apply(this, listenArguments as any)
+            \} as any
+            return portPromise
+          \})()
+
+    bind wait-ephemeral-port
+      mark async
+      take pending-port, like dynamic
+      like number
+      case node
+        role typescript
+          Promise.race([
+            \{pending-port\} as Promise<number>,
+            new Promise<number>((_, reject) =>
+              setTimeout(() => reject(new Error('timed out waiting for ephemeral server listen')), 10000),
+            ),
+          ])
+
+    task verify-disposable-database
+      mark async
+      take database-url, like text
+      like text
+
+      fork test, is-equal(database-url, '')
+        hold
+          back 'refused: TERM_TEST_BLOG_LOOP_URL is empty; bare DATABASE_URL is never used and DELETE FROM post will not run'
+
+      save marker-present, false
+      save nonce-matched, false
+      save refusal-reason, ''
+
+      fork
+        mark unsafe
+        connect(database-url)
+        save marker-rows
+          query-sql
+            'SELECT marker FROM term_test_disposable_marker WHERE marker = $1'
+            make list, disposable-marker-value
+        fork test, is-above(marker-rows.length, 0)
+          hold
+            save marker-present, true
+            save run-nonce, 'blog-loop-\{process-now().id\}-\{clock-now()\}'
+            run-sql
+              'UPDATE term_test_disposable_marker SET run_nonce = $1 WHERE marker = $2'
+              make list, run-nonce, disposable-marker-value
+            save nonce-rows
+              query-sql
+                'SELECT run_nonce FROM term_test_disposable_marker WHERE marker = $1'
+                make list, disposable-marker-value
+            fork test, is-above(nonce-rows.length, 0)
+              hold
+                save read-back, row-field(nonce-rows.get(0), 'run_nonce')
+                fork test, is-equal(read-back, run-nonce)
+                  hold
+                    save nonce-matched, true
+                  miss
+                    save refusal-reason, 'refused: term_test_disposable_marker nonce round-trip mismatch; DELETE FROM post will not run'
+              miss
+                save refusal-reason, 'refused: term_test_disposable_marker nonce row vanished; DELETE FROM post will not run'
+          miss
+            save refusal-reason, 'refused: database is missing term_test_disposable_marker row term-disposable-test-db; DELETE FROM post will not run'
+      halt take
+        take problem
+        save refusal-reason, 'refused: database is not marked disposable via term_test_disposable_marker (\{problem.note\}); DELETE FROM post will not run'
+
+      fork test, and(marker-present, nonce-matched)
+        hold
+          back ''
+      fork test, is-unequal(refusal-reason, '')
+        hold
+          back refusal-reason
+      back 'refused: disposable database verification did not pass; DELETE FROM post will not run'
+
+    task wait-server-ready
+      mark async
+      take bound-port, like number
+      like boolean
+
+      save attempt, 0
+      walk test
+        hook test, is-below(attempt, 50)
+        hook hold
+          save reached, false
+          fork
+            mark unsafe
+            save probe, fetch('http://127.0.0.1:\{bound-port\}/posts')
+            fork test, is-above(probe.status, 0)
+              hold
+                save reached, true
+          halt take
+            take problem
+            read problem
+          fork test, reached
+            hold
+              back true
+          sleep(20)
+          save attempt, add(attempt, 1)
+      back false
+
+    task asked
+      take bound-port, like number
+      take path, like text
+      like text
+      mark async
+      save got, fetch('http://127.0.0.1:\{bound-port\}\{path\}')
+      save parts, make list, '\{got.status\}', encode-hex(got.body)
+      back join(parts, '|')
+
+    task run
+      mark async
+      like text
+      save database-url, variable('TERM_TEST_BLOG_LOOP_URL')
+      save refusal, verify-disposable-database(database-url)
+      fork test, is-unequal(refusal, '')
+        hold
+          write-error(refusal)
+          exit(2)
+          back ''
+      save pending-port, arm-ephemeral-port-capture()
+      start(database-url, 0)
+      save bound-port, wait-ephemeral-port(pending-port)
+      save ready, wait-server-ready(bound-port)
+      fork test, not(ready)
+        hold
+          write-error('blog-loop server did not become ready on ephemeral port')
+          exit(3)
+          back ''
+      reset()
+      seed-post('p1', 'First Post', 'Hello world')
+      seed-post('p2', 'Second Post', 'More text')
+      save listed, asked(bound-port, '/posts')
+      save single, asked(bound-port, '/posts/p2')
+      write-out('\{listed\}\\n\{single\}')
+      exit(0)
+      back ''
+
+# standalone guard driver exercising the identical TERM_TEST_BLOG_LOOP_URL and
+# term_test_disposable_marker refusal path without needing a live HTTP server
+host guard-driver
+  role term
+    load @term/application/base/postgres
+      find connect
+      find query, name query-sql
+      find run, name run-sql
+      find field, name row-field
+
+    load @term/base/list
+      find list
+
+    load @term/base/environment
+      find variable
+
+    load @term/base/clock
+      find now, name clock-now
+
+    load @term/base/console
+      find error, name write-error
+
+    load @term/base/process/current
+      find read, name process-now
+      find exit
+
+    host disposable-marker-value, 'term-disposable-test-db'
+
+    task verify-disposable-database
+      mark async
+      take database-url, like text
+      like text
+
+      fork test, is-equal(database-url, '')
+        hold
+          back 'refused: TERM_TEST_BLOG_LOOP_URL is empty; bare DATABASE_URL is never used and DELETE FROM post will not run'
+
+      save marker-present, false
+      save nonce-matched, false
+      save refusal-reason, ''
+
+      fork
+        mark unsafe
+        connect(database-url)
+        save marker-rows
+          query-sql
+            'SELECT marker FROM term_test_disposable_marker WHERE marker = $1'
+            make list, disposable-marker-value
+        fork test, is-above(marker-rows.length, 0)
+          hold
+            save marker-present, true
+            save run-nonce, 'blog-loop-\{process-now().id\}-\{clock-now()\}'
+            run-sql
+              'UPDATE term_test_disposable_marker SET run_nonce = $1 WHERE marker = $2'
+              make list, run-nonce, disposable-marker-value
+            save nonce-rows
+              query-sql
+                'SELECT run_nonce FROM term_test_disposable_marker WHERE marker = $1'
+                make list, disposable-marker-value
+            fork test, is-above(nonce-rows.length, 0)
+              hold
+                save read-back, row-field(nonce-rows.get(0), 'run_nonce')
+                fork test, is-equal(read-back, run-nonce)
+                  hold
+                    save nonce-matched, true
+                  miss
+                    save refusal-reason, 'refused: term_test_disposable_marker nonce round-trip mismatch; DELETE FROM post will not run'
+              miss
+                save refusal-reason, 'refused: term_test_disposable_marker nonce row vanished; DELETE FROM post will not run'
+          miss
+            save refusal-reason, 'refused: database is missing term_test_disposable_marker row term-disposable-test-db; DELETE FROM post will not run'
+      halt take
+        take problem
+        save refusal-reason, 'refused: database is not marked disposable via term_test_disposable_marker (\{problem.note\}); DELETE FROM post will not run'
+
+      fork test, and(marker-present, nonce-matched)
+        hold
+          back ''
+      fork test, is-unequal(refusal-reason, '')
+        hold
+          back refusal-reason
+      back 'refused: disposable database verification did not pass; DELETE FROM post will not run'
+
+    task run
+      mark async
+      like text
+      save database-url, variable('TERM_TEST_BLOG_LOOP_URL')
+      save refusal, verify-disposable-database(database-url)
+      fork test, is-unequal(refusal, '')
+        hold
+          write-error(refusal)
+          exit(2)
+          back ''
+      exit(0)
+      back ''
+
+# pure guard evaluation for unit-level negative testing
+form guard-verdict
+  link delete-allowed, like boolean
+  link reason, like text
+
+task evaluate-disposable-guard
+  take dedicated-url, like text
+  take marker-present, like boolean
+  take expected-nonce, like text
+  take observed-nonce, like text
+
+  like guard-verdict
+
+  fork test, is-equal(dedicated-url, '')
+    hold
+      back
+        make guard-verdict
+          bind delete-allowed, false
+          bind reason, 'TERM_TEST_BLOG_LOOP_URL is empty'
+  fork test, not(marker-present)
+    hold
+      back
+        make guard-verdict
+          bind delete-allowed, false
+          bind reason, 'term_test_disposable_marker row absent'
+  fork test, or(is-equal(expected-nonce, ''), is-unequal(expected-nonce, observed-nonce))
+    hold
+      back
+        make guard-verdict
+          bind delete-allowed, false
+          bind reason, 'term_test_disposable_marker nonce mismatch'
   back
-    role term
-      load @term/application/test/site/hook/blog
-        find start
-        find reset
-        find seed-post
-
-      load @term/base/network/http
-        find fetch
-
-      load @term/base/list
-        find list
-        find join
-
-      load @term/base/text/hex
-        find encode-hex
-
-      load @term/base/environment
-        find variable
-
-      load @term/base/clock
-        find sleep
-
-      load @term/base/console
-        find write, name write-out
-
-      load @term/base/process/current
-        find exit
-
-      task asked
-        take path, like text
-        like text
-        mark async
-        save got, fetch(<http://localhost:{port}\{path\}>)
-        save parts, make list(<\{got.status\}>, encode-hex(got.body))
-        back join(parts, <|>)
-
-      task run
-        mark async
-        like text
-        start(variable(<DATABASE_URL>), {port})
-        sleep(250)
-        reset()
-        seed-post(<p1>, <First Post>, <Hello world>)
-        seed-post(<p2>, <Second Post>, <More text>)
-        save listed, asked(</posts>)
-        save single, asked(</posts/p2>)
-        write-out(<\{listed\}\\n\{single\}>)
-        exit(0)
-        back <>
+    make guard-verdict
+      bind delete-allowed, true
+      bind reason, ''
 
 # one fetched answer as the driver wrote it
 form fetched
@@ -172,23 +435,6 @@ task fetched-of
       bind status, fields.get(0)
       bind body, decode-hex(fields.get(1))
 
-task no-route
-  take asked, like request
-
-  like response
-
-  back make-status(404)
-
-# a port nothing listens on now: one this suite held a moment ago and let go
-task free-port
-  mark async
-  like number
-
-  save probe, serve-start(0, '127.0.0.1', no-route)
-  save port, probe.port
-  serve-stop(probe)
-  back port
-
 # the API compiled, then the driver run once, its answers read back
 task prepare
   mark async
@@ -211,7 +457,7 @@ task prepare
   save folder, 'test/tmp/term-blogloop-{process-now().id}'
   make-folder(folder)
   remove-at-exit(folder)
-  save state.ran, run-text(driver(free-port()), 'typescript', folder, 'blogloop')
+  save state.ran, run-text(driver, 'typescript', folder, 'blogloop')
 
   fork test, is-equal(state.ran.state, 'ran')
     hold
@@ -222,7 +468,7 @@ task prepare
           save state.one, fetched-of(lines.get(1))
   back state
 
-# the field `name` of the post at `n` of the list's JSON, <> when there is none
+# the field `name` of the post at `n` of the list's JSON, '' when there is none
 task listed-field
   mark async
   take n, like number
@@ -253,7 +499,7 @@ task listed-count
     take cause
     back subtract(0, 1)
 
-# the field `name` of the one post's JSON, <> when there is none
+# the field `name` of the one post's JSON, '' when there is none
 task one-field
   mark async
   take name, like text
@@ -270,10 +516,46 @@ task one-field
 task skip-reason
   like text
 
-  fork test, is-equal(variable('DATABASE_URL'), '')
+  fork test, is-equal(variable('TERM_TEST_BLOG_LOOP_URL'), '')
     hold
-      back 'blog-loop: set DATABASE_URL to a Postgres the suite may write'
+      back 'blog-loop: set TERM_TEST_BLOG_LOOP_URL to a disposable test database'
   back ''
+
+test 'driver isolates TERM_TEST_BLOG_LOOP_URL, binds port 0, polls readiness, and guards reset'
+  want hold, text-contains(driver, 'TERM_TEST_BLOG_LOOP_URL')
+  want hold, text-contains(driver, 'term_test_disposable_marker')
+  want hold, text-contains(driver, 'start(database-url, 0)')
+  want hold, text-contains(driver, 'wait-server-ready')
+  want hold, not(text-contains(driver, 'variable(\'DATABASE_URL\')'))
+  want hold, not(text-contains(driver, 'sleep(250)'))
+  want hold, is-below(index-of(driver, 'term_test_disposable_marker'), index-of(driver, 'reset()'))
+
+test 'disposable guard refuses bare DATABASE_URL or unmarked database without running reset'
+  host bare-only, evaluate-disposable-guard('', true, 'nonce-1', 'nonce-1')
+  want hold, not(bare-only.delete-allowed)
+  host unmarked, evaluate-disposable-guard('postgres://127.0.0.1:5432/prod', false, 'nonce-1', 'nonce-1')
+  want hold, not(unmarked.delete-allowed)
+  host bad-nonce, evaluate-disposable-guard('postgres://127.0.0.1:5432/test', true, 'nonce-1', 'nonce-2')
+  want hold, not(bad-nonce.delete-allowed)
+  host verified, evaluate-disposable-guard('postgres://127.0.0.1:5432/test', true, 'nonce-1', 'nonce-1')
+  want hold, verified.delete-allowed
+
+  save folder, 'test/tmp/term-blogloop-guard-{process-now().id}'
+  make-folder(folder)
+  remove-at-exit(folder)
+  save isolated-environment, make hash
+  isolated-environment.set('DATABASE_URL', 'postgres://production.example/live')
+  isolated-environment.set('TERM_TEST_BLOG_LOOP_URL', '')
+  save refused-run
+    run-text
+      bind program, guard-driver
+      bind backend, 'typescript'
+      bind folder, folder
+      bind name, 'blogloop-guard'
+      bind environment, isolated-environment
+  want hold, is-equal(refused-run.state, 'failed')
+  want hold, is-equal(refused-run.stage, 'run')
+  want hold, text-contains(refused-run.reason, 'TERM_TEST_BLOG_LOOP_URL is empty')
 
 test 'blog API compiles against the abstract db + http'
   fork test, is-unequal(skip-reason(), '')
@@ -298,7 +580,7 @@ test 'userland has no driver imports'
           make pattern, 'from [\'"]hono[\'"]'
           emitted
 
-test 'connects to Postgres + starts hono'
+test 'connects to Postgres + starts server on ephemeral port'
   fork test, is-unequal(skip-reason(), '')
     hold
       skip skip-reason()
@@ -313,7 +595,7 @@ test 'GET /posts returns the two posts as JSON'
   want hold
     and(is-equal(prepare().list.status, '200'), is-equal(listed-count(), 2))
 
-test 'first post came through the loop (Postgres -> trie -> hono -> fetch)'
+test 'first post came through the loop (Postgres -> trie -> http -> fetch)'
   fork test, is-unequal(skip-reason(), '')
     hold
       skip skip-reason()
