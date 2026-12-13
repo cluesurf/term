@@ -17,6 +17,9 @@ dock load
 load @term/base/maybe
   find maybe
 
+load @term/base/result
+  find result
+
 load ../postgres
   find row
 
@@ -149,19 +152,66 @@ bind pool-with-transaction, mark async
               const out = await work();
               await client.query('COMMIT');
               return out
-            } catch (err) { try { await client.query('ROLLBACK') } catch {} throw err }
+            } catch (err) {
+              try {
+                await client.query('ROLLBACK')
+              } catch (rollbackError) {
+                const primary = err instanceof Error ? err.message : String(err);
+                const secondary = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+                throw new Error(`${primary} (rollback failed: ${secondary})`)
+              }
+              throw err
+            }
           })
         } finally { client.release() }
       })({cell}, {work})
 
-host connection, make-cell()
+bind pool-with-transaction-decision, mark async
+  take cell, like dynamic
+  take work, like dynamic
+  take should-commit, like dynamic
+  like dynamic
+  case node
+    role typescript
+      (async (cell: {
+        pool: any;
+        tx: any
+      }, work: () => Promise<any>, shouldCommit: (outcome: any) => boolean): Promise<any> => {
+        const client = await cell.pool.connect();
+        try {
+          return await cell.tx.run(client, async () => {
+            await client.query('BEGIN');
+            let outcome: any;
+            try {
+              outcome = await work();
+            } catch (err) {
+              try {
+                await client.query('ROLLBACK')
+              } catch (rollbackError) {
+                const primary = err instanceof Error ? err.message : String(err);
+                const secondary = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+                throw new Error(`${primary} (rollback failed: ${secondary})`)
+              }
+              throw err
+            }
+            if (shouldCommit(outcome)) {
+              await client.query('COMMIT')
+            } else {
+              await client.query('ROLLBACK')
+            }
+            return outcome
+          })
+        } finally { client.release() }
+      })({cell}, {work}, {should-commit})
+
+firm connection, make-cell()
 
 task connect
   take url, like text
   mark async
 
-  save driver, require-driver(node-module.create-require(module-address()))
-  save config, empty-config()
+  flex driver, require-driver(node-module.create-require(module-address()))
+  flex config, empty-config()
 
   fork test
     hook test, is-unequal(url, '')
@@ -176,7 +226,7 @@ task query
   like list
   mark async
 
-  save result
+  flex result
     pool-query(cell-runner(connection), sql, params, wait true)
 
   back result-rows(result)
@@ -195,7 +245,7 @@ task field
   like text
   mark async
 
-  save value, host-field(row, read name)
+  flex value, host-field(row, read name)
 
   fork test
     hook test, is-host-null(value)
@@ -212,14 +262,14 @@ task field-maybe
   like maybe, like text
   mark async
 
-  save value, host-field(row, read name)
+  flex value, host-field(row, read name)
 
   fork test
     hook test, is-host-null(value)
     hold
       back make none
 
-  save decoded, host-text(value)
+  flex decoded, host-text(value)
   back make some, bind value, decoded
 
 # NULL-safe numeric decoder: returns `some(number)` for finite numbers/numeric
@@ -230,14 +280,14 @@ task field-number
   like maybe, like number
   mark async
 
-  save value, host-field(row, read name)
+  flex value, host-field(row, read name)
 
   fork test
     hook test, or(is-host-null(value), not(host-is-number(value)))
     hold
       back make none
 
-  save decoded, host-number(value)
+  flex decoded, host-number(value)
   back make some, bind value, decoded
 
 # NULL-safe boolean decoder: returns `some(boolean)` for Postgres booleans
@@ -248,23 +298,25 @@ task field-boolean
   like maybe, like boolean
   mark async
 
-  save value, host-field(row, read name)
+  flex value, host-field(row, read name)
 
   fork test
     hook test, or(is-host-null(value), not(host-is-boolean(value)))
     hold
       back make none
 
-  save decoded, host-boolean(value)
+  flex decoded, host-boolean(value)
   back make some, bind value, decoded
 
 # Run `work` inside a dedicated `pool.connect()` client transaction (`BEGIN` /
-# `COMMIT` / `ROLLBACK`), always releasing
-# the client in `finally`. Every `query` and `run` inside `work` automatically
-# routes through the checked-out client.
+# `COMMIT` / `ROLLBACK`), always releasing the client in `finally`. Every
+# `query` and `run` inside `work` automatically routes through the checked-out
+# client. Prefer `with-transaction-decision` whenever `work` can reject via a
+# returned `result` without throwing, or `@term/base/database/postgres` for
+# explicit non-global connection pools.
 task with-transaction
   mark async
-  head t
+  suit t
   take work
     like task
       mark async
@@ -273,10 +325,43 @@ task with-transaction
 
   back pool-with-transaction(connection, work, wait true)
 
+# Run `work` inside a dedicated PostgreSQL client transaction that commits ONLY
+# when `work` returns `okay` and rolls back on both returned `error` and thrown
+# exceptions, preventing silent commit-on-error.
+task with-transaction-decision
+  mark async
+  suit t
+  suit e
+  take work
+    like task
+      mark async
+      like result t e
+  like result t e
+
+  back
+    call pool-with-transaction-decision
+      bind cell, connection
+      bind work, work
+      bind should-commit
+        task is-okay-decision
+          take outcome, like result t e
+          like boolean
+
+          sift outcome
+            case okay
+              link value
+              read value
+              back true
+            case error
+              link reason
+              read reason
+              back false
+      wait true
+
 # a row here is a plain value, so there is nothing to let go (native-dom-0029:
 # `release` frees a row in a cask's page)
 task release
   take row, like row
   mark async
 
-  save skip, 0
+  flex skip, 0

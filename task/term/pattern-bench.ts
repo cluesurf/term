@@ -103,7 +103,7 @@ load @term/base/pattern/analyze
   find tier-backtrack
 
 load @term/base/clock
-  find now
+  find now-monotonic
 
 load @term/base/text/unicode
   find to-runes
@@ -190,8 +190,10 @@ task time-on
       call is-below(read(trial), code(5))
     hook step
       save turns, code 0
+      save start-clock
+        call now-monotonic
       save start
-        call now
+        call start-clock.to-milliseconds
       save elapsed, code 0
       walk test
         hook test
@@ -204,8 +206,10 @@ task time-on
           save count, read found/length
           save turns
             call add(read(turns), code(1))
+          save current-clock
+            call now-monotonic
           save elapsed
-            call subtract(call(now), read(start))
+            call subtract(call(current-clock.to-milliseconds), read(start))
       save micros
         call divide(call(multiply, read(elapsed), code(1000)), read(turns))
       fork test

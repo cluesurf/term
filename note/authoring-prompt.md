@@ -1,12 +1,12 @@
 # Term Authoring Specification
 
-Single-file reference for Term 3.5.0+. One `.term` source compiles to TypeScript (`node`), Rust (`rust`), Swift (`swift`), and Kotlin (`kotlin`) with build-time proofs and optional Lean 4 checking. Concise syntax is the default everywhere. Add `mark base` inside `role code` only for explicit verbose base spelling (`read`, `call`, `code`, `text`, `send back`).
+Single-file reference for Term. One `.term` source compiles to TypeScript (`node`), Rust (`rust`), Swift (`swift`), and Kotlin (`kotlin`) with build-time proofs and optional Lean 4 checking. Concise syntax is the default everywhere. Add `mark base` inside `role code` only for explicit verbose base spelling (`read`, `call`, `code`, `text`, `send back`).
 
 ## Project layout
 
 - Place only `deck.term` at a project root. Put source modules under `code/` and tests under `test/`.
 - Use `kebab-case` for paths and identifiers. Never abbreviate names (`argument`, `configuration`, `directory`, `environment`, `maximum`, `minimum`, `notice`, `position`, `sequence`).
-- Use `rune` instead of `char` for Unicode code-point APIs (`rune-count`, `rune-at`, `rune-code-at`).
+- Use `rune` instead of `char` (`rune-count`, `rune-at`, `rune-code-at`), `get-or`, `json.format`, `now-instant`, `now-monotonic`, and receiver methods (`xs.contains(v)`).
 
 ## Three-rule indentation tree
 
@@ -22,19 +22,19 @@ Literals (`'...'`, `42`) and closed calls `f(a, b)` open no depth level. Always 
 
 - Strings use single quotes with `{expr}` interpolation (`'hello {name}'`). Concatenate text with interpolation, never `add`.
 - Multi-line text uses an indented `text` block, never `\n`-escaped strings. Verbatim host code uses indented `role <language>` (`typescript`, `rust`, `swift`, `kotlin`, `code`) with zero escaping and zero interpolation.
-- `host <name>, <value>` declares a constant. `save <name>, <value>` creates a mutable binding on first write and updates that outer binding on later writes (`save` never shadows inside inner blocks).
+- `firm <name>, <value>` declares an immutable binding (module or local). `flex <name>, <value>` declares a mutable local, and `save <name>, <value>` reassigns an existing `flex` binding (`save` never shadows inside inner blocks).
 - Dot reads fields and dynamic indices (`user.name`, `items.{index}`). Slash `/` stays for imports, file paths, globs, URL routes, and math division (never `user/name`).
 - Scalars: `text`, `number` (checked integer), `float` (IEEE-754 f64), `boolean`, `void`, `bytes`, `natural-number`.
-- Generics: single-arg inline (`like list, like text` or `like list text`). Multi-arg indented siblings (`like hash` with indented `like text` and `like number`) or bare args (`like hash text number`).
+- Generics: single-arg inline (`like list, like text` or `like list text`). Multi-arg uses comma siblings (`like hash text, number`) or indented sibling `like` lines.
 - Hash literals use `make hash` with indented `save <key>, <value>` entries, never `bind`.
 
 ## Forms, tasks, masks, and control flow
 
-- `form <name>` defines a record (`link` fields, `slot` positional fields) or tagged union (`case <variant>` arms). Construct records with `make <form>` + `bind <field>, <value>`, and variants by `case` name (`make ok, bind value, 42` or `make ok(42)`).
-- `task <name>` takes `take` parameters, bare `like <type>` return type, and returns with `back <value>`.
+- `form <name>` defines a record (`link` fields, `slot` positional fields) or tagged union (`case <variant>` arms), with optional `suit <param>` generics. Construct records with `make <form>` + `bind <field>, <value>`, and variants by `case` name (`make ok, bind value, 42` or `make ok(42)`).
+- `task <name>` takes optional `suit <param>` generics, `take` parameters, bare `like <type>` return type, and returns with `back <value>`.
 - Use positional calls `foo(a, b)` for 1 or 2 clear arguments and named `bind` for 3+ arguments or flags. A bare task name `foo` is the function value, while `foo()` calls it.
 - Async: mark async tasks `mark async`. Calling a `mark async` Term task awaits automatically (never add redundant `wait`). A higher-order parameter accepting an async callback must put `mark async` inside its `like task` type. Only unmarked host promises (`dock load`) need `wait <call>`. Spawn without waiting via `tick f(x)`.
-- `mask <name>` defines a nominal trait and `suit <form>, wear <mask>` implements it.
+- `mask <name>` defines a nominal trait and inline `wear <mask>` inside `form <name>` implements it.
 - `fork test, <bool>` branches with `hold`, optional `hook test, <bool>`, and `miss`.
 - `sift <value>` matches every `case` exhaustively (or finishes with `miss`). Unpack fields with exact names (`link value`, or `link <field>, name <local>`).
 - Loops: `walk <list>` (`take item`, optional `take index`), `walk size` (`take index`, `bind base, 0`, `bind head, count`, `hook next`), or `walk test` (`hook test, <cond>`, `hook hold`). Use `turn next` to continue and `halt` to break.
@@ -96,14 +96,9 @@ back add('hello ', name)
 
 ```term correct
 task defaults
-  take headers
-    like hash
-      like text
-      like number
-  like hash
-    like text
-    like number
-  save table
+  take headers, like hash text, number
+  like hash text, number
+  firm table
     make hash
       save 'limit', 10
   back table
@@ -114,31 +109,52 @@ take headers, like hash, like text, like number
 # and inside make hash: bind limit, 10
 ```
 
-### 4. Dot for fields/indices vs slash for imports
+### 4. Dot for fields and dynamic indices
 
 ```term correct
-load ./user, find account-label
-save summary, '{account.name}: {labels.{index}}'
+form user
+  link name, like text
+task pick-label
+  take account, like user
+  take labels, like list text
+  take index, like number
+  like text
+  back '{account.name}: {labels.{index}}'
 ```
 
 ```term wrong
-save summary, account/name
+form user
+  link name, like text
+task pick-label
+  take account, like user
+  like text
+  back account/name
 ```
 
 ### 5. Task values vs calls, and condition call parentheses
 
 ```term correct
-save fn-value, double-value
-save doubled, double-value(n)
-fork test, is-above(doubled, 0)
-  hold back true
-  miss back false
+task double-value
+  take n, like number
+  like number
+  back multiply(n, 2)
+task is-positive
+  take n, like number
+  like boolean
+  firm fn-value, double-value
+  firm doubled, fn-value(n)
+  fork test, is-above(doubled, 0)
+    hold back true
+    miss back false
 ```
 
 ```term wrong
-fork test, is-above doubled 0
-  hold back true
-  miss back false
+task is-positive
+  take n, like number
+  like boolean
+  fork test, is-above n 0
+    hold back true
+    miss back false
 ```
 
 ### 6. Exact `sift` field names and exhaustive cases
@@ -148,7 +164,6 @@ form box
   case full
     link value, like number
   case empty
-
 task unwrap-box
   take item, like box
   like number
@@ -170,7 +185,6 @@ sift item
 ### 7. Higher-order `mark async` callbacks vs host `wait`
 
 ```term correct
-# Async Term callback: put `mark async` in `like task` (auto-awaited, no `wait`)
 task apply-async
   take transform
     like task
@@ -182,45 +196,79 @@ task apply-async
   mark async
   back transform(value)
 
-# Unmarked host promise (`dock load`): use `wait`
 dock load
   load 'node:fs/promises', name fs
 task read-note
   mark async
   take target, like text
   like text
-  back wait fs.read-file(target, 'utf8')
+  firm content, wait fs.read-file(target, 'utf8')
+  back content
 ```
 
 ```term wrong
-# Missing `mark async` in `like task` (adding `wait` does not fix the type)
-task apply-async
-  take transform
-    like task
-      take input, like number
-      like number
-  take value, like number
-  like number
+dock load
+  load 'node:fs/promises', name fs
+task read-note
   mark async
-  back transform(value)
+  take target, like text
+  like text
+  firm content, fs.read-file(target, 'utf8')
+  back content
 ```
 
-### 8. Value heads outrank locals, `save` updates outer bindings, and explicit `back`
+### 8. Value heads outrank locals, `save` updates `flex`, and explicit `back`
 
 ```term correct
 task bump-code
   take code, like number
   like number
-  save total, read code
+  flex total, read code
   fork test, is-above(total, 0)
     hold save total, add(total, 1)
   back total
 ```
 
 ```term wrong
-# Bare `code` hits the built-in head, and omitting `back` fails missing-back
 task bump-code
   take code, like number
   like number
-  save total, code
+  flex total, code
+```
+
+### 9. Immutable `firm` vs mutable `flex` and `save`
+
+```term correct
+task increment
+  like number
+  firm step, 1
+  flex count, 0
+  save count, add(count, step)
+  back count
+```
+
+```term wrong
+task increment
+  like number
+  firm count, 0
+  save count, 1
+  back count
+```
+
+### 10. Generic type parameters with `suit`
+
+```term correct
+form holder
+  suit item
+  link value, like item
+task unwrap
+  suit item
+  take wrapped, like holder, like item
+  like item
+  back wrapped.value
+```
+
+```term wrong
+form holder
+  link value, like missing-type
 ```
