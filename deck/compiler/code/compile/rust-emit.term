@@ -784,6 +784,8 @@ form rust-state
   link loop-count, like number
   link active-loops, like list, like text
   link let-closure, like boolean
+  # whether the most recent `emit-expr` result is already an owned/cloned Rust value
+  link last-expression-owned, like boolean
 
 # a shallow copy of an expression, at the same place: the raising instance's call
 bind rust-emit-copy-expression, take value, like expression
@@ -882,6 +884,7 @@ task new-rust-state
       bind loop-count, 0
       bind active-loops, make list
       bind let-closure, false
+      bind last-expression-owned, false
 
 # ---- hardware floating-point state isolation for native `dock` FFI ----
 
@@ -2412,6 +2415,7 @@ task owned
 
   save last-of-many, last-of-many-move(value, st, facts)
   save rendered, emit-expr(value, st, facts)
+  save already-owned, st.last-expression-owned
   save given, expression-type(value)
   save form, form-of(value)
   save name, variable-name-of(value)
@@ -2426,7 +2430,7 @@ task owned
           not(copy-type(given))
   fork test, clones
     hold
-      save clones, not(ends-with(rendered, '.clone()'))
+      save clones, not(already-owned)
   fork test, and(clones, is-equal(form, 'variable'))
     hold
       fork test, st.cell-vars.has(name)
@@ -2450,7 +2454,7 @@ task owned
     and and(is-equal(form, 'variable'), st.borrowed-names.has(name))
       and(not(copy-type(given)), not(st.cell-vars.has(name)))
     hold
-      save clones, not(ends-with(rendered, '.clone()'))
+      save clones, not(already-owned)
   fork test, clones
     hold
       note-clone(given, st, facts)
@@ -5190,6 +5194,28 @@ task slot-adapter
     case none
       back rendered
 
+task finish-owned-expression
+  take rendered, like text
+  take st, like rust-state
+
+  like text
+
+  mark private
+
+  save st.last-expression-owned, true
+  back rendered
+
+task finish-place-expression
+  take rendered, like text
+  take st, like rust-state
+
+  like text
+
+  mark private
+
+  save st.last-expression-owned, false
+  back rendered
+
 task emit-name
   take node, like expression
   take name, like text
@@ -5218,7 +5244,10 @@ task emit-name
   sift facts.slot-read-of(node)
     case some
       link taken
-      back 'std::mem::replace(&mut {vname(taken.list)}[{as-usize(emit-expr(taken.index, st, facts))}], {pascal(taken.form)}::{pascal(taken.empty)})'
+      back
+        finish-owned-expression
+          'std::mem::replace(&mut {vname(taken.list)}[{as-usize(emit-expr(taken.index, st, facts))}], {pascal(taken.form)}::{pascal(taken.empty)})'
+          st
     case none
       save nothing, 0
   save given, expression-type(node)
@@ -5227,18 +5256,18 @@ task emit-name
     and and(facts.function-params.has(name), not(st.local-names.has(name)))
       or(is-equal(kind-of(given), 'function'), type-raises(st.value-slot))
     hold
-      back task-value(name, given, st, facts)
+      back finish-owned-expression(task-value(name, given, st, facts), st)
   # a module-level constant lives in a thread_local, cloned out on a read
   fork test, and(facts.module-consts.has(name), not(st.local-names.has(name)))
     hold
-      back module-read-typed(name, given, st, facts)
+      back finish-owned-expression(module-read-typed(name, given, st, facts), st)
   # a mutated capture lives in an Rc<RefCell> handle: a read borrows and clones the
   # value out
   fork test, st.cell-vars.has(name)
     hold
       note-clone(given, st, facts)
-      back '{vname(name)}.borrow().clone()'
-  back vname(name)
+      back finish-owned-expression('{vname(name)}.borrow().clone()', st)
+  back finish-place-expression(vname(name), st)
 
 # whether an expression is a concrete caught-exception prop read
 # (`problem/link/reason`), which `caught-prop` renders
@@ -6091,7 +6120,7 @@ task emit-member
       # given
       fork test, is-unequal(member-tag, '')
         hold
-          back '{emit-expr(member-target, st, facts)}.term_tag()'
+          back finish-owned-expression('{emit-expr(member-target, st, facts)}.term_tag()', st)
       # A PROP READ OFF A CAUGHT VALUE (`problem/link/actual`): the carrier's `link`
       # is the boxed record of whichever
       # exception was raised, so the prop is read out of each exception form whose
@@ -6103,12 +6132,14 @@ task emit-member
             case some
               link key
               back
-                caught-prop-by-key emit-expr(carrier, st, facts)
-                  emit-expr(key, st, facts)
-                  facts
+                finish-owned-expression
+                  caught-prop-by-key emit-expr(carrier, st, facts)
+                    emit-expr(key, st, facts)
+                    facts
+                  st
             case none
               save nothing, 0
-          back caught-prop(emit-expr(carrier, st, facts), member-name, facts)
+          back finish-owned-expression(caught-prop(emit-expr(carrier, st, facts), member-name, facts), st)
         case none
           save nothing, 0
       # a read of a dynamic value by a key is a JSON read: by a text key the field
@@ -6128,23 +6159,23 @@ task emit-member
                 or or(is-equal(key-kind, 'number'), is-equal(key-kind, 'float'))
                   is-form(key, 'integer')
                 hold
-                  back 'json::get_item({owned(member-target, st, facts)}, ({emit-expr(key, st, facts)}) as i64)'
+                  back finish-owned-expression('json::get_item({owned(member-target, st, facts)}, ({emit-expr(key, st, facts)}) as i64)', st)
               fork test, or(is-form(key, 'string'), is-equal(key-kind, 'string'))
                 hold
-                  back 'json::get_field({owned(member-target, st, facts)}, ({emit-expr(key, st, facts)}).to_string())'
+                  back finish-owned-expression('json::get_field({owned(member-target, st, facts)}, ({emit-expr(key, st, facts)}).to_string())', st)
               # a key inside `{..}` can carry no type of its own (a parameter,
               # `lists/{access}`), so rustc's own type
               # of it says which read: a text the field, a number the item
               save key-text, emit-expr(key, st, facts)
               save read-target, owned(member-target, st, facts)
-              back '(\{ let __key_value = ({key-text}).clone(); let __key: &dyn std::any::Any = &__key_value; match __key.downcast_ref::<String>() \{ Some(__text) => json::get_field({read-target}, __text.clone()), None => json::get_item({read-target}, __key.downcast_ref::<i64>().copied().unwrap_or(0)) \} \})'
+              back finish-owned-expression('(\{ let __key_value = ({key-text}).clone(); let __key: &dyn std::any::Any = &__key_value; match __key.downcast_ref::<String>() \{ Some(__text) => json::get_field({read-target}, __text.clone()), None => json::get_item({read-target}, __key.downcast_ref::<i64>().copied().unwrap_or(0)) \} \})', st)
             case none
               fork test, keyed-dynamic(member-target)
                 hold
                   fork test, is-digit-text(member-name)
                     hold
-                      back 'json::get_item({owned(member-target, st, facts)}, {member-name})'
-                  back 'json::get_field({owned(member-target, st, facts)}, "{member-name}".to_string())'
+                      back finish-owned-expression('json::get_item({owned(member-target, st, facts)}, {member-name})', st)
+                  back finish-owned-expression('json::get_field({owned(member-target, st, facts)}, "{member-name}".to_string())', st)
                 miss
                   save alias-root, variable-name-of(member-target)
                   fork test
@@ -6154,8 +6185,8 @@ task emit-member
                       fork test, is-equal(member-name, 'message')
                         hold
                           save st.carries, true
-                          back '(\{ let __dyn = {owned(member-target, st, facts)}; if let Some(__e) = __dyn.downcast_ref::<TermException>() \{ std::rc::Rc::new(__e.note.clone()) as std::rc::Rc<dyn std::any::Any> \} else \{ std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any> \} \})'
-                      back '(std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>)'
+                          back finish-owned-expression('(\{ let __dyn = {owned(member-target, st, facts)}; if let Some(__e) = __dyn.downcast_ref::<TermException>() \{ std::rc::Rc::new(__e.note.clone()) as std::rc::Rc<dyn std::any::Any> \} else \{ std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any> \} \})', st)
+                      back finish-owned-expression('(std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>)', st)
       sift member-index
         case some
           link index
@@ -6174,20 +6205,20 @@ task emit-member
           save idx-expr, emit-expr(index, st, facts)
           fork test, or(st.unchecked-ints, is-index-elided(st.elision, expression-span(node)))
             hold
-              back '{seen}[{as-usize(idx-expr)}]{suffix}'
-          back guarded-list-read(seen, idx-expr, suffix, st)
+              back finish-owned-expression('{seen}[{as-usize(idx-expr)}]{suffix}', st)
+          back finish-owned-expression(guarded-list-read(seen, idx-expr, suffix, st), st)
         case none
           save nothing, 0
       sift collection-read(node)
         case some
           link read
-          back '({view read.target, false, st, facts}.len() as i64)'
+          back finish-owned-expression('({view read.target, false, st, facts}.len() as i64)', st)
         case none
           save nothing, 0
       sift string-read(node)
         case some
           link text-length
-          back '({emit-expr(text-length.target, st, facts)}.chars().count() as i64)'
+          back finish-owned-expression('({emit-expr(text-length.target, st, facts)}.chars().count() as i64)', st)
         case none
           save nothing, 0
       # a literal slot, `one-unit/0`, is the list's item wherever its target is no
@@ -6206,13 +6237,13 @@ task emit-member
           fork test, copy-type(given)
             hold
               save suffix, ''
-          back '{view member-target, false, st, facts}[{member-name}]{suffix}'
+          back finish-owned-expression('{view member-target, false, st, facts}[{member-name}]{suffix}', st)
       # a field of a `mark shared` value, read: cloned out of a borrow that ends
       # with the block
       fork test, is-shared(target-type, facts)
         hold
           note-clone(given, st, facts)
-          back '(\{ let __shared_read = {member-path(node, st, facts)}.clone(); __shared_read \})'
+          back finish-owned-expression('(\{ let __shared_read = {member-path(node, st, facts)}.clone(); __shared_read \})', st)
       # a field read off a subscript, a shared ancestor, or a
       # borrowed/slice/lent/caught carrier: cloned rather than moved out
       fork test, and(is-unequal(kind-of(given), ''), not(copy-type(given)))
@@ -6224,8 +6255,21 @@ task emit-member
               member-needs-clone(member-target, st, facts)
             hold
               note-clone(given, st, facts)
-              back '{member-path(node, st, facts)}.clone()'
-      back member-path(node, st, facts)
+              back finish-owned-expression('{member-path(node, st, facts)}.clone()', st)
+      save live-arm-field, false
+      sift member-target
+        case variable
+          link name, name direct-target
+          fork test
+            and(st.narrowing.has(direct-target), st.written-arm-fields.has('{direct-target}/{member-name}'))
+            hold
+              save live-arm-field, true
+        miss save nothing, 0
+      save rendered-path, member-path(node, st, facts)
+      fork test, live-arm-field
+        hold
+          back finish-owned-expression(rendered-path, st)
+      back finish-place-expression(rendered-path, st)
     miss back ''
 
 # whether a member's target holds a borrow/subscript/shared ancestor so reading a
@@ -7100,37 +7144,37 @@ task emit-expr
       sift node
         case variable
           link name, name variable-name
-          back vname(variable-name)
+          back finish-owned-expression(vname(variable-name), st)
         case call
           push(st.inner-rendering, node)
           save st.raw-fresh, true
           save made, emit-expr(node, st, facts)
           save st.raw-fresh, false
           remove-last-node(st.inner-rendering)
-          back made
-        miss back 'Vec::new()'
+          back finish-owned-expression(made, st)
+        miss back finish-owned-expression('Vec::new()', st)
   sift node
     case integer
-      back integer-text(node)
+      back finish-owned-expression(integer-text(node), st)
     case float
       link value, name float-value
-      back float-literal(float-value)
+      back finish-owned-expression(float-literal(float-value), st)
     case boolean
       link value, name boolean-value
       fork test, boolean-value
         hold
-          back 'true'
-      back 'false'
+          back finish-owned-expression('true', st)
+      back finish-owned-expression('false', st)
     case string
       link value, name string-value
-      back '{json-text(string-value)}.to_string()'
+      back finish-owned-expression('{json-text(string-value)}.to_string()', st)
     case template
       link parts, name template-parts
-      back emit-template(template-parts, st, facts)
+      back finish-owned-expression(emit-template(template-parts, st, facts), st)
     case unit
-      back '()'
+      back finish-owned-expression('()', st)
     case null
-      back '(std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>)'
+      back finish-owned-expression('(std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>)', st)
     case variable
       link name, name variable-name
       back emit-name(node, variable-name, st, facts)
@@ -7138,25 +7182,25 @@ task emit-expr
       link name, name hole-name
       back emit-name(node, hole-name, st, facts)
     case unary
-      back emit-unary(node, st, facts)
+      back finish-owned-expression(emit-unary(node, st, facts), st)
     case binary
-      back emit-binary(node, st, facts)
+      back finish-owned-expression(emit-binary(node, st, facts), st)
     case call
-      back emit-call(node, false, st, facts)
+      back finish-owned-expression(emit-call(node, false, st, facts), st)
     case array
-      back emit-array(node, st, facts)
+      back finish-owned-expression(emit-array(node, st, facts), st)
     case record
-      back emit-record(node, st, facts)
+      back finish-owned-expression(emit-record(node, st, facts), st)
     case member
       back emit-member(node, st, facts)
     case await
-      back emit-await(node, st, facts)
+      back finish-owned-expression(emit-await(node, st, facts), st)
     case map
-      back emit-map(node, st, facts)
+      back finish-owned-expression(emit-map(node, st, facts), st)
     case closure
-      back emit-closure(node, st, facts)
+      back finish-owned-expression(emit-closure(node, st, facts), st)
     case conditional
-      back emit-conditional(node, st, facts)
+      back finish-owned-expression(emit-conditional(node, st, facts), st)
 
 # ---- a call ----
 # the call written under its task's unchecked name, everything else as it was
@@ -7390,6 +7434,7 @@ task emit-argument
       fork test, not(done)
         hold
           save rendered, emit-expr(a, st, facts)
+          save already-owned, st.last-expression-owned
           save clones, or(is-equal(form, 'variable'), is-equal(form, 'member'))
           fork test, clones
             hold
@@ -7400,7 +7445,7 @@ task emit-argument
           fork test, clones
             hold
               save clones
-                and(not(copy-type(given)), not(ends-with(rendered, '.clone()')))
+                and(not(copy-type(given)), not(already-owned))
           fork test, clones
             hold
               note-clone(given, st, facts)
@@ -10714,17 +10759,44 @@ task emit-parallel-for-each
       save slot-at, 0
       walk fact.slots
         take slot
-        save slot-bind, 'let mut __p_target = {vname(slot.name)}.borrow_mut();'
+        save slot-type, spell(slot.element, facts)
+        save decoded-value
+          fill-of
+            get(slot-kinds, slot-at)
+            'Some(__term_from_code(&__p_bytes))'
+            'String::new()'
+            false
+        push(out, '{d4}        {slot.at}u32 => \{')
+        push(out, '{d4}            let __p_val: {slot-type} = (|| -> std::result::Result<_, TermException> \{')
+        push(out, '{d4}                Ok({decoded-value})')
+        push(out, '{d4}            \})().unwrap();')
+        push(out, '{d4}            let __p_oob: Option<usize> = \{')
         fork test, st.lent-names.has(slot.name)
           hold
-            save slot-bind, 'let __p_target = &mut {vname(slot.name)}[..];'
+            push(out, '{d4}                let __p_target = &mut {vname(slot.name)}[..];')
           miss
             fork test, st.cell-vars.has(slot.name)
               hold
-                save slot-bind
-                  'let __p_cell = {vname(slot.name)}.borrow(); let mut __p_target = __p_cell.borrow_mut();'
-        push out
-          '{d4}        {slot.at}u32 => \{ let __p_val: {spell(slot.element, facts)} = (|| -> std::result::Result<_, TermException> \{ Ok({fill-of(get(slot-kinds, slot-at), 'Some(__term_from_code(&__p_bytes))', 'String::new()', false)}) \})().unwrap(); let __p_oob: Option<usize> = \{ {slot-bind} if __p_at < __p_target.len() \{ __p_target[__p_at] = __p_val; None \} else \{ Some(__p_target.len()) \} \}; if let Some(__p_slot_len) = __p_oob \{ let __p_raised = term_defect_at("a list write at", __p_at as i64, __p_slot_len); {raise-action} \} \}'
+                push(out, '{d4}                let __p_cell = {vname(slot.name)}.borrow();')
+                push(out, '{d4}                let mut __p_target = __p_cell.borrow_mut();')
+              miss
+                push(out, '{d4}                let mut __p_target = {vname(slot.name)}.borrow_mut();')
+        push(out, '{d4}                if __p_at < __p_target.len() \{')
+        push(out, '{d4}                    __p_target[__p_at] = __p_val;')
+        push(out, '{d4}                    None')
+        push(out, '{d4}                \} else \{')
+        push(out, '{d4}                    Some(__p_target.len())')
+        push(out, '{d4}                \}')
+        push(out, '{d4}            \};')
+        push(out, '{d4}            if let Some(__p_slot_len) = __p_oob \{')
+        push(out, '{d4}                let __p_raised = term_defect_at(')
+        push(out, '{d4}                    "a list write at",')
+        push(out, '{d4}                    __p_at as i64,')
+        push(out, '{d4}                    __p_slot_len,')
+        push(out, '{d4}                );')
+        push(out, '{d4}                {raise-action}')
+        push(out, '{d4}            \}')
+        push(out, '{d4}        \}')
         save slot-at, add(slot-at, 1)
       push(out, '{d4}        _ => \{\}')
       push(out, '{d4}    \}')
@@ -10735,8 +10807,11 @@ task emit-parallel-for-each
       push(out, '{d2}let _ = __p_oks;')
   fork test, is-above(fact.raises.length, 0)
     hold
-      push out
-        '{d2}if let Some((_, _, __p_err_bytes)) = __p_err \{ let __p_raised = term_fill_raise(__term_from_code(&__p_err_bytes)).unwrap_or_else(|e| e); {raise-action} \}'
+      push(out, '{d2}if let Some((_, _, __p_err_bytes)) = __p_err \{')
+      push(out, '{d2}    let __p_raised = term_fill_raise(__term_from_code(&__p_err_bytes))')
+      push(out, '{d2}        .unwrap_or_else(|e| e);')
+      push(out, '{d2}    {raise-action}')
+      push(out, '{d2}\}')
     miss
       push(out, '{d2}let _ = __p_err;')
   push(out, '{d1}\}')
