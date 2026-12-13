@@ -180,6 +180,35 @@ function parseJsonDiagnostics(raw: string): DiagnosticItem[] {
   }
 }
 
+async function fetchWithTransientRetry(
+  url: string,
+  init: RequestInit,
+  maxAttempts = 5,
+): Promise<Response> {
+  const retryStatuses = new Set([429, 502, 503, 504, 529])
+  let lastError: unknown
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const response = await fetch(url, {
+        ...init,
+        signal: AbortSignal.timeout(120_000),
+      })
+      if (!retryStatuses.has(response.status) || attempt === maxAttempts) {
+        return response
+      }
+      await response.text().catch(() => '')
+      const waitMs = Math.min(2000 * 2 ** (attempt - 1), 30_000)
+      await new Promise((resolve) => setTimeout(resolve, waitMs))
+    } catch (error) {
+      lastError = error
+      if (attempt === maxAttempts) throw error
+      const waitMs = Math.min(2000 * 2 ** (attempt - 1), 30_000)
+      await new Promise((resolve) => setTimeout(resolve, waitMs))
+    }
+  }
+  throw lastError
+}
+
 async function callModel(options: {
   provider: ProviderName
   model: string
@@ -194,7 +223,7 @@ async function callModel(options: {
   if (provider === 'anthropic') {
     const apiKey = process.env.ANTHROPIC_API_KEY
     if (!apiKey) throw new Error('ANTHROPIC_API_KEY is required for --provider anthropic')
-    const response = await fetch('https://api.anthropic.com/v1/messages', {
+    const response = await fetchWithTransientRetry('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -243,7 +272,7 @@ async function callModel(options: {
       : process.env.OPENAI_BASE_URL
         ? `${process.env.OPENAI_BASE_URL.replace(/\/$/, '')}/chat/completions`
         : 'https://api.openai.com/v1/chat/completions'
-    const response = await fetch(endpoint, {
+    const response = await fetchWithTransientRetry(endpoint, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -570,22 +599,32 @@ function evaluateSingleTermSource(options: {
 
   const emitDir = path.join(workDir, 'emitted')
   mkdirSync(emitDir, { recursive: true })
+  const emittedOracle = path.join(emitDir, 'oracle.ts')
   const buildRun = runTerm(
     cli,
-    ['build', oraclePath, '--emit', 'node', '--output', emitDir],
+    ['build', oraclePath, '--emit', 'node', '--output', emittedOracle],
     { cwd: workDir, scrubEnv: true, workDir },
   )
   if (buildRun.status !== 0) {
+    const buildOut = `${buildRun.stdout ?? ''}\n${buildRun.stderr ?? ''}`.trim()
+    const failureCategory: FailureCategory =
+      /\bx prove\b|\bunproven\b|\bunchecked-hold\b/i.test(buildOut)
+        ? 'proof'
+        : /\bparse\b|\bunexpected\b/i.test(buildOut)
+          ? 'parse'
+          : /\btype\b|\bunknown-name\b/i.test(buildOut)
+            ? 'type-or-effect'
+            : 'runtime-wrong-answer'
     return {
       passed: false,
-      failureCategory: 'runtime-wrong-answer',
-      diagnostics: `${buildRun.stdout ?? ''}\n${buildRun.stderr ?? ''}`.trim(),
+      failureCategory,
+      diagnostics: buildOut,
     }
   }
 
-  // Locate emitted entry JS/TS and run inside isolated candidate sandbox (scrubbed env, no network)
-  const emittedEntry = existsSync(path.join(emitDir, 'oracle.ts'))
-    ? path.join(emitDir, 'oracle.ts')
+  // Locate emitted entry JS/TS and invoke its exported `run()` inside isolated candidate sandbox (scrubbed env, no network)
+  const emittedEntry = existsSync(emittedOracle)
+    ? emittedOracle
     : existsSync(path.join(emitDir, 'oracle.mjs'))
       ? path.join(emitDir, 'oracle.mjs')
       : existsSync(path.join(emitDir, 'oracle.js'))
@@ -593,9 +632,16 @@ function evaluateSingleTermSource(options: {
         : null
 
   if (emittedEntry) {
+    writeFileSync(path.join(emitDir, 'package.json'), '{"type":"module"}\n')
+    const runnerScript = path.join(emitDir, 'run-oracle.mjs')
+    const entryBase = path.basename(emittedEntry)
+    writeFileSync(
+      runnerScript,
+      `import * as mod from './${entryBase}'\nconst out = typeof mod.run === 'function' ? await mod.run() : undefined\nif (out !== undefined) console.log(String(out))\n`,
+    )
     const runner = runIsolatedCandidate({
       command: process.execPath,
-      args: ['--experimental-strip-types', '--disable-warning=ExperimentalWarning', emittedEntry],
+      args: ['--experimental-strip-types', '--disable-warning=ExperimentalWarning', runnerScript],
       workDir,
     })
     if (sha256File(oraclePath) !== oracleDigestBefore) {
