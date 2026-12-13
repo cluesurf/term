@@ -40,11 +40,14 @@ load @term/base/maybe
 
 load @term/base/text
   find starts-with
+  find ends-with
   find split
   find trim
   find substring
   find index-of
   find contains
+  find char-at
+  find char-count
 
 load @term/base/text/unicode
   find from-runes
@@ -258,6 +261,52 @@ task wants-quickfix
       hold
         back true
   back false
+
+# Separate opt-in filter paths for `refactor.extract` and `refactor.rewrite`,
+# strictly outside automatic `quickfix` and `source.fixAll`.
+task wants-refactor-kind
+  take only, like dynamic
+  take target-kind, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-array(only)
+    miss
+      back is-equal(has-length(only), false)
+  fork test, is-equal(array-size(only), 0)
+    hold
+      back true
+  save dotted, '{target-kind}.'
+
+  walk json-items(only)
+    take kind
+    save asked, as-text(kind)
+    fork test
+      or is-equal(asked, 'refactor')
+        or(is-equal(asked, target-kind), starts-with(asked, dotted))
+      hold
+        back true
+  back false
+
+task wants-refactor-extract
+  take only, like dynamic
+
+  like boolean
+
+  mark private
+
+  back wants-refactor-kind(only, 'refactor.extract')
+
+task wants-refactor-rewrite
+  take only, like dynamic
+
+  like boolean
+
+  mark private
+
+  back wants-refactor-kind(only, 'refactor.rewrite')
 
 # `Boolean(only?.length)`
 task has-length
@@ -1431,6 +1480,13 @@ task code-actions
                 take finding
                 push(edits, finding-edit(finding))
               push-onto(actions, fix-all-action(fixable.length, doc.uri, edits))
+          # Opt-in refactoring actions (strictly separate from quickfix and source.fixAll)
+          fork test, wants-refactor-rewrite(only)
+            hold
+              add-embedded-json-preview-actions(actions, doc.uri, doc-lines, range)
+          fork test, wants-refactor-extract(only)
+            hold
+              add-repeated-cases-extract-actions(actions, doc.uri, doc-lines, range)
           fork test, has-length(only)
             hold
               back of-kinds(actions, only)
@@ -1439,6 +1495,493 @@ task code-actions
           back actions
     case none
       back actions
+
+# ---- opt-in refactoring actions (refactor.rewrite / refactor.extract) ----
+task refactor-command-action
+  take title, like text
+  take kind, like text
+  take command-name, like text
+  take arguments-array, like dynamic
+
+  like dynamic
+
+  mark private
+
+  save command-object, set-field(make-object(), 'title', from-text(title))
+  save command-object, set-field(command-object, 'command', from-text(command-name))
+  save command-object, set-field(command-object, 'arguments', arguments-array)
+  save out, set-field(make-object(), 'title', from-text(title))
+  save out, set-field(out, 'kind', from-text(kind))
+  back set-field(out, 'command', command-object)
+
+task indent-spaces
+  take depth, like number
+
+  like text
+
+  mark private
+
+  save out, ''
+  save at, 0
+
+  walk test
+    hook test, is-below(at, depth)
+    hook hold
+      save out, '{out}  '
+      save at, add(at, 1)
+  back out
+
+# Render a read-only pretty preview of an embedded JSON string literal while
+# preserving Term `{expr}` interpolation placeholders untouched.
+task format-embedded-json-preview
+  take raw-literal, like text
+
+  like text
+
+  mark private
+
+  save out, ''
+  save depth, 0
+  save in-quote, false
+  save in-interpolation, false
+  save escaped, false
+  save count, char-count(raw-literal)
+  save at, 0
+
+  walk test
+    hook test, is-below(at, count)
+    hook hold
+      save one, char-at(raw-literal, at)
+      fork test, escaped
+        hold
+          save escaped, false
+          fork test, or(is-equal(one, '\{'), is-equal(one, '\}'))
+            hold
+              fork test, is-equal(one, '\{')
+                hold
+                  save depth, add(depth, 1)
+                  save out, '{out}\{\n{indent-spaces(depth)}'
+                miss
+                  fork test, is-above(depth, 0)
+                    hold
+                      save depth, subtract(depth, 1)
+                  save out, '{out}\n{indent-spaces(depth)}\}'
+            miss
+              save out, '{out}\\{one}'
+          save at, add(at, 1)
+          turn next
+      fork test, is-equal(one, '\\')
+        hold
+          save escaped, true
+          save at, add(at, 1)
+          turn next
+      fork test, in-interpolation
+        hold
+          save out, '{out}{one}'
+          fork test, is-equal(one, '\}')
+            hold
+              save in-interpolation, false
+          save at, add(at, 1)
+          turn next
+      fork test, is-equal(one, '"')
+        hold
+          save in-quote, not(in-quote)
+          save out, '{out}{one}'
+          save at, add(at, 1)
+          turn next
+      fork test, in-quote
+        hold
+          save out, '{out}{one}'
+          save at, add(at, 1)
+          turn next
+      fork test, is-equal(one, '\{')
+        hold
+          save in-interpolation, true
+          save out, '{out}\{'
+          save at, add(at, 1)
+          turn next
+      fork test, is-equal(one, '[')
+        hold
+          save depth, add(depth, 1)
+          save out, '{out}[\n{indent-spaces(depth)}'
+          save at, add(at, 1)
+          turn next
+      fork test, is-equal(one, ']')
+        hold
+          fork test, is-above(depth, 0)
+            hold
+              save depth, subtract(depth, 1)
+          save out, '{out}\n{indent-spaces(depth)}]'
+          save at, add(at, 1)
+          turn next
+      fork test, is-equal(one, ',')
+        hold
+          save out, '{out},\n{indent-spaces(depth)}'
+          save at, add(at, 1)
+          turn next
+      fork test, is-equal(one, ':')
+        hold
+          save out, '{out}: '
+          save at, add(at, 1)
+          turn next
+      save out, '{out}{one}'
+      save at, add(at, 1)
+  back out
+
+task extract-embedded-json-literal
+  take line, like text
+
+  like maybe, like text
+
+  mark private
+
+  save open-quote, index-of(line, '\'')
+
+  fork test, is-below(open-quote, 0)
+    hold
+      back make none
+  save rest, substring(line, add(open-quote, 1))
+  save close-quote, index-of(rest, '\'')
+
+  fork test, is-below(close-quote, 0)
+    hold
+      back make none
+  save literal, substring(rest, 0, close-quote)
+
+  fork test
+    and or(contains(literal, '\\\{"'), contains(literal, '\{"'))
+      contains(literal, '":')
+    hold
+      back make some, literal
+  back make none
+
+task add-embedded-json-preview-actions
+  take actions, like list, like dynamic
+  take uri, like text
+  take lines, like list, like text
+  take range-json, like dynamic
+
+  like void
+
+  mark private
+
+  save start-line, 0
+  save end-line, subtract(lines.length, 1)
+
+  fork test, json-truth(range-json)
+    hold
+      save asked, to-span(range-json)
+      save start-line, asked.start.line
+      save end-line, asked.end.line
+  fork test, is-below(start-line, 0)
+    hold
+      save start-line, 0
+  fork test, is-minimum(end-line, lines.length)
+    hold
+      save end-line, subtract(lines.length, 1)
+  save row, start-line
+
+  walk test
+    hook test, is-maximum(row, end-line)
+    hook hold
+      save line, get(lines, row)
+      sift extract-embedded-json-literal(line)
+        case some
+          link literal
+          save preview, format-embedded-json-preview(literal)
+          save args, make-array()
+          save args, push-item(args, from-text(preview))
+          save args, push-item(args, from-text(uri))
+          save args, push-item(args, from-number(to-decimal(row)))
+          push-onto actions
+            refactor-command-action
+              'Preview embedded JSON'
+              'refactor.rewrite'
+              'term.previewEmbeddedJson'
+              args
+          back
+        case none
+          save nothing, 0
+      save row, add(row, 1)
+
+# Deterministic repeated-case detector for `refactor.extract` (preview-only).
+form sibling-statement-span
+  link start-line, like number
+  link end-line, like number
+  link code-lines, like number
+  link fingerprint, like text
+
+task normalize-statement-fingerprint
+  take line, like text
+
+  like text
+
+  mark private
+
+  save clean, trim(line)
+  save out, ''
+  save in-quote, false
+  save in-number, false
+  save count, char-count(clean)
+  save at, 0
+
+  walk test
+    hook test, is-below(at, count)
+    hook hold
+      save one, char-at(clean, at)
+      fork test, is-equal(one, '\'')
+        hold
+          fork test, not(in-quote)
+            hold
+              save out, '{out}$S'
+          save in-quote, not(in-quote)
+          save in-number, false
+          save at, add(at, 1)
+          turn next
+      fork test, in-quote
+        hold
+          save at, add(at, 1)
+          turn next
+      save is-digit
+        and is-minimum(at, 0)
+          contains('0123456789', one)
+      fork test, is-digit
+        hold
+          fork test, not(in-number)
+            hold
+              save out, '{out}$N'
+              save in-number, true
+          save at, add(at, 1)
+          turn next
+      save in-number, false
+      save out, '{out}{one}'
+      save at, add(at, 1)
+  # Normalize the local binding name on `save <name>, <rhs>` / `host <name>, <rhs>`
+  fork test
+    or starts-with(out, 'save ')
+      or(starts-with(out, 'host '), or(starts-with(out, 'firm '), starts-with(out, 'flex ')))
+    hold
+      save comma-at, index-of(out, ',')
+      fork test, is-above(comma-at, 5)
+        hold
+          save head-word, substring(out, 0, 4)
+          save rhs, substring(out, comma-at)
+          back '{head-word} $V{rhs}'
+  # Normalize first call argument variable name when matching repeated test assertions
+  save open-paren, index-of(out, '(')
+  fork test, is-above(open-paren, 0)
+    hold
+      save head-prefix, substring(out, 0, add(open-paren, 1))
+      save rest, substring(out, add(open-paren, 1))
+      save sep-comma, index-of(rest, ',')
+      save sep-close, index-of(rest, ')')
+      save cut, sep-close
+      fork test, and(is-above(sep-comma, 0), or(is-below(cut, 0), is-below(sep-comma, cut)))
+        hold
+          save cut, sep-comma
+      fork test, is-above(cut, 0)
+        hold
+          save first-arg, trim(substring(rest, 0, cut))
+          fork test, and(not(contains(first-arg, '(')), not(starts-with(first-arg, '$')))
+            hold
+              save tail, substring(rest, cut)
+              back '{head-prefix}$V{tail}'
+  back out
+
+task find-enclosing-body-start
+  take lines, like list, like text
+  take target-line, like number
+
+  like number
+
+  mark private
+
+  save row, target-line
+
+  fork test, is-minimum(row, lines.length)
+    hold
+      save row, subtract(lines.length, 1)
+  walk test
+    hook test, is-minimum(row, 0)
+    hook hold
+      save clean, trim(get(lines, row))
+      fork test, or(starts-with(clean, 'test '), starts-with(clean, 'task '))
+        hold
+          back row
+      save row, subtract(row, 1)
+  back -1
+
+task collect-body-siblings
+  take lines, like list, like text
+  take header-line, like number
+
+  like list, like sibling-statement-span
+
+  mark private
+
+  save out, make list
+  save header-indent, units-of(line-leading-spaces(get(lines, header-line))).length
+  save body-indent, add(header-indent, 2)
+  save row, add(header-line, 1)
+
+  walk test
+    hook test, is-below(row, lines.length)
+    hook hold
+      save line-text, get(lines, row)
+      save clean, trim(line-text)
+      fork test, or(is-equal(clean, ''), starts-with(clean, '#'))
+        hold
+          save row, add(row, 1)
+          turn next
+      save row-indent, units-of(line-leading-spaces(line-text)).length
+      fork test, is-maximum(row-indent, header-indent)
+        hold
+          halt
+      fork test, is-equal(row-indent, body-indent)
+        hold
+          save start-row, row
+          save end-row, row
+          save code-count, 1
+          save fp, normalize-statement-fingerprint(line-text)
+          save scan, add(row, 1)
+          walk test
+            hook test, is-below(scan, lines.length)
+            hook hold
+              save inner-text, get(lines, scan)
+              save inner-clean, trim(inner-text)
+              fork test, or(is-equal(inner-clean, ''), starts-with(inner-clean, '#'))
+                hold
+                  save scan, add(scan, 1)
+                  turn next
+              save inner-indent, units-of(line-leading-spaces(inner-text)).length
+              fork test, is-maximum(inner-indent, body-indent)
+                hold
+                  halt
+              save end-row, scan
+              save code-count, add(code-count, 1)
+              save fp, '{fp}|{normalize-statement-fingerprint(inner-text)}'
+              save scan, add(scan, 1)
+          push out
+            make sibling-statement-span
+              bind start-line, start-row
+              bind end-line, end-row
+              bind code-lines, code-count
+              bind fingerprint, fp
+          save row, scan
+          turn next
+      save row, add(row, 1)
+  back out
+
+task windows-match
+  take items, like list, like sibling-statement-span
+  take left-start, like number
+  take right-start, like number
+  take window-size, like number
+
+  like boolean
+
+  mark private
+
+  save offset, 0
+
+  walk test
+    hook test, is-below(offset, window-size)
+    hook hold
+      save left-fp, get(items, add(left-start, offset)).fingerprint
+      save right-fp, get(items, add(right-start, offset)).fingerprint
+      fork test, is-unequal(left-fp, right-fp)
+        hold
+          back false
+      save offset, add(offset, 1)
+  back true
+
+task add-repeated-cases-extract-actions
+  take actions, like list, like dynamic
+  take uri, like text
+  take lines, like list, like text
+  take range-json, like dynamic
+
+  like void
+
+  mark private
+
+  save cursor-line, 0
+
+  fork test, json-truth(range-json)
+    hold
+      save cursor-line, to-span(range-json).start.line
+  save header-line, find-enclosing-body-start(lines, cursor-line)
+
+  fork test, is-below(header-line, 0)
+    hold
+      back
+  save siblings, collect-body-siblings(lines, header-line)
+
+  fork test, is-below(siblings.length, 6)
+    hold
+      back
+  save best-window, 0
+  save best-count, 0
+  save best-saved, 0
+  save best-start, 0
+  save window-size, 2
+
+  walk test
+    hook test, and(is-maximum(window-size, 12), is-maximum(multiply(window-size, 3), siblings.length))
+    hook hold
+      save start-index, 0
+      walk test
+        hook test, is-maximum(add(start-index, multiply(window-size, 3)), siblings.length)
+        hook hold
+          save occurrences, 1
+          save probe, add(start-index, window-size)
+          walk test
+            hook test, is-maximum(add(probe, window-size), siblings.length)
+            hook hold
+              fork test, windows-match(siblings, start-index, probe, window-size)
+                hold
+                  save occurrences, add(occurrences, 1)
+                  save probe, add(probe, window-size)
+                miss
+                  save probe, add(probe, 1)
+          fork test, is-minimum(occurrences, 3)
+            hold
+              save unit-lines, 0
+              save k, 0
+              walk test
+                hook test, is-below(k, window-size)
+                hook hold
+                  save unit-lines, add(unit-lines, get(siblings, add(start-index, k)).code-lines)
+                  save k, add(k, 1)
+              save affected, multiply(unit-lines, occurrences)
+              save saved, subtract(affected, add(unit-lines, occurrences))
+              fork test
+                and is-minimum(saved, 8)
+                  and is-minimum(multiply(saved, 5), affected)
+                    is-above(saved, best-saved)
+                hold
+                  save best-saved, saved
+                  save best-window, window-size
+                  save best-count, occurrences
+                  save best-start, start-index
+          save start-index, add(start-index, 1)
+      save window-size, add(window-size, 1)
+  fork test, is-above(best-count, 0)
+    hold
+      save first-item, get(siblings, best-start)
+      save summary, set-field(make-object(), 'uri', from-text(uri))
+      save summary, set-field(summary, 'startLine', from-number(to-decimal(first-item.start-line)))
+      save summary, set-field(summary, 'groupCount', from-number(to-decimal(best-count)))
+      save summary, set-field(summary, 'windowSize', from-number(to-decimal(best-window)))
+      save summary, set-field(summary, 'estimatedLinesSaved', from-number(to-decimal(best-saved)))
+      save args, make-array()
+      save args, push-item(args, summary)
+      push-onto actions
+        refactor-command-action
+          'Extract repeated cases ({best-count} groups of {best-window} statements)'
+          'refactor.extract'
+          'term.previewExtractRepeatedCases'
+          args
 
 # a lint finding's fix as an edit: its span placed, its text as written
 task finding-edit

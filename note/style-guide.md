@@ -48,7 +48,7 @@ Code is read far more often than it is written. Group statements into short logi
 - Separate distinct phases inside a task (loading state, mutating, persisting, returning).
 - Never write 30 or more unbroken dense lines without whitespace grouping.
 
-`term format` reinforces this rhythm automatically. Inside a `task`, `term format` inserts blank lines between signature sections (`take`, `like`, `mark`) and before compound statements (`fork`, `walk`, `sift`, multi-line calls), and keeps a blank line between every top-level declaration and `test` block. Keeping tasks and tests short ensures the formatted file stays airy and scannable.
+`term format` reinforces this rhythm automatically. Inside a `task`, `form`, `mask`, or `rule`, `term format` keeps signature items (`head`, `suit`, `take`, `free`, `like`, `mark`, `seat`) tight with zero blank lines between them, inlines a single plain unannotated first-child `mark` on the declaration head when it fits within `88` columns, and separates the signature from contracts (`have`, `must`, `down`) and executable body work with one blank line. Inside bodies, it wraps code at `88` columns and prose comments as joined paragraphs at `64` columns (with a `32`-column floor), caps consecutive blank lines at `1`, stacks `make` records with `2` or more named `bind` fields while keeping single-field `make` inline, inlines single-terminal `hold`/`miss` arms up to `64` columns, separates `sift` arms at `6` or more code lines, groups consecutive pure terminating guards while letting mutating `fork` blocks breathe, and keeps a blank line between top-level declarations and `test` blocks. Keeping tasks and tests short ensures the formatted file stays airy and scannable.
 
 ## Focused tasks and focused tests
 
