@@ -30,6 +30,12 @@ form native-env
   case node
   case browser
   case cloudflare
+  # a dedicated Web Worker context without DOM/window access
+  case browser-worker
+    text 'browser-worker'
+  # a browser Service Worker context without DOM/window access
+  case service-worker
+    text 'service-worker'
   # the page inside a native app cask: TypeScript in the platform WebView, reaching
   # every native through the cask's
   # bridge. Borrows the browser natives for everything that is pure page work. See
@@ -89,6 +95,8 @@ task native-envs
   push(out, make node)
   push(out, make browser)
   push(out, make cloudflare)
+  push(out, make browser-worker)
+  push(out, make service-worker)
   push(out, make webview)
   push(out, make rust)
   push(out, make swift)
@@ -122,6 +130,10 @@ task runtime-extension
     # runtime shims speak the Web platform
     # (a Fetch handler + the ASSETS binding, no node http socket)
     case cloudflare
+      back 'ts'
+    case browser-worker
+      back 'ts'
+    case service-worker
       back 'ts'
     case webview
       back 'ts'
@@ -159,14 +171,11 @@ task runtime-extension
     case toolkit
       back 'txt'
 
-# A target that shares another env's native impls where it has none of its own, A
-# CHAIN tried in order after the env's
-# own impl and before the abstract module. Cloudflare Workers runs V8 with standard
-# Web APIs (`fetch`, `crypto`, `URL`, `WebSocket`, `TextEncoder`), so portable
-# Web-standard modules may borrow `browser`, EXCEPT browser-only DOM/OPFS/Worker
-# modules (`file`, `environment`, `process`, `storage`, `clipboard`, `camera`,
-# `dom`, `gpu`, `motion`, `machine`) which `env-fallback-for` / `env-chain-for`
-# explicitly refuse to inherit on Cloudflare.
+# A target that shares another environment's native implementations where it has
+# none of its own, tried in order after its own implementation and before the
+# abstract module. Worker contexts (`cloudflare`, `browser-worker`,
+# `service-worker`) may borrow from `browser` strictly when the requested module
+# appears on that context's positive Web-standard allowlist (`env-fallback-for`).
 task env-fallback
   take env, like native-env
 
@@ -176,6 +185,10 @@ task env-fallback
 
   sift env
     case cloudflare
+      push(out, make browser)
+    case browser-worker
+      push(out, make browser)
+    case service-worker
       push(out, make browser)
     # the page in a cask is a browser page whose natives go over the bridge
     case webview
@@ -222,7 +235,8 @@ task env-fallback
       push(out, make toolkit)
       push(out, make kotlin)
       push(out, make memory)
-    miss save nothing, 0
+    miss
+      back out
   back out
 
 # Extract the relative module suffix after `\{platform\}/` in a native import path,
@@ -242,6 +256,14 @@ task platform-slot-suffix
       back ''
   back substring(import-path, add(at, slot.length), import-path.length)
 
+# Public accessor for the relative module suffix after `\{platform\}/`.
+task platform-slot-suffix-of
+  take import-path, like text
+
+  like text
+
+  back platform-slot-suffix(import-path)
+
 # True when `suffix` names `prefix` itself or any nested subpath `<prefix>/...`.
 task matches-module-prefix
   take suffix, like text
@@ -256,18 +278,646 @@ task matches-module-prefix
       back true
   back starts-with(suffix, '{prefix}/')
 
-# Browser-only native modules that MUST NOT be silently inherited by Cloudflare
-# Workers via the `cloudflare -> browser` fallback:
-# - `file` / `file/*`: browser OPFS (`navigator.storage.getDirectory()`)
-# - `environment` / `environment/*`: browser `location.pathname` & `localStorage`
-# - `process` / `process/*`: browser Web Worker stand-in (`new Worker(...)`)
-# - `graphics`, `dom`, `gpu`, `page`, `view`, `viewport`, `page-host`, `text-format`:
-#   DOM/Canvas/WebGL/WebGPU page APIs
-# - `storage`, `clipboard`, `camera`, `motion`, `machine`, `permission`, `microphone`,
-#   `torch`, `location`, `vibration`, `notification`, `open`, `battery`, `device`,
-#   `audio`, `files`, `contacts`, `calendar`, `photos`, `secret`, `biometric`, `media`,
-#   `watch`, and exact `network` (browser online/offline sensor; `network/http` and
-#   `network/websocket` remain allowed as portable Web APIs)
+# ---- structured capability metadata ----
+# Execution context classification for every native target environment.
+form execution-context
+  mark text
+  case server
+  case edge-worker
+    text 'edge-worker'
+  case browser-page
+    text 'browser-page'
+  case web-worker
+    text 'web-worker'
+  case service-worker
+    text 'service-worker'
+  case webview-page
+    text 'webview-page'
+  case desktop-native
+    text 'desktop-native'
+  case mobile-native
+    text 'mobile-native'
+  case shared-library
+    text 'shared-library'
+  case headless-memory
+    text 'headless-memory'
+
+# How a native capability binding is provided on a target.
+form provider-kind
+  mark text
+  case static
+  case shared-library
+    text 'shared-library'
+  case generated-bridge
+    text 'generated-bridge'
+  case extension
+  case snapshot-only
+    text 'snapshot-only'
+  case test-only
+    text 'test-only'
+  case refusal
+  case missing
+
+# Operational readiness of a resolved capability provider on a target.
+form provider-status
+  mark text
+  case implemented
+  case conditional
+  case snapshot-only
+    text 'snapshot-only'
+  case simulated
+  case unavailable
+
+# Evidence level proving a capability provider on a target.
+form verification-tier
+  mark text
+  case source-candidate
+    text 'source-candidate'
+  case compiled
+  case packaged
+  case simulator-tested
+    text 'simulator-tested'
+  case hardware-verified
+    text 'hardware-verified'
+
+# Structured capability metadata attached to a native module or binding on a target.
+form capability-metadata
+  link module-suffix, like text
+  link environment, like native-env
+  link context, like execution-context
+  link provider-kind, like provider-kind
+  link provider-status, like provider-status
+  link verification-tier, like verification-tier
+  link android-permissions, like list, like text
+  link apple-usage-key, like text
+  link apple-usage-text, like text
+  link minimum-sdk, like text
+  link execution-thread, like text
+  link alternative, like text
+
+# Map each `native-env` to its execution context.
+task context-for-environment
+  take environment, like native-env
+
+  like execution-context
+
+  sift environment
+    case node
+      back make execution-context.server
+    case javascript
+      back make execution-context.server
+    case cloudflare
+      back make execution-context.edge-worker
+    case browser
+      back make execution-context.browser-page
+    case browser-worker
+      back make execution-context.web-worker
+    case service-worker
+      back make execution-context.service-worker
+    case webview
+      back make execution-context.webview-page
+    case ios
+      back make execution-context.mobile-native
+    case android
+      back make execution-context.mobile-native
+    case compose-android
+      back make execution-context.mobile-native
+    case macos
+      back make execution-context.desktop-native
+    case windows
+      back make execution-context.desktop-native
+    case linux
+      back make execution-context.desktop-native
+    case compose
+      back make execution-context.desktop-native
+    case rust
+      back make execution-context.desktop-native
+    case swift
+      back make execution-context.desktop-native
+    case kotlin
+      back make execution-context.desktop-native
+    case apple
+      back make execution-context.shared-library
+    case toolkit
+      back make execution-context.shared-library
+    case shared
+      back make execution-context.shared-library
+    case memory
+      back make execution-context.headless-memory
+
+# Portable Web-standard modules safe to borrow from `browser` inside non-DOM
+# worker runtimes (`cloudflare`, `browser-worker`, `service-worker`).
+task portable-web-module-prefixes
+  like list, like text
+
+  mark private
+
+  save out, make list
+  push(out, 'atomic')
+  push(out, 'base64')
+  push(out, 'bit')
+  push(out, 'bytes')
+  push(out, 'channel')
+  push(out, 'clock')
+  push(out, 'compare')
+  push(out, 'console')
+  push(out, 'crypto')
+  push(out, 'cryptography')
+  push(out, 'encoding')
+  push(out, 'fetch')
+  push(out, 'float')
+  push(out, 'http')
+  push(out, 'job')
+  push(out, 'json')
+  push(out, 'log')
+  push(out, 'math')
+  push(out, 'mutex')
+  push(out, 'network/http')
+  push(out, 'network/websocket')
+  push(out, 'path')
+  push(out, 'random')
+  push(out, 'regex')
+  push(out, 'rune')
+  push(out, 'shape')
+  push(out, 'streams')
+  push(out, 'text')
+  push(out, 'time')
+  push(out, 'url')
+  push(out, 'uuid')
+  push(out, 'websocket')
+  back out
+
+# Portable Web-standard `<global:X>` runtime shims safe to borrow from
+# `native/browser/runtime/` inside worker runtimes.
+task portable-web-runtime-names
+  like list, like text
+
+  mark private
+
+  save out, make list
+  push(out, 'atomic')
+  push(out, 'base64')
+  push(out, 'bit')
+  push(out, 'bytes')
+  push(out, 'channel')
+  push(out, 'cipher')
+  push(out, 'clock')
+  push(out, 'compare')
+  push(out, 'crypto')
+  push(out, 'cryptography')
+  push(out, 'eddsa')
+  push(out, 'fetch')
+  push(out, 'http')
+  push(out, 'http-exchange')
+  push(out, 'job')
+  push(out, 'json')
+  push(out, 'locale')
+  push(out, 'log')
+  push(out, 'mutex')
+  push(out, 'octets')
+  push(out, 'path')
+  push(out, 'regex')
+  push(out, 'rune')
+  push(out, 'shape')
+  push(out, 'streams')
+  push(out, 'text')
+  push(out, 'transport')
+  push(out, 'url')
+  push(out, 'websocket')
+  push(out, 'x25519')
+  back out
+
+# Positive allowlist of browser native module suffixes an environment may borrow
+# via fallback to `browser`. Anything absent from this list is refused fail-closed.
+task context-browser-fallback-allowlist
+  take environment, like native-env
+
+  like list, like text
+
+  sift environment
+    case cloudflare
+      back portable-web-module-prefixes()
+    case browser-worker
+      save worker-allowed, portable-web-module-prefixes()
+      push(worker-allowed, 'file')
+      push(worker-allowed, 'gpu')
+      push(worker-allowed, 'network/dns')
+      push(worker-allowed, 'storage')
+      back worker-allowed
+    case service-worker
+      save service-allowed, portable-web-module-prefixes()
+      push(service-allowed, 'notification')
+      push(service-allowed, 'storage')
+      back service-allowed
+    case webview
+      save webview-allowed, make list
+      push(webview-allowed, '*')
+      back webview-allowed
+    miss
+      back make list
+
+# Positive allowlist of `<global:X>` runtime shims an environment may borrow from
+# `native/browser/runtime/`. Anything absent from this list is refused fail-closed.
+task context-browser-runtime-allowlist
+  take environment, like native-env
+
+  like list, like text
+
+  sift environment
+    case cloudflare
+      back portable-web-runtime-names()
+    case browser-worker
+      save worker-runtimes, portable-web-runtime-names()
+      push(worker-runtimes, 'dns')
+      push(worker-runtimes, 'io')
+      push(worker-runtimes, 'storage')
+      back worker-runtimes
+    case service-worker
+      save service-runtimes, portable-web-runtime-names()
+      push(service-runtimes, 'native-notification')
+      push(service-runtimes, 'storage')
+      back service-runtimes
+    case webview
+      save webview-runtimes, make list
+      push(webview-runtimes, '*')
+      back webview-runtimes
+    miss
+      back make list
+
+# Positive per-context capability allowlist covering every build context
+# (`cloudflare`, `browser`, `browser-worker`, `service-worker`, `node`, `rust`,
+# `ios`, `macos`, `android`, `compose`, `compose-android`, `linux`, `windows`,
+# `webview`).
+task context-capability-allowlist
+  take environment, like native-env
+
+  like list, like text
+
+  save out, portable-web-module-prefixes()
+
+  sift environment
+    case cloudflare
+      push(out, 'd1')
+      push(out, 'durable')
+      push(out, 'host')
+      push(out, 'kv')
+      push(out, 'queue')
+      push(out, 'r2')
+      push(out, 'serve')
+      back out
+    case browser-worker
+      push(out, 'file')
+      push(out, 'gpu')
+      push(out, 'network/dns')
+      push(out, 'storage')
+      back out
+    case service-worker
+      push(out, 'notification')
+      push(out, 'storage')
+      back out
+    case browser
+      push(out, 'battery')
+      push(out, 'camera')
+      push(out, 'clipboard')
+      push(out, 'device')
+      push(out, 'dom')
+      push(out, 'environment')
+      push(out, 'file')
+      push(out, 'gpu')
+      push(out, 'graphics')
+      push(out, 'host')
+      push(out, 'location')
+      push(out, 'machine')
+      push(out, 'media')
+      push(out, 'microphone')
+      push(out, 'motion')
+      push(out, 'network')
+      push(out, 'notification')
+      push(out, 'open')
+      push(out, 'page')
+      push(out, 'page-host')
+      push(out, 'permission')
+      push(out, 'storage')
+      push(out, 'text-format')
+      push(out, 'vibration')
+      push(out, 'view')
+      push(out, 'viewport')
+      back out
+    case webview
+      push(out, 'battery')
+      push(out, 'cask')
+      push(out, 'clipboard')
+      push(out, 'device')
+      push(out, 'dom')
+      push(out, 'environment')
+      push(out, 'file')
+      push(out, 'gpu')
+      push(out, 'graphics')
+      push(out, 'host')
+      push(out, 'local')
+      push(out, 'location')
+      push(out, 'machine')
+      push(out, 'media')
+      push(out, 'microphone')
+      push(out, 'motion')
+      push(out, 'network')
+      push(out, 'notification')
+      push(out, 'open')
+      push(out, 'page')
+      push(out, 'page-host')
+      push(out, 'permission')
+      push(out, 'secret')
+      push(out, 'storage')
+      push(out, 'text-format')
+      push(out, 'torch')
+      push(out, 'vibration')
+      push(out, 'view')
+      push(out, 'viewport')
+      back out
+    case node
+      push(out, 'cask')
+      push(out, 'dom')
+      push(out, 'environment')
+      push(out, 'file')
+      push(out, 'host')
+      push(out, 'html')
+      push(out, 'machine')
+      push(out, 'network')
+      push(out, 'page')
+      push(out, 'postgres')
+      push(out, 'process')
+      push(out, 'serve')
+      push(out, 'sqlite')
+      push(out, 'storage')
+      push(out, 'terminal')
+      push(out, 'text-format')
+      push(out, 'view')
+      push(out, 'viewport')
+      back out
+    case rust
+      push(out, 'battery')
+      push(out, 'cask')
+      push(out, 'environment')
+      push(out, 'file')
+      push(out, 'html')
+      push(out, 'machine')
+      push(out, 'network')
+      push(out, 'postgres')
+      push(out, 'process')
+      push(out, 'serve')
+      push(out, 'sqlite')
+      push(out, 'terminal')
+      back out
+    case linux
+      push(out, 'battery')
+      push(out, 'cask')
+      push(out, 'desktop')
+      push(out, 'environment')
+      push(out, 'file')
+      push(out, 'html')
+      push(out, 'machine')
+      push(out, 'network')
+      push(out, 'postgres')
+      push(out, 'process')
+      push(out, 'serve')
+      push(out, 'sqlite')
+      push(out, 'terminal')
+      back out
+    case windows
+      push(out, 'battery')
+      push(out, 'cask')
+      push(out, 'desktop')
+      push(out, 'environment')
+      push(out, 'file')
+      push(out, 'html')
+      push(out, 'machine')
+      push(out, 'network')
+      push(out, 'postgres')
+      push(out, 'process')
+      push(out, 'serve')
+      push(out, 'sqlite')
+      push(out, 'terminal')
+      back out
+    case ios
+      push(out, 'audio')
+      push(out, 'battery')
+      push(out, 'biometric')
+      push(out, 'calendar')
+      push(out, 'camera')
+      push(out, 'cask')
+      push(out, 'clipboard')
+      push(out, 'contacts')
+      push(out, 'device')
+      push(out, 'dom')
+      push(out, 'download')
+      push(out, 'environment')
+      push(out, 'file')
+      push(out, 'files')
+      push(out, 'location')
+      push(out, 'machine')
+      push(out, 'microphone')
+      push(out, 'motion')
+      push(out, 'network')
+      push(out, 'notification')
+      push(out, 'open')
+      push(out, 'permission')
+      push(out, 'photos')
+      push(out, 'secret')
+      push(out, 'sqlite')
+      push(out, 'torch')
+      push(out, 'vibration')
+      push(out, 'view')
+      back out
+    case macos
+      push(out, 'audio')
+      push(out, 'battery')
+      push(out, 'biometric')
+      push(out, 'calendar')
+      push(out, 'camera')
+      push(out, 'cask')
+      push(out, 'clipboard')
+      push(out, 'contacts')
+      push(out, 'desktop')
+      push(out, 'device')
+      push(out, 'dom')
+      push(out, 'download')
+      push(out, 'environment')
+      push(out, 'file')
+      push(out, 'files')
+      push(out, 'location')
+      push(out, 'machine')
+      push(out, 'microphone')
+      push(out, 'network')
+      push(out, 'notification')
+      push(out, 'open')
+      push(out, 'permission')
+      push(out, 'photos')
+      push(out, 'process')
+      push(out, 'secret')
+      push(out, 'sqlite')
+      push(out, 'view')
+      back out
+    case android
+      push(out, 'audio')
+      push(out, 'battery')
+      push(out, 'biometric')
+      push(out, 'calendar')
+      push(out, 'camera')
+      push(out, 'cask')
+      push(out, 'clipboard')
+      push(out, 'contacts')
+      push(out, 'device')
+      push(out, 'dom')
+      push(out, 'download')
+      push(out, 'environment')
+      push(out, 'file')
+      push(out, 'location')
+      push(out, 'machine')
+      push(out, 'microphone')
+      push(out, 'motion')
+      push(out, 'network')
+      push(out, 'notification')
+      push(out, 'open')
+      push(out, 'permission')
+      push(out, 'photos')
+      push(out, 'secret')
+      push(out, 'sqlite')
+      push(out, 'torch')
+      push(out, 'vibration')
+      push(out, 'view')
+      back out
+    case compose-android
+      push(out, 'audio')
+      push(out, 'battery')
+      push(out, 'biometric')
+      push(out, 'calendar')
+      push(out, 'camera')
+      push(out, 'cask')
+      push(out, 'clipboard')
+      push(out, 'contacts')
+      push(out, 'device')
+      push(out, 'dom')
+      push(out, 'download')
+      push(out, 'environment')
+      push(out, 'file')
+      push(out, 'location')
+      push(out, 'machine')
+      push(out, 'microphone')
+      push(out, 'motion')
+      push(out, 'network')
+      push(out, 'notification')
+      push(out, 'open')
+      push(out, 'permission')
+      push(out, 'photos')
+      push(out, 'secret')
+      push(out, 'sqlite')
+      push(out, 'torch')
+      push(out, 'vibration')
+      push(out, 'view')
+      back out
+    case compose
+      push(out, 'battery')
+      push(out, 'cask')
+      push(out, 'clipboard')
+      push(out, 'desktop')
+      push(out, 'dom')
+      push(out, 'download')
+      push(out, 'environment')
+      push(out, 'file')
+      push(out, 'machine')
+      push(out, 'network')
+      push(out, 'open')
+      push(out, 'process')
+      push(out, 'sqlite')
+      push(out, 'view')
+      back out
+    miss
+      push(out, 'environment')
+      push(out, 'file')
+      push(out, 'machine')
+      push(out, 'network')
+      push(out, 'process')
+      push(out, 'sqlite')
+      back out
+
+task list-matches-prefix
+  take allowed, like list, like text
+  take suffix, like text
+
+  like boolean
+
+  mark private
+
+  walk allowed
+    take prefix
+    fork test, is-equal(prefix, '*')
+      hold
+        back true
+    fork test, matches-module-prefix(suffix, prefix)
+      hold
+        back true
+  back false
+
+task list-contains-text
+  take items, like list, like text
+  take target, like text
+
+  like boolean
+
+  mark private
+
+  walk items
+    take item
+    fork test, is-equal(item, target)
+      hold
+        back true
+  back false
+
+# True when `environment` is allowed to borrow `import-path` from `browser`
+# according to its positive browser-fallback allowlist.
+task is-context-allowed-browser-path
+  take environment, like native-env
+  take import-path, like text
+
+  like boolean
+
+  save suffix, platform-slot-suffix(import-path)
+
+  fork test, is-equal(suffix, '')
+    hold
+      back true
+  back list-matches-prefix(context-browser-fallback-allowlist(environment), suffix)
+
+# True when `environment` is allowed to borrow `<global:name>` from
+# `native/browser/runtime/` according to its positive runtime allowlist.
+task is-context-allowed-browser-runtime
+  take environment, like native-env
+  take name, like text
+
+  like boolean
+
+  save allowed, context-browser-runtime-allowlist(environment)
+
+  fork test, list-contains-text(allowed, '*')
+    hold
+      back true
+  back list-contains-text(allowed, name)
+
+# True when capability module `suffix` is permitted in `environment`'s positive
+# capability allowlist.
+task is-capability-allowed
+  take environment, like native-env
+  take suffix, like text
+
+  like boolean
+
+  fork test, is-equal(suffix, '')
+    hold
+      back true
+  back list-matches-prefix(context-capability-allowlist(environment), suffix)
+
+# Compatibility wrapper: true when Cloudflare Workers must NOT borrow
+# `import-path` from `browser` (derived fail-closed from the positive allowlist).
 task is-cloudflare-blocked-browser-path
   take import-path, like text
 
@@ -278,223 +928,58 @@ task is-cloudflare-blocked-browser-path
   fork test, is-equal(suffix, '')
     hold
       back false
-  fork test, matches-module-prefix(suffix, 'file')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'environment')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'process')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'storage')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'clipboard')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'camera')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'dom')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'gpu')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'motion')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'machine')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'graphics')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'permission')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'microphone')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'torch')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'location')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'vibration')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'notification')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'open')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'battery')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'device')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'audio')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'files')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'contacts')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'calendar')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'photos')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'secret')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'biometric')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'media')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'watch')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'page-host')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'viewport')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'text-format')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'page')
-    hold
-      back true
-  fork test, matches-module-prefix(suffix, 'view')
-    hold
-      back true
-  fork test, is-equal(suffix, 'network')
-    hold
-      back true
-  back false
+  save cloudflare-environment, make native-env.cloudflare
+  back not(is-context-allowed-browser-path(cloudflare-environment, import-path))
 
-# Browser-only `<global:X>` runtime shims that Cloudflare Workers must never borrow
-# from `native/browser/runtime/`.
+# Compatibility wrapper: true when Cloudflare Workers must NOT borrow
+# `<global:name>` from `native/browser/runtime/` (derived fail-closed from the
+# positive allowlist).
 task is-cloudflare-blocked-browser-runtime
   take name, like text
 
   like boolean
 
-  fork test, is-equal(name, 'io')
+  save cloudflare-environment, make native-env.cloudflare
+  back not(is-context-allowed-browser-runtime(cloudflare-environment, name))
+
+# Actionable diagnostic when a constrained context (`cloudflare`,
+# `browser-worker`, `service-worker`) attempts to inherit a browser module absent
+# from its positive allowlist.
+task context-unsupported-reason
+  take environment, like native-env
+  take import-path, like text
+
+  like maybe, like text
+
+  save suffix, platform-slot-suffix(import-path)
+
+  fork test, is-equal(suffix, '')
     hold
-      back true
-  fork test, is-equal(name, 'environment')
+      back make none
+  fork test, is-context-allowed-browser-path(environment, import-path)
     hold
-      back true
-  fork test, is-equal(name, 'process')
-    hold
-      back true
-  fork test, is-equal(name, 'runner')
-    hold
-      back true
-  fork test, is-equal(name, 'storage')
-    hold
-      back true
-  fork test, is-equal(name, 'clipboard')
-    hold
-      back true
-  fork test, is-equal(name, 'camera')
-    hold
-      back true
-  fork test, is-equal(name, 'dom')
-    hold
-      back true
-  fork test, is-equal(name, 'gpu')
-    hold
-      back true
-  fork test, is-equal(name, 'motion')
-    hold
-      back true
-  fork test, is-equal(name, 'machine')
-    hold
-      back true
-  fork test, is-equal(name, 'graphics')
-    hold
-      back true
-  fork test, is-equal(name, 'native-battery')
-    hold
-      back true
-  fork test, is-equal(name, 'native-camera')
-    hold
-      back true
-  fork test, is-equal(name, 'native-clipboard')
-    hold
-      back true
-  fork test, is-equal(name, 'native-device')
-    hold
-      back true
-  fork test, is-equal(name, 'native-location')
-    hold
-      back true
-  fork test, is-equal(name, 'native-microphone')
-    hold
-      back true
-  fork test, is-equal(name, 'native-motion')
-    hold
-      back true
-  fork test, is-equal(name, 'native-network')
-    hold
-      back true
-  fork test, is-equal(name, 'native-notification')
-    hold
-      back true
-  fork test, is-equal(name, 'native-open')
-    hold
-      back true
-  fork test, is-equal(name, 'native-permission')
-    hold
-      back true
-  fork test, is-equal(name, 'native-torch')
-    hold
-      back true
-  fork test, is-equal(name, 'native-vibration')
-    hold
-      back true
-  fork test, is-equal(name, 'native-watch')
-    hold
-      back true
-  fork test, is-equal(name, 'font-ready')
-    hold
-      back true
-  fork test, is-equal(name, 'fontset')
-    hold
-      back true
-  fork test, is-equal(name, 'position')
-    hold
-      back true
-  fork test, is-equal(name, 'resize')
-    hold
-      back true
-  fork test, is-equal(name, 'title')
-    hold
-      back true
-  fork test, is-equal(name, 'folder')
-    hold
-      back true
-  fork test, is-equal(name, 'work-directory')
-    hold
-      back true
-  fork test, is-equal(name, 'env-variable')
-    hold
-      back true
-  back false
+      back make none
+  sift environment
+    case cloudflare
+      fork test, matches-module-prefix(suffix, 'file')
+        hold
+          back make some, 'Cloudflare Workers has no filesystem and does not support browser OPFS (`file`); use `@term/base/native/cloudflare/r2`, `kv`, or `d1` instead.'
+      fork test, matches-module-prefix(suffix, 'environment')
+        hold
+          back make some, 'Cloudflare Workers has no `localStorage` or `location.pathname` (`environment`); read Worker bindings from the request handler `env` parameter instead.'
+      fork test, matches-module-prefix(suffix, 'process')
+        hold
+          back make some, 'Cloudflare Workers cannot spawn subprocesses or browser Web Workers (`process`); use Queues or Durable Objects instead.'
+      fork test, matches-module-prefix(suffix, 'graphics')
+        hold
+          back make some, 'Cloudflare Workers has no GPU canvas or WebGL2/WebGPU surface (`graphics`); render graphics in the browser target or offload rendering to a client view instead.'
+      back make some, 'Cloudflare Workers cannot inherit browser-only module "{suffix}" from the browser target.'
+    case browser-worker
+      back make some, 'Browser Worker has no DOM or page host for module "{suffix}"; post a message to the page thread or guard with `availability(...)`.'
+    case service-worker
+      back make some, 'Service Worker has no DOM or local filesystem access for module "{suffix}"; move UI work to a browser page or use CacheStorage/IndexedDB.'
+    miss
+      back make none
 
 # Actionable diagnostic when a `cloudflare` target imports a browser-only native
 # module (`file`, `environment`, `process`, `graphics`, etc.) that has no Workers
@@ -504,29 +989,137 @@ task cloudflare-unsupported-reason
 
   like maybe, like text
 
-  save suffix, platform-slot-suffix(import-path)
+  save cloudflare-environment, make native-env.cloudflare
+  back context-unsupported-reason(cloudflare-environment, import-path)
 
-  fork test, matches-module-prefix(suffix, 'file')
-    hold
-      back make some, 'Cloudflare Workers has no filesystem and does not support browser OPFS (`file`); use `@term/base/native/cloudflare/r2`, `kv`, or `d1` instead.'
-  fork test, matches-module-prefix(suffix, 'environment')
-    hold
-      back make some, 'Cloudflare Workers has no `localStorage` or `location.pathname` (`environment`); read Worker bindings from the request handler `env` parameter instead.'
-  fork test, matches-module-prefix(suffix, 'process')
-    hold
-      back make some, 'Cloudflare Workers cannot spawn subprocesses or browser Web Workers (`process`); use Queues or Durable Objects instead.'
-  fork test, matches-module-prefix(suffix, 'graphics')
-    hold
-      back make some, 'Cloudflare Workers has no GPU canvas or WebGL2/WebGPU surface (`graphics`); render graphics in the browser target or offload rendering to a client view instead.'
-  fork test, is-cloudflare-blocked-browser-path(import-path)
-    hold
-      back make some, 'Cloudflare Workers cannot inherit browser-only module "{suffix}" from the browser target.'
-  back make none
+# Structured capability metadata for a module suffix on a target environment.
+task capability-metadata-for
+  take environment, like native-env
+  take module-suffix, like text
 
-# Path-aware fallback chain for `env` and `import-path`: prevents `cloudflare` from
-# silently inheriting broken browser-only modules (`file`, `environment`, `process`,
-# etc.) while preserving portable Web-standard fallbacks (`http`, `crypto`, `time`,
-# `text`, `json`, `bytes`, `uuid`).
+  like capability-metadata
+
+  save context, context-for-environment(environment)
+  save android-grants, make list
+  save apple-key, ''
+  save apple-text, ''
+  save kind, make provider-kind.static
+  save status, make provider-status.implemented
+  save tier, make verification-tier.compiled
+  save minimum-sdk, ''
+  save thread, 'any'
+  save alternative, ''
+
+  fork test, matches-module-prefix(module-suffix, 'camera')
+    hold
+      push(android-grants, 'android.permission.CAMERA')
+      save apple-key, 'NSCameraUsageDescription'
+      save apple-text, 'Takes the photos you ask for.'
+      save thread, 'main'
+  fork test, matches-module-prefix(module-suffix, 'microphone')
+    hold
+      push(android-grants, 'android.permission.RECORD_AUDIO')
+      save apple-key, 'NSMicrophoneUsageDescription'
+      save apple-text, 'Records the sound you ask it to.'
+      save thread, 'main'
+  fork test, matches-module-prefix(module-suffix, 'download')
+    hold
+      push(android-grants, 'android.permission.INTERNET')
+      save apple-key, 'NSLocalNetworkUsageDescription'
+      save apple-text, 'Downloads the songs you choose from a computer on the same Wi-Fi.'
+  fork test, matches-module-prefix(module-suffix, 'audio')
+    hold
+      push(android-grants, 'android.permission.RECORD_AUDIO')
+      save apple-key, 'NSMicrophoneUsageDescription'
+      save apple-text, 'Records the sound you ask it to.'
+  fork test, matches-module-prefix(module-suffix, 'contacts')
+    hold
+      push(android-grants, 'android.permission.READ_CONTACTS')
+      save apple-key, 'NSContactsUsageDescription'
+      save apple-text, 'Finds the people you ask for.'
+  fork test, matches-module-prefix(module-suffix, 'calendar')
+    hold
+      push(android-grants, 'android.permission.READ_CALENDAR')
+      push(android-grants, 'android.permission.WRITE_CALENDAR')
+      save apple-key, 'NSCalendarsFullAccessUsageDescription'
+      save apple-text, 'Keeps and finds the events you ask it to.'
+  fork test, matches-module-prefix(module-suffix, 'photos')
+    hold
+      push(android-grants, 'android.permission.READ_MEDIA_IMAGES')
+      push(android-grants, 'android.permission.READ_MEDIA_VISUAL_USER_SELECTED')
+      push(android-grants, 'android.permission.READ_EXTERNAL_STORAGE')
+      save apple-key, 'NSPhotoLibraryUsageDescription'
+      save apple-text, 'Shows and copies the photos you ask for.'
+  fork test, matches-module-prefix(module-suffix, 'torch')
+    hold
+      save apple-key, 'NSCameraUsageDescription'
+      save apple-text, 'Turns on the camera light when you ask for it.'
+  fork test, matches-module-prefix(module-suffix, 'location')
+    hold
+      push(android-grants, 'android.permission.ACCESS_FINE_LOCATION')
+      push(android-grants, 'android.permission.ACCESS_COARSE_LOCATION')
+      save apple-key, 'NSLocationWhenInUseUsageDescription'
+      save apple-text, 'Reads where you are when you ask for it.'
+  fork test, matches-module-prefix(module-suffix, 'notification')
+    hold
+      push(android-grants, 'android.permission.POST_NOTIFICATIONS')
+  fork test, matches-module-prefix(module-suffix, 'vibration')
+    hold
+      push(android-grants, 'android.permission.VIBRATE')
+  fork test, is-equal(module-suffix, 'network')
+    hold
+      push(android-grants, 'android.permission.ACCESS_NETWORK_STATE')
+  fork test, matches-module-prefix(module-suffix, 'biometric')
+    hold
+      push(android-grants, 'android.permission.USE_BIOMETRIC')
+      save apple-key, 'NSFaceIDUsageDescription'
+      save apple-text, 'Checks it is you when you ask it to.'
+      save thread, 'main'
+
+  sift environment
+    case ios
+      save minimum-sdk, 'iOS 17.0'
+    case macos
+      save minimum-sdk, 'macOS 14.0'
+    case android
+      save minimum-sdk, 'Android API 26'
+    case compose-android
+      save minimum-sdk, 'Android API 26'
+    case webview
+      save kind, make provider-kind.generated-bridge
+    miss
+      save minimum-sdk, minimum-sdk
+
+  fork test, not(is-capability-allowed(environment, module-suffix))
+    hold
+      save kind, make provider-kind.refusal
+      save status, make provider-status.unavailable
+      save tier, make verification-tier.source-candidate
+      sift context-unsupported-reason(environment, '@term/base/native/\{platform\}/{module-suffix}')
+        case some
+          link reason
+          save alternative, reason
+        case none
+          save alternative, 'Capability "{module-suffix}" is not available on target "{to-text(environment)}".'
+
+  back
+    make capability-metadata
+      bind module-suffix, module-suffix
+      bind environment, environment
+      bind context, context
+      bind provider-kind, kind
+      bind provider-status, status
+      bind verification-tier, tier
+      bind android-permissions, android-grants
+      bind apple-usage-key, apple-key
+      bind apple-usage-text, apple-text
+      bind minimum-sdk, minimum-sdk
+      bind execution-thread, thread
+      bind alternative, alternative
+
+# Path-aware fallback chain for `env` and `import-path`: enforces positive
+# allowlists on worker contexts (`cloudflare`, `browser-worker`,
+# `service-worker`) so only reviewed Web-standard modules borrow from `browser`.
 task env-fallback-for
   take env, like native-env
   take import-path, like text
@@ -535,10 +1128,19 @@ task env-fallback-for
 
   sift env
     case cloudflare
-      fork test, is-cloudflare-blocked-browser-path(import-path)
+      fork test, not(is-context-allowed-browser-path(env, import-path))
         hold
           back make list
-    miss save nothing, 0
+    case browser-worker
+      fork test, not(is-context-allowed-browser-path(env, import-path))
+        hold
+          back make list
+    case service-worker
+      fork test, not(is-context-allowed-browser-path(env, import-path))
+        hold
+          back make list
+    miss
+      back env-fallback(env)
   back env-fallback(env)
 
 # Path-aware resolution chain for `env` and `import-path`: `env` itself first,
@@ -637,7 +1239,7 @@ task global-docks
                 bind file, docked-in
             push(out, dock)
       miss
-        save nothing, 0
+        turn next
 
   back out
 
