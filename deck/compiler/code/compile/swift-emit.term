@@ -99,6 +99,7 @@ load ./backend-shapes
   find form-spec
   find record-field
   find collection-op
+  find inspect-kind
   find inspect-kind-of
 
 load ./backend-names
@@ -165,13 +166,20 @@ load ./node-query
 load ./emit-helpers
   find type-and-span
 
+load ./emission-document
+  find document
+  find empty-document
+  find verbatim-document
+
 # ---- what the face hands in ----
 # a form held by node class (swift.ts `nodeClasses`): its payload case, the class's
-# name, and the case's fields
+# name, generic parameter names, and the case's fields
 form node-class
   link label, like text
   link name, like text
   link fields, like list, like record-field
+  link params, like list, like text
+    fall make list
 
 # the same by its case, with the form it belongs to
 form node-case
@@ -179,6 +187,8 @@ form node-case
   link label, like text
   link name, like text
   link fields, like list, like record-field
+  link params, like list, like text
+    fall make list
 
 # a bound on a name the guard reads, `name >= 0` (`low`) or `name <= high`
 # (ir/facts/bounds.ts `Limit`)
@@ -1452,6 +1462,12 @@ task swift-type
           fork test, facts.opaque.has(type-name)
             hold
               back facts.opaque.get(type-name)
+          fork test, is-equal(type-name, 'i64')
+            hold
+              back 'Int64'
+          fork test, is-equal(type-name, 'u64')
+            hold
+              back 'UInt64'
           save primitive, swift-primitive(type-name)
           fork test, is-unequal(primitive, '')
             hold
@@ -1503,6 +1519,13 @@ task swift-type
               swift-type(make(some, one), st, facts)
           back '({join-texts(spelled, ', ')}){marker} -> {swift-type(make(some, fn-result), st, facts)}'
         case number
+          link width
+          fork test, is-equal(width, 'i64')
+            hold
+              back 'Int64'
+          fork test, is-equal(width, 'u64')
+            hold
+              back 'UInt64'
           back 'Int'
         case float
           back 'Double'
@@ -3502,6 +3525,7 @@ task emit-call
                   make(some, given)
                   st
                   facts
+          seed-node-class-inspect-walkers(kind, facts, spell)
           back
             swift-inspect-of kind
               '({emit-expr(shown, field-scope, st, facts)})'
@@ -4415,19 +4439,19 @@ task emit-record
                       '{camel(field.name)}: {emit-expr(field.value, field-scope, st, facts)}'
           # a case held by node class builds its node: in the spare a match kept,
           # else new
-          fork test, facts.node-cases.has(record-name)
+          fork test, is-equal(kind-of(node-type), 'named')
             hold
-              save held, facts.node-cases.get(record-name)
-              fork test
-                and is-equal(kind-of(node-type), 'named')
-                  is-equal(owner-name, held.form)
-                hold
+              sift lookup-node-case(owner-name, record-name, facts)
+                case some
+                  link held
                   save made, '{held.name}({join-texts(labelled, ', ')})'
                   fork test, has-text(st.spares, held.form)
                     hold
                       save made
                         'termNode{held.name}(&{spare-name(held.form)}, {join-texts(labelled, ', ')})'
                   back '.{camel(record-name)}({made})'
+                case none
+                  save nothing, 0
           # a type argument nothing constrains is any type, named `Never`, the
           # others left as `_`
           save type-args, args-of(node-type)
@@ -6158,12 +6182,12 @@ task arm-read
         case none
           save nothing, 0
   # a case held by node class: the field off its node
-  fork test, facts.node-cases.has(label)
-    hold
-      save held, facts.node-cases.get(label)
-      fork test, is-equal(subject-form, held.form)
-        hold
-          back '(\{ {signature}if case let .{camel(label)}(__readNode) = {subject-text} \{ return __readNode.{camel(field-name)} \}; fatalError() \}())'
+  sift lookup-node-case(subject-form, label, facts)
+    case some
+      link held
+      back '(\{ {signature}if case let .{camel(label)}(__readNode) = {subject-text} \{ return __readNode.{camel(field-name)} \}; fatalError() \}())'
+    case none
+      save nothing, 0
   save binds, make list
 
   walk fields
@@ -6212,20 +6236,20 @@ task arm-write
   save subject-form, named-of(expression-type(subject-node))
 
   # a case held by node class: a new node over the old one's fields
-  fork test, facts.node-cases.has(label)
-    hold
-      save held, facts.node-cases.get(label)
-      fork test, is-equal(subject-form, held.form)
-        hold
-          save labelled, make list
-          walk fields
-            take field
-            fork test, is-equal(field, written)
-              hold
-                push(labelled, '{camel(field)}: __arm')
-              miss
-                push(labelled, '{camel(field)}: __node.{camel(field)}')
-          back 'do \{ let __arm{value-text}; if case let .{camel(label)}(__node) = {subject-text} \{ {subject-text} = .{camel(label)}({held.name}({join-texts(labelled, ', ')})) \} \}'
+  sift lookup-node-case(subject-form, label, facts)
+    case some
+      link held
+      save labelled, make list
+      walk fields
+        take field
+        fork test, is-equal(field, written)
+          hold
+            push(labelled, '{camel(field)}: __arm')
+          miss
+            push(labelled, '{camel(field)}: __node.{camel(field)}')
+      back 'do \{ let __arm{value-text}; if case let .{camel(label)}(__node) = {subject-text} \{ {subject-text} = .{camel(label)}({held.name}({join-texts(labelled, ', ')})) \} \}'
+    case none
+      save nothing, 0
   save binds, make list
   save labelled, make list
   save bound, false
@@ -7909,13 +7933,11 @@ task emit-case-arm
   save st.arm-field-locals, arm-locals-map
   # a case held by node class binds its node and reads the fields the arm reads off
   # it
-  fork test, facts.node-cases.has(label)
+  fork test, is-equal(kind-of-node(match-subject), 'named')
     hold
-      save held, facts.node-cases.get(label)
-      fork test
-        and is-equal(kind-of-node(match-subject), 'named')
-          is-equal(subject-form, held.form)
-        hold
+      sift lookup-node-case(subject-form, label, facts)
+        case some
+          link held
           save keep, and(has-text(st.spares, held.form), consumed)
           save body-text, arm-block(arm.body, arm-depth, branch-scope, st, facts)
           save propagated-writes, copy-bool-hash(outer-field-writes)
@@ -7944,6 +7966,8 @@ task emit-case-arm
             hold
               save word, 'var'
           back '{pad(inner)}case {word} .{camel(label)}(__node):\n{join-texts(lines, '\n')}'
+        case none
+          save nothing, 0
   save pattern, 'case .{camel(label)}:'
 
   fork test, is-above(reads.length, 0)
@@ -8845,23 +8869,28 @@ task emit-form
             push(keys, one)
 
       save generics, ''
+      save generic-args, ''
 
       fork test, is-above(form-params.length, 0)
         hold
           save heads, make list
+          save plain-heads, make list
           save at, 0
 
           walk form-params
             take param
+            save param-spelled, pascal(param)
+            push(plain-heads, param-spelled)
             fork test, has-number(keys, at)
               hold
-                push(heads, '{pascal(param)}: Hashable')
+                push(heads, '{param-spelled}: Hashable')
               miss
-                push(heads, pascal(param))
+                push(heads, param-spelled)
 
             save at, add(at, 1)
 
           save generics, '\<{join-texts(heads, ', ')}\>'
+          save generic-args, '\<{join-texts(plain-heads, ', ')}\>'
 
       save inner, add(depth, 1)
 
@@ -8905,7 +8934,7 @@ task emit-form
                 take one
                 fork test, starts-with(one, opener)
                   hold
-                    push(own, '{pad(inner)}case {camel(held.label)}({held.name})')
+                    push(own, '{pad(inner)}case {camel(held.label)}({held.name}{generic-args})')
                   miss
                     push(own, one)
 
@@ -8966,15 +8995,15 @@ task emit-form
                   walk recursive-fields
                     take rec-field
                     push self-drains
-                      '{step-pad}if case var .{label-camel}(__next) = self.{rec-field} \{ self.{rec-field} = .{empty-case}; if isKnownUniquelyReferenced(&__next) \{ __work.append(__next) \} \}'
+                      '{step-pad}do \{ var __field = self.{rec-field}; self.{rec-field} = .{empty-case}; if case var .{label-camel}(__next) = __field \{ __field = .{empty-case}; if isKnownUniquelyReferenced(&__next) \{ __work.append(__next) \} \} \}'
 
                     push cur-drains
-                      '{body-pad}if case var .{label-camel}(__next) = __cur.{rec-field} \{ __cur.{rec-field} = .{empty-case}; if isKnownUniquelyReferenced(&__next) \{ __work.append(__next) \} \}'
+                      '{body-pad}do \{ var __field = __cur.{rec-field}; __cur.{rec-field} = .{empty-case}; if case var .{label-camel}(__next) = __field \{ __field = .{empty-case}; if isKnownUniquelyReferenced(&__next) \{ __work.append(__next) \} \} \}'
 
                   save deinit-lines, make list
                   push(deinit-lines, '')
                   push(deinit-lines, '{pad(inner)}deinit \{')
-                  push(deinit-lines, '{step-pad}var __work: [{held.name}] = []')
+                  push(deinit-lines, '{step-pad}var __work: [{held.name}{generic-args}] = []')
                   push(deinit-lines, join-texts(self-drains, '\n'))
 
                   push deinit-lines
@@ -8988,12 +9017,12 @@ task emit-form
               save param-text, join-texts(params, ', ')
               save parts, make list
               save enum-lines, make list
-              push(enum-lines, 'enum {pascal(form-name)} \{')
+              push(enum-lines, 'enum {pascal(form-name)}{generics} \{')
               push(enum-lines, join-texts(own, '\n'))
               push(enum-lines, '{pad(depth)}\}')
               push(parts, join-texts(enum-lines, '\n'))
               save class-lines, make list
-              push(class-lines, 'final class {held.name} \{')
+              push(class-lines, 'final class {held.name}{generics} \{')
               push(class-lines, join-texts(fields, '\n'))
 
               push class-lines
@@ -9001,22 +9030,24 @@ task emit-form
 
               push(class-lines, '{pad(depth)}\}')
               push(parts, join-texts(class-lines, '\n'))
-              save helper-lines, make list
+              fork test, is-equal(form-params.length, 0)
+                hold
+                  save helper-lines, make list
 
-              push helper-lines
-                '// a node built in the one a match kept (`spare`), which nothing else holds, or a new one'
+                  push helper-lines
+                    '// a node built in the one a match kept (`spare`), which nothing else holds, or a new one'
 
-              push helper-lines
-                '{pad(depth)}@inline(__always) func termNode{held.name}(_ spare: inout {held.name}?, {param-text}) -> {held.name} \{'
+                  push helper-lines
+                    '{pad(depth)}@inline(__always) func termNode{held.name}(_ spare: inout {held.name}?, {param-text}) -> {held.name} \{'
 
-              push helper-lines
-                '{pad(inner)}guard let node = spare else \{ return {held.name}({join-texts(passes, ', ')}) \}'
+                  push helper-lines
+                    '{pad(inner)}guard let node = spare else \{ return {held.name}({join-texts(passes, ', ')}) \}'
 
-              push(helper-lines, '{pad(inner)}spare = nil')
-              push(helper-lines, join-texts(builds, '\n'))
-              push(helper-lines, '{pad(inner)}return node')
-              push(helper-lines, '{pad(depth)}\}')
-              push(parts, join-texts(helper-lines, '\n'))
+                  push(helper-lines, '{pad(inner)}spare = nil')
+                  push(helper-lines, join-texts(builds, '\n'))
+                  push(helper-lines, '{pad(inner)}return node')
+                  push(helper-lines, '{pad(depth)}\}')
+                  push(parts, join-texts(helper-lines, '\n'))
               back join-texts(parts, '\n\n{pad(depth)}')
 
           save indirect, ''
@@ -9362,6 +9393,124 @@ task emit-unchecked
   save st.unchecked-ints, false
   back text
 
+task lookup-node-case
+  take form-name, like text
+  take case-name, like text
+  take facts, like swift-facts
+
+  like maybe, like node-case
+
+  mark private
+
+  save qualified, '{form-name}/{case-name}'
+
+  fork test, and(is-unequal(form-name, ''), facts.node-cases.has(qualified))
+    hold
+      back make some, facts.node-cases.get(qualified)
+  fork test, facts.node-cases.has(case-name)
+    hold
+      save candidate, facts.node-cases.get(case-name)
+      fork test, is-equal(candidate.form, form-name)
+        hold
+          back make some, candidate
+  back make none
+
+task format-inspect-named
+  take name, like text
+  take parts, like list, like text
+
+  like text
+
+  mark private
+
+  fork test, is-equal(parts.length, 0)
+    hold
+      back '"{name}"'
+  back '(["{name}(", [{join-texts(parts, ', ')}].joined(separator: ", "), ")"].joined())'
+
+# Pre-seed Swift `inspect` walkers for recursive node-class enums so boxed node
+# cases destructure `case let .<label>(__node):` instead of raw tuple fields.
+task seed-node-class-inspect-walkers
+  take kind, like inspect-kind
+  take facts, like swift-facts
+  take spell
+    like task
+      take given, like type
+      like text
+
+  mark private
+
+  sift kind
+    case list
+      link item
+      seed-node-class-inspect-walkers(item, facts, spell)
+    case map
+      link keys
+      link values
+      seed-node-class-inspect-walkers(keys, facts, spell)
+      seed-node-class-inspect-walkers(values, facts, spell)
+    case record
+      link fields
+      walk fields
+        take field
+        seed-node-class-inspect-walkers(field.kind, facts, spell)
+    case union
+      link name
+      link key
+      link cases
+      fork test, facts.inspect-walkers.has(key)
+        hold
+          back
+      fork test, not(facts.node-classes.has(name))
+        hold
+          walk cases
+            take one
+            walk one.fields
+              take field
+              seed-node-class-inspect-walkers(field.kind, facts, spell)
+          back
+      facts.inspect-walkers.set(key, '')
+      save held, facts.node-classes.get(name)
+      save arms, make list
+      walk cases
+        take one
+        save parts, make list
+        save is-node-case, and(is-equal(one.name, held.label), is-above(one.fields.length, 0))
+        fork test, is-node-case
+          hold
+            walk one.fields
+              take field
+              seed-node-class-inspect-walkers(field.kind, facts, spell)
+              push parts
+                '(["{field.name} ", {swift-inspect-of(field.kind, '__node.{camel(field.name)}', facts.inspect-walkers, spell)}].joined())'
+            save shown, format-inspect-named(one.name, parts)
+            push(arms, '  case let .{camel(one.name)}(__node): return {shown}')
+          miss
+            save bound, make list
+            save at, 0
+            walk one.fields
+              take field
+              seed-node-class-inspect-walkers(field.kind, facts, spell)
+              push(bound, 'a{at}')
+              push parts
+                '(["{field.name} ", {swift-inspect-of(field.kind, 'a{at}', facts.inspect-walkers, spell)}].joined())'
+              save at, add(at, 1)
+            save shown, format-inspect-named(one.name, parts)
+            fork test, is-equal(one.fields.length, 0)
+              hold
+                push(arms, '  case .{camel(one.name)}: return {shown}')
+              miss
+                push arms
+                  '  case let .{camel(one.name)}({join-texts(bound, ', ')}): return {shown}'
+      save union-lines, make list
+      push(union-lines, 'func __inspect{pascal(key)}(_ value: {spell(kind.type)}) -> String \{')
+      push(union-lines, '  switch value \{')
+      push(union-lines, join-texts(arms, '\n'))
+      push(union-lines, '  \}')
+      push(union-lines, '\}')
+      facts.inspect-walkers.set(key, join-texts(union-lines, '\n'))
+    miss save nothing, 0
+
 # a checked type's Swift spelling, for the face's own analyses
 task swift-type-of
   take given, like maybe, like type
@@ -9371,3 +9520,18 @@ task swift-type-of
   like text
 
   back swift-type(given, st, facts)
+
+# Emit one Swift statement as a structured `emission-document` node.
+task emit-statement-document
+  take node, like statement
+  take depth, like number
+  take st, like swift-state
+  take facts, like swift-facts
+
+  like document
+
+  save rendered, emit-statement(node, depth, st, facts)
+  fork test, is-equal(rendered, '')
+    hold
+      back empty-document()
+  back verbatim-document(rendered)

@@ -84,10 +84,14 @@ form run-options
   link temp-strict, like boolean
   link allow-empty, like boolean
   link compiler-artifact-hash, like text
+  link stage0-id, like text
   link shard, like text
   link shard-manifest, like text
   link no-batch, like boolean
   link batch-scripts, like boolean
+  link whole, like boolean
+  link native, like boolean
+  link telemetry-file, like text
 
 form run-outcome
   link pass, like number
@@ -102,6 +106,8 @@ form run-outcome
   link left-behind, like list, like text
   link leaked, like list, like text
   link system-temp, like text
+  link unit-linked, like number
+  link batch-cached, like number
 
 # ---- the host values Term has no word for ----
 bind resolved-from, take base, like text
@@ -587,11 +593,13 @@ bind check-compiler-artifact, take root, like text
         }
       })()
 
-# build execution policy object so normal cached passes never satisfy --full, --temp-strict, or --strict-no-skips
+# build execution policy object so normal cached passes never satisfy --full, --temp-strict, --strict-no-skips, different stage0, or different linking mode
 bind build-execution-policy, take full, like boolean
   take temp-strict, like boolean
   take strict-no-skips, like boolean
   take compiler-artifact-hash, like text
+  take stage0-id, like text
+  take unit-link, like boolean
   like dynamic
   case node
     role typescript
@@ -604,11 +612,13 @@ bind build-execution-policy, take full, like boolean
           }
         }
         return {
-          schema: 4,
+          schema: 5,
           cadFull,
           tempStrict: Boolean({temp-strict}),
           strictNoSkips: Boolean({strict-no-skips}),
           compilerArtifactHash: {compiler-artifact-hash},
+          stage0Id: {stage0-id},
+          unitLink: Boolean({unit-link}),
           nodeVersion: process.version,
           platformArch: `${process.platform}-${process.arch}`,
           extraPolicyEnv,
@@ -822,12 +832,15 @@ bind make-gate-cache, take root, like text
           ? path.join(resolvedRoot, "task/test.term")
           : path.join(resolvedRoot, "task/test.tree")
         const runnerHash = fs.existsSync(selfFile) ? sha1(fs.readFileSync(selfFile)) : sha1("task/test.term")
+        const stage0PinPath = path.join(resolvedRoot, "task", "stage0.json")
+        const stage0PinBytes = fs.existsSync(stage0PinPath) ? fs.readFileSync(stage0PinPath) : ""
         const salt = sha1(
           [
             hasTracker ? fs.readFileSync(trackerPath) : "",
             fs.existsSync(path.join(resolvedRoot, "pnpm-lock.yaml"))
               ? fs.readFileSync(path.join(resolvedRoot, "pnpm-lock.yaml"))
               : "",
+            stage0PinBytes,
             process.version,
           ].join("\0"),
         )
@@ -962,7 +975,7 @@ bind make-gate-cache, take root, like text
         const keyOf = (suite) =>
           sha1(
             JSON.stringify({
-              schema: 4,
+              schema: 5,
               salt,
               policy: {policy},
               name: suite.name,
@@ -990,7 +1003,7 @@ bind make-gate-cache, take root, like text
           } catch {
             return undefined
           }
-          if (entry.schema !== 4 || entry.key !== keyOf(suite)) {
+          if (entry.schema !== 5 || entry.key !== keyOf(suite)) {
             return undefined
           }
           if ({policy}?.cadFull === "1" && entry.policy?.cadFull !== "1") {
@@ -1194,7 +1207,7 @@ bind make-gate-cache, take root, like text
           writeFileAtomic(
             fileFor(suite),
             JSON.stringify({
-              schema: 4,
+              schema: 5,
               key: keyOf(suite),
               policy: {policy},
               coverage,
@@ -1213,6 +1226,137 @@ bind make-gate-cache, take root, like text
           return { ok: true }
         }
 
+        // Fail-closed static import closure verdict store for batched Tier-1 pure tree suites
+        const resolveTermLoad = (fromFile, specifier) => {
+          const tryCandidates = (basePath) => {
+            const candidates = [
+              `${basePath}.term`,
+              `${basePath}.tree`,
+              path.join(basePath, "base.term"),
+              path.join(basePath, "base.tree"),
+              basePath,
+            ]
+            for (const candidate of candidates) {
+              try {
+                const stats = fs.statSync(candidate, { throwIfNoEntry: false })
+                if (stats && stats.isFile()) {
+                  return candidate
+                }
+              } catch {}
+            }
+            return undefined
+          }
+          if (specifier.startsWith("./") || specifier.startsWith("../")) {
+            return tryCandidates(path.resolve(path.dirname(fromFile), specifier))
+          }
+          if (specifier.startsWith("@term/")) {
+            const remainder = specifier.slice("@term/".length)
+            const slash = remainder.indexOf("/")
+            if (slash === -1) {
+              return tryCandidates(path.join(resolvedRoot, "deck", remainder, "code", "base"))
+            }
+            const deckName = remainder.slice(0, slash)
+            const subpath = remainder.slice(slash + 1)
+            return tryCandidates(path.join(resolvedRoot, "deck", deckName, "code", subpath))
+          }
+          return undefined
+        }
+
+        const storeTreeBatchVerdict = (suite, result) => {
+          if (suite.kind !== "tree") {
+            return { ok: false, reason: "not a tree suite" }
+          }
+          const coverage = result.coverage ?? {
+            discovered: result.pass,
+            executed: result.pass,
+            passed: result.pass,
+            failed: 0,
+            skipped: 0,
+            broken: 0,
+          }
+          if (coverage.executed <= 0 || coverage.passed <= 0) {
+            return { ok: false, reason: "zero passing tests executed" }
+          }
+          const entryAbsolute = path.resolve(resolvedRoot, suite.target)
+          if (!fs.existsSync(entryAbsolute)) {
+            return { ok: false, reason: "entry file missing" }
+          }
+          const visited = new Set()
+          const queue = [entryAbsolute]
+          const recorded = { file: {}, list: {}, spawned: [] }
+          while (queue.length > 0) {
+            const current = queue.shift()
+            if (visited.has(current)) {
+              continue
+            }
+            visited.add(current)
+            const relativePath = relativeToWorkspace(current)
+            if (!relativePath || !isInput(current)) {
+              return { ok: false, reason: `outside workspace: ${current}` }
+            }
+            let sourceText = ""
+            try {
+              sourceText = fs.readFileSync(current, "utf8")
+            } catch {
+              return { ok: false, reason: `unreadable input: ${relativePath}` }
+            }
+            recorded.file[relativePath] = hashFile(current)
+            for (const rawLine of sourceText.split(/\r?\n/)) {
+              const trimmed = rawLine.trim()
+              if (trimmed === "" || trimmed.startsWith("#")) {
+                continue
+              }
+              if (trimmed.startsWith("dock ") || trimmed.startsWith("bind ") || trimmed.startsWith("role ")) {
+                return { ok: false, reason: `host-bound closure in ${relativePath}` }
+              }
+              const loadMatch = /^load\s+([^\s,#]+)/.exec(trimmed)
+              if (loadMatch) {
+                const specifier = loadMatch[1]
+                if (specifier.startsWith("'") || specifier.startsWith('"')) {
+                  return { ok: false, reason: `host specifier in ${relativePath}` }
+                }
+                const resolved = resolveTermLoad(current, specifier)
+                if (!resolved) {
+                  return { ok: false, reason: `unresolved load ${specifier}` }
+                }
+                if (!visited.has(resolved)) {
+                  queue.push(resolved)
+                }
+              }
+            }
+          }
+          for (const extraRelative of [
+            "host/line.js",
+            "task/stage0.json",
+            "host/unit/__term_shared_runtime.ts",
+          ]) {
+            const extraAbsolute = path.join(resolvedRoot, extraRelative)
+            if (fs.existsSync(extraAbsolute)) {
+              recorded.file[extraRelative] = hashFile(extraAbsolute)
+            }
+          }
+          const hygiene = result.hygiene ?? {
+            temporaryEntriesLeft: 0,
+            sampleLeft: [],
+          }
+          writeFileAtomic(
+            fileFor(suite),
+            JSON.stringify({
+              schema: 5,
+              key: keyOf(suite),
+              policy: {policy},
+              coverage,
+              hygiene,
+              recorded,
+              pass: result.pass,
+              note: result.note,
+              seconds: result.seconds,
+              at: new Date().toISOString(),
+            }),
+          )
+          return { ok: true }
+        }
+
         const timingFile = path.join(gateDirectory, "seconds.json")
         let timings = {}
         const updatedTimings = {}
@@ -1223,6 +1367,7 @@ bind make-gate-cache, take root, like text
         return {
           lookup,
           store,
+          storeTreeBatchVerdict,
           trackDir,
           trackEnv,
           forget: (suite) => {
@@ -1296,9 +1441,10 @@ bind run-suite-pool, take options, like run-options
         const batchTreeEnabled = !poolOptions.noBatch && process.env.TERM_TEST_BATCH !== "0"
         const batchScriptsEnabled = Boolean(poolOptions.batchScripts || process.env.TERM_BATCH_SCRIPTS === "1")
 
-        // Detect whether the target CLI binary supports --report-file and --manifest
+        // Detect whether the target CLI binary supports --report-file, --manifest, and --bundle
         let cliSupportsReportFile = process.env.TERM_TEST_REPORT_FILE === "1"
         let cliSupportsManifest = process.env.TERM_TEST_BATCH === "1"
+        let cliSupportsBundle = false
         if (process.env.TERM_TEST_REPORT_FILE !== "0" || process.env.TERM_TEST_BATCH !== "0") {
           try {
             const lineSource = fs.readFileSync(LINE, "utf8")
@@ -1311,8 +1457,73 @@ bind run-suite-pool, take options, like run-options
             ) {
               cliSupportsManifest = true
             }
+            if (lineSource.includes("--bundle") || lineSource.includes("forceBundle") || lineSource.includes("bundle-units")) {
+              cliSupportsBundle = true
+            }
           } catch {}
         }
+
+        // Verify whether host/unit/ exists and matches the current schema-3 port-build manifest
+        const hostUnitDirectory = path.join(ROOT, "host", "unit")
+        let hostUnitsCurrent = false
+        try {
+          if (fs.existsSync(hostUnitDirectory) && fs.statSync(hostUnitDirectory).isDirectory()) {
+            const portManifestPath = path.join(ROOT, ".base", "@term", "code", "port-build.json")
+            if (fs.existsSync(portManifestPath)) {
+              const portManifest = JSON.parse(fs.readFileSync(portManifestPath, "utf8"))
+              const stage0Matches =
+                !poolOptions.stage0Id ||
+                !portManifest.stage0 ||
+                String(portManifest.stage0) === String(poolOptions.stage0Id)
+              if (portManifest.schema === 3 && stage0Matches) {
+                hostUnitsCurrent = true
+              }
+            }
+          }
+        } catch {}
+
+        const forceWholeBundle = Boolean(poolOptions.whole || process.env.TERM_TEST_FORCE_BUNDLE === "1")
+        const unitLinkActive = !forceWholeBundle && hostUnitsCurrent
+        const wholeFlags = forceWholeBundle && cliSupportsBundle ? ["--bundle"] : []
+        const unitLinkEnvironment = unitLinkActive
+          ? { TERM_TEST_UNIT_LINK: "1", TERM_HOST_UNIT_DIR: hostUnitDirectory }
+          : forceWholeBundle
+            ? { TERM_TEST_FORCE_BUNDLE: "1" }
+            : {}
+
+        // Optional verified native CLI fast path when --native or TERM_TEST_NATIVE=1 is requested
+        const resolveVerifiedNativeCli = () => {
+          if (!poolOptions.native && process.env.TERM_TEST_NATIVE !== "1") {
+            return ""
+          }
+          const binaryName = process.platform === "win32" ? "term.exe" : "term"
+          const candidate = path.join(ROOT, "host", "native", binaryName)
+          const manifestPath = path.join(ROOT, "host", "native", "artifact-manifest.json")
+          if (!fs.existsSync(candidate) || !fs.existsSync(manifestPath)) {
+            return ""
+          }
+          try {
+            const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"))
+            if (poolOptions.stage0Id && manifest.stage0_id && String(manifest.stage0_id) !== String(poolOptions.stage0Id)) {
+              return ""
+            }
+            const portManifestPath = path.join(ROOT, ".base", "@term", "code", "port-build.json")
+            if (manifest.port_build_sha256 && fs.existsSync(portManifestPath)) {
+              const cryptoMod = process.getBuiltinModule("node:crypto")
+              const actual = cryptoMod.createHash("sha256").update(fs.readFileSync(portManifestPath)).digest("hex")
+              if (actual !== manifest.port_build_sha256) {
+                return ""
+              }
+            }
+            return candidate
+          } catch {
+            return ""
+          }
+        }
+
+        const verifiedNativeCli = resolveVerifiedNativeCli()
+        let unitLinkedRuns = 0
+        let batchCachedWrites = 0
 
         // Resolve direct tsx ESM loader once to eliminate 300-500ms npx resolution overhead per script suite
         const tsxLoaderPath = path.join(ROOT, "node_modules", "tsx", "dist", "loader.mjs")
@@ -1996,10 +2207,15 @@ bind run-suite-pool, take options, like run-options
                 ? path.join(scratchDirectory, `report-${process.pid}.jsonl`)
                 : ""
             const reportFlags = reportPath ? ["--report-file", reportPath] : []
+            if (unitLinkActive) {
+              unitLinkedRuns += 1
+            }
+            const cliExecutable = verifiedNativeCli || process.execPath
+            const cliPrefix = verifiedNativeCli ? [] : [LINE]
             const run = await runChild(
-              process.execPath,
+              cliExecutable,
               [
-                LINE,
+                ...cliPrefix,
                 "test",
                 suite.target,
                 "--environment",
@@ -2010,6 +2226,7 @@ bind run-suite-pool, take options, like run-options
                 "--timeout",
                 String(limit),
                 ...noCacheFlags,
+                ...wholeFlags,
                 ...reportFlags,
               ],
               ROOT,
@@ -2041,9 +2258,14 @@ bind run-suite-pool, take options, like run-options
                 ? path.join(scratchDirectory, `report-deck-${process.pid}.jsonl`)
                 : ""
             const reportFlags = reportPath ? ["--report-file", reportPath] : []
+            if (unitLinkActive) {
+              unitLinkedRuns += 1
+            }
+            const cliExecutable = verifiedNativeCli || process.execPath
+            const cliPrefix = verifiedNativeCli ? [] : [LINE]
             const run = await runChild(
-              process.execPath,
-              [LINE, "test", ...noCacheFlags, ...reportFlags],
+              cliExecutable,
+              [...cliPrefix, "test", ...noCacheFlags, ...wholeFlags, ...reportFlags],
               suite.target,
               limit,
               environment,
@@ -2523,7 +2745,7 @@ bind run-suite-pool, take options, like run-options
           return Math.max(1, Math.floor(effectiveJobs / Math.min(effectiveJobs, totalWorkItems)))
         }
 
-        const recordSuiteResult = (suite, ran, scratch, elapsedSeconds, trackDirectory) => {
+        const recordSuiteResult = (suite, ran, scratch, elapsedSeconds, trackDirectory, isBatchedTree = false) => {
           const left = scratch ? leftIn(scratch) : []
           const leftNote = `left ${left.length} in its temporary folder: ${left.slice(0, 4).join(", ")}${left.length > 4 ? ", ..." : ""}`
           if (left.length > 0 && !ran.skipped) {
@@ -2564,18 +2786,25 @@ bind run-suite-pool, take options, like run-options
             }
           } else if (finalResult.ok) {
             pass += 1
-            const stored = trackDirectory
-              ? poolCache.store(suite, trackDirectory, {
-                  pass: finalResult.pass,
-                  note: finalResult.note,
-                  seconds: elapsedSeconds,
-                  coverage: finalResult.coverage,
-                  hygiene: {
-                    temporaryEntriesLeft: left.length,
-                    sampleLeft: left.slice(0, 8),
-                  },
-                })
-              : undefined
+            const storePayload = {
+              pass: finalResult.pass,
+              note: finalResult.note,
+              seconds: elapsedSeconds,
+              coverage: finalResult.coverage,
+              hygiene: {
+                temporaryEntriesLeft: left.length,
+                sampleLeft: left.slice(0, 8),
+              },
+            }
+            let stored = undefined
+            if (trackDirectory) {
+              stored = poolCache.store(suite, trackDirectory, storePayload)
+            } else if (isBatchedTree && cacheable(suite)) {
+              stored = poolCache.storeTreeBatchVerdict(suite, storePayload)
+              if (stored && stored.ok) {
+                batchCachedWrites += 1
+              }
+            }
             console.log(
               `ok    ${suite.name.padEnd(36)} ${countText.padEnd(22)} ${secondsText}s${stored && !stored.ok ? `  (not cached: ${stored.reason})` : ""}`,
             )
@@ -2618,6 +2847,7 @@ bind run-suite-pool, take options, like run-options
           const childBudget = childBudgetFor(item)
           const childEnvironment = {
             ...ownEnvironment,
+            ...unitLinkEnvironment,
             ...(trackDirectory ? poolCache.trackEnv(trackDirectory, ownEnvironment) : {}),
             ...heldHere,
             ...(effectiveFresh ? { TERM_MEMO: "off", TERM_NO_TEST_CACHE: "1" } : {}),
@@ -2679,6 +2909,7 @@ bind run-suite-pool, take options, like run-options
           fs.writeFileSync(manifestPath, `${JSON.stringify(manifestPayload, null, 2)}\n`)
           const noCacheFlags = effectiveFresh ? ["--no-cache"] : []
           const childEnvironment = {
+            ...unitLinkEnvironment,
             ...(effectiveFresh ? { TERM_MEMO: "off", TERM_NO_TEST_CACHE: "1" } : {}),
             ...(effectiveFull ? { CAD_FULL: "1" } : {}),
             ...(coldCacheHome ? { TERM_CACHE_HOME: coldCacheHome } : {}),
@@ -2688,12 +2919,17 @@ bind run-suite-pool, take options, like run-options
             TEMP: batchControlScratch,
             TERM_SYSTEM_TEMP: SYSTEM_TEMP,
           }
+          if (unitLinkActive) {
+            unitLinkedRuns += batchSuites.length
+          }
           const batchStarted = Date.now()
           const batchLimit = Math.min(3600, maxTimeout + batchSuites.length * 30)
+          const cliExecutable = verifiedNativeCli || process.execPath
+          const cliPrefix = verifiedNativeCli ? [] : [LINE]
           const run = await runChild(
-            process.execPath,
+            cliExecutable,
             [
-              LINE,
+              ...cliPrefix,
               "test",
               "--manifest",
               manifestPath,
@@ -2709,6 +2945,7 @@ bind run-suite-pool, take options, like run-options
               "--timeout",
               String(maxTimeout),
               ...noCacheFlags,
+              ...wholeFlags,
             ],
             ROOT,
             batchLimit,
@@ -2744,7 +2981,7 @@ bind run-suite-pool, take options, like run-options
                 }
             const suiteSeconds =
               matched && matched.durationMs > 0 ? matched.durationMs / 1000 : fallbackElapsed
-            recordSuiteResult(suite, suiteOutcome, perSuiteScratch, suiteSeconds, undefined)
+            recordSuiteResult(suite, suiteOutcome, perSuiteScratch, suiteSeconds, undefined, true)
           }
           scratches.delete(batchControlScratch)
           removeTree(batchControlScratch)
@@ -2987,19 +3224,49 @@ bind run-suite-pool, take options, like run-options
         process.removeListener("exit", killGroups)
         process.removeListener("SIGINT", onSignal)
         process.removeListener("SIGTERM", onSignal)
+        const elapsedSeconds = (Date.now() - started) / 1000
+        const telemetryTarget = poolOptions.telemetryFile || process.env.TERM_TEST_TELEMETRY || ""
+        if (telemetryTarget) {
+          try {
+            const resolvedTelemetry = path.resolve(ROOT, telemetryTarget)
+            fs.mkdirSync(path.dirname(resolvedTelemetry), { recursive: true })
+            const telemetryLine = JSON.stringify({
+              kind: "test_run",
+              schema: 1,
+              timestamp: new Date().toISOString(),
+              pass,
+              fail,
+              skipped,
+              cache_hits: cached,
+              cache_misses: Math.max(0, pass + fail - cached),
+              cached_seconds: Math.round(cachedSeconds * 100) / 100,
+              elapsed_seconds: Math.round(elapsedSeconds * 100) / 100,
+              unit_linked_runs: unitLinkedRuns,
+              unit_link_active: unitLinkActive,
+              native_cli_used: Boolean(verifiedNativeCli),
+              batch_cached_writes: batchCachedWrites,
+              jobs: effectiveJobs,
+              compiler_artifact_hash: poolOptions.compilerArtifactHash,
+              stage0_id: poolOptions.stage0Id,
+            })
+            fs.appendFileSync(resolvedTelemetry, `${telemetryLine}\n`, "utf8")
+          } catch {}
+        }
         return {
           pass,
           fail,
           skipped,
           cached,
           cachedSeconds,
-          elapsedSeconds: (Date.now() - started) / 1000,
+          elapsedSeconds,
           failed,
           leftOut: poolLeftOut.map((suite) => suite.name),
           leftOutSeconds,
           leftBehind,
           leaked,
           systemTemp: SYSTEM_TEMP,
+          unitLinked: unitLinkedRuns,
+          batchCached: batchCachedWrites,
         }
       })()
 
@@ -3841,7 +4108,16 @@ task build-suite-catalog
       ''
       ''
   out.push
-    tree-suite('call/port-build-skip', 'test/call/port-build-skip.term', 3600, 9000)
+    make-suite 'call/port-build-skip'
+      'tree'
+      'test/call/port-build-skip.term'
+      true
+      3600
+      9000
+      empty-texts()
+      empty-texts()
+      ''
+      env-one('TERM_PORT_BUILD_UNITS', '0')
   out.push
     make-suite 'call/make-env node'
       'script'
@@ -5445,6 +5721,9 @@ task run-tests
   take batch-scripts, like boolean
   take list-json, like boolean
   take strict-no-skips, like boolean
+  take whole, like boolean
+  take native, like boolean
+  take telemetry-file, like text
 
   like void
 
@@ -5494,7 +5773,13 @@ task run-tests
           exit 3
   save skip-names, parse-skip-list(skip)
   save catalog, build-suite-catalog(root, parent-root)
-  save execution-policy, build-execution-policy(full, temp-strict, strict-no-skips, artifact.artifact-hash)
+  save execution-policy
+    build-execution-policy full
+      temp-strict
+      strict-no-skips
+      artifact.artifact-hash
+      artifact.stage0-id
+      not(whole)
   save cache, make-gate-cache(root, execution-policy)
   save chosen, make list
   save left-out, make list
@@ -5569,10 +5854,14 @@ task run-tests
       bind temp-strict, temp-strict
       bind allow-empty, allow-empty
       bind compiler-artifact-hash, artifact.artifact-hash
+      bind stage0-id, artifact.stage0-id
       bind shard, shard
       bind shard-manifest, shard-manifest
       bind no-batch, no-batch
       bind batch-scripts, batch-scripts
+      bind whole, whole
+      bind native, native
+      bind telemetry-file, telemetry-file
   save outcome, run-suite-pool(options, ordered, left-out, cache)
   save cache-note, ''
 
@@ -5667,4 +5956,13 @@ hook test
   # fail non-zero if any required suite skips due to missing tools, missing environment variables, or runtime skips
   take strict-no-skips, like boolean
     bind code false
+  # force whole-program bundling instead of reusing host/unit/ unit-linked artifacts
+  take whole, like boolean
+    bind code false
+  # prefer verified fresh host/native/term CLI binary when available
+  take native, like boolean
+    bind code false
+  # append deterministic JSONL run telemetry (cache hits/misses, unit-link counts, stage0 digest) to this file
+  take telemetry-file, like text
+    bind ''
   task run-tests

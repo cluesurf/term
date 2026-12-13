@@ -12,21 +12,25 @@ final class SeedByteBuilder {
 // Raw byte buffers over swift. The currency value is Foundation Data.
 enum octets {
     private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
-    private static let base64Table: [UInt8] = {
-        var table = [UInt8](repeating: 255, count: 128)
-        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".utf8)
-        for (idx, ch) in alphabet.enumerated() {
-            table[Int(ch)] = UInt8(idx)
+    private static let hexDecodeTable: [UInt8] = {
+        var table = [UInt8](repeating: 255, count: 256)
+        for index in 0..<10 {
+            table[48 + index] = UInt8(index)
+        }
+        for index in 0..<6 {
+            table[65 + index] = UInt8(10 + index)
+            table[97 + index] = UInt8(10 + index)
         }
         return table
     }()
-
-    private static func hexNibble(_ byte: UInt8) -> UInt8 {
-        if byte >= 48 && byte <= 57 { return byte - 48 }
-        if byte >= 65 && byte <= 70 { return byte - 55 }
-        if byte >= 97 && byte <= 102 { return byte - 87 }
-        return 255
-    }
+    private static let base64Table: [UInt8] = {
+        var table = [UInt8](repeating: 255, count: 256)
+        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".utf8)
+        for (index, character) in alphabet.enumerated() {
+            table[Int(character)] = UInt8(index)
+        }
+        return table
+    }()
 
     static func fromText(_ text: String) -> Data {
         return Data(text.utf8)
@@ -41,6 +45,9 @@ enum octets {
     }
 
     static func toHex(_ value: Data) -> String {
+        if value.isEmpty {
+            return ""
+        }
         var out = [UInt8]()
         out.reserveCapacity(value.count * 2)
         for byte in value {
@@ -51,12 +58,12 @@ enum octets {
     }
 
     static func isValidHex(_ text: String) -> Bool {
-        let bytes = Array(text.utf8)
-        if (bytes.count & 1) != 0 {
+        let utf8 = text.utf8
+        if (utf8.count & 1) != 0 {
             return false
         }
-        for byte in bytes {
-            if hexNibble(byte) == 255 {
+        for byte in utf8 {
+            if hexDecodeTable[Int(byte)] == 255 {
                 return false
             }
         }
@@ -64,21 +71,21 @@ enum octets {
     }
 
     static func fromHex(_ text: String) -> Data {
-        let bytes = Array(text.utf8)
-        if bytes.isEmpty || (bytes.count & 1) != 0 {
+        let utf8 = text.utf8
+        let count = utf8.count
+        if count == 0 || (count & 1) != 0 {
             return Data()
         }
         var out = [UInt8]()
-        out.reserveCapacity(bytes.count / 2)
-        var i = 0
-        while i < bytes.count {
-            let hi = hexNibble(bytes[i])
-            let lo = hexNibble(bytes[i + 1])
-            if hi == 255 || lo == 255 {
+        out.reserveCapacity(count >> 1)
+        var iterator = utf8.makeIterator()
+        while let first = iterator.next(), let second = iterator.next() {
+            let high = hexDecodeTable[Int(first)]
+            let low = hexDecodeTable[Int(second)]
+            if (high | low) >= 16 {
                 return Data()
             }
-            out.append((hi << 4) | lo)
-            i += 2
+            out.append((high << 4) | low)
         }
         return Data(out)
     }
@@ -87,41 +94,47 @@ enum octets {
         return value.base64EncodedString()
     }
 
-    static func isValidBase64(_ text: String) -> Bool {
-        let bytes = Array(text.utf8)
-        let len = bytes.count
-        if len == 0 {
+    private static func isValidBase64Buffer(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+        let count = bytes.count
+        if count == 0 {
             return true
         }
-        if (len & 3) != 0 {
+        if (count & 3) != 0 {
             return false
         }
         var pad = 0
-        if bytes[len - 1] == 61 {
+        if bytes[count - 1] == 61 {
             pad = 1
-            if bytes[len - 2] == 61 {
+            if bytes[count - 2] == 61 {
                 pad = 2
             }
         }
-        let dataEnd = len - pad
-        for i in 0..<dataEnd {
-            let b = Int(bytes[i])
-            if b >= 128 || base64Table[b] == 255 {
+        let dataEnd = count - pad
+        for index in 0..<dataEnd {
+            if base64Table[Int(bytes[index])] == 255 {
                 return false
             }
         }
         if pad == 2 {
-            let v1 = base64Table[Int(bytes[len - 3])]
-            if (v1 & 0x0f) != 0 {
+            let previous = base64Table[Int(bytes[count - 3])]
+            if (previous & 0x0f) != 0 {
                 return false
             }
         } else if pad == 1 {
-            let v2 = base64Table[Int(bytes[len - 2])]
-            if (v2 & 0x03) != 0 {
+            let previous = base64Table[Int(bytes[count - 2])]
+            if (previous & 0x03) != 0 {
                 return false
             }
         }
         return true
+    }
+
+    static func isValidBase64(_ text: String) -> Bool {
+        if let valid = text.utf8.withContiguousStorageIfAvailable({ isValidBase64Buffer($0) }) {
+            return valid
+        }
+        let bytes = Array(text.utf8)
+        return bytes.withUnsafeBufferPointer { isValidBase64Buffer($0) }
     }
 
     static func fromBase64(_ text: String) -> Data {

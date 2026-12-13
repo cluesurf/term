@@ -172,8 +172,20 @@ load ./unit-split
   find unmarked
 
 load ./code-format
-  find format-emitted-code
   find format-unit-marked-code
+
+load ./emission-document
+  find verbatim-document
+
+load ./emission-plan
+  find make-emission-plan
+  find swift-target
+  find add-plan-directive
+
+load ./emission-file
+  find make-legacy-chunk
+  find assemble-emission-file
+  find render-document-file
 
 load ./kotlin-facts
   find hidden-generics
@@ -1818,7 +1830,7 @@ task key-conformances
           push(hashes, key-hash(f))
           push(tests, key-eq(f, 'o.{f}'))
         save cls-ext, make list
-        push(cls-ext, 'extension {known.name}: TermKeyed \{')
+        push(cls-ext, 'extension {known.name}: TermKeyed{where-text} \{')
         push(cls-ext, '  func termHash(into h: inout Hasher) \{ {join-with(hashes, '; ')} \}')
         push(cls-ext, '  func termEq(_ other: Any) -> Bool \{ guard let o = other as? {known.name} else \{ return false \}; return self === o || ({or-true(join-with(tests, ' && '))}) \}')
         push(cls-ext, '\}')
@@ -2143,7 +2155,7 @@ task node-reuse-of
         link name
         link params
         link variants
-        fork test, or(not(recursive.has(name)), is-above(params.length, 0))
+        fork test, not(recursive.has(name))
           hold
             turn next
         save has-empty, false
@@ -2182,6 +2194,7 @@ task node-reuse-of
                     bind label, holder.name
                     bind name, class-name
                     bind fields, variant-record-fields(holder)
+                    bind params, params
                 save candidates.{name}, one-class
       miss save idle, 0
   fork test, is-equal(candidates.keys().length, 0)
@@ -2281,7 +2294,9 @@ task node-reuse-of
                   hold
                     push(own, subject)
               miss save idle, 0
-          fork test, and(built.has(form-name), is-above(own.length, 0))
+          fork test
+            and and(built.has(form-name), is-above(own.length, 0))
+              is-equal(candidates.get(form-name).params.length, 0)
             hold
               save classes, answer.classes
               save classes.{form-name}, candidates.get(form-name)
@@ -2305,9 +2320,10 @@ task node-reuse-of
                     save consumed.{subject-row}, true
               save answer.consumed, consumed
       miss save idle, 0
-  # register every AST-proven reusable recursive candidate as a node class so
-  # single-owner recursive forms use final class storage and iterative deinit
-  # even when constructed and transformed across separate tasks
+  # Register every eligible recursive sum-type candidate (generic or non-generic,
+  # reusable or shared) as a boxed final node class with iterative deinit so deep
+  # recursive chains such as 200k-node LinkedList drop in O(1) stack space instead
+  # of crashing with indirect-enum ARC recursion stack overflow.
   walk reusable-forms
     take form-name
     fork test, candidates.has(form-name)
@@ -2317,6 +2333,13 @@ task node-reuse-of
           hold
             save classes.{form-name}, candidates.get(form-name)
             save answer.classes, classes
+  walk candidates.keys()
+    take form-name
+    save classes, answer.classes
+    fork test, not(classes.has(form-name))
+      hold
+        save classes.{form-name}, candidates.get(form-name)
+        save answer.classes, classes
   back answer
 
 # ---- what each task reads ----
@@ -2482,7 +2505,12 @@ task emit-swift
         bind label, held.label
         bind name, held.name
         bind fields, held.fields
-    save node-cases.{held.label}, one-case
+        bind params, held.params
+    save qualified-case-key, '{form-name}/{held.label}'
+    save node-cases.{qualified-case-key}, one-case
+    fork test, not(node-cases.has(held.label))
+      hold
+        save node-cases.{held.label}, one-case
   # the program's tables
   save hive-tell, false
   save function-params, make hash
@@ -3301,7 +3329,7 @@ task emit-swift
           take f
           push(equals, 'a.{f} == b.{f}')
         push conformances
-          mark-unit(form-file, 'extension {known.name}: Equatable \{ static func == (a: {known.name}, b: {known.name}) -> Bool \{ a === b || ({join-with(equals, ' && ')}) \} \}')
+          mark-unit(form-file, 'extension {known.name}: Equatable{where-clause(params, 'Equatable')} \{ static func == (a: {known.name}, b: {known.name}) -> Bool \{ a === b || ({join-with(equals, ' && ')}) \} \}')
       case none
         save idle, 0
     fork test, not(hashable.has(name))
@@ -3317,7 +3345,7 @@ task emit-swift
           take f
           push(combines, 'hasher.combine({f})')
         push conformances
-          mark-unit(form-file, 'extension {known.name}: Hashable \{ func hash(into hasher: inout Hasher) \{ {join-with(combines, '; ')} \} \}')
+          mark-unit(form-file, 'extension {known.name}: Hashable{where-clause(params, 'Hashable')} \{ func hash(into hasher: inout Hasher) \{ {join-with(combines, '; ')} \} \}')
       case none
         save idle, 0
   # a `mark shared` form is a class, one object seen through every binding, so it is
@@ -3472,38 +3500,67 @@ task emit-swift
   walk st.melt-specs.values()
     take spec
     push(melt-specs, spec)
-  save parts, make list
+  save form-walkers, swift-form-walk(fill-specs, melt-specs, swift-form-helpers-text())
+  save inspect-list, make list
 
-  walk imports
-    take one
-    push(parts, one)
-  walk prelude
-    take one
-    push(parts, one)
-  walk body
-    take one
-    push(parts, one)
-  walk swift-form-walk(fill-specs, melt-specs, swift-form-helpers-text())
-    take one
-    push(parts, one)
   # the walkers a lowered `inspect` wrote, one per form it met (term/base-v1
   # decision 001)
   walk inspect-walkers.values()
     take walker
     fork test, is-unequal(walker, '')
       hold
-        push(parts, walker)
-  walk wake-chain(program, wake)
-    take one
-    push(parts, one)
-  save text, '{join-with(parts, '\n\n')}\n'
+        push(inspect-list, walker)
+  save wake-parts, wake-chain(program, wake)
 
   # with `units`, each module's statements still marked, for the caller to write one
   # file per module
   fork test, units
     hold
-      back format-unit-marked-code(text, 96, false, 2)
-  back format-emitted-code(unmarked(text), 96, false, 2)
+      save parts, make list
+      walk imports
+        take one
+        push(parts, one)
+      walk prelude
+        take one
+        push(parts, one)
+      walk body
+        take one
+        push(parts, one)
+      walk form-walkers
+        take one
+        push(parts, one)
+      walk inspect-list
+        take one
+        push(parts, one)
+      walk wake-parts
+        take one
+        push(parts, one)
+      save marked-text, '{join-with(parts, '\n\n')}\n'
+      save marked-formatted, format-unit-marked-code(marked-text, 96, false, 2)
+      back render-document-file(verbatim-document(marked-formatted), 96, 2).text
+  save plan, make-emission-plan('swift', swift-target(), 96)
+
+  walk imports
+    take one
+    add-plan-directive(plan, one)
+  save chunks, make list
+
+  fork test, is-above(prelude.length, 0)
+    hold
+      push(chunks, make-legacy-chunk(join-with(prelude, '\n\n'), false))
+  fork test, is-above(body.length, 0)
+    hold
+      push(chunks, make-legacy-chunk(unmarked(join-with(body, '\n\n')), false))
+  fork test, is-above(form-walkers.length, 0)
+    hold
+      push(chunks, make-legacy-chunk(unmarked(join-with(form-walkers, '\n\n')), false))
+  fork test, is-above(inspect-list.length, 0)
+    hold
+      push(chunks, make-legacy-chunk(unmarked(join-with(inspect-list, '\n\n')), false))
+  fork test, is-above(wake-parts.length, 0)
+    hold
+      push(chunks, make-legacy-chunk(unmarked(join-with(wake-parts, '\n\n')), false))
+  back assemble-emission-file(plan, chunks, false).text
 
 # ---- the runtime texts ----
 # a list key by its items, under the key rule
@@ -4129,7 +4186,13 @@ task swift-stop-text
 
   back
     role swift
-      func termStop(_ message: String) -> Never { FileHandle.standardError.write(Data((message + "\n").utf8)); fatalError(message) }
+      var termStopTrapHandler: ((String) -> Never)? = nil
+      func termFatalStop(_ message: String) -> Never {
+          FileHandle.standardError.write(Data((message + "\n").utf8))
+          if let handler = termStopTrapHandler { handler(message) }
+          fatalError(message)
+      }
+      func termStop(_ message: String) -> Never { termFatalStop(message) }
       @inline(__always) func termAdd<T: FixedWidthInteger>(_ a: T, _ b: T) -> T { let (r, o) = a.addingReportingOverflow(b); if o { termStop(a < 0 ? "shortage: a number past \(T.min)" : "excess: a number past \(T.max)") }; return r }
       @inline(__always) func termSubtract<T: FixedWidthInteger>(_ a: T, _ b: T) -> T { let (r, o) = a.subtractingReportingOverflow(b); if o { termStop(b > 0 ? "shortage: a number past \(T.min)" : "excess: a number past \(T.max)") }; return r }
       @inline(__always) func termMultiply<T: FixedWidthInteger>(_ a: T, _ b: T) -> T { let (r, o) = a.multipliedReportingOverflow(by: b); if o { termStop((a < 0) != (b < 0) ? "shortage: a number past \(T.min)" : "excess: a number past \(T.max)") }; return r }
@@ -4159,21 +4222,34 @@ task swift-divide-text
           return o ? 0 : r
       }
 
-# exact numerical comparison between Int and Double (no precision loss past 2^53)
+# exact numerical comparison between Int / Int64 / UInt64 and Double (no precision loss past 2^53)
 task swift-int-float-text
   like text
 
   back
     role swift
-      @inline(__always) func termCmpIntFloat(_ a: Int, _ b: Double) -> Int? {
+      @inline(__always) func termCmpIntFloat(_ a: Int, _ b: Double) -> Int? { termCmpIntFloat(Int64(a), b) }
+      @inline(__always) func termCmpIntFloat(_ a: Int64, _ b: Double) -> Int? {
           if b.isNaN { return nil }
           if b < -9223372036854775808.0 { return 1 }
           if b >= 9223372036854775808.0 { return -1 }
           let truncated = b.rounded(.towardZero)
           let whole = Int64(truncated)
-          let ai = Int64(a)
-          if ai < whole { return -1 }
-          if ai > whole { return 1 }
+          if a < whole { return -1 }
+          if a > whole { return 1 }
+          let frac = b - truncated
+          if frac > 0.0 { return -1 }
+          if frac < 0.0 { return 1 }
+          return 0
+      }
+      @inline(__always) func termCmpIntFloat(_ a: UInt64, _ b: Double) -> Int? {
+          if b.isNaN { return nil }
+          if b < 0.0 { return 1 }
+          if b >= 18446744073709551616.0 { return -1 }
+          let truncated = b.rounded(.towardZero)
+          let whole = UInt64(truncated)
+          if a < whole { return -1 }
+          if a > whole { return 1 }
           let frac = b - truncated
           if frac > 0.0 { return -1 }
           if frac < 0.0 { return 1 }
@@ -4191,6 +4267,30 @@ task swift-int-float-text
       @inline(__always) func termLeFloatInt(_ a: Double, _ b: Int) -> Bool { if let c = termCmpIntFloat(b, a) { return c >= 0 }; return false }
       @inline(__always) func termGtFloatInt(_ a: Double, _ b: Int) -> Bool { termCmpIntFloat(b, a) == -1 }
       @inline(__always) func termGeFloatInt(_ a: Double, _ b: Int) -> Bool { if let c = termCmpIntFloat(b, a) { return c <= 0 }; return false }
+      @inline(__always) func termEqIntFloat(_ a: Int64, _ b: Double) -> Bool { termCmpIntFloat(a, b) == 0 }
+      @inline(__always) func termNeIntFloat(_ a: Int64, _ b: Double) -> Bool { termCmpIntFloat(a, b) != 0 }
+      @inline(__always) func termLtIntFloat(_ a: Int64, _ b: Double) -> Bool { termCmpIntFloat(a, b) == -1 }
+      @inline(__always) func termLeIntFloat(_ a: Int64, _ b: Double) -> Bool { if let c = termCmpIntFloat(a, b) { return c <= 0 }; return false }
+      @inline(__always) func termGtIntFloat(_ a: Int64, _ b: Double) -> Bool { termCmpIntFloat(a, b) == 1 }
+      @inline(__always) func termGeIntFloat(_ a: Int64, _ b: Double) -> Bool { if let c = termCmpIntFloat(a, b) { return c >= 0 }; return false }
+      @inline(__always) func termEqFloatInt(_ a: Double, _ b: Int64) -> Bool { termCmpIntFloat(b, a) == 0 }
+      @inline(__always) func termNeFloatInt(_ a: Double, _ b: Int64) -> Bool { termCmpIntFloat(b, a) != 0 }
+      @inline(__always) func termLtFloatInt(_ a: Double, _ b: Int64) -> Bool { termCmpIntFloat(b, a) == 1 }
+      @inline(__always) func termLeFloatInt(_ a: Double, _ b: Int64) -> Bool { if let c = termCmpIntFloat(b, a) { return c >= 0 }; return false }
+      @inline(__always) func termGtFloatInt(_ a: Double, _ b: Int64) -> Bool { termCmpIntFloat(b, a) == -1 }
+      @inline(__always) func termGeFloatInt(_ a: Double, _ b: Int64) -> Bool { if let c = termCmpIntFloat(b, a) { return c <= 0 }; return false }
+      @inline(__always) func termEqIntFloat(_ a: UInt64, _ b: Double) -> Bool { termCmpIntFloat(a, b) == 0 }
+      @inline(__always) func termNeIntFloat(_ a: UInt64, _ b: Double) -> Bool { termCmpIntFloat(a, b) != 0 }
+      @inline(__always) func termLtIntFloat(_ a: UInt64, _ b: Double) -> Bool { termCmpIntFloat(a, b) == -1 }
+      @inline(__always) func termLeIntFloat(_ a: UInt64, _ b: Double) -> Bool { if let c = termCmpIntFloat(a, b) { return c <= 0 }; return false }
+      @inline(__always) func termGtIntFloat(_ a: UInt64, _ b: Double) -> Bool { termCmpIntFloat(a, b) == 1 }
+      @inline(__always) func termGeIntFloat(_ a: UInt64, _ b: Double) -> Bool { if let c = termCmpIntFloat(a, b) { return c >= 0 }; return false }
+      @inline(__always) func termEqFloatInt(_ a: Double, _ b: UInt64) -> Bool { termCmpIntFloat(b, a) == 0 }
+      @inline(__always) func termNeFloatInt(_ a: Double, _ b: UInt64) -> Bool { termCmpIntFloat(b, a) != 0 }
+      @inline(__always) func termLtFloatInt(_ a: Double, _ b: UInt64) -> Bool { termCmpIntFloat(b, a) == 1 }
+      @inline(__always) func termLeFloatInt(_ a: Double, _ b: UInt64) -> Bool { if let c = termCmpIntFloat(b, a) { return c >= 0 }; return false }
+      @inline(__always) func termGtFloatInt(_ a: Double, _ b: UInt64) -> Bool { termCmpIntFloat(b, a) == -1 }
+      @inline(__always) func termGeFloatInt(_ a: Double, _ b: UInt64) -> Bool { if let c = termCmpIntFloat(b, a) { return c <= 0 }; return false }
 
 # deep `Any` equality handling Void, UTF-8 String code points, Int/Double cross-type, and Equatable
 task swift-any-eq-text
@@ -4202,10 +4302,22 @@ task swift-any-eq-text
           if a is Void && b is Void { return true }
           if let x = a as? String, let y = b as? String { return x.utf8.elementsEqual(y.utf8) }
           if let x = a as? Int, let y = b as? Double {
-              return y.isFinite && y >= -9223372036854775808.0 && y < 9223372036854775808.0 && y.truncatingRemainder(dividingBy: 1.0) == 0.0 && Int(y) == x
+              return y.isFinite && y >= -9223372036854775808.0 && y < 9223372036854775808.0 && y.truncatingRemainder(dividingBy: 1.0) == 0.0 && Int64(y) == Int64(x)
           }
           if let x = a as? Double, let y = b as? Int {
-              return x.isFinite && x >= -9223372036854775808.0 && x < 9223372036854775808.0 && x.truncatingRemainder(dividingBy: 1.0) == 0.0 && Int(x) == y
+              return x.isFinite && x >= -9223372036854775808.0 && x < 9223372036854775808.0 && x.truncatingRemainder(dividingBy: 1.0) == 0.0 && Int64(x) == Int64(y)
+          }
+          if let x = a as? Int64, let y = b as? Double {
+              return y.isFinite && y >= -9223372036854775808.0 && y < 9223372036854775808.0 && y.truncatingRemainder(dividingBy: 1.0) == 0.0 && Int64(y) == x
+          }
+          if let x = a as? Double, let y = b as? Int64 {
+              return x.isFinite && x >= -9223372036854775808.0 && x < 9223372036854775808.0 && x.truncatingRemainder(dividingBy: 1.0) == 0.0 && Int64(x) == y
+          }
+          if let x = a as? UInt64, let y = b as? Double {
+              return y.isFinite && y >= 0.0 && y < 18446744073709551616.0 && y.truncatingRemainder(dividingBy: 1.0) == 0.0 && UInt64(y) == x
+          }
+          if let x = a as? Double, let y = b as? UInt64 {
+              return x.isFinite && x >= 0.0 && x < 18446744073709551616.0 && x.truncatingRemainder(dividingBy: 1.0) == 0.0 && UInt64(x) == y
           }
           func same<T: Equatable>(_ x: T) -> Bool { (b as? T) == x }
           if let x = a as? any Equatable { return same(x) }
@@ -4232,14 +4344,29 @@ task swift-exception-text
       @inline(__always) func termCallAsync<T>(_ site: String, _ body: () async throws -> T) async rethrows -> T { do { return try await body() } catch let raised as TermException { throw raised.at(site) } }
       func termEnd<T>(_ site: String, _ body: () throws -> T) -> T { do { return try body() } catch { termUnhandled(termException(error).at(site)) } }
       func termEndAsync<T>(_ site: String, _ body: () async throws -> T) async -> T { do { return try await body() } catch { termUnhandled(termException(error).at(site)) } }
+      struct TermStopTrap {
+          let form: String
+          let note: String
+          let flow: [String]
+          let message: String
+      }
+      var termUnhandledTrapHandler: ((TermStopTrap) -> Never)? = nil
+      func termFatalStop(_ trap: TermStopTrap) -> Never {
+          FileHandle.standardError.write(Data(trap.message.utf8))
+          if let handler = termUnhandledTrapHandler { handler(trap) }
+          #if os(iOS) || os(tvOS) || os(watchOS) || os(visionOS)
+          preconditionFailure(trap.message)
+          #else
+          exit(1)
+          #endif
+      }
       func termUnhandled(_ thrown: Any) -> Never {
           let raised = termException(thrown)
           var text = raised.form + ": " + raised.note + "\n"
           for frame in raised.flow {
               text += "  at " + frame + "\n"
           }
-          FileHandle.standardError.write(Data(text.utf8))
-          exit(1)
+          termFatalStop(TermStopTrap(form: raised.form, note: raised.note, flow: raised.flow, message: text))
       }
 
 # the reference wrapper for maps, insertion-ordered, and the key rule
@@ -4255,7 +4382,7 @@ task swift-map-text
               for b in s.utf8 { h.combine(b) }
               return
           }
-          if T.self == Int.self || T.self == Bool.self { h.combine(k); return }
+          if T.self == Int.self || T.self == Int64.self || T.self == UInt64.self || T.self == Bool.self { h.combine(k); return }
           if let d = k as? Double { h.combine(d.isNaN ? Double.nan.bitPattern : d == 0 ? 0 : d.bitPattern); return }
           if let f = k as? Float { termKeyHash(Double(f), into: &h); return }
           if let t = k as? TermKeyed { t.termHash(into: &h); return }
@@ -4263,7 +4390,7 @@ task swift-map-text
       }
       func termKeyEq<T: Hashable>(_ a: T, _ b: T) -> Bool {
           if let x = a as? String, let y = b as? String { return x.utf8.elementsEqual(y.utf8) }
-          if T.self == Int.self || T.self == Bool.self { return a == b }
+          if T.self == Int.self || T.self == Int64.self || T.self == UInt64.self || T.self == Bool.self { return a == b }
           if let x = a as? Double, let y = b as? Double { return (x.isNaN && y.isNaN) || x == y }
           if let x = a as? Float, let y = b as? Float { return (x.isNaN && y.isNaN) || x == y }
           if let t = a as? TermKeyed { return t.termEq(b) }

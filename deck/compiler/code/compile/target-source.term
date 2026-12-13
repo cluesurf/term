@@ -45,6 +45,9 @@ load @term/base/list
 load @term/base/hash
   find hash
 
+load @term/base/maybe
+  find maybe
+
 load @term/base/ordering
   find from-texts
 
@@ -71,6 +74,7 @@ load ../compile/node
   find expression
   find type
   find statement-span
+  find expression-type
 
 load ./node-reach
   find reach-statements
@@ -140,10 +144,12 @@ form rust-scc-crate
   link dependencies, like list, like text
   link manifest, like text
   link source, like text
+  link build-wave, like number
+    fall 0
 
-# multi-crate Cargo workspace payload: root `[workspace]` Cargo.toml, optional
+# multi-crate Cargo workspace payload: base `[workspace]` Cargo.toml, optional
 # `term_runtime` library crate, acyclic per-SCC library crates, thin entry crate,
-# and flat relative file list ready to write to disk
+# parallel build waves for concurrent compilation, and flat relative file list
 form rust-multi-crate-layout
   link uses-runtime-crate, like boolean
   link workspace-manifest, like text
@@ -153,6 +159,12 @@ form rust-multi-crate-layout
   link main-manifest, like text
   link main-source, like text
   link files, like list, like file-text
+  link parallel-waves, like list, like list, like text
+    fall make list
+  link critical-path-length, like number
+    fall 0
+  link edge-source, like text
+    fall 'semantic'
 
 task list-emit-targets
   like list, like text
@@ -888,60 +900,234 @@ task scan-rust-identifiers
       save position, add(position, 1)
   back found
 
-# derive directed module dependency edges structurally from checked IR statements
-# using each declaration's owning source file and referenced symbol/type nodes
+task add-owner-file
+  take owners-table
+    like hash
+      like text
+      like list, like text
+  take symbol, like text
+  take owner-file, like text
+
+  mark private
+
+  fork test, or(is-equal(symbol, ''), is-equal(owner-file, ''))
+    hold
+      back
+  save existing, make list
+
+  fork test, owners-table.has(symbol)
+    hold
+      save existing, owners-table.get(symbol)
+  fork test, not(has-text-entry(existing, owner-file))
+    hold
+      push(existing, owner-file)
+      owners-table.set(symbol, existing)
+
+task record-module-edge
+  take from-file, like text
+  take target-file, like text
+  take seen-edges
+    like hash
+      like text
+      like boolean
+  take edges, like list, like module-edge
+
+  mark private
+
+  fork test
+    or is-equal(from-file, '')
+      or(is-equal(target-file, ''), is-equal(target-file, from-file))
+    hold
+      back
+  save edge-key, '{from-file}->{target-file}'
+
+  fork test, not(seen-edges.has(edge-key))
+    hold
+      seen-edges.set(edge-key, true)
+      push edges
+        make module-edge
+          bind from, from-file
+          bind to, target-file
+
+task record-owner-edges
+  take from-file, like text
+  take owners-table
+    like hash
+      like text
+      like list, like text
+  take symbol, like text
+  take seen-edges
+    like hash
+      like text
+      like boolean
+  take edges, like list, like module-edge
+
+  mark private
+
+  fork test, or(is-equal(symbol, ''), not(owners-table.has(symbol)))
+    hold
+      back
+  walk owners-table.get(symbol)
+    take target-file
+    record-module-edge(from-file, target-file, seen-edges, edges)
+
+task named-form-of-type
+  take maybe-type, like maybe, like type
+
+  like text
+
+  mark private
+
+  sift maybe-type
+    case some
+      link known
+      sift known
+        case named
+          link name
+          back name
+        miss back ''
+    case none
+      back ''
+
+task statement-owner-file
+  take one, like statement
+
+  like text
+
+  mark private
+
+  sift statement-span(one).file
+    case some
+      link file-name
+      back file-name
+    case none
+      back ''
+
+task collect-local-bindings
+  take one, like statement
+
+  like hash
+    like text
+    like boolean
+
+  mark private
+
+  save local-names, make hash
+
+  sift one
+    case function
+      link params
+      link body
+      walk params
+        take parameter
+        local-names.set(parameter.name, true)
+      save skip-metadata, make list
+      push(skip-metadata, 'span')
+      push(skip-metadata, 'type')
+      save reached, reach-statements(body, skip-metadata)
+      walk reached.statements
+        take inner
+        sift inner
+          case let
+            link name
+            local-names.set(name, true)
+          case for-each
+            link item
+            link index
+            local-names.set(item, true)
+            fork test, is-unequal(index, '')
+              hold
+                local-names.set(index, true)
+          case match
+            link cases
+            walk cases
+              take arm
+              walk arm.binds
+                take bound-name
+                local-names.set(bound-name, true)
+          case guard
+            link catch
+            sift catch
+              case some
+                link caught
+                local-names.set(caught.name, true)
+              case none
+                save idle, 0
+          miss save idle, 0
+      walk reached.expressions
+        take expression-node
+        sift expression-node
+          case closure
+            link params, name closure-parameters
+            walk closure-parameters
+              take closure-parameter
+              local-names.set(closure-parameter.name, true)
+          miss save idle, 0
+    miss save idle, 0
+  back local-names
+
+# Derive directed module dependency edges structurally from checked IR statements
+# using owning files, exact typed variant/form resolution, local scope filtering
+# (preventing shadowed parameter/local false positives), and trait/method links.
 task module-edges-from-program
   take program, like list, like statement
 
   like list, like module-edge
 
-  save owner-of, make hash
-  save statement-file
-    task
-      take one, like statement
-
-      like text
-
-      sift statement-span(one).file
-        case some
-          link file-name
-          back file-name
-        case none
-          back ''
+  save type-owners, make hash
+  save value-owners, make hash
+  save variant-by-form, make hash
+  save variant-owners, make hash
 
   walk program
     take one
-    save owner-file, statement-file(one)
+    save owner-file, statement-owner-file(one)
     fork test, is-equal(owner-file, '')
       hold
         turn next
     sift one
       case function
         link name
-        fork test, not(owner-of.has(name))
-          hold
-            owner-of.set(name, owner-file)
+        add-owner-file(value-owners, name, owner-file)
       case record-type
         link name
         link variants
-        fork test, not(owner-of.has(name))
-          hold
-            owner-of.set(name, owner-file)
+        add-owner-file(type-owners, name, owner-file)
         walk variants
           take variant
-          fork test, not(owner-of.has(variant.name))
+          save qualified-key, '{name}/{variant.name}'
+          fork test, not(variant-by-form.has(qualified-key))
             hold
-              owner-of.set(variant.name, owner-file)
+              variant-by-form.set(qualified-key, owner-file)
+          add-owner-file(variant-owners, variant.name, owner-file)
       case let
         link name
-        fork test, not(owner-of.has(name))
-          hold
-            owner-of.set(name, owner-file)
+        add-owner-file(value-owners, name, owner-file)
       case mask
         link name
-        fork test, not(owner-of.has(name))
+        add-owner-file(type-owners, name, owner-file)
+      case native
+        link alias
+        link kind
+        save is-type-binding, false
+        sift kind
+          case some
+            link native-kind
+            sift native-kind
+              case type
+                save is-type-binding, true
+              miss save idle, 0
+          case none
+            save idle, 0
+        fork test, is-type-binding
           hold
-            owner-of.set(name, owner-file)
+            add-owner-file(type-owners, alias, owner-file)
+          miss
+            add-owner-file(value-owners, alias, owner-file)
+      case
+        bind
+        link name
+        add-owner-file(value-owners, name, owner-file)
       miss save nothing, 0
 
   save edges, make list
@@ -951,55 +1137,146 @@ task module-edges-from-program
 
   walk program
     take one
-    save from-file, statement-file(one)
+    save from-file, statement-owner-file(one)
     fork test, is-equal(from-file, '')
       hold
         turn next
+    save local-names, collect-local-bindings(one)
+    sift one
+      case record-type
+        link chain
+        walk chain
+          take chain-name
+          record-owner-edges(from-file, type-owners, chain-name, seen-edges, edges)
+      case instance
+        link mask
+        link target
+        record-owner-edges(from-file, type-owners, mask, seen-edges, edges)
+        record-owner-edges(from-file, type-owners, target, seen-edges, edges)
+      case function
+        link method
+        sift method
+          case some
+            link method-target
+            record-owner-edges(from-file, type-owners, method-target.form, seen-edges, edges)
+          case none
+            save nothing, 0
+      miss save nothing, 0
     save single, make list
     push(single, one)
     save reached, reach-statements(single, skip-span)
+    walk reached.statements
+      take inner
+      sift inner
+        case match
+          link subject
+          link cases
+          save subject-form, named-form-of-type(expression-type(subject))
+          fork test, is-unequal(subject-form, '')
+            hold
+              record-owner-edges(from-file, type-owners, subject-form, seen-edges, edges)
+          walk cases
+            take arm
+            save matched-exact, false
+            fork test, is-unequal(subject-form, '')
+              hold
+                save qualified-key, '{subject-form}/{arm.label}'
+                fork test, variant-by-form.has(qualified-key)
+                  hold
+                    record-module-edge(from-file, variant-by-form.get(qualified-key), seen-edges, edges)
+                    save matched-exact, true
+            fork test, not(matched-exact)
+              hold
+                save arm-form, named-form-of-type(arm.type)
+                fork test, and(is-unequal(arm-form, ''), type-owners.has(arm-form))
+                  hold
+                    record-owner-edges(from-file, type-owners, arm-form, seen-edges, edges)
+                  miss
+                    record-owner-edges(from-file, variant-owners, arm.label, seen-edges, edges)
+        case instance
+          link mask
+          link target
+          record-owner-edges(from-file, type-owners, mask, seen-edges, edges)
+          record-owner-edges(from-file, type-owners, target, seen-edges, edges)
+        miss save nothing, 0
     walk reached.expressions
-      take expr
-      save referenced, ''
-      sift expr
+      take expression-node
+      sift expression-node
         case variable
           link name
-          save referenced, name
+          link binding
+          save is-local-or-builtin, false
+          save is-known-external, false
+          sift binding
+            case some
+              link bound-kind
+              sift bound-kind
+                case parameter
+                  save is-local-or-builtin, true
+                case local
+                  save is-local-or-builtin, true
+                case builtin
+                  save is-local-or-builtin, true
+                case function
+                  save is-known-external, true
+                miss save nothing, 0
+            case none
+              save nothing, 0
+          fork test, is-local-or-builtin
+            hold
+              turn next
+          fork test, and(not(is-known-external), local-names.has(name))
+            hold
+              turn next
+          fork test, value-owners.has(name)
+            hold
+              record-owner-edges(from-file, value-owners, name, seen-edges, edges)
+            miss
+              record-owner-edges(from-file, type-owners, name, seen-edges, edges)
         case record
           link name
-          save referenced, name
-        miss save nothing, 0
-      fork test, and(is-unequal(referenced, ''), owner-of.has(referenced))
-        hold
-          save target-file, owner-of.get(referenced)
-          fork test, is-unequal(target-file, from-file)
+          link owner
+          save resolved-form, owner
+          fork test, is-equal(resolved-form, '')
             hold
-              save edge-key, '{from-file}->{target-file}'
-              fork test, not(seen-edges.has(edge-key))
+              save resolved-form, named-form-of-type(expression-type(expression-node))
+          save matched-exact, false
+          fork test, is-unequal(resolved-form, '')
+            hold
+              save qualified-key, '{resolved-form}/{name}'
+              fork test, variant-by-form.has(qualified-key)
                 hold
-                  seen-edges.set(edge-key, true)
-                  push edges
-                    make module-edge
-                      bind from, from-file
-                      bind to, target-file
+                  record-module-edge(from-file, variant-by-form.get(qualified-key), seen-edges, edges)
+                  save matched-exact, true
+                miss
+                  fork test, type-owners.has(resolved-form)
+                    hold
+                      record-owner-edges(from-file, type-owners, resolved-form, seen-edges, edges)
+                      save matched-exact, true
+          fork test, not(matched-exact)
+            hold
+              fork test, type-owners.has(name)
+                hold
+                  record-owner-edges(from-file, type-owners, name, seen-edges, edges)
+                miss
+                  record-owner-edges(from-file, variant-owners, name, seen-edges, edges)
+        case member
+          link target
+          link tag
+          save target-form, named-form-of-type(expression-type(target))
+          fork test, is-unequal(target-form, '')
+            hold
+              record-owner-edges(from-file, type-owners, target-form, seen-edges, edges)
+          fork test, is-unequal(tag, '')
+            hold
+              record-owner-edges(from-file, type-owners, tag, seen-edges, edges)
+        miss save nothing, 0
     walk reached.types
-      take ty
-      sift ty
+      take member-type
+      sift member-type
         case named
           link name
-          fork test, owner-of.has(name)
-            hold
-              save target-file, owner-of.get(name)
-              fork test, is-unequal(target-file, from-file)
-                hold
-                  save edge-key, '{from-file}->{target-file}'
-                  fork test, not(seen-edges.has(edge-key))
-                    hold
-                      seen-edges.set(edge-key, true)
-                      push edges
-                        make module-edge
-                          bind from, from-file
-                          bind to, target-file
+          record-owner-edges(from-file, type-owners, name, seen-edges, edges)
         miss save nothing, 0
   back edges
 
@@ -1558,10 +1835,53 @@ task rust-workspace-root-manifest
         push(lines, '{crate.name} = \{ path = "{crate.path}" \}')
   back '{join(lines, '\n')}\n'
 
+# Partition acyclic SCC crates into parallelizable topological build waves.
+# Every crate inside wave `w` depends strictly on crates in waves `< w`, so all
+# crates in the same wave can compile concurrently with zero cyclic waits.
+task rust-parallel-build-waves
+  take crates, like list, like rust-scc-crate
+
+  like list, like list, like text
+
+  save wave-of, make hash
+  save maximum-wave, -1
+
+  walk crates
+    take crate
+    save level, 0
+    walk crate.dependencies
+      take dependency
+      fork test, wave-of.has(dependency)
+        hold
+          save candidate, add(wave-of.get(dependency), 1)
+          fork test, is-above(candidate, level)
+            hold
+              save level, candidate
+    wave-of.set(crate.name, level)
+    fork test, is-above(level, maximum-wave)
+      hold
+        save maximum-wave, level
+  save waves, make list
+  save wave-index, 0
+
+  walk test
+    hook test, is-maximum(wave-index, maximum-wave)
+    hook hold
+      save group, make list
+      walk crates
+        take crate
+        fork test, is-equal(wave-of.get(crate.name), wave-index)
+          hold
+            push(group, crate.name)
+      push(waves, sort(group, from-texts))
+      save wave-index, add(wave-index, 1)
+  back waves
+
 # Partition a unit-marked Rust emit into a true multi-crate Cargo workspace:
 # `term_runtime` library crate + acyclic per-SCC library crates (Tarjan condensation)
-# + thin `src/main.rs` entry crate + root `[workspace]` `Cargo.toml`, so editing a
-# single leaf module leaves all upstream SCC crates byte-identical and un-recompiled.
+# + thin `src/main.rs` entry crate + base `[workspace]` `Cargo.toml`, plus acyclic
+# parallel build waves so editing a single leaf module leaves all upstream SCC
+# crates byte-identical and un-recompiled.
 task rust-multi-crate-workspace
   take marked-source, like text
   take edges, like list, like module-edge
@@ -1585,13 +1905,52 @@ task rust-multi-crate-workspace
     unit-sources.set(unit.file, unit.text)
     push(module-files, unit.file)
   save resolved-edges, edges
+  save edge-source, 'explicit'
 
-  fork test, and(is-equal(resolved-edges.length, 0), is-above(program.length, 0))
+  fork test, is-equal(resolved-edges.length, 0)
     hold
-      save resolved-edges, module-edges-from-program(program)
-  fork test, and(is-equal(resolved-edges.length, 0), is-above(cut.units.length, 1))
-    hold
-      save resolved-edges, infer-module-edges(cut.units)
+      fork test, is-above(program.length, 0)
+        hold
+          save resolved-edges, module-edges-from-program(program)
+          save edge-source, 'semantic'
+          save covered-files, make hash
+          walk program
+            take one
+            save file-name, statement-owner-file(one)
+            fork test, is-unequal(file-name, '')
+              hold
+                covered-files.set(file-name, true)
+          save has-opaque-unit, false
+          walk cut.units
+            take unit
+            fork test, not(covered-files.has(unit.file))
+              hold
+                save has-opaque-unit, true
+          fork test, and(has-opaque-unit, is-above(cut.units.length, 1))
+            hold
+              save seen-edge-keys, make hash
+              walk resolved-edges
+                take existing-edge
+                seen-edge-keys.set('{existing-edge.from}->{existing-edge.to}', true)
+              walk infer-module-edges(cut.units)
+                take fallback-edge
+                fork test
+                  or not(covered-files.has(fallback-edge.from))
+                    not(covered-files.has(fallback-edge.to))
+                  hold
+                    save edge-key, '{fallback-edge.from}->{fallback-edge.to}'
+                    fork test, not(seen-edge-keys.has(edge-key))
+                      hold
+                        seen-edge-keys.set(edge-key, true)
+                        push(resolved-edges, fallback-edge)
+                        save edge-source, 'semantic-plus-fallback'
+        miss
+          fork test, is-above(cut.units.length, 1)
+            hold
+              save resolved-edges, infer-module-edges(cut.units)
+              save edge-source, 'lexical-fallback'
+            miss
+              save edge-source, 'semantic'
   save components, tarjan-condense-modules(module-files, resolved-edges)
   save module-to-crate, make hash
   save component-names, make list
@@ -1623,12 +1982,23 @@ task rust-multi-crate-workspace
                 push(deps, to-crate)
                 crate-edges.set(from-crate, deps)
   save crates, make list
+  save crate-wave-map, make hash
   save index, 0
 
   walk components
     take component
     save crate-name, get(component-names, index)
     save dependencies, sort(crate-edges.get(crate-name), from-texts)
+    save crate-wave, 0
+    walk dependencies
+      take dependency
+      fork test, crate-wave-map.has(dependency)
+        hold
+          save candidate-wave, add(crate-wave-map.get(dependency), 1)
+          fork test, is-above(candidate-wave, crate-wave)
+            hold
+              save crate-wave, candidate-wave
+    crate-wave-map.set(crate-name, crate-wave)
     save module-sources, make list
     walk component
       take module-file
@@ -1645,8 +2015,10 @@ task rust-multi-crate-workspace
         bind dependencies, dependencies
         bind manifest, manifest
         bind source, source
+        bind build-wave, crate-wave
     push(crates, crate-entry)
     save index, add(index, 1)
+  save parallel-waves, rust-parallel-build-waves(crates)
   save runtime-manifest, ''
   save runtime-lib, ''
   save main-body, cut.shared
@@ -1700,6 +2072,9 @@ task rust-multi-crate-workspace
       bind main-manifest, workspace-manifest
       bind main-source, main-source
       bind files, files
+      bind parallel-waves, parallel-waves
+      bind critical-path-length, parallel-waves.length
+      bind edge-source, edge-source
 
 # JavaScript's `trimEnd`
 task js-trim-end

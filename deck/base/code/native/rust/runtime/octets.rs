@@ -91,7 +91,7 @@ mod octets {
         while i < bytes.len() {
             let hi = HEX_DECODE[bytes[i] as usize];
             let lo = HEX_DECODE[bytes[i + 1] as usize];
-            if hi == 0xFF || lo == 0xFF {
+            if (hi | lo) >= 16 {
                 return Vec::new();
             }
             out.push((hi << 4) | lo);
@@ -218,10 +218,12 @@ mod octets {
         value.as_ref().len() as i64
     }
 
-    pub fn concat(left: Vec<u8>, right: Vec<u8>) -> Vec<u8> {
-        let mut out = Vec::with_capacity(left.len() + right.len());
-        out.extend_from_slice(&left);
-        out.extend_from_slice(&right);
+    pub fn concat(left: impl AsRef<[u8]>, right: impl AsRef<[u8]>) -> Vec<u8> {
+        let left_bytes = left.as_ref();
+        let right_bytes = right.as_ref();
+        let mut out = Vec::with_capacity(left_bytes.len() + right_bytes.len());
+        out.extend_from_slice(left_bytes);
+        out.extend_from_slice(right_bytes);
         out
     }
 
@@ -290,6 +292,9 @@ mod octets {
     }
 
     pub fn builder_finish(handle: SeedByteBuilder) -> Vec<u8> {
-        handle.data.borrow().clone()
+        match Rc::try_unwrap(handle.data) {
+            Ok(cell) => cell.into_inner(),
+            Err(shared) => shared.borrow().clone(),
+        }
     }
 }

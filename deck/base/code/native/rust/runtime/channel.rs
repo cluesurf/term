@@ -89,14 +89,25 @@ mod channel {
                 crate::__term_progressed();
                 return Poll::Ready(SeedDelivery { item: None });
             }
-            if let Some(ticket) = &self.ticket {
-                *ticket.borrow_mut() = Some(cx.waker().clone());
-            } else {
+            let should_enqueue = match &self.ticket {
+                Some(ticket) => {
+                    let mut slot = ticket.borrow_mut();
+                    let was_popped = slot.is_none();
+                    *slot = Some(cx.waker().clone());
+                    was_popped
+                }
+                None => false,
+            };
+            if should_enqueue {
+                if let Some(ticket) = &self.ticket {
+                    state.waiters.push_back(ticket.clone());
+                }
+            } else if self.ticket.is_none() {
                 let ticket = Rc::new(RefCell::new(Some(cx.waker().clone())));
                 state.waiters.push_back(ticket.clone());
-                drop(state);
                 self.ticket = Some(ticket);
             }
+            drop(state);
             Poll::Pending
         }
     }

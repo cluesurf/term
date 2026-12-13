@@ -1,6 +1,5 @@
-# THE SEPARATE BUILD, with cross-boundary early cutoff: what `term make` runs
+# THE SEPARATE BUILD, with cross-boundary early cutoff: what `term build` runs
 # (`--merged` is the whole-program build).
-# See note/project/term/compiler/incremental-compilation.md.
 #
 # The module graph the entry reaches splits into UNITS (its strongly connected
 # components, compile/unit-graph.tree),
@@ -583,6 +582,12 @@ form separate-run
   # Red-Green Salsa incremental query database tracking trivia-free CST hashes and
   # backdated unit surfaces across this separate build
   link query-database, like query-database
+  # per-run memo of trivia-free CST digests by file path so canonical keys never
+  # re-walk or re-hash the same CST multiple times within one build
+  link canonical-file-hashes
+    like hash
+      like text
+      like text
 
 # a carried shape or body as the run holds it: the unit it stands in, and its print
 form carried-at
@@ -613,6 +618,17 @@ form unit-state
   # the in-memory answer built on a cache miss, so answer-unit reuses it without
   # immediately re-parsing its JSON
   link built-answer, like maybe, like unit-answer
+  # cached `[...names-reached-indexed, slugs-field(units-named)]` tail shared
+  # across raw and canonical name-key computations for this unit
+  link reached-name-fields, like maybe, like list, like text
+  # cached canonical name keys keyed by `checked-as` so `write-canonical-entries`
+  # reuses the key computed during `try-canonical-named`
+  link canonical-named-keys
+    like hash
+      like text
+      like text
+  # cached canonical-reusability verdict for the current built answer
+  link built-canonical-reusable, like maybe, like boolean
 
 # the build a cache lookup runs on a miss: the unit, checked as `checked-as`
 form unit-job
@@ -1357,12 +1373,33 @@ task has-stamped-runtime-sites
 
   mark private
 
-  save emitted, emitted-files-stored(run, answer)
-  back
-    or contains(emitted, '__termRaised(')
-      or contains(emitted, '__termFrame(')
-        or contains(emitted, '__termTop(')
-          or(contains(emitted, '__site ='), contains(emitted, '__termCoverHit('))
+  sift answer.build
+    case some
+      link built
+      save files-only
+        make unit-build
+          bind files, built.files
+          bind stubs, make list
+          bind interface-hash, ''
+          bind defs, make none
+          bind docks, make none
+          bind roll, make none
+          bind warnings, make list
+          bind open-claims, make none
+          bind obligations, make none
+      save wrapped
+        make unit-answer
+          bind refused, make none
+          bind build, make some, files-only
+      save store, run.given.store
+      save emitted, store(wrapped)
+      back
+        or contains(emitted, '__termRaised(')
+          or contains(emitted, '__termFrame(')
+            or contains(emitted, '__termTop(')
+              or(contains(emitted, '__site ='), contains(emitted, '__termCoverHit('))
+    case none
+      back false
 
 # whether a unit answer may be stored or reused under canonical trivia-free keys:
 # must have zero diagnostics (no errors or warnings) AND zero line-stamped runtime
@@ -1403,8 +1440,9 @@ task is-clean-answer
       back false
 
 # Compute a file's trivia-free CST structural hash when it parses cleanly, falling
-# back to the canonical token-stream hash on parse failures, and record it in the
-# run's Red-Green Salsa query database so comment/whitespace edits backdate.
+# back to the canonical token-stream hash on parse failures, memoized once per
+# file on `run.canonical-file-hashes` so canonical key lookups never re-walk or
+# re-hash the same CST within one build.
 task cst-file-hash
   take run, like separate-run
   take file, like text
@@ -1414,6 +1452,9 @@ task cst-file-hash
   mark private
   mark roam
 
+  fork test, run.canonical-file-hashes.has(file)
+    hold
+      back run.canonical-file-hashes.get(file)
   save unit, get-or-default(run.by-file, file, run.source)
   save parse-of, run.given.parsed
   save parsed, parse-of(unit)
@@ -1424,10 +1465,8 @@ task cst-file-hash
       save digest, root-cst-hash-trivia-free(parsed.tree)
     miss
       save digest, canonical-content-hash(run.given.state.hashes, unit.text)
-  save outcome, set-query-input(run.query-database, 'source-cst:{file}', digest, digest)
-  fork test, parsed.ok
-    hold
-      sync-file-declarations-with-bump(run.query-database, file, parsed.tree, not(outcome.backdated))
+  run.canonical-file-hashes.set(file, digest)
+  set-query-input(run.query-database, 'source-cst:{file}', digest, digest)
   back digest
 
 # a file's canonical trivia-free part of the key: portable path plus trivia-free CST hash
@@ -1676,13 +1715,19 @@ task index-names
         take def
         walk def.gives
           take name
-          save places, get-or-default(run.name-index, name, make list)
           save placed
             make def-at
               bind unit, unit
               bind at, place
-          push(places, placed)
-          save run.name-index.{name}, places
+          fork test, run.name-index.has(name)
+            hold
+              save places, run.name-index.get(name)
+              push(places, placed)
+              save run.name-index.{name}, places
+            miss
+              save places, make list
+              push(places, placed)
+              save run.name-index.{name}, places
         save place, add(place, 1)
   back true
 
@@ -1809,18 +1854,22 @@ task unit-ranks
     save rank, add(rank, 1)
   back ranks
 
-# THE CACHE'S KEY, BY NAME (compile/names.tree): the fingerprints of only the
-# dependency definitions this unit can reach
-# by name, from the names its own modules write, read off the build's index
-task named-key-as
+# Compute and cache the reached dependency fingerprints and import-slugs tail for
+# one unit so `named-key-as` and `named-key-canonical-as` share one traversal.
+task reached-name-fields-of
   take run, like separate-run
   take state, like unit-state
-  take checked-as, like text
 
-  like text
+  like list, like text
 
   mark private
 
+  sift state.reached-name-fields
+    case some
+      link cached
+      back cached
+    case none
+      save nothing, 0
   save used, used-of(run, state)
   index-names(run, state.at)
 
@@ -1834,17 +1883,36 @@ task named-key-as
   walk reach-sorted(run, state.at)
     take d
     save sees.{d}, get-or-default(run.rank, d, 0)
+  save tail, make list
+  walk names-reached-indexed(run.name-index, run.unit-defs, sees, used, 1000000)
+    take one
+    push(tail, one)
+  # the import names of the units this one can import (units-named)
+  push(tail, slugs-field(run, units-named(run, state, used)))
+  save state.reached-name-fields, make some, tail
+  back tail
+
+# THE CACHE'S KEY, BY NAME (compile/names.tree): the fingerprints of only the
+# dependency definitions this unit can reach
+# by name, from the names its own modules write, read off the build's index
+task named-key-as
+  take run, like separate-run
+  take state, like unit-state
+  take checked-as, like text
+
+  like text
+
+  mark private
+
   save fields, make list
   push(fields, 'names')
 
   walk own-key(run, state, checked-as)
     take one
     push(fields, one)
-  walk names-reached-indexed(run.name-index, run.unit-defs, sees, used, 1000000)
+  walk reached-name-fields-of(run, state)
     take one
     push(fields, one)
-  # the import names of the units this one can import (units-named)
-  push(fields, slugs-field(run, units-named(run, state, used)))
   back hash-fields(fields)
 
 # the name key, through a pointer kept under the whole-surface key: the same surface
@@ -1869,7 +1937,7 @@ task named-key-of
   back named-key-as(run, state, checked-as)
 
 # the canonical name key: same dependency definitions as `named-key-as`, combined
-# with the unit's canonical trivia-free own key
+# with the unit's canonical trivia-free own key (memoized per `checked-as`)
 task named-key-canonical-as
   take run, like separate-run
   take state, like unit-state
@@ -1879,28 +1947,21 @@ task named-key-canonical-as
 
   mark private
 
-  save used, used-of(run, state)
-  index-names(run, state.at)
-
-  save sees
-    like hash
-      like number
-      like number
-    make hash
-  walk reach-sorted(run, state.at)
-    take d
-    save sees.{d}, get-or-default(run.rank, d, 0)
+  fork test, state.canonical-named-keys.has(checked-as)
+    hold
+      back state.canonical-named-keys.get(checked-as)
   save fields, make list
   push(fields, 'names-canon')
 
   walk own-key-canonical(run, state, checked-as)
     take one
     push(fields, one)
-  walk names-reached-indexed(run.name-index, run.unit-defs, sees, used, 1000000)
+  walk reached-name-fields-of(run, state)
     take one
     push(fields, one)
-  push(fields, slugs-field(run, units-named(run, state, used)))
-  back hash-fields(fields)
+  save digest, hash-fields(fields)
+  state.canonical-named-keys.set(checked-as, digest)
+  back digest
 
 # ---- the trace in the key (decision 103 item 4) ----
 #
@@ -2195,7 +2256,9 @@ task write-canonical-entries
   sift state.built-answer
     case some
       link built
-      fork test, not(is-canonically-reusable(run, built))
+      save reusable, is-canonically-reusable(run, built)
+      save state.built-canonical-reusable, make some, reusable
+      fork test, not(reusable)
         hold
           back false
       save given, run.given
@@ -3026,6 +3089,7 @@ task answer-unit
 
   save given, run.given
   save state.answering, checked-as
+  save state.built-canonical-reusable, make none
   save key, ''
   sift precomputed-key
     case some
@@ -3050,6 +3114,7 @@ task answer-unit
       save ran-before, state.ran
       save state.ran, false
       save state.built-answer, make none
+      save state.built-canonical-reusable, make none
       save job, job-of(run, state, checked-as)
       save cached-read, given.cached-read
       save verify-hit, given.verify-hit
@@ -3189,13 +3254,22 @@ task answer-unit
       save given.units.{key}, answer
       # Only populate `canon:{canon-key}` when we built or already computed
       # `canon-key`, so raw disk Step A hits never trigger canonical parsing.
-      fork test, and(allow-canon, and(or(state.ran, is-unequal(canon-key, '')), is-canonically-reusable(run, answer)))
+      fork test, and(allow-canon, or(state.ran, is-unequal(canon-key, '')))
         hold
-          fork test, is-equal(canon-key, '')
+          save reusable, false
+          sift state.built-canonical-reusable
+            case some
+              link known-reusable
+              save reusable, known-reusable
+            case none
+              save reusable, is-canonically-reusable(run, answer)
+          fork test, reusable
             hold
-              save canon-key, key-as-canonical(run, state, checked-as)
-          save canon-memo-key, 'canon:{canon-key}'
-          save given.units.{canon-memo-key}, answer
+              fork test, is-equal(canon-key, '')
+                hold
+                  save canon-key, key-as-canonical(run, state, checked-as)
+              save canon-memo-key, 'canon:{canon-key}'
+              save given.units.{canon-memo-key}, answer
   back answer
 
 # ---- the jobs the cache runs on a miss ----
@@ -3734,6 +3808,9 @@ task reach-of
         like number
         like boolean
     make list
+  save out-keys
+    like list, like list, like number
+    make list
   save ui, 0
 
   walk order
@@ -3752,21 +3829,37 @@ task reach-of
               hold
                 save deps-seen.{du}, true
                 push(deps, du)
+    # Sort direct dependencies descending by topological index so higher-index
+    # units are merged first and already-covered lower-index dependencies are
+    # skipped in O(1) via exact transitive reduction.
+    save ordered-deps, sort(deps, from-numbers)
     save reached
       like hash
         like number
         like boolean
       make hash
-    walk deps
-      take du
-      save reached.{du}, true
-      save further, get(out, du)
-      save further-units, like list, like number
-        further.keys()
-      walk further-units
-        take t
-        save reached.{t}, true
+    save reached-list
+      like list, like number
+      make list
+    save dep-cursor, ordered-deps.length
+    walk test
+      hook test, is-above(dep-cursor, 0)
+      hook hold
+        save dep-cursor, subtract(dep-cursor, 1)
+        save du, get(ordered-deps, dep-cursor)
+        fork test, reached.has(du)
+          hold
+            turn next
+        save reached.{du}, true
+        push(reached-list, du)
+        walk get(out-keys, du)
+          take t
+          fork test, not(reached.has(t))
+            hold
+              save reached.{t}, true
+              push(reached-list, t)
     push(out, reached)
+    push(out-keys, reached-list)
     save ui, add(ui, 1)
   back out
 
@@ -3930,6 +4023,7 @@ task compile-separate
       bind entry-program, make none
       bind twice-queue, make list
       bind query-database, make-query-database()
+      bind canonical-file-hashes, make hash
   save built, make list
   save reused, make list
 
@@ -4016,6 +4110,9 @@ task compile-separate
         bind answering, asked-first
         bind trace, make list
         bind built-answer, make none
+        bind reached-name-fields, make none
+        bind canonical-named-keys, make hash
+        bind built-canonical-reusable, make none
     save first-key, key-as(run, state, asked-first)
     push(closure-keys, first-key)
     save cached, answer-unit(run, state, asked-first, make some, first-key)

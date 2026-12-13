@@ -37,6 +37,9 @@ load @term/base/text
   find char-count
   find char-at
   find char-code-at
+  find rune-count
+  find rune-at
+  find rune-code-at
   find substring
   find index-of
   find starts-with
@@ -144,6 +147,58 @@ load ./proof-elide
   find empty-elision-facts
   find is-arith-elided
   find is-index-elided
+  find bit-and-lowering
+  find bit-and-rule-of
+  find bit-and-lowering-name
+
+load ../ir/operation
+  find is-base-bit-file
+
+load ./ts-preludes
+  find runtime-symbol-bitset
+  find empty-runtime-bitset
+  find mark-runtime-symbol
+  find mark-text-method
+  find mark-runtime-fallback-scan
+  find direct-runtime-imports-from-bitset
+
+load ./emission-document
+  find document
+  find rendered-document
+  find empty-document
+  find text-document
+  find verbatim-document
+  find pair-documents
+  find join-documents
+  find group-document
+  find indent-document
+  find line-document
+  find soft-line-document
+  find hard-line-document
+  find anchor-document
+  find separate-documents
+  find render-document
+
+load ./emission-plan
+  find emission-plan
+  find import-entry
+  find runtime-helper-entry
+  find declaration-entry
+  find export-entry
+  find typescript-target
+  find make-emission-plan
+  find make-declaration-entry
+  find add-plan-import
+  find add-plan-runtime-helper
+  find require-plan-helper
+  find add-plan-declaration
+  find add-plan-export
+
+load ./emission-file
+  find source-anchor
+  find legacy-chunk
+  find rendered-file
+  find assemble-emission-file
 
 load ../base/collection-helpers
   find has-text
@@ -515,6 +570,22 @@ form emit-state
         like boolean
   # proof-driven overflow and bounds elision state (computed once per module)
   link elision, like elision-facts
+  # incremental runtime helper bitset populated during emission
+  link runtime-bitset, like runtime-symbol-bitset
+  # resolved stdlib `@term/base/bit.bitwise-and` task names vs user-shadowed names
+  link stdlib-bit-and-tasks
+    like hash
+      like text
+      like boolean
+  link shadowed-bit-and-tasks
+    like hash
+      like text
+      like boolean
+  # O(1) lookup set matching `assigned-names` for the current task body
+  link assigned-set
+    like hash
+      like text
+      like boolean
 
 task new-emit-state
   take fieldless
@@ -573,6 +644,517 @@ task new-emit-state
       bind erased-masks, make hash
       bind erased-fn-params, make hash
       bind elision, empty-elision-facts()
+      bind runtime-bitset, empty-runtime-bitset()
+      bind stdlib-bit-and-tasks, make hash
+      bind shadowed-bit-and-tasks, make hash
+      bind assigned-set, make hash
+
+# Return the incrementally populated runtime helper bitset from `st`.
+task emit-state-runtime-bitset
+  take st, like emit-state
+
+  like runtime-symbol-bitset
+
+  back st.runtime-bitset
+
+task note-runtime-symbol
+  take st, like emit-state
+  take symbol, like text
+
+  mark private
+
+  mark-runtime-symbol(st.runtime-bitset, symbol)
+
+task note-text-method
+  take st, like emit-state
+  take method-name, like text
+
+  mark private
+
+  mark-text-method(st.runtime-bitset, method-name)
+
+task note-runtime-fallback
+  take st, like emit-state
+
+  mark private
+
+  mark-runtime-fallback-scan(st.runtime-bitset)
+
+task build-assigned-set
+  take names, like list, like text
+
+  like hash
+    like text
+    like boolean
+
+  mark private
+
+  save table, make hash
+  walk names
+    take name
+    save table.{name}, true
+  back table
+
+# ---- Wide 64-bit integer literal safety helpers ----
+
+task strip-leading-zero-digits
+  take unsigned-digits, like text
+
+  like text
+
+  mark private
+
+  save size, rune-count(unsigned-digits)
+  save position, 0
+  walk test
+    hook test, and(is-below(add(position, 1), size), is-equal(rune-code-at(unsigned-digits, position), 48))
+    hook hold
+      save position, add(position, 1)
+  fork test, is-equal(position, 0)
+    hold
+      back unsigned-digits
+  back substring(unsigned-digits, position, size)
+
+# Exact decimal check for whether `digits` falls outside IEEE-754 safe integer
+# bounds `[-9007199254740991, 9007199254740991]`.
+task is-outside-safe-integer-digits
+  take digits, like text
+
+  like boolean
+
+  fork test, is-equal(digits, '')
+    hold
+      back false
+  save magnitude, digits
+  fork test, starts-with(magnitude, '-')
+    hold
+      save magnitude, substring(magnitude, 1)
+  save clean, strip-leading-zero-digits(magnitude)
+  save size, rune-count(clean)
+  fork test, is-below(size, 16)
+    hold
+      back false
+  fork test, is-above(size, 16)
+    hold
+      back true
+  save limit, '9007199254740991'
+  save position, 0
+  walk test
+    hook test, is-below(position, 16)
+    hook hold
+      save digit-code, rune-code-at(clean, position)
+      save limit-code, rune-code-at(limit, position)
+      fork test, is-above(digit-code, limit-code)
+        hold
+          back true
+      fork test, is-below(digit-code, limit-code)
+        hold
+          back false
+      save position, add(position, 1)
+  back false
+
+task wide-integer-digits-of
+  take node, like expression
+
+  like text
+
+  mark private
+
+  sift node
+    case integer
+      link digits, name integer-digits
+      fork test, and(is-unequal(integer-digits, ''), is-outside-safe-integer-digits(integer-digits))
+        hold
+          back integer-digits
+      back ''
+    case unary
+      link op, name unary-op
+      link operand
+      fork test, is-unequal(to-text(unary-op), '-')
+        hold
+          back ''
+      sift operand
+        case integer
+          link digits, name inner-digits
+          fork test, and(is-unequal(inner-digits, ''), is-outside-safe-integer-digits(inner-digits))
+            hold
+              fork test, starts-with(inner-digits, '-')
+                hold
+                  back substring(inner-digits, 1)
+              back '-{inner-digits}'
+          back ''
+        miss back ''
+    miss back ''
+
+task is-float-expression
+  take node, like expression
+
+  like boolean
+
+  mark private
+
+  sift node
+    case float
+      back true
+    miss save nothing, 0
+  sift expression-type(node)
+    case some
+      link known
+      sift known
+        case float
+          back true
+        miss back false
+    case none
+      back false
+
+task bigint-operand-text
+  take node, like expression
+  take wide-digits, like text
+  take st, like emit-state
+  take facts, like emit-facts
+
+  like text
+
+  mark private
+
+  fork test, is-unequal(wide-digits, '')
+    hold
+      back '{wide-digits}n'
+  sift node
+    case integer
+      back '{integer-text(node)}n'
+    case unary
+      link op, name unary-op
+      link operand
+      fork test, is-equal(to-text(unary-op), '-')
+        hold
+          sift operand
+            case integer
+              back '-{integer-text(operand)}n'
+            miss save nothing, 0
+    miss save nothing, 0
+  back 'BigInt(Math.trunc({emit-expression(node, 0, st, facts)}))'
+
+# ---- Verified `@term/base/bit.bitwise-and` TypeScript lowering ----
+
+form bit-interval
+  link known, like boolean
+  link low, like number
+  link high, like number
+
+task unknown-bit-interval
+  like bit-interval
+
+  mark private
+
+  back
+    make bit-interval
+      bind known, false
+      bind low, 0
+      bind high, 0
+
+task is-local-or-parameter-callee
+  take callee, like expression
+
+  like boolean
+
+  mark private
+
+  sift callee
+    case variable
+      sift binding
+        case some
+          link found
+          sift found
+            case parameter
+              back true
+            case local
+              back true
+            case deferred
+              back true
+            miss back false
+        case none
+          back false
+    miss back false
+
+task is-stdlib-bit-and-bind
+  take one-bind, like statement
+
+  like boolean
+
+  mark private
+
+  sift one-bind
+    case
+      bind
+      fork test, is-unequal(params.length, 2)
+        hold
+          back false
+      fork test, and(is-unequal(name, 'bit-and'), not(starts-with(name, 'bit-and__')))
+        hold
+          back false
+      fork test, is-base-bit-file(span.file)
+        hold
+          back true
+      sift span.file
+        case some
+          back false
+        case none
+          walk targets
+            take target
+            fork test
+              and or(is-equal(target.env, 'node'), is-equal(target.env, 'browser'))
+                and(is-minimum(index-of(target.expression, 'BigInt.asIntN(64'), 0), is-minimum(index-of(target.expression, '&'), 0))
+              hold
+                back true
+          back false
+    miss back false
+
+task is-stdlib-bit-and-wrapper
+  take node, like statement
+  take facts, like emit-facts
+
+  like boolean
+
+  mark private
+
+  sift node
+    case function
+      link name, name function-name
+      link params, name function-params
+      link body, name function-body
+      fork test, is-unequal(function-params.length, 2)
+        hold
+          back false
+      fork test, and(is-unequal(function-name, 'bitwise-and'), not(starts-with(function-name, 'bitwise-and__')))
+        hold
+          back false
+      fork test, is-base-bit-file(statement-span(node).file)
+        hold
+          back true
+      fork test, is-unequal(function-body.length, 1)
+        hold
+          back false
+      save first-name, get(function-params, 0).name
+      save second-name, get(function-params, 1).name
+      sift get(function-body, 0)
+        case return
+          link value, name return-value
+          sift return-value
+            case some
+              link inner
+              sift inner
+                case call
+                  link callee, name inner-callee
+                  link args, name inner-args
+                  fork test, is-unequal(inner-args.length, 2)
+                    hold
+                      back false
+                  save inner-name, variable-callee(inner-callee)
+                  fork test, and(is-unequal(inner-name, ''), facts.binds.has(inner-name))
+                    hold
+                      fork test, is-stdlib-bit-and-bind(facts.binds.get(inner-name))
+                        hold
+                          back
+                            and is-equal(variable-callee(get(inner-args, 0)), first-name)
+                              is-equal(variable-callee(get(inner-args, 1)), second-name)
+                  back false
+                miss back false
+            case none
+              back false
+        miss back false
+    miss back false
+
+task is-verified-bit-and-call
+  take callee, like expression
+  take callee-name, like text
+  take argument-count, like number
+  take call-span, like span
+  take st, like emit-state
+  take facts, like emit-facts
+
+  like boolean
+
+  mark private
+
+  fork test, or(is-unequal(argument-count, 2), or(is-equal(callee-name, ''), is-local-or-parameter-callee(callee)))
+    hold
+      back false
+  fork test, st.shadowed-bit-and-tasks.has(callee-name)
+    hold
+      back false
+  fork test, and(facts.binds.has(callee-name), is-stdlib-bit-and-bind(facts.binds.get(callee-name)))
+    hold
+      back true
+  fork test, st.stdlib-bit-and-tasks.has(callee-name)
+    hold
+      back true
+  fork test, is-equal(callee-name, 'bitwise-and')
+    hold
+      back is-unequal(bit-and-lowering-name(bit-and-rule-of(st.elision, call-span)), 'fallback')
+  back false
+
+task static-bit-interval
+  take node, like expression
+  take st, like emit-state
+  take facts, like emit-facts
+
+  like bit-interval
+
+  mark private
+
+  sift node
+    case integer
+      link value, name integer-value
+      link digits, name integer-digits
+      fork test, and(is-unequal(integer-digits, ''), is-outside-safe-integer-digits(integer-digits))
+        hold
+          back unknown-bit-interval()
+      back
+        make bit-interval
+          bind known, true
+          bind low, integer-value
+          bind high, integer-value
+    case unary
+      link op, name unary-op
+      link operand
+      fork test, is-unequal(to-text(unary-op), '-')
+        hold
+          back unknown-bit-interval()
+      sift operand
+        case integer
+          link value, name inner-value
+          link digits, name inner-digits
+          fork test, and(is-unequal(inner-digits, ''), is-outside-safe-integer-digits(inner-digits))
+            hold
+              back unknown-bit-interval()
+          save negated, subtract(0, inner-value)
+          back
+            make bit-interval
+              bind known, true
+              bind low, negated
+              bind high, negated
+        miss back unknown-bit-interval()
+    case call
+      link callee, name inner-callee
+      link args, name inner-args
+      link span, name inner-span
+      save inner-name, variable-callee(inner-callee)
+      fork test, is-verified-bit-and-call(inner-callee, inner-name, inner-args.length, inner-span, st, facts)
+        hold
+          save inner-rule
+            classify-bit-and-operands get(inner-args, 0)
+              get(inner-args, 1)
+              inner-span
+              st
+              facts
+          fork test, is-equal(inner-rule, 'mask31')
+            hold
+              back
+                make bit-interval
+                  bind known, true
+                  bind low, 0
+                  bind high, 2147483647
+          fork test, is-equal(inner-rule, 'signed-pair')
+            hold
+              back
+                make bit-interval
+                  bind known, true
+                  bind low, -2147483648
+                  bind high, 2147483647
+          fork test, is-equal(inner-rule, 'mask32')
+            hold
+              back
+                make bit-interval
+                  bind known, true
+                  bind low, 0
+                  bind high, 4294967295
+      back unknown-bit-interval()
+    miss back unknown-bit-interval()
+
+# Classify a verified `@term/base/bit.bitwise-and` call into `mask31`,
+# `signed-pair`, `mask32`, or `fallback` by consulting `proof-elide` first and
+# falling back to exact constant-mask interval analysis.
+task classify-bit-and-operands
+  take left, like expression
+  take right, like expression
+  take call-span, like span
+  take st, like emit-state
+  take facts, like emit-facts
+
+  like text
+
+  save proven, bit-and-lowering-name(bit-and-rule-of(st.elision, call-span))
+  fork test, is-unequal(proven, 'fallback')
+    hold
+      back proven
+  save left-range, static-bit-interval(left, st, facts)
+  save right-range, static-bit-interval(right, st, facts)
+  save left-mask31
+    and left-range.known
+      and(is-minimum(left-range.low, 0), is-maximum(left-range.high, 2147483647))
+  save right-mask31
+    and right-range.known
+      and(is-minimum(right-range.low, 0), is-maximum(right-range.high, 2147483647))
+  fork test, or(left-mask31, right-mask31)
+    hold
+      back 'mask31'
+  save left-signed32
+    and left-range.known
+      and(is-minimum(left-range.low, -2147483648), is-maximum(left-range.high, 2147483647))
+  save right-signed32
+    and right-range.known
+      and(is-minimum(right-range.low, -2147483648), is-maximum(right-range.high, 2147483647))
+  fork test, and(left-signed32, right-signed32)
+    hold
+      back 'signed-pair'
+  save left-mask32
+    and left-range.known
+      and(is-minimum(left-range.low, 0), is-maximum(left-range.high, 4294967295))
+  save right-mask32
+    and right-range.known
+      and(is-minimum(right-range.low, 0), is-maximum(right-range.high, 4294967295))
+  fork test, or(left-mask32, right-mask32)
+    hold
+      back 'mask32'
+  back 'fallback'
+
+task wrap-bit-and-operand
+  take operand-text, like text
+
+  like text
+
+  mark private
+
+  fork test, is-primary(operand-text)
+    hold
+      back operand-text
+  back '({operand-text})'
+
+# Render a certified TypeScript bitwise-and expression for `rule` (`mask31`,
+# `signed-pair`, or `mask32`) with strict operand and outer parenthesization.
+task render-bit-and-rule
+  take rule, like text
+  take left-text, like text
+  take right-text, like text
+  take parent-precedence, like number
+
+  like text
+
+  save left-safe, wrap-bit-and-operand(left-text)
+  save right-safe, wrap-bit-and-operand(right-text)
+  fork test, is-equal(rule, 'mask32')
+    hold
+      save unsigned-expression, '({left-safe} & {right-safe}) >>> 0'
+      fork test, is-above(parent-precedence, 0)
+        hold
+          back '({unsigned-expression})'
+      back unsigned-expression
+  save signed-expression, '{left-safe} & {right-safe}'
+  fork test, is-above(parent-precedence, 0)
+    hold
+      back '({signed-expression})'
+  back signed-expression
 
 # ---- zero-cost proof / Prop / mult-0 erasure predicates ----
 task ts-is-erased-record-type

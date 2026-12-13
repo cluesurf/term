@@ -14,8 +14,20 @@ load ../support/running
 
 load ../support/compiling
   find compile-choice
+  find compile-outcome
   find compile-text
   find emit-text
+
+load ../support/walking
+  find field-of
+  find nodes-of
+
+load @term/compiler/compile/proof-elide
+  find bit-and-rule-text
+  find compute-elision-facts
+  find elision-facts
+  find has-proven-bit-and-rule
+  find is-arith-elided
 
 load @term/base/bytes
   find to-text
@@ -239,3 +251,394 @@ test '10,238-pair differential shift verification matches reference BigInt oracl
   want hold, is-maximum(result.widest-column, 96)
   want hold, is-equal(result.exit-code, 0)
   want hold, contains(result.output, 'checked=10238')
+
+# Boundary semantics, negative OR control, precedence, and left-to-right order
+host bit-and-edge-module
+  role term
+    load @term/base/list
+      find list
+      find join
+
+    form trace-buffer
+      mark shared
+      link entries, like list, like text
+
+    task record-first
+      take trace, like trace-buffer
+      like number
+      trace.entries.push('a')
+      back 4294967297
+
+    task record-second
+      take trace, like trace-buffer
+      like number
+      trace.entries.push('b')
+      back 255
+
+    task run
+      like text
+
+      save boundary, bitwise-and(-9007199254740991, -2)
+      save or-control, bitwise-or(4294967296, 255)
+      save grouped, bitwise-and(bitwise-or(256, 15), 255)
+      save wide-zero, bitwise-and(4294967296, 255)
+      save wide-one, bitwise-and(4294967297, 255)
+      save unsigned-mask, bitwise-and(-1, 4294967295)
+      save trace, make trace-buffer, bind entries, make list
+      save ordered, bitwise-and(record-first(trace), record-second(trace))
+      save order-text, join(trace.entries, ',')
+      back '\{boundary\} \{or-control\} \{grouped\} \{wide-zero\} \{wide-one\} \{unsigned-mask\} \{ordered\} \{order-text\}'
+
+host bit-and-edge-expected, '-9007199254740992 4294967551 15 0 1 4294967295 1 a,b'
+
+# User-defined `bitwise-and` shadows the builtin and must never be rewritten
+host shadowed-bit-and-module
+  role term
+    task bitwise-and
+      take left, like number
+      take right, like number
+      like number
+      back add(left, right)
+
+    task masked-shadow
+      take value, like number
+      like number
+      back bitwise-and(value, 255)
+
+    task run
+      like text
+      back '\{masked-shadow(100)\}'
+
+test 'bitwise-and boundary -2^53, negative OR control, precedence, and left-to-right order'
+  take backend, like text
+    walk backends()
+  host folder, temp-folder('term-bit-and-edge-')
+  host ran, run-text(bit-and-edge-module, backend, folder, 'bit-and-edge')
+  fork test, is-equal(ran.state, 'skipped')
+    hold
+      skip 'the backend\'s toolchain is not installed'
+  want hold, is-equal(ran.state, 'ran')
+  want hold, is-equal(ran.output, bit-and-edge-expected)
+
+test 'user-shadowed bitwise-and keeps user semantics across backends'
+  take backend, like text
+    walk backends()
+  host folder, temp-folder('term-bit-and-shadow-')
+  host ran, run-text(shadowed-bit-and-module, backend, folder, 'bit-and-shadow')
+  fork test, is-equal(ran.state, 'skipped')
+    hold
+      skip 'the backend\'s toolchain is not installed'
+  want hold, is-equal(ran.state, 'ran')
+  want hold, is-equal(ran.output, '355')
+
+host bit-and-elision-fixture
+  role term
+    task masked-31
+      take value, like number
+      like number
+      save masked, bitwise-and(value, 255)
+      back add(masked, 1)
+
+    task masked-32
+      take value, like number
+      like number
+      save masked, bitwise-and(value, 4294967295)
+      back add(masked, 1)
+
+    task signed-pair-and
+      take left, like number
+      take right, like number
+      like number
+      fork test
+        and and(is-minimum(left, -2147483648), is-maximum(left, 2147483647))
+          and(is-minimum(right, -2147483648), is-maximum(right, 2147483647))
+        hold
+          save both, bitwise-and(left, right)
+          back add(both, 1)
+      back 0
+
+    task unmasked-wide
+      take left, like number
+      take right, like number
+      like number
+      save combined, bitwise-and(left, right)
+      back subtract(combined, 1)
+
+    task negative-boundary-wide
+      take left, like number
+      take right, like number
+      like number
+      fork test
+        and and(is-minimum(left, -9007199254740991), is-maximum(left, -1))
+          and(is-minimum(right, -9007199254740991), is-maximum(right, -1))
+        hold
+          save combined, bitwise-and(left, right)
+          back subtract(combined, 1)
+      back 0
+
+task find-function-node
+  take program, like dynamic
+  take name, like text
+
+  like dynamic
+
+  walk program
+    take statement-node, like dynamic
+    fork test
+      and is-equal(field-of(statement-node, 'form'), 'function')
+        is-equal(field-of(statement-node, 'name'), name)
+      hold
+        back statement-node
+  halt 'function {name} not found'
+
+task first-bit-and-rule
+  take facts, like elision-facts
+  take scope, like dynamic
+
+  like text
+
+  walk nodes-of(scope, 'call')
+    take call-node, like dynamic
+    save callee, field-of(call-node, 'callee')
+    save callee-name, field-of(callee, 'name')
+    fork test, or(is-equal(callee-name, 'bitwise-and'), is-equal(callee-name, 'bit-and'))
+      hold
+        back bit-and-rule-text(facts, field-of(call-node, 'span'))
+  back 'missing'
+
+task first-bit-and-proven
+  take facts, like elision-facts
+  take scope, like dynamic
+
+  like boolean
+
+  walk nodes-of(scope, 'call')
+    take call-node, like dynamic
+    save callee, field-of(call-node, 'callee')
+    save callee-name, field-of(callee, 'name')
+    fork test, or(is-equal(callee-name, 'bitwise-and'), is-equal(callee-name, 'bit-and'))
+      hold
+        back has-proven-bit-and-rule(facts, field-of(call-node, 'span'))
+  back false
+
+task count-elided-binary
+  take facts, like elision-facts
+  take scope, like dynamic
+  take operator, like text
+
+  like number
+
+  save total, 0
+
+  walk nodes-of(scope, 'binary')
+    take node, like dynamic
+    fork test, is-equal(field-of(node, 'op'), operator)
+      hold
+        fork test, is-arith-elided(facts, field-of(node, 'span'))
+          hold
+            save total, add(total, 1)
+  back total
+
+task compile-for-elision
+  take source, like text
+  take optimize-flag, like boolean
+
+  like compile-outcome
+
+  save choice
+    make compile-choice
+      bind file, 'main.tree'
+      bind lean, true
+      bind stdlib, 'node'
+      bind env, 'node'
+      bind optimize, optimize-flag
+  save outcome, compile-text(source, choice)
+  fork test, not(outcome.ok)
+    hold
+      halt 'compile failed for bit-and elision fixture'
+  back outcome
+
+test 'proof-elide classifies mask31, mask32, signed-pair, and enforces -2^53 soundness guard'
+  save unoptimized, compile-for-elision(bit-and-elision-fixture, false)
+  save facts, compute-elision-facts(unoptimized.program)
+
+  save fn-mask31, find-function-node(unoptimized.program, 'masked-31')
+  want hold, is-equal(first-bit-and-rule(facts, fn-mask31), 'mask31')
+  want hold, first-bit-and-proven(facts, fn-mask31)
+  want hold, is-equal(count-elided-binary(facts, fn-mask31, '+'), 1)
+
+  save fn-mask32, find-function-node(unoptimized.program, 'masked-32')
+  want hold, is-equal(first-bit-and-rule(facts, fn-mask32), 'mask32')
+  want hold, first-bit-and-proven(facts, fn-mask32)
+  want hold, is-equal(count-elided-binary(facts, fn-mask32, '+'), 1)
+
+  save fn-signed, find-function-node(unoptimized.program, 'signed-pair-and')
+  want hold, is-equal(first-bit-and-rule(facts, fn-signed), 'signed-pair')
+  want hold, first-bit-and-proven(facts, fn-signed)
+  want hold, is-equal(count-elided-binary(facts, fn-signed, '+'), 1)
+
+  save fn-wide, find-function-node(unoptimized.program, 'unmasked-wide')
+  want hold, is-equal(first-bit-and-rule(facts, fn-wide), 'fallback')
+  want hold, not(first-bit-and-proven(facts, fn-wide))
+  want hold, is-equal(count-elided-binary(facts, fn-wide, '-'), 0)
+
+  save fn-negative, find-function-node(unoptimized.program, 'negative-boundary-wide')
+  want hold, is-equal(first-bit-and-rule(facts, fn-negative), 'fallback')
+  want hold, not(first-bit-and-proven(facts, fn-negative))
+  want hold, is-equal(count-elided-binary(facts, fn-negative, '-'), 0)
+
+test 'proof-elide keeps canonical bitwise-and identity after simplify inlining and rejects user shadow'
+  save optimized, compile-for-elision(bit-and-elision-fixture, true)
+  save opt-facts, compute-elision-facts(optimized.program)
+  save fn-opt-mask31, find-function-node(optimized.program, 'masked-31')
+  want hold, is-equal(first-bit-and-rule(opt-facts, fn-opt-mask31), 'mask31')
+  want hold, first-bit-and-proven(opt-facts, fn-opt-mask31)
+
+  save shadowed, compile-for-elision(shadowed-bit-and-module, false)
+  save shadow-facts, compute-elision-facts(shadowed.program)
+  save fn-shadow, find-function-node(shadowed.program, 'masked-shadow')
+  want hold, is-equal(first-bit-and-rule(shadow-facts, fn-shadow), 'fallback')
+  want hold, not(first-bit-and-proven(shadow-facts, fn-shadow))
+
+host bit-and-differential-module
+  role term
+    task exported-bit-and
+      take left, like number
+      take right, like number
+      like number
+      back bitwise-and(left, right)
+
+    task exported-mask31
+      take value, like number
+      like number
+      back bitwise-and(value, 255)
+
+    task exported-mask32
+      take value, like number
+      like number
+      back bitwise-and(value, 4294967295)
+
+    task exported-signed-pair
+      take left, like number
+      take right, like number
+      like number
+      fork test
+        and and(is-minimum(left, -2147483648), is-maximum(left, 2147483647))
+          and(is-minimum(right, -2147483648), is-maximum(right, 2147483647))
+        hold
+          back bitwise-and(left, right)
+      back bitwise-and(left, right)
+
+    task exported-precedence
+      take left, like number
+      take right, like number
+      like number
+      back bitwise-and(bitwise-or(left, right), 255)
+
+    task exported-bit-or
+      take left, like number
+      take right, like number
+      like number
+      back bitwise-or(left, right)
+
+task run-bit-and-differential-check
+  like differential-result
+
+  save choice
+    make compile-choice
+      bind env, 'node'
+      bind project, '.'
+      bind project-env, 'node'
+  save compiled, compile-text(bit-and-differential-module, choice)
+
+  fork test, not(compiled.ok)
+    hold
+      back
+        make differential-result
+          bind compiled-ok, false
+          bind widest-column, 999
+          bind exit-code, 1
+          bind output, ''
+  save emitted, emit-text(compiled, 'typescript')
+  save widest, 0
+
+  walk split(emitted, '\n')
+    take line
+    save width, rune-count(line)
+    fork test, is-above(width, widest)
+      hold
+        save widest, width
+  save folder, temp-folder('term-bit-and-diff-')
+  save module-file, path-join(folder, 'bit-and-emitted.ts')
+  save harness-file, path-join(folder, 'check-and.mjs')
+  save wrote-module, write-path(module-file, emitted)
+  save harness-lines, make list
+  push(harness-lines, 'import assert from "node:assert/strict"')
+  push harness-lines
+    'import \{ exportedBitAnd, exportedMask31, exportedMask32, exportedSignedPair, exportedPrecedence, exportedBitOr \} from "./bit-and-emitted.ts"'
+  push(harness-lines, 'const refBitAnd = (a, b) => Number(BigInt.asIntN(64, BigInt(Math.trunc(a)) & BigInt(Math.trunc(b))))')
+  push(harness-lines, 'const refBitOr = (a, b) => Number(BigInt.asIntN(64, BigInt(Math.trunc(a)) | BigInt(Math.trunc(b))))')
+  push(harness-lines, 'assert.strictEqual(exportedBitAnd(-9007199254740991, -2), -9007199254740992)')
+  push(harness-lines, 'assert.strictEqual(Number.isSafeInteger(exportedBitAnd(-9007199254740991, -2)), false)')
+  push(harness-lines, 'assert.strictEqual(exportedBitOr(4294967296, 255), 4294967551)')
+  push(harness-lines, 'assert.strictEqual(exportedPrecedence(256, 15), 15)')
+  push(harness-lines, 'assert(Object.is(exportedMask31(-0), 0))')
+  push(harness-lines, 'assert(Object.is(exportedMask32(-0), 0))')
+  push(harness-lines, 'let checked = 0')
+  push(harness-lines, 'function checkPair(a, b) \{')
+  push(harness-lines, '  assert.strictEqual(exportedBitAnd(a, b), refBitAnd(a, b), "and " + String([a, b]))')
+  push(harness-lines, '  assert.strictEqual(exportedSignedPair(a, b), refBitAnd(a, b), "signed " + String([a, b]))')
+  push(harness-lines, '  assert.strictEqual(exportedPrecedence(a, b), refBitAnd(refBitOr(a, b), 255), "prec " + String([a, b]))')
+  push(harness-lines, '  checked++')
+  push(harness-lines, '\}')
+  push(harness-lines, 'const edges = [0, 1, -1, 2, -2, 255, -256, 2147483647, -2147483648, 2147483648, -2147483649, 4294967295, 4294967296, -4294967296, 9007199254740991, -9007199254740991, -4503599627370496, 4503599627370495]')
+  push(harness-lines, 'for (const a of edges) \{')
+  push(harness-lines, '  assert.strictEqual(exportedMask31(a), refBitAnd(a, 255), "mask31 " + String(a))')
+  push(harness-lines, '  assert.strictEqual(exportedMask32(a), refBitAnd(a, 4294967295), "mask32 " + String(a))')
+  push(harness-lines, '  for (const b of edges) checkPair(a, b)')
+  push(harness-lines, '\}')
+  push(harness-lines, 'let state = 1337')
+  push(harness-lines, 'function nextWord() \{ state = (Math.imul(1664525, state) + 1013904223) >>> 0; return state \}')
+  push(harness-lines, 'function nextSafe() \{')
+  push(harness-lines, '  const hi = (nextWord() & 0x1fffff) - 0x100000')
+  push(harness-lines, '  const lo = nextWord()')
+  push(harness-lines, '  const value = hi * 4294967296 + lo')
+  push(harness-lines, '  return value === -9007199254740992 ? -9007199254740991 : value')
+  push(harness-lines, '\}')
+  push(harness-lines, 'for (let i = 0; i < 50000; i++) \{')
+  push(harness-lines, '  const a = nextSafe()')
+  push(harness-lines, '  const b = nextSafe()')
+  push(harness-lines, '  checkPair(a, b)')
+  push(harness-lines, '  if (i < 1000) \{')
+  push(harness-lines, '    assert.strictEqual(exportedMask31(a), refBitAnd(a, 255))')
+  push(harness-lines, '    assert.strictEqual(exportedMask32(a), refBitAnd(a, 4294967295))')
+  push(harness-lines, '  \}')
+  push(harness-lines, '\}')
+  push(harness-lines, 'console.log("checked=" + checked)')
+  save wrote-harness, write-path(harness-file, '{join(harness-lines, '\n')}\n')
+
+  fork test, or(not(wrote-module), not(wrote-harness))
+    hold
+      back
+        make differential-result
+          bind compiled-ok, false
+          bind widest-column, widest
+          bind exit-code, 1
+          bind output, ''
+  save node-args, make list
+  push(node-args, '--experimental-strip-types')
+  push(node-args, '--disable-warning=ExperimentalWarning')
+  push(node-args, harness-file)
+  save ran, run-wait('node', node-args, '', '')
+  back
+    make differential-result
+      bind compiled-ok, true
+      bind widest-column, widest
+      bind exit-code, ran.code
+      bind output, '{to-text(ran.output)}{to-text(ran.error)}'
+
+test '50,324-pair differential bitwise-and verification matches BigInt oracle on node'
+  save result, run-bit-and-differential-check()
+  want hold, result.compiled-ok
+  want hold, is-equal(result.exit-code, 0)
+  want hold, contains(result.output, 'checked=50324')

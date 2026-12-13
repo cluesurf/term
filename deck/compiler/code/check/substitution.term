@@ -49,10 +49,11 @@ form trail-entry
     link id, like number
     link existed, like boolean
 
-# a checkpoint capturing the trail depth and fresh-variable counter
+# a checkpoint capturing the trail depth, fresh-variable counter, and obligation count
 form substitution-snapshot
   link trail-index, like number
   link saved-next, like number
+  link saved-obligations, like number
 
 form substitution
   mark shared
@@ -233,6 +234,7 @@ task snapshot-substitution
     make substitution-snapshot
       bind trail-index, sub.trail.length
       bind saved-next, sub.next
+      bind saved-obligations, sub.pending-index-obligations.length
 
 task commit-substitution
   take sub, like substitution
@@ -303,6 +305,10 @@ task rollback-substitution
             miss
               sub.rigid.remove(id)
   save sub.next, snapshot.saved-next
+  walk test
+    hook test, is-above(sub.pending-index-obligations.length, snapshot.saved-obligations)
+    hook hold
+      sub.pending-index-obligations.pop()
   fork test, is-above(sub.snapshot-depth, 0)
     hold
       save sub.snapshot-depth, subtract(sub.snapshot-depth, 1)
@@ -335,8 +341,10 @@ task variable-id
     miss back -1
 
 # follow variable bindings to the current best type, compressing the path so later
-# lookups are O(1). Skips mutating path compression while inside a speculative
-# snapshot so rollback leaves `sub.bindings` byte-for-byte identical.
+# lookups are O(1). Peels concrete, 0-hop unbound, and 1-hop bound fast paths
+# before allocating any scratch list, and skips mutating path compression while
+# inside a speculative snapshot so rollback leaves `sub.bindings` byte-for-byte
+# identical.
 task resolve-type
   take sub, like substitution
   take given, like type
@@ -345,10 +353,43 @@ task resolve-type
 
   mark roam
 
-  save chain, make list
-  save current, given
+  save first-id, variable-id(given)
+  fork test, is-below(first-id, 0)
+    hold
+      back given
+  fork test, not(sub.bindings.has(first-id))
+    hold
+      back given
+  save next-type, sub.bindings.get(first-id)
+  save second-id, variable-id(next-type)
+  fork test, or(is-below(second-id, 0), not(sub.bindings.has(second-id)))
+    hold
+      back next-type
+  save current, sub.bindings.get(second-id)
+  fork test, is-equal(sub.snapshot-depth, 0)
+    hold
+      save chain, make list
+      push(chain, first-id)
+      save previous-id, second-id
+      save going, true
+      walk test
+        hook test, going
+        hook hold
+          save going, false
+          save bound, variable-id(current)
+          fork test, is-minimum(bound, 0)
+            hold
+              fork test, sub.bindings.has(bound)
+                hold
+                  push(chain, previous-id)
+                  save previous-id, bound
+                  save current, sub.bindings.get(bound)
+                  save going, true
+      walk chain
+        take link-id
+        save sub.bindings.{link-id}, current
+      back current
   save going, true
-
   walk test
     hook test, going
     hook hold
@@ -358,14 +399,8 @@ task resolve-type
         hold
           fork test, sub.bindings.has(bound)
             hold
-              push(chain, bound)
               save current, sub.bindings.get(bound)
               save going, true
-  fork test, is-equal(sub.snapshot-depth, 0)
-    hold
-      walk chain
-        take link-id
-        save sub.bindings.{link-id}, current
   back current
 
 # does variable `id` appear within `type`? (prevents building an infinite type)
@@ -378,8 +413,45 @@ task occurs-in
 
   mark roam
 
-  save stack, make list
-  push(stack, given)
+  save first, resolve-type(sub, given)
+  sift first
+    case variable
+      link other
+      back is-equal(other, id)
+    case function
+      save stack, make list
+      walk params
+        take param
+        push(stack, param)
+      push(stack, result)
+      back occurs-in-stack(sub, id, stack)
+    case array
+      save stack, make list
+      push(stack, element)
+      back occurs-in-stack(sub, id, stack)
+    case map
+      save stack, make list
+      push(stack, key)
+      push(stack, value)
+      back occurs-in-stack(sub, id, stack)
+    case named
+      save stack, make list
+      walk args
+        take arg
+        push(stack, arg)
+      back occurs-in-stack(sub, id, stack)
+    miss back false
+
+task occurs-in-stack
+  take sub, like substitution
+  take id, like number
+  take stack, like list, like type
+
+  like boolean
+
+  mark private
+  mark roam
+
   save steps, 0
   save budget, 10000
 

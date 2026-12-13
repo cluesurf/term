@@ -1,0 +1,347 @@
+# Compact versioned binary unit framing for cached compiler unit artifacts.
+#
+# Binary envelope layout (42-byte fixed header followed by payload bytes):
+#
+# - bytes 0..3   magic ASCII bytes ("TUC1" = 84, 85, 67, 49)
+# - byte  4      envelope format version (1)
+# - byte  5      codec flag (0 = raw UTF-8, 1 = zstd-compressed UTF-8)
+# - bytes 6..9   unsigned 32-bit big-endian payload byte length
+# - bytes 10..41 raw 32-byte SHA-256 digest of the uncompressed UTF-8 payload
+# - bytes 42..   payload bytes (raw UTF-8 or zstd frame)
+#
+# Every decode checks magic, version, codec, declared length, bounded output size,
+# SHA-256 content integrity, and strict UTF-8 validity, failing open with `none`
+# on any truncation, corruption, or version mismatch.
+load @term/base/boolean
+  find not
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/bytes
+  find from-text, name bytes-from-text
+  find decode-utf8
+  find from-byte-list
+  find to-byte-list
+  find from-hex
+  find to-hex
+  find to-base64
+  find parse-base64
+  find length, name byte-length
+  find join-bytes
+  find slice, name slice-bytes
+
+load @term/base/text
+  find starts-with
+  find substring
+  find char-count
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @term/base/cryptography/digest
+  find digest-sha256-bytes-text
+
+load @term/base/zstd
+  find zstd
+  find unzstd-within
+
+# Summary of one encoded binary unit frame for size and compression telemetry.
+form unit-frame-summary
+  link raw-bytes, like number
+  link encoded-bytes, like number
+  link compressed, like boolean
+  link digest, like text
+
+# Decoded binary unit frame carrying verified text and content digest.
+form decoded-unit-frame
+  link payload-text, like text
+  link digest, like text
+  link compressed, like boolean
+  link encoded-bytes, like number
+
+# Current binary envelope format version.
+task unit-frame-version
+  like number
+
+  back 1
+
+# Fixed binary header size in bytes (4 magic + 1 version + 1 codec + 4 length + 32 sha256).
+task unit-frame-header-length
+  like number
+
+  back 42
+
+# Prefix marking a base64-transported binary frame inside text-typed cache slots.
+task unit-frame-text-prefix
+  like text
+
+  back 'TUC1:'
+
+# Default upper bound on decompressed unit bytes (64 MiB).
+task default-maximum-unit-bytes
+  like number
+
+  back 67108864
+
+# Minimum uncompressed payload size worth attempting zstd compression.
+task compression-threshold-bytes
+  like number
+
+  mark private
+
+  back 256
+
+# Encode an unsigned 32-bit big-endian integer into 4 bytes.
+task append-uint32-big-endian
+  take target, like list, like number
+  take value, like number
+
+  like void
+
+  mark private
+
+  target.push(bitwise-and(unsigned-shift-right(value, 24), 255))
+  target.push(bitwise-and(unsigned-shift-right(value, 16), 255))
+  target.push(bitwise-and(unsigned-shift-right(value, 8), 255))
+  target.push(bitwise-and(value, 255))
+
+# Decode an unsigned 32-bit big-endian integer from 4 bytes starting at `offset`.
+task read-uint32-big-endian
+  take octets, like list, like number
+  take offset, like number
+
+  like number
+
+  mark private
+
+  save byte-zero, get(octets, offset)
+  save byte-one, get(octets, add(offset, 1))
+  save byte-two, get(octets, add(offset, 2))
+  save byte-three, get(octets, add(offset, 3))
+  save high-half
+    add(multiply(byte-zero, 16777216), multiply(byte-one, 65536))
+  save low-half
+    bitwise-or(shift-left(byte-two, 8), byte-three)
+  back add(high-half, low-half)
+
+# Compute canonical lowercase hex SHA-256 digest of a unit payload string.
+task unit-frame-digest
+  take payload-text, like text
+
+  like text
+
+  back digest-sha256-bytes-text(bytes-from-text(payload-text))
+
+# Whether a byte buffer begins with the TUC1 binary unit frame magic header.
+task is-binary-unit-frame
+  take frame-bytes, like bytes
+
+  like boolean
+
+  fork test, is-below(byte-length(frame-bytes), unit-frame-header-length())
+    hold
+      back false
+  save prefix, to-byte-list(slice-bytes(frame-bytes, 0, 6))
+  fork test, is-below(prefix.length, 6)
+    hold
+      back false
+  back
+    and is-equal(get(prefix, 0), 84)
+      and is-equal(get(prefix, 1), 85)
+        and is-equal(get(prefix, 2), 67)
+          and is-equal(get(prefix, 3), 49)
+            is-equal(get(prefix, 4), unit-frame-version())
+
+# Whether a text cache entry carries a framed binary payload (`TUC1:<base64>`).
+task is-framed-unit-text
+  take stored-text, like text
+
+  like boolean
+
+  back starts-with(stored-text, unit-frame-text-prefix())
+
+# Encode a UTF-8 unit payload into a compact, versioned, SHA-256-authenticated binary frame.
+task encode-unit-frame
+  take payload-text, like text
+  take compress, like boolean
+    fall true
+
+  like bytes
+
+  save raw-bytes, bytes-from-text(payload-text)
+  save raw-size, byte-length(raw-bytes)
+  save digest-hex, digest-sha256-bytes-text(raw-bytes)
+  save digest-bytes, from-hex(digest-hex)
+  save codec, 0
+  save body-bytes, raw-bytes
+
+  fork test, and(compress, is-minimum(raw-size, compression-threshold-bytes()))
+    hold
+      fork
+        mark unsafe
+        save packed, zstd(raw-bytes)
+        fork test, is-below(byte-length(packed), raw-size)
+          hold
+            save codec, 1
+            save body-bytes, packed
+      halt take
+        take problem
+        save codec, 0
+        save body-bytes, raw-bytes
+
+  save header-numbers, make list
+  header-numbers.push(84)
+  header-numbers.push(85)
+  header-numbers.push(67)
+  header-numbers.push(49)
+  header-numbers.push(unit-frame-version())
+  header-numbers.push(codec)
+  append-uint32-big-endian(header-numbers, byte-length(body-bytes))
+
+  save chunks, make list
+  chunks.push(from-byte-list(header-numbers))
+  chunks.push(digest-bytes)
+  chunks.push(body-bytes)
+  back join-bytes(chunks)
+
+# Inspect size, compression, and digest metrics of an encoded binary unit frame.
+task summarize-unit-frame
+  take payload-text, like text
+  take compress, like boolean
+    fall true
+
+  like unit-frame-summary
+
+  save raw-bytes, bytes-from-text(payload-text)
+  save encoded, encode-unit-frame(payload-text, compress)
+  save header, to-byte-list(slice-bytes(encoded, 0, 6))
+  save was-compressed, and(is-minimum(header.length, 6), is-equal(get(header, 5), 1))
+  back
+    make unit-frame-summary
+      bind raw-bytes, byte-length(raw-bytes)
+      bind encoded-bytes, byte-length(encoded)
+      bind compressed, was-compressed
+      bind digest, digest-sha256-bytes-text(raw-bytes)
+
+# Decode and SHA-256 verify a binary unit frame, failing open with `none` on any error.
+task decode-unit-frame-detailed
+  take frame-bytes, like bytes
+  take maximum-bytes, like number
+    fall default-maximum-unit-bytes()
+
+  like maybe, like decoded-unit-frame
+
+  save total-length, byte-length(frame-bytes)
+  save header-size, unit-frame-header-length()
+  fork test, is-below(total-length, header-size)
+    hold
+      back make none
+  fork test, not(is-binary-unit-frame(frame-bytes))
+    hold
+      back make none
+
+  save meta-bytes, to-byte-list(slice-bytes(frame-bytes, 0, 10))
+  save codec, get(meta-bytes, 5)
+  save declared-length, read-uint32-big-endian(meta-bytes, 6)
+  save body-length, subtract(total-length, header-size)
+
+  fork test, is-unequal(declared-length, body-length)
+    hold
+      back make none
+  fork test, and(is-unequal(codec, 0), is-unequal(codec, 1))
+    hold
+      back make none
+
+  save expected-digest, to-hex(slice-bytes(frame-bytes, 10, header-size))
+  save body-slice, slice-bytes(frame-bytes, header-size, total-length)
+  save uncompressed, body-slice
+  save failed-inflate, false
+
+  fork test, is-equal(codec, 1)
+    hold
+      fork
+        mark unsafe
+        save uncompressed, unzstd-within(body-slice, maximum-bytes)
+      halt take
+        take problem
+        save failed-inflate, true
+    miss
+      fork test, is-above(body-length, maximum-bytes)
+        hold
+          back make none
+
+  fork test, failed-inflate
+    hold
+      back make none
+
+  save actual-digest, digest-sha256-bytes-text(uncompressed)
+  fork test, is-unequal(actual-digest, expected-digest)
+    hold
+      back make none
+
+  sift decode-utf8(uncompressed)
+    case some
+      link verified-text
+      back
+        make some
+          make decoded-unit-frame
+            bind payload-text, verified-text
+            bind digest, actual-digest
+            bind compressed, is-equal(codec, 1)
+            bind encoded-bytes, total-length
+    case none
+      back make none
+
+# Decode and hash-verify a binary unit frame directly to its UTF-8 text payload.
+task decode-unit-frame
+  take frame-bytes, like bytes
+  take maximum-bytes, like number
+    fall default-maximum-unit-bytes()
+
+  like maybe, like text
+
+  sift decode-unit-frame-detailed(frame-bytes, maximum-bytes)
+    case some
+      link decoded
+      back make some, decoded.payload-text
+    case none
+      back make none
+
+# Encode a UTF-8 unit payload into a framed `TUC1:<base64>` string for text cache stores.
+task encode-unit-frame-text
+  take payload-text, like text
+  take compress, like boolean
+    fall true
+
+  like text
+
+  save framed, encode-unit-frame(payload-text, compress)
+  back '{unit-frame-text-prefix()}{to-base64(framed)}'
+
+# Decode either a framed `TUC1:<base64>` string (strictly hash-verified) or plain legacy text.
+task decode-unit-frame-text
+  take stored-text, like text
+  take maximum-bytes, like number
+    fall default-maximum-unit-bytes()
+
+  like maybe, like text
+
+  fork test, not(is-framed-unit-text(stored-text))
+    hold
+      back make some, stored-text
+  save prefix-length, char-count(unit-frame-text-prefix())
+  save encoded-body, substring(stored-text, prefix-length, char-count(stored-text))
+  sift parse-base64(encoded-body)
+    case some
+      link frame-bytes
+      back decode-unit-frame(frame-bytes, maximum-bytes)
+    case none
+      back make none
