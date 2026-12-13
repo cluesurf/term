@@ -46,6 +46,9 @@ load @term/base/text
   find ends-with
   find split
 
+load ../parser/diagnostic
+  find span
+
 load ./node
   find match-case
   find type
@@ -1540,10 +1543,31 @@ task join-items
   walk parts
     take part
     save width, add(width, add(part.length, 2))
+    fork test, is-above(width, 1000)
+      hold
+        halt
   fork test, is-above(width, 1000)
     hold
       back '{open}\n{join-texts(parts, ',\n')}\n{close}'
   back '{open}{pad}{join-texts(parts, ', ')}{pad}{close}'
+
+task build-pad-table
+  like list, like text
+
+  mark private
+
+  save table, make list
+  save current, ''
+  save depth, 0
+  walk test
+    hook test, is-maximum(depth, 16)
+    hook hold
+      push(table, current)
+      save current, '{current}  '
+      save depth, add(depth, 1)
+  back table
+
+host pad-table, build-pad-table()
 
 task pad
   take depth, like number
@@ -1552,8 +1576,11 @@ task pad
 
   mark private
 
-  save out, ''
-  save at, 0
+  fork test, and(is-minimum(depth, 0), is-maximum(depth, 16))
+    hold
+      back get(pad-table, depth)
+  save out, get(pad-table, 16)
+  save at, 16
 
   walk test
     hook test, is-below(at, depth)
@@ -1821,33 +1848,56 @@ task template-chunk
 
   mark private
 
-  save out, ''
-  save size, char-count(value)
+  save size, rune-count(value)
   save at, 0
+  save chunk-start, 0
+  save parts, make list
+  save escaped, false
 
   walk test
     hook test, is-below(at, size)
     hook hold
-      save one, char-at(value, at)
-      save code, char-code-at(value, at)
+      save code, rune-code-at(value, at)
       fork test, or(is-equal(code, 92), is-equal(code, 96))
         hold
-          save out, '{out}\\{one}'
-        miss
-          fork test
-            and is-equal(code, 36)
-              and(is-below(add(at, 1), size), is-equal(char-code-at(value, add(at, 1)), 123))
+          save escaped, true
+          fork test, is-above(at, chunk-start)
             hold
-              save out, '{out}\\$\{'
-              save at, add(at, 1)
-            miss
-              fork test, is-equal(code, 13)
-                hold
-                  save out, '{out}\\r'
-                miss
-                  save out, '{out}{one}'
+              push(parts, substring(value, chunk-start, at))
+          push(parts, '\\{rune-at(value, at)}')
+          save at, add(at, 1)
+          save chunk-start, at
+          turn next
+      fork test
+        and is-equal(code, 36)
+          and(is-below(add(at, 1), size), is-equal(rune-code-at(value, add(at, 1)), 123))
+        hold
+          save escaped, true
+          fork test, is-above(at, chunk-start)
+            hold
+              push(parts, substring(value, chunk-start, at))
+          push(parts, '\\$\{')
+          save at, add(at, 2)
+          save chunk-start, at
+          turn next
+      fork test, is-equal(code, 13)
+        hold
+          save escaped, true
+          fork test, is-above(at, chunk-start)
+            hold
+              push(parts, substring(value, chunk-start, at))
+          push(parts, '\\r')
+          save at, add(at, 1)
+          save chunk-start, at
+          turn next
       save at, add(at, 1)
-  back out
+  fork test, not(escaped)
+    hold
+      back value
+  fork test, is-above(size, chunk-start)
+    hold
+      push(parts, substring(value, chunk-start, size))
+  back join-texts(parts, '')
 
 # ---- what the program declares ----
 # the case each match subject is narrowed to wins; else a struct's field, else the
@@ -1950,6 +2000,7 @@ task maybe-read
   mark private
 
   save st.maybe-field-used, true
+  note-runtime-symbol(st, '__termMaybe')
 
   sift field
     case some
@@ -2029,22 +2080,20 @@ task empty-for
   mark private
 
   save out, make list
+  save given-set, make hash
+  walk given
+    take one
+    save given-set.{one.name}, true
 
   walk declared
     take field
-    save named, false
-    walk given
-      take one
-      fork test, is-equal(one.name, field.name)
-        hold
-          save named, true
-    fork test, and(not(named), not(field.optional))
+    fork test, and(not(given-set.has(field.name)), not(field.optional))
       hold
         push(out, '{to-member(field.name)}: {ts-empty-of(make some, field.type)}')
   back out
 
-# a value that can do nothing but produce itself: a literal, a name, a field of a
-# name
+# a value that can do nothing but produce itself without side effects or traps:
+# safe literals, names, static member chains, closures, and inert collections
 task inert
   take node, like expression
 
@@ -2054,7 +2103,8 @@ task inert
 
   sift node
     case integer
-      back true
+      link digits, name integer-digits
+      back not(and(is-unequal(integer-digits, ''), is-outside-safe-integer-digits(integer-digits)))
     case float
       back true
     case boolean
@@ -2066,6 +2116,38 @@ task inert
     case unit
       back true
     case variable
+      back true
+    case closure
+      back true
+    case unary
+      link op, name unary-op
+      link operand
+      save operator, to-text(unary-op)
+      fork test, is-equal(operator, '!')
+        hold
+          back inert(operand)
+      fork test, is-equal(operator, '-')
+        hold
+          fork test, is-unequal(wide-integer-digits-of(node), '')
+            hold
+              back false
+          back inert(operand)
+      back false
+    case array
+      link items
+      walk items
+        take item
+        fork test, not(inert(item))
+          hold
+            back false
+      back true
+    case record
+      link fields
+      walk fields
+        take field
+        fork test, not(inert(field.value))
+          hold
+            back false
       back true
     case member
       link target, name member-target
@@ -2091,18 +2173,17 @@ task in-declared-order
   mark private
 
   save all-known, is-above(declared.length, 0)
+  save declared-set, make hash
+  walk declared
+    take field
+    save declared-set.{field.name}, true
 
   walk given
     take one
-    save known, false
-    walk declared
-      take field
-      fork test, is-equal(field.name, one.name)
-        hold
-          save known, true
-    fork test, or(not(known), not(inert(one.value)))
+    fork test, or(not(declared-set.has(one.name)), not(inert(one.value)))
       hold
         save all-known, false
+        halt
   fork test, not(all-known)
     hold
       save out, make list
@@ -2896,7 +2977,9 @@ task read-at
       save low, ''
   fork test, and(plain-operand(list), plain-index)
     hold
+      note-runtime-symbol(st, '__termReadPast')
       back '({low}{index-text} < {xs}.length ? {xs}[{index-text}]! : __termReadPast({xs}, {index-text}))'
+  note-runtime-symbol(st, '__termAt')
   back '__termAt({xs}, {index-text})'
 
 # a read of a list at an expression index
@@ -2955,7 +3038,9 @@ task read-at-with
       save low, ''
   fork test, and(plain-operand(list), plain-index)
     hold
+      note-runtime-symbol(st, '__termReadPast')
       back '({low}{index-text} < {xs}.length ? {xs}[{index-text}]! : __termReadPast({xs}, {index-text}))'
+  note-runtime-symbol(st, '__termAt')
   back '__termAt({xs}, {index-text})'
 
 # the value an assignment writes: a `need false` maybe field holds the value inside
@@ -2981,6 +3066,7 @@ task written-value
             maybe-field(declared-field-of(member-target, member-name, st, facts))
             hold
               save st.maybe-field-used, true
+              note-runtime-symbol(st, '__termSome')
               back '__termSome({emit-expression(value, 0, st, facts)})'
         case some
           save nothing, 0
@@ -3085,6 +3171,12 @@ task emit-expression
 
   sift node
     case integer
+      save wide-digits, wide-integer-digits-of(node)
+      fork test, is-unequal(wide-digits, '')
+        hold
+          save st.int-used, true
+          note-runtime-symbol(st, '__termInt')
+          back '__termInt(Number({wide-digits}n))'
       back integer-text(node)
     case float
       link value, name float-value
@@ -3101,19 +3193,19 @@ task emit-expression
       back json-quote(string-value)
     case template
       link parts, name template-parts
-      save out, ''
+      save template-chunks, make list
 
       walk template-parts
         take part
         sift part
           case chunk
             link chunk-value
-            save out, '{out}{template-chunk(chunk-value)}'
+            push(template-chunks, template-chunk(chunk-value))
           case value
             link part-value
-            save out, '{out}$\{{emit-expression(part-value, 0, st, facts)}\}'
+            push(template-chunks, '$\{{emit-expression(part-value, 0, st, facts)}\}')
 
-      back '`{out}`'
+      back '`{join-texts(template-chunks, '')}`'
     case unit
       back 'undefined'
     case null
@@ -3179,6 +3271,7 @@ task emit-expression
             push(rendered, '[{key}, {emit-expression(entry.value, 0, st, facts)}]')
           miss
             save st.equal-used, true
+            note-runtime-symbol(st, '__termKey')
 
             push rendered
               '[__termKey({key}), {emit-expression(entry.value, 0, st, facts)}]'
@@ -3238,6 +3331,7 @@ task emit-expression
       fork test, framed
         hold
           save st.flow-used, true
+          note-runtime-symbol(st, '__termFrame')
           save block, emit-block(closure-body, 0, st, facts)
           save st.site-local, outer-local
           back '{arrow} => \{ let __site = ""; try {block} catch (__raised) \{ __termFrame(__raised, __site); throw __raised \} \}'
@@ -3267,6 +3361,12 @@ task emit-expression
     case unary
       link op, name unary-op
       link operand
+      save wide-digits, wide-integer-digits-of(node)
+      fork test, is-unequal(wide-digits, '')
+        hold
+          save st.int-used, true
+          note-runtime-symbol(st, '__termInt')
+          back '__termInt(Number({wide-digits}n))'
       back '{to-text(unary-op)}{emit-expression(operand, 6, st, facts)}'
     case binary
       back emit-binary(node, parent, st, facts)
@@ -3400,6 +3500,7 @@ task emit-call
       link callee
       link args
       link into
+      link span, name call-span
       # whether an `await` stands over this call, read before the arguments write
       # calls of their own
       save awaiting, st.awaiting-call
@@ -3480,6 +3581,7 @@ task emit-call
               save target, emit-expression(member-target, 0, st, facts)
               fork test, is-equal(member-name, 'set')
                 hold
+                  note-runtime-symbol(st, '__termPut')
                   save at-text, emit-expression(get(args, 0), 0, st, facts)
                   back '__termPut({target}, {at-text}, {emit-expression(get(args, 1), 0, st, facts)})'
               back read-at-node-after(member-target, get(args, 0), st, facts)
@@ -3487,6 +3589,7 @@ task emit-call
           fork test, and(is-equal(target-kind, 'array'), is-unequal(helper, ''))
             hold
               save st.list-used, true
+              note-runtime-symbol(st, helper)
               save parts, make list
               push(parts, emit-expression(member-target, 0, st, facts))
               walk args
@@ -3503,6 +3606,7 @@ task emit-call
                 structural-type(element-of(target-type), facts-is-shared(facts))
                 hold
                   save st.equal-used, true
+                  note-runtime-symbol(st, '__termEqual')
                   save target, emit-member-target(member-target, st, facts)
                   save item, emit-expression(get(args, 0), 0, st, facts)
                   save test, '(__e) => __termEqual(__e, {item})'
@@ -3560,6 +3664,7 @@ task emit-call
               or(is-equal(op, 'substring'), is-equal(op, 'slice'))
             hold
               save st.text-used, true
+              note-text-method(st, 'cursorSlice')
               save receiver, emit-expression(text-op.target, 0, st, facts)
               save from, emit-expression(get(args, 0), 0, st, facts)
               save until, 'Infinity'
@@ -3574,9 +3679,11 @@ task emit-call
               fork test, is-equal(op, 'charCodeAt')
                 hold
                   save which, 'cursorCodeAt'
+              note-text-method(st, which)
               save receiver, emit-expression(text-op.target, 0, st, facts)
               back '__termText_{which}({receiver}, {emit-expression(get(args, 0), 0, st, facts)}, __cursor{to-pascal(cursor)})'
           save st.text-used, true
+          note-text-method(st, op)
           save parts, make list
           push(parts, emit-expression(text-op.target, 0, st, facts))
           walk args
@@ -3602,6 +3709,7 @@ task emit-call
         and(is-equal(callee-name, 'inspect-form'), is-above(args.length, 0))
         hold
           save st.inspect-used, true
+          note-runtime-symbol(st, '__termInspect')
           save shown, get(args, 0)
           # the type the checker stamped where the call was written (compile.ts
           # `stampInspectTypes`)
@@ -3626,6 +3734,7 @@ task emit-call
               fork test, is-equal(callee-name, 'fill-form')
                 hold
                   save helper, '__termFill'
+              note-runtime-symbol(st, helper)
               save data, emit-expression(get(args, 0), 0, st, facts)
               save seen, make list
               save spec
@@ -3636,6 +3745,22 @@ task emit-call
               back '{helper}({data}, {form-spec-json(spec)})'
             case none
               save nothing, 0
+      # Verified `@term/base/bit.bitwise-and` / `bit-and` lowering (`mask31`,
+      # `signed-pair`, `mask32`): preserves strict left-to-right operand evaluation
+      # and parenthesization, and falls back when unproven or shadowed.
+      fork test, is-verified-bit-and-call(callee, callee-name, args.length, call-span, st, facts)
+        hold
+          save bit-and-rule
+            classify-bit-and-operands get(args, 0)
+              get(args, 1)
+              call-span
+              st
+              facts
+          fork test, is-unequal(bit-and-rule, 'fallback')
+            hold
+              save left-bit-text, emit-expression(get(args, 0), 100, st, facts)
+              save right-bit-text, emit-expression(get(args, 1), 100, st, facts)
+              back render-bit-and-rule(bit-and-rule, left-bit-text, right-bit-text, parent)
       # a declarative native binding renders its environment's template in place of
       # a real call
       fork test, and(is-unequal(callee-name, ''), facts.binds.has(callee-name))
@@ -3670,6 +3795,11 @@ task emit-call
           fork test, not(found)
             hold
               back bind-gap(callee-name)
+          fork test
+            or is-minimum(index-of(rendered, '__term'), 0)
+              is-minimum(index-of(rendered, 'TermException'), 0)
+            hold
+              note-runtime-fallback(st)
           fork test, and(is-above(parent, 0), not(is-primary(rendered)))
             hold
               back '({rendered})'
@@ -3716,6 +3846,7 @@ task emit-call
       fork test, key-test
         hold
           save st.equal-used, true
+          note-runtime-symbol(st, '__termKey')
           save head, emit-expression(callee, 0, st, facts)
           save parts, make list
           push(parts, '__termKey({emit-expression(get(args, 0), 0, st, facts)})')
@@ -3832,6 +3963,7 @@ task emit-call
                   save st.awaited-in-call, true
                   back '(__site = {json-quote(frames-of(node))}, await {called})'
               back '(__site = {json-quote(frames-of(node))}, {called})'
+          note-runtime-symbol(st, '__termTop')
           back '__termTop({json-quote(frames-of(node))}, () => {called})'
       back called
     miss back ''
@@ -3913,26 +4045,29 @@ task emit-record
             hold
               save declared-here, facts.record-fields.get(record-name)
       save kept-declared, make list
+      save declared-map
+        like hash
+          like text
+          like ts-field
+        make hash
+      save erased-declared, make hash
       walk declared-here
         take d
-        fork test, not(ts-is-erased-type(d.type, facts.inspect-forms, form-ev))
+        save declared-map.{d.name}, d
+        fork test, ts-is-erased-type(d.type, facts.inspect-forms, form-ev)
           hold
+            save erased-declared.{d.name}, true
+          miss
             push(kept-declared, d)
       save fields, make list
       save kept-record-fields, make list
       walk record-fields
         take field
         save declared-one, make none
-        save erased-field, false
-        walk declared-here
-          take d
-          fork test, is-equal(d.name, field.name)
-            hold
-              save declared-one, make some, d
-              fork test, ts-is-erased-type(d.type, facts.inspect-forms, form-ev)
-                hold
-                  save erased-field, true
-              halt
+        fork test, declared-map.has(field.name)
+          hold
+            save declared-one, make some, declared-map.get(field.name)
+        save erased-field, erased-declared.has(field.name)
         fork test
           or erased-field
             ts-is-erased-maybe-type(expression-type(field.value), facts.inspect-forms, st.erased-vars)
@@ -3942,6 +4077,7 @@ task emit-record
         fork test, maybe-field(declared-one)
           hold
             save st.maybe-field-used, true
+            note-runtime-symbol(st, '__termSome')
             push fields
               '{to-member(field.name)}: __termSome({emit-expression(field.value, 0, st, facts)})'
           miss
@@ -4005,6 +4141,7 @@ task emit-record
       fork test, facts.shared-forms.has(record-name)
         hold
           save st.equal-used, true
+          note-runtime-symbol(st, '__termShare')
           back '__termShare({made})'
       back made
     miss back ''
@@ -4099,7 +4236,7 @@ task emit-member
               save nothing, 0
       # a list reached through a path that this loop copy read once before it
       fork test
-        and and(is-above(st.hoisted.keys().length, 0), not(has-index))
+        and and(is-above(st.hoisted.size, 0), not(has-index))
           is-equal(kind-of(expression-type(node)), 'array')
         hold
           save key, key-of-list(node)
@@ -4132,6 +4269,7 @@ task emit-member
           fork test, and(is-caught-link(member-target), not(writing))
             hold
               save st.link-key-used, true
+              note-runtime-symbol(st, '__termLinkKey')
               back '__termLinkKey({emit-member-target(member-target, st, facts)}, {emit-expression(index-node, 0, st, facts)})'
 
           save target, emit-member-target(member-target, st, facts)
@@ -4143,6 +4281,7 @@ task emit-member
       sift string-read(node)
         case some
           save st.text-used, true
+          note-text-method(st, 'length')
           back '__termText_length({emit-expression(member-target, 0, st, facts)})'
         case none
           save nothing, 0
@@ -4328,6 +4467,7 @@ task emit-binary
           or(structural-type(expression-type(left), shared), structural-type(expression-type(right), shared))
         hold
           save st.equal-used, true
+          note-runtime-symbol(st, '__termEqual')
           save call
             '__termEqual({emit-expression(left, 0, st, facts)}, {emit-expression(right, 0, st, facts)})'
           fork test, is-equal(op, '==')
@@ -4341,12 +4481,50 @@ task emit-binary
           and(is-text(expression-type(left)), is-text(expression-type(right)))
         hold
           save st.text-used, true
+          note-text-method(st, 'compare')
           save compared
             '__termText_compare({emit-expression(left, 0, st, facts)}, {emit-expression(right, 0, st, facts)}) {op} 0'
           fork test, is-above(parent, 0)
             hold
               back '({compared})'
           back compared
+      # Wide 64-bit integer literals outside IEEE-754 safe bounds evaluate via
+      # exact BigInt arithmetic and comparisons rather than silently rounding.
+      save left-wide, wide-integer-digits-of(left)
+      save right-wide, wide-integer-digits-of(right)
+      fork test
+        and or(is-unequal(left-wide, ''), is-unequal(right-wide, ''))
+          and(not(is-float-expression(left)), not(is-float-expression(right)))
+        hold
+          save left-big, bigint-operand-text(left, left-wide, st, facts)
+          save right-big, bigint-operand-text(right, right-wide, st, facts)
+          fork test
+            or or(is-equal(op, '=='), is-equal(op, '!='))
+              or(or(is-equal(op, '\<'), is-equal(op, '\>')), or(is-equal(op, '\<='), is-equal(op, '\>=')))
+            hold
+              save big-op, op
+              fork test, is-equal(op, '==')
+                hold
+                  save big-op, '==='
+              fork test, is-equal(op, '!=')
+                hold
+                  save big-op, '!=='
+              save big-compared, '{left-big} {big-op} {right-big}'
+              fork test, is-above(parent, 0)
+                hold
+                  back '({big-compared})'
+              back big-compared
+          fork test, or(is-equal(op, '/'), is-equal(op, '%'))
+            hold
+              save st.int-used, true
+              note-runtime-symbol(st, '__termInt')
+              note-runtime-symbol(st, '__termIntStop')
+              back '((__b) => __b === 0n ? __termIntStop(0, true) : __termInt(Number(({left-big}) {op} __b)))({right-big})'
+          fork test, or(or(is-equal(op, '+'), is-equal(op, '-')), is-equal(op, '*'))
+            hold
+              save st.int-used, true
+              note-runtime-symbol(st, '__termInt')
+              back '__termInt(Number(({left-big}) {op} ({right-big})))'
       save precedence, precedence-of(op)
       save left-text, emit-expression(left, precedence, st, facts)
       save right-text, emit-expression(right, add(precedence, 1), st, facts)
@@ -4374,6 +4552,7 @@ task emit-binary
                   back '({quotient})'
               back quotient
           save st.int-used, true
+          note-runtime-symbol(st, '__termDiv')
           back '__termDiv({emit-expression(left, 0, st, facts)}, {emit-expression(right, 0, st, facts)})'
       # integer remainder separates zero-divisor defects from overflow and normalizes `-0` to `0`
       fork test, and(is-equal(op, '%'), integer-division(node))
@@ -4386,6 +4565,7 @@ task emit-binary
                   back '({remainder})'
               back remainder
           save st.int-used, true
+          note-runtime-symbol(st, '__termMod')
           back '__termMod({emit-expression(left, 0, st, facts)}, {emit-expression(right, 0, st, facts)})'
       # integer sum, difference, and product are checked via `__termInt`
       fork test
@@ -4394,6 +4574,7 @@ task emit-binary
           and(and(not(facts.is-proven(node)), not(st.unchecked-ints)), not(elided-arith))
         hold
           save st.int-used, true
+          note-runtime-symbol(st, '__termInt')
           back '__termInt({text})'
       fork test, is-below(precedence, parent)
         hold
@@ -4462,6 +4643,9 @@ task tested-in-place
       fork test, not(or(is-equal(op-text, '+'), is-equal(op-text, '-')))
         hold
           back make none
+      fork test, or(is-unequal(wide-integer-digits-of(left), ''), is-unequal(wide-integer-digits-of(right), ''))
+        hold
+          back make none
       save elided-arith, is-arith-elided(st.elision, expression-span(node))
       fork test
         not
@@ -4474,6 +4658,7 @@ task tested-in-place
       save left-text, emit-expression(left, precedence, st, facts)
       save right-text, emit-expression(right, add(precedence, 1), st, facts)
       save st.int-used, true
+      note-runtime-symbol(st, '__termIntStop')
       save inner, '{left-text} {op-text} {right-text}'
       save name, '__n{st.tested-count}'
       save st.tested-count, add(st.tested-count, 1)
@@ -4580,6 +4765,7 @@ task emit-statement
               fork test, checked
                 hold
                   save st.int-used, true
+                  note-runtime-symbol(st, '__termInt')
                   back '{map}.set({key}, __termInt({sum}))'
 
               back '{map}.set({key}, {sum})'
@@ -4607,6 +4793,7 @@ task emit-statement
       # the carrier, whose own calls set it),
       # so the task's catch adds no call it is not passing out through
       save st.flow-used, true
+      note-runtime-symbol(st, '__termRaised')
       save at, json-quote(raise-frames(node))
 
       fork test, st.site-local
@@ -4618,6 +4805,7 @@ task emit-statement
           link name, name record-name
           fork test, facts.exceptions.has(record-name)
             hold
+              note-runtime-symbol(st, 'TermException')
               # the raised form's identity, beside `form`, never enumerated
               # (ts-preludes `exception-prelude`, item 1942)
               save raise-kind, ts-raise-identity(node)
@@ -4628,8 +4816,10 @@ task emit-statement
 
               back 'throw __termRaised(new TermException({emit-expression(thrown, 0, st, facts)}), {at})'
         case string
+          note-runtime-symbol(st, 'TermException')
           back 'throw __termRaised(new TermException(\{ host: "", form: "failure", note: {emit-expression(thrown, 0, st, facts)}, code: "", time: Date.now(), link: \{\} \}), {at})'
         case template
+          note-runtime-symbol(st, 'TermException')
           back 'throw __termRaised(new TermException(\{ host: "", form: "failure", note: {emit-expression(thrown, 0, st, facts)}, code: "", time: Date.now(), link: \{\} \}), {at})'
         miss
           save nothing, 0
@@ -4661,11 +4851,13 @@ task emit-statement
           # host value in place or wraps it. It
           # rides in the exception prelude, which the flow flag brings
           save st.flow-used, true
+          note-runtime-symbol(st, '__termCaught')
           # the guarded call the raise came out through is the last frame it gains
           save appended, ' {caught} = __termCaught({caught});'
 
           fork test, st.site-local
             hold
+              note-runtime-symbol(st, '__termFrame')
               save appended, '{appended} __termFrame({caught}, __site);'
 
           save handler
@@ -4751,6 +4943,7 @@ task emit-statement
     # `cover-prelude`, brought in by ts-assemble)
     case probe
       link key, name probe-key
+      note-runtime-symbol(st, '__termCoverHit')
       back '__termCoverHit({json-quote(probe-key)});'
     case record-type
       back emit-form(node, depth, facts)
@@ -4910,7 +5103,7 @@ task emit-let
 
       save keyword, 'const'
 
-      fork test, has-text(st.assigned-names, let-name)
+      fork test, st.assigned-set.has(let-name)
         hold
           save keyword, 'let'
 
@@ -4987,6 +5180,7 @@ task emit-let
       fork test, is-unequal(host-kind, '')
         hold
           save st.host-used, true
+          note-runtime-symbol(st, '__termHost')
 
       save alias, facts.copy-of-let(node)
       save is-alias, false
@@ -5145,7 +5339,7 @@ task emit-assign
           # per-slot local
           fork test
             and and(has-index, is-equal(op, '='))
-              is-above(st.parallel-slots.keys().length, 0)
+              is-above(st.parallel-slots.size, 0)
             hold
               sift slot-target
                 case variable
@@ -5183,8 +5377,11 @@ task emit-assign
                     and and(plain-operand(slot-target), index-plain)
                       effect-free(assign-value)
                     hold
+                      note-runtime-symbol(st, '__termWritePast')
                       back '{at} >= 0 && {at} < {list}.length ? ({list}[{at}] = {emit-expression(assign-value, 0, st, facts)}) : __termWritePast({list}, {at})'
+                  note-runtime-symbol(st, '__termPut')
                   back '__termPut({list}, {at}, {emit-expression(assign-value, 0, st, facts)})'
+              note-runtime-symbol(st, '__termAt')
               back '__termAt({list}, {at}); {list}[{at}] {op} {emit-expression(assign-value, 0, st, facts)}'
           # a write two or more fields deep rebuilds its path from its first field
           # (D1)
@@ -5510,10 +5707,19 @@ task emit-parallel-for-each
 
   save st.parallel-used, true
   save st.form-walk-used, true
+  note-runtime-symbol(st, '__termParallelWidth')
+  note-runtime-symbol(st, '__termParallelWalk')
+  note-runtime-symbol(st, '__termToCode')
+  note-runtime-symbol(st, '__termFromCode')
+  note-runtime-symbol(st, '__termFillKind')
+  note-runtime-symbol(st, '__termMeltKind')
 
   fork test, is-above(fact.raises.length, 0)
     hold
       save st.flow-used, true
+      note-runtime-symbol(st, 'TermException')
+      note-runtime-symbol(st, '__termMeltRaise')
+      note-runtime-symbol(st, '__termFillRaise')
   save records, ts-records(facts)
   save unions, union-shapes-of(facts.inspect-forms)
   save no-seen, make list
@@ -5531,6 +5737,7 @@ task emit-parallel-for-each
   walk fact.slots
     take slot
     save st.list-used, true
+    note-runtime-symbol(st, '__termPut')
     push slot-kinds
       fill-kind-json(form-kind-with(slot.element, records, unions, no-seen))
   # 1. Emit the lifted turn function once per key, saving and isolating all outer
@@ -5541,6 +5748,7 @@ task emit-parallel-for-each
       save turn-id, st.parallel-count
       save st.parallel-count, add(turn-id, 1)
       save prev-assigned, st.assigned-names
+      save prev-assigned-set, st.assigned-set
       save prev-tailing, st.tailing
       save prev-reusing, st.reusing
       save prev-reused, st.reused
@@ -5558,7 +5766,9 @@ task emit-parallel-for-each
       walk fact.slots
         take slot
         save slot-map.{slot.name}, slot.at
-      save st.assigned-names, collect-assigned(each-body)
+      save turn-assigned, collect-assigned(each-body)
+      save st.assigned-names, turn-assigned
+      save st.assigned-set, build-assigned-set(turn-assigned)
       save st.tailing, make none
       save st.reusing, make none
       save st.reused, make none
@@ -5576,6 +5786,7 @@ task emit-parallel-for-each
       save st.in-parallel-turn, true
       save turn-body-lines, statement-lines(each-body, 2, st, facts)
       save st.assigned-names, prev-assigned
+      save st.assigned-set, prev-assigned-set
       save st.tailing, prev-tailing
       save st.reusing, prev-reusing
       save st.reused, prev-reused
@@ -6772,12 +6983,139 @@ task wrap-held
   back ';\{\n{pad(add(depth, 1))}const {held} = {raw}\n{pad(add(depth, 1))}{chain}\n{pad(depth)}\}'
 
 # ---- forms ----
+# Structured `emission-document` lowering for a top-level `form` declaration
+# (alias, closed text union, discriminated union, or interface).
+task emit-form-document
+  take node, like statement
+  take facts, like emit-facts
+
+  like document
+
+  sift node
+    case record-type
+      link name, name form-name
+      link params, name form-params
+      link indices, name form-indices
+      link fields, name form-fields
+      link variants, name form-variants
+      link alias, name form-alias
+      save is-hold, read hold
+      save is-prop, truncation
+
+      fork test, or(is-hold, is-prop)
+        hold
+          back empty-document()
+
+      save erased-vars, ts-erased-vars-of-indices(form-indices, facts.inspect-forms)
+      save generics, ''
+
+      fork test, is-above(form-params.length, 0)
+        hold
+          save heads, make list
+          walk form-params
+            take param
+            push(heads, '{to-pascal(param)} = any')
+          save generics, '\<{join-texts(heads, ', ')}\>'
+
+      sift form-alias
+        case some
+          link base
+          fork test, ts-is-erased-type(base, facts.inspect-forms, erased-vars)
+            hold
+              back empty-document()
+          fork test
+            and(is-equal(form-fields.length, 0), is-equal(form-variants.length, 0))
+            hold
+              back text-document('type {to-pascal(form-name)}{generics} = {ts-type-of(form-alias, facts)}')
+        case none
+          save nothing, 0
+
+      fork test, and(read(text), is-above(form-variants.length, 0))
+        hold
+          save member-documents, like list, like document
+            make list
+          walk form-variants
+            take variant
+            save spelled, variant.name
+            sift variant.text
+              case some
+                link written
+                save spelled, written
+              case none
+                save nothing, 0
+            push(member-documents, text-document('| {json-quote(spelled)}'))
+          back
+            pair-documents text-document('type {to-pascal(form-name)} =')
+              indent-document(pair-documents(hard-line-document(), separate-documents(member-documents, hard-line-document())))
+
+      fork test, is-above(form-variants.length, 0)
+        hold
+          save tag, read tag
+          fork test, is-equal(tag, '')
+            hold
+              save tag, 'form'
+          save member-documents, like list, like document
+            make list
+          walk form-variants
+            take variant
+            save parts, make list
+            push(parts, '{to-member(tag)}: {json-quote(variant.name)}')
+            walk variant.fields
+              take field
+              fork test, ts-is-erased-type(field.type, facts.inspect-forms, erased-vars)
+                hold
+                  turn next
+              save question, ''
+              fork test, field.optional
+                hold
+                  save question, '?'
+              push parts
+                '{to-member(field.name)}{question}: {field-type-text(ts-field-of(field.name, field.type, field.optional), facts)}'
+            push(member-documents, text-document('| \{ {join-texts(parts, '; ')} \}'))
+          back
+            pair-documents text-document('type {to-pascal(form-name)}{generics} =')
+              indent-document(pair-documents(hard-line-document(), separate-documents(member-documents, hard-line-document())))
+
+      save field-documents, like list, like document
+        make list
+      walk form-fields
+        take field
+        fork test, ts-is-erased-type(field.type, facts.inspect-forms, erased-vars)
+          hold
+            turn next
+        save question, ''
+        fork test, field.optional
+          hold
+            save question, '?'
+        push field-documents
+          text-document('{to-member(field.name)}{question}: {field-type-text(ts-field-of(field.name, field.type, field.optional), facts)}')
+
+      save parts, like list, like document
+        make list
+      push(parts, text-document('interface {to-pascal(form-name)}{generics} \{'))
+      fork test, is-above(field-documents.length, 0)
+        hold
+          push parts
+            indent-document(pair-documents(hard-line-document(), separate-documents(field-documents, hard-line-document())))
+        miss
+          push(parts, hard-line-document())
+      push(parts, hard-line-document())
+      push(parts, text-document('\}'))
+      back join-documents(parts)
+    miss
+      back empty-document()
+
 task emit-form
   take node, like statement
   take depth, like number
   take facts, like emit-facts
   like text
   mark private
+
+  fork test, is-equal(depth, 0)
+    hold
+      save rendered, render-document(emit-form-document(node, facts), 96, 2)
+      back rendered.text
 
   sift node
     case record-type
@@ -6947,6 +7285,21 @@ task emit-function
       link params, name fn-params
       link body, name fn-body
       link result, name fn-result
+      # Track resolved stdlib `@term/base/bit.bitwise-and` wrappers vs user shadows
+      # before emitting the body or subsequent callers.
+      fork test, or(is-equal(fn-name, 'bitwise-and'), starts-with(fn-name, 'bitwise-and__'))
+        hold
+          fork test, is-stdlib-bit-and-wrapper(node, facts)
+            hold
+              fork test, not(st.shadowed-bit-and-tasks.has(fn-name))
+                hold
+                  save st.stdlib-bit-and-tasks.{fn-name}, true
+            miss
+              save st.shadowed-bit-and-tasks.{fn-name}, true
+              fork test, st.stdlib-bit-and-tasks.has(fn-name)
+                hold
+                  st.stdlib-bit-and-tasks.delete(fn-name)
+
       # zero-cost proof erasure: skip rule / theorem / axiom / Prop-returning declarations
       fork test, ts-is-erased-function(node, facts.inspect-forms)
         hold
@@ -6964,25 +7317,29 @@ task emit-function
           hold
             save erased-param-indices.{idx}, true
 
-      fork test, is-above(erased-param-indices.keys().length, 0)
+      fork test, is-above(erased-param-indices.size, 0)
         hold
           save st.erased-fn-params.{fn-name}, erased-param-indices
 
       save previous-erased-vars, st.erased-vars
       save st.erased-vars, fn-erased-vars
       save previous, st.assigned-names
+      save previous-assigned-set, st.assigned-set
       save assigned, collect-assigned(fn-body)
+      save assigned-map, build-assigned-set(assigned)
 
       # a root a self store rebuilds is assigned (decision 115 2b)
       fork test, facts.self-roots.has(fn-name)
         hold
           walk facts.self-roots.get(fn-name)
             take root-name
-            fork test, not(has-text(assigned, root-name))
+            fork test, not(assigned-map.has(root-name))
               hold
+                save assigned-map.{root-name}, true
                 push(assigned, root-name)
 
       save st.assigned-names, assigned
+      save st.assigned-set, assigned-map
       save previous-fn, st.current-fn
       save st.current-fn, make some, node
       save previous-carriers, st.carrier-locals
@@ -7014,7 +7371,7 @@ task emit-function
         save at, add(at, 1)
 
       save params, make list
-      save nones, ''
+      save none-lines, make list
       save at, 0
 
       walk fn-params
@@ -7057,8 +7414,8 @@ task emit-function
 
                         fork test, owner-cases.has('some')
                           hold
-                            save nones
-                              '{nones}{pad(add(depth, 1))}{to-camel(param.name)} ??= {fieldless-for('none', none-owner, st, facts)}\n'
+                            push none-lines
+                              '{pad(add(depth, 1))}{to-camel(param.name)} ??= {fieldless-for('none', none-owner, st, facts)}\n'
                   miss
                     save fallback, ' = {empty}'
 
@@ -7121,17 +7478,18 @@ task emit-function
         miss
           save st.tailing, make none
 
-      save declared, nones
+      save declared-lines, none-lines
 
       walk facts.cursor-names(node)
         take name
-        save declared
-          '{declared}{pad(add(depth, 1))}const __cursor{to-pascal(name)}: number[] = [0, 0]\n'
+        push declared-lines
+          '{pad(add(depth, 1))}const __cursor{to-pascal(name)}: number[] = [0, 0]\n'
+      save declared, join-texts(declared-lines, '')
 
       # a tail loop whose parameters a local may shadow keeps each in a holder
       # outside the loop
-      save holders, ''
-      save rebind, ''
+      save holder-lines, make list
+      save rebind-lines, make list
 
       fork test, held
         hold
@@ -7140,10 +7498,12 @@ task emit-function
             take idx
             fork test, not(erased-param-indices.has(idx))
               hold
-                save holders
-                  '{holders}{pad(add(depth, 1))}let __next{to-pascal(param.name)} = {to-camel(param.name)}\n'
-                save rebind
-                  '{rebind}{pad(add(depth, 2))}{to-camel(param.name)} = __next{to-pascal(param.name)}\n'
+                push holder-lines
+                  '{pad(add(depth, 1))}let __next{to-pascal(param.name)} = {to-camel(param.name)}\n'
+                push rebind-lines
+                  '{pad(add(depth, 2))}{to-camel(param.name)} = __next{to-pascal(param.name)}\n'
+      save holders, join-texts(holder-lines, '')
+      save rebind, join-texts(rebind-lines, '')
 
       save stub, false
 
@@ -7185,6 +7545,7 @@ task emit-function
       fork test, framed
         hold
           save st.flow-used, true
+          note-runtime-symbol(st, '__termFrame')
           save framed-lines, make list
           push(framed-lines, '\{')
           push(framed-lines, '{pad(add(depth, 1))}let __site = ""')
@@ -7200,6 +7561,7 @@ task emit-function
       save out
         '{keyword} {to-camel(fn-name)}{generic-text}({join-texts(params, ', ')}): {return-type} {body}'
       save st.assigned-names, previous
+      save st.assigned-set, previous-assigned-set
       save st.current-fn, previous-fn
       save st.carrier-locals, previous-carriers
       save st.erased-vars, previous-erased-vars
@@ -7956,4 +8318,241 @@ task build-source-map-for-statements
             make source-mapping, bind(generated-line, add(gen-line, line-idx)), bind(generated-column, col), bind(source-file, src-file), bind(source-line, sp.start.line), bind(source-column, sp.start.column), bind name, mapping-name
       save line-idx, add(line-idx, 1)
     save gen-line, add(gen-line, subtract(chunk-lines.length, 1))
+  back encode-source-map-v3(generated-file, entries)
+
+# ---- Structured TypeScript emission over `emission-document` / `emission-plan` / `emission-file` ----
+
+# Build a width-aware Wadler-Lindig `document` for a TypeScript function signature.
+task emit-function-header-document
+  take keyword, like text
+  take function-name, like text
+  take generic-text, like text
+  take parameters, like list, like text
+  take return-type, like text
+
+  like document
+
+  fork test, is-equal(parameters.length, 0)
+    hold
+      back text-document('{keyword} {function-name}{generic-text}(): {return-type}')
+  save parameter-documents, like list, like document
+    make list
+  walk parameters
+    take parameter
+    push(parameter-documents, text-document(parameter))
+  save parts, like list, like document
+    make list
+  push(parts, text-document('{keyword} {function-name}{generic-text}('))
+  push parts
+    indent-document
+      pair-documents soft-line-document()
+        separate-documents(parameter-documents, pair-documents(text-document(','), line-document()))
+  push(parts, soft-line-document())
+  push(parts, text-document('): {return-type}'))
+  back group-document(join-documents(parts))
+
+task statement-declaration-kind
+  take node, like statement
+
+  like text
+
+  mark private
+
+  sift node
+    case function
+      back 'function'
+    case record-type
+      back 'type'
+    case let
+      back 'const'
+    case view
+      back 'view'
+    case mask
+      back 'mask'
+    miss back 'statement'
+
+task statement-source-file
+  take node, like statement
+  take default-source, like text
+
+  like text
+
+  mark private
+
+  sift statement-span(node).file
+    case some
+      link written
+      fork test, is-unequal(written, '')
+        hold
+          back written
+      back default-source
+    case none
+      back default-source
+
+# Emit a top-level statement as a structured `emission-document` with a writer-owned
+# source anchor. Forms lower natively through `emit-form-document`.
+task emit-statement-document
+  take node, like statement
+  take depth, like number
+  take st, like emit-state
+  take facts, like emit-facts
+  take default-source, like text, fall ''
+
+  like document
+
+  save body-document, empty-document()
+  sift node
+    case record-type
+      fork test, is-equal(depth, 0)
+        hold
+          save body-document, emit-form-document(node, facts)
+        miss
+          save emitted-form, emit-statement(node, depth, st, facts)
+          fork test, is-unequal(emitted-form, '')
+            hold
+              save body-document, verbatim-document(emitted-form)
+    miss
+      save emitted, emit-statement(node, depth, st, facts)
+      fork test, is-unequal(emitted, '')
+        hold
+          save body-document, verbatim-document(emitted)
+
+  sift body-document
+    case empty
+      back empty-document()
+    miss save nothing, 0
+
+  save where, statement-span(node)
+  save source-file, statement-source-file(node, default-source)
+  save symbol-name, ''
+  sift statement-source-name(node)
+    case some
+      link found
+      save symbol-name, found
+    case none
+      save nothing, 0
+  save anchor-id, symbol-name
+  fork test, is-equal(anchor-id, '')
+    hold
+      save anchor-id, 'statement:{where.start.line}:{where.start.column}'
+  save origin
+    anchor-document anchor-id
+      bind source-file, source-file
+      bind source-line, where.start.line
+      bind source-column, where.start.column
+      bind symbol-name, symbol-name
+  back pair-documents(origin, body-document)
+
+# Assemble a complete single-LF TypeScript module through `emission-plan` and
+# `assemble-emission-file`, returning both clean formatted text and writer-owned
+# source-map anchors in a single render pass.
+task emit-structured-ts-module
+  take owner-module, like text
+  take imports, like list, like import-entry
+  take runtime-helpers, like list, like runtime-helper-entry
+  take required-helper-keys, like list, like text
+  take statements, like list, like statement
+  take exports, like list, like export-entry
+  take footer-lines, like list, like text
+  take st, like emit-state
+  take facts, like emit-facts
+  take line-width, like number, fall 96
+
+  like rendered-file
+
+  mark roam
+
+  save plan, make-emission-plan(owner-module, typescript-target(), line-width)
+  walk imports
+    take entry
+    add-plan-import(plan, entry)
+
+  save helper-keys-present, make hash
+  walk runtime-helpers
+    take helper
+    save helper-keys-present.{helper.helper-key}, true
+    add-plan-runtime-helper(plan, helper)
+
+  walk required-helper-keys
+    take helper-key
+    require-plan-helper(plan, helper-key)
+
+  walk statements
+    take node
+    save body-document, empty-document()
+    sift node
+      case record-type
+        save body-document, emit-form-document(node, facts)
+      miss
+        save emitted, emit-statement(node, 0, st, facts)
+        fork test, is-unequal(emitted, '')
+          hold
+            save body-document, verbatim-document(emitted)
+    sift body-document
+      case empty
+        turn next
+      miss save nothing, 0
+    save where, statement-span(node)
+    save source-file, statement-source-file(node, owner-module)
+    save symbol-name, ''
+    sift statement-source-name(node)
+      case some
+        link found
+        save symbol-name, found
+      case none
+        save nothing, 0
+    save declaration
+      make-declaration-entry symbol-name
+        statement-declaration-kind(node)
+        'private'
+        source-file
+        where.start.line
+        where.start.column
+        body-document
+    add-plan-declaration(plan, declaration)
+
+  # Wire any runtime helper symbols recorded into `st.runtime-bitset` during
+  # statement emission whose definitions were registered on `runtime-helpers`.
+  walk direct-runtime-imports-from-bitset(st.runtime-bitset)
+    take runtime-symbol
+    fork test, helper-keys-present.has(runtime-symbol)
+      hold
+        require-plan-helper(plan, runtime-symbol)
+
+  walk exports
+    take export-item
+    add-plan-export(plan, export-item)
+
+  save empty-chunks, like list, like legacy-chunk
+    make list
+  back assemble-emission-file(plan, empty-chunks, true, footer-lines)
+
+# Build a Source Map v3 directly from writer-owned `source-anchor` coordinates
+# emitted by `assemble-emission-file`, avoiding manual newline-offset arithmetic.
+task build-source-map-from-anchors
+  take generated-file, like text
+  take default-source, like text
+  take anchors, like list, like source-anchor
+
+  like source-map-v3
+
+  save entries, make list
+  walk anchors
+    take anchor
+    save source-file, anchor.source-file
+    fork test, is-equal(source-file, '')
+      hold
+        save source-file, default-source
+    save mapping-name, make none
+    fork test, is-unequal(anchor.symbol-name, '')
+      hold
+        save mapping-name, make some, anchor.symbol-name
+    push entries
+      make source-mapping
+        bind generated-line, anchor.generated-line
+        bind generated-column, anchor.generated-column-utf16
+        bind source-file, source-file
+        bind source-line, anchor.source-line
+        bind source-column, anchor.source-column
+        bind name, mapping-name
   back encode-source-map-v3(generated-file, entries)
