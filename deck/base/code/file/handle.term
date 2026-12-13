@@ -2,16 +2,14 @@
 # interface, the per-env native
 # implementation selected at build time and hidden.
 #
-# The open modes are five INDEPENDENT booleans rather than a mode string: `read`,
-# `write`, `create`, `append`,
-# `clear`. "w+" is a node spelling and means nothing to tokio's OpenOptions,
-# NIOFileSystem's, or a set of
-# java.nio.file.StandardOpenOption. See
-# note/project/term/stdlib/native-async-file-and-server.md.
+# Open options use a typed `open-options` record with five independent booleans
+# (`read`, `write`, `create`, `append`, `clear`) instead of a mode string or five
+# positional booleans. Seek positions use the typed `seek-origin` union form.
 mark unstable
 
 load @term/base/exception
   find defect
+  find failure
 
 load @term/base/file/failure
   find raise-handle-failure
@@ -33,65 +31,92 @@ form file
   link dock, like file-dock
   link path, like text
 
+# typed options for opening a file handle
+form open-options
+  link read, like boolean
+    fall true
+  link write, like boolean
+    fall false
+  link create, like boolean
+    fall false
+  link append, like boolean
+    fall false
+  link clear, like boolean
+    fall false
+
+# typed anchor for cursor seeks (`SEEK_SET` / `SEEK_CUR` / `SEEK_END`)
+form seek-origin
+  case start
+  case relative
+  case end
+
 # Validate open mode flag combinations before touching the filesystem so every
 # backend rejects contradictory modes identically (all 64 rows of open-modes).
 task validate-open-options
   mark private
-  take read, like boolean
-  take write, like boolean
-  take create, like boolean
-  take append, like boolean
-  take clear, like boolean
+  take options, like open-options
   like void
 
-  fork test, and(not(read(read)), not(write))
+  fork test, and(not(options.read), not(options.write))
     hold
       halt defect
         bind thing, 'open-mode'
         bind expected, 'read or write must be true'
 
-  fork test, and(not(write), create)
+  fork test, and(not(options.write), options.create)
     hold
       halt defect
         bind thing, 'create'
         bind expected, 'write must be true when create is true'
 
-  fork test, and(not(write), clear)
+  fork test, and(not(options.write), options.clear)
     hold
       halt defect
         bind thing, 'clear'
         bind expected, 'write must be true when clear is true'
 
-  fork test, and(not(write), append)
+  fork test, and(not(options.write), options.append)
     hold
       halt defect
         bind thing, 'append'
         bind expected, 'write must be true when append is true'
 
-  fork test, and(append, clear)
+  fork test, and(options.append, options.clear)
     hold
       halt defect
         bind thing, 'append'
         bind expected, 'append and clear cannot both be true'
 
+task seek-origin-text
+  mark private
+  take origin, like seek-origin
+  like text
+
+  sift origin
+    case start
+      back 'start'
+    case relative
+      back 'relative'
+    case end
+      back 'end'
+
 task open
   mark async
   take path, like text
-  take read, like boolean
-    fall true
-  take write, like boolean
-    fall false
-  take create, like boolean
-    fall false
-  take append, like boolean
-    fall false
-  take clear, like boolean
-    fall false
+  take options, like open-options
+    fall make open-options
   like file
 
-  validate-open-options(read(read), write, create, append, clear)
+  validate-open-options(options)
   save opened
-    handle-open(path, read(read), write, create, append, clear, wait true)
+    handle-open
+      path
+      options.read
+      options.write
+      options.create
+      options.append
+      options.clear
+      wait true
   raise-handle-failure(handle-refusal(opened), path)
 
   back opened
@@ -103,6 +128,99 @@ task close
 
   handle-close file, wait true
   raise-handle-failure(handle-refusal(file), file.path)
+
+# acquire a resource with `open`, run `use`, and always invoke `close` even if `use`
+# fails; if both `use` and `close` fail, surfaces both errors
+task with-resource
+  mark async
+  head r
+  head t
+  take open-resource
+    like task
+      mark async
+      like r
+  take use-resource
+    like task
+      mark async
+      take resource, like r
+      like t
+  take close-resource
+    like task
+      mark async
+      take resource, like r
+      like void
+  like t
+
+  save resource, open-resource(wait true)
+
+  fork
+    mark unsafe
+    save answer, use-resource(resource, wait true)
+    close-resource(resource, wait true)
+    back answer
+
+  halt take
+    take problem
+    save close-failed, false
+
+    fork
+      mark unsafe
+      close-resource(resource, wait true)
+
+    halt take
+      take cleanup-error
+      read cleanup-error
+      save close-failed, true
+
+    fork test, close-failed
+      hold
+        halt failure
+          bind thing, 'resource work failed and cleanup also failed'
+
+    halt kink
+      read problem
+
+# open a file handle, pass it to `work`, and always close it on exit or failure
+task with-file
+  mark async
+  head t
+  take path, like text
+  take options, like open-options
+  take work
+    like task
+      mark async
+      take opened, like file
+      like t
+  like t
+
+  save opened, open(path, options, wait true)
+
+  fork
+    mark unsafe
+    save answer, work(opened, wait true)
+    close(opened, wait true)
+    back answer
+
+  halt take
+    take problem
+    save close-failed, false
+
+    fork
+      mark unsafe
+      close(opened, wait true)
+
+    halt take
+      take cleanup-error
+      read cleanup-error
+      save close-failed, true
+
+    fork test, close-failed
+      hold
+        halt failure
+          bind thing, 'file operation failed and close also failed ({path})'
+
+    halt kink
+      read problem
 
 # the next `size` bytes from the cursor, decoded as streaming UTF-8 text.
 # Multi-byte UTF-8 scalars split across chunk boundaries are held until complete.
@@ -141,18 +259,16 @@ task write
 
   back written
 
-# move the cursor. `frame` is <start> (absolute), <relative> (from where the cursor
-# is) or <end> (back from the
-# end), the same three SEEK_SET / SEEK_CUR / SEEK_END mean.
+# move the cursor relative to `origin` (`start`, `relative`, or `end`)
 task seek
   mark async
   take file, like file
   take offset, like size
-  take frame, like text
-    fall text 'start'
+  take origin, like seek-origin
+    fall make start
   like void
 
-  handle-seek file, offset, frame, wait true
+  handle-seek file, offset, seek-origin-text(origin), wait true
   raise-handle-failure(handle-refusal(file), file.path)
 
 task flush
