@@ -1,0 +1,774 @@
+# Export-manifest and privacy-boundary gate for Term's public packages.
+#
+# Pure Term port of task/term/gate/check-exports.ts.
+# Scans `deck/{base,data,interface,application,package,test}/code/**/*.term`
+# (skipping `native/` unless `--all` is given), extracts top-level `task`,
+# `form`, `mask`, `bind`, `host`, and form-method declarations together with
+# their `mark private|deprecated|unstable|stable` annotations, and verifies:
+#   (a) zero `mark private` declarations are imported by external non-test files
+#   (b) zero unmarked internal `*-host` / `host-*` bridge tasks leak from the
+#       cleaned standard library and application modules (`--strict-binds` also
+#       enforces `bind` privacy).
+#
+# Usage:
+#   term run task/gate/check-exports.term -- check-exports [--check] [--json] [--all] [--strict-binds]
+load @term/base/console
+  find log
+
+load @term/base/process
+  find exit
+
+load @term/base/path
+  find join, name path-join
+  find directory, name path-directory
+  find relative-path
+  find resolve-path
+
+load @term/base/file/blocking
+  find exists, name path-exists
+  find read, name read-file
+  find list, name list-directory
+
+load @term/base/text
+  find split
+  find starts-with
+  find ends-with
+  find contains, name text-contains
+  find substring
+  find rune-count
+  find rune-code-at
+  find trim
+  find replace-all
+
+load @term/base/text/unicode
+  find rune-to-text
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find sort, name list-sort
+
+load @term/base/ordering
+  find from-texts
+
+load @term/base/hash
+  find hash
+  find has, name hash-has
+
+load @term/base/json
+  find make-object
+  find set-field
+  find make-array
+  find push-item
+  find from-text
+  find from-number
+  find from-boolean
+  find make-null
+
+load @term/base/json/indent
+  find stringify-indented
+
+load ../lib/root
+  find term-root, name term-base-directory
+
+form export-declaration
+  link kind, like text
+  link name, like text
+  link owner, like text
+  link line, like number
+  link is-private, like boolean
+  link stability, like text
+
+form module-manifest
+  link file, like text
+  link module-path, like text
+  link file-stability, like text
+  link declarations, like list, like export-declaration
+
+form private-import-violation
+  link importer, like text
+  link importer-line, like number
+  link target-file, like text
+  link symbol, like text
+  link declaration-line, like number
+
+form host-bridge-leak
+  link file, like text
+  link line, like number
+  link kind, like text
+  link symbol, like text
+
+task cleaned-modules-set
+  like hash
+    like text
+    like boolean
+
+  mark private
+
+  save modules, make hash
+  modules.set 'deck/base/code/json.term', true
+  modules.set 'deck/base/code/json/check.term', true
+  modules.set 'deck/base/code/json/indent.term', true
+  modules.set 'deck/base/code/database/sqlite.term', true
+  modules.set 'deck/base/code/database/postgres.term', true
+  modules.set 'deck/base/code/list/deque.term', true
+  modules.set 'deck/base/code/text.term', true
+  modules.set 'deck/application/code/http/http.term', true
+  modules.set 'deck/application/code/view/reactive.term', true
+  back modules
+
+task allowed-cross-module-bridges
+  like hash
+    like text
+    like boolean
+
+  mark private
+
+  save allowed, make hash
+  allowed.set 'deck/base/code/database/sqlite.term#host-is-present', true
+  allowed.set 'deck/base/code/database/sqlite.term#decode-host-sql-param', true
+  allowed.set 'deck/base/code/database/sqlite.term#decode-host-sql-row', true
+  allowed.set 'deck/base/code/database/sqlite.term#decode-host-sql-rows', true
+  back allowed
+
+task is-kebab-name-rune
+  take code, like number
+
+  like boolean
+
+  mark private
+
+  fork test, and is-minimum(code, 97), is-maximum(code, 122)
+    hold
+      back true
+  fork test, and is-minimum(code, 48), is-maximum(code, 57)
+    hold
+      back true
+  back is-equal(code, 45)
+
+task extract-kebab-identifier
+  take text-value, like text
+  take start-position, like number
+
+  like text
+
+  mark private
+
+  save length, rune-count(text-value)
+  save position, start-position
+
+  walk test
+    hook test, and is-below(position, length), is-kebab-name-rune(rune-code-at(text-value, position))
+    hook hold
+      save position, add(position, 1)
+  fork test, is-equal(position, start-position)
+    hold
+      back ''
+  back substring(text-value, start-position, position)
+
+task match-declaration-head
+  take line, like text
+  take prefix, like text
+
+  like text
+
+  mark private
+
+  fork test, not starts-with(line, prefix)
+    hold
+      back ''
+  save start-position, rune-count(prefix)
+  save identifier, extract-kebab-identifier(line, start-position)
+
+  fork test, is-equal(identifier, '')
+    hold
+      back ''
+  save after-position, add(start-position, rune-count(identifier))
+
+  fork test, is-equal(after-position, rune-count(line))
+    hold
+      back identifier
+  fork test, is-equal(rune-code-at(line, after-position), 44)
+    hold
+      back identifier
+  back ''
+
+task parse-stability-mark
+  take line, like text
+  take indent, like text
+
+  like text
+
+  mark private
+
+  fork test, or is-equal(line, '{indent}mark deprecated'), starts-with(line, '{indent}mark deprecated,')
+    hold
+      back 'deprecated'
+  fork test, is-equal(line, '{indent}mark unstable')
+    hold
+      back 'unstable'
+  fork test, is-equal(line, '{indent}mark stable')
+    hold
+      back 'stable'
+  back ''
+
+task walk-term-files
+  take start-directory, like text
+  take include-native, like boolean
+
+  like list, like text
+
+  mark private
+
+  save collected, like list, like text
+    make list
+
+  fork test, not path-exists(start-directory)
+    hold
+      back collected
+  save entries, list-directory(start-directory)
+  save names, like list, like text
+    make list
+  save kinds
+    like hash
+      like text
+      like text
+    make hash
+
+  walk entries
+    take entry
+    names.push entry.name
+    sift entry.kind
+      case directory
+        kinds.set entry.name, 'directory'
+      case file
+        kinds.set entry.name, 'file'
+      case link
+        kinds.set entry.name, 'link'
+      case other
+        kinds.set entry.name, 'other'
+  save sorted-names, list-sort(names, from-texts)
+
+  walk sorted-names
+    take entry-name
+    fork test
+      or is-equal(entry-name, 'node_modules')
+        or is-equal(entry-name, 'host')
+          or is-equal(entry-name, '.git')
+            or is-equal(entry-name, 'target'), is-equal(entry-name, '.build')
+      hold
+        turn next
+    save entry-kind, kinds.get(entry-name)
+    fork test, and not(include-native), and(is-equal(entry-kind, 'directory'), is-equal(entry-name, 'native'))
+      hold
+        turn next
+    save full-path, path-join(start-directory, entry-name)
+    fork test, is-equal(entry-kind, 'directory')
+      hold
+        walk walk-term-files(full-path, include-native)
+          take nested-file
+          collected.push nested-file
+      miss
+        fork test, and is-equal(entry-kind, 'file'), ends-with(entry-name, '.term')
+          hold
+            collected.push full-path
+  back collected
+
+task module-path-for
+  take relative-file, like text
+
+  like text
+
+  mark private
+
+  fork test, or not(starts-with(relative-file, 'deck/')), not(ends-with(relative-file, '.term'))
+    hold
+      back relative-file
+  save without-prefix, substring(relative-file, 5, subtract(rune-count(relative-file), 5))
+  save parts, split(without-prefix, '/')
+
+  fork test, is-below(parts.length, 3)
+    hold
+      back relative-file
+  fork test, is-unequal(list-get(parts, 1), 'code')
+    hold
+      back relative-file
+  save package-name, list-get(parts, 0)
+  save tail-parts, like list, like text
+    make list
+  save index, 2
+
+  walk test
+    hook test, is-below(index, parts.length)
+    hook hold
+      tail-parts.push list-get(parts, index)
+      save index, add(index, 1)
+  save joined, ''
+  save tail-index, 0
+
+  walk test
+    hook test, is-below(tail-index, tail-parts.length)
+    hook hold
+      fork test, is-above(tail-index, 0)
+        hold
+          save joined, '{joined}/'
+      save joined, '{joined}{list-get(tail-parts, tail-index)}'
+      save tail-index, add(tail-index, 1)
+  back '@term/{package-name}/{joined}'
+
+task parse-module
+  take workspace-directory, like text
+  take absolute-file, like text
+
+  like module-manifest
+
+  mark private
+
+  save backslash, rune-to-text(92)
+  save relative-file, replace-all(relative-path(workspace-directory, absolute-file), backslash, '/')
+  save lines, split(read-file(absolute-file), '\n')
+  save file-stability, 'unmarked'
+  save declarations, like list, like export-declaration
+    make list
+  save active-form-name, ''
+  save top-kinds, make list, 'task', 'form', 'mask', 'bind', 'host'
+  save index, 0
+
+  walk test
+    hook test, is-below(index, lines.length)
+    hook hold
+      save line, list-get(lines, index)
+      save top-stability, parse-stability-mark(line, '')
+      fork test, is-unequal(top-stability, '')
+        hold
+          save file-stability, top-stability
+          save index, add(index, 1)
+          turn next
+      save matched-kind, ''
+      save matched-name, ''
+      walk top-kinds
+        take candidate-kind
+        save candidate-name, match-declaration-head(line, '{candidate-kind} ')
+        fork test, is-unequal(candidate-name, '')
+          hold
+            save matched-kind, candidate-kind
+            save matched-name, candidate-name
+            halt
+      fork test, is-unequal(matched-kind, '')
+        hold
+          fork test, is-equal(matched-kind, 'form')
+            hold
+              save active-form-name, matched-name
+            miss
+              save active-form-name, ''
+          save is-private, false
+          save stability, 'unmarked'
+          save scan, add(index, 1)
+          walk test
+            hook test, is-below(scan, lines.length)
+            hook hold
+              save body-line, list-get(lines, scan)
+              fork test, and is-unequal(body-line, ''), not(starts-with(body-line, '  '))
+                hold
+                  halt
+              fork test, is-equal(body-line, '  mark private')
+                hold
+                  save is-private, true
+              save body-mark, parse-stability-mark(body-line, '  ')
+              fork test, and is-unequal(body-mark, ''), is-equal(stability, 'unmarked')
+                hold
+                  save stability, body-mark
+              save scan, add(scan, 1)
+          declarations.push
+            make export-declaration
+              bind kind, matched-kind
+              bind name, matched-name
+              bind owner, ''
+              bind line, add(index, 1)
+              bind is-private, is-private
+              bind stability, stability
+          save index, add(index, 1)
+          turn next
+      fork test, and is-unequal(line, ''), not(starts-with(line, '  '))
+        hold
+          save active-form-name, ''
+      fork test, is-unequal(active-form-name, '')
+        hold
+          save method-name, match-declaration-head(line, '  task ')
+          fork test, is-unequal(method-name, '')
+            hold
+              save method-private, false
+              save method-stability, 'unmarked'
+              save scan, add(index, 1)
+              walk test
+                hook test, is-below(scan, lines.length)
+                hook hold
+                  save body-line, list-get(lines, scan)
+                  fork test, and is-unequal(body-line, ''), not(starts-with(body-line, '    '))
+                    hold
+                      halt
+                  fork test, is-equal(body-line, '    mark private')
+                    hold
+                      save method-private, true
+                  save body-mark, parse-stability-mark(body-line, '    ')
+                  fork test, and is-unequal(body-mark, ''), is-equal(method-stability, 'unmarked')
+                    hold
+                      save method-stability, body-mark
+                  save scan, add(scan, 1)
+              declarations.push
+                make export-declaration
+                  bind kind, 'method'
+                  bind name, method-name
+                  bind owner, active-form-name
+                  bind line, add(index, 1)
+                  bind is-private, method-private
+                  bind stability, method-stability
+      save index, add(index, 1)
+  back
+    make module-manifest
+      bind file, relative-file
+      bind module-path, module-path-for(relative-file)
+      bind file-stability, file-stability
+      bind declarations, declarations
+
+task resolve-import-specifier
+  take workspace-directory, like text
+  take importer-relative-file, like text
+  take specifier, like text
+
+  like text
+
+  mark private
+
+  fork test, or text-contains(specifier, '\{'), text-contains(specifier, '\}')
+    hold
+      back ''
+  save normalized-specifier, specifier
+
+  fork test, ends-with(normalized-specifier, '.term')
+    hold
+      save normalized-specifier, substring(normalized-specifier, 0, subtract(rune-count(normalized-specifier), 5))
+  save backslash, rune-to-text(92)
+
+  fork test, starts-with(normalized-specifier, '@term/')
+    hold
+      save rest, substring(normalized-specifier, 6)
+      save parts, split(rest, '/')
+      fork test, is-below(parts.length, 2)
+        hold
+          back ''
+      save package-name, list-get(parts, 0)
+      save module-tail, substring(rest, add(rune-count(package-name), 1))
+      save candidate, 'deck/{package-name}/code/{module-tail}.term'
+      fork test, path-exists(path-join(workspace-directory, candidate))
+        hold
+          back candidate
+      save base-candidate, 'deck/{package-name}/code/{module-tail}/base.term'
+      fork test, path-exists(path-join(workspace-directory, base-candidate))
+        hold
+          back base-candidate
+      back ''
+  fork test, or starts-with(normalized-specifier, './'), starts-with(normalized-specifier, '../')
+    hold
+      save importer-directory, path-directory(path-join(workspace-directory, importer-relative-file))
+      save direct-absolute, resolve-path(importer-directory, '{normalized-specifier}.term')
+      fork test, path-exists(direct-absolute)
+        hold
+          back replace-all(relative-path(workspace-directory, direct-absolute), backslash, '/')
+      save base-absolute, resolve-path(importer-directory, '{normalized-specifier}/base.term')
+      fork test, path-exists(base-absolute)
+        hold
+          back replace-all(relative-path(workspace-directory, base-absolute), backslash, '/')
+      back ''
+  back ''
+
+task is-test-file
+  take relative-file, like text
+
+  like boolean
+
+  mark private
+
+  back or(starts-with(relative-file, 'test/'), or(starts-with(relative-file, 'deck/test/'), text-contains(relative-file, '/test/')))
+
+task is-internal-host-bridge-name
+  take symbol, like text
+
+  like boolean
+
+  mark private
+
+  back or(starts-with(symbol, 'host-'), ends-with(symbol, '-host'))
+
+task run-check-exports
+  take check-mode, like boolean
+  take json-mode, like boolean
+  take include-native, like boolean
+  take strict-binds, like boolean
+
+  like void
+
+  save workspace-directory, term-base-directory()
+  save package-names, make list, 'base', 'data', 'interface', 'application', 'package', 'test'
+  save manifests, like list, like module-manifest
+    make list
+
+  walk package-names
+    take package-name
+    save code-directory, path-join(path-join(path-join(workspace-directory, 'deck'), package-name), 'code')
+    walk walk-term-files(code-directory, include-native)
+      take file-path
+      manifests.push parse-module(workspace-directory, file-path)
+  save private-lines
+    like hash
+      like text
+      like number
+    make hash
+
+  walk manifests
+    take manifest
+    walk manifest.declarations
+      take declaration
+      fork test, and is-unequal(declaration.kind, 'method'), declaration.is-private
+        hold
+          private-lines.set '{manifest.file}#{declaration.name}', declaration.line
+  save importer-directories, make list, 'deck', 'task', 'case', 'mark'
+  save private-violations, like list, like private-import-violation
+    make list
+  save backslash, rune-to-text(92)
+
+  walk importer-directories
+    take folder
+    walk walk-term-files(path-join(workspace-directory, folder), true)
+      take absolute-importer
+      save importer-relative, replace-all(relative-path(workspace-directory, absolute-importer), backslash, '/')
+      fork test, is-test-file(importer-relative)
+        hold
+          turn next
+      save lines, split(read-file(absolute-importer), '\n')
+      save current-target, ''
+      save index, 0
+      walk test
+        hook test, is-below(index, lines.length)
+        hook hold
+          save line, list-get(lines, index)
+          fork test, starts-with(line, 'load ')
+            hold
+              save rest, trim(substring(line, 5))
+              save comma-parts, split(rest, ',')
+              save specifier, trim(list-get(comma-parts, 0))
+              save current-target, resolve-import-specifier(workspace-directory, importer-relative, specifier)
+              save index, add(index, 1)
+              turn next
+          fork test, and is-unequal(current-target, ''), starts-with(line, '  find ')
+            hold
+              save symbol, extract-kebab-identifier(line, 7)
+              fork test, and is-unequal(symbol, ''), is-unequal(current-target, importer-relative)
+                hold
+                  save key, '{current-target}#{symbol}'
+                  fork test, hash-has(private-lines, key)
+                    hold
+                      private-violations.push
+                        make private-import-violation
+                          bind importer, importer-relative
+                          bind importer-line, add(index, 1)
+                          bind target-file, current-target
+                          bind symbol, symbol
+                          bind declaration-line, private-lines.get(key)
+              save index, add(index, 1)
+              turn next
+          fork test, not starts-with(line, '  ')
+            hold
+              save current-target, ''
+          save index, add(index, 1)
+  save cleaned-modules, cleaned-modules-set()
+  save allowed-bridges, allowed-cross-module-bridges()
+  save host-bridge-leaks, like list, like host-bridge-leak
+    make list
+  save pending-bind-privacy, like list, like host-bridge-leak
+    make list
+
+  walk manifests
+    take manifest
+    fork test, not hash-has(cleaned-modules, manifest.file)
+      hold
+        turn next
+    walk manifest.declarations
+      take declaration
+      fork test, or is-equal(declaration.kind, 'method'), declaration.is-private
+        hold
+          turn next
+      fork test, not is-internal-host-bridge-name(declaration.name)
+        hold
+          turn next
+      save key, '{manifest.file}#{declaration.name}'
+      fork test, hash-has(allowed-bridges, key)
+        hold
+          turn next
+      save record
+        make host-bridge-leak
+          bind file, manifest.file
+          bind line, declaration.line
+          bind kind, declaration.kind
+          bind symbol, declaration.name
+      fork test, and is-equal(declaration.kind, 'bind'), not(strict-binds)
+        hold
+          pending-bind-privacy.push record
+        miss
+          host-bridge-leaks.push record
+  save total-declarations, 0
+  save private-count, 0
+  save stable-count, 0
+  save unstable-count, 0
+  save deprecated-count, 0
+  save unmarked-count, 0
+
+  walk manifests
+    take manifest
+    walk manifest.declarations
+      take declaration
+      save total-declarations, add(total-declarations, 1)
+      fork test, declaration.is-private
+        hold
+          save private-count, add(private-count, 1)
+        miss
+          save effective, declaration.stability
+          fork test, is-equal(effective, 'unmarked')
+            hold
+              save effective, manifest.file-stability
+          fork test, is-equal(effective, 'stable')
+            hold
+              save stable-count, add(stable-count, 1)
+            miss
+              fork test, is-equal(effective, 'unstable')
+                hold
+                  save unstable-count, add(unstable-count, 1)
+                miss
+                  fork test, is-equal(effective, 'deprecated')
+                    hold
+                      save deprecated-count, add(deprecated-count, 1)
+                    miss
+                      save unmarked-count, add(unmarked-count, 1)
+  save public-count, subtract(total-declarations, private-count)
+  save passed, and(is-equal(private-violations.length, 0), is-equal(host-bridge-leaks.length, 0))
+
+  fork test, json-mode
+    hold
+      save stability-object, make-object()
+      save stability-object, set-field(stability-object, 'stable', from-number(stable-count))
+      save stability-object, set-field(stability-object, 'unstable', from-number(unstable-count))
+      save stability-object, set-field(stability-object, 'deprecated', from-number(deprecated-count))
+      save stability-object, set-field(stability-object, 'unmarked', from-number(unmarked-count))
+      save summary, make-object()
+      save summary, set-field(summary, 'modules', from-number(manifests.length))
+      save summary, set-field(summary, 'declarations', from-number(total-declarations))
+      save summary, set-field(summary, 'public', from-number(public-count))
+      save summary, set-field(summary, 'private', from-number(private-count))
+      save summary, set-field(summary, 'stability', stability-object)
+      save summary, set-field(summary, 'privateViolations', from-number(private-violations.length))
+      save summary, set-field(summary, 'hostBridgeLeaks', from-number(host-bridge-leaks.length))
+      save summary, set-field(summary, 'pendingBindPrivacy', from-number(pending-bind-privacy.length))
+      save violations-array, make-array()
+      walk private-violations
+        take violation
+        save item, make-object()
+        save item, set-field(item, 'importer', from-text(violation.importer))
+        save item, set-field(item, 'importerLine', from-number(violation.importer-line))
+        save item, set-field(item, 'targetFile', from-text(violation.target-file))
+        save item, set-field(item, 'symbol', from-text(violation.symbol))
+        save item, set-field(item, 'declarationLine', from-number(violation.declaration-line))
+        save violations-array, push-item(violations-array, item)
+      save leaks-array, make-array()
+      walk host-bridge-leaks
+        take leak
+        save item, make-object()
+        save item, set-field(item, 'file', from-text(leak.file))
+        save item, set-field(item, 'line', from-number(leak.line))
+        save item, set-field(item, 'kind', from-text(leak.kind))
+        save item, set-field(item, 'symbol', from-text(leak.symbol))
+        save leaks-array, push-item(leaks-array, item)
+      save pending-array, make-array()
+      walk pending-bind-privacy
+        take leak
+        save item, make-object()
+        save item, set-field(item, 'file', from-text(leak.file))
+        save item, set-field(item, 'line', from-number(leak.line))
+        save item, set-field(item, 'kind', from-text(leak.kind))
+        save item, set-field(item, 'symbol', from-text(leak.symbol))
+        save pending-array, push-item(pending-array, item)
+      save modules-array, make-array()
+      walk manifests
+        take manifest
+        save declarations-array, make-array()
+        walk manifest.declarations
+          take declaration
+          save entry, make-object()
+          save entry, set-field(entry, 'kind', from-text(declaration.kind))
+          save entry, set-field(entry, 'name', from-text(declaration.name))
+          fork test, is-equal(declaration.owner, '')
+            hold
+              save entry, set-field(entry, 'owner', make-null())
+            miss
+              save entry, set-field(entry, 'owner', from-text(declaration.owner))
+          save entry, set-field(entry, 'line', from-number(declaration.line))
+          save entry, set-field(entry, 'isPrivate', from-boolean(declaration.is-private))
+          save entry, set-field(entry, 'stability', from-text(declaration.stability))
+          save declarations-array, push-item(declarations-array, entry)
+        save module-object, make-object()
+        save module-object, set-field(module-object, 'file', from-text(manifest.file))
+        save module-object, set-field(module-object, 'modulePath', from-text(manifest.module-path))
+        save module-object, set-field(module-object, 'fileStability', from-text(manifest.file-stability))
+        save module-object, set-field(module-object, 'declarations', declarations-array)
+        save modules-array, push-item(modules-array, module-object)
+      save payload, make-object()
+      save payload, set-field(payload, 'ok', from-boolean(passed))
+      save payload, set-field(payload, 'includeNative', from-boolean(include-native))
+      save payload, set-field(payload, 'strictBinds', from-boolean(strict-binds))
+      save payload, set-field(payload, 'summary', summary)
+      save payload, set-field(payload, 'privateViolations', violations-array)
+      save payload, set-field(payload, 'hostBridgeLeaks', leaks-array)
+      save payload, set-field(payload, 'pendingBindPrivacy', pending-array)
+      save payload, set-field(payload, 'modules', modules-array)
+      log stringify-indented(payload, 2)
+    miss
+      log 'term check-exports: {manifests.length} modules, {public-count} public, {private-count} private (stable {stable-count}, unstable {unstable-count}, deprecated {deprecated-count}, unmarked {unmarked-count})'
+      fork test, is-above(private-violations.length, 0)
+        hold
+          log ''
+          log 'Private import violations ({private-violations.length}):'
+          walk private-violations
+            take violation
+            log '  {violation.importer}:{violation.importer-line} imports private "{violation.symbol}" from {violation.target-file}:{violation.declaration-line}'
+      fork test, is-above(host-bridge-leaks.length, 0)
+        hold
+          log ''
+          log 'Leaked internal host bridge symbols ({host-bridge-leaks.length}):'
+          walk host-bridge-leaks
+            take leak
+            log '  {leak.file}:{leak.line} unmarked {leak.kind} "{leak.symbol}"'
+      fork test, is-above(pending-bind-privacy.length, 0)
+        hold
+          log ''
+          log 'Pending bind privacy ({pending-bind-privacy.length} internal host binds awaiting bind mark-private grammar support; enforce with --strict-binds)'
+      fork test, passed
+        hold
+          log 'OK: 0 private import violations, 0 leaked internal host bridge tasks'
+  fork test, and check-mode, not(passed)
+    hold
+      exit 1
+
+# Audit public package export manifests and privacy boundaries
+hook check-exports
+  # Exit non-zero when private import violations or host bridge leaks exist
+  take check, like boolean
+    bind code false
+  # Emit machine-readable JSON output
+  take json, like boolean
+    bind code false
+  # Include native/ directories in the export manifest scan
+  take all, like boolean
+    bind code false
+  # Treat unmarked internal host bind declarations as failures
+  take strict-binds, like boolean
+    bind code false
+  task run-check-exports
