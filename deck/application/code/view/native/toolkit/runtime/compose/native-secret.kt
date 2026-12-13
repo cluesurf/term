@@ -5,7 +5,7 @@
 object nativeSecret {
     fun save(name: String, value: String): String = "unavailable"
 
-    fun read(name: String): String = ""
+    fun read(name: String): String = "unavailable"
 
     fun remove(name: String): String = "unavailable"
 }
