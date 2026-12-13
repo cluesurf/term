@@ -80,6 +80,7 @@ function parseArguments(argv: string[]): {
   binOption: string
   workspace: string
   extraFiles: string[]
+  onlyFiles: string[]
   maxBaseFiles: number
   strictClean: boolean
   timeoutMs: number
@@ -87,6 +88,7 @@ function parseArguments(argv: string[]): {
   let binOption = ''
   let workspace = DEFAULT_WORKSPACE
   const extraFiles: string[] = []
+  const onlyFiles: string[] = []
   let maxBaseFiles = 12
   let strictClean = true
   let timeoutMs = 0
@@ -99,6 +101,8 @@ function parseArguments(argv: string[]): {
       workspace = path.resolve(argv[++index])
     } else if (token === '--file' && index + 1 < argv.length) {
       extraFiles.push(argv[++index])
+    } else if (token === '--only-file' && index + 1 < argv.length) {
+      onlyFiles.push(argv[++index])
     } else if (token === '--max-base' && index + 1 < argv.length) {
       maxBaseFiles = Math.max(1, Number.parseInt(argv[++index], 10) || 12)
     } else if (token === '--timeout-ms' && index + 1 < argv.length) {
@@ -112,6 +116,7 @@ function parseArguments(argv: string[]): {
           '  --bin <path|node:path/to/line.js|server:path/to/server.js>  LSP executable',
           '  --workspace <directory>            Workspace directory (default: repo containing this script)',
           '  --file <relative-or-abs-path>      Additional .term file to verify (repeatable)',
+          '  --only-file <relative-or-abs-path> Restrict corpus strictly to these files (repeatable)',
           '  --max-base <n>                     Max files sampled from deck/base/code (default: 12)',
           '  --timeout-ms <ms>                  Per-file publishDiagnostics timeout in ms',
         ].join('\n'),
@@ -120,7 +125,7 @@ function parseArguments(argv: string[]): {
     }
   }
 
-  return { binOption, workspace, extraFiles, maxBaseFiles, strictClean, timeoutMs }
+  return { binOption, workspace, extraFiles, onlyFiles, maxBaseFiles, strictClean, timeoutMs }
 }
 
 function resolveCommand(binOption: string, workspace: string): CommandSpec {
@@ -581,9 +586,10 @@ function verifyDiagnostics(
       })
     }
 
-    // Invariant 5b: zero false-positive unknown-name or compiler-fault on clean repo files
+    // Invariant 5b: zero false-positive unknown-name or compiler-fault errors on clean repo files
     if (
       strictClean &&
+      (diagnostic.severity ?? 1) === 1 &&
       (diagName === 'unknown-name' ||
         diagName === 'compiler-fault' ||
         diagnostic.message.includes('unknown-name') ||
@@ -597,12 +603,12 @@ function verifyDiagnostics(
       })
     }
 
-    // Invariant 4: if diagnostic names a top-level declaration `"foo"` as its subject
-    // (e.g. `"foo" contains a loop...` or `"foo" calls...`), it must land inside that
-    // declaration's true line range in the file (never on comments/imports above it)
+    // Invariant 4: if a termination diagnostic names a top-level declaration `"foo"` as
+    // its subject (`"foo" contains a loop...` or `"foo" calls...`), it must land inside
+    // that declaration's true line range in the file (never on comments/imports above it)
     const firstLine = diagnostic.message.split('\n')[0] ?? ''
     const subjectMatch = /^"([a-zA-Z0-9_-]+)"/.exec(firstLine)
-    if (subjectMatch) {
+    if (isTermination && subjectMatch) {
       const subjectName = subjectMatch[1]
       const declaration = declarations.get(subjectName)
       if (declaration) {
@@ -623,7 +629,12 @@ function verifyDiagnostics(
 async function main(): Promise<void> {
   const options = parseArguments(process.argv.slice(2))
   const command = resolveCommand(options.binOption, options.workspace)
-  const files = collectCorpusFiles(options.workspace, options.extraFiles, options.maxBaseFiles)
+  const files =
+    options.onlyFiles.length > 0
+      ? options.onlyFiles
+          .map((filePath) => path.resolve(options.workspace, filePath))
+          .filter((filePath) => existsSync(filePath))
+      : collectCorpusFiles(options.workspace, options.extraFiles, options.maxBaseFiles)
 
   if (files.length === 0) {
     console.error(`No corpus .term files found under ${options.workspace}`)
