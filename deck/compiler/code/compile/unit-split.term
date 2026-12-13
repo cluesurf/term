@@ -65,6 +65,149 @@ task end-mark
 
   back rune-to-text(57346)
 
+task escape-mark
+  like text
+
+  mark private
+
+  back rune-to-text(57347)
+
+task replace-literal
+  take source, like text
+  take needle, like text
+  take replacement, like text
+
+  like text
+
+  mark private
+
+  fork test, is-below(index-of(source, needle), 0)
+    hold
+      back source
+  back join(split(source, needle), replacement)
+
+# Whether `value` contains any private-use marker rune (U+E000..U+E003).
+task contains-marker-rune
+  take value, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-minimum(index-of(value, open-mark()), 0)
+    hold
+      back true
+  fork test, is-minimum(index-of(value, close-mark()), 0)
+    hold
+      back true
+  fork test, is-minimum(index-of(value, end-mark()), 0)
+    hold
+      back true
+  back is-minimum(index-of(value, escape-mark()), 0)
+
+# Invertible collision-free escape for unit filenames and bodies whenever user
+# string literals or dock code contain U+E000..U+E003. Fast-paths in O(N) with
+# zero allocation when none of those four private-use runes appear.
+task escape-unit-payload
+  take value, like text
+
+  like text
+
+  mark private
+
+  fork test, not(contains-marker-rune(value))
+    hold
+      back value
+  save escape, escape-mark()
+  save encoded, replace-literal(value, escape, '{escape}3')
+  save encoded, replace-literal(encoded, open-mark(), '{escape}0')
+  save encoded, replace-literal(encoded, close-mark(), '{escape}1')
+  back replace-literal(encoded, end-mark(), '{escape}2')
+
+# Inverse of `escape-unit-payload`. Restores every escaped U+E000..U+E003 rune
+# inside a marked unit while leaving unescaped text untouched.
+task unescape-unit-payload
+  take value, like text
+
+  like text
+
+  mark private
+
+  save escape, escape-mark()
+  save first, index-of(value, escape)
+
+  fork test, is-below(first, 0)
+    hold
+      back value
+  save open, open-mark()
+  save close, close-mark()
+  save end, end-mark()
+  save pieces, like list, like text
+    make list
+  save cursor, 0
+  save size, value.length
+
+  walk test
+    hook test, is-below(cursor, size)
+    hook hold
+      save found, index-of(value, escape, cursor)
+      fork test, is-below(found, 0)
+        hold
+          push(pieces, substring(value, cursor, size))
+          halt
+      fork test, is-above(found, cursor)
+        hold
+          push(pieces, substring(value, cursor, found))
+      save tag-position, add(found, 1)
+      fork test, is-minimum(tag-position, size)
+        hold
+          push(pieces, escape)
+          halt
+      save tag, substring(value, tag-position, add(tag-position, 1))
+      fork test, is-equal(tag, '0')
+        hold
+          push(pieces, open)
+          save cursor, add(tag-position, 1)
+          turn next
+      fork test, is-equal(tag, '1')
+        hold
+          push(pieces, close)
+          save cursor, add(tag-position, 1)
+          turn next
+      fork test, is-equal(tag, '2')
+        hold
+          push(pieces, end)
+          save cursor, add(tag-position, 1)
+          turn next
+      fork test, is-equal(tag, '3')
+        hold
+          push(pieces, escape)
+          save cursor, add(tag-position, 1)
+          turn next
+      push(pieces, escape)
+      save cursor, tag-position
+  back join(pieces, '')
+
+# Whether a candidate file header between U+E000 and U+E001 is a valid unit path
+# rather than literal user string content.
+task is-valid-unit-file
+  take file, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(file.length, 0)
+    hold
+      back false
+  fork test
+    or
+      or(is-minimum(index-of(file, '\n'), 0), is-minimum(index-of(file, '\r'), 0))
+      or(is-minimum(index-of(file, '"'), 0), is-minimum(index-of(file, '\''), 0))
+    hold
+      back false
+  back true
+
 # a statement's text, marked with the module it came from. Nothing is marked without
 # a file (a statement the build
 # made, such as a runtime struct) or without text
@@ -77,53 +220,76 @@ task mark-unit
   fork test, or(is-equal(file, ''), is-equal(text, ''))
     hold
       back text
-  back '{open-mark()}{file}{close-mark()}{text}{end-mark()}'
+  save safe-file, escape-unit-payload(file)
+  save safe-text, escape-unit-payload(text)
+  back '{open-mark()}{safe-file}{close-mark()}{safe-text}{end-mark()}'
 
-# the program as one file, every mark removed: each open mark through the close that
-# ends its file, then every end.
-# Each search starts where the last piece ended and each piece is sliced from the
-# text itself, so the text is never
-# copied whole per mark (a copy of the rest at every mark made a module of n
-# statements cost n times its size, traps.md
-# T-0065).
-#
-# The walk ends because `at` rises every turn and the walk stops at `size`. A search
-# from `at` answers -1 or a place at
-# or past `at`, so each miss below is tested against where its search started, not
-# against 0: the same answers, and
-# the prover then sees the found place past `at`, so each new `at` is past the old
-# (item term-self-host-001-0340)
+# the program as one file, every valid unit envelope removed while preserving any
+# literal U+E000..U+E002 runes in user string literals or dock code verbatim.
 task unmarked
   take text, like text
 
   like text
 
   save open, open-mark()
-  save close, close-mark()
-  save parts, split(text, open)
+  save first-open, index-of(text, open)
 
-  fork test, is-maximum(parts.length, 1)
+  fork test, is-below(first-open, 0)
     hold
       back text
+  save close, close-mark()
+  save end, end-mark()
   save kept, like list, like text
     make list
-  push(kept, get(parts, 0))
-  save index, 1
+  save plain-start, 0
+  save cursor, first-open
+  save found-unit, false
+  save size, text.length
 
   walk test
-    hook test, is-below(index, parts.length)
+    hook test, is-below(cursor, size)
     hook hold
-      save part, get(parts, index)
-      save closed, index-of(part, close)
-      fork test, is-below(closed, 0)
+      save open-at, index-of(text, open, cursor)
+      fork test, is-below(open-at, 0)
         hold
-          push(kept, '{open}{part}')
-        miss
-          push(kept, substring(part, add(closed, 1), part.length))
-      save index, add(index, 1)
-  save joined, join(kept, '')
-  save pieces, split(joined, end-mark())
-  back join(pieces, '')
+          halt
+      save after-open, add(open-at, 1)
+      save close-at, index-of(text, close, after-open)
+      fork test, is-below(close-at, after-open)
+        hold
+          save cursor, after-open
+          turn next
+      save next-open, index-of(text, open, after-open)
+      fork test, and(is-minimum(next-open, after-open), is-below(next-open, close-at))
+        hold
+          save cursor, next-open
+          turn next
+      save raw-file, substring(text, after-open, close-at)
+      fork test, not(is-valid-unit-file(raw-file))
+        hold
+          save cursor, after-open
+          turn next
+      save body-start, add(close-at, 1)
+      save end-at, index-of(text, end, body-start)
+      fork test, is-below(end-at, body-start)
+        hold
+          save cursor, after-open
+          turn next
+      save found-unit, true
+      fork test, is-above(open-at, plain-start)
+        hold
+          push(kept, substring(text, plain-start, open-at))
+      save raw-body, substring(text, body-start, end-at)
+      push(kept, unescape-unit-payload(raw-body))
+      save plain-start, add(end-at, 1)
+      save cursor, plain-start
+  fork test, not(found-unit)
+    hold
+      back text
+  fork test, is-below(plain-start, size)
+    hold
+      push(kept, substring(text, plain-start, size))
+  back join(kept, '')
 
 # one module's statements, in their order
 form unit-text
@@ -156,38 +322,55 @@ task split-units
     make hash
   save shared-parts, like list, like text
     make list
-  save chunks, split(text, open)
+  save first-open, index-of(text, open)
 
-  fork test, is-above(chunks.length, 0)
+  fork test, is-below(first-open, 0)
     hold
-      save head-chunk, get(chunks, 0)
-      fork test, is-above(head-chunk.length, 0)
+      fork test, is-above(text.length, 0)
         hold
-          push(shared-parts, head-chunk)
-  save chunk-index, 1
+          push(shared-parts, text)
+      back
+        make split-program
+          bind shared, closed-up(join(shared-parts, ''))
+          bind units, make list
+  save plain-start, 0
+  save cursor, first-open
+  save size, text.length
 
   walk test
-    hook test, is-below(chunk-index, chunks.length)
+    hook test, is-below(cursor, size)
     hook hold
-      save chunk, get(chunks, chunk-index)
-      save closed, index-of(chunk, close)
-      fork test, is-below(closed, 0)
+      save open-at, index-of(text, open, cursor)
+      fork test, is-below(open-at, 0)
         hold
-          push(shared-parts, '{open}{chunk}')
-          save chunk-index, add(chunk-index, 1)
+          halt
+      save after-open, add(open-at, 1)
+      save close-at, index-of(text, close, after-open)
+      fork test, is-below(close-at, after-open)
+        hold
+          save cursor, after-open
           turn next
-      save ended, index-of(chunk, end, add(closed, 1))
-      fork test, is-below(ended, add(closed, 1))
+      save next-open, index-of(text, open, after-open)
+      fork test, and(is-minimum(next-open, after-open), is-below(next-open, close-at))
         hold
-          push(shared-parts, '{open}{chunk}')
-          save chunk-index, add(chunk-index, 1)
+          save cursor, next-open
           turn next
-      save file, substring(chunk, 0, closed)
-      save body, substring(chunk, add(closed, 1), ended)
-      save tail-start, add(ended, 1)
-      fork test, is-below(tail-start, chunk.length)
+      save raw-file, substring(text, after-open, close-at)
+      fork test, not(is-valid-unit-file(raw-file))
         hold
-          push(shared-parts, substring(chunk, tail-start, chunk.length))
+          save cursor, after-open
+          turn next
+      save body-start, add(close-at, 1)
+      save end-at, index-of(text, end, body-start)
+      fork test, is-below(end-at, body-start)
+        hold
+          save cursor, after-open
+          turn next
+      fork test, is-above(open-at, plain-start)
+        hold
+          push(shared-parts, substring(text, plain-start, open-at))
+      save file, unescape-unit-payload(raw-file)
+      save body, unescape-unit-payload(substring(text, body-start, end-at))
       fork test, index-of-file.has(file)
         hold
           save place, index-of-file.get(file)
@@ -202,7 +385,11 @@ task split-units
             make list
           push(fresh, body)
           push(parts, fresh)
-      save chunk-index, add(chunk-index, 1)
+      save plain-start, add(end-at, 1)
+      save cursor, plain-start
+  fork test, is-below(plain-start, size)
+    hold
+      push(shared-parts, substring(text, plain-start, size))
   save units, make list
 
   walk files
