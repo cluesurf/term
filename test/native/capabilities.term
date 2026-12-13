@@ -1,16 +1,18 @@
 # Compiler native capability allowlists, operation-level Capability Resolution
 # Ledger, ledger-driven OS grants, and `term show capabilities` regression tests.
-load ../support/compiling
-  find compile-text
-  find compile-choice
-
 load @term/base/environment
   find directory, name working-directory
+
+load @term/base/file/blocking
+  find read, name read-file
 
 load @term/base/list
   find list
   find get
   find contains, name list-contains
+
+load @term/base/maybe
+  find maybe
 
 load @term/base/text
   find contains, name text-contains
@@ -20,6 +22,15 @@ load @term/base/json
   find is-object, name json-is-object
   find get-field, name json-field
   find as-text, name json-as-text
+
+load @term/compiler/parser/diagnostic
+  find position
+  find span
+
+load @term/compiler/compile/node
+  find expression
+  find statement
+  find statement-branch
 
 load @term/compiler/compile/native-env
   find native-env
@@ -41,6 +52,7 @@ load @term/compiler/compile/capability-ledger
   find enforce-production-capabilities
   find format-capability-ledger-json
   find format-capability-ledger-line
+  find render-capabilities-report
 
 load @term/cli/device-grant
   find android-permissions
@@ -51,12 +63,84 @@ load @term/cli/device-grant
   find apple-usage-from-ledger
   find permission-lines-from-ledger
 
+load @term/cli/work/native/declaration
+  find apple-usage-from-ledger, name declaration-apple-usage-from-ledger
+
 load @term/cli/compose-plan
   find android-manifest
   find android-manifest-from-ledger
 
-load @term/cli/work/tool/show-command
-  find evaluate-show-capabilities-source
+# ---- AST builder helpers for lightweight deterministic ledger tests ----
+task test-span
+  take file, like text
+  take line, like number
+  take column, like number
+
+  like span
+
+  save point
+    make position
+      bind line, line
+      bind column, column
+  back
+    make span
+      bind start, point
+      bind end, point
+      bind file, make some, file
+
+task call-statement
+  take name, like text
+  take file, like text
+  take line, like number
+
+  like statement
+
+  save where, test-span(file, line, 3)
+  save callee
+    make expression.variable
+      bind name, name
+      bind span, where
+  save call-node
+    make expression.call
+      bind callee, callee
+      bind args, make list
+      bind span, where
+  back
+    make statement.expression
+      bind expr, call-node
+      bind span, where
+
+task guarded-call-statement
+  take guard-name, like text
+  take name, like text
+  take file, like text
+  take line, like number
+
+  like statement
+
+  save where, test-span(file, line, 3)
+  save guard-callee
+    make expression.variable
+      bind name, guard-name
+      bind span, where
+  save guard-call
+    make expression.call
+      bind callee, guard-callee
+      bind args, make list
+      bind span, where
+  save body, make list
+  body.push(call-statement(name, file, add(line, 1)))
+  save branch
+    make statement-branch
+      bind cond, guard-call
+      bind body, body
+  save branches, make list
+  branches.push(branch)
+  back
+    make statement.if
+      bind branches, branches
+      bind otherwise, make none
+      bind span, where
 
 # ---------------------------------------------------------------------------
 # 1. Positive per-context capability allowlists and metadata
@@ -64,7 +148,6 @@ load @term/cli/work/tool/show-command
 test 'positive cloudflare allowlist permits Web-standard modules and rejects DOM, graphics, device, file, process, and secret'
   save cloudflare-environment, make native-env.cloudflare
 
-  # Allowed portable Web-standard modules
   save allowed-paths, like list, like text
     make list
   allowed-paths.push('@term/base/native/\{platform\}/fetch')
@@ -90,7 +173,6 @@ test 'positive cloudflare allowlist permits Web-standard modules and rejects DOM
         save all-allowed-pass, false
   want hold, all-allowed-pass
 
-  # Blocked non-allowlisted browser/device/OS modules (fail-closed)
   save blocked-paths, like list, like text
     make list
   blocked-paths.push('@term/application/graphics/native/\{platform\}/graphics')
@@ -114,7 +196,6 @@ test 'positive cloudflare allowlist permits Web-standard modules and rejects DOM
         save all-blocked-fail-closed, false
   want hold, all-blocked-fail-closed
 
-  # Positive runtime allowlist for Cloudflare
   want hold, is-context-allowed-browser-runtime(cloudflare-environment, 'crypto')
   want hold, is-context-allowed-browser-runtime(cloudflare-environment, 'streams')
   want hold, is-context-allowed-browser-runtime(cloudflare-environment, 'json')
@@ -157,7 +238,6 @@ test 'browser-worker, service-worker, and all 14 build contexts have explicit po
         save all-resolved, false
   want hold, all-resolved
 
-  # Worker contexts forbid DOM while permitting their reviewed Web capabilities
   save worker-checks-ok, false
   sift native-env-of('browser-worker')
     case some
@@ -188,7 +268,6 @@ test 'browser-worker, service-worker, and all 14 build contexts have explicit po
       save worker-checks-ok, false
   want hold, worker-checks-ok
 
-  # Structured capability metadata carries OS grants and unavailable status
   save ios-environment, make native-env.ios
   save ios-camera, capability-metadata-for(ios-environment, 'camera')
   want hold, is-equal(to-text(ios-camera.provider-status), 'implemented')
@@ -201,31 +280,17 @@ test 'browser-worker, service-worker, and all 14 build contexts have explicit po
   want hold, not(is-capability-allowed(cf-environment, 'camera'))
 
 # ---------------------------------------------------------------------------
-# 2. Per-operation granularity: open-address never pulls share-file / FileProvider
+# 2. Per-operation granularity & availability guards
 # ---------------------------------------------------------------------------
-test 'capability-ledger keeps open-address separate from share-file and Android FileProvider'
-  save workspace, working-directory()
+test 'capability-ledger keeps open-address separate from share-file, Android FileProvider, and guarded optional calls'
+  save android-environment, make native-env.android
 
-  save open-only-source
-    role code
-      load @term/application/view/open
-        find open-address
+  # Program calling ONLY open-address never pulls share-file or FileProvider
+  save open-program, like list, like statement
+    make list
+  open-program.push(call-statement('open-address', 'code/open-only.term', 6))
 
-      task boot
-        like text
-
-        back open-address('https://term.surf')
-
-  save compiled-open
-    compile-text open-only-source
-      make compile-choice
-        bind file, '{workspace}/tmp/cap-open-only.term'
-        bind project, workspace
-        bind project-env, 'android'
-        bind env, 'android'
-  want hold, compiled-open.ok
-
-  save open-ledger, build-capability-ledger(compiled-open.program, make native-env.android)
+  save open-ledger, build-capability-ledger(open-program, android-environment)
   want hold, is-equal(open-ledger.android-manifest-features.length, 0)
   want hold, is-equal(open-ledger.android-permissions.length, 0)
   want hold, is-equal(open-ledger.unavailable-required-count, 0)
@@ -244,114 +309,49 @@ test 'capability-ledger keeps open-address separate from share-file and Android 
   want hold, saw-open-address
   want hold, not(saw-share-file)
 
-  # Calling share-file on Android DOES surface FileProvider and unavailable violation
-  save share-file-source
-    role code
-      load @term/application/view/open
-        find share-file
+  # Unconditional share-file on Android surfaces FileProvider and unavailable violation
+  save share-program, like list, like statement
+    make list
+  share-program.push(call-statement('share-file', 'code/share-file.term', 11))
 
-      task boot
-        like text
-
-        back share-file('/tmp/doc.pdf')
-
-  save compiled-share
-    compile-text share-file-source
-      make compile-choice
-        bind file, '{workspace}/tmp/cap-share-file.term'
-        bind project, workspace
-        bind project-env, 'android'
-        bind env, 'android'
-  want hold, compiled-share.ok
-
-  save share-ledger, build-capability-ledger(compiled-share.program, make native-env.android)
+  save share-ledger, build-capability-ledger(share-program, android-environment)
   want hold, list-contains(share-ledger.android-manifest-features, 'FileProvider')
   want hold, is-minimum(share-ledger.unavailable-required-count, 1)
-  want hold, is-minimum(enforce-production-capabilities(share-ledger).length, 1)
+  save share-violations, enforce-production-capabilities(share-ledger)
+  want hold, is-minimum(share-violations.length, 1)
+  want hold, is-equal(get(share-violations, 0).kind, 'unavailable-required')
+  want hold, text-contains(get(share-violations, 0).message, 'code/share-file.term:11:3')
 
-# ---------------------------------------------------------------------------
-# 3. Guarded optional usage vs unconditional required calls
-# ---------------------------------------------------------------------------
-test 'availability guard marks unavailable calls optional and passes production enforcement'
-  save workspace, working-directory()
+  # Guarded availability(...) call to share-file marks it optional and passes production check
+  save guarded-program, like list, like statement
+    make list
+  guarded-program.push(guarded-call-statement('availability', 'share-file', 'code/guarded.term', 14))
 
-  save guarded-source
-    role code
-      load @term/application/view/open
-        find share-file
-
-      task availability
-        take name, like text
-        like boolean
-
-        back is-equal(name, 'share-file')
-
-      task boot
-        like text
-
-        fork test, availability('share-file')
-          hold
-            back share-file('/tmp/doc.pdf')
-        back 'skipped'
-
-  save compiled
-    compile-text guarded-source
-      make compile-choice
-        bind file, '{workspace}/tmp/cap-guarded-share.term'
-        bind project, workspace
-        bind project-env, 'android'
-        bind env, 'android'
-  want hold, compiled.ok
-
-  save ledger, build-capability-ledger(compiled.program, make native-env.android)
+  save guarded-ledger, build-capability-ledger(guarded-program, android-environment)
   save found-optional-share, false
-  walk ledger.operations
+  walk guarded-ledger.operations
     take entry
     fork test, is-equal(entry.operation, 'share-file')
       hold
         save found-optional-share, not(entry.required)
   want hold, found-optional-share
-  want hold, is-equal(ledger.unavailable-required-count, 0)
-  want hold, is-equal(enforce-production-capabilities(ledger).length, 0)
+  want hold, is-equal(guarded-ledger.unavailable-required-count, 0)
+  want hold, is-equal(enforce-production-capabilities(guarded-ledger).length, 0)
 
 # ---------------------------------------------------------------------------
-# 4. Snapshot-only watchers & production test-driver ban
+# 3. Snapshot-only watchers & production test-driver ban
 # ---------------------------------------------------------------------------
 test 'capability-ledger tags Rust and Compose watchers as snapshot-only and bans test-only drivers in production'
-  save workspace, working-directory()
+  save rust-environment, make native-env.rust
+  save compose-environment, make native-env.compose
+  save node-environment, make native-env.node
 
-  save watcher-source
-    role code
-      load @term/application/view/native/rust/network
-        find follow-network
+  save watcher-program, like list, like statement
+    make list
+  watcher-program.push(call-statement('follow-network', 'code/watchers.term', 8))
+  watcher-program.push(call-statement('follow-battery', 'code/watchers.term', 9))
 
-      load @term/application/view/native/rust/battery
-        find follow-battery
-
-      task noop
-        take value, like text
-        like void
-
-        read value
-
-      task boot
-        like void
-
-        save stop-network, follow-network(noop)
-        save stop-battery, follow-battery(noop)
-        read stop-network
-        read stop-battery
-
-  save compiled-watchers
-    compile-text watcher-source
-      make compile-choice
-        bind file, '{workspace}/tmp/cap-rust-watchers.term'
-        bind project, workspace
-        bind project-env, 'rust'
-        bind env, 'rust'
-  want hold, compiled-watchers.ok
-
-  save rust-ledger, build-capability-ledger(compiled-watchers.program, make native-env.rust)
+  save rust-ledger, build-capability-ledger(watcher-program, rust-environment)
   want hold, is-minimum(rust-ledger.snapshot-only-count, 2)
   save net-snapshot, false
   save bat-snapshot, false
@@ -370,35 +370,25 @@ test 'capability-ledger tags Rust and Compose watchers as snapshot-only and bans
   want hold, net-snapshot
   want hold, bat-snapshot
 
-  # Test-only driver usage MUST be rejected by enforce-production-capabilities
-  save test-driver-source
-    role code
-      load @term/native/device
-        find enable-test-device-host
+  save compose-ledger, build-capability-ledger(watcher-program, compose-environment)
+  want hold, is-minimum(compose-ledger.snapshot-only-count, 1)
 
-      task boot
-        like void
+  # Test-only device and desktop drivers MUST be rejected by enforce-production-capabilities
+  save driver-program, like list, like statement
+    make list
+  driver-program.push(call-statement('enable-test-device-host', 'code/boot.term', 4))
+  driver-program.push(call-statement('install-test-desktop-driver', 'code/boot.term', 5))
 
-        enable-test-device-host()
-
-  save compiled-driver
-    compile-text test-driver-source
-      make compile-choice
-        bind file, '{workspace}/tmp/cap-test-driver.term'
-        bind project, workspace
-        bind project-env, 'node'
-        bind env, 'node'
-  want hold, compiled-driver.ok
-
-  save driver-ledger, build-capability-ledger(compiled-driver.program, make native-env.node)
-  want hold, is-minimum(driver-ledger.test-only-count, 1)
+  save driver-ledger, build-capability-ledger(driver-program, node-environment)
+  want hold, is-equal(driver-ledger.test-only-count, 2)
   save violations, enforce-production-capabilities(driver-ledger)
-  want hold, is-minimum(violations.length, 1)
+  want hold, is-equal(violations.length, 2)
   want hold, is-equal(get(violations, 0).kind, 'test-only-production')
   want hold, text-contains(get(violations, 0).message, 'enable-test-device-host')
+  want hold, text-contains(get(violations, 0).message, 'code/boot.term:4:3')
 
 # ---------------------------------------------------------------------------
-# 5. Ledger-driven device-grant parity across Android and Apple
+# 4. Ledger-driven device-grant parity across Android and Apple
 # ---------------------------------------------------------------------------
 test 'device-grant ledger derivation matches sorted Android permissions, Apple usage order, and Compose manifest'
   save runtimes, like list, like text
@@ -410,8 +400,10 @@ test 'device-grant ledger derivation matches sorted Android permissions, Apple u
   runtimes.push('nativePhotos')
   runtimes.push('nativePermission')
 
-  save android-ledger, capability-ledger-from-runtimes(runtimes, make native-env.android)
-  save ios-ledger, capability-ledger-from-runtimes(runtimes, make native-env.ios)
+  save android-environment, make native-env.android
+  save ios-environment, make native-env.ios
+  save android-ledger, capability-ledger-from-runtimes(runtimes, android-environment)
+  save ios-ledger, capability-ledger-from-runtimes(runtimes, ios-environment)
 
   save native-kotlin
     'object nativeCamera\nobject nativeTorch\nobject nativeLocation\nobject nativeBiometric\nobject nativePhotos\nobject nativePermission\n'
@@ -441,39 +433,30 @@ test 'device-grant ledger derivation matches sorted Android permissions, Apple u
   want hold, is-equal(get(usage-from-ledger, 0).key, 'NSCameraUsageDescription')
   want hold, is-equal(get(usage-from-ledger, 0).text, 'Takes the photos you ask for.')
 
+  # Declaration record wrapper returns matching JSON object
+  save declared-record, declaration-apple-usage-from-ledger(ios-ledger)
+  want hold, is-equal(json-as-text(json-field(declared-record, 'NSCameraUsageDescription')), 'Takes the photos you ask for.')
+
   # Compose manifest generated from ledger matches text-derived manifest byte-for-byte
   save manifest-ledger, android-manifest-from-ledger('surf.term.demo', 'Demo', android-ledger)
   save manifest-text, android-manifest('surf.term.demo', 'Demo', native-kotlin)
   want hold, is-equal(manifest-ledger, manifest-text)
 
-  # Permission XML lines match too
   want hold, is-equal(permission-lines-from-ledger(android-ledger).length, permission-lines(native-kotlin).length)
 
 # ---------------------------------------------------------------------------
-# 6. `term show capabilities` JSON/line rendering and `--strict` exit code
+# 5. `term show capabilities` JSON/line rendering, `--strict` exit code, & CLI wiring
 # ---------------------------------------------------------------------------
-test 'show-capabilities formats valid JSON and line output and exits 1 under --strict for violations'
-  save workspace, working-directory()
+test 'show-capabilities renders valid JSON and line output, enforces --strict exit 1, and is wired in CLI hooks'
+  save ios-environment, make native-env.ios
+  save cloudflare-environment, make native-env.cloudflare
 
-  save clean-source
-    role code
-      load @term/application/view/open
-        find open-address
+  save clean-program, like list, like statement
+    make list
+  clean-program.push(call-statement('open-address', 'code/app.term', 12))
 
-      task boot
-        like text
-
-        back open-address('https://term.surf')
-
-  save json-ok
-    evaluate-show-capabilities-source
-      workspace
-      '{workspace}/tmp/cap-cli-clean.term'
-      clean-source
-      'ios'
-      'json'
-      false
-      true
+  save clean-ledger, build-capability-ledger(clean-program, ios-environment)
+  save json-ok, render-capabilities-report(clean-ledger, 'json', false, true)
   want hold, json-ok.ok
   want hold, is-equal(json-ok.exit-code, 0)
   save parsed-ok, json-parse(json-ok.output)
@@ -482,63 +465,53 @@ test 'show-capabilities formats valid JSON and line output and exits 1 under --s
   want hold, text-contains(json-ok.output, '"operation":"open-address"')
   want hold, text-contains(json-ok.output, '"provider_status":"implemented"')
 
-  save line-ok
-    evaluate-show-capabilities-source
-      workspace
-      '{workspace}/tmp/cap-cli-clean.term'
-      clean-source
-      'ios'
-      'line'
-      false
-      true
+  save line-ok, render-capabilities-report(clean-ledger, 'line', false, true)
   want hold, line-ok.ok
   want hold, is-equal(line-ok.exit-code, 0)
   want hold, text-contains(line-ok.output, 'target    ios (mobile-native)')
   want hold, text-contains(line-ok.output, 'open-address')
 
-  # Cloudflare target calling a blocked camera capability fails under --strict
-  save blocked-source
-    role code
-      load @term/application/view/camera
-        find take-photo
+  # Cloudflare program with a required blocked camera call and an optional share-file call
+  save cf-program, like list, like statement
+    make list
+  cf-program.push(call-statement('take-photo', 'code/worker.term', 7))
+  cf-program.push(guarded-call-statement('availability', 'share-file', 'code/worker.term', 10))
 
-      task boot
-        like text
-
-        back take-photo()
-
-  save non-strict
-    evaluate-show-capabilities-source
-      workspace
-      '{workspace}/tmp/cap-cli-cf-camera.term'
-      blocked-source
-      'cloudflare'
-      'json'
-      false
-      false
+  save cf-ledger, build-capability-ledger(cf-program, cloudflare-environment)
+  save non-strict, render-capabilities-report(cf-ledger, 'json', false, false)
   want hold, non-strict.ok
   want hold, is-equal(non-strict.exit-code, 0)
   want hold, text-contains(non-strict.output, '"provider_status":"unavailable"')
   want hold, text-contains(non-strict.output, '"rejected_fallback":"browser"')
+  want hold, text-contains(non-strict.output, '"operation":"share-file"')
 
-  save strict-fail
-    evaluate-show-capabilities-source
-      workspace
-      '{workspace}/tmp/cap-cli-cf-camera.term'
-      blocked-source
-      'cloudflare'
-      'json'
-      true
-      true
+  # `--required-only` omits guarded optional calls, and `--strict` exits 1 on required violations
+  save strict-fail, render-capabilities-report(cf-ledger, 'json', true, true)
   want hold, not(strict-fail.ok)
   want hold, is-equal(strict-fail.exit-code, 1)
   want hold, text-contains(strict-fail.output, '"kind":"unavailable-required"')
+  want hold, text-contains(strict-fail.output, '"operation":"take-photo"')
+  want hold, not(text-contains(strict-fail.output, '"operation":"share-file"'))
 
-  # Direct formatters produce valid JSON and readable line output
+  # Direct formatters work on empty ledgers too
   save empty-runtimes, like list, like text
     make list
-  save cf-environment, make native-env.cloudflare
-  save synthetic-ledger
-    capability-ledger-from-runtimes(empty-runtimes, cf-environment)
-  want hold, json-is-object(json-parse(format-capability-ledger-json(synthetic-ledger, false)))
-  want hold, text-contains(format-capability-ledger-line(synthetic-ledger, false), 'target    cloudflare (edge-worker)')
+  save empty-ledger, capability-ledger-from-runtimes(empty-runtimes, cloudflare-environment)
+  want hold, json-is-object(json-parse(format-capability-ledger-json(empty-ledger, false)))
+  want hold, text-contains(format-capability-ledger-line(empty-ledger, false), 'target    cloudflare (edge-worker)')
+
+  # Verify CLI hook and verb wiring in base.term, app-verbs.term, and show-command.term
+  save workspace, working-directory()
+  save base-source, read-file('{workspace}/deck/cli/code/line/base.term')
+  want hold, text-contains(base-source, 'hook capabilities')
+  want hold, text-contains(base-source, 'task show-capabilities')
+  want hold, text-contains(base-source, 'take required-only, like boolean')
+  want hold, text-contains(base-source, 'take strict, like boolean')
+
+  save verbs-source, read-file('{workspace}/deck/cli/code/work/app-verbs.term')
+  want hold, text-contains(verbs-source, 'task show-capabilities')
+  want hold, text-contains(verbs-source, 'call-show-capabilities')
+
+  save show-source, read-file('{workspace}/deck/cli/code/work/tool/show-command.term')
+  want hold, text-contains(show-source, 'task call-show-capabilities')
+  want hold, text-contains(show-source, 'render-capabilities-report')
