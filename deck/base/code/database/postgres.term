@@ -2,6 +2,7 @@
 # libraries.
 #
 # Target availability:
+#
 # - Node: standard `pg` (`Pool`, loaded dynamically via `import("pg")` with a
 #   clear install hint if absent).
 # - Rust: `tokio_postgres` client with explicit column decoding (never collapsing
@@ -12,6 +13,8 @@
 # Every query uses positional `$1`, `$2`, ... placeholders with typed `sql-param`
 # values.
 mark unstable
+
+bear ./value
 
 load @term/base/list
   find list
@@ -24,7 +27,7 @@ load @term/base/exception
   find defect
   find failure
 
-load ./sqlite
+load ./value
   find sql-param
   find sql-row
   find sql-change
@@ -33,31 +36,154 @@ load ./sqlite
   find sql-error-text
 
 # Connection pool settings for PostgreSQL.
-form postgres-config
+form postgres-configuration
   link url, like text
-  link max-connections, like number
-  link idle-timeout-ms, like number
+  link maximum-connections, like number
+  link idle-timeout-milliseconds, like number
 
 # A PostgreSQL connection pool (or checked-out transaction client).
 form postgres-pool
   link dock, like dynamic
   link url, like text
 
-# Build a `postgres-config` with sensible pool defaults (10 connections, 30s idle
-# timeout).
-task make-postgres-config
+  # Run a parameterized PostgreSQL statement (`$1`, `$2`, ...) and return affected
+  # row count.
+  task run
+    mark async
+    take self
+    take sql, like text
+    take parameters, like list, like sql-param
+    like sql-change
+
+    save bound, encode-postgres-params(parameters)
+    save count
+      call pg-execute-host
+        bind dock, self.dock
+        bind sql, sql
+        bind params, bound
+    check-postgres-error(self.dock)
+
+    back
+      make sql-change
+        bind changes, count
+        bind last-insert-id, 0
+
+  # Run a parameterized PostgreSQL query (`$1`, `$2`, ...) and return every matching
+  # row.
+  task query-all
+    mark async
+    take self
+    take sql, like text
+    take parameters, like list, like sql-param
+    like list, like sql-row
+
+    save bound, encode-postgres-params(parameters)
+    save raw-rows
+      call pg-query-all-host
+        bind dock, self.dock
+        bind sql, sql
+        bind params, bound
+    check-postgres-error(self.dock)
+
+    back decode-host-sql-rows(raw-rows)
+
+  # Run a parameterized PostgreSQL query (`$1`, `$2`, ...) and return the first row,
+  # or `none`. Note: this buffers the query's result set in memory before taking row
+  # 0; include `LIMIT 1` in SQL queries over large tables.
+  task query-first
+    mark async
+    take self
+    take sql, like text
+    take parameters, like list, like sql-param
+    like maybe, like sql-row
+
+    save rows, self.query-all(sql, parameters, wait true)
+
+    fork test, is-above(rows.length, 0)
+      hold
+        back make some, bind value, get(rows, 0)
+      miss
+        back make none
+
+  # Run async `work(tx)` inside a dedicated PostgreSQL client transaction (`BEGIN` /
+  # `COMMIT` / `ROLLBACK`), always releasing the checked-out client on both success
+  # and failure. If `ROLLBACK` itself fails, both errors are surfaced.
+  task with-transaction
+    mark async
+    head t
+    take self
+    take work
+      like task
+        mark async
+        take tx, like postgres-pool
+        like t
+    like t
+
+    save empty, like list, like sql-param
+      make list
+    save tx-dock, pg-checkout-client-host(self.dock)
+    check-postgres-error(tx-dock)
+    save tx
+      make postgres-pool
+        bind dock, tx-dock
+        bind url, self.url
+
+    fork
+      mark unsafe
+      tx.run('BEGIN', empty, wait true)
+      save answer, work(tx, wait true)
+      tx.run('COMMIT', empty, wait true)
+      pg-release-client-host(tx-dock)
+      back answer
+
+    halt take
+      take problem
+      save rollback-failed, false
+      save rollback-note, ''
+
+      fork
+        mark unsafe
+        tx.run('ROLLBACK', empty, wait true)
+
+      halt take
+        take rollback-error
+        save rollback-failed, true
+        save rollback-note, sql-error-text(rollback-error)
+
+      pg-release-client-host(tx-dock)
+
+      fork test, rollback-failed
+        hold
+          save primary-note, sql-error-text(problem)
+          halt failure
+            bind thing, 'transaction failed ({primary-note}); rollback also failed ({rollback-note})'
+
+      halt kink
+        read problem
+
+  # Close all idle and active connections in this PostgreSQL pool.
+  task close
+    mark async
+    take self
+    like void
+
+    pg-close-host(self.dock)
+
+# Build a `postgres-configuration` with sensible pool defaults (10 connections,
+# 30s idle timeout).
+task make-postgres-configuration
   take url, like text
-  take max-connections, like number
+  take maximum-connections, like number
     fall 10
-  take idle-timeout-ms, like number
+  take idle-timeout-milliseconds, like number
     fall 30000
-  like postgres-config
+  like postgres-configuration
 
   back
-    make postgres-config
+    make postgres-configuration
       bind url, url
-      bind max-connections, max-connections
-      bind idle-timeout-ms, idle-timeout-ms
+      bind maximum-connections, maximum-connections
+      bind idle-timeout-milliseconds, idle-timeout-milliseconds
 
 # ---- platform bindings ----
 bind pg-take-error-host, take dock, like dynamic
@@ -648,11 +774,11 @@ task check-postgres-error
         bind thing, problem
 
 # ---- public PostgreSQL API ----
-# Create a PostgreSQL connection pool from `url` and optional `max-connections`
+# Create a PostgreSQL connection pool from `url` and optional `maximum-connections`
 # (default 10).
 task connect-postgres
   take url, like text
-  take max-connections, like number
+  take maximum-connections, like number
     fall 10
   like postgres-pool
 
@@ -661,16 +787,16 @@ task connect-postgres
       halt defect
         bind thing, 'url'
         bind expected, 'non-empty postgres:// connection url'
-  fork test, is-below(max-connections, 1)
+  fork test, is-below(maximum-connections, 1)
     hold
       halt defect
-        bind thing, 'max-connections'
+        bind thing, 'maximum-connections'
         bind expected, 'positive integer'
 
   save dock
     call pg-make-pool-host
       bind url, url
-      bind limit, max-connections
+      bind limit, maximum-connections
       bind idle, 30000
 
   back
@@ -678,169 +804,29 @@ task connect-postgres
       bind dock, read dock
       bind url, url
 
-# Create a PostgreSQL connection pool from a full `postgres-config`.
-task connect-postgres-config
-  take config, like postgres-config
+# Create a PostgreSQL connection pool from a full `postgres-configuration`.
+task connect-postgres-configuration
+  take configuration, like postgres-configuration
   like postgres-pool
 
-  fork test, is-equal(config.url, '')
+  fork test, is-equal(configuration.url, '')
     hold
       halt defect
         bind thing, 'url'
         bind expected, 'non-empty postgres:// connection url'
-  fork test, is-below(config.max-connections, 1)
+  fork test, is-below(configuration.maximum-connections, 1)
     hold
       halt defect
-        bind thing, 'max-connections'
+        bind thing, 'maximum-connections'
         bind expected, 'positive integer'
 
   save dock
     call pg-make-pool-host
-      bind url, config.url
-      bind limit, config.max-connections
-      bind idle, config.idle-timeout-ms
+      bind url, configuration.url
+      bind limit, configuration.maximum-connections
+      bind idle, configuration.idle-timeout-milliseconds
 
   back
     make postgres-pool
       bind dock, read dock
-      bind url, config.url
-
-# Run a parameterized PostgreSQL query (`$1`, `$2`, ...) and return every matching
-# row.
-task pg-query-all
-  mark async
-  take pool, like postgres-pool
-  take sql, like text
-  take params, like list, like sql-param
-  like list, like sql-row
-
-  save bound, encode-postgres-params(params)
-  save raw-rows
-    call pg-query-all-host
-      bind dock, pool.dock
-      bind sql, sql
-      bind params, bound
-  check-postgres-error(pool.dock)
-
-  back decode-host-sql-rows(raw-rows)
-
-# Run a parameterized PostgreSQL query (`$1`, `$2`, ...) and return the first row,
-# or `none`. Note: this buffers the query's result set in memory before taking row
-# 0; include `LIMIT 1` in SQL queries over large tables.
-task pg-query-one
-  mark async
-  take pool, like postgres-pool
-  take sql, like text
-  take params, like list, like sql-param
-  like maybe, like sql-row
-
-  save rows
-    call pg-query-all
-      bind pool, pool
-      bind sql, sql
-      bind params, params
-      wait true
-
-  fork test, is-above(rows.length, 0)
-    hold
-      back make some, bind value, get(rows, 0)
-    miss
-      back make none
-
-# Execute a parameterized PostgreSQL statement (`$1`, `$2`, ...) and return affected
-# row count.
-task pg-execute
-  mark async
-  take pool, like postgres-pool
-  take sql, like text
-  take params, like list, like sql-param
-  like sql-change
-
-  save bound, encode-postgres-params(params)
-  save count
-    call pg-execute-host
-      bind dock, pool.dock
-      bind sql, sql
-      bind params, bound
-  check-postgres-error(pool.dock)
-
-  back
-    make sql-change
-      bind changes, count
-      bind last-insert-id, 0
-
-# Run async `work(tx)` inside a dedicated PostgreSQL client transaction (`BEGIN` /
-# `COMMIT` / `ROLLBACK`), always releasing the checked-out client on both success
-# and failure. If `ROLLBACK` itself fails, both errors are surfaced.
-task pg-transaction
-  mark async
-  head t
-  take pool, like postgres-pool
-  take work
-    like task
-      mark async
-      take tx, like postgres-pool
-      like t
-  like t
-
-  save empty, like list, like sql-param
-    make list
-  save tx-dock, pg-checkout-client-host(pool.dock)
-  check-postgres-error(tx-dock)
-  save tx
-    make postgres-pool
-      bind dock, tx-dock
-      bind url, pool.url
-
-  fork
-    mark unsafe
-    call pg-execute
-      bind pool, tx
-      bind sql, 'BEGIN'
-      bind params, empty
-      wait true
-    save answer, work(tx, wait true)
-    call pg-execute
-      bind pool, tx
-      bind sql, 'COMMIT'
-      bind params, empty
-      wait true
-    pg-release-client-host(tx-dock)
-    back answer
-
-  halt take
-    take problem
-    save rollback-failed, false
-    save rollback-note, ''
-
-    fork
-      mark unsafe
-      call pg-execute
-        bind pool, tx
-        bind sql, 'ROLLBACK'
-        bind params, empty
-        wait true
-
-    halt take
-      take rollback-error
-      save rollback-failed, true
-      save rollback-note, sql-error-text(rollback-error)
-
-    pg-release-client-host(tx-dock)
-
-    fork test, rollback-failed
-      hold
-        save primary-note, sql-error-text(problem)
-        halt failure
-          bind thing, 'transaction failed ({primary-note}); rollback also failed ({rollback-note})'
-
-    halt kink
-      read problem
-
-# Close all idle and active connections in the PostgreSQL pool.
-task close-postgres
-  mark async
-  take pool, like postgres-pool
-  like void
-
-  pg-close-host(pool.dock)
+      bind url, configuration.url
