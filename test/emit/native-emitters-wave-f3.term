@@ -1,0 +1,536 @@
+# Native emitter regressions covering Rust keyword tables, leak-free Rust
+# exception frames, semantic Rust workspace edges with parallel build waves,
+# Swift structured stop traps, Int64/UInt64 watchOS-safe widths, iterative drop
+# for generic and non-generic recursive Swift enums, and structured emission
+# file hygiene across Rust, Swift, Kotlin, SwiftUI, and Jetpack Compose.
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains
+  find rune-count
+  find split
+
+load @term/compiler/compile/rust-names
+  find is-rust-reserved
+  find snake
+  find pascal
+
+load @term/compiler/compile/rust-program
+  find emit-rust
+
+load @term/compiler/compile/swift-program
+  find emit-swift
+  find swift-stop-text
+  find swift-exception-text
+
+load @term/compiler/compile/kotlin-program
+  find emit-kotlin
+
+load @term/compiler/compile/mobile-native
+  find emit-swiftui-app
+  find emit-compose-app
+
+load @term/compiler/compile/target-source
+  find module-edges-from-program
+  find rust-multi-crate-workspace
+  find rust-parallel-build-waves
+  find module-edge
+
+load @term/compiler/compile/emission-file
+  find check-file-hygiene
+
+load @term/compiler/compile/unit-split
+  find mark-unit
+
+load @term/compiler/compile/node
+  find statement
+  find expression
+  find type
+  find function-param
+  find form-field
+  find form-variant
+  find variant-field
+  find match-case
+  find view-node
+  find width-number-type
+
+load @term/compiler/parser/diagnostic
+  find span
+  find position
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+
+task emit-failure
+  take reason, like text
+
+  like boolean
+
+  halt '{reason}'
+
+task sample-span
+  take file-name, like text, fall 'sample.term'
+
+  like span
+
+  save origin
+    make position
+      bind line, 1
+      bind column, 1
+  back
+    make span
+      bind start, origin
+      bind end, origin
+      bind file, make some, file-name
+
+task typed-variable
+  take variable-name, like text
+  take variable-type, like type
+  take file-name, like text, fall 'sample.term'
+
+  like expression
+
+  back
+    make expression.variable
+      bind name, variable-name
+      bind span, sample-span(file-name)
+      bind type, make some, variable-type
+
+task maximum-line-width
+  take code, like text
+
+  like number
+
+  save widest, 0
+
+  walk split(code, '\n')
+    take line
+    save width, rune-count(line)
+    fork test, is-above(width, widest)
+      hold
+        save widest, width
+  back widest
+
+test 'rust-names O(1) keyword hash table matches every Rust reserved word and caches repeat lookups'
+  save keywords
+    split
+      'as break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return static struct super trait true type unsafe use where while async await abstract become box do final macro override priv typeof unsized virtual yield try gen main'
+      ' '
+
+  save all-reserved, true
+  save all-snaked, true
+
+  walk keywords
+    take keyword
+    fork test, not(is-rust-reserved(keyword))
+      hold
+        save all-reserved, false
+    fork test, is-unequal(snake(keyword), '{keyword}_')
+      hold
+        save all-snaked, false
+
+  want hold, all-reserved
+  want hold, all-snaked
+  want hold, not(is-rust-reserved('counter'))
+  want hold, not(is-rust-reserved('value-item'))
+  want hold, is-equal(snake('value-item'), 'value_item')
+  want hold, is-equal(pascal('option'), 'TermOption')
+  want hold, is-equal(pascal('sha-256'), 'Sha256')
+
+  # Repeated lookups read the bounded cache cleanly with identical output
+  save iteration, 0
+  save cache-ok, true
+
+  walk test
+    hook test, is-below(iteration, 200)
+    hook hold
+      fork test
+        or
+          or(is-unequal(snake('match'), 'match_'), is-unequal(snake('compute-total'), 'compute_total'))
+          is-unequal(pascal('result'), 'TermResult')
+        hold
+          save cache-ok, false
+      save iteration, add(iteration, 1)
+
+  want hold, cache-ok
+
+host rust-exception-source
+  role term
+    task fail-sample
+      like text
+      halt 'boom'
+
+test 'emitted Rust exception frames use bounded Cow frames with zero Box::leak and clean hygiene'
+  save compiled
+    compile-text rust-exception-source
+      make compile-choice
+        bind file, 'exception-sample.term'
+        bind stdlib, 'rust'
+        bind env, 'rust'
+  want hold, compiled.ok
+
+  save no-wake, make list
+  save code, emit-rust(compiled.program, no-wake, false, emit-failure)
+
+  want hold, contains(code, 'TERM_FRAME_LIMIT')
+  want hold, contains(code, 'Cow<\'static, str>')
+  want hold, not(contains(code, 'Box::leak'))
+  want hold, check-file-hygiene(code).is-clean
+
+  save rust-parameters, make list
+  rust-parameters.push
+    make function-param
+      bind name, 'value'
+      bind type, make some, make type.number
+  save rust-return-value, typed-variable('value', make type.number)
+  save rust-body, make list
+  rust-body.push
+    make statement.return
+      bind value, make some, rust-return-value
+      bind span, sample-span()
+  save rust-function
+    make statement.function
+      bind name, 'echo-rust'
+      bind params, rust-parameters
+      bind body, rust-body
+      bind result, make some, make type.number
+      bind generics, make list
+      bind span, sample-span()
+  save rust-program, make list
+  rust-program.push(rust-function)
+  save formatted-rust, emit-rust(rust-program, no-wake, false, emit-failure)
+
+  want hold, contains(formatted-rust, 'fn echo_rust(value: i64) -> i64')
+  want hold, contains(formatted-rust, '\n    ')
+  want hold, check-file-hygiene(formatted-rust).is-clean
+  want hold, is-maximum(maximum-line-width(formatted-rust), 96)
+
+test 'T025 semantic IR edges ignore local shadowing, disambiguate shared variant names, and build acyclic parallel waves'
+  # File A defines `form alpha` with `case node` and `task shared-helper`
+  save alpha-fields, make list
+  alpha-fields.push
+    make variant-field
+      bind name, 'value'
+      bind type, make type.number
+  save alpha-variants, make list
+  alpha-variants.push
+    make form-variant
+      bind name, 'node'
+      bind fields, alpha-fields
+  save alpha-form
+    make statement.record-type
+      bind name, 'alpha'
+      bind params, make list
+      bind fields, make list
+      bind variants, alpha-variants
+      bind span, sample-span('code/alpha.term')
+  save alpha-helper
+    make statement.function
+      bind name, 'shared-helper'
+      bind params, make list
+      bind body, make list
+      bind result, make some, make type.number
+      bind generics, make list
+      bind span, sample-span('code/alpha.term')
+
+  # File B defines `form beta` also with `case node`, plus a task whose local
+  # parameter `shared-helper` shadows File A's function (must NOT create a false edge!)
+  save beta-fields, make list
+  beta-fields.push
+    make variant-field
+      bind name, 'label'
+      bind type, make type.string
+  save beta-variants, make list
+  beta-variants.push
+    make form-variant
+      bind name, 'node'
+      bind fields, beta-fields
+  save beta-form
+    make statement.record-type
+      bind name, 'beta'
+      bind params, make list
+      bind fields, make list
+      bind variants, beta-variants
+      bind span, sample-span('code/beta.term')
+  save beta-parameters, make list
+  beta-parameters.push
+    make function-param
+      bind name, 'shared-helper'
+      bind type, make some, make type.number
+  save beta-return-value, typed-variable('shared-helper', make type.number, 'code/beta.term')
+  save beta-body, make list
+  beta-body.push
+    make statement.return
+      bind value, make some, beta-return-value
+      bind span, sample-span('code/beta.term')
+  save beta-function
+    make statement.function
+      bind name, 'identity-beta'
+      bind params, beta-parameters
+      bind body, beta-body
+      bind result, make some, make type.number
+      bind generics, make list
+      bind span, sample-span('code/beta.term')
+
+  # File C constructs `make node` typed specifically as `beta` -> depends ONLY on beta, NOT alpha!
+  save beta-named-type
+    make type.named
+      bind name, 'beta'
+      bind args, make list
+  save make-beta-node
+    make expression.record
+      bind name, 'node'
+      bind fields, make list
+      bind span, sample-span('code/gamma.term')
+      bind type, make some, beta-named-type
+  save gamma-body, make list
+  gamma-body.push
+    make statement.return
+      bind value, make some, make-beta-node
+      bind span, sample-span('code/gamma.term')
+  save gamma-function
+    make statement.function
+      bind name, 'build-beta'
+      bind params, make list
+      bind body, gamma-body
+      bind result, make some, beta-named-type
+      bind generics, make list
+      bind span, sample-span('code/gamma.term')
+
+  save program, make list
+  program.push(alpha-form)
+  program.push(alpha-helper)
+  program.push(beta-form)
+  program.push(beta-function)
+  program.push(gamma-function)
+
+  save edges, module-edges-from-program(program)
+  want hold, is-equal(edges.length, 1)
+  want hold, is-equal(edges.0.from, 'code/gamma.term')
+  want hold, is-equal(edges.0.to, 'code/beta.term')
+
+  # Build multi-crate workspace with semantic IR edges: alpha and beta run in wave 0 in parallel, gamma in wave 1
+  save alpha-rust
+    role rust
+      pub fn alpha_fn() -> i64 {
+          1
+      }
+  save beta-rust
+    role rust
+      pub fn beta_fn() -> i64 {
+          2
+      }
+  save gamma-rust
+    role rust
+      pub fn gamma_fn() -> i64 {
+          beta_fn()
+      }
+  save marked-parts, make list
+  marked-parts.push(mark-unit('code/alpha.term', alpha-rust))
+  marked-parts.push(mark-unit('code/beta.term', beta-rust))
+  marked-parts.push(mark-unit('code/gamma.term', gamma-rust))
+  marked-parts.push('fn main() \{\}')
+  save marked, marked-parts.join('\n\n')
+
+  save no-edges, make list
+  save layout
+    rust-multi-crate-workspace marked
+      no-edges
+      'semantic_app'
+      ''
+      program
+
+  want hold, is-equal(layout.edge-source, 'semantic')
+  want hold, is-equal(layout.crates.length, 3)
+  want hold, is-equal(layout.parallel-waves.length, 2)
+  want hold, is-equal(layout.critical-path-length, 2)
+  want hold, is-equal(layout.parallel-waves.0.length, 2)
+  want hold, is-equal(layout.parallel-waves.1.length, 1)
+
+  save recomputed-waves, rust-parallel-build-waves(layout.crates)
+  want hold, is-equal(recomputed-waves.length, 2)
+  want hold, is-equal(recomputed-waves.0.length, 2)
+
+test 'Swift stop and exception preludes emit structured TermStopTrap and termFatalStop hooks'
+  save stop-prelude, swift-stop-text()
+  save exception-prelude, swift-exception-text()
+
+  want hold, contains(stop-prelude, 'var termStopTrapHandler: ((String) -> Never)? = nil')
+  want hold, contains(stop-prelude, 'func termFatalStop(_ message: String) -> Never')
+  want hold, contains(stop-prelude, 'func termStop(_ message: String) -> Never \{ termFatalStop(message) \}')
+  want hold, contains(stop-prelude, 'fatalError(message)')
+  want hold, not(contains(stop-prelude, 'exit(1)'))
+
+  want hold, contains(exception-prelude, 'struct TermStopTrap \{')
+  want hold, not(contains(exception-prelude, 'struct TermStopTrap: Error'))
+  want hold, contains(exception-prelude, 'var termUnhandledTrapHandler: ((TermStopTrap) -> Never)? = nil')
+  want hold, contains(exception-prelude, 'func termFatalStop(_ trap: TermStopTrap) -> Never')
+  want hold, contains(exception-prelude, 'termFatalStop(TermStopTrap(')
+  want hold, not(contains(exception-prelude, 'fatalError'))
+
+test 'Swift lowers explicit i64 and u64 widths to watchOS-safe Int64 and UInt64'
+  save fields, make list
+  fields.push
+    make form-field
+      bind name, 'signed-stamp'
+      bind type, width-number-type('i64')
+  fields.push
+    make form-field
+      bind name, 'unsigned-bytes'
+      bind type, width-number-type('u64')
+  fields.push
+    make form-field
+      bind name, 'plain-count'
+      bind type, make type.number
+  save record-statement
+    make statement.record-type
+      bind name, 'telemetry-sample'
+      bind params, make list
+      bind fields, fields
+      bind variants, make list
+      bind span, sample-span()
+
+  save signed-wide-type, width-number-type('i64')
+  save unsigned-wide-type, width-number-type('u64')
+  save signed-input-variable, typed-variable('signed-input', signed-wide-type)
+  save parameters, make list
+  parameters.push
+    make function-param
+      bind name, 'signed-input'
+      bind type, make some, signed-wide-type
+  parameters.push
+    make function-param
+      bind name, 'unsigned-input'
+      bind type, make some, unsigned-wide-type
+  save body, make list
+  body.push
+    make statement.return
+      bind value, make some, signed-input-variable
+      bind span, sample-span()
+  save function-statement
+    make statement.function
+      bind name, 'keep-signed-wide'
+      bind params, parameters
+      bind body, body
+      bind result, make some, signed-wide-type
+      bind generics, make list
+      bind span, sample-span()
+
+  save program, make list
+  program.push(record-statement)
+  program.push(function-statement)
+
+  save no-wake, make list
+  save code, emit-swift(program, no-wake, false)
+
+  want hold, contains(code, 'var signedStamp: Int64')
+  want hold, contains(code, 'var unsignedBytes: UInt64')
+  want hold, contains(code, 'var plainCount: Int')
+  want hold, contains(code, 'func keepSignedWide(signedInput: Int64, unsignedInput: UInt64) -> Int64')
+  want hold, check-file-hygiene(code).is-clean
+
+host generic-linked-list-source
+  role term
+    load @term/base/list/linked-list
+      find linked-list
+      find from-list
+
+    task run
+      like number
+      save numbers, make list, 1, 2, 3
+      save short, from-list(numbers)
+      save long, make empty
+      save index, 0
+      walk test
+        hook test, is-below(index, 10)
+        hook hold
+          save long, prepend(long, index)
+          save index, add(index, 1)
+      back add(length(short), length(long))
+
+test 'Swift generic recursive LinkedList compiles to boxed final class with iterative O(1)-stack deinit'
+  save compiled
+    compile-text generic-linked-list-source
+      make compile-choice
+        bind file, 'generic-linked-list.term'
+        bind stdlib, 'swift'
+        bind env, 'swift'
+  want hold, compiled.ok
+
+  save no-wake, make list
+  save code, emit-swift(compiled.program, no-wake, false)
+
+  want hold, not(contains(code, 'indirect enum LinkedList'))
+  want hold, contains(code, 'enum LinkedList<T>')
+  want hold, contains(code, 'case node(LinkedListNode<T>)')
+  want hold, contains(code, 'final class LinkedListNode<T>')
+  want hold, contains(code, 'deinit \{')
+  want hold, contains(code, 'var __work: [LinkedListNode<T>] = []')
+  want hold, contains(code, 'while let __cur = __work.popLast()')
+  want hold, contains(code, 'isKnownUniquelyReferenced(&__next)')
+  want hold, contains(code, 'extension LinkedListNode: Equatable where T: Equatable')
+  want hold, contains(code, 'extension LinkedListNode: Hashable where T: Hashable')
+  want hold, check-file-hygiene(code).is-clean
+
+test 'Kotlin, SwiftUI, and Jetpack Compose structured emission passes file hygiene and target indent rules'
+  save kotlin-parameters, make list
+  kotlin-parameters.push
+    make function-param
+      bind name, 'value'
+      bind type, make some, make type.number
+  save kotlin-return-value, typed-variable('value', make type.number)
+  save kotlin-body, make list
+  kotlin-body.push
+    make statement.return
+      bind value, make some, kotlin-return-value
+      bind span, sample-span()
+  save kotlin-function
+    make statement.function
+      bind name, 'echo-number'
+      bind params, kotlin-parameters
+      bind body, kotlin-body
+      bind result, make some, make type.number
+      bind generics, make list
+      bind span, sample-span()
+  save kotlin-program, make list
+  kotlin-program.push(kotlin-function)
+
+  save no-wake, make list
+  save kotlin-code, emit-kotlin(kotlin-program, no-wake, false, emit-failure)
+
+  want hold, contains(kotlin-code, '    return value')
+  want hold, check-file-hygiene(kotlin-code).is-clean
+  want hold, is-maximum(maximum-line-width(kotlin-code), 96)
+
+  save greeting-node
+    make view-node.text
+      bind value, 'Welcome'
+      bind span, sample-span()
+  save view-body, make list
+  view-body.push(greeting-node)
+  save greeting-view
+    make statement.view
+      bind name, 'welcome-screen'
+      bind params, make list
+      bind body, view-body
+      bind span, sample-span()
+  save interface-program, make list
+  interface-program.push(greeting-view)
+
+  save swiftui-result, emit-swiftui-app(interface-program, '')
+  save compose-result, emit-compose-app(interface-program, '')
+
+  want hold, contains(swiftui-result.code, '  var body: some View')
+  want hold, check-file-hygiene(swiftui-result.code).is-clean
+  want hold, is-maximum(maximum-line-width(swiftui-result.code), 96)
+
+  want hold, contains(compose-result.code, '    Text("Welcome")')
+  want hold, check-file-hygiene(compose-result.code).is-clean
+  want hold, is-maximum(maximum-line-width(compose-result.code), 96)

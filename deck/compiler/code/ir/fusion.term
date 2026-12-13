@@ -20,8 +20,15 @@ load @term/base/maybe
 
 load @term/base/text
   find ends-with
+  find index-of
   find replace-all
+  find substring
   find to-lower-case
+
+load ./operation
+  find build-operation-registry
+  find is-base-list-file
+  find operation-registry
 
 load ../parser/diagnostic
   find span
@@ -114,6 +121,12 @@ form fusion-report
   link skipped-impure-count, like number
   link eliminated-stages, like number
 
+# Three-property effect summary required before reordering or skipping elements.
+form callback-effect-summary
+  link side-effect-free, like boolean
+  link total, like boolean
+  link terminating, like boolean
+
 # Mutable pass state for one program run.
 form fusion-state
   mark shared
@@ -133,6 +146,7 @@ form fusion-state
     like hash
       like text
       like boolean
+  link operations, like operation-registry
   link fused-count, like number
   link skipped-impure-count, like number
   link eliminated-stages, like number
@@ -195,32 +209,6 @@ task copy-boolean-map
     output.set(key, source.get(key))
   back output
 
-task is-base-list-file
-  take file, like maybe, like text
-
-  like boolean
-
-  mark private
-
-  sift file
-    case some
-      link path
-      fork test, is-equal(path, '@term/base/list')
-        hold
-          back true
-      fork test, ends-with(path, '/base/code/list.term')
-        hold
-          back true
-      fork test, ends-with(path, '/base/code/list.tree')
-        hold
-          back true
-      fork test, is-equal(path, 'base/code/list.term')
-        hold
-          back true
-      back is-equal(path, 'deck/base/code/list.term')
-    case none
-      back false
-
 # Collect every name used in the program so synthesized loop locals never collide.
 task survey-program-names
   take program, like list, like statement
@@ -245,6 +233,17 @@ task survey-program-names
       case native
         state.native-bindings.set(alias, true)
         reserve-name(state, alias)
+      case
+        bind
+        fork test, not(is-base-list-file(span.file))
+          hold
+            state.native-bindings.set(name, true)
+        reserve-name(state, name)
+      case let
+        fork test, not(is-base-list-file(span.file))
+          hold
+            state.native-bindings.set(name, true)
+        reserve-name(state, name)
       miss save idle, 0
   walk statements-in(program)
     take current
@@ -287,6 +286,30 @@ task survey-program-names
       miss save idle, 0
 
 # ---- Purity analysis ----
+task is-digits-only
+  take value, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(value, '')
+    hold
+      back false
+  save digits, '0123456789'
+  save index, 0
+  save length, value.length
+
+  walk test
+    hook test, is-below(index, length)
+    hook hold
+      save piece, substring(value, index, add(index, 1))
+      fork test, is-below(index-of(digits, piece), 0)
+        hold
+          back false
+      save index, add(index, 1)
+  back true
+
 task is-safe-nonzero-divisor
   take node, like expression
 
@@ -296,6 +319,9 @@ task is-safe-nonzero-divisor
 
   sift node
     case integer
+      fork test, is-unequal(digits, '')
+        hold
+          back false
       back or(is-above(value, 0), is-below(value, -1))
     case float
       back is-unequal(value, 0.0)
@@ -486,6 +512,10 @@ task expression-is-pure
         case some
           back false
         case none
+          # Static numeric list slot reads (`xs.0`) can trap out-of-bounds.
+          fork test, is-digits-only(name)
+            hold
+              back false
           back true
     case conditional
       walk branches
@@ -594,6 +624,12 @@ task block-is-pure
         fork test, not(expression-is-pure(value, scoped, functions, visited))
           hold
             back false
+        sift op
+          case divide
+            fork test, not(is-safe-nonzero-divisor(value))
+              hold
+                back false
+          miss save idle, 0
       case expression
         fork test, not(expression-is-pure(expr, scoped, functions, visited))
           hold
@@ -756,6 +792,23 @@ task is-pure-callback
       back false
     miss back false
 
+# Return the three-property purity summary required for safe stream fusion.
+task classify-callback-effects
+  take callback, like expression
+  take functions
+    like hash
+      like text
+      like statement
+
+  like callback-effect-summary
+
+  save pure, is-pure-callback(callback, functions)
+  back
+    make callback-effect-summary
+      bind side-effect-free, pure
+      bind total, pure
+      bind terminating, pure
+
 # ---- Pipeline recognition ----
 task stage-kind-for-name
   take name, like text
@@ -856,6 +909,9 @@ task is-list-intrinsic-call
     hold
       back false
   fork test, state.native-bindings.has(callee-name)
+    hold
+      back false
+  fork test, state.operations.shadowed-symbols.has(callee-name)
     hold
       back false
   fork test, not(is-list-or-untyped(input))
@@ -1148,13 +1204,16 @@ task match-consumer-expression
 
 task pipeline-stages-are-pure
   take stages, like list, like fusion-stage
+  take locals
+    like hash
+      like text
+      like boolean
   take state, like fusion-state
 
   like boolean
 
   mark private
 
-  save empty-locals, make hash
   save empty-visited, make hash
 
   walk stages
@@ -1173,11 +1232,11 @@ task pipeline-stages-are-pure
           hold
             back false
       case take-stage
-        fork test, not(expression-is-pure(stage.payload, empty-locals, state.functions, empty-visited))
+        fork test, not(expression-is-pure(stage.payload, locals, state.functions, empty-visited))
           hold
             back false
       case drop-stage
-        fork test, not(expression-is-pure(stage.payload, empty-locals, state.functions, empty-visited))
+        fork test, not(expression-is-pure(stage.payload, locals, state.functions, empty-visited))
           hold
             back false
   back true
@@ -1654,7 +1713,7 @@ task fuse-consumer-value
 
   save stages, consumer.pipeline.stages
 
-  fork test, not(pipeline-stages-are-pure(stages, state))
+  fork test, not(pipeline-stages-are-pure(stages, locals, state))
     hold
       save state.skipped-impure-count, add(state.skipped-impure-count, 1)
       back make none
@@ -1886,7 +1945,7 @@ task fuse-statement-list
         save pipeline, unwind-pipeline(iterable, scoped, state)
         fork test, and(not(parallel), is-above(pipeline.stages.length, 0))
           hold
-            fork test, pipeline-stages-are-pure(pipeline.stages, state)
+            fork test, pipeline-stages-are-pure(pipeline.stages, scoped, state)
               hold
                 save loop-label, label
                 fork test, is-equal(loop-label, '')
@@ -2005,6 +2064,7 @@ task fuse-collections-with-report
       bind functions, make hash
       bind native-bindings, make hash
       bind method-overrides, make hash
+      bind operations, build-operation-registry(program)
       bind fused-count, 0
       bind skipped-impure-count, 0
       bind eliminated-stages, 0

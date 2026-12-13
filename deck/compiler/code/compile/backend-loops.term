@@ -1060,29 +1060,6 @@ task sites-visit
     take child
     sites-visit(child, inside, caller, lend, sites)
 
-# the position of a parameter by name, -1 when the task has none
-task param-index
-  take fn, like statement
-  take name, like text
-
-  like number
-
-  mark private
-
-  sift fn
-    case function
-      link name, name fn-name
-      link params, name fn-params
-      save at, 0
-      walk fn-params
-        take param
-        fork test, is-equal(param.name, name)
-          hold
-            back at
-        save at, add(at, 1)
-    miss save nothing, 0
-  back -1
-
 task holds-index
   take params
     like hash
@@ -1123,16 +1100,198 @@ task holds-name
       back names.has(name)
   back false
 
-task fixed-arg
+form indexed-site
+  link caller, like text
+  link callee, like text
+  link position, like number
+  link is-fresh-call, like boolean
+  link argument-name, like text
+  link caller-parameter-index, like number
+
+form target-slot
+  link callee, like text
+  link position, like number
+
+task position-site-table
+  like hash
+    like number
+    like list, like indexed-site
+
+  mark private
+
+  back make hash
+
+task target-site-table
+  like hash
+    like text
+    like hash
+      like number
+      like list, like indexed-site
+
+  mark private
+
+  back make hash
+
+task parameter-index-map
+  like hash
+    like text
+    like number
+
+  mark private
+
+  back make hash
+
+task caller-parameter-table
+  like hash
+    like text
+    like hash
+      like text
+      like number
+
+  mark private
+
+  back make hash
+
+# Precompute parameter-name -> position maps once per function so call-site
+# indexing never rescans parameter lists inside fixpoint rounds.
+task build-caller-parameter-tables
+  take functions, like list, like statement
+
+  like hash
+    like text
+    like hash
+      like text
+      like number
+
+  mark private
+
+  save tables, caller-parameter-table()
+
+  walk functions
+    take one
+    sift one
+      case function
+        link name, name function-name
+        link params, name function-parameters
+        save map, parameter-index-map()
+        save index, 0
+        walk function-parameters
+          take parameter
+          fork test, not(map.has(parameter.name))
+            hold
+              save map.{parameter.name}, index
+          save index, add(index, 1)
+        save tables.{function-name}, map
+      miss save nothing, 0
+  back tables
+
+# Precompute immutable call-site facts (fresh-call flag, argument variable name,
+# and caller parameter index) once before fixpoint iteration.
+task index-fixed-site
   take site, like fixed-site
   take fresh
     like hash
       like text
       like boolean
-  take by-name
+  take caller-parameters
     like hash
       like text
-      like statement
+      like hash
+        like text
+        like number
+
+  like indexed-site
+
+  mark private
+
+  save is-fresh-call, false
+  save argument-name, ''
+  save caller-parameter-index, -1
+
+  sift site.arg
+    case call
+      link callee, name call-callee
+      save callee-name, variable-name-of(call-callee)
+      save is-fresh-call, and(is-unequal(callee-name, ''), fresh.has(callee-name))
+    case variable
+      link name, name variable-name
+      save argument-name, variable-name
+      fork test
+        and is-unequal(site.caller, '')
+          caller-parameters.has(site.caller)
+        hold
+          save map, caller-parameters.get(site.caller)
+          fork test, map.has(variable-name)
+            hold
+              save caller-parameter-index, map.get(variable-name)
+    miss save nothing, 0
+  back
+    make indexed-site
+      bind caller, site.caller
+      bind callee, site.callee
+      bind position, site.at
+      bind is-fresh-call, is-fresh-call
+      bind argument-name, argument-name
+      bind caller-parameter-index, caller-parameter-index
+
+# Append an indexed site to its (callee, position) bucket preserving encounter
+# order without allocating scratch hashes or lists on bucket hits.
+task append-site-bucket
+  take table
+    like hash
+      like text
+      like hash
+        like number
+        like list, like indexed-site
+  take entry, like indexed-site
+
+  mark private
+
+  fork test, table.has(entry.callee)
+    hold
+      save positions, table.get(entry.callee)
+      fork test, positions.has(entry.position)
+        hold
+          save bucket, positions.get(entry.position)
+          push(bucket, entry)
+          save positions.{entry.position}, bucket
+        miss
+          save bucket, like list, like indexed-site
+            make list
+          push(bucket, entry)
+          save positions.{entry.position}, bucket
+      save table.{entry.callee}, positions
+    miss
+      save bucket, like list, like indexed-site
+        make list
+      push(bucket, entry)
+      save positions, position-site-table()
+      save positions.{entry.position}, bucket
+      save table.{entry.callee}, positions
+
+task queue-invalidated-slot
+  take queue, like list, like target-slot
+  take seen
+    like hash
+      like text
+      like boolean
+  take callee, like text
+  take position, like number
+
+  mark private
+
+  save key, '{callee}:{position}'
+
+  fork test, not(seen.has(key))
+    hold
+      save seen.{key}, true
+      push queue
+        make target-slot
+          bind callee, callee
+          bind position, position
+
+task fixed-indexed-argument
+  take site, like indexed-site
   take locals
     like hash
       like text
@@ -1150,27 +1309,18 @@ task fixed-arg
 
   mark private
 
-  save arg, site.arg
-
-  sift arg
-    case call
-      link callee, name call-callee
-      save callee-name, variable-name-of(call-callee)
-      back and(is-unequal(callee-name, ''), fresh.has(callee-name))
-    case variable
-      link name, name arg-name
-      fork test, is-equal(site.caller, '')
-        hold
-          back false
-      fork test, holds-name(locals, site.caller, arg-name)
-        hold
-          back true
-      fork test, not(by-name.has(site.caller))
-        hold
-          back false
-      save index, param-index(by-name.get(site.caller), arg-name)
-      back and(is-minimum(index, 0), holds-index(params, site.caller, index))
-    miss back false
+  fork test, site.is-fresh-call
+    hold
+      back true
+  fork test, or(is-equal(site.argument-name, ''), is-equal(site.caller, ''))
+    hold
+      back false
+  fork test, holds-name(locals, site.caller, site.argument-name)
+    hold
+      back true
+  back
+    and is-minimum(site.caller-parameter-index, 0)
+      holds-index(params, site.caller, site.caller-parameter-index)
 
 # F1, the fixed-length slice: the lists a backend may hold as a plain primitive
 # ARRAY (Kotlin's `LongArray`), which
@@ -1238,7 +1388,7 @@ task fixed-lists-of
                 hold
                   save fixed.{name}, true
 
-            fork test, is-above(fixed.keys().length, 0)
+            fork test, is-above(fixed.size, 0)
               hold
                 save locals.{fn-name}, fixed
       miss
@@ -1269,7 +1419,7 @@ task fixed-lists-of
             case none
               save nothing, 0
 
-        fork test, is-above(at.keys().length, 0)
+        fork test, is-above(at.size, 0)
           hold
             save params.{name}, at
 
@@ -1289,6 +1439,35 @@ task fixed-lists-of
       miss
         save nothing, 0
 
+  # Precompute caller parameter maps and build ordered buckets once per (callee,
+  # position) without allocating scratch maps/lists on hits.
+  save caller-parameters, build-caller-parameter-tables(fns)
+  save sites-by-target, target-site-table()
+  save variable-sites-by-target, target-site-table()
+
+  walk sites
+    take candidate
+    save entry, index-fixed-site(candidate, fresh, caller-parameters)
+    append-site-bucket(sites-by-target, entry)
+    fork test, and(is-unequal(entry.argument-name, ''), is-unequal(entry.caller, ''))
+      hold
+        append-site-bucket(variable-sites-by-target, entry)
+
+  # Seed reverse invalidations for lending targets that were never fixed-parameter
+  # candidates so caller locals and forwarded parameters are dropped on round 1.
+  save invalidated, like list, like target-slot
+    make list
+  save invalidated-seen, text-flags()
+
+  walk variable-sites-by-target.keys()
+    take callee-name
+    save positions, variable-sites-by-target.get(callee-name)
+    walk positions.keys()
+      take position
+      fork test, not(holds-index(params, callee-name, position))
+        hold
+          queue-invalidated-slot(invalidated, invalidated-seen, callee-name, position)
+
   # drop until stable
   save changed, true
 
@@ -1305,55 +1484,72 @@ task fixed-lists-of
           take i
           save every, true
 
-          walk sites
-            take site
-            fork test
-              and and(is-equal(site.callee, name), is-equal(site.at, i))
-                not(fixed-arg(site, fresh, by-name, locals, params))
-              hold
-                save every, false
+          fork test, sites-by-target.has(name)
+            hold
+              save positions, sites-by-target.get(name)
+              fork test, positions.has(i)
+                hold
+                  walk positions.get(i)
+                    take site
+                    fork test, not(fixed-indexed-argument(site, locals, params))
+                      hold
+                        save every, false
+                        halt
 
           fork test, not(every)
             hold
               at.delete(i)
               save changed, true
+              queue-invalidated-slot(invalidated, invalidated-seen, name, i)
 
-        fork test, is-equal(at.keys().length, 0)
+        fork test, is-equal(at.size, 0)
           hold
             params.delete(name)
+          miss
+            save params.{name}, at
 
-      walk sites
-        take site
-        save arg-name, variable-name-of(site.arg)
+      save cursor, 0
 
-        fork test, and(is-unequal(arg-name, ''), is-unequal(site.caller, ''))
-          hold
-            fork test
-              and holds-name(locals, site.caller, arg-name)
-                not(holds-index(params, site.callee, site.at))
-              hold
-                save names, locals.get(site.caller)
-                names.delete(arg-name)
-                save changed, true
+      walk test
+        hook test, is-below(cursor, invalidated.length)
+        hook hold
+          save slot, get(invalidated, cursor)
+          save cursor, add(cursor, 1)
 
-            # a fixed PARAMETER passed on the same way
-            save index, -1
+          fork test, variable-sites-by-target.has(slot.callee)
+            hold
+              save positions, variable-sites-by-target.get(slot.callee)
+              fork test, positions.has(slot.position)
+                hold
+                  walk positions.get(slot.position)
+                    take site
+                    fork test, holds-name(locals, site.caller, site.argument-name)
+                      hold
+                        save names, locals.get(site.caller)
+                        names.delete(site.argument-name)
+                        save locals.{site.caller}, names
+                        save changed, true
 
-            fork test, by-name.has(site.caller)
-              hold
-                save index, param-index(by-name.get(site.caller), arg-name)
-            fork test
-              and and(is-minimum(index, 0), holds-index(params, site.caller, index))
-                not(holds-index(params, site.callee, site.at))
-              hold
-                save caller-at, params.get(site.caller)
-                caller-at.delete(index)
+                    # a fixed PARAMETER passed on the same way
+                    fork test
+                      and is-minimum(site.caller-parameter-index, 0)
+                        holds-index(params, site.caller, site.caller-parameter-index)
+                      hold
+                        save caller-at, params.get(site.caller)
+                        caller-at.delete(site.caller-parameter-index)
+                        fork test, is-equal(caller-at.size, 0)
+                          hold
+                            params.delete(site.caller)
+                          miss
+                            save params.{site.caller}, caller-at
+                        save changed, true
+                        queue-invalidated-slot invalidated
+                          invalidated-seen
+                          site.caller
+                          site.caller-parameter-index
 
-                fork test, is-equal(caller-at.keys().length, 0)
-                  hold
-                    params.delete(site.caller)
-
-                save changed, true
+      save invalidated, like list, like target-slot
+        make list
 
   back
     make fixed-lists

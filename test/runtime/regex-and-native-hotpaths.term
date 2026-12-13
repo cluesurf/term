@@ -1,0 +1,522 @@
+# Cross-backend regression tests for regex fast paths (T071 to T075), bounded regex LRU caches,
+# safe byte/hex/base64 codecs (T080), channel close parity, and multi-producer async queueing (T076).
+
+load @term/base/pattern
+  find pattern
+  find prepare
+  find open-session
+  find search-slots
+  find find-match
+  find find-matches
+  find match-group
+
+load @term/base/regex
+  find matches
+
+load @term/base/bytes
+  find from-text
+  find to-text
+  find to-hex
+  find from-hex
+  find parse-hex
+  find to-base64
+  find from-base64
+  find parse-base64
+  find length, name bytes-length
+  find concat
+  find slice, name bytes-slice
+
+load @term/base/byte-builder
+  find make-byte-builder
+
+load @term/base/channel
+  find channel
+  find make-channel
+
+load @term/base/concurrency/channel
+  find make-bounded-channel
+  find bounded-channel
+
+load @term/base/concurrency/scope
+  find with-scope
+  find task-group
+  find group-spawn
+
+load @term/base/exception
+  find outage
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+  find is-some
+  find is-none
+  find unwrap-or
+
+load @term/base/text/unicode
+  find rune-to-text
+
+# UTF-16 runtimes (Node, Browser, Kotlin) hold real lone surrogates cleanly; UTF-8 runtimes
+# (Rust, Swift) substitute U+FFFD at the same code-point positions so offsets agree everywhere.
+bind lone-surrogate-sample, like text
+  case node
+    role typescript
+      "😀\uD800🚀\uDC00(42)"
+  case browser
+    role typescript
+      "😀\uD800🚀\uDC00(42)"
+  case kotlin
+    role kotlin
+      "😀\uD800🚀\uDC00(42)"
+  case rust
+    role rust
+      String::from_iter(['😀', char::REPLACEMENT_CHARACTER, '🚀', char::REPLACEMENT_CHARACTER, '(', '4', '2', ')'])
+  case swift
+    role swift
+      "😀" + String(UnicodeScalar(0xFFFD)!) + "🚀" + String(UnicodeScalar(0xFFFD)!) + "(42)"
+
+# Build a 240-code-point prefix mixing ASCII, astral emoji, accented Latin, and combining acute.
+task make-unicode-prefix
+  like text
+
+  save combining-acute, rune-to-text(769)
+  # Each segment is 6 code points: 'a', emoji, 'e', combining-acute, rocket, 'é'.
+  save segment, 'a😀e{combining-acute}🚀é'
+  save output, ''
+  save index, 0
+
+  walk test
+    hook test, is-below(index, 40)
+    hook hold
+      save output, '{output}{segment}'
+      save index, add(index, 1)
+
+  back output
+
+# Verify that a slot list matches an expected sequence of code-point coordinates.
+task slots-equal
+  take actual, like list, like number
+  take expected, like list, like number
+  like boolean
+
+  fork test
+    hook test, is-unequal(actual.length, expected.length)
+    hold
+      back false
+
+  save index, 0
+
+  walk test
+    hook test, is-below(index, actual.length)
+    hook hold
+      fork test
+        hook test, is-unequal(actual.at(index), expected.at(index))
+        hold
+          back false
+      save index, add(index, 1)
+
+  back true
+
+# ---- 1. Cross-backend regex fast paths, rebasing, lookbehind, and cache eviction ----
+
+test 'regex late match rebases capture offsets accurately past long Unicode prefix'
+  save prefix, make-unicode-prefix()
+  save input, '{prefix}[alpha-42:beta-99]...tail'
+  save compiled
+    prepare
+      make pattern, '\\[([a-z]+)-([0-9]+):([a-z]+)-([0-9]+)\\]'
+  save session, open-session(compiled, input)
+  save expected, make list, 240, 258, 241, 246, 247, 249, 250, 254, 255, 257
+
+  want hold, slots-equal(search-slots(compiled, session, 0), expected)
+  want hold, slots-equal(search-slots(compiled, session, 50), expected)
+  want hold, slots-equal(search-slots(compiled, session, 120), expected)
+  want hold, slots-equal(search-slots(compiled, session, 240), expected)
+
+  # Searches starting past the match or outside bounds return an empty slot list.
+  save past-slots, search-slots(compiled, session, 241)
+  save negative-slots, search-slots(compiled, session, -1)
+  save oversized-slots, search-slots(compiled, session, 999)
+  want hold, is-equal(past-slots.length, 0)
+  want hold, is-equal(negative-slots.length, 0)
+  want hold, is-equal(oversized-slots.length, 0)
+
+  save late-pattern, make pattern, '\\[([a-z]+)-([0-9]+):([a-z]+)-([0-9]+)\\]'
+  save found, find-match(late-pattern, input)
+  save first-group, ''
+  save fourth-group, ''
+  fork case, found
+    case some
+      link hit
+      save first-group, unwrap-or(match-group(hit, 1), '')
+      save fourth-group, unwrap-or(match-group(hit, 4), '')
+    case none
+      save first-group, ''
+
+  want hold, is-some(found)
+  want hold, is-equal(first-group, 'alpha')
+  want hold, is-equal(fourth-group, '99')
+
+test 'regex optional unmatched groups report negative-one slots alongside matched groups'
+  save compiled
+    prepare
+      make pattern, '([a-z]+)(?:-([0-9]+))?(?::([a-z]+))?'
+  save session, open-session(compiled, '😀item:end')
+  save expected, make list, 1, 9, 1, 5, -1, -1, 6, 9
+
+  want hold, slots-equal(search-slots(compiled, session, 0), expected)
+  want hold, slots-equal(search-slots(compiled, session, 1), expected)
+
+test 'regex empty matches advance one code point across emoji and combining marks'
+  save combining-acute, rune-to-text(769)
+  save input, 'a😀e{combining-acute}'
+  save star-pattern, make pattern, 'x*'
+  save empty-pattern, make pattern, ''
+  save star-hits, find-matches(star-pattern, input)
+  save empty-hits, find-matches(empty-pattern, input)
+
+  want hold, is-equal(star-hits.length, 5)
+  want hold, is-equal(empty-hits.length, 5)
+
+  save offsets-ok, true
+  save index, 0
+  walk test
+    hook test, is-below(index, 5)
+    hook hold
+      save star-hit, star-hits.at(index)
+      save empty-hit, empty-hits.at(index)
+      fork test
+        hook test
+          or or(is-unequal(star-hit.start, index), is-unequal(star-hit.end, index))
+            or(is-unequal(empty-hit.start, index), is-unequal(empty-hit.end, index))
+        hold
+          save offsets-ok, false
+      save index, add(index, 1)
+
+  want hold, offsets-ok
+
+  save lookahead-pattern, make pattern, '(?=b)'
+  save lookahead-hits, find-matches(lookahead-pattern, '😀b🚀b')
+  want hold, is-equal(lookahead-hits.length, 2)
+  save first-lookahead, lookahead-hits.at(0)
+  save second-lookahead, lookahead-hits.at(1)
+  want hold, is-equal(first-lookahead.start, 1)
+  want hold, is-equal(second-lookahead.start, 3)
+
+test 'regex lookbehind captures before match start and before search offset'
+  save compiled
+    prepare
+      make pattern, '(?<=(😀pre))([0-9]+)'
+  save input, '🚀😀pre42'
+  save session, open-session(compiled, input)
+  # Code points: 0=rocket, 1=emoji, 2=p, 3=r, 4=e, 5=4, 6=2.
+  save expected, make list, 5, 7, 1, 5, 5, 7
+
+  want hold, slots-equal(search-slots(compiled, session, 0), expected)
+  # Search starts inside the lookbehind group (offset 3 > group start 1) and at the match (offset 5).
+  want hold, slots-equal(search-slots(compiled, session, 3), expected)
+  want hold, slots-equal(search-slots(compiled, session, 5), expected)
+
+test 'regex high search offsets past half UTF-16 length validate astral boundaries cleanly'
+  save combining-grave, rune-to-text(768)
+  save combining-dot, rune-to-text(803)
+  save input, '😀😀😀😀😀😀😀😀😀😀a{combining-grave}{combining-dot}target-77'
+  save compiled
+    prepare
+      make pattern, 'target-([0-9]+)'
+  save session, open-session(compiled, input)
+  # 10 emoji + 3 combining scalars = 13 before 'target-77' (22 code points, 32 UTF-16 units).
+  save expected, make list, 13, 22, 20, 22
+
+  want hold, slots-equal(search-slots(compiled, session, 13), expected)
+  save mid-slots, search-slots(compiled, session, 18)
+  save end-slots, search-slots(compiled, session, 22)
+  save over-slots, search-slots(compiled, session, 23)
+  want hold, is-equal(mid-slots.length, 0)
+  want hold, is-equal(end-slots.length, 0)
+  want hold, is-equal(over-slots.length, 0)
+
+test 'regex handles lone surrogates on UTF-16 runtimes without drifting capture offsets'
+  save sample, lone-surrogate-sample()
+  save compiled
+    prepare
+      make pattern, '\\(([0-9]+)\\)'
+  save session, open-session(compiled, sample)
+  save expected, make list, 4, 8, 5, 7
+
+  want hold, slots-equal(search-slots(compiled, session, 0), expected)
+  want hold, slots-equal(search-slots(compiled, session, 2), expected)
+
+test 'regex bounded cache handles over 300 distinct patterns and stays exact after eviction'
+  save index, 0
+  save first-pass-ok, true
+
+  walk test
+    hook test, is-below(index, 320)
+    hook hold
+      fork test
+        hook test, not(matches('token-{index}-([0-9]+)', '😀prefix token-{index}-88 suffix'))
+        hold
+          save first-pass-ok, false
+      save index, add(index, 1)
+
+  want hold, first-pass-ok
+
+  # Re-query both evicted early patterns (0..15) and hot recent patterns (305..319).
+  save replay-ok, true
+  save early, 0
+  walk test
+    hook test, is-below(early, 16)
+    hook hold
+      save early-pattern, make pattern, 'token-{early}-([0-9]+)'
+      save hit, find-match(early-pattern, '😀prefix token-{early}-88 suffix')
+      fork case, hit
+        case some
+          link matched
+          fork test
+            hook test
+              or is-unequal(matched.start, 8)
+                is-unequal(unwrap-or(match-group(matched, 1), ''), '88')
+            hold
+              save replay-ok, false
+        case none
+          save replay-ok, false
+      save early, add(early, 1)
+
+  save recent, 305
+  walk test
+    hook test, is-below(recent, 320)
+    hook hold
+      save recent-pattern, make pattern, 'token-{recent}-([0-9]+)'
+      save hit, find-match(recent-pattern, '😀prefix token-{recent}-88 suffix')
+      fork case, hit
+        case some
+          link matched
+          fork test
+            hook test
+              or is-unequal(matched.start, 8)
+                is-unequal(unwrap-or(match-group(matched, 1), ''), '88')
+            hold
+              save replay-ok, false
+        case none
+          save replay-ok, false
+      save recent, add(recent, 1)
+
+  want hold, replay-ok
+
+# ---- 2. Byte, hex, and base64 runtime safety and > 70 KiB round-trip ----
+
+test 'hex decoding rejects odd-length, non-ASCII, and malformed inputs cleanly'
+  save bad-inputs, make list, 'a', 'abc', '01234', 'éé', '😀', '0é', 'é0', 'zz', '0g', 'g0', '00 11'
+  save all-rejected, true
+  save index, 0
+
+  walk test
+    hook test, is-below(index, bad-inputs.length)
+    hook hold
+      save candidate, bad-inputs.at(index)
+      fork test
+        hook test
+          or is-above(bytes-length(from-hex(candidate)), 0)
+            is-some(parse-hex(candidate))
+        hold
+          save all-rejected, false
+      save index, add(index, 1)
+
+  want hold, all-rejected
+  want hold, is-some(parse-hex(''))
+  want hold, is-equal(bytes-length(from-hex('')), 0)
+  want hold, is-some(parse-hex('00DeAdBeEfFf'))
+  want hold, is-equal(to-hex(from-hex('00DeAdBeEfFf')), '00deadbeefff')
+
+test 'base64 round-trips over 75 KiB without stack overflow and byte-builder snapshots safely'
+  save builder, make-byte-builder()
+  builder.reserve(75000)
+
+  save index, 0
+  walk test
+    hook test, is-below(index, 75000)
+    hook hold
+      builder.append-byte(modulo(multiply(index, 37), 256))
+      save index, add(index, 1)
+
+  save first-snapshot, builder.finish()
+  builder.append-byte(255)
+  save second-snapshot, builder.finish()
+
+  want hold, is-equal(bytes-length(first-snapshot), 75000)
+  want hold, is-equal(bytes-length(second-snapshot), 75001)
+
+  save encoded, to-base64(first-snapshot)
+  save parsed, parse-base64(encoded)
+  save decoded, from-base64(encoded)
+
+  want hold, is-some(parsed)
+  want hold, is-equal(bytes-length(decoded), 75000)
+  want hold, is-equal(to-hex(bytes-slice(decoded, 0, 4)), to-hex(bytes-slice(first-snapshot, 0, 4)))
+  want hold, is-equal(to-hex(bytes-slice(decoded, 37498, 37502)), to-hex(bytes-slice(first-snapshot, 37498, 37502)))
+  want hold, is-equal(to-hex(bytes-slice(decoded, 74996, 75000)), to-hex(bytes-slice(first-snapshot, 74996, 75000)))
+
+  # Borrowed concat leaves both input slices untouched.
+  save head-slice, bytes-slice(decoded, 0, 3)
+  save tail-slice, bytes-slice(decoded, 74997, 75000)
+  save joined, concat(head-slice, tail-slice)
+  want hold, is-equal(bytes-length(head-slice), 3)
+  want hold, is-equal(bytes-length(tail-slice), 3)
+  want hold, is-equal(bytes-length(joined), 6)
+
+# ---- 3. Channel close parity and multi-producer async queueing ----
+
+test 'channel competing try-receive plus close wakes waiting receivers without lost wakeup'
+  save gate, make-channel()
+  save started, make-channel()
+  save completed, make-channel()
+
+  save woke-count
+    with-scope
+      task
+        mark async
+        take group, like task-group
+        like number
+
+        save worker-index, 0
+        walk test
+          hook test, is-below(worker-index, 2)
+          hook hold
+            group-spawn group
+              task
+                mark async
+                like number
+
+                started.send 1, wait true
+                save delivery, call gate.receive-maybe, wait true
+                fork test
+                  hook test, is-none(delivery)
+                  hold
+                    completed.send 1, wait true
+                    back 1
+                  miss
+                    completed.send 1, wait true
+                    back 1
+            save worker-index, add(worker-index, 1)
+
+        save ready-seen, 0
+        walk test
+          hook test, is-below(ready-seen, 2)
+          hook hold
+            call started.receive, wait true
+            save ready-seen, add(ready-seen, 1)
+
+        # Send one item, immediately try-receive to exercise waiter re-enqueue, then close.
+        gate.try-send('stolen')
+        gate.try-receive()
+        call gate.close, wait true
+        call gate.close, wait true
+
+        save total, 0
+        save received, 0
+        walk test
+          hook test, is-below(received, 2)
+          hook hold
+            save delta, call completed.receive, wait true
+            save total, add(total, delta)
+            save received, add(received, 1)
+
+        back total
+      wait true
+
+  want hold, is-equal(woke-count, 2)
+  want hold, gate.is-closed()
+  want hold, is-equal(gate.try-send('after-close'), false)
+
+test 'bounded-channel close wakes blocked sender with outage and drains buffered item'
+  save bounded, make-bounded-channel(1, wait true)
+  bounded.send 'buffered', wait true
+
+  save sender-rejected
+    with-scope
+      task
+        mark async
+        take group, like task-group
+        like boolean
+
+        save status, make-channel()
+
+        group-spawn group
+          task
+            mark async
+            like boolean
+
+            save raised, false
+            fork
+              mark unsafe
+              bounded.send 'blocked', wait true
+            halt take
+              take problem
+              fork case, problem
+                case outage
+                  save raised, true
+                miss
+                  save raised, false
+
+            status.send raised, wait true
+            back raised
+
+        call bounded.close, wait true
+        back call status.receive, wait true
+      wait true
+
+  want hold, sender-rejected
+  want hold, bounded.is-closed()
+  save drained, call bounded.receive-maybe, wait true
+  save finished, call bounded.receive-maybe, wait true
+  want hold, is-equal(unwrap-or(drained, ''), 'buffered')
+  want hold, is-none(finished)
+
+test 'multi-producer async fan-in delivers over 1200 queued messages exactly once'
+  save inbox, make-channel()
+
+  save total-sum
+    with-scope
+      task
+        mark async
+        take group, like task-group
+        like number
+
+        save producer, 0
+        walk test
+          hook test, is-below(producer, 8)
+          hook hold
+            group-spawn group
+              task
+                mark async
+                like number
+
+                save step, 0
+                walk test
+                  hook test, is-below(step, 160)
+                  hook hold
+                    inbox.send step, wait true
+                    save step, add(step, 1)
+
+                back 160
+            save producer, add(producer, 1)
+
+        save sum, 0
+        save count, 0
+        walk test
+          hook test, is-below(count, 1280)
+          hook hold
+            save value, call inbox.receive, wait true
+            save sum, add(sum, value)
+            save count, add(count, 1)
+
+        call inbox.close, wait true
+        back sum
+      wait true
+
+  # 8 producers * (0 + 1 + ... + 159) = 8 * 12720 = 101760.
+  want hold, is-equal(total-sum, 101760)
+  want hold, inbox.is-closed()
+  want hold, is-none(inbox.try-receive())

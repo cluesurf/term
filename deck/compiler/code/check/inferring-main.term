@@ -218,6 +218,26 @@ task populate-soundness-tables
                 save st.functions.{task-name}, signature
       miss save one, one
 
+task map-inferred-signature-children
+  take st, like infer-state
+  take given, like type
+  take generic-names
+    like hash
+      like number
+      like text
+
+  like type
+
+  mark private
+  mark roam
+
+  back
+    map-type-children given
+      task
+        take child, like type
+        like type
+        back resolve-inferred-signature-type(st, child, generic-names)
+
 # resolve a signature's type replacing generic variable identifiers with their
 # declared generic names while preserving width, value-args, effects,
 # param-names, and alias via canonical `map-type-children`
@@ -244,13 +264,17 @@ task resolve-inferred-signature-type
               bind name, generic-names.get(id)
               bind args, make list
       back resolved
-    miss
-      back
-        map-type-children resolved
-          task
-            take child, like type
-            like type
-            back resolve-inferred-signature-type(st, child, generic-names)
+    case number
+      back map-inferred-signature-children(st, resolved, generic-names)
+    case array
+      back map-inferred-signature-children(st, resolved, generic-names)
+    case map
+      back map-inferred-signature-children(st, resolved, generic-names)
+    case function
+      back map-inferred-signature-children(st, resolved, generic-names)
+    case named
+      back map-inferred-signature-children(st, resolved, generic-names)
+    miss back resolved
 
 task build-inferred-signatures
   take st, like infer-state
@@ -394,15 +418,23 @@ task check-module-bindings
 
   mark private
 
-  save skip, top-level-skip()
-  save has-view, has-view-in-file(st.program, st.file)
+  save skip-set
+    like hash
+      like text
+      like boolean
+    make hash
+  walk top-level-skip()
+    take skipped-form
+    save skip-set.{skipped-form}, true
+  save checked-view, false
+  save has-view, false
   save at, 0
 
   walk st.program
     take one
     save st.current-file, file-or(statement-span(one), st.file)
     save kept, one
-    save skipped, contains(skip, one.form)
+    save skipped, skip-set.has(one.form)
     sift one
       case function
         save skipped, true
@@ -418,22 +450,28 @@ task check-module-bindings
             save skipped, true
         fork test
           and mutable
-            and(is-equal(foreign, ''), and(is-equal(stub-export, ''), and(is-equal(st.current-file, st.file), and(not(has-view), not(is-signal-init(init))))))
+            and(is-equal(foreign, ''), and(is-equal(stub-export, ''), and(is-equal(st.current-file, st.file), not(is-signal-init(init)))))
           hold
-            save top-input
-              make diagnostic-input
-                bind file, st.current-file
-                bind span, span
-                bind message, make some, '`save {name}` is at top level'
-                bind hint
-                  make some
-                    'save is for local variables inside a task; use `host {name}, ...` at top level'
-            save top-warn
-              diagnose
-                make unexpected-node
-                top-input
-            save top-warn.severity, make warning
-            push(st.diagnostics, top-warn)
+            fork test, not(checked-view)
+              hold
+                save has-view, has-view-in-file(st.program, st.file)
+                save checked-view, true
+            fork test, not(has-view)
+              hold
+                save top-input
+                  make diagnostic-input
+                    bind file, st.current-file
+                    bind span, span
+                    bind message, make some, '`save {name}` is at top level'
+                    bind hint
+                      make some
+                        'save is for local variables inside a task; use `host {name}, ...` at top level'
+                save top-warn
+                  diagnose
+                    make unexpected-node
+                    top-input
+                save top-warn.severity, make warning
+                push(st.diagnostics, top-warn)
       miss save nothing, 0
     fork test, not(skipped)
       hold
@@ -448,6 +486,7 @@ task check-bodies
 
   mark private
 
+  save claim-proofs, collect-claim-proof-names(st)
   save at, 0
 
   walk st.program
@@ -459,7 +498,7 @@ task check-bodies
         link name, name task-name
         fork test, is-checked-task(st, task-name)
           hold
-            save kept, check-function(st, one)
+            save kept, check-function-with-claims(st, one, claim-proofs)
       case view
         sift st.only
           case none
@@ -587,30 +626,35 @@ task refuse-untyped-params
           save at, add(at, 1)
       miss save nothing, 0
 
-# Whether `task-name` fills a `rule`, `theorem`, or `axiom` claim in the program
-task is-claim-proof
+# Collect all task names that fill a `rule`, `theorem`, or `axiom` claim in one
+# O(N) pass so `check-function-with-claims` queries claim status in O(1).
+task collect-claim-proof-names
   take st, like infer-state
-  take task-name, like text
 
-  like boolean
+  like hash
+    like text
+    like boolean
 
   mark private
 
+  save names
+    like hash
+      like text
+      like boolean
+    make hash
   walk st.program
     take one
     sift one
       case function
-        link name, name fn-name
-        link claim, name fn-claim
-        link theorem, name fn-theorem
-        link axiom, name fn-axiom
-        fork test
-          and is-equal(fn-name, task-name)
-            or(fn-claim, or(fn-theorem, fn-axiom))
+        link name, name function-name
+        link claim, name function-claim
+        link theorem, name function-theorem
+        link axiom, name function-axiom
+        fork test, or(function-claim, or(function-theorem, function-axiom))
           hold
-            back true
+            save names.{function-name}, true
       miss save skip-claim, 0
-  back false
+  back names
 
 # ---- a task ----
 # ONE TASK'S BODY CHECKED against its signature, answered as the statement to keep.
@@ -624,6 +668,20 @@ task check-function
 
   like statement
 
+  back check-function-with-claims(st, node, collect-claim-proof-names(st))
+
+task check-function-with-claims
+  take st, like infer-state
+  take node, like statement
+  take claim-proofs
+    like hash
+      like text
+      like boolean
+
+  like statement
+
+  mark private
+
   sift node
     case function
       link name
@@ -635,7 +693,7 @@ task check-function
       link axiom
       save task-params, params
       save task-body, body
-      save is-kernel-proof, or(claim, or(theorem, or(axiom, is-claim-proof(st, name))))
+      save is-kernel-proof, or(claim, or(theorem, or(axiom, claim-proofs.has(name))))
       fork test, stub
         hold
           back node
@@ -780,12 +838,12 @@ task check-zone
       save zone-params, params
       save zone-body, body
       save env, copy-env-of(st.module-env)
+      save empty-generics, make hash
       walk zone-params
         take param
-        save no-generics, make hash
         save no-vars, make list
         save env.{param.name}
-          bound-scheme(st, no-vars, seed-maybe-type(st, param.type, no-generics))
+          bound-scheme(st, no-vars, seed-maybe-type(st, param.type, empty-generics))
       save refs, make list
       gather-refs(zone-body, refs)
       walk refs

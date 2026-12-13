@@ -308,6 +308,17 @@ load ../cache/node-compile-cache
   find compile-cache-clean
   find shared-text-hashes
 
+load ./unit-cache
+  find remote-cache-configuration
+  find unit-cache-metrics
+  find make-unit-cache-metrics
+  find remote-cache-from-environment
+  find is-remote-cache-enabled
+  find read-remote-unit-blocking
+  find write-remote-unit-blocking
+  find encode-local-unit-payload
+  find decode-local-unit-payload
+
 # ---- forms for pure-Term verify, held entries and walked sources ----
 form verify-config
   link rate, like float
@@ -399,6 +410,18 @@ task read-trace-sink
   back ''
 
 host trace-sink-path, read-trace-sink()
+
+# Read optional remote/binary unit cache settings once at module load so the
+# build ledger never records remote-cache variables as per-unit inputs.
+host process-remote-cache, remote-cache-from-environment()
+
+host process-unit-cache-metrics, make-unit-cache-metrics()
+
+# Return process-wide local and remote unit cache counters for telemetry reporting.
+task read-unit-cache-metrics
+  like unit-cache-metrics
+
+  back process-unit-cache-metrics
 
 # ---- small multi-backend host seam helpers ----
 bind host-is-present, take value, like dynamic
@@ -5429,7 +5452,32 @@ task compile-separate-entry
       fork test, host-is-present(stored-val)
         hold
           save stored-text, host-text-or(stored-val, '')
-          back make some, stored-text
+          sift decode-local-unit-payload(process-remote-cache, process-unit-cache-metrics, stored-text)
+            case some
+              link decoded-text
+              back make some, decoded-text
+            case none
+              save ignored, 0
+        miss
+          save process-unit-cache-metrics.local-misses
+            add(process-unit-cache-metrics.local-misses, 1)
+
+      fork test, is-remote-cache-enabled(process-remote-cache)
+        hold
+          save active-version, unit-version-task()
+          fork test, is-unequal(active-version, '')
+            hold
+              sift read-remote-unit-blocking(process-remote-cache, process-unit-cache-metrics, active-version, key)
+                case some
+                  link remote-text
+                  fork test, all-clean-files(files, has-clean, is-clean-raw)
+                    hold
+                      save local-encoded
+                        encode-local-unit-payload(process-remote-cache, remote-text)
+                      cache-unit-write(cache, native-write-unit, slot, key, local-encoded)
+                  back make some, remote-text
+                case none
+                  save ignored, 0
       back make none
   save cached-built-task
     task
@@ -5473,7 +5521,19 @@ task compile-separate-entry
       fork test, all-clean-files(files, has-clean, is-clean-raw)
         hold
           held-delete-place(held, slot, files)
-          cache-unit-write(cache, native-write-unit, slot, key, value)
+          save local-encoded, encode-local-unit-payload(process-remote-cache, value)
+          cache-unit-write(cache, native-write-unit, slot, key, local-encoded)
+          fork test, is-remote-cache-enabled(process-remote-cache)
+            hold
+              save active-version, unit-version-task()
+              fork test, is-unequal(active-version, '')
+                hold
+                  write-remote-unit-blocking
+                    process-remote-cache
+                    process-unit-cache-metrics
+                    active-version
+                    key
+                    value
         miss
           held-set-place(held, slot, files, key, value)
       back true

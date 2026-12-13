@@ -75,9 +75,13 @@ form query-frame
   mark shared
   link key, like text
   link dependencies, like list, like query-dependency
+  link seen-keys
+    like hash
+      like text
+      like boolean
 
-# Root Salsa query database holding global revision, inputs, derived memos,
-# active cycle guard stack, and declaration-level memo tables.
+# Base Salsa query database holding global revision, inputs, derived memos,
+# interned dependency keys, active cycle guard stack, and declaration tables.
 form query-database
   mark shared
   link revision, like number
@@ -98,6 +102,10 @@ form query-database
     like hash
       like text
       like boolean
+  link key-pool
+    like hash
+      like text
+      like text
   link file-declarations
     like hash
       like text
@@ -140,6 +148,7 @@ task make-query-database
       bind active-stack, make list
       bind active-keys, make hash
       bind verifying-keys, make hash
+      bind key-pool, make hash
       bind file-declarations, make hash
       bind decl-cst, make hash
       bind decl-signature, make hash
@@ -158,7 +167,24 @@ task advance-revision
   save database.revision, next
   back next
 
-# Record a dependency edge into the currently active query frame, if any.
+# Return the canonical interned string instance for `key` within `database` so
+# dependency edge lists share string storage across queries.
+task intern-query-key
+  take database, like query-database
+  take key, like text
+
+  like text
+
+  mark private
+
+  fork test, database.key-pool.has(key)
+    hold
+      back database.key-pool.get(key)
+  database.key-pool.set(key, key)
+  back key
+
+# Record a dependency edge into the currently active query frame, if any,
+# deduplicating in O(1) while preserving encounter order.
 task record-dependency
   take database, like query-database
   take key, like text
@@ -173,17 +199,41 @@ task record-dependency
       back
   save top-index, subtract(database.active-stack.length, 1)
   save frame, get(database.active-stack, top-index)
-
-  walk frame.dependencies
-    take existing
-    fork test, is-equal(existing.key, key)
-      hold
-        back
+  save interned, intern-query-key(database, key)
+  fork test, frame.seen-keys.has(interned)
+    hold
+      back
+  frame.seen-keys.set(interned, true)
   save edge
     make query-dependency
-      bind key, key
+      bind key, interned
       bind changed-at, changed-at
   push(frame.dependencies, edge)
+
+# Check whether two dependency edge lists carry identical `(key, changed-at)`
+# sequences so unchanged edge lists can be reused verbatim on commit.
+task same-dependencies
+  take left, like list, like query-dependency
+  take right, like list, like query-dependency
+
+  like boolean
+
+  mark private
+
+  fork test, is-unequal(left.length, right.length)
+    hold
+      back false
+  save index, 0
+  walk left
+    take left-edge
+    save right-edge, get(right, index)
+    fork test
+      or is-unequal(left-edge.key, right-edge.key)
+        is-unequal(left-edge.changed-at, right-edge.changed-at)
+      hold
+        back false
+    save index, add(index, 1)
+  back true
 
 # Look up an entry across inputs, general query entries, and declaration tables.
 task query-entry-of
@@ -279,7 +329,7 @@ task ensure-current
           save run-registered, registered.run
           back run-registered()
       save outcome
-        query-memo-core
+        query-memo-base
           database
           target-table
           registered.table-kind
@@ -405,6 +455,7 @@ task set-query-input
       bind cycle-detected, false
 
 # Read a base input and record the dependency in any enclosing query frame.
+# Missing inputs record a fail-closed dependency so later insertion invalidates.
 task read-query-input
   take database, like query-database
   take key, like text
@@ -413,6 +464,7 @@ task read-query-input
 
   fork test, not(database.inputs.has(key))
     hold
+      record-missing-dependency(database, key)
       back make none
   save entry, database.inputs.get(key)
   save entry.verified-at, database.revision
@@ -432,19 +484,21 @@ task read-derived-query
 
   sift query-entry-of(database, key)
     case none
+      record-missing-dependency(database, key)
       back make none
     case some
       link upstream
       fork test, not(ensure-current(database, upstream))
         hold
+          record-missing-dependency(database, key)
           back make none
       record-dependency(database, key, upstream.changed-at)
       back make some, upstream
 
-# Core Red-Green Salsa memoization over an explicit entry table with recursive
+# Base Red-Green Salsa memoization over an explicit entry table with recursive
 # dependency verification, automatic backdating, cycle guard, and exception-safe
 # active-stack cleanup.
-task query-memo-core
+task query-memo-base
   take database, like query-database
   take table
     like hash
@@ -540,8 +594,9 @@ task query-memo-core
   # cleanup on exception so `active-stack` and `active-keys` never leak.
   save frame
     make query-frame
-      bind key, key
+      bind key, intern-query-key(database, key)
       bind dependencies, make list
+      bind seen-keys, make hash
   push(database.active-stack, frame)
   database.active-keys.set(key, true)
   save fresh-value, void
@@ -568,11 +623,15 @@ task query-memo-core
       fork test, record-in-caller
         hold
           save prior.evaluator, make some, registered
+      save committed-dependencies, frame.dependencies
+      fork test, same-dependencies(prior.dependencies, frame.dependencies)
+        hold
+          save committed-dependencies, prior.dependencies
       fork test, is-equal(prior.value-hash, fresh-hash)
         hold
           save prior.verified-at, database.revision
           save prior.value, fresh-value
-          save prior.dependencies, frame.dependencies
+          save prior.dependencies, committed-dependencies
           save prior.recomputed-count, add(prior.recomputed-count, 1)
           save prior.backdated-count, add(prior.backdated-count, 1)
           save database.total-backdates, add(database.total-backdates, 1)
@@ -592,7 +651,7 @@ task query-memo-core
       save prior.changed-at, database.revision
       save prior.value-hash, fresh-hash
       save prior.value, fresh-value
-      save prior.dependencies, frame.dependencies
+      save prior.dependencies, committed-dependencies
       save prior.recomputed-count, add(prior.recomputed-count, 1)
       fork test, record-in-caller
         hold
@@ -658,7 +717,7 @@ task query-memo-in
   mark private
   mark roam
 
-  back query-memo-core(database, table, table-kind, key, compute, hash-of, true)
+  back query-memo-base(database, table, table-kind, key, compute, hash-of, true)
 
 # Execute or reuse a general derived query with Red-Green backdating and cycle guard.
 task query-memo
