@@ -45,8 +45,9 @@ load @term/base/text/unicode
 form lex-state
   link block-comment, like number
   link in-backtick, like boolean
-  link in-triple, like boolean
+  link triple-hashes, like number
   link raw-hashes, like number
+  link in-directive-continuation, like boolean
 
 form bracket-span
   link open, like number
@@ -70,8 +71,9 @@ task fresh-lex-state
     make lex-state
       bind block-comment, 0
       bind in-backtick, false
-      bind in-triple, false
+      bind triple-hashes, -1
       bind raw-hashes, -1
+      bind in-directive-continuation, false
 
 task is-plain-state
   take st, like lex-state
@@ -81,8 +83,11 @@ task is-plain-state
   mark private
 
   back
-    and and(is-equal(st.block-comment, 0), not(st.in-backtick))
-      and(not(st.in-triple), is-below(st.raw-hashes, 0))
+    and
+      and(is-equal(st.block-comment, 0), not(st.in-backtick))
+      and
+        and(is-below(st.triple-hashes, 0), is-below(st.raw-hashes, 0))
+        not(st.in-directive-continuation)
 
 # ---- ASCII character predicates ----
 task is-ident-start
@@ -190,14 +195,14 @@ task rust-raw-hashes-at
   fork test, is-unequal(get(runes, at), 114)
     hold
       back -1
-  # Must not be part of an identifier (except `br"..."` / `br#"..."#`)
+  # Must not be part of an identifier (except `br"..."` / `br#"..."#` / `cr#"..."#`)
   fork test, is-above(at, 0)
     hold
       save prev, get(runes, subtract(at, 1))
       fork test, is-ident-code(prev)
         hold
-          save is-byte-prefix, is-equal(prev, 98)
-          fork test, not(is-byte-prefix)
+          save is-prefixed-raw, or(is-equal(prev, 98), is-equal(prev, 99))
+          fork test, not(is-prefixed-raw)
             hold
               back -1
           fork test
@@ -216,6 +221,120 @@ task rust-raw-hashes-at
     hold
       back hashes
   back -1
+
+# Returns count of leading `#` (>= 1) for a Swift extended triple-quoted string
+# (`#"""..."""#`, `##"""..."""##`) at `at`, or -1 if `at` does not open one.
+task swift-triple-hashes-at
+  take runes, like list, like number
+  take at, like number
+
+  like number
+
+  mark private
+
+  save size, runes.length
+
+  fork test, is-unequal(get(runes, at), 35)
+    hold
+      back -1
+  fork test, and(is-above(at, 0), is-equal(get(runes, subtract(at, 1)), 35))
+    hold
+      back -1
+  save index, at
+  save hashes, 0
+
+  walk test
+    hook test, and(is-below(index, size), is-equal(get(runes, index), 35))
+    hook hold
+      save hashes, add(hashes, 1)
+      save index, add(index, 1)
+  fork test
+    and
+      is-below(add(index, 2), size)
+      and
+        is-equal(get(runes, index), 34)
+        and(is-equal(get(runes, add(index, 1)), 34), is-equal(get(runes, add(index, 2)), 34))
+    hold
+      back hashes
+  back -1
+
+# Returns count of leading `#` (>= 1) for a Swift extended raw string (`#"..."#`,
+# `##"..."##`) at `at` (excluding `#"""`), or -1 if `at` does not open one.
+task swift-raw-hashes-at
+  take runes, like list, like number
+  take at, like number
+
+  like number
+
+  mark private
+
+  save size, runes.length
+
+  fork test, is-unequal(get(runes, at), 35)
+    hold
+      back -1
+  fork test, and(is-above(at, 0), is-equal(get(runes, subtract(at, 1)), 35))
+    hold
+      back -1
+  save index, at
+  save hashes, 0
+
+  walk test
+    hook test, and(is-below(index, size), is-equal(get(runes, index), 35))
+    hook hold
+      save hashes, add(hashes, 1)
+      save index, add(index, 1)
+  fork test, and(is-below(index, size), is-equal(get(runes, index), 34))
+    hold
+      fork test
+        and
+          is-below(add(index, 2), size)
+          and(is-equal(get(runes, add(index, 1)), 34), is-equal(get(runes, add(index, 2)), 34))
+        hold
+          back -1
+      back hashes
+  back -1
+
+# Whether a non-JS line is a GLSL/C preprocessor directive (`#version`, `#define`,
+# `#if`, `#extension`, `#pragma`, etc.). Never matches Rust attributes (`#[`, `#!`)
+# or Swift extended strings (`#"`).
+task is-preprocessor-directive
+  take line, like text
+
+  like boolean
+
+  mark private
+
+  save trimmed, trim(line)
+
+  fork test, not(starts-with(trimmed, '#'))
+    hold
+      back false
+  save runes, to-runes(trimmed)
+
+  fork test, is-below(runes.length, 2)
+    hold
+      back false
+  save second, get(runes, 1)
+  save upper, and(is-minimum(second, 65), is-maximum(second, 90))
+  save lower, and(is-minimum(second, 97), is-maximum(second, 122))
+  back or(upper, lower)
+
+# Whether a line's non-whitespace content ends with a backslash continuation `\`.
+task ends-with-backslash
+  take line, like text
+
+  like boolean
+
+  mark private
+
+  save trimmed, trim-end(line)
+
+  fork test, is-equal(trimmed.length, 0)
+    hold
+      back false
+  save runes, to-runes(trimmed)
+  back is-equal(get(runes, subtract(runes.length, 1)), 92)
 
 # Returns index after closing `"###` on this line, or -1 if unclosed on this line.
 task find-rust-raw-end
@@ -358,16 +477,7 @@ task find-backtick-end
               fork test, is-equal(stack.length, 0)
                 hold
                   back add(i, 1)
-              save top, subtract(stack.length, 1)
-              save expr-depth, get(stack, top)
-              save trimmed, make list
-              save k, 0
-              walk test
-                hook test, is-below(k, top)
-                hook hold
-                  push(trimmed, get(stack, k))
-                  save k, add(k, 1)
-              save stack, trimmed
+              save expr-depth, stack.pop()
               save i, add(i, 1)
               turn next
           fork test
@@ -407,11 +517,12 @@ task find-backtick-end
       save i, add(i, 1)
   back -1
 
-# Find closing `"""` starting at `start`, returning index after `"""`, or -1 if
-# unclosed.
+# Find closing `"""` (or `"""###` when `hashes > 0`) starting at `start`, returning
+# index after the closing delimiter, or -1 if unclosed on this line.
 task find-triple-quote-end
   take runes, like list, like number
   take start, like number
+  take hashes, like number, fall 0
 
   like number
 
@@ -424,15 +535,40 @@ task find-triple-quote-end
     hook test, is-below(i, n)
     hook hold
       save ch, get(runes, i)
-      fork test, is-equal(ch, 92)
+      fork test, and(is-equal(hashes, 0), is-equal(ch, 92))
         hold
+          # Preserve Kotlin raw `"""path\"""` endings where `\` immediately precedes
+          # closing `"""`, while still skipping escaped quotes like Swift `\"\"\"`.
+          save followed-by-triple
+            and
+              is-below(add(i, 3), n)
+              and
+                is-equal(get(runes, add(i, 1)), 34)
+                and(is-equal(get(runes, add(i, 2)), 34), is-equal(get(runes, add(i, 3)), 34))
+          fork test, followed-by-triple
+            hold
+              save i, add(i, 1)
+              turn next
           save i, add(i, 2)
           turn next
       fork test
         and is-equal(ch, 34)
           and(is-below(add(i, 2), n), and(is-equal(get(runes, add(i, 1)), 34), is-equal(get(runes, add(i, 2)), 34)))
         hold
-          back add(i, 3)
+          save close-start, add(i, 3)
+          save matched, 0
+          walk test
+            hook test
+              and
+                is-below(matched, hashes)
+                and
+                  is-below(add(close-start, matched), n)
+                  is-equal(get(runes, add(close-start, matched)), 35)
+            hook hold
+              save matched, add(matched, 1)
+          fork test, is-equal(matched, hashes)
+            hold
+              back add(close-start, hashes)
       save i, add(i, 1)
   back -1
 
@@ -589,7 +725,7 @@ task skip-lexical-at
         and not(single-quotes-strings)
           and(is-below(add(at, 2), n), and(is-equal(get(runes, add(at, 1)), 34), is-equal(get(runes, add(at, 2)), 34)))
         hold
-          save t-end, find-triple-quote-end(runes, add(at, 3))
+          save t-end, find-triple-quote-end(runes, add(at, 3), 0)
           fork test, is-above(t-end, at)
             hold
               back t-end
@@ -614,7 +750,7 @@ task skip-lexical-at
         hold
           back b-end
       back n
-  # Rust raw string
+  # Rust raw string (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`)
   fork test, and(not(single-quotes-strings), is-equal(ch, 114))
     hold
       save hashes, rust-raw-hashes-at(runes, at)
@@ -624,6 +760,26 @@ task skip-lexical-at
           fork test, is-above(r-end, at)
             hold
               back r-end
+          back n
+  # Swift extended raw or triple-quoted string (`#"..."#`, `#"""..."""#`)
+  fork test, and(not(single-quotes-strings), is-equal(ch, 35))
+    hold
+      save triple-count, swift-triple-hashes-at(runes, at)
+      fork test, is-above(triple-count, 0)
+        hold
+          save t-end
+            find-triple-quote-end(runes, add(at, add(3, triple-count)), triple-count)
+          fork test, is-above(t-end, at)
+            hold
+              back t-end
+          back n
+      save raw-count, swift-raw-hashes-at(runes, at)
+      fork test, is-above(raw-count, 0)
+        hold
+          save s-end, find-rust-raw-end(runes, add(at, add(1, raw-count)), raw-count)
+          fork test, is-above(s-end, at)
+            hold
+              back s-end
           back n
   back at
 
@@ -637,12 +793,35 @@ task advance-lex-state
 
   mark private
 
-  save runes, to-runes(line)
-  save n, runes.length
   save block-depth, st.block-comment
   save in-backtick, st.in-backtick
-  save in-triple, st.in-triple
+  save triple-hashes, st.triple-hashes
   save raw-hashes, st.raw-hashes
+  save in-directive-continuation, st.in-directive-continuation
+
+  # GLSL/C preprocessor directive continuation (`#define ... \`)
+  fork test, not(single-quotes-strings)
+    hold
+      fork test, in-directive-continuation
+        hold
+          back
+            make lex-state
+              bind block-comment, block-depth
+              bind in-backtick, in-backtick
+              bind triple-hashes, triple-hashes
+              bind raw-hashes, raw-hashes
+              bind in-directive-continuation, ends-with-backslash(line)
+      fork test, and(is-plain-state(st), is-preprocessor-directive(line))
+        hold
+          back
+            make lex-state
+              bind block-comment, 0
+              bind in-backtick, false
+              bind triple-hashes, -1
+              bind raw-hashes, -1
+              bind in-directive-continuation, ends-with-backslash(line)
+  save runes, to-runes(line)
+  save n, runes.length
   save i, 0
 
   walk test
@@ -676,14 +855,14 @@ task advance-lex-state
           save in-backtick, false
           save i, b-end
           turn next
-      fork test, in-triple
+      fork test, is-minimum(triple-hashes, 0)
         hold
-          save t-end, find-triple-quote-end(runes, i)
+          save t-end, find-triple-quote-end(runes, i, triple-hashes)
           fork test, is-below(t-end, 0)
             hold
               save i, n
               turn next
-          save in-triple, false
+          save triple-hashes, -1
           save i, t-end
           turn next
       fork test, is-minimum(raw-hashes, 0)
@@ -725,7 +904,7 @@ task advance-lex-state
             and not(single-quotes-strings)
               and(is-below(add(i, 2), n), and(is-equal(get(runes, add(i, 1)), 34), is-equal(get(runes, add(i, 2)), 34)))
             hold
-              save in-triple, true
+              save triple-hashes, 0
               save i, add(i, 3)
               turn next
           save i, skip-quoted-string(runes, i, 34)
@@ -756,13 +935,28 @@ task advance-lex-state
               save raw-hashes, hashes
               save i, add(i, add(2, hashes))
               turn next
+      fork test, and(not(single-quotes-strings), is-equal(ch, 35))
+        hold
+          save triple-count, swift-triple-hashes-at(runes, i)
+          fork test, is-above(triple-count, 0)
+            hold
+              save triple-hashes, triple-count
+              save i, add(i, add(3, triple-count))
+              turn next
+          save raw-count, swift-raw-hashes-at(runes, i)
+          fork test, is-above(raw-count, 0)
+            hold
+              save raw-hashes, raw-count
+              save i, add(i, add(1, raw-count))
+              turn next
       save i, add(i, 1)
   back
     make lex-state
       bind block-comment, block-depth
       bind in-backtick, in-backtick
-      bind in-triple, in-triple
+      bind triple-hashes, triple-hashes
       bind raw-hashes, raw-hashes
+      bind in-directive-continuation, false
 
 # ---- indentation & bracket scanning helpers ----
 task leading-spaces
@@ -1065,24 +1259,11 @@ task scan-bracket-spans
           fork test, top-is-pipe
             hold
               save top, subtract(open-pos.length, 1)
-              save o-pos, get(open-pos, top)
-              save cs, get(open-commas, top)
-              save trimmed-pos, make list
-              save trimmed-kind, make list
-              save trimmed-commas, make list
-              save k, 0
-              walk test
-                hook test, is-below(k, top)
-                hook hold
-                  push(trimmed-pos, get(open-pos, k))
-                  push(trimmed-kind, get(open-kind, k))
-                  push(trimmed-commas, get(open-commas, k))
-                  save k, add(k, 1)
-              save open-pos, trimmed-pos
-              save open-kind, trimmed-kind
-              save open-commas, trimmed-commas
+              save o-pos, open-pos.pop()
+              save popped-kind, open-kind.pop()
+              save cs, open-commas.pop()
               push out
-                make bracket-span, bind(open, o-pos), bind(close, i), bind(depth, top), bind(kind, 124), bind commas, cs
+                make bracket-span, bind(open, o-pos), bind(close, i), bind(depth, top), bind(kind, popped-kind), bind commas, cs
               save i, add(i, 1)
               turn next
           fork test, is-rust-closure-pipe-open(content, runes, i, single-quotes-strings)
@@ -1115,24 +1296,11 @@ task scan-bracket-spans
               save top, subtract(open-pos.length, 1)
               fork test, is-equal(get(open-kind, top), 60)
                 hold
-                  save o-pos, get(open-pos, top)
-                  save cs, get(open-commas, top)
-                  save trimmed-pos, make list
-                  save trimmed-kind, make list
-                  save trimmed-commas, make list
-                  save k, 0
-                  walk test
-                    hook test, is-below(k, top)
-                    hook hold
-                      push(trimmed-pos, get(open-pos, k))
-                      push(trimmed-kind, get(open-kind, k))
-                      push(trimmed-commas, get(open-commas, k))
-                      save k, add(k, 1)
-                  save open-pos, trimmed-pos
-                  save open-kind, trimmed-kind
-                  save open-commas, trimmed-commas
+                  save o-pos, open-pos.pop()
+                  save popped-kind, open-kind.pop()
+                  save cs, open-commas.pop()
                   push out
-                    make bracket-span, bind(open, o-pos), bind(close, i), bind(depth, top), bind(kind, 60), bind commas, cs
+                    make bracket-span, bind(open, o-pos), bind(close, i), bind(depth, top), bind(kind, popped-kind), bind commas, cs
           save i, add(i, 1)
           turn next
       fork test, is-close-bracket(ch)
@@ -1143,24 +1311,11 @@ task scan-bracket-spans
               save kind, get(open-kind, top)
               fork test, is-equal(matching-close-code(kind), ch)
                 hold
-                  save o-pos, get(open-pos, top)
-                  save cs, get(open-commas, top)
-                  save trimmed-pos, make list
-                  save trimmed-kind, make list
-                  save trimmed-commas, make list
-                  save k, 0
-                  walk test
-                    hook test, is-below(k, top)
-                    hook hold
-                      push(trimmed-pos, get(open-pos, k))
-                      push(trimmed-kind, get(open-kind, k))
-                      push(trimmed-commas, get(open-commas, k))
-                      save k, add(k, 1)
-                  save open-pos, trimmed-pos
-                  save open-kind, trimmed-kind
-                  save open-commas, trimmed-commas
+                  save o-pos, open-pos.pop()
+                  save popped-kind, open-kind.pop()
+                  save cs, open-commas.pop()
                   push out
-                    make bracket-span, bind(open, o-pos), bind(close, i), bind(depth, top), bind(kind, kind), bind commas, cs
+                    make bracket-span, bind(open, o-pos), bind(close, i), bind(depth, top), bind(kind, popped-kind), bind commas, cs
           save i, add(i, 1)
           turn next
       save i, add(i, 1)
@@ -1239,6 +1394,97 @@ task can-trailing-comma
       back is-unequal(word, 'case')
   back false
 
+# Whether a trimmed comma field holds no executable tokens (empty or only block
+# comments `/* ... */`). Such a field before a comma is a JavaScript array hole or
+# skipped destructuring slot and must never be dropped when wrapping.
+task is-empty-comma-field
+  take segment, like text
+  take single-quotes-strings, like boolean
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(segment.length, 0)
+    hold
+      back true
+  save runes, to-runes(segment)
+  save size, runes.length
+  save index, 0
+
+  walk test
+    hook test, is-below(index, size)
+    hook hold
+      save code, get(runes, index)
+      fork test, is-space-code(code)
+        hold
+          save index, add(index, 1)
+          turn next
+      fork test
+        and
+          is-equal(code, 47)
+          and(is-below(add(index, 1), size), is-equal(get(runes, add(index, 1)), 42))
+        hold
+          save depth, 1
+          save index, add(index, 2)
+          walk test
+            hook test, and(is-below(index, size), is-above(depth, 0))
+            hook hold
+              fork test
+                and
+                  not(single-quotes-strings)
+                  and
+                    is-equal(get(runes, index), 47)
+                    and(is-below(add(index, 1), size), is-equal(get(runes, add(index, 1)), 42))
+                hold
+                  save depth, add(depth, 1)
+                  save index, add(index, 2)
+                  turn next
+              fork test
+                and
+                  is-equal(get(runes, index), 42)
+                  and(is-below(add(index, 1), size), is-equal(get(runes, add(index, 1)), 47))
+                hold
+                  save depth, subtract(depth, 1)
+                  save index, add(index, 2)
+                  turn next
+              save index, add(index, 1)
+          fork test, is-above(depth, 0)
+            hold
+              back false
+          turn next
+      back false
+  back true
+
+# Whether a bracket span contains any empty or comment-only pre-comma field
+# (`[a, , c]`, `[, b, c]`, `[a, /* hole */, c]`, `[a, b,,]`) or a comment-only
+# trailing field (`[a, b, /* note */]`) that would change array length if wrapped.
+task span-has-empty-comma-field
+  take content, like text
+  take span, like bracket-span
+  take single-quotes-strings, like boolean
+
+  like boolean
+
+  mark private
+
+  save previous, add(span.open, 1)
+
+  walk span.commas
+    take comma-position
+    save raw, trim(substring(content, previous, comma-position))
+    fork test, is-empty-comma-field(raw, single-quotes-strings)
+      hold
+        back true
+    save previous, add(comma-position, 1)
+  save last-raw, trim(substring(content, previous, span.close))
+
+  fork test
+    and(is-above(last-raw.length, 0), is-empty-comma-field(last-raw, single-quotes-strings))
+    hold
+      back true
+  back false
+
 task split-comma-group
   take indent, like text
   take indent-step, like text
@@ -1278,6 +1524,10 @@ task split-comma-group
                 or(is-block-head-before(content, runes, sp.open), is-minimum(index-of(substring(content, sp.open, sp.close), ';'), 0))
               hold
                 turn next
+            # Never drop JS array holes or skipped destructuring positions
+            fork test, span-has-empty-comma-field(content, sp, single-quotes-strings)
+              hold
+                turn next
             save group-len, add(subtract(sp.close, sp.open), 1)
             save other-len, subtract(line-len, group-len)
             fork test
@@ -1303,13 +1553,19 @@ task split-comma-group
       walk sp.commas
         take c-pos
         save raw, trim(substring(content, prev, c-pos))
-        fork test, is-above(raw.length, 0)
+        # An empty or comment-only field before a comma can be a JavaScript array
+        # hole or a skipped destructuring binding. Keep this group intact.
+        fork test, is-empty-comma-field(raw, single-quotes-strings)
           hold
-            push(items, raw)
+            back make none
+        push(items, raw)
         save prev, add(c-pos, 1)
       save last-raw, trim(substring(content, prev, sp.close))
       fork test, is-above(last-raw.length, 0)
         hold
+          fork test, is-empty-comma-field(last-raw, single-quotes-strings)
+            hold
+              back make none
           push(items, last-raw)
       # Require at least 2 items so single-element Rust tuples `(x,)` are never
       # split
@@ -2449,7 +2705,8 @@ task detect-indent-step
   back '  '
 
 # O(1) guard: whether a plain short line might open a multi-line comment, template,
-# or raw string.
+# raw string, Swift extended string, or GLSL/C preprocessor directive continuation.
+# Kept strictly synchronized with every opener branch in `advance-lex-state`.
 task line-may-open-multiline
   take line, like text
   take single-quotes-strings, like boolean
@@ -2470,7 +2727,13 @@ task line-may-open-multiline
   fork test, is-minimum(index-of(line, 'r"'), 0)
     hold
       back true
-  back is-minimum(index-of(line, 'r#'), 0)
+  fork test, is-minimum(index-of(line, 'r#'), 0)
+    hold
+      back true
+  fork test, is-minimum(index-of(line, '#"'), 0)
+    hold
+      back true
+  back is-preprocessor-directive(line)
 
 task format-one-line
   take line, like text
@@ -2597,6 +2860,10 @@ task format-emitted-code
             push(out, '')
         turn next
     save blank-run, 0
+    fork test, and(not(single-quotes-strings), is-preprocessor-directive(clean))
+      hold
+        push(out, clean)
+        turn next
     fork test, is-maximum(clean.length, max-width)
       hold
         push(out, clean)
@@ -2608,10 +2875,30 @@ task format-emitted-code
     format-one-line(clean, max-width, single-quotes-strings, indent-step, out)
   back join(out, '\n')
 
+# Whether a candidate file path between U+E000 and U+E001 is a real unit header
+# rather than literal user string content.
+task is-valid-unit-file
+  take file, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(file.length, 0)
+    hold
+      back false
+  fork test
+    or
+      or(is-minimum(index-of(file, '\n'), 0), is-minimum(index-of(file, '\r'), 0))
+      or(is-minimum(index-of(file, '"'), 0), is-minimum(index-of(file, '\''), 0))
+    hold
+      back false
+  back true
+
 # Format code that may contain private-use unit-split markers (U+E000 <file> U+E001
-# <body> U+E002),
-# preserving every marker verbatim while formatting both unmarked segments and each
-# marked unit body.
+# <body> U+E002), preserving every marker verbatim while formatting both unmarked
+# segments and each marked unit body. Stray U+E000..U+E002 inside user string
+# literals without a complete valid unit header stay untouched inside their segment.
 task format-unit-marked-code
   take code, like text
   take max-width, like number
@@ -2621,51 +2908,68 @@ task format-unit-marked-code
   like text
 
   save open-m, rune-to-text(57344)
-  save chunks, split(code, open-m)
+  save first-open, index-of(code, open-m)
 
-  fork test, is-maximum(chunks.length, 1)
+  fork test, is-below(first-open, 0)
     hold
       back format-emitted-code(code, max-width, single-quotes-strings, indent-width)
   save close-m, rune-to-text(57345)
   save end-m, rune-to-text(57346)
   save parts, like list, like text
     make list
-  save head, get(chunks, 0)
-
-  fork test, is-above(head.length, 0)
-    hold
-      push parts
-        format-emitted-code(head, max-width, single-quotes-strings, indent-width)
-  save chunk-index, 1
+  save plain-start, 0
+  save cursor, first-open
+  save found-unit, false
+  save size, code.length
 
   walk test
-    hook test, is-below(chunk-index, chunks.length)
+    hook test, is-below(cursor, size)
     hook hold
-      save chunk, get(chunks, chunk-index)
-      save closed, index-of(chunk, close-m)
-      fork test, is-below(closed, 0)
+      save open-at, index-of(code, open-m, cursor)
+      fork test, is-below(open-at, 0)
         hold
-          push(parts, '{open-m}{chunk}')
-          save chunk-index, add(chunk-index, 1)
-          turn next
-      save ended, index-of(chunk, end-m, add(closed, 1))
-      fork test, is-below(ended, add(closed, 1))
+          halt
+      save after-open, add(open-at, 1)
+      save close-at, index-of(code, close-m, after-open)
+      fork test, is-below(close-at, after-open)
         hold
-          push(parts, '{open-m}{chunk}')
-          save chunk-index, add(chunk-index, 1)
+          save cursor, after-open
           turn next
-      save header, '{open-m}{substring(chunk, 0, add(closed, 1))}'
-      save body, substring(chunk, add(closed, 1), ended)
+      save next-open, index-of(code, open-m, after-open)
+      fork test, and(is-minimum(next-open, after-open), is-below(next-open, close-at))
+        hold
+          save cursor, next-open
+          turn next
+      save file, substring(code, after-open, close-at)
+      fork test, not(is-valid-unit-file(file))
+        hold
+          save cursor, after-open
+          turn next
+      save body-start, add(close-at, 1)
+      save end-at, index-of(code, end-m, body-start)
+      fork test, is-below(end-at, body-start)
+        hold
+          save cursor, after-open
+          turn next
+      save found-unit, true
+      fork test, is-above(open-at, plain-start)
+        hold
+          save plain, substring(code, plain-start, open-at)
+          push parts
+            format-emitted-code(plain, max-width, single-quotes-strings, indent-width)
+      save header, substring(code, open-at, body-start)
+      save body, substring(code, body-start, end-at)
       save formatted-body
         format-emitted-code(body, max-width, single-quotes-strings, indent-width)
       push(parts, '{header}{formatted-body}{end-m}')
-      save tail-start, add(ended, 1)
-      fork test, is-below(tail-start, chunk.length)
-        hold
-          save tail, substring(chunk, tail-start, chunk.length)
-          fork test, is-above(tail.length, 0)
-            hold
-              push parts
-                format-emitted-code(tail, max-width, single-quotes-strings, indent-width)
-      save chunk-index, add(chunk-index, 1)
+      save plain-start, add(end-at, 1)
+      save cursor, plain-start
+  fork test, not(found-unit)
+    hold
+      back format-emitted-code(code, max-width, single-quotes-strings, indent-width)
+  fork test, is-below(plain-start, size)
+    hold
+      save tail, substring(code, plain-start, size)
+      push parts
+        format-emitted-code(tail, max-width, single-quotes-strings, indent-width)
   back join(parts, '')
