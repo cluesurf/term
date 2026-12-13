@@ -566,14 +566,21 @@ form swift-state
   # (`.none`), its type read off that place
   # (term-self-host-001-1871)
   link contextual, like boolean
-  # `subject/field` keys of the fields the match arm being written writes on the
-  # subject it narrowed: such a field is
-  # read off the subject, never off the arm's bound local, which the write leaves
-  # behind (term-self-host-001-1981)
+  # `subject/field` keys of the fields written so far along the current path in
+  # active match arms, plus the conservative union for closures and the bound local
+  # name per dominating unchanged `subject/field`
   link arm-field-writes
     like hash
       like text
       like boolean
+  link arm-all-writes
+    like hash
+      like text
+      like boolean
+  link arm-field-locals
+    like hash
+      like text
+      like text
   # set while writing an assignment target (lvalue), so a list subscript is never
   # wrapped in a throwing read IIFE
   link writing-target, like boolean
@@ -654,6 +661,8 @@ task new-swift-state
       bind arm-cases, make hash
       bind contextual, false
       bind arm-field-writes, make hash
+      bind arm-all-writes, make hash
+      bind arm-field-locals, make hash
       bind writing-target, false
       bind erased-vars, make hash
       bind erased-masks, make hash
@@ -4861,11 +4870,12 @@ task emit-member
         hold
           fork test, has-text(field-scope.get(target-name), member-name)
             hold
-              # a field the arm writes is read off the subject, so a read after the
-              # write sees it: the bound local is
-              # the value before the write (term-self-host-001-1981)
+              # reuse the dominating `case let` binding directly while the subject
+              # and field remain unchanged and unshadowed; fall back to `arm-read`
+              # only after a write, reassignment, loop/closure mutation, or shadow
+              save arm-field-key, '{target-name}/{member-name}'
               fork test
-                and st.arm-field-writes.has('{target-name}/{member-name}')
+                and st.arm-field-writes.has(arm-field-key)
                   st.arm-cases.has(target-name)
                 hold
                   back
@@ -4877,6 +4887,9 @@ task emit-member
                       field-scope
                       st
                       facts
+              fork test, st.arm-field-locals.has(arm-field-key)
+                hold
+                  back st.arm-field-locals.get(arm-field-key)
               back camel(member-name)
       # a dock module's member with no `-` is the host's spelling (backend-names
       # `host-spelled`)
@@ -4954,6 +4967,10 @@ task emit-closure
         take param
         add-text(inner-bound, param.name)
       save st.bound-names, inner-bound
+      save outer-closure-writes, st.arm-field-writes
+      save closure-writes, copy-bool-hash(outer-closure-writes)
+      merge-bool-hash(closure-writes, st.arm-all-writes)
+      save st.arm-field-writes, closure-writes
       save count, closure-body.length
       save lead, make list
       save at, 0
@@ -4995,6 +5012,7 @@ task emit-closure
       save st.current-async, outer-async
       save st.guard-depth, outer-guard
       save st.bound-names, outer-bound
+      save st.arm-field-writes, outer-closure-writes
       save names, make list
       save typed, make list
       save all-typed, true
@@ -6095,6 +6113,7 @@ task emit-let
       save init-text, emit-expr(let-init, field-scope, st, facts)
       save st.slot-throws, false
       save st.contextual, false
+      mark-shadowed-arm-local(let-name, st)
       back '{word} {vname(let-name)}{annotation} = {init-text}'
     miss back ''
 
@@ -6330,7 +6349,7 @@ task emit-assign
                       save arm-fields, field-scope.get(arm-root)
                       fork test, has-text(arm-fields, arm-field)
                         hold
-                          back
+                          save written-arm
                             arm-write arm-target
                               st.arm-cases.get(arm-root)
                               arm-fields
@@ -6339,8 +6358,18 @@ task emit-assign
                               field-scope
                               st
                               facts
+                          st.arm-field-writes.set('{arm-root}/{arm-field}', true)
+                          back written-arm
                 case some
                   save nothing, 0
+            case variable
+              link name, name reassigned-subject
+              fork test
+                and(st.arm-cases.has(reassigned-subject), field-scope.has(reassigned-subject))
+                hold
+                  walk field-scope.get(reassigned-subject)
+                    take subject-field
+                    st.arm-field-writes.set('{reassigned-subject}/{subject-field}', true)
             miss save nothing, 0
       # a record written back to the slot it was read from: only its changed fields
       sift facts.place-of(node)
@@ -6518,10 +6547,35 @@ task emit-expression-statement
                       back '{list-text}.append({emit-expr(get(call-args, 0), field-scope, st, facts)})'
                   fork test
                     and and(is-equal(op.kind, 'array'), is-equal(op.op, 'set'))
-                      and(and(is-unequal(target-name, ''), st.contiguous-names.has(target-name)), and(is-above(call-args.length, 1), or(not(or(st.current-throws, is-above(st.guard-depth, 0))), is-above(st.fast-loops.length, 0))))
+                      is-above(call-args.length, 1)
                     hold
+                      save set-can-throw, or(st.current-throws, is-above(st.guard-depth, 0))
+                      save set-elided, is-index-elided(st.elision, expression-span(expr))
+                      save set-contiguous
+                        and(is-unequal(target-name, ''), st.contiguous-names.has(target-name))
+                      save set-elem-type
+                        swift-type(element-of(expression-type(op.target)), st, facts)
+                      save set-has-elem
+                        and(is-unequal(set-elem-type, ''), is-unequal(set-elem-type, 'Void'))
+                      save set-needs-check
+                        and
+                          and(set-can-throw, set-has-elem)
+                          and(is-equal(st.fast-loops.length, 0), not(set-elided))
                       save list-text, emit-expr(op.target, field-scope, st, facts)
-                      back '{list-text}[{emit-expr(get(call-args, 0), field-scope, st, facts)}] = {emit-expr(get(call-args, 1), field-scope, st, facts)}'
+                      save index-text, emit-expr(get(call-args, 0), field-scope, st, facts)
+                      save value-text, emit-expr(get(call-args, 1), field-scope, st, facts)
+                      fork test, set-contiguous
+                        hold
+                          fork test, not(set-needs-check)
+                            hold
+                              back '{list-text}[{index-text}] = {value-text}'
+                          mark-need(st, 'exception')
+                          back 'do \{ let __i = {index-text}; let __v = {value-text}; if __i < 0 || __i >= {list-text}.count \{ throw TermException(host: "@term/base", form: "defect", note: "Invalid", code: "", time: 0, link: ["thing": "a list write at \\(__i) of \\({list-text}.count)"], base: nil) \}; {list-text}[__i] = __v \}'
+                      fork test, not(set-needs-check)
+                        hold
+                          back '{list-text}.storing({index-text}, {value-text})'
+                      mark-need(st, 'exception')
+                      back 'do \{ let __l = {list-text}; let __i = {index-text}; let __v = {value-text}; if __i < 0 || __i >= __l.data.count \{ throw TermException(host: "@term/base", form: "defect", note: "Invalid", code: "", time: 0, link: ["thing": "a list write at \\(__i) of \\(__l.data.count)"], base: nil) \}; __l.storing(__i, __v) \}'
                 case none
                   save nothing, 0
             miss save nothing, 0
@@ -6698,6 +6752,7 @@ task emit-loop
       link down, name loop-down
       link label, name loop-label
       save label-prefix, open-loop(loop-label, loop-body, st)
+      mark-active-arm-writes(loop-body, field-scope, st)
       save body-text, emit-block(loop-body, add(depth, 1), field-scope, st, facts)
       pop(st.loop-labels)
       back '{label-prefix}while {emit-expr(loop-cond, field-scope, st, facts)} \{\n{body-text}\n{pad(depth)}\}'
@@ -6760,9 +6815,11 @@ task emit-guard
     case guard
       link body, name guarded
       link catch, name caught
+      save before-guard-writes, copy-bool-hash(st.arm-field-writes)
       save st.guard-depth, add(st.guard-depth, 1)
       save body-text, emit-block(guarded, add(depth, 1), field-scope, st, facts)
       save st.guard-depth, subtract(st.guard-depth, 1)
+      save after-guard-writes, copy-bool-hash(st.arm-field-writes)
       save handler, 'catch \{\}'
       sift caught
         case some
@@ -6776,6 +6833,7 @@ task emit-guard
           save catch-bound, copy-texts(outer-bound)
           add-text(catch-bound, clause.name)
           save st.bound-names, catch-bound
+          save st.arm-field-writes, copy-bool-hash(after-guard-writes)
           save binding, ''
           fork test, has-text(names-in(block-handles(clause.body)), clause.name)
             hold
@@ -6783,9 +6841,12 @@ task emit-guard
                 '{pad(add(depth, 1))}let {camel(clause.name)} = termException(error)\n'
           save handler
             'catch \{\n{binding}{emit-block(clause.body, add(depth, 1), field-scope, st, facts)}\n{pad(depth)}\}'
+          merge-bool-hash(after-guard-writes, st.arm-field-writes)
           save st.bound-names, outer-bound
         case none
           save nothing, 0
+      merge-bool-hash(after-guard-writes, before-guard-writes)
+      save st.arm-field-writes, after-guard-writes
       back 'do \{\n{body-text}\n{pad(depth)}\} {handler}'
     miss back ''
 
@@ -7005,6 +7066,7 @@ task emit-for-each
           save loop-plain.{walk-item}, 'read'
 
       save st.plain-names, loop-plain
+      mark-active-arm-writes(walk-body, field-scope, st)
       # a list is a SeedList: walk its backing `.data` (or the plain array). The
       # type is read through an await, so a
       # walk straight over an awaited task's list walks the awaited list's `.data`
@@ -7638,13 +7700,17 @@ task emit-match
       save consumes
         and and(is-unequal(subject-form, ''), has-text(st.spares, subject-form))
           consumed
+      save before-match-writes, copy-bool-hash(st.arm-field-writes)
+      save after-match-writes, copy-bool-hash(before-match-writes)
       save arms, make list
       walk match-cases
         take arm
+        save st.arm-field-writes, copy-bool-hash(before-match-writes)
         fork test, booleans
           hold
             push arms
               '{pad(inner)}case {arm.label}:\n{arm-block(arm.body, arm-depth, field-scope, st, facts)}'
+            merge-bool-hash(after-match-writes, st.arm-field-writes)
           miss
             # the subject narrowed to this case, which a field write in the arm
             # rebuilds (decision 115 section 3)
@@ -7659,6 +7725,7 @@ task emit-match
                 save st.arm-cases.{subject-name}, arm.label
             push arms
               emit-case-arm(arm, match-subject, subject, subject-name, subject-form, consumed, depth, field-scope, st, facts)
+            merge-bool-hash(after-match-writes, st.arm-field-writes)
             fork test, is-unequal(subject-name, '')
               hold
                 fork test, had-case
@@ -7669,12 +7736,15 @@ task emit-match
       sift match-otherwise
         case some
           link other
+          save st.arm-field-writes, copy-bool-hash(before-match-writes)
           push arms
             '{pad(inner)}default:\n{arm-block(other, arm-depth, field-scope, st, facts)}'
+          merge-bool-hash(after-match-writes, st.arm-field-writes)
         case none
           fork test, and(booleans, is-below(match-cases.length, 2))
             hold
               push(arms, '{pad(inner)}default:\n{pad(arm-depth)}break')
+      save st.arm-field-writes, after-match-writes
       save consume-word, ''
       fork test, consumes
         hold
@@ -7818,9 +7888,19 @@ task emit-case-arm
       save st.plain-names, unplain
       save st.owned-names, unowned
   save outer-field-writes, st.arm-field-writes
+  save outer-all-writes, st.arm-all-writes
+  save outer-field-locals, st.arm-field-locals
 
-  save st.arm-field-writes
-    arm-field-writes-of(arm.body, subject-name, outer-field-writes)
+  save st.arm-field-writes, copy-bool-hash(outer-field-writes)
+  save st.arm-all-writes
+    arm-field-writes-of(arm.body, subject-name, outer-all-writes)
+  save arm-locals-map, copy-text-hash(outer-field-locals)
+  fork test, is-unequal(subject-name, '')
+    hold
+      walk reads
+        take field
+        arm-locals-map.set('{subject-name}/{field}', camel(local-of(locals, field)))
+  save st.arm-field-locals, arm-locals-map
   # a case held by node class binds its node and reads the fields the arm reads off
   # it
   fork test, facts.node-cases.has(label)
@@ -7832,10 +7912,14 @@ task emit-case-arm
         hold
           save keep, and(has-text(st.spares, held.form), consumed)
           save body-text, arm-block(arm.body, arm-depth, branch-scope, st, facts)
+          save propagated-writes, copy-bool-hash(outer-field-writes)
+          merge-outer-arm-writes(propagated-writes, st.arm-field-writes, subject-name)
           save st.plain-names, outer-plain
           save st.owned-names, outer-owned
           save st.bound-names, outer-bound
-          save st.arm-field-writes, outer-field-writes
+          save st.arm-field-writes, propagated-writes
+          save st.arm-all-writes, outer-all-writes
+          save st.arm-field-locals, outer-field-locals
           fork test, and(not(keep), is-equal(reads.length, 0))
             hold
               back '{pad(inner)}case .{camel(label)}:\n{body-text}'
@@ -7888,11 +7972,151 @@ task emit-case-arm
         save widened.{one}, 'read'
       save st.plain-names, widened
   save arm-text, arm-block(arm.body, arm-depth, branch-scope, st, facts)
+  save propagated-writes, copy-bool-hash(outer-field-writes)
+  merge-outer-arm-writes(propagated-writes, st.arm-field-writes, subject-name)
   save st.plain-names, outer-plain
   save st.owned-names, outer-owned
   save st.bound-names, outer-bound
-  save st.arm-field-writes, outer-field-writes
+  save st.arm-field-writes, propagated-writes
+  save st.arm-all-writes, outer-all-writes
+  save st.arm-field-locals, outer-field-locals
   back '{pad(inner)}{pattern}\n{arm-text}'
+
+task merge-outer-arm-writes
+  take target
+    like hash
+      like text
+      like boolean
+  take source
+    like hash
+      like text
+      like boolean
+  take inner-subject, like text
+
+  like void
+
+  mark private
+
+  save inner-prefix, '{inner-subject}/'
+  walk source.keys()
+    take key
+    fork test, or(is-equal(inner-subject, ''), not(starts-with(key, inner-prefix)))
+      hold
+        target.set(key, source.get(key))
+
+task copy-bool-hash
+  take given
+    like hash
+      like text
+      like boolean
+
+  like hash
+    like text
+    like boolean
+
+  mark private
+
+  save out, make hash
+  walk given.keys()
+    take key
+    out.set(key, given.get(key))
+  back out
+
+task merge-bool-hash
+  take target
+    like hash
+      like text
+      like boolean
+  take source
+    like hash
+      like text
+      like boolean
+
+  like void
+
+  mark private
+
+  walk source.keys()
+    take key
+    target.set(key, source.get(key))
+
+task copy-text-hash
+  take given
+    like hash
+      like text
+      like text
+
+  like hash
+    like text
+    like text
+
+  mark private
+
+  save out, make hash
+  walk given.keys()
+    take key
+    out.set(key, given.get(key))
+  back out
+
+task mark-shadowed-arm-local
+  take declared-name, like text
+  take st, like swift-state
+
+  like void
+
+  mark private
+
+  save swift-name, camel(declared-name)
+  walk st.arm-field-locals.keys()
+    take field-key
+    fork test, is-equal(st.arm-field-locals.get(field-key), swift-name)
+      hold
+        st.arm-field-writes.set(field-key, true)
+
+task mark-active-arm-writes
+  take body, like list, like statement
+  take field-scope
+    like hash
+      like text
+      like list, like text
+  take st, like swift-state
+
+  like void
+
+  mark private
+
+  save active-subjects, st.arm-cases.keys()
+  fork test, is-equal(active-subjects.length, 0)
+    hold
+      back
+  walk reach-statements(body, type-and-span()).statements
+    take one
+    sift one
+      case assign
+        link target, name assign-target
+        sift assign-target
+          case member
+            link target, name member-target
+            link name, name member-name
+            link index, name member-index
+            sift member-index
+              case none
+                save target-subject, variable-name-of(member-target)
+                fork test, st.arm-cases.has(target-subject)
+                  hold
+                    st.arm-field-writes.set('{target-subject}/{member-name}', true)
+              case some
+                save nothing, 0
+          case variable
+            link name, name assigned-subject
+            fork test
+              and(st.arm-cases.has(assigned-subject), field-scope.has(assigned-subject))
+              hold
+                walk field-scope.get(assigned-subject)
+                  take subject-field
+                  st.arm-field-writes.set('{assigned-subject}/{subject-field}', true)
+          miss save nothing, 0
+      miss save nothing, 0
 
 # the `subject/field` keys of `outer` and of every field of `name` the statements
 # write (term-self-host-001-1981)
@@ -7959,6 +8183,8 @@ task emit-if
       link otherwise, name if-otherwise
       save out, ''
       save first, true
+      save before-if-writes, copy-bool-hash(st.arm-field-writes)
+      save after-if-writes, copy-bool-hash(before-if-writes)
       walk if-branches
         take branch
         save opener, ' else '
@@ -7966,16 +8192,21 @@ task emit-if
           hold
             save opener, ''
             save first, false
+        save st.arm-field-writes, copy-bool-hash(before-if-writes)
         save cond, emit-expr(branch.cond, field-scope, st, facts)
         save out
           '{out}{opener}if {cond} \{\n{emit-block(branch.body, add(depth, 1), field-scope, st, facts)}\n{pad(depth)}\}'
+        merge-bool-hash(after-if-writes, st.arm-field-writes)
       sift if-otherwise
         case some
           link other
+          save st.arm-field-writes, copy-bool-hash(before-if-writes)
           save out
             '{out} else \{\n{emit-block(other, add(depth, 1), field-scope, st, facts)}\n{pad(depth)}\}'
+          merge-bool-hash(after-if-writes, st.arm-field-writes)
         case none
           save nothing, 0
+      save st.arm-field-writes, after-if-writes
       back out
     miss back ''
 
