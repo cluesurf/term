@@ -84,10 +84,11 @@ load @term/base/text
   find ends-with
   find contains, name text-contains
   find substring
-  find char-count
-  find char-code-at
+  find rune-count
+  find rune-code-at
   find index-of
   find trim
+  find to-lower-case
   find replace-all
 
 load @term/base/text/unicode
@@ -97,10 +98,18 @@ load @term/base/list
   find list
   find get, name list-get
   find join, name list-join
+  find sort, name list-sort
   find contains, name list-contains
+
+load @term/base/ordering
+  find from-texts
 
 load @term/base/hash
   find hash
+  find has, name hash-has
+
+load @term/base/uuid
+  find version4
 
 load @term/base/cryptography/digest
   find digest-sha256-text
@@ -110,11 +119,14 @@ load @term/base/json
   find parse, name json-parse
   find stringify, name json-stringify
   find get-field
+  find is-object
   find is-array
+  find is-text
   find array-size
   find array-item
   find as-text
   find field-text
+  find field-number
   find make-object
   find set-field
   find make-array
@@ -145,6 +157,57 @@ form emit-meta
   link forwarded, like list, like text
   link native-tasks, like list, like text
   link forwarded-tasks, like list, like text
+
+form host-freshness-result
+  link ok, like boolean
+  link artifact-hash, like text
+  link manifest-present, like boolean
+  link reason, like text
+
+form forwarded-location
+  link file, like text
+  link routes, like list, like text
+
+form path-leak
+  link file, like text
+  link match, like text
+
+form workspace-scan-result
+  link rust-files, like list, like text
+  link forwarded-found, like boolean
+  link forwarded, like list, like text
+  link forwarded-locations, like list, like forwarded-location
+  link arms-found, like boolean
+  link native-tasks, like list, like text
+  link forwarded-tasks, like list, like text
+  link path-leaks, like list, like path-leak
+
+form exported-workspace
+  link workspace-members, like list, like text
+
+form cargo-lock-check
+  link ok, like boolean
+  link reason, like text
+
+form effective-cargo-flags
+  link rustflags, like text
+  link cargo-build-jobs, like text
+  link codegen-units, like text
+  link opt-level, like text
+  link lto, like text
+  link target-directory, like text
+  link rust-toolchain, like text
+  link single-crate, like boolean
+  link multi-crate, like boolean
+  link locked, like boolean
+
+form binary-discovery-request
+  link crate-directory, like text
+  link package-name, like text
+  link target, like text, fall ''
+  link profile-directory, like text, fall 'release'
+  link cargo-target-directory, like text, fall ''
+  link message-json-output, like text, fall ''
 
 # ---- basic helpers ----
 task fail-native
@@ -374,10 +437,10 @@ task word-end-ok
 
   like boolean
 
-  fork test, is-minimum pos, char-count(text)
+  fork test, is-minimum pos, rune-count(text)
     hold
       back true
-  back not(is-word-char(char-code-at(text, pos)))
+  back not(is-word-char(rune-code-at(text, pos)))
 
 task find-word
   take text, like text
@@ -386,8 +449,8 @@ task find-word
 
   like number
 
-  save wlen, char-count(word)
-  save n, char-count(text)
+  save wlen, rune-count(word)
+  save n, rune-count(text)
   save from, start-at
 
   walk test
@@ -400,7 +463,7 @@ task find-word
       save left-ok, true
       fork test, is-above at, 0
         hold
-          save left-ok, not(is-word-char(char-code-at(text, subtract(at, 1))))
+          save left-ok, not(is-word-char(rune-code-at(text, subtract(at, 1))))
       fork test, and left-ok, word-end-ok(text, add(at, wlen))
         hold
           back at
@@ -481,21 +544,21 @@ task forwarded-of
           bind ok, false
           bind routes, empty
   save slice, substring(rust, start, end)
-  save n, char-count(slice)
+  save n, rune-count(slice)
   save routes, make list
   save i, 0
 
   walk test
     hook test, is-below i, n
     hook hold
-      fork test, is-equal char-code-at(slice, i), 34
+      fork test, is-equal rune-code-at(slice, i), 34
         hold
           save s, add(i, 1)
           save p, s
           walk test
             hook test, is-below p, n
             hook hold
-              save ch, char-code-at(slice, p)
+              save ch, rune-code-at(slice, p)
               fork test, is-equal ch, 92
                 hold
                   save p, add(p, 2)
@@ -543,7 +606,7 @@ task arms-of
           bind native, empty-n
           bind forwarded, empty-f
   save body, substring(rust, fn-at, add(close-at, 2))
-  save n, char-count(body)
+  save n, rune-count(body)
   save native, make list
   save forwarded, make list
   save i, 0
@@ -551,7 +614,7 @@ task arms-of
   walk test
     hook test, is-below i, n
     hook hold
-      fork test, is-equal char-code-at(body, i), 34
+      fork test, is-equal rune-code-at(body, i), 34
         hold
           save q-end, index-of(body, '"', add(i, 1))
           fork test, is-below q-end, 0
@@ -1285,6 +1348,695 @@ task make-node-heap-env
       env.set 'TERM_RUST_PROFILE', profile
   back env
 
+# ---- Wave 1C workspace, freshness, leak-scan, and discovery helpers ----
+
+task is-directory-path
+  take path, like text
+
+  like boolean
+
+  mark private
+
+  fork test, not path-exists(path)
+    hold
+      back false
+  save status, path-stat-of(path)
+
+  sift status.kind
+    case directory
+      back true
+    case file
+      back false
+    case link
+      back false
+    case other
+      back false
+
+task flag-enabled-in-map
+  take environment-variables
+    like hash
+      like text
+      like text
+  take variable-name, like text
+
+  like boolean
+
+  mark private
+
+  fork test, not hash-has(environment-variables, variable-name)
+    hold
+      back false
+  save lowered, to-lower-case(trim(environment-variables.get(variable-name)))
+
+  back and(is-unequal(lowered, ''), and(is-unequal(lowered, '0'), is-unequal(lowered, 'false')))
+
+task trimmed-variable-or-default
+  take environment-variables
+    like hash
+      like text
+      like text
+  take variable-name, like text
+  take fallback, like text
+
+  like text
+
+  mark private
+
+  fork test, not hash-has(environment-variables, variable-name)
+    hold
+      back fallback
+  save trimmed, trim(environment-variables.get(variable-name))
+
+  fork test, is-equal(trimmed, '')
+    hold
+      back fallback
+  back trimmed
+
+task is-path-segment-rune
+  take code, like number
+
+  like boolean
+
+  mark private
+
+  fork test, and is-minimum(code, 65), is-maximum(code, 90)
+    hold
+      back true
+  fork test, and is-minimum(code, 97), is-maximum(code, 122)
+    hold
+      back true
+  fork test, and is-minimum(code, 48), is-maximum(code, 57)
+    hold
+      back true
+  back or(is-equal(code, 46), or(is-equal(code, 95), is-equal(code, 45)))
+
+task is-ascii-letter-rune
+  take code, like number
+
+  like boolean
+
+  mark private
+
+  back or(and(is-minimum(code, 65), is-maximum(code, 90)), and(is-minimum(code, 97), is-maximum(code, 122)))
+
+task scan-unix-prefix-leaks
+  take content, like text
+  take prefix, like text
+  take relative-file, like text
+  take seen
+    like hash
+      like text
+      like boolean
+  take leaks, like list, like path-leak
+
+  like void
+
+  mark private
+
+  save prefix-length, rune-count(prefix)
+  save total-length, rune-count(content)
+  save cursor, 0
+
+  walk test
+    hook test, is-below cursor, total-length
+    hook hold
+      save found-index, index-of(content, prefix, cursor)
+      fork test, is-below found-index, 0
+        hold
+          halt
+      save segment-start, add(found-index, prefix-length)
+      save segment-end, segment-start
+      walk test
+        hook test, and is-below(segment-end, total-length), is-path-segment-rune(rune-code-at(content, segment-end))
+        hook hold
+          save segment-end, add(segment-end, 1)
+      fork test
+        and is-above(segment-end, segment-start)
+          and is-below(segment-end, total-length), is-equal(rune-code-at(content, segment-end), 47)
+        hold
+          save matched, substring(content, found-index, add(segment-end, 1))
+          fork test, not hash-has(seen, matched)
+            hold
+              save seen.{matched}, true
+              leaks.push
+                make path-leak, bind(file, relative-file), bind match, matched
+      save cursor, add(found-index, 1)
+
+task scan-windows-users-leaks
+  take content, like text
+  take relative-file, like text
+  take seen
+    like hash
+      like text
+      like boolean
+  take leaks, like list, like path-leak
+
+  like void
+
+  mark private
+
+  save total-length, rune-count(content)
+  save cursor, 0
+
+  walk test
+    hook test, is-below cursor, total-length
+    hook hold
+      save users-index, index-of(content, 'Users', cursor)
+      fork test, is-below users-index, 0
+        hold
+          halt
+      save drive-index, -1
+      fork test
+        and is-minimum(users-index, 4)
+          and is-equal(rune-code-at(content, subtract(users-index, 1)), 92)
+            and is-equal(rune-code-at(content, subtract(users-index, 2)), 92)
+              and is-equal(rune-code-at(content, subtract(users-index, 3)), 58)
+                is-ascii-letter-rune(rune-code-at(content, subtract(users-index, 4)))
+        hold
+          save drive-index, subtract(users-index, 4)
+        miss
+          fork test
+            and is-minimum(users-index, 3)
+              and or(is-equal(rune-code-at(content, subtract(users-index, 1)), 92), is-equal(rune-code-at(content, subtract(users-index, 1)), 47))
+                and is-equal(rune-code-at(content, subtract(users-index, 2)), 58)
+                  is-ascii-letter-rune(rune-code-at(content, subtract(users-index, 3)))
+            hold
+              save drive-index, subtract(users-index, 3)
+      fork test, is-minimum drive-index, 0
+        hold
+          save after-users, add(users-index, 5)
+          save segment-start, -1
+          fork test
+            and is-below(add(after-users, 1), total-length)
+              and is-equal(rune-code-at(content, after-users), 92), is-equal(rune-code-at(content, add(after-users, 1)), 92)
+            hold
+              save segment-start, add(after-users, 2)
+            miss
+              fork test
+                and is-below(after-users, total-length)
+                  or is-equal(rune-code-at(content, after-users), 92), is-equal(rune-code-at(content, after-users), 47)
+                hold
+                  save segment-start, add(after-users, 1)
+          fork test, is-minimum segment-start, 0
+            hold
+              save segment-end, segment-start
+              walk test
+                hook test, and is-below(segment-end, total-length), is-path-segment-rune(rune-code-at(content, segment-end))
+                hook hold
+                  save segment-end, add(segment-end, 1)
+              fork test, is-above segment-end, segment-start
+                hold
+                  save matched, substring(content, drive-index, segment-end)
+                  fork test, not hash-has(seen, matched)
+                    hold
+                      save seen.{matched}, true
+                      leaks.push
+                        make path-leak, bind(file, relative-file), bind match, matched
+      save cursor, add(users-index, 1)
+
+# Create an isolated per-run emit staging directory under `<base>/tmp/native-emit/`
+# so concurrent release or test runs never collide on a shared emit folder.
+task make-emit-stage-directory
+  take base-temporary-directory, like text, fall ''
+
+  like text
+
+  save parent-directory, base-temporary-directory
+
+  fork test, is-equal(parent-directory, '')
+    hold
+      save parent-directory, path-join(path-join(term-root(), 'tmp'), 'native-emit')
+  make-folder parent-directory
+  save stage-directory
+    path-join(parent-directory, 'run-{read-process().id}-{version4()}')
+  make-folder stage-directory
+  back stage-directory
+
+# Verify `host/line.js` freshness against `host/artifact-manifest.json` (and
+# `.base/@term/code/port-build.json` when present) before emitting a Rust workspace.
+task verify-host-line-freshness
+  take repository-directory, like text
+  take strict, like boolean, fall false
+
+  like host-freshness-result
+
+  save line-path, path-join(path-join(repository-directory, 'host'), 'line.js')
+
+  fork test, not path-exists(line-path)
+    hold
+      back
+        make host-freshness-result
+          bind ok, false
+          bind artifact-hash, ''
+          bind manifest-present, false
+          bind reason, 'there is no node build at {line-path}: run pnpm run make:line first'
+  save line-hash, sha256-of-file(line-path)
+  save manifest-path
+    path-join(path-join(repository-directory, 'host'), 'artifact-manifest.json')
+
+  fork test, not path-exists(manifest-path)
+    hold
+      fork test, strict
+        hold
+          back
+            make host-freshness-result
+              bind ok, false
+              bind artifact-hash, line-hash
+              bind manifest-present, false
+              bind reason, 'host/artifact-manifest.json is missing under TERM_VERIFY_STRICT=1: run pnpm run make:cli'
+      back
+        make host-freshness-result
+          bind ok, true
+          bind artifact-hash, line-hash
+          bind manifest-present, false
+          bind reason, ''
+  save parse-ok, true
+  save manifest, make-object()
+
+  fork
+    mark unsafe
+    save manifest, json-parse(read-file(manifest-path))
+  halt take
+    take _problem
+    save parse-ok, false
+  fork test, or not(parse-ok), not(is-object(manifest))
+    hold
+      back
+        make host-freshness-result
+          bind ok, false
+          bind artifact-hash, line-hash
+          bind manifest-present, true
+          bind reason, 'host/artifact-manifest.json is unreadable or corrupt: run pnpm run make:cli'
+  save schema-number, field-number(manifest, 'schema')
+  save target-name, field-text(manifest, 'target')
+
+  fork test, or is-unequal(schema-number, 1), is-unequal(target-name, 'node-cli')
+    hold
+      back
+        make host-freshness-result
+          bind ok, false
+          bind artifact-hash, line-hash
+          bind manifest-present, true
+          bind reason, 'host/artifact-manifest.json has unsupported schema or target: run pnpm run make:cli'
+  save output-hashes, get-field(manifest, 'outputHashes')
+  save expected-line-hash, ''
+
+  fork test, is-object(output-hashes)
+    hold
+      save expected-line-hash, field-text(output-hashes, 'host/line.js')
+  fork test, or is-equal(expected-line-hash, ''), is-unequal(expected-line-hash, line-hash)
+    hold
+      back
+        make host-freshness-result
+          bind ok, false
+          bind artifact-hash, line-hash
+          bind manifest-present, true
+          bind reason, 'host/line.js does not match host/artifact-manifest.json (stale CLI bundle): run pnpm run make:cli'
+  save port-manifest-path
+    path-join(repository-directory, '.base/@term/code/port-build.json')
+  save recorded-port-hash, field-text(manifest, 'portManifestHash')
+
+  fork test, and path-exists(port-manifest-path), is-unequal(recorded-port-hash, '')
+    hold
+      save live-port-hash, sha256-of-file(port-manifest-path)
+      fork test, is-unequal(live-port-hash, recorded-port-hash)
+        hold
+          back
+            make host-freshness-result
+              bind ok, false
+              bind artifact-hash, line-hash
+              bind manifest-present, true
+              bind reason, 'host/artifact-manifest.json is stale relative to .base/@term/code/port-build.json: run pnpm run make:cli'
+  save artifact-hash, field-text(manifest, 'artifactHash')
+
+  fork test, is-equal(artifact-hash, '')
+    hold
+      save artifact-hash, line-hash
+  back
+    make host-freshness-result
+      bind ok, true
+      bind artifact-hash, artifact-hash
+      bind manifest-present, true
+      bind reason, ''
+
+# Recursively scan every `.rs` file in an emitted Cargo workspace (skipping any
+# `target/` directory) for `CONSOLE_FORWARDED` routes, `console_call` arms, and
+# leaked developer absolute paths.
+task scan-emitted-rust-workspace
+  take crate-directory, like text
+  take term-base, like text, fall ''
+  take home-directory, like text, fall ''
+
+  like workspace-scan-result
+
+  save backslash, rune-to-text(92)
+  save raw-files, files-under-no-target(crate-directory)
+  save relative-rust-files, like list, like text
+    make list
+
+  walk raw-files
+    take file-path
+    fork test, ends-with file-path, '.rs'
+      hold
+        save relative-file, replace-all(relative-path(crate-directory, file-path), backslash, '/')
+        relative-rust-files.push relative-file
+  save sorted-rust-files, list-sort(relative-rust-files, from-texts)
+  save forwarded, like list, like text
+    make list
+  save forwarded-locations, like list, like forwarded-location
+    make list
+  save native-tasks, like list, like text
+    make list
+  save forwarded-tasks, like list, like text
+    make list
+  save path-leaks, like list, like path-leak
+    make list
+  save forwarded-found, false
+  save arms-found, false
+
+  save explicit-prefixes, like list, like text
+    make list
+  fork test, is-above rune-count(term-base), 3
+    hold
+      explicit-prefixes.push replace-all(term-base, backslash, '/')
+  fork test, is-above rune-count(home-directory), 3
+    hold
+      explicit-prefixes.push replace-all(home-directory, backslash, '/')
+  save unix-prefixes, make list, '/Users/', '/home/', '/Volumes/'
+
+  walk sorted-rust-files
+    take relative-file
+    save absolute-file, path-join(crate-directory, relative-file)
+    save content, read-file(absolute-file)
+    save routes-result, forwarded-of(content)
+    fork test, routes-result.ok
+      hold
+        save forwarded-found, true
+        fork test, is-above routes-result.routes.length, 0
+          hold
+            forwarded-locations.push
+              make forwarded-location, bind(file, relative-file), bind routes, routes-result.routes
+            walk routes-result.routes
+              take route
+              forwarded.push route
+    save arms-result, arms-of(content)
+    fork test, arms-result.ok
+      hold
+        save arms-found, true
+        walk arms-result.native
+          take task-name
+          native-tasks.push task-name
+        walk arms-result.forwarded
+          take task-name
+          forwarded-tasks.push task-name
+    save seen, like hash
+      like text
+      like boolean
+      make hash
+    save normalized-content, replace-all(content, backslash, '/')
+    walk explicit-prefixes
+      take prefix
+      fork test, and text-contains(normalized-content, prefix), not(hash-has(seen, prefix))
+        hold
+          save seen.{prefix}, true
+          path-leaks.push
+            make path-leak, bind(file, relative-file), bind match, prefix
+    walk unix-prefixes
+      take prefix
+      scan-unix-prefix-leaks content, prefix, relative-file, seen, path-leaks
+    scan-windows-users-leaks content, relative-file, seen, path-leaks
+  back
+    make workspace-scan-result
+      bind rust-files, sorted-rust-files
+      bind forwarded-found, forwarded-found
+      bind forwarded, forwarded
+      bind forwarded-locations, forwarded-locations
+      bind arms-found, arms-found
+      bind native-tasks, native-tasks
+      bind forwarded-tasks, forwarded-tasks
+      bind path-leaks, path-leaks
+
+task copy-directory-without-target
+  take source-directory, like text
+  take destination-directory, like text
+
+  like void
+
+  mark private
+
+  make-folder destination-directory
+  save source-stack, like list, like text
+    make list
+  save destination-stack, like list, like text
+    make list
+  source-stack.push source-directory
+  destination-stack.push destination-directory
+
+  walk test
+    hook test, is-above source-stack.length, 0
+    hook hold
+      save current-source, source-stack.pop()
+      save current-destination, destination-stack.pop()
+      make-folder current-destination
+      walk list-dir(current-source)
+        take entry
+        fork test, is-equal entry.name, 'target'
+          hold
+            turn next
+        save from-path, path-join(current-source, entry.name)
+        save to-path, path-join(current-destination, entry.name)
+        sift entry.kind
+          case directory
+            source-stack.push from-path
+            destination-stack.push to-path
+          case file
+            copy-path from-path, to-path
+          case link
+            copy-path from-path, to-path
+          case other
+            copy-path from-path, to-path
+
+# Copy an entire emitted Cargo workspace (manifests, `src/`, optional
+# `term_runtime/`, and optional `crates/` members) while skipping any `target/`.
+task export-rust-workspace
+  take staged-directory, like text
+  take output-directory, like text
+
+  like exported-workspace
+
+  make-folder output-directory
+  save cargo-manifest, path-join(staged-directory, 'Cargo.toml')
+
+  fork test, not path-exists(cargo-manifest)
+    hold
+      fail-native 'expected Cargo.toml in emitted workspace {staged-directory}'
+  copy-path cargo-manifest, path-join(output-directory, 'Cargo.toml')
+  save staged-lock, path-join(staged-directory, 'Cargo.lock')
+
+  fork test, not path-exists(staged-lock)
+    hold
+      fail-native 'expected Cargo.lock in emitted crate {staged-directory}'
+  copy-path staged-lock, path-join(output-directory, 'Cargo.lock')
+  save staged-toolchain, path-join(staged-directory, 'rust-toolchain.toml')
+
+  fork test, path-exists staged-toolchain
+    hold
+      copy-path staged-toolchain, path-join(output-directory, 'rust-toolchain.toml')
+  save staged-source, path-join(staged-directory, 'src')
+
+  fork test, not path-exists(staged-source)
+    hold
+      fail-native 'expected src/ directory in emitted crate {staged-directory}'
+  copy-directory-without-target staged-source, path-join(output-directory, 'src')
+  save workspace-members, like list, like text
+    make list
+  save staged-runtime, path-join(staged-directory, 'term_runtime')
+
+  fork test, is-directory-path staged-runtime
+    hold
+      save output-runtime, path-join(output-directory, 'term_runtime')
+      copy-directory-without-target staged-runtime, output-runtime
+      fork test, path-exists path-join(output-runtime, 'Cargo.toml')
+        hold
+          workspace-members.push 'term_runtime'
+  save staged-crates, path-join(staged-directory, 'crates')
+
+  fork test, is-directory-path staged-crates
+    hold
+      save output-crates, path-join(output-directory, 'crates')
+      copy-directory-without-target staged-crates, output-crates
+      walk list-dir(output-crates)
+        take entry
+        save member-directory, path-join(output-crates, entry.name)
+        fork test, and is-directory-path(member-directory), path-exists(path-join(member-directory, 'Cargo.toml'))
+          hold
+            workspace-members.push 'crates/{entry.name}'
+  save sorted-members, list-sort(workspace-members, from-texts)
+
+  back
+    make exported-workspace
+      bind workspace-members, sorted-members
+
+# Verify `Cargo.lock` exists, is non-empty, and contains valid lockfile package
+# entries (`[[package]]` and `version =`).
+task verify-cargo-lock-file
+  take crate-directory, like text
+
+  like cargo-lock-check
+
+  save lock-path, path-join(crate-directory, 'Cargo.lock')
+
+  fork test, not path-exists(lock-path)
+    hold
+      back
+        make cargo-lock-check
+          bind ok, false
+          bind reason, 'missing Cargo.lock in {crate-directory}'
+  save content, read-file(lock-path)
+
+  fork test, is-equal trim(content), ''
+    hold
+      back
+        make cargo-lock-check
+          bind ok, false
+          bind reason, 'empty Cargo.lock in {crate-directory}'
+  save has-package, text-contains(content, '[[package]]')
+  save has-version, false
+
+  walk split(content, '\n')
+    take raw-line
+    save line, trim(raw-line)
+    fork test, starts-with line, 'version'
+      hold
+        save rest, trim(substring(line, 7))
+        fork test, starts-with rest, '='
+          hold
+            save has-version, true
+            halt
+  fork test, or not(has-package), not(has-version)
+    hold
+      back
+        make cargo-lock-check
+          bind ok, false
+          bind reason, 'malformed Cargo.lock in {crate-directory} (missing [[package]] or version)'
+  back
+    make cargo-lock-check
+      bind ok, true
+      bind reason, ''
+
+# Collect effective Cargo build flags and tuning variables from an environment map.
+task collect-effective-cargo-flags
+  take environment-variables
+    like hash
+      like text
+      like text
+  take crate-directory, like text
+
+  like effective-cargo-flags
+
+  back
+    make effective-cargo-flags
+      bind rustflags, trimmed-variable-or-default(environment-variables, 'RUSTFLAGS', '')
+      bind cargo-build-jobs, trimmed-variable-or-default(environment-variables, 'CARGO_BUILD_JOBS', 'default')
+      bind codegen-units, trimmed-variable-or-default(environment-variables, 'CARGO_PROFILE_RELEASE_CODEGEN_UNITS', 'profile-default')
+      bind opt-level, trimmed-variable-or-default(environment-variables, 'CARGO_PROFILE_RELEASE_OPT_LEVEL', 'profile-default')
+      bind lto, trimmed-variable-or-default(environment-variables, 'CARGO_PROFILE_RELEASE_LTO', 'profile-default')
+      bind target-directory, trimmed-variable-or-default(environment-variables, 'CARGO_TARGET_DIR', path-join(crate-directory, 'target'))
+      bind rust-toolchain, trimmed-variable-or-default(environment-variables, 'TERM_RUST_TOOLCHAIN', 'default')
+      bind single-crate, flag-enabled-in-map(environment-variables, 'TERM_RUST_SINGLE_CRATE')
+      bind multi-crate, flag-enabled-in-map(environment-variables, 'TERM_RUST_MULTI_CRATE')
+      bind locked, flag-enabled-in-map(environment-variables, 'TERM_CARGO_LOCKED')
+
+# Discover the compiled binary path from Cargo JSON messages or effective
+# `CARGO_TARGET_DIR` (never hardcoding `<crate-directory>/target`).
+task discover-built-binary
+  take request, like binary-discovery-request
+
+  like text
+
+  fork test, is-unequal request.message-json-output, ''
+    hold
+      save fallback-executable, ''
+      walk split(request.message-json-output, '\n')
+        take raw-line
+        save trimmed, trim(raw-line)
+        fork test, not starts-with(trimmed, '\{')
+          hold
+            turn next
+        save parsed-ok, true
+        save event, make-object()
+        fork
+          mark unsafe
+          save event, json-parse(trimmed)
+        halt take
+          take _problem
+          save parsed-ok, false
+        fork test, or not(parsed-ok), not(is-object(event))
+          hold
+            turn next
+        save reason-text, field-text(event, 'reason')
+        save executable-path, field-text(event, 'executable')
+        fork test
+          and is-equal(reason-text, 'compiler-artifact')
+            and is-unequal(executable-path, ''), is-file-path(executable-path)
+          hold
+            save target-object, get-field(event, 'target')
+            save is-bin, false
+            save target-name, ''
+            fork test, is-object(target-object)
+              hold
+                save target-name, field-text(target-object, 'name')
+                save kind-list, json-string-list(get-field(target-object, 'kind'))
+                save is-bin, list-contains(kind-list, 'bin')
+            fork test, and is-bin, is-equal(target-name, request.package-name)
+              hold
+                back executable-path
+            fork test, is-bin
+              hold
+                save fallback-executable, executable-path
+      fork test, is-unequal fallback-executable, ''
+        hold
+          back fallback-executable
+  save profile-directory, request.profile-directory
+
+  fork test, is-equal profile-directory, ''
+    hold
+      save profile-directory, 'release'
+  save target-base, path-join(request.crate-directory, 'target')
+  save custom-target, trim(request.cargo-target-directory)
+
+  fork test, is-unequal custom-target, ''
+    hold
+      save target-base, resolve-path(request.crate-directory, custom-target)
+  save windows-target, is-equal(read-platform(), 'win32')
+
+  fork test, is-unequal request.target, ''
+    hold
+      save windows-target, is-windows-target(request.target)
+  save binary-name, request.package-name
+
+  fork test, and windows-target, not(ends-with(request.package-name, '.exe'))
+    hold
+      save binary-name, '{request.package-name}.exe'
+  save first-candidate, path-join(path-join(target-base, profile-directory), binary-name)
+
+  fork test, is-unequal request.target, ''
+    hold
+      save first-candidate, path-join(path-join(path-join(target-base, request.target), profile-directory), binary-name)
+  save candidates, like list, like text
+    make list
+  candidates.push first-candidate
+
+  fork test, not ends-with(binary-name, '.exe')
+    hold
+      candidates.push '{first-candidate}.exe'
+  walk candidates
+    take candidate
+    fork test, is-file-path candidate
+      hold
+        back candidate
+  back ''
+
 task resolve-crate-dir
   take given, like text
 
@@ -1334,27 +2086,23 @@ task read-emit-metadata
             bind native-tasks, json-string-list(get-field(parsed, 'nativeTasks'))
             bind forwarded-tasks
               json-string-list(get-field(parsed, 'forwardedTasks'))
-  save main-rs, path-join(crate-dir, 'src/main.rs')
+  save scanned, scan-emitted-rust-workspace(crate-dir)
 
-  fork test, not path-exists(main-rs)
+  fork test, is-equal scanned.rust-files.length, 0
     hold
-      fail-native 'no emit.json or src/main.rs found under {crate-dir}'
-  save rust, read-file(main-rs)
-  save fwd, forwarded-of(rust)
-  save arms, arms-of(rust)
-
-  fork test, not fwd.ok
+      fail-native 'no emit.json or .rs files found under {crate-dir}'
+  fork test, not scanned.forwarded-found
     hold
       fail-native 'the console-forwarded record does not read'
-  fork test, not arms.ok
+  fork test, not scanned.arms-found
     hold
       fail-native 'the console-call match does not read'
   back
     make emit-meta
       bind entry, 'deck/cli/code/line/base.term'
-      bind forwarded, fwd.routes
-      bind native-tasks, arms.native
-      bind forwarded-tasks, arms.forwarded
+      bind forwarded, scanned.forwarded
+      bind native-tasks, scanned.native-tasks
+      bind forwarded-tasks, scanned.forwarded-tasks
 
 task probe-binary-version
   take binary, like text
@@ -1408,22 +2156,23 @@ task emit-crate-only
 
   like void
 
+  save strict-freshness, and(has-variable('TERM_VERIFY_STRICT'), is-equal(trim(variable('TERM_VERIFY_STRICT')), '1'))
+  save freshness, verify-host-line-freshness(root, strict-freshness)
+
+  fork test, not freshness.ok
+    hold
+      fail-native freshness.reason
   save line, path-join(root, 'host/line.js')
   save call-dir, path-join(root, 'deck/cli')
   save entry, cli-line-entry(call-dir)
   save work-dir, path-join(root, '.base/@term/code/native')
-  save emit-stage, path-join(work-dir, 'emit')
-
-  fork test, not path-exists(line)
-    hold
-      fail-native 'there is no node build at {line}: run pnpm run make:cli first'
+  save emit-stage, make-emit-stage-directory(path-join(path-join(root, 'tmp'), 'native-emit'))
   save out-dir, resolve-path(caller-cwd(), out-arg)
   make-folder work-dir
-  make-folder emit-stage
   clean-parent-term-vars()
   save env, make-node-heap-env(true, toolchain)
   save started, now()
-  log 'make:native: emitting pinned Rust crate ({entry}) into {out-dir}'
+  log 'make:native: emitting pinned Rust workspace ({entry}) into {out-dir}'
   save args, make list
   args.push line
   args.push 'build'
@@ -1458,36 +2207,25 @@ task emit-crate-only
     hold
       fail-native 'expected one emitted cargo crate under {emit-stage}, found {staged-crates.length}'
   save staged, list-get(staged-crates, 0)
-  save rust, read-file(path-join(staged, 'src/main.rs'))
-  save fwd, forwarded-of(rust)
-  save arms, arms-of(rust)
+  save scanned, scan-emitted-rust-workspace(staged, root, known-directory('home'))
 
-  fork test, not fwd.ok
+  fork test, not scanned.forwarded-found
     hold
       fail-native 'the console-forwarded record does not read'
-  fork test, not arms.ok
+  fork test, not scanned.arms-found
     hold
       fail-native 'the console-call match does not read'
-  fork test, is-unequal fwd.routes.length, 0
+  fork test, is-unequal scanned.forwarded.length, 0
     hold
-      fail-native 'CONSOLE_FORWARDED is not empty ({fwd.routes.length} forwarded routes: {list-join(fwd.routes, ', ')})'
-  fork test, is-unequal arms.forwarded.length, 0
+      fail-native 'CONSOLE_FORWARDED is not empty ({scanned.forwarded.length} forwarded routes: {list-join(scanned.forwarded, ', ')})'
+  fork test, is-unequal scanned.forwarded-tasks.length, 0
     hold
-      fail-native 'console_call still forwards {arms.forwarded.length} tasks ({list-join(arms.forwarded, ', ')})'
-  make-folder path-join(out-dir, 'src')
-  copy-text-if-changed-or-fail path-join(staged, 'Cargo.toml'), path-join(out-dir, 'Cargo.toml')
-  copy-text-if-changed-or-fail path-join(staged, 'src/main.rs'), path-join(out-dir, 'src/main.rs')
-  save staged-lock, path-join(staged, 'Cargo.lock')
-
-  fork test, not path-exists(staged-lock)
+      fail-native 'console_call still forwards {scanned.forwarded-tasks.length} tasks ({list-join(scanned.forwarded-tasks, ', ')})'
+  fork test, is-unequal scanned.path-leaks.length, 0
     hold
-      fail-native 'expected Cargo.lock in emitted crate {staged}'
-  copy-text-if-changed-or-fail staged-lock, path-join(out-dir, 'Cargo.lock')
-  save staged-toolchain, path-join(staged, 'rust-toolchain.toml')
-
-  fork test, path-exists staged-toolchain
-    hold
-      copy-text-if-changed-or-fail staged-toolchain, path-join(out-dir, 'rust-toolchain.toml')
+      save first-leak, list-get(scanned.path-leaks, 0)
+      fail-native 'emitted Rust workspace leaks host paths ({scanned.path-leaks.length}): {first-leak.file} ({first-leak.match})'
+  save exported, export-rust-workspace(staged, out-dir)
   write-cargo-config out-dir
   save meta-args, make list
   meta-args.push 'metadata'
@@ -1511,18 +2249,25 @@ task emit-crate-only
   fork test, is-unequal meta-code, 0
     hold
       fail-native 'cargo metadata exited {meta-code}: {meta-err}'
+  save lock-check, verify-cargo-lock-file(out-dir)
+
+  fork test, not lock-check.ok
+    hold
+      fail-native lock-check.reason
   save rec, make-object()
   save rec, set-field(rec, 'entry', from-text('deck/cli/{entry}'))
   save rec, set-field(rec, 'crateDir', from-text(out-dir))
-  save rec, set-field(rec, 'nativeTasks', to-json-string-array(arms.native))
-  save rec, set-field(rec, 'forwardedTasks', to-json-string-array(arms.forwarded))
-  save rec, set-field(rec, 'forwarded', to-json-string-array(fwd.routes))
+  save rec, set-field(rec, 'nativeTasks', to-json-string-array(scanned.native-tasks))
+  save rec, set-field(rec, 'forwardedTasks', to-json-string-array(scanned.forwarded-tasks))
+  save rec, set-field(rec, 'forwarded', to-json-string-array(scanned.forwarded))
+  save rec, set-field(rec, 'artifact_hash', from-text(freshness.artifact-hash))
+  save rec, set-field(rec, 'workspace_members', to-json-string-array(exported.workspace-members))
 
   write-text-if-changed-or-fail
     path-join(out-dir, 'emit.json')
     '{stringify-indented(rec, 2)}\n'
   log 'make:native: emitted pinned crate at {out-dir} in {elapsed-seconds(started)} s'
-  log 'make:native: {arms.native.length} native verbs, {fwd.routes.length} forwarded routes'
+  log 'make:native: {scanned.native-tasks.length} native verbs, {scanned.forwarded.length} forwarded routes'
 
 task build-from-crate
   mark async
@@ -1540,9 +2285,11 @@ task build-from-crate
   save cargo-toml, path-join(crate-dir, 'Cargo.toml')
   save cargo-lock, path-join(crate-dir, 'Cargo.lock')
 
-  fork test, not path-exists(cargo-lock)
+  save lock-check, verify-cargo-lock-file(crate-dir)
+
+  fork test, not lock-check.ok
     hold
-      fail-native 'missing Cargo.lock in {crate-dir}: emit the crate with --emit-only first'
+      fail-native '{lock-check.reason}: emit the crate with --emit-only first'
   clean-parent-term-vars()
   write-cargo-config crate-dir
   save started, now()
@@ -1560,16 +2307,23 @@ task build-from-crate
     hold
       fail-native 'cargo build --target {triple} exited {code}'
   save pkg-name, parse-package-name(cargo-toml)
-  save bin-name, pkg-name
+  save cargo-target-directory, ''
 
-  fork test, is-windows-target triple
+  fork test, has-variable 'CARGO_TARGET_DIR'
     hold
-      save bin-name, '{pkg-name}.exe'
-  save built-bin, path-join(crate-dir, 'target/{triple}/release/{bin-name}')
+      save cargo-target-directory, trim(variable('CARGO_TARGET_DIR'))
+  save built-bin
+    discover-built-binary
+      make binary-discovery-request
+        bind crate-directory, crate-dir
+        bind package-name, pkg-name
+        bind target, triple
+        bind profile-directory, 'release'
+        bind cargo-target-directory, cargo-target-directory
 
-  fork test, not is-file-path(built-bin)
+  fork test, is-equal built-bin, ''
     hold
-      fail-native 'expected release binary at {built-bin}'
+      fail-native 'expected release binary for {pkg-name} ({triple}) under {crate-dir}'
   save arch-info, binary-arches(built-bin)
   save expected-arch, expected-arch-for-target(triple)
 
@@ -1696,7 +2450,7 @@ task build-local-default
     take ent
     fork test, ends-with ent.name, '-cargo'
       hold
-        save stem, substring(ent.name, 0, subtract(char-count(ent.name), 6))
+        save stem, substring(ent.name, 0, subtract(rune-count(ent.name), 6))
         save cand
           path-join(build-dir, '{ent.name}/target/{profile-folder}/{stem}{exe-suffix}')
         fork test, is-file-path cand
