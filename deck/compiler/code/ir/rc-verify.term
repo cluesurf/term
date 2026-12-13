@@ -32,6 +32,10 @@ form rc-violation-kind
     text 'double-drop'
   case loop-balance-mismatch
     text 'loop-balance-mismatch'
+  case exception-leak
+    text 'exception-leak'
+  case suspension-reuse-hazard
+    text 'suspension-reuse-hazard'
 
 form rc-violation
   link kind, like rc-violation-kind
@@ -70,6 +74,21 @@ form rc-step
     link item, like text
     link iterable, like text
     link body-steps, like list, like rc-step
+  case throw-value
+    link variable, like text
+  case suspend-point
+    link live-variables, like list, like text
+  case guarded-block
+    link try-steps, like list, like rc-step
+    link catch-variable, like text
+    link catch-steps, like list, like rc-step
+
+# Outcome of gating destructive cell reuse on independent RC verification.
+form rc-reuse-gate-result
+  link verified, like boolean
+  link fell-back-to-safe-rc, like boolean
+  link steps, like list, like rc-step
+  link verification, like rc-verification-result
 
 form block-verification-state
   link balances
@@ -509,6 +528,84 @@ task verify-block
                         variable-name
                         index
                         'for-each back-edge ownership mismatch for "{variable-name}": header {header-count}, exit {exit-count}'
+      case throw-value
+        link variable
+        fork test, is-tracked-variable(variable, heap-names, track-every)
+          hold
+            save live, balance-of(balances, variable)
+            fork test, is-below(live, 1)
+              hold
+                record-violation
+                  log
+                  make use-after-drop
+                  variable
+                  index
+                  'cannot throw variable "{variable}" with ownership balance {live}'
+              miss
+                balances.set(variable, subtract(live, 1))
+        walk balances.keys()
+          take remaining-variable
+          save remaining, balances.get(remaining-variable)
+          fork test, is-above(remaining, 0)
+            hold
+              record-violation
+                log
+                make exception-leak
+                remaining-variable
+                index
+                'leaked variable "{remaining-variable}" with ownership balance {remaining} on throw exit'
+        save terminated, true
+      case suspend-point
+        link live-variables
+        walk live-variables
+          take live-name
+          fork test, is-tracked-variable(live-name, heap-names, track-every)
+            hold
+              fork test, reused.has(live-name)
+                hold
+                  record-violation
+                    log
+                    make suspension-reuse-hazard
+                    live-name
+                    index
+                    'variable "{live-name}" was destructively reused across an await suspension point'
+                miss
+                  save live, balance-of(balances, live-name)
+                  fork test, is-below(live, 1)
+                    hold
+                      record-violation
+                        log
+                        make use-after-drop
+                        live-name
+                        index
+                        'variable "{live-name}" live across await has ownership balance {live}'
+      case guarded-block
+        link try-steps
+        link catch-variable
+        link catch-steps
+        save try-result, verify-block(try-steps, balances, reused, heap-names, track-every, log)
+        save catch-entry, copy-balances(balances)
+        fork test, is-tracked-variable(catch-variable, heap-names, track-every)
+          hold
+            catch-entry.set(catch-variable, 1)
+        save catch-result, verify-block(catch-steps, catch-entry, reused, heap-names, track-every, log)
+        fork test, and(not(try-result.terminated), not(catch-result.terminated))
+          hold
+            compare-arm-balances(try-result.balances, catch-result.balances, index, log)
+            save balances, try-result.balances
+            save reused, try-result.reused
+          miss
+            fork test, and(try-result.terminated, catch-result.terminated)
+              hold
+                save terminated, true
+              miss
+                fork test, try-result.terminated
+                  hold
+                    save balances, catch-result.balances
+                    save reused, catch-result.reused
+                  miss
+                    save balances, try-result.balances
+                    save reused, try-result.reused
     save index, add(index, 1)
   back
     make block-verification-state
@@ -564,3 +661,162 @@ task verify-rc-plan-heap
   like rc-verification-result
 
   back run-verification(parameters, steps, heap-names, false)
+
+# Recursively strip every destructive `reuse-target` cell from `steps`, returning
+# a conservative fresh-allocation RC plan used for fail-closed per-function fallback.
+task strip-reuse-targets
+  take steps, like list, like rc-step
+
+  like list, like rc-step
+
+  mark roam
+
+  save cleaned, like list, like rc-step
+    make list
+
+  walk steps
+    take step
+    sift step
+      case allocate
+        link binding
+        link reads
+        cleaned.push
+          make allocate
+            bind binding, binding
+            bind reads, reads
+            bind reuse-target, ''
+      case branch
+        link then-steps
+        link else-steps
+        cleaned.push
+          make branch
+            bind then-steps, strip-reuse-targets(then-steps)
+            bind else-steps, strip-reuse-targets(else-steps)
+      case match-arms
+        link arms
+        save next-arms, like list, like list, like rc-step
+          make list
+        walk arms
+          take arm
+          next-arms.push(strip-reuse-targets(arm))
+        cleaned.push
+          make match-arms
+            bind arms, next-arms
+      case loop-while
+        link body-steps
+        cleaned.push
+          make loop-while
+            bind body-steps, strip-reuse-targets(body-steps)
+      case loop-for-each
+        link item
+        link iterable
+        link body-steps
+        cleaned.push
+          make loop-for-each
+            bind item, item
+            bind iterable, iterable
+            bind body-steps, strip-reuse-targets(body-steps)
+      case guarded-block
+        link try-steps
+        link catch-variable
+        link catch-steps
+        cleaned.push
+          make guarded-block
+            bind try-steps, strip-reuse-targets(try-steps)
+            bind catch-variable, catch-variable
+            bind catch-steps, strip-reuse-targets(catch-steps)
+      miss cleaned.push(step)
+  back cleaned
+
+task check-blocked-reuse
+  take steps, like list, like rc-step
+  take reuse-blocked, like list, like text
+  take log, like rc-violation-log
+
+  mark private
+
+  mark roam
+
+  save index, 0
+
+  walk steps
+    take step
+    sift step
+      case allocate
+        link reuse-target
+        fork test, and(is-unequal(reuse-target, ''), reuse-blocked.contains(reuse-target))
+          hold
+            record-violation
+              log
+              make suspension-reuse-hazard
+              reuse-target
+              index
+              'destructive reuse of "{reuse-target}" is forbidden across loop backedge, exception, suspension, or capture'
+      case branch
+        link then-steps
+        link else-steps
+        check-blocked-reuse(then-steps, reuse-blocked, log)
+        check-blocked-reuse(else-steps, reuse-blocked, log)
+      case match-arms
+        link arms
+        walk arms
+          take arm
+          check-blocked-reuse(arm, reuse-blocked, log)
+      case loop-while
+        link body-steps
+        check-blocked-reuse(body-steps, reuse-blocked, log)
+      case loop-for-each
+        link body-steps
+        check-blocked-reuse(body-steps, reuse-blocked, log)
+      case guarded-block
+        link try-steps
+        link catch-steps
+        check-blocked-reuse(try-steps, reuse-blocked, log)
+        check-blocked-reuse(catch-steps, reuse-blocked, log)
+      miss save index, index
+    save index, add(index, 1)
+
+# Require independent RC verification after reuse scheduling and fall back to
+# reuse-stripped safe RC for this function on any violation or blocked reuse.
+task verify-and-gate-reuse
+  take parameters, like list, like text
+  take steps, like list, like rc-step
+  take heap-names, like list, like text
+  take reuse-blocked, like list, like text
+  take track-every, like boolean
+
+  like rc-reuse-gate-result
+
+  mark roam
+
+  save blocked-log, make rc-violation-log, bind items, make list
+  check-blocked-reuse(steps, reuse-blocked, blocked-log)
+  save balance-result, run-verification(parameters, steps, heap-names, track-every)
+  save combined, like list, like rc-violation
+    make list
+
+  walk blocked-log.items
+    take item
+    combined.push(item)
+  walk balance-result.violations
+    take item
+    combined.push(item)
+  save merged-verification
+    make rc-verification-result
+      bind ok, is-equal(combined.length, 0)
+      bind violations, combined
+
+  fork test, merged-verification.ok
+    hold
+      back
+        make rc-reuse-gate-result
+          bind verified, true
+          bind fell-back-to-safe-rc, false
+          bind steps, steps
+          bind verification, merged-verification
+  back
+    make rc-reuse-gate-result
+      bind verified, false
+      bind fell-back-to-safe-rc, true
+      bind steps, strip-reuse-targets(steps)
+      bind verification, merged-verification

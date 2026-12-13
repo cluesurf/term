@@ -1,0 +1,394 @@
+# Explicit operand sequencer for verified lowering.
+#
+# Enforces strict left-to-right single evaluation before splicing operands into
+# a target expression template or AST:
+#
+# - Repeated non-constant operands are bound once so side effects never duplicate
+# - Reordered reads (`b + a + b` over `f(A(), B())`) capture earlier operands
+#   first so `A()` always runs before `B()`, and if `A()` throws, `B()` never runs
+# - Variable reads shadowed by a later mutating operand are captured before the
+#   mutation occurs (alias-safe temporary capture)
+# - Unused effectful or throwing operands remain evaluated in source order
+# - Short-circuit barriers and exclusive borrow/inout conflicts fail closed to
+#   a safe helper call instead of illegally hoisting expressions
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+  find get
+
+# Effect, aliasing, throw, and borrow summary of one call operand.
+form operand-effect-profile
+  link is-pure, like boolean
+  link can-throw, like boolean
+  link may-mutate, like boolean
+  link is-constant, like boolean
+  link reads-variable, like text
+  link writes-variables, like list, like text
+  link has-borrow-conflict, like boolean
+  link is-short-circuit-barrier, like boolean
+
+# One operand scheduled for lowering.
+form sequenced-operand
+  link operand-index, like number
+  link source-expression, like text
+  link use-count, like number
+  link profile, like operand-effect-profile
+
+# One temporary binding emitted in strict left-to-right order before the lowered
+# expression.
+form setup-binding
+  link temporary-name, like text
+  link expression-text, like text
+  link operand-index, like number
+  link reason, like text
+
+# Final schedule returned by `schedule-operands`.
+form operand-schedule
+  link bindings, like list, like setup-binding
+  link references, like list, like text
+  link preserves-order, like boolean
+  link requires-fallback-call, like boolean
+  link fallback-reason, like text
+
+# ---- Profile constructors ----
+task constant-operand-profile
+  like operand-effect-profile
+
+  save no-writes, like list, like text
+    make list
+  back
+    make operand-effect-profile
+      bind is-pure, true
+      bind can-throw, false
+      bind may-mutate, false
+      bind is-constant, true
+      bind reads-variable, ''
+      bind writes-variables, no-writes
+      bind has-borrow-conflict, false
+      bind is-short-circuit-barrier, false
+
+task pure-variable-operand-profile
+  take variable-name, like text
+
+  like operand-effect-profile
+
+  save no-writes, like list, like text
+    make list
+  back
+    make operand-effect-profile
+      bind is-pure, true
+      bind can-throw, false
+      bind may-mutate, false
+      bind is-constant, false
+      bind reads-variable, variable-name
+      bind writes-variables, no-writes
+      bind has-borrow-conflict, false
+      bind is-short-circuit-barrier, false
+
+task effectful-operand-profile
+  take can-throw, like boolean
+  take may-mutate, like boolean
+  take writes-variables, like list, like text
+
+  like operand-effect-profile
+
+  back
+    make operand-effect-profile
+      bind is-pure, false
+      bind can-throw, can-throw
+      bind may-mutate, may-mutate
+      bind is-constant, false
+      bind reads-variable, ''
+      bind writes-variables, writes-variables
+      bind has-borrow-conflict, false
+      bind is-short-circuit-barrier, false
+
+task operand-has-observable-effect
+  take profile, like operand-effect-profile
+
+  like boolean
+
+  mark private
+
+  back or(not(profile.is-pure), or(profile.can-throw, profile.may-mutate))
+
+task later-operand-may-mutate-variable
+  take operands, like list, like sequenced-operand
+  take start-index, like number
+  take variable-name, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(variable-name, '')
+    hold
+      back false
+  save index, add(start-index, 1)
+
+  walk test
+    hook test, is-below(index, operands.length)
+    hook hold
+      save later, get(operands, index)
+      fork test, later.profile.may-mutate
+        hold
+          fork test, is-equal(later.profile.writes-variables.length, 0)
+            hold
+              back true
+          fork test, later.profile.writes-variables.contains(variable-name)
+            hold
+              back true
+      save index, add(index, 1)
+  back false
+
+task later-operand-mutates-anything
+  take operands, like list, like sequenced-operand
+  take start-index, like number
+
+  like boolean
+
+  mark private
+
+  save index, add(start-index, 1)
+
+  walk test
+    hook test, is-below(index, operands.length)
+    hook hold
+      save later, get(operands, index)
+      fork test, later.profile.may-mutate
+        hold
+          back true
+      save index, add(index, 1)
+  back false
+
+task first-read-position
+  take read-order, like list, like number
+  take target-operand, like number
+
+  like number
+
+  mark private
+
+  save index, 0
+
+  walk read-order
+    take seen
+    fork test, is-equal(seen, target-operand)
+      hold
+        back index
+    save index, add(index, 1)
+  back -1
+
+form capture-table
+  mark shared
+  mark hide
+  link entries
+    like hash
+      like text
+      like text
+
+task set-capture-reason
+  take table, like capture-table
+  take index, like number
+  take reason, like text
+
+  mark private
+
+  save key, '{index}'
+
+  fork test, not(table.entries.has(key))
+    hold
+      table.entries.set(key, reason)
+
+# Build a strict left-to-right single-evaluation schedule for `operands` given
+# the template's `read-order` (list of operand indices in template appearance order).
+task schedule-operands
+  take operands, like list, like sequenced-operand
+  take read-order, like list, like number
+  take temporary-prefix, like text
+
+  like operand-schedule
+
+  save count, operands.length
+  save empty-bindings, like list, like setup-binding
+    make list
+  save fallback-references, like list, like text
+    make list
+
+  walk operands
+    take operand
+    fallback-references.push(operand.source-expression)
+
+  # 1. Fail closed if any short-circuit barrier would be evaluated outside its branch.
+  save check-index, 0
+
+  walk test
+    hook test, is-below(check-index, count)
+    hook hold
+      save operand, get(operands, check-index)
+      fork test, operand.profile.is-short-circuit-barrier
+        hold
+          fork test, is-above(operand.use-count, 1)
+            hold
+              back
+                make operand-schedule
+                  bind bindings, empty-bindings
+                  bind references, fallback-references
+                  bind preserves-order, false
+                  bind requires-fallback-call, true
+                  bind fallback-reason, 'short-circuit operand cannot be duplicated or hoisted'
+      fork test, and(operand.profile.has-borrow-conflict, later-operand-mutates-anything(operands, check-index))
+        hold
+          back
+            make operand-schedule
+              bind bindings, empty-bindings
+              bind references, fallback-references
+              bind preserves-order, false
+              bind requires-fallback-call, true
+              bind fallback-reason, 'exclusive borrow or receiver conflict with later mutating operand'
+      save check-index, add(check-index, 1)
+
+  # 2. Mark operands that require temporary capture.
+  save initial-entries
+    like hash
+      like text
+      like text
+    make hash
+  save capture-reasons
+    make capture-table
+      bind entries, initial-entries
+  save prefix-capture-ceiling, -1
+  save index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      save operand, get(operands, index)
+      save effectful, operand-has-observable-effect(operand.profile)
+
+      # Repeated non-constant operand must evaluate once.
+      fork test, and(is-above(operand.use-count, 1), not(operand.profile.is-constant))
+        hold
+          set-capture-reason(capture-reasons, index, 'repeated-use')
+          fork test, is-above(index, prefix-capture-ceiling)
+            hold
+              save prefix-capture-ceiling, index
+
+      # Unused effectful or throwing operand must still execute in order.
+      fork test, and(is-equal(operand.use-count, 0), effectful)
+        hold
+          set-capture-reason(capture-reasons, index, 'unused-effect')
+          fork test, is-above(index, prefix-capture-ceiling)
+            hold
+              save prefix-capture-ceiling, index
+
+      # Alias capture: variable read before a later mutating operand.
+      fork test, later-operand-may-mutate-variable(operands, index, operand.profile.reads-variable)
+        hold
+          set-capture-reason(capture-reasons, index, 'alias-capture')
+          fork test, is-above(index, prefix-capture-ceiling)
+            hold
+              save prefix-capture-ceiling, index
+
+      # Borrow preservation when operand is read more than once or reordered.
+      fork test, operand.profile.has-borrow-conflict
+        hold
+          set-capture-reason(capture-reasons, index, 'borrow-preservation')
+          fork test, is-above(index, prefix-capture-ceiling)
+            hold
+              save prefix-capture-ceiling, index
+      save index, add(index, 1)
+
+  # 3. Check order inversions in `read-order`: if operand `later-index > earlier-index`
+  # is read first, capture every operand up through `later-index` left-to-right.
+  save earlier-index, 0
+
+  walk test
+    hook test, is-below(earlier-index, count)
+    hook hold
+      save earlier, get(operands, earlier-index)
+      save earlier-pos, first-read-position(read-order, earlier-index)
+      save later-index, add(earlier-index, 1)
+      walk test
+        hook test, is-below(later-index, count)
+        hook hold
+          save later, get(operands, later-index)
+          save later-pos, first-read-position(read-order, later-index)
+          save inverted
+            and is-minimum(earlier-pos, 0)
+              and(is-minimum(later-pos, 0), is-below(later-pos, earlier-pos))
+          save either-sensitive
+            or operand-has-observable-effect(earlier.profile)
+              or operand-has-observable-effect(later.profile)
+                is-unequal(earlier.profile.reads-variable, '')
+          fork test, and(inverted, either-sensitive)
+            hold
+              fork test, or(earlier.profile.can-throw, later.profile.can-throw)
+                hold
+                  set-capture-reason(capture-reasons, earlier-index, 'throw-barrier')
+                  set-capture-reason(capture-reasons, later-index, 'throw-barrier')
+                miss
+                  set-capture-reason(capture-reasons, earlier-index, 'evaluation-order')
+                  set-capture-reason(capture-reasons, later-index, 'evaluation-order')
+              fork test, is-above(later-index, prefix-capture-ceiling)
+                hold
+                  save prefix-capture-ceiling, later-index
+          save later-index, add(later-index, 1)
+      save earlier-index, add(earlier-index, 1)
+
+  # 4. Close the left-to-right prefix: if operand `k` is captured into a setup
+  # binding, every non-constant earlier operand `j < k` that has observable
+  # effects or reads a variable must also be captured before `k` so setup
+  # evaluation never runs `k` ahead of `j`.
+  fork test, is-minimum(prefix-capture-ceiling, 0)
+    hold
+      save prefix-index, 0
+      walk test
+        hook test, is-maximum(prefix-index, prefix-capture-ceiling)
+        hook hold
+          save prefix-operand, get(operands, prefix-index)
+          fork test, not(prefix-operand.profile.is-constant)
+            hold
+              fork test, prefix-operand.profile.can-throw
+                hold
+                  set-capture-reason(capture-reasons, prefix-index, 'throw-barrier')
+                miss
+                  set-capture-reason(capture-reasons, prefix-index, 'evaluation-order')
+          save prefix-index, add(prefix-index, 1)
+
+  # 5. Materialize setup bindings in strict ascending operand order `0 .. count - 1`.
+  save bindings, like list, like setup-binding
+    make list
+  save references, like list, like text
+    make list
+  save emit-index, 0
+
+  walk test
+    hook test, is-below(emit-index, count)
+    hook hold
+      save operand, get(operands, emit-index)
+      save key, '{emit-index}'
+      fork test, capture-reasons.entries.has(key)
+        hold
+          save temporary-name, '{temporary-prefix}_{emit-index}'
+          bindings.push
+            make setup-binding
+              bind temporary-name, temporary-name
+              bind expression-text, operand.source-expression
+              bind operand-index, operand.operand-index
+              bind reason, capture-reasons.entries.get(key)
+          references.push(temporary-name)
+        miss
+          references.push(operand.source-expression)
+      save emit-index, add(emit-index, 1)
+
+  back
+    make operand-schedule
+      bind bindings, bindings
+      bind references, references
+      bind preserves-order, true
+      bind requires-fallback-call, false
+      bind fallback-reason, ''

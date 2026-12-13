@@ -38,17 +38,22 @@ load @term/base/float
   find to-decimal
   find to-number
 
+load @term/base/boolean
+  find not
+
 load @term/base/list
   find contains
 
 load @term/base/text
   find contains, name text-contains
   find starts-with
+  find ends-with
 
 load @term/base/path
   find join, name path-join
 
 load @term/base/file/blocking
+  find read, name read-file-text
   find write-path
 
 load @term/base/file/directory
@@ -56,6 +61,24 @@ load @term/base/file/directory
 
 load @term/base/test/temp
   find temp-folder
+
+load ../support/judging
+  find make-record
+  find empty-record
+  find read-field
+  find read-at
+  find truth
+
+load ../support/cli
+  find term-root, name workspace-base
+
+load @term/language-server/language-server
+  find language-server
+  find make-language-server
+  find uri-for
+
+load @term/language-server/request-loop
+  find dispatch
 
 task build-request
   take request-id, like number
@@ -543,3 +566,329 @@ test 'didOpen maps test-file diagnostics back to original lines and keeps symbol
   want hold, is-below(first-end-line, 15)
   want hold, is-below(second-start-line, 15)
   want hold, is-minimum(second-end-line, second-start-line)
+
+# ---- 12. Deferred didOpen non-blocking definition and CodeLens defaults ----
+
+task collect-deferred-message
+  take sink, like list, like dynamic
+
+  like dynamic
+
+  back
+    task
+      take message, like dynamic
+
+      like void
+
+      sink.push(message)
+
+task definition-target-uri
+  take answer, like dynamic
+
+  like text
+
+  fork test, not(truth(answer))
+    hold
+      back ''
+  save single, read-field(answer, 'uri')
+  fork test, truth(single)
+    hold
+      back '{single}'
+  save first, read-at(answer, 0)
+  fork test, truth(first)
+    hold
+      save first-uri, read-field(first, 'uri')
+      fork test, truth(first-uri)
+        hold
+          back '{first-uri}'
+  back ''
+
+task document-has-view
+  take server, like language-server
+  take uri, like text
+
+  like boolean
+
+  fork test, server.documents.has(uri)
+    miss
+      back false
+  save open-document, server.documents.get(uri)
+  sift open-document.view
+    case some
+      back true
+    case none
+      back false
+
+task document-has-timer
+  take server, like language-server
+  take uri, like text
+
+  like boolean
+
+  fork test, server.documents.has(uri)
+    miss
+      back false
+  save open-document, server.documents.get(uri)
+  sift open-document.timer
+    case some
+      back true
+    case none
+      back false
+
+form deferred-open-check
+  link open-reply-count, like number
+  link view-after-open, like boolean
+  link timer-after-open, like boolean
+  link path-uri, like text
+  link find-uri, like text
+  link view-after-definition, like boolean
+
+task run-deferred-open-check
+  mark async
+
+  like deferred-open-check
+
+  save workspace, make-fixture-workspace()
+  save helper-path, path-join(workspace, 'code/helper.term')
+  save caller-path, path-join(workspace, 'code/caller.term')
+  save helper-source
+    role term
+      task greet-person
+        take name, like text
+        like text
+        back name
+  save caller-source
+    role term
+      load ./helper
+        find greet-person
+
+      task run-greeting
+        like text
+        back greet-person('world')
+  write-path(helper-path, helper-source)
+  write-path(caller-path, caller-source)
+
+  save published, make list
+  save server
+    make-language-server
+      make-record(make list, 'debounce', 60000, 'send', collect-deferred-message(published))
+  save caller-uri, uri-for(caller-path)
+  save open-item
+    make-record(make list, 'uri', caller-uri, 'languageId', 'term', 'version', 1, 'text', caller-source)
+  save open-message
+    make-record
+      make list
+        'jsonrpc'
+        '2.0'
+        'method'
+        'textDocument/didOpen'
+        'params'
+        make-record(make list, 'textDocument', open-item)
+  save open-replies, wait dispatch(server, open-message)
+  save view-after-open, document-has-view(server, caller-uri)
+  save timer-after-open, document-has-timer(server, caller-uri)
+
+  # Jump on `./helper` (line 0, column 8) and `greet-person` (line 1, column 10) before debounce fires
+  save path-definition-message
+    make-record
+      make list
+        'jsonrpc'
+        '2.0'
+        'id'
+        101
+        'method'
+        'textDocument/definition'
+        'params'
+        make-record
+          make list
+            'textDocument'
+            make-record(make list, 'uri', caller-uri)
+            'position'
+            make-record(make list, 'line', 0, 'character', 8)
+  save path-replies, wait dispatch(server, path-definition-message)
+  save path-uri, definition-target-uri(read-field(read-at(path-replies, 0), 'result'))
+
+  save find-definition-message
+    make-record
+      make list
+        'jsonrpc'
+        '2.0'
+        'id'
+        102
+        'method'
+        'textDocument/definition'
+        'params'
+        make-record
+          make list
+            'textDocument'
+            make-record(make list, 'uri', caller-uri)
+            'position'
+            make-record(make list, 'line', 1, 'character', 10)
+  save find-replies, wait dispatch(server, find-definition-message)
+  save find-uri, definition-target-uri(read-field(read-at(find-replies, 0), 'result'))
+  save view-after-definition, document-has-view(server, caller-uri)
+
+  # Close immediately to clear the scheduled debounce timer
+  save close-message
+    make-record
+      make list
+        'jsonrpc'
+        '2.0'
+        'method'
+        'textDocument/didClose'
+        'params'
+        make-record(make list, 'textDocument', make-record(make list, 'uri', caller-uri))
+  wait dispatch(server, close-message)
+
+  back
+    make deferred-open-check
+      bind open-reply-count, open-replies.length
+      bind view-after-open, view-after-open
+      bind timer-after-open, timer-after-open
+      bind path-uri, path-uri
+      bind find-uri, find-uri
+      bind view-after-definition, view-after-definition
+
+form code-lens-check
+  link saw-run-test, like boolean
+  link saw-run-boot, like boolean
+  link saw-show-proof, like boolean
+  link disabled-count, like number
+  link package-default, like boolean
+
+task run-code-lens-check
+  mark async
+
+  like code-lens-check
+
+  save server, make-language-server(empty-record())
+  save document-uri, 'file:///codelens-regression.term'
+  save source
+    role term
+      task boot
+        like number
+        back 1
+
+      rule reflexive-check
+        seat value, like natural-number
+        show hold, is-equal(value, value)
+
+      test 'first check'
+        want hold, is-equal(boot(), 1)
+
+      test 'second check'
+        want hold, is-equal(boot(), 1)
+  save open-item
+    make-record(make list, 'uri', document-uri, 'languageId', 'term', 'version', 1, 'text', source)
+  wait
+    dispatch
+      server
+      make-record
+        make list
+          'jsonrpc'
+          '2.0'
+          'method'
+          'textDocument/didOpen'
+          'params'
+          make-record(make list, 'textDocument', open-item)
+
+  save lens-replies
+    wait
+      dispatch
+        server
+        make-record
+          make list
+            'jsonrpc'
+            '2.0'
+            'id'
+            201
+            'method'
+            'textDocument/codeLens'
+            'params'
+            make-record(make list, 'textDocument', make-record(make list, 'uri', document-uri))
+  save lenses, read-field(read-at(lens-replies, 0), 'result')
+  save saw-run-test, false
+  save saw-run-boot, false
+  save saw-show-proof, false
+  walk lenses
+    take lens, like dynamic
+    save command-record, read-field(lens, 'command')
+    save command-id, '{read-field(command-record, 'command')}'
+    save command-title, '{read-field(command-record, 'title')}'
+    fork test, or(is-equal(command-id, 'term.runTest'), text-contains(command-title, 'Run test'))
+      hold
+        save saw-run-test, true
+    fork test, is-equal(command-id, 'term.runBoot')
+      hold
+        save saw-run-boot, true
+    fork test, is-equal(command-id, 'term.showProof')
+      hold
+        save saw-show-proof, true
+
+  # Verify disabling term.codeLens.enable via workspace/didChangeConfiguration suppresses all lenses
+  save disable-configuration
+    make-record
+      make list
+        'settings'
+        make-record
+          make list
+            'term'
+            make-record(make list, 'codeLens', make-record(make list, 'enable', false))
+  wait
+    dispatch
+      server
+      make-record
+        make list
+          'jsonrpc'
+          '2.0'
+          'method'
+          'workspace/didChangeConfiguration'
+          'params'
+          disable-configuration
+  save disabled-replies
+    wait
+      dispatch
+        server
+        make-record
+          make list
+            'jsonrpc'
+            '2.0'
+            'id'
+            202
+            'method'
+            'textDocument/codeLens'
+            'params'
+            make-record(make list, 'textDocument', make-record(make list, 'uri', document-uri))
+  save disabled-lenses, read-field(read-at(disabled-replies, 0), 'result')
+
+  # Verify deck/language-server/package.json defaults term.codeLens.enable to false
+  save manifest-path, path-join(workspace-base(), 'deck/language-server/package.json')
+  save manifest-json, json-parse(read-file-text(manifest-path))
+  save properties
+    json-field(json-field(json-field(manifest-json, 'contributes'), 'configuration'), 'properties')
+  save code-lens-default, json-as-boolean(json-field(json-field(properties, 'term.codeLens.enable'), 'default'))
+
+  back
+    make code-lens-check
+      bind saw-run-test, saw-run-test
+      bind saw-run-boot, saw-run-boot
+      bind saw-show-proof, saw-show-proof
+      bind disabled-count, disabled-lenses.length
+      bind package-default, code-lens-default
+
+test 'deferred didOpen schedules analysis without blocking textual definition on load and find paths'
+  save checked, run-deferred-open-check()
+  want hold, is-equal(checked.open-reply-count, 0)
+  want hold, is-equal(checked.view-after-open, false)
+  want hold, checked.timer-after-open
+  want hold, ends-with(checked.path-uri, '/code/helper.term')
+  want hold, ends-with(checked.find-uri, '/code/helper.term')
+  want hold, is-equal(checked.view-after-definition, false)
+
+test 'codeLens omits redundant Run test lenses and package manifest defaults term.codeLens.enable to false'
+  save checked, run-code-lens-check()
+  want hold, is-equal(checked.saw-run-test, false)
+  want hold, checked.saw-run-boot
+  want hold, checked.saw-show-proof
+  want hold, is-equal(checked.disabled-count, 0)
+  want hold, is-equal(checked.package-default, false)

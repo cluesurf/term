@@ -67,11 +67,21 @@ enum regex {
         ) else {
             return []
         }
-        // counted on from where the search began, or from the text's start for a group a lookbehind found before it
+        // Captures can share the prefix before the match. Keep the original
+        // search offset as a fallback for captures inside lookbehind.
+        let anchor = found.range.location
+        var anchorIndex = startIndex
+        var base = from
+        var currentUnit = unit
+        while currentUnit < anchor && anchorIndex < scalars.endIndex {
+            currentUnit += scalars[anchorIndex].value > 0xFFFF ? 2 : 1
+            anchorIndex = scalars.index(after: anchorIndex)
+            base += 1
+        }
         func toPoint(_ at: Int) -> Int {
-            var u = at < unit ? 0 : unit
-            var p = at < unit ? 0 : from
-            var idx = at < unit ? scalars.startIndex : startIndex
+            var u = at >= anchor ? currentUnit : (at < unit ? 0 : unit)
+            var p = at >= anchor ? base : (at < unit ? 0 : from)
+            var idx = at >= anchor ? anchorIndex : (at < unit ? scalars.startIndex : startIndex)
             while u < at && idx < scalars.endIndex {
                 u += scalars[idx].value > 0xFFFF ? 2 : 1
                 idx = scalars.index(after: idx)
@@ -80,7 +90,10 @@ enum regex {
             return p
         }
         var out: [Int] = []
-        for group in 0..<found.numberOfRanges {
+        out.reserveCapacity(2 * found.numberOfRanges)
+        out.append(base)
+        out.append(toPoint(anchor + found.range.length))
+        for group in 1..<found.numberOfRanges {
             let span = found.range(at: group)
             if span.location == NSNotFound {
                 out.append(-1)

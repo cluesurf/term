@@ -16,8 +16,12 @@
 # Ported from ir/mir-lower.ts (self-hosting, 2026-10-05). The temps counted and the
 # heap names classified are a
 # `mark shared` record every step adds to.
+load @term/base/hash
+  find hash
+
 load @term/base/list
   find list
+  find get
 
 load @term/base/maybe
   find maybe
@@ -41,10 +45,29 @@ form lowered
   link insts, like list, like inst
   link heap, like list, like text
 
+# Detailed liveness and reuse-safety report over one lowered function body.
+# Captures loop backedges, exceptional exits, suspension points, and closure
+# captures so destructive reuse only fires on provably safe variables.
+form mir-liveness-summary
+  link lowered, like lowered
+  link live-across-backedge, like list, like text
+  link live-across-exception, like list, like text
+  link live-across-suspension, like list, like text
+  link captured-variables, like list, like text
+  link reuse-blocked, like list, like text
+  link safe-for-destructive-reuse, like boolean
+
 form lowering-state
   mark shared
   link heap, like list, like text
   link counter, like number
+  link backedge-live, like list, like text
+  link exception-live, like list, like text
+  link suspension-live, like list, like text
+  link captured, like list, like text
+  link has-loop-exit, like boolean
+  link has-exceptional-exit, like boolean
+  link has-suspension, like boolean
 
 # a parameter as the lowering reads it: its name and its type
 form mir-param
@@ -77,6 +100,46 @@ task is-heap-type
     case none
       back false
 
+form name-collector
+  mark shared
+  link items, like list, like text
+
+task make-name-collector
+  like name-collector
+
+  mark private
+
+  save empty, like list, like text
+    make list
+  back make name-collector, bind items, empty
+
+task record-unique-name
+  take collector, like name-collector
+  take name, like text
+
+  like void
+
+  mark private
+
+  fork test, or(is-equal(name, ''), collector.items.contains(name))
+    hold
+      back
+  collector.items.push(name)
+
+task append-unique-name
+  take target, like list, like text
+  take name, like text
+
+  like list, like text
+
+  mark private
+
+  fork test, or(is-equal(name, ''), target.contains(name))
+    hold
+      back target
+  target.push(name)
+  back target
+
 task add-heap
   take state, like lowering-state
   take name, like text
@@ -85,12 +148,264 @@ task add-heap
 
   mark private
 
-  walk state.heap
-    take one
-    fork test, is-equal(one, name)
-      hold
-        back
-  push(state.heap, name)
+  save state.heap, append-unique-name(state.heap, name)
+
+task element-type-of-iterable
+  take given, like maybe, like type
+
+  like maybe, like type
+
+  mark private
+
+  sift given
+    case some
+      link known
+      sift known
+        case array
+          link element
+          back make some, element
+        miss back make none
+    case none
+      back make none
+
+task collect-expression-reads
+  take node, like expression
+  take bound
+    like hash
+      like text
+      like boolean
+  take into, like name-collector
+
+  mark private
+
+  mark roam
+
+  sift node
+    case variable
+      link name
+      fork test, not(bound.has(name))
+        hold
+          record-unique-name(into, name)
+    case unary
+      link operand
+      collect-expression-reads(operand, bound, into)
+    case binary
+      link left
+      link right
+      collect-expression-reads(left, bound, into)
+      collect-expression-reads(right, bound, into)
+    case call
+      link callee
+      link args
+      collect-expression-reads(callee, bound, into)
+      walk args
+        take argument
+        collect-expression-reads(argument, bound, into)
+    case member
+      link target
+      link index
+      collect-expression-reads(target, bound, into)
+      sift index
+        case some
+          link dynamic-index
+          collect-expression-reads(dynamic-index, bound, into)
+        case none
+          save bound, bound
+    case array
+      link items
+      walk items
+        take item
+        collect-expression-reads(item, bound, into)
+    case map
+      link entries
+      walk entries
+        take entry
+        collect-expression-reads(entry.key, bound, into)
+        collect-expression-reads(entry.value, bound, into)
+    case record
+      link fields
+      link positional
+      walk fields
+        take field
+        collect-expression-reads(field.value, bound, into)
+      walk positional
+        take item
+        collect-expression-reads(item, bound, into)
+    case template
+      link parts
+      walk parts
+        take part
+        sift part
+          case value
+            link inner
+            collect-expression-reads(inner, bound, into)
+          case chunk
+            save bound, bound
+    case await
+      link expr
+      collect-expression-reads(expr, bound, into)
+    case conditional
+      link branches
+      link otherwise
+      walk branches
+        take branch
+        collect-expression-reads(branch.cond, bound, into)
+        collect-expression-reads(branch.value, bound, into)
+      sift otherwise
+        case some
+          link fallback
+          collect-expression-reads(fallback, bound, into)
+        case none
+          save bound, bound
+    case closure
+      link params
+      link body
+      save inner-bound
+        like hash
+          like text
+          like boolean
+        make hash
+      walk bound.keys()
+        take key
+        inner-bound.set(key, true)
+      walk params
+        take parameter
+        inner-bound.set(parameter.name, true)
+      collect-block-reads(body, inner-bound, into)
+    miss save bound, bound
+
+task collect-block-reads
+  take statements, like list, like statement
+  take bound
+    like hash
+      like text
+      like boolean
+  take into, like name-collector
+
+  mark private
+
+  mark roam
+
+  save scoped
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk bound.keys()
+    take key
+    scoped.set(key, true)
+  walk statements
+    take current
+    sift current
+      case let
+        link name
+        link init
+        collect-expression-reads(init, scoped, into)
+        scoped.set(name, true)
+      case assign
+        link target
+        link value
+        collect-expression-reads(target, scoped, into)
+        collect-expression-reads(value, scoped, into)
+      case expression
+        link expr
+        collect-expression-reads(expr, scoped, into)
+      case return
+        link value
+        sift value
+          case some
+            link returned
+            collect-expression-reads(returned, scoped, into)
+          case none
+            save scoped, scoped
+      case throw
+        link value
+        collect-expression-reads(value, scoped, into)
+      case if
+        link branches
+        link otherwise
+        walk branches
+          take branch
+          collect-expression-reads(branch.cond, scoped, into)
+          collect-block-reads(branch.body, scoped, into)
+        sift otherwise
+          case some
+            link fallback-body
+            collect-block-reads(fallback-body, scoped, into)
+          case none
+            save scoped, scoped
+      case while
+        link cond
+        link body
+        collect-expression-reads(cond, scoped, into)
+        collect-block-reads(body, scoped, into)
+      case for-each
+        link item
+        link index
+        link iterable
+        link body
+        collect-expression-reads(iterable, scoped, into)
+        save loop-bound
+          like hash
+            like text
+            like boolean
+          make hash
+        walk scoped.keys()
+          take key
+          loop-bound.set(key, true)
+        loop-bound.set(item, true)
+        fork test, is-unequal(index, '')
+          hold
+            loop-bound.set(index, true)
+        collect-block-reads(body, loop-bound, into)
+      case match
+        link subject
+        link cases
+        link otherwise
+        collect-expression-reads(subject, scoped, into)
+        walk cases
+          take arm
+          save arm-bound
+            like hash
+              like text
+              like boolean
+            make hash
+          walk scoped.keys()
+            take key
+            arm-bound.set(key, true)
+          walk arm.binds
+            take bound-name
+            arm-bound.set(bound-name, true)
+          collect-block-reads(arm.body, arm-bound, into)
+        sift otherwise
+          case some
+            link fallback-body
+            collect-block-reads(fallback-body, scoped, into)
+          case none
+            save scoped, scoped
+      case guard
+        link body
+        link catch
+        collect-block-reads(body, scoped, into)
+        sift catch
+          case some
+            link clause
+            save catch-bound
+              like hash
+                like text
+                like boolean
+              make hash
+            walk scoped.keys()
+              take key
+              catch-bound.set(key, true)
+            fork test, is-unequal(clause.name, '')
+              hold
+                catch-bound.set(clause.name, true)
+            collect-block-reads(clause.body, catch-bound, into)
+          case none
+            save scoped, scoped
+      miss save scoped, scoped
 
 task mark-heap
   take state, like lowering-state
@@ -247,12 +562,83 @@ task flatten
       back temp-of(call-value('member', one-text(step.name)), kind, step.out, state)
     case await
       save step, flatten(expr, out, state)
+      save state.has-suspension, true
+      walk state.heap
+        take live-name
+        save state.suspension-live, append-unique-name(state.suspension-live, live-name)
       back temp-of(call-value('await', one-text(step.name)), kind, step.out, state)
+    case closure
+      link params
+      link body
+      save local-bound
+        like hash
+          like text
+          like boolean
+        make hash
+      walk params
+        take parameter
+        local-bound.set(parameter.name, true)
+      save free-variables, make-name-collector()
+      collect-block-reads(body, local-bound, free-variables)
+      walk free-variables.items
+        take captured-name
+        save state.captured, append-unique-name(state.captured, captured-name)
+      back always-heap(call-value('capture', free-variables.items), out, state)
+    case map
+      link entries
+      save arg-names, like list, like text
+        make list
+      save written, out
+      walk entries
+        take entry
+        save key-step, flatten(entry.key, written, state)
+        save written, key-step.out
+        arg-names.push(key-step.name)
+        save value-step, flatten(entry.value, written, state)
+        save written, value-step.out
+        arg-names.push(value-step.name)
+      back always-heap(make-of('map', arg-names), written, state)
+    case template
+      link parts
+      save arg-names, like list, like text
+        make list
+      save written, out
+      walk parts
+        take part
+        sift part
+          case value
+            link inner
+            save part-step, flatten(inner, written, state)
+            save written, part-step.out
+            arg-names.push(part-step.name)
+          case chunk
+            save written, written
+      back temp-of(call-value('template', arg-names), kind, written, state)
+    case conditional
+      link branches
+      link otherwise
+      save arg-names, like list, like text
+        make list
+      save written, out
+      walk branches
+        take branch
+        save cond-step, flatten(branch.cond, written, state)
+        save written, cond-step.out
+        arg-names.push(cond-step.name)
+        save val-step, flatten(branch.value, written, state)
+        save written, val-step.out
+        arg-names.push(val-step.name)
+      sift otherwise
+        case some
+          link fallback
+          save alt-step, flatten(fallback, written, state)
+          save written, alt-step.out
+          arg-names.push(alt-step.name)
+        case none
+          save written, written
+      back temp-of(call-value('conditional', arg-names), kind, written, state)
     miss
-      # map / conditional / closure / template / hole: model as an opaque value,
-      # heap-classified by its type so a
-      # heap-producing form is still tracked even though its internal structure is
-      # not lowered here
+      # hole: model as an opaque value, heap-classified by its type
       back literal-of(kind, out, state)
 
 # the instructions a flatten wrote, and the name holding the value: a list handed in
@@ -379,15 +765,109 @@ task lower-block
         save out, step.out
         push(out, step.made)
       case while
-        # the condition is a copyable boolean; model it once (the MIR is a liveness
-        # model, not executed)
+        # Model loop condition reads both at header entry and on the back-edge so
+        # heap variables tested by `cond` or read across iterations stay live.
+        save empty-bound
+          like hash
+            like text
+            like boolean
+          make hash
+        save condition-reads, make-name-collector()
+        collect-expression-reads(cond, empty-bound, condition-reads)
+        save body-reads, make-name-collector()
+        collect-block-reads(body, empty-bound, body-reads)
+        walk condition-reads.items
+          take cond-var
+          save state.backedge-live, append-unique-name(state.backedge-live, cond-var)
+        walk body-reads.items
+          take body-var
+          save state.backedge-live, append-unique-name(state.backedge-live, body-var)
         save step, flatten(cond, out, state)
         save out, step.out
+        save lowered-body, lower-block(body, state)
+        fork test, is-above(condition-reads.items.length, 0)
+          hold
+            save backedge-step, flatten(cond, lowered-body, state)
+            save lowered-body, backedge-step.out
         save looped
           make inst.while
             bind cond, step.name
-            bind body, lower-block(body, state)
+            bind body, lowered-body
         push(out, looped)
+      case for-each
+        link item
+        link iterable
+        link body, name loop-body
+        save empty-bound
+          like hash
+            like text
+            like boolean
+          make hash
+        save loop-reads, make-name-collector()
+        collect-expression-reads(iterable, empty-bound, loop-reads)
+        collect-block-reads(loop-body, empty-bound, loop-reads)
+        walk loop-reads.items
+          take loop-var
+          fork test, is-unequal(loop-var, item)
+            hold
+              save state.backedge-live, append-unique-name(state.backedge-live, loop-var)
+        save iter-step, flatten(iterable, out, state)
+        save out, iter-step.out
+        mark-heap(state, item, element-type-of-iterable(expression-type(iterable)))
+        save looped
+          make inst.for-each
+            bind item, item
+            bind iterable, iter-step.name
+            bind body, lower-block(loop-body, state)
+        push(out, looped)
+      case guard
+        link body, name try-body
+        link catch
+        save state.has-exceptional-exit, true
+        save lowered-try, lower-block(try-body, state)
+        save lowered-catch, like list, like inst
+          make list
+        sift catch
+          case some
+            link clause
+            save empty-bound
+              like hash
+                like text
+                like boolean
+              make hash
+            save catch-reads, make-name-collector()
+            collect-block-reads(clause.body, empty-bound, catch-reads)
+            walk catch-reads.items
+              take catch-var
+              fork test, is-unequal(catch-var, clause.name)
+                hold
+                  save state.exception-live, append-unique-name(state.exception-live, catch-var)
+            fork test, is-unequal(clause.name, '')
+              hold
+                add-heap(state, clause.name)
+            save lowered-catch, lower-block(clause.body, state)
+          case none
+            save lowered-catch, lowered-catch
+        save guard-cond, fresh(state)
+        push(out, let-of(guard-cond, literal-value()))
+        push out
+          make inst.if
+            bind cond, guard-cond
+            bind then, lowered-try
+            bind else, lowered-catch
+      case throw
+        link value, name thrown
+        save state.has-exceptional-exit, true
+        save step, flatten(thrown, out, state)
+        save out, step.out
+        walk state.heap
+          take live-name
+          save state.exception-live, append-unique-name(state.exception-live, live-name)
+        push(out, make inst.return, bind name, step.name)
+      case break
+        save state.has-loop-exit, true
+      case continue
+        save state.has-loop-exit, true
       case match
         save step, flatten(subject, out, state)
         save out, step.out
@@ -410,8 +890,7 @@ task lower-block
             bind arms, arms
         push(out, matched)
       miss
-        # throw / hold / break / continue / exit / debug / function: no heap binding
-        # to track here
+        # hold / exit / debug / function: no heap binding to track here
         save nothing, 0
 
   back out
@@ -462,16 +941,40 @@ task lower-if
       bind out, step.out
       bind made, made
 
+task make-lowering-state
+  like lowering-state
+
+  mark private
+
+  save empty-heap, like list, like text
+    make list
+  save empty-backedge, like list, like text
+    make list
+  save empty-exception, like list, like text
+    make list
+  save empty-suspension, like list, like text
+    make list
+  save empty-captured, like list, like text
+    make list
+  back
+    make lowering-state
+      bind heap, empty-heap
+      bind counter, 0
+      bind backedge-live, empty-backedge
+      bind exception-live, empty-exception
+      bind suspension-live, empty-suspension
+      bind captured, empty-captured
+      bind has-loop-exit, false
+      bind has-exceptional-exit, false
+      bind has-suspension, false
+
 task lower-to-mir
   take body, like list, like statement
   take params, like list, like mir-param
 
   like lowered
 
-  save state
-    make lowering-state
-      bind heap, make list
-      bind counter, 0
+  save state, make-lowering-state()
   # a heap-typed parameter is owned on entry and must be in the RC set
   walk params
     take param
@@ -482,3 +985,62 @@ task lower-to-mir
     make lowered
       bind insts, insts
       bind heap, state.heap
+
+# Lower a function body to MIR and compute exact reuse-blocking liveness sets
+# across loop backedges, exceptional exits, `await` suspensions, and captures.
+task analyze-mir-liveness
+  take body, like list, like statement
+  take params, like list, like mir-param
+
+  like mir-liveness-summary
+
+  save state, make-lowering-state()
+
+  walk params
+    take param
+    mark-heap(state, param.name, param.type)
+  save insts, lower-block(body, state)
+  save blocked, like list, like text
+    make list
+
+  walk state.backedge-live
+    take name
+    save blocked, append-unique-name(blocked, name)
+  walk state.exception-live
+    take name
+    save blocked, append-unique-name(blocked, name)
+  walk state.suspension-live
+    take name
+    save blocked, append-unique-name(blocked, name)
+  walk state.captured
+    take name
+    save blocked, append-unique-name(blocked, name)
+  save result-lowered
+    make lowered
+      bind insts, insts
+      bind heap, state.heap
+  save destructive-safe
+    and not(state.has-exceptional-exit)
+      and(not(state.has-suspension), not(state.has-loop-exit))
+  back
+    make mir-liveness-summary
+      bind lowered, result-lowered
+      bind live-across-backedge, state.backedge-live
+      bind live-across-exception, state.exception-live
+      bind live-across-suspension, state.suspension-live
+      bind captured-variables, state.captured
+      bind reuse-blocked, blocked
+      bind safe-for-destructive-reuse, destructive-safe
+
+# True when `variable-name` is not live across a loop backedge, exceptional
+# exit, `await` suspension point, or closure capture.
+task is-variable-reuse-safe
+  take summary, like mir-liveness-summary
+  take variable-name, like text
+
+  like boolean
+
+  fork test, is-equal(variable-name, '')
+    hold
+      back false
+  back not(summary.reuse-blocked.contains(variable-name))

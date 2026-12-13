@@ -333,48 +333,219 @@ task set-async-write
 
   save cache.async-write, enabled
 
-# A TEXT'S LENGTH IN UTF-16 UNITS, the length a key field is prefixed with. The keys
-# are the original's on every
-# backend, so a store one compiler wrote is read by every other.
-#
-# Without a walk when the text holds no astral character, which is nearly every key
-# field: an astral character is four
-# bytes of UTF-8 and one character, so a text whose UTF-8 is under three bytes
-# longer than its characters holds none,
-# and then its units are its characters (every ASCII text among them). Walking every
-# character made a corpus text's key
-# cost twice the original's `text.length` (item term-self-host-001-0345)
+# Native UTF-16 code-unit length with zero `split` allocation across all backends:
+# O(1) `.length` on Node, Browser, and Kotlin; O(1) ASCII fast path + zero-alloc
+# `encode_utf16().count()` on Rust; `.utf16.count` on Swift.
+bind utf16-units-native, take value, like text
+  like number
+  case node
+    role typescript
+      ({value}).length
+  case browser
+    role typescript
+      ({value}).length
+  case rust
+    role rust
+      ({
+        let text_slice: &str = AsRef::<str>::as_ref(&({value}));
+        if text_slice.is_ascii() {
+          text_slice.len() as i64
+        } else {
+          text_slice.encode_utf16().count() as i64
+        }
+      })
+  case swift
+    role swift
+      ({value}).utf16.count
+  case kotlin
+    role kotlin
+      ({value}).length.toLong()
+
+# Open an incremental SHA-256 stream handle on Node, Rust, Swift, and Kotlin so
+# `hash-fields` feeds length-prefixed field sequences directly into SHA-256 without
+# constructing concatenated temporary strings. Returns a sentinel on environments
+# without synchronous native crypto so callers fall back cleanly to `hash-key`.
+bind open-sha256-stream
+  like dynamic
+  case node
+    role typescript
+      (() => {
+        const builtIn = typeof process !== "undefined" && typeof process.getBuiltinModule === "function"
+          ? (process.getBuiltinModule("node:crypto") as { createHash?: (algorithm: string) => unknown } | undefined)
+          : undefined;
+        return builtIn && typeof builtIn.createHash === "function" ? builtIn.createHash("sha256") : null;
+      })()
+  case browser
+    role typescript
+      null
+  case rust
+    role rust
+      ({
+        use ::sha2::{Digest as TermFieldDigest, Sha256 as TermFieldSha256};
+        std::rc::Rc::new(std::cell::RefCell::new(TermFieldSha256::new())) as std::rc::Rc<dyn std::any::Any>
+      })
+  case swift
+    load 'Foundation'
+    load 'CryptoKit'
+    role swift
+      ({ () -> Any in
+        var hasher = CryptoKit.SHA256()
+        let step: (String?) -> String = { piece in
+          if let text = piece {
+            hasher.update(data: Foundation.Data(text.utf8))
+            return ""
+          }
+          let hex: [Character] = Array("0123456789abcdef")
+          var out = ""
+          out.reserveCapacity(32)
+          for byte in hasher.finalize().prefix(16) {
+            out.append(hex[Int(byte >> 4)])
+            out.append(hex[Int(byte & 15)])
+          }
+          return out
+        }
+        return step
+      })()
+  case kotlin
+    role kotlin
+      (java.security.MessageDigest.getInstance("SHA-256") as Any)
+
+bind update-sha256-stream, take stream, like dynamic
+  take chunk, like text
+  like boolean
+  case node
+    role typescript
+      ((hasher: { update: (data: string) => unknown } | null, piece: string): boolean => {
+        if (!hasher) return false;
+        hasher.update(piece);
+        return true;
+      })({stream}, {chunk})
+  case browser
+    role typescript
+      false
+  case rust
+    role rust
+      ({
+        use ::sha2::{Digest as TermFieldDigest, Sha256 as TermFieldSha256};
+        if let Some(cell) = ({stream}).downcast_ref::<std::cell::RefCell<TermFieldSha256>>() {
+          cell.borrow_mut().update(AsRef::<str>::as_ref(&({chunk})).as_bytes());
+          true
+        } else {
+          false
+        }
+      })
+  case swift
+    role swift
+      ({ (box: Any, piece: String) -> Bool in
+        guard let step = box as? (String?) -> String else { return false }
+        _ = step(piece)
+        return true
+      })({stream}, {chunk})
+  case kotlin
+    role kotlin
+      kotlin.run {
+        val md = ({stream}) as? java.security.MessageDigest ?: return@run false
+        val encoder = Charsets.UTF_8.newEncoder()
+          .onMalformedInput(java.nio.charset.CodingErrorAction.REPLACE)
+          .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPLACE)
+          .replaceWith(kotlin.byteArrayOf(0xEF.toByte(), 0xBF.toByte(), 0xBD.toByte()))
+        val encoded = encoder.encode(java.nio.CharBuffer.wrap({chunk}))
+        val bytes = ByteArray(encoded.remaining())
+        encoded.get(bytes)
+        md.update(bytes)
+        true
+      }
+
+bind finish-sha256-stream, take stream, like dynamic
+  like text
+  case node
+    role typescript
+      ((hasher: { digest: (encoding: string) => string } | null): string => {
+        if (!hasher) return "";
+        return hasher.digest("hex").slice(0, 32);
+      })({stream})
+  case browser
+    role typescript
+      ""
+  case rust
+    role rust
+      ({
+        use ::sha2::{Digest as TermFieldDigest, Sha256 as TermFieldSha256};
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        if let Some(cell) = ({stream}).downcast_ref::<std::cell::RefCell<TermFieldSha256>>() {
+          let digest = cell.borrow().clone().finalize();
+          let mut out = String::with_capacity(32);
+          for byte in digest.iter().take(16) {
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 15) as usize] as char);
+          }
+          out
+        } else {
+          String::new()
+        }
+      })
+  case swift
+    role swift
+      ({ (box: Any) -> String in
+        guard let step = box as? (String?) -> String else { return "" }
+        return step(nil)
+      })({stream})
+  case kotlin
+    role kotlin
+      kotlin.run {
+        val md = ({stream}) as? java.security.MessageDigest ?: return@run ""
+        val digest = md.digest()
+        val hex = "0123456789abcdef"
+        val out = StringBuilder(32)
+        var index = 0
+        while (index < 16) {
+          val value = digest[index].toInt() and 0xff
+          out.append(hex[value ushr 4])
+          out.append(hex[value and 15])
+          index += 1
+        }
+        out.toString()
+      }
+
+# A text's length in UTF-16 code units, the length a key field is prefixed with.
+# Zero-allocation on every backend so composite keys agree across all targets.
 task utf16-units
-  take text, like text
+  take value, like text
 
   like number
 
-  mark private
+  back utf16-units-native(value)
 
-  save chars, text.length
-
-  fork test, is-below(byte-count(text), add(chars, 3))
-    hold
-      back chars
-  save units, 0
-
-  walk split(text, '')
-    take char
-    fork test, is-above(char-code-at(char, 0), 65535)
-      hold
-        save units, add(units, 2)
-      miss
-        save units, add(units, 1)
-  back units
-
-# join fields into one hash input with length prefixes, so no concatenation is
-# ambiguous (`a` + `bc` cannot collide
-# with `ab` + `c`). Use for any composite key
+# Hash a sequence of fields with UTF-16 length prefixes (`<units>:<field>`) so no
+# boundary can collide (`a` + `bc` never collides with `ab` + `c`). Feeds each
+# field incrementally into SHA-256 without building giant concatenated strings.
 task hash-fields
   take fields, like list, like text
 
   like text
 
+  save stream, open-sha256-stream()
+  save active, true
+
+  walk fields
+    take field
+    fork test, active
+      hold
+        save prefix, '{utf16-units(field)}:'
+        fork test, not(update-sha256-stream(stream, prefix))
+          hold
+            save active, false
+        fork test, active
+          hold
+            fork test, not(update-sha256-stream(stream, field))
+              hold
+                save active, false
+  fork test, active
+    hold
+      save digest, finish-sha256-stream(stream)
+      fork test, is-unequal(digest, '')
+        hold
+          back digest
   save parts, make list
 
   walk fields

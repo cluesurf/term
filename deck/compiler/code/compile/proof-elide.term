@@ -91,7 +91,37 @@ load ./lowered-members
 load ./node-query
   find variable-name-of
 
+load ../ir/operation
+  find operation-registry
+  find make-operation-registry
+  find register-program-operations
+  find is-resolved-bitwise-and
+  find is-base-bit-file
+
 # ---- public forms and query API ----
+# Proven TypeScript / JavaScript lowering classification for resolved `@term/base/bit.bitwise-and`.
+form bit-and-lowering
+  case mask31
+  case signed-pair
+  case mask32
+  case fallback
+
+# Render a `bit-and-lowering` classification as its canonical rule label.
+task bit-and-lowering-name
+  take rule, like bit-and-lowering
+
+  like text
+
+  sift rule
+    case mask31
+      back 'mask31'
+    case signed-pair
+      back 'signed-pair'
+    case mask32
+      back 'mask32'
+    case fallback
+      back 'fallback'
+
 form elision-facts
   link safe-arith-keys
     like hash
@@ -112,6 +142,13 @@ form elision-facts
     like hash
       like text
       like boolean
+  link bit-and-lowerings
+    like hash
+      like text
+      like bit-and-lowering
+    need false
+  link elided-bit-and-count, like number
+    need false
 
 task span-key
   take file, like text
@@ -176,9 +213,52 @@ task is-function-proven-overflow-free
 
   back facts.proven-functions.get-or-default(fn-name, false)
 
+# Return the proven lowering rule for a resolved `@term/base/bit.bitwise-and` call
+# at `at`, or `fallback` whenever unproven or shadowed.
+task bit-and-rule-of
+  take facts, like elision-facts
+  take at, like span
+
+  like bit-and-lowering
+
+  save key, span-key-of(at)
+
+  fork test, facts.bit-and-lowerings.has(key)
+    hold
+      back facts.bit-and-lowerings.get(key)
+  back make bit-and-lowering.fallback
+
+# Return the proven `bitwise-and` lowering rule name (`mask31`, `signed-pair`,
+# `mask32`, or `fallback`) for the call at `at`.
+task bit-and-rule-text
+  take facts, like elision-facts
+  take at, like span
+
+  like text
+
+  back bit-and-lowering-name(bit-and-rule-of(facts, at))
+
+# True when `at` has a certified fast `bitwise-and` lowering (`mask31`,
+# `signed-pair`, or `mask32`) rather than `fallback`.
+task has-proven-bit-and-rule
+  take facts, like elision-facts
+  take at, like span
+
+  like boolean
+
+  sift bit-and-rule-of(facts, at)
+    case fallback
+      back false
+    miss back true
+
 task empty-elision-facts
   like elision-facts
 
+  save empty-bit-and
+    like hash
+      like text
+      like bit-and-lowering
+    make hash
   back
     make elision-facts
       bind safe-arith-keys, make hash
@@ -188,6 +268,8 @@ task empty-elision-facts
       bind elided-index-count, 0
       bind elided-div-count, 0
       bind proven-functions, make hash
+      bind bit-and-lowerings, empty-bit-and
+      bind elided-bit-and-count, 0
 
 task safe-float-from-big-integer
   take value, like big-integer
@@ -772,6 +854,119 @@ task width-interval
       back make-range(-2147483648.0, 2147483647.0)
   back make unknown
 
+# ---- verified bitwise-and lowering and -2^53 soundness guard ----
+task interval-within
+  take value, like interval
+  take lower-limit, like float
+  take upper-limit, like float
+
+  like boolean
+
+  mark private
+
+  sift value
+    case range
+      link lo
+      link hi
+      fork test, and(is-finite(lo), is-finite(hi))
+        hold
+          back
+            and is-maximum(lo, hi)
+              and(is-minimum(lo, lower-limit), is-maximum(hi, upper-limit))
+      back false
+    miss back false
+
+# Classify a resolved `@term/base/bit.bitwise-and` call from its operand intervals:
+#
+# - `mask31`: either operand proven in `[0, 2147483647]` -> `a & b`
+# - `signed-pair`: both operands proven in `[-2147483648, 2147483647]` -> `a & b`
+# - `mask32`: either operand proven in `[0, 4294967295]` -> `(a & b) >>> 0`
+# - `fallback`: shared checked helper
+task classify-bit-and-intervals
+  take left, like interval
+  take right, like interval
+
+  like bit-and-lowering
+
+  save left-mask31, interval-within(left, 0.0, 2147483647.0)
+  save right-mask31, interval-within(right, 0.0, 2147483647.0)
+
+  fork test, or(left-mask31, right-mask31)
+    hold
+      back make bit-and-lowering.mask31
+  save left-signed32, interval-within(left, -2147483648.0, 2147483647.0)
+  save right-signed32, interval-within(right, -2147483648.0, 2147483647.0)
+
+  fork test, and(left-signed32, right-signed32)
+    hold
+      back make bit-and-lowering.signed-pair
+  save left-mask32, interval-within(left, 0.0, 4294967295.0)
+  save right-mask32, interval-within(right, 0.0, 4294967295.0)
+
+  fork test, or(left-mask32, right-mask32)
+    hold
+      back make bit-and-lowering.mask32
+  back make bit-and-lowering.fallback
+
+task mask-upper-bound
+  take left, like interval
+  take right, like interval
+
+  like float
+
+  mark private
+
+  save bound, 4294967295.0
+
+  sift left
+    case range
+      link lo, name left-lo
+      link hi, name left-hi
+      fork test, and(is-finite(left-lo), and(is-finite(left-hi), and(is-minimum(left-lo, 0.0), is-maximum(left-hi, 4294967295.0))))
+        hold
+          save bound, min-float(bound, left-hi)
+    miss noop()
+  sift right
+    case range
+      link lo, name right-lo
+      link hi, name right-hi
+      fork test, and(is-finite(right-lo), and(is-finite(right-hi), and(is-minimum(right-lo, 0.0), is-maximum(right-hi, 4294967295.0))))
+        hold
+          save bound, min-float(bound, right-hi)
+    miss noop()
+  back bound
+
+# Result interval for resolved `@term/base/bit.bitwise-and`.
+#
+# Mandatory `-2^53` soundness guard:
+# `bitwise-and(-9007199254740991, -2)` produces `-9007199254740992` (`-2^53`),
+# which lies strictly below `-9007199254740991` (`Number.MIN_SAFE_INTEGER`).
+# Therefore unmasked `bitwise-and` NEVER infers `[-9007199254740991, 9007199254740991]`:
+# unless at least one operand is proven non-negative (`mask31`/`mask32`) or both
+# operands are signed 32-bit, we widen the lower bound to `-9007199254740992.0`
+# (which widens below `safe-min()` in `make-range`) so downstream `+`, `-`, `*`
+# remain checked.
+task interval-bit-and
+  take left, like interval
+  take right, like interval
+
+  like interval
+
+  mark private
+
+  fork test, or(is-empty-interval(left), is-empty-interval(right))
+    hold
+      back make empty
+  sift classify-bit-and-intervals(left, right)
+    case mask31
+      back make-range(0.0, mask-upper-bound(left, right))
+    case mask32
+      back make-range(0.0, mask-upper-bound(left, right))
+    case signed-pair
+      back make-range(-2147483648.0, 2147483647.0)
+    case fallback
+      back make-range(-9007199254740992.0, 9007199254740991.0)
+
 # ---- flow environment and relational bounds ----
 form flow-env
   mark shared
@@ -793,12 +988,14 @@ form flow-env
     like hash
       like text
       like boolean
+  link operations, like operation-registry
 
 task empty-env-with
   take user-functions
     like hash
       like text
       like boolean
+  take operations, like operation-registry
 
   like flow-env
 
@@ -812,6 +1009,7 @@ task empty-env-with
       bind length-aliases, make hash
       bind offsets, make-labeled-union-find()
       bind user-functions, user-functions
+      bind operations, operations
 
 task unreachable-env
   like flow-env
@@ -826,6 +1024,7 @@ task unreachable-env
       bind length-aliases, make hash
       bind offsets, make-labeled-union-find()
       bind user-functions, make hash
+      bind operations, make-operation-registry()
 
 task clone-env
   take env, like flow-env
@@ -857,6 +1056,7 @@ task clone-env
       bind length-aliases, aliases
       bind offsets, clone-labeled-union-find(env.offsets)
       bind user-functions, env.user-functions
+      bind operations, env.operations
 
 task len-key
   take list-key, like text
@@ -1085,7 +1285,7 @@ task join-env
   fork test, not(b.reachable)
     hold
       back clone-env(a)
-  save out, empty-env-with(a.user-functions)
+  save out, empty-env-with(a.user-functions, a.operations)
 
   walk a.intervals.keys()
     take k
@@ -1139,7 +1339,7 @@ task widen-env
   fork test, not(after.reachable)
     hold
       back clone-env(before)
-  save out, empty-env-with(before.user-functions)
+  save out, empty-env-with(before.user-functions, before.operations)
 
   walk before.intervals.keys()
     take k
@@ -1928,6 +2128,15 @@ form elision-collector
       like boolean
   link widths-enabled, like boolean
   link seam-enabled, like boolean
+  link operations, like operation-registry
+  link bit-and-rules
+    like hash
+      like text
+      like bit-and-lowering
+  link bit-and-unsafe
+    like hash
+      like text
+      like boolean
 
 task widths-checking-active
   like boolean
@@ -1948,6 +2157,16 @@ task new-collector
 
   mark private
 
+  save bit-and-rules
+    like hash
+      like text
+      like bit-and-lowering
+    make hash
+  save bit-and-unsafe
+    like hash
+      like text
+      like boolean
+    make hash
   back
     make elision-collector
       bind safe-arith, make hash
@@ -1967,6 +2186,9 @@ task new-collector
       bind address-taken-functions, make hash
       bind widths-enabled, widths-checking-active()
       bind seam-enabled, switches-from-env().seam
+      bind operations, make-operation-registry()
+      bind bit-and-rules, bit-and-rules
+      bind bit-and-unsafe, bit-and-unsafe
 
 task is-synthetic-span
   take at, like span
@@ -2054,6 +2276,38 @@ task record-index
     miss
       save col.unsafe-index.{key}, true
 
+task record-bit-and
+  take col, like elision-collector
+  take at, like span
+  take rule, like bit-and-lowering
+
+  mark private
+
+  fork test, not(col.recording)
+    hold
+      back
+  fork test, is-synthetic-span(at)
+    hold
+      back
+  save key, span-key-of(at)
+
+  sift rule
+    case fallback
+      col.bit-and-unsafe.set(key, true)
+      back
+    miss noop()
+  fork test, col.bit-and-unsafe.has(key)
+    hold
+      back
+  fork test, col.bit-and-rules.has(key)
+    hold
+      save previous, col.bit-and-rules.get(key)
+      fork test, is-unequal(bit-and-lowering-name(previous), bit-and-lowering-name(rule))
+        hold
+          col.bit-and-unsafe.set(key, true)
+    miss
+      col.bit-and-rules.set(key, rule)
+
 # ---- pure interval evaluation (no recording, no side effects, for narrowing) ----
 task peek-interval
   take env, like flow-env
@@ -2099,6 +2353,11 @@ task peek-interval
       fork test, is-unequal(lkey, '')
         hold
           back lookup-interval(env, len-key(lkey))
+      fork test, is-resolved-bitwise-and(env.operations, callee, args.length)
+        hold
+          save left-iv, peek-interval(env, get(args, 0))
+          save right-iv, peek-interval(env, get(args, 1))
+          back interval-bit-and(left-iv, right-iv)
       back make unknown
     miss back make unknown
 
@@ -2480,11 +2739,15 @@ task scan-writes-call
               save writes.lists.{lk}, true
     case variable
       save shadowed, is-shadowed-fn(user-functions, callee)
-      save pure-call
+      save pure-bit-call
         and not(shadowed)
-          or
-            and(is-length-fn-name(name), and(is-equal(args.length, 1), is-equal(expr-kind(get(args, 0)), 'array')))
-            and(is-minimum(args.length, 2), and(is-equal(expr-kind(get(args, 0)), 'array'), or(is-index-read-fn(name), and(is-index-write-fn(name), is-scalar-array(get(args, 0))))))
+          and(or(is-equal(name, 'bitwise-and'), is-equal(name, 'bit-and')), is-equal(args.length, 2))
+      save pure-call
+        or pure-bit-call
+          and not(shadowed)
+            or
+              and(is-length-fn-name(name), and(is-equal(args.length, 1), is-equal(expr-kind(get(args, 0)), 'array')))
+              and(is-minimum(args.length, 2), and(is-equal(expr-kind(get(args, 0)), 'array'), or(is-index-read-fn(name), and(is-index-write-fn(name), is-scalar-array(get(args, 0))))))
       fork test, not(pure-call)
         hold
           save writes.all-lists, true
@@ -2830,6 +3093,16 @@ task eval-call
         push arg-ivs
           eval-expr(bind(col, col), bind(env, env), bind(e, arg))
       save shadowed, is-shadowed-fn(col.user-functions, callee)
+      fork test, is-resolved-bitwise-and(col.operations, callee, args.length)
+        hold
+          save left-iv, get(arg-ivs, 0)
+          save right-iv, get(arg-ivs, 1)
+          save rule, classify-bit-and-intervals(left-iv, right-iv)
+          record-bit-and
+            bind(col, col)
+            bind(at, call-span)
+            bind(rule, rule)
+          back interval-bit-and(left-iv, right-iv)
       fork test
         and not(shadowed)
           and(is-length-fn-name(name), is-equal(args.length, 1))
@@ -3166,7 +3439,7 @@ task eval-expr
           back make unknown
         miss back acc
     case closure
-      save closure-env, empty-env-with(col.user-functions)
+      save closure-env, empty-env-with(col.user-functions, col.operations)
       walk col.top-consts.keys()
         take k
         save closure-env.intervals.{k}, col.top-consts.get(k)
@@ -4133,7 +4406,7 @@ task scan-program-stmt
 
   sift s
     case function
-      fork test, not(is-pure-stdlib-list-method(s))
+      fork test, and(not(is-pure-stdlib-list-method(s)), not(is-base-bit-file(span.file)))
         hold
           save col.user-functions.{name}, true
       walk params
@@ -4311,7 +4584,7 @@ task analyze-function
       save fn-is-local, or(private, internal)
       save prev-unsafe, col.fn-unsafe-arith
       save col.fn-unsafe-arith, false
-      save fn-env, empty-env-with(col.user-functions)
+      save fn-env, empty-env-with(col.user-functions, col.operations)
       # seed top-level immutable constants, shadowed by parameters below
       walk col.top-consts.keys()
         take k
@@ -4366,14 +4639,17 @@ task compute-elision-facts-in-context
 
   save col, new-collector()
 
-  # 0. pre-scan user function declarations, gradual-unknown call sites, and
-  # address-taken functions across both enclosing context and target module
+  # 0. pre-scan user function declarations, gradual-unknown call sites,
+  # address-taken functions, and canonical stdlib operations across both
+  # enclosing context and target module
+  register-program-operations(col.operations, context-program)
+  register-program-operations(col.operations, program)
   scan-program-block(col, context-program)
   scan-program-block(col, program)
 
   # 1. collect immutable top-level integer constants so functions may use them
   # safely
-  save const-env, empty-env-with(col.user-functions)
+  save const-env, empty-env-with(col.user-functions, col.operations)
   walk program
     take stmt
     sift stmt
@@ -4387,7 +4663,7 @@ task compute-elision-facts-in-context
                 save const-env.intervals.{name}, iv
       miss noop()
   # 2. walk top-level statements and every function declaration
-  save top-env, empty-env-with(col.user-functions)
+  save top-env, empty-env-with(col.user-functions, col.operations)
   walk-block
     bind(col, col)
     bind(env, top-env)
@@ -4421,6 +4697,19 @@ task compute-elision-facts-in-context
       hold
         save final-div.{k}, true
         save div-count, add(div-count, 1)
+  save final-bit-and
+    like hash
+      like text
+      like bit-and-lowering
+    make hash
+  save bit-and-count, 0
+
+  walk col.bit-and-rules.keys()
+    take k
+    fork test, not(col.bit-and-unsafe.has(k))
+      hold
+        final-bit-and.set(k, col.bit-and-rules.get(k))
+        save bit-and-count, add(bit-and-count, 1)
   back
     make elision-facts
       bind safe-arith-keys, final-arith
@@ -4430,6 +4719,8 @@ task compute-elision-facts-in-context
       bind elided-index-count, index-count
       bind elided-div-count, div-count
       bind proven-functions, col.proven-functions
+      bind bit-and-lowerings, final-bit-and
+      bind elided-bit-and-count, bit-and-count
 
 task compute-elision-facts
   take program, like list, like statement

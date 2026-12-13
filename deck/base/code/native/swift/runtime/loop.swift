@@ -43,7 +43,9 @@ import Foundation
 final class TermLoopThread: TaskExecutor, @unchecked Sendable {
   private let ready = NSCondition()
   // guarded by `ready`
-  private var queue: [UnownedJob] = []
+  private var queue: [UnownedJob?] = []
+  private var head = 0
+  private var waiting = false
 
   init() {
     let thread = Thread { [unowned self] in self.drain() }
@@ -54,17 +56,35 @@ final class TermLoopThread: TaskExecutor, @unchecked Sendable {
   private func drain() {
     while true {
       ready.lock()
-      while queue.isEmpty { ready.wait() }
-      let next = queue.removeFirst()
+      while head >= queue.count {
+        waiting = true
+        ready.wait()
+        waiting = false
+      }
+      // The live suffix is nonempty under `ready`. Clear the slot before releasing the lock.
+      let slot = queue[head]
+      queue[head] = nil
+      head += 1
+      if head == queue.count {
+        queue.removeAll(keepingCapacity: queue.count <= 4096)
+        head = 0
+      } else if head >= 1024 && head >= queue.count - head {
+        queue.removeFirst(head)
+        head = 0
+      }
       ready.unlock()
-      next.runSynchronously(on: asUnownedTaskExecutor())
+      if let next = slot {
+        next.runSynchronously(on: asUnownedTaskExecutor())
+      }
     }
   }
 
   func enqueue(_ job: UnownedJob) {
     ready.lock()
     queue.append(job)
-    ready.signal()
+    if waiting {
+      ready.signal()
+    }
     ready.unlock()
   }
 }

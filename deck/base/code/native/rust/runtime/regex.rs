@@ -71,11 +71,14 @@ mod regex {
             return out;
         }
         if let Some(caps) = engine.captures_at(&text, byte) {
+            let start = caps.get(0).unwrap().start();
+            let base = from + text[byte..start].chars().count() as i64;
+            out.reserve(caps.len() * 2);
             for group in caps.iter() {
                 match group {
                     Some(m) => {
-                        out.push(from + text[byte..m.start()].chars().count() as i64);
-                        out.push(from + text[byte..m.end()].chars().count() as i64);
+                        out.push(base + text[start..m.start()].chars().count() as i64);
+                        out.push(base + text[start..m.end()].chars().count() as i64);
                     }
                     None => {
                         out.push(-1);

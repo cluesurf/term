@@ -31,22 +31,31 @@ object regex {
         if (at < fromUnit) text.codePointCount(0, at).toLong() else fromPoint + text.codePointCount(fromUnit, at)
 
     fun search(pattern: String, text: String, from: Long): MutableList<Long> {
-        val out = kotlin.collections.mutableListOf<Long>()
         // an engine that refuses the pattern answers [-2], never "no match": Term answers it with its own tier
         val engine = getEngine(pattern) ?: return kotlin.collections.mutableListOf(-2L)
-        val count = text.codePointCount(0, text.length)
-        if (from < 0 || from > count) return out
+        if (from < 0L || from > text.length.toLong()) return kotlin.collections.mutableListOf()
+        // Every code point uses at most two units. Only ambiguous offsets need a count.
+        if (from > (text.length / 2).toLong() && from > text.codePointCount(0, text.length).toLong()) {
+            return kotlin.collections.mutableListOf()
+        }
         val unit = text.offsetByCodePoints(0, from.toInt())
         val found = engine.matcher(text)
-        if (!found.find(unit)) return out
-        for (group in 0..found.groupCount()) {
+        if (!found.find(unit)) return kotlin.collections.mutableListOf()
+        val out = java.util.ArrayList<Long>((found.groupCount() + 1) * 2)
+        val anchor = found.start()
+        val base = pointAt(text, anchor, unit, from)
+        fun offset(at: Int): Long =
+            if (at < anchor) pointAt(text, at, unit, from) else pointAt(text, at, anchor, base)
+        out.add(base)
+        out.add(pointAt(text, found.end(), anchor, base))
+        for (group in 1..found.groupCount()) {
             val start = found.start(group)
             if (start < 0) {
                 out.add(-1L)
                 out.add(-1L)
             } else {
-                out.add(pointAt(text, start, unit, from))
-                out.add(pointAt(text, found.end(group), unit, from))
+                out.add(offset(start))
+                out.add(offset(found.end(group)))
             }
         }
         return out

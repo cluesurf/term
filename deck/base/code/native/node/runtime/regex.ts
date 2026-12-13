@@ -52,18 +52,25 @@ const regex = (() => {
       engine.lastIndex = unit
       const found = engine.exec(text)
       if (found === null || found.indices === undefined) return []
-      // counted on from where the search began, or from the text's start for a group a lookbehind found before it
+      // Captures can share the prefix before the match. Keep the original
+      // search offset as a fallback for captures inside lookbehind.
+      const start = found.indices[0]![0]
+      let startPoint = from
+      let anchor = unit
       const toPoint = (at: number): number => {
-        let u = at < unit ? 0 : unit
-        let p = at < unit ? 0 : from
+        let u = at >= anchor ? anchor : at < unit ? 0 : unit
+        let p = at >= anchor ? startPoint : at < unit ? 0 : from
         while (u < at) {
           u += (text.codePointAt(u) ?? 0) > 0xffff ? 2 : 1
           p += 1
         }
         return p
       }
-      const out: Array<number> = []
-      for (const span of found.indices) {
+      startPoint = toPoint(start)
+      anchor = start
+      const out: Array<number> = [startPoint, toPoint(found.indices[0]![1])]
+      for (let i = 1; i < found.indices.length; i++) {
+        const span = found.indices[i]
         if (span === undefined) {
           out.push(-1, -1)
         } else {

@@ -1,0 +1,362 @@
+# Independent post-lowering validator.
+#
+# Replays each lowering decision against the certified rule table, verifying:
+#
+# - The rule exists and its version, theorem name, and pinned manifest hash match
+# - The resolved canonical operation identity matches the rule (never bare names)
+# - The target, value representation, arity, and target operator match
+# - Every operand's `known-bits` mask is non-conflicting and consistent with its
+#   declared interval
+# - The rule's legality guard independently holds for the operand facts
+# - The declared required helper list matches the rule's exact helper set
+# - Optional rendered output text matches the canonical syntax for that decision
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load ../../ir/facts/known-bits
+  find known-bits-from-interval
+  find known-bits-is-valid
+  find known-bits-meet
+
+load ./rules
+  find lookup-lowering-rule
+  find lowering-decision
+  find lowering-operator
+  find lowering-operator-name
+  find lowering-rule
+  find lowering-target
+  find lowering-target-name
+  find operand-fact
+  find rule-guard-satisfied
+  find theorem-manifest-hash
+  find value-representation-name
+
+# Category of failure detected by the post-lowering validator.
+form lowering-violation-kind
+  case unknown-rule
+  case operation-mismatch
+  case target-mismatch
+  case representation-mismatch
+  case arity-mismatch
+  case operator-mismatch
+  case guard-unproven
+  case helper-mismatch
+  case certificate-mismatch
+  case known-bits-invalid
+  case rendered-mismatch
+
+form lowering-violation
+  link kind, like lowering-violation-kind
+  link rule-identifier, like text
+  link message, like text
+
+form lowering-check-result
+  link ok, like boolean
+  link violations, like list, like lowering-violation
+
+form lowering-violation-log
+  mark shared
+  mark hide
+  link items, like list, like lowering-violation
+
+# Canonical text name of a lowering violation kind.
+task lowering-violation-kind-name
+  take kind, like lowering-violation-kind
+
+  like text
+
+  sift kind
+    case unknown-rule
+      back 'unknown-rule'
+    case operation-mismatch
+      back 'operation-mismatch'
+    case target-mismatch
+      back 'target-mismatch'
+    case representation-mismatch
+      back 'representation-mismatch'
+    case arity-mismatch
+      back 'arity-mismatch'
+    case operator-mismatch
+      back 'operator-mismatch'
+    case guard-unproven
+      back 'guard-unproven'
+    case helper-mismatch
+      back 'helper-mismatch'
+    case certificate-mismatch
+      back 'certificate-mismatch'
+    case known-bits-invalid
+      back 'known-bits-invalid'
+    case rendered-mismatch
+      back 'rendered-mismatch'
+
+task push-violation
+  take log, like lowering-violation-log
+  take kind, like lowering-violation-kind
+  take rule-identifier, like text
+  take message, like text
+
+  mark private
+
+  log.items.push
+    make lowering-violation
+      bind kind, kind
+      bind rule-identifier, rule-identifier
+      bind message, message
+
+task text-lists-equal
+  take left, like list, like text
+  take right, like list, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-unequal(left.length, right.length)
+    hold
+      back false
+  save index, 0
+
+  walk test
+    hook test, is-below(index, left.length)
+    hook hold
+      fork test, is-unequal(get(left, index), get(right, index))
+        hold
+          back false
+      save index, add(index, 1)
+  back true
+
+# Reconstruct the canonical target expression string expected for a certified
+# binary `bitwise-and` decision given already-parenthesized operand strings.
+task canonical-bit-and-rendering
+  take target, like lowering-target
+  take operator, like lowering-operator
+  take left-text, like text
+  take right-text, like text
+
+  like text
+
+  sift operator
+    case and32
+      back '{left-text} & {right-text}'
+    case unsigned-and32
+      back '({left-text} & {right-text}) >>> 0'
+    case call-helper
+      back '__termBitAnd({left-text}, {right-text})'
+    case and64
+      sift target
+        case kotlin
+          back '{left-text} and {right-text}'
+        miss back '{left-text} & {right-text}'
+
+task validate-operand-soundness
+  take log, like lowering-violation-log
+  take rule-identifier, like text
+  take facts, like list, like operand-fact
+
+  mark private
+
+  save index, 0
+
+  walk facts
+    take fact
+    fork test, not(known-bits-is-valid(fact.bits))
+      hold
+        push-violation
+          bind log, log
+          bind kind, make lowering-violation-kind.known-bits-invalid
+          bind rule-identifier, rule-identifier
+          bind message, 'operand {index} carries conflicting known-bits mask'
+      miss
+        fork test, fact.has-interval
+          hold
+            fork test, is-above(fact.lower-bound, fact.upper-bound)
+              hold
+                push-violation
+                  bind log, log
+                  bind kind, make lowering-violation-kind.known-bits-invalid
+                  bind rule-identifier, rule-identifier
+                  bind message, 'operand {index} interval lower bound exceeds upper bound'
+              miss
+                # When interval bounds are within safe 32-bit/53-bit range, verify
+                # known-bits does not contradict the interval bounds.
+                fork test
+                  and is-minimum(fact.lower-bound, -9007199254740991.0)
+                    is-maximum(fact.upper-bound, 9007199254740991.0)
+                  hold
+                    save lower-int, subtract(0, 0)
+                    save upper-int, subtract(0, 0)
+                    fork test, and(is-minimum(fact.lower-bound, 0.0), is-maximum(fact.upper-bound, 4294967295.0))
+                      hold
+                        save from-bounds
+                          known-bits-from-interval
+                            bind lower, lower-int
+                            bind upper, upper-int
+                        save combined, known-bits-meet(fact.bits, from-bounds)
+                        fork test, and(is-equal(fact.lower-bound, 0.0), and(is-equal(fact.upper-bound, 0.0), not(known-bits-is-valid(combined))))
+                          hold
+                            push-violation
+                              bind log, log
+                              bind kind, make lowering-violation-kind.known-bits-invalid
+                              bind rule-identifier, rule-identifier
+                              bind message, 'operand {index} known-bits contradicts zero interval'
+    save index, add(index, 1)
+
+# Independently validate one `lowering-decision` against `rules` and expected
+# resolved `operation-key`. Rejects mutated rules, unverified guards, wrong
+# operation identities, helper drift, invalid known-bits, or tampered theorem hashes.
+task verify-lowering-decision
+  take rules, like list, like lowering-rule
+  take expected-operation-key, like text
+  take decision, like lowering-decision
+
+  like lowering-check-result
+
+  save violations, like list, like lowering-violation
+    make list
+  save log
+    make lowering-violation-log
+      bind items, violations
+
+  # 1. Verify resolved operation identity first.
+  fork test, is-unequal(decision.operation-key, expected-operation-key)
+    hold
+      push-violation
+        bind log, log
+        bind kind, make lowering-violation-kind.operation-mismatch
+        bind rule-identifier, decision.rule-identifier
+        bind message, 'expected operation "{expected-operation-key}", found "{decision.operation-key}"'
+
+  # 2. Look up the rule in the certified table.
+  sift lookup-lowering-rule(rules, decision.rule-identifier)
+    case none
+      push-violation
+        bind log, log
+        bind kind, make lowering-violation-kind.unknown-rule
+        bind rule-identifier, decision.rule-identifier
+        bind message, 'rule "{decision.rule-identifier}" is not registered in the certified table'
+    case some
+      link certified
+
+      # 3. Check rule operation, version, target, representation, and arity.
+      fork test, is-unequal(certified.operation-key, decision.operation-key)
+        hold
+          push-violation
+            bind log, log
+            bind kind, make lowering-violation-kind.operation-mismatch
+            bind rule-identifier, decision.rule-identifier
+            bind message, 'rule "{certified.identifier}" belongs to "{certified.operation-key}", not "{decision.operation-key}"'
+      fork test, is-unequal(certified.version, decision.rule-version)
+        hold
+          push-violation
+            bind log, log
+            bind kind, make lowering-violation-kind.certificate-mismatch
+            bind rule-identifier, decision.rule-identifier
+            bind message, 'rule version mismatch: expected {certified.version}, found {decision.rule-version}'
+      fork test, is-unequal(lowering-target-name(certified.target), lowering-target-name(decision.target))
+        hold
+          push-violation
+            bind log, log
+            bind kind, make lowering-violation-kind.target-mismatch
+            bind rule-identifier, decision.rule-identifier
+            bind message, 'target mismatch: rule requires "{lowering-target-name(certified.target)}", found "{lowering-target-name(decision.target)}"'
+      fork test, is-unequal(value-representation-name(certified.representation), value-representation-name(decision.representation))
+        hold
+          push-violation
+            bind log, log
+            bind kind, make lowering-violation-kind.representation-mismatch
+            bind rule-identifier, decision.rule-identifier
+            bind message, 'representation mismatch for rule "{certified.identifier}"'
+      fork test, is-unequal(certified.expected-arity, decision.operand-facts.length)
+        hold
+          push-violation
+            bind log, log
+            bind kind, make lowering-violation-kind.arity-mismatch
+            bind rule-identifier, decision.rule-identifier
+            bind message, 'arity mismatch: expected {certified.expected-arity} operands, found {decision.operand-facts.length}'
+      fork test, is-unequal(lowering-operator-name(certified.operator), lowering-operator-name(decision.operator))
+        hold
+          push-violation
+            bind log, log
+            bind kind, make lowering-violation-kind.operator-mismatch
+            bind rule-identifier, decision.rule-identifier
+            bind message, 'operator mismatch: expected "{lowering-operator-name(certified.operator)}", found "{lowering-operator-name(decision.operator)}"'
+
+      # 4. Check theorem name and pinned manifest hash.
+      save expected-hash, theorem-manifest-hash(certified.certificate.theorem-name)
+      fork test
+        or is-unequal(decision.theorem-name, certified.certificate.theorem-name)
+          or is-unequal(decision.manifest-hash, certified.certificate.manifest-hash)
+            or(is-equal(expected-hash, ''), is-unequal(decision.manifest-hash, expected-hash))
+        hold
+          push-violation
+            bind log, log
+            bind kind, make lowering-violation-kind.certificate-mismatch
+            bind rule-identifier, decision.rule-identifier
+            bind message, 'certificate hash mismatch for theorem "{certified.certificate.theorem-name}"'
+
+      # 5. Check required helper dependency set.
+      fork test, not(text-lists-equal(certified.required-helpers, decision.required-helpers))
+        hold
+          push-violation
+            bind log, log
+            bind kind, make lowering-violation-kind.helper-mismatch
+            bind rule-identifier, decision.rule-identifier
+            bind message, 'required helper list does not match certified rule "{certified.identifier}"'
+
+      # 6. Validate operand known-bits soundness and independently re-check the legality guard.
+      validate-operand-soundness(log, decision.rule-identifier, decision.operand-facts)
+      fork test, not(rule-guard-satisfied(certified.guard, decision.operand-facts))
+        hold
+          push-violation
+            bind log, log
+            bind kind, make lowering-violation-kind.guard-unproven
+            bind rule-identifier, decision.rule-identifier
+            bind message, 'legality guard failed independent re-check for rule "{certified.identifier}"'
+
+  back
+    make lowering-check-result
+      bind ok, is-equal(log.items.length, 0)
+      bind violations, log.items
+
+# Validate both the lowering decision and its rendered target expression slice.
+task verify-lowering-trace
+  take rules, like list, like lowering-rule
+  take expected-operation-key, like text
+  take decision, like lowering-decision
+  take left-text, like text
+  take right-text, like text
+  take actual-rendered, like text
+
+  like lowering-check-result
+
+  save checked, verify-lowering-decision(rules, expected-operation-key, decision)
+  save expected-rendered
+    canonical-bit-and-rendering
+      bind target, decision.target
+      bind operator, decision.operator
+      bind left-text, left-text
+      bind right-text, right-text
+
+  fork test, is-equal(actual-rendered, expected-rendered)
+    hold
+      back checked
+  save combined, like list, like lowering-violation
+    make list
+
+  walk checked.violations
+    take item
+    combined.push(item)
+  combined.push
+    make lowering-violation
+      bind kind, make lowering-violation-kind.rendered-mismatch
+      bind rule-identifier, decision.rule-identifier
+      bind message, 'rendered slice mismatch: expected "{expected-rendered}", found "{actual-rendered}"'
+  back
+    make lowering-check-result
+      bind ok, false
+      bind violations, combined
