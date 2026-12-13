@@ -36,6 +36,8 @@ const SOFT_KEYWORDS = [
   'like',
   'link',
   'save',
+  'firm',
+  'flex',
   'host',
   'bind',
   'case',
@@ -148,6 +150,8 @@ module.exports = grammar({
     [$.like_clause, $.inline_clause],
     [$.link_clause, $.inline_clause],
     [$.save_statement, $.inline_clause],
+    [$.firm_statement, $.inline_clause],
+    [$.flex_statement, $.inline_clause],
     [$.host_statement, $.inline_clause],
     [$.bind_clause, $.inline_clause],
     [$.case_clause, $.inline_clause],
@@ -242,6 +246,8 @@ module.exports = grammar({
       $.like_clause,
       $.link_clause,
       $.save_statement,
+      $.firm_statement,
+      $.flex_statement,
       $.host_statement,
       $.bind_clause,
       $.case_clause,
@@ -482,6 +488,30 @@ module.exports = grammar({
     save_statement: $ => prec(1, seq(
       'save',
       field('target', $._target),
+      optional(seq(
+        ',',
+        field('value', $._inline_item),
+        optional($._comma_tail),
+      )),
+      $._newline,
+      optional(field('body', $.block)),
+    )),
+
+    firm_statement: $ => prec(1, seq(
+      'firm',
+      field('name', $._decl_name),
+      optional(seq(
+        ',',
+        field('value', $._inline_item),
+        optional($._comma_tail),
+      )),
+      $._newline,
+      optional(field('body', $.block)),
+    )),
+
+    flex_statement: $ => prec(1, seq(
+      'flex',
+      field('name', $._decl_name),
       optional(seq(
         ',',
         field('value', $._inline_item),
