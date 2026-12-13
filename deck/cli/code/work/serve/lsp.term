@@ -108,6 +108,7 @@ load @term/cli/work/build/project-search
 
 load @term/cli/work/build/build-input
   find buildable
+  find place-problem
 
 load @term/compiler/analyzer
   find analyze
@@ -661,9 +662,20 @@ task make-range-json
 
   mark private
 
+  save safe-start-line, clamp-non-negative(start-line)
+  save safe-start-character, clamp-non-negative(start-character)
+  save safe-end-line, clamp-non-negative(end-line)
+  save safe-end-character, clamp-non-negative(end-character)
+  save inverted
+    or is-below(safe-end-line, safe-start-line)
+      and(is-equal(safe-end-line, safe-start-line), is-below(safe-end-character, safe-start-character))
+  fork test, inverted
+    hold
+      save safe-end-line, safe-start-line
+      save safe-end-character, safe-start-character
   save record, json-object()
-  save record, json-set(record, 'start', make-position-json(start-line, start-character))
-  back json-set(record, 'end', make-position-json(end-line, end-character))
+  save record, json-set(record, 'start', make-position-json(safe-start-line, safe-start-character))
+  back json-set(record, 'end', make-position-json(safe-end-line, safe-end-character))
 
 task span-to-range-json
   take location, like span
@@ -1079,6 +1091,48 @@ task skip-empty
 
   back
 
+task find-declaration-line
+  take lines, like list, like text
+  take start-line, like number
+  take end-line, like number
+  take prefix, like text
+  take symbol-name, like text
+
+  like number
+
+  mark private
+
+  save line-index, start-line
+  save last-line, end-line
+  fork test, is-below(last-line, start-line)
+    hold
+      save last-line, add(start-line, 3)
+  fork test, is-minimum(last-line, lines.length)
+    hold
+      save last-line, subtract(lines.length, 1)
+  walk test
+    hook test, is-maximum(line-index, last-line)
+    hook hold
+      fork test, is-minimum(line-index, 0)
+        hold
+          save line-text, get(lines, line-index)
+          fork test, text-contains(line-text, '{prefix} {symbol-name}')
+            hold
+              back line-index
+      save line-index, add(line-index, 1)
+  save line-index, start-line
+  walk test
+    hook test, is-maximum(line-index, last-line)
+    hook hold
+      fork test, is-minimum(line-index, 0)
+        hold
+          save line-text, get(lines, line-index)
+          fork test, text-contains(line-text, symbol-name)
+            hold
+              back line-index
+      save line-index, add(line-index, 1)
+  back start-line
+
 task extract-symbols-from-body
   mark roam
   take statements, like list, like statement
@@ -1094,15 +1148,16 @@ task extract-symbols-from-body
     take current, like statement
     sift current
       case let
+        save display-name, written-name(name)
         save type-text, type-label-from-maybe(type)
-        save detail-text, 'save {name}'
+        save detail-text, 'save {display-name}'
         fork test, is-unequal(type-text, '')
           hold
-            save detail-text, 'save {name}: {type-text}'
-        save name-column, find-name-column(lines, span.start.line, name, span.start.column)
+            save detail-text, 'save {display-name}: {type-text}'
+        save name-column, find-name-column(lines, span.start.line, display-name, span.start.column)
         collector.items.push
           make lsp-symbol-record
-            bind name, name
+            bind name, display-name
             bind kind, 'local'
             bind detail, detail-text
             bind documentation, ''
@@ -1114,7 +1169,7 @@ task extract-symbols-from-body
             bind end-column, span.end.column
             bind name-line, span.start.line
             bind name-column, name-column
-            bind name-length, to-runes(name).length
+            bind name-length, to-runes(display-name).length
       case if
         walk branches
           take branch
@@ -1128,12 +1183,15 @@ task extract-symbols-from-body
       case while
         extract-symbols-from-body(body, owner-name, lines, collector)
       case for-each
-        save name-column, find-name-column(lines, span.start.line, item, span.start.column)
+        save display-item, written-name(item)
+        save item-line
+          find-declaration-line(lines, span.start.line, span.end.line, 'take', display-item)
+        save name-column, find-name-column(lines, item-line, display-item, 0)
         collector.items.push
           make lsp-symbol-record
-            bind name, item
+            bind name, display-item
             bind kind, 'local'
-            bind detail, 'take {item}'
+            bind detail, 'take {display-item}'
             bind documentation, ''
             bind owner, owner-name
             bind type-name, ''
@@ -1141,9 +1199,9 @@ task extract-symbols-from-body
             bind start-column, span.start.column
             bind end-line, span.end.line
             bind end-column, span.end.column
-            bind name-line, span.start.line
+            bind name-line, item-line
             bind name-column, name-column
-            bind name-length, to-runes(item).length
+            bind name-length, to-runes(display-item).length
         extract-symbols-from-body(body, owner-name, lines, collector)
       case match
         walk cases
@@ -1165,6 +1223,18 @@ task extract-symbols-from-body
             skip-empty()
       miss
         skip-empty()
+
+task find-variant-line
+  take lines, like list, like text
+  take start-line, like number
+  take end-line, like number
+  take variant-name, like text
+
+  like number
+
+  mark private
+
+  back find-declaration-line(lines, start-line, end-line, 'case', variant-name)
 
 task extract-document-symbols
   take program, like list, like statement
@@ -1198,6 +1268,17 @@ task extract-document-symbols
             save kind-label, 'method'
           case none
             skip-empty()
+        # skip compiler-synthesized enum helpers (to-text / from-text) whose span
+        # points directly at the enclosing `form` header line
+        fork test, and(is-minimum(span.start.line, 0), is-below(span.start.line, lines.length))
+          hold
+            save header-line, trim(get(lines, span.start.line))
+            fork test
+              and
+                or(is-equal(header-line, 'form'), starts-with(header-line, 'form '))
+                not(text-contains(header-line, display-name))
+              hold
+                turn next
         save declared-names, make list
         save required-count, 0
         walk params
@@ -1240,10 +1321,11 @@ task extract-document-symbols
           fork test, is-unequal(parameter-type, '')
             hold
               save parameter-detail, 'take {parameter.name}: {parameter-type}'
-          save parameter-line, span.start.line
-          save parameter-column, span.start.column
-          save parameter-end-line, span.start.line
-          save parameter-end-column, span.start.column
+          save parameter-line
+            find-declaration-line(lines, span.start.line, span.end.line, 'take', parameter.name)
+          save parameter-column, 0
+          save parameter-end-line, parameter-line
+          save parameter-end-column, 0
           sift parameter.span
             case some
               link parameter-span
@@ -1281,7 +1363,9 @@ task extract-document-symbols
         fork test, is-above(field-descriptions.length, 0)
           hold
             save detail-text, 'form {name} ({join(field-descriptions, ', ')})'
-        save name-column, find-name-column(lines, span.start.line, name, span.start.column)
+        save form-name-line
+          find-declaration-line(lines, span.start.line, span.end.line, 'form', name)
+        save name-column, find-name-column(lines, form-name-line, name, span.start.column)
         collector.items.push
           make lsp-symbol-record
             bind name, name
@@ -1294,15 +1378,16 @@ task extract-document-symbols
             bind start-column, span.start.column
             bind end-line, span.end.line
             bind end-column, span.end.column
-            bind name-line, span.start.line
+            bind name-line, form-name-line
             bind name-column, name-column
             bind name-length, to-runes(name).length
         walk fields
           take field, like form-field
-          save field-line, span.start.line
-          save field-column, span.start.column
-          save field-end-line, span.start.line
-          save field-end-column, span.start.column
+          save field-line
+            find-declaration-line(lines, span.start.line, span.end.line, 'link', field.name)
+          save field-column, 0
+          save field-end-line, field-line
+          save field-end-column, 0
           sift field.span
             case some
               link field-span
@@ -1331,6 +1416,11 @@ task extract-document-symbols
               bind name-length, to-runes(field.name).length
         walk variants
           take variant, like form-variant
+          save variant-line
+            find-variant-line(lines, span.start.line, span.end.line, variant.name)
+          save variant-column
+            find-name-column(lines, variant-line, variant.name, 0)
+          save variant-length, to-runes(variant.name).length
           collector.items.push
             make lsp-symbol-record
               bind name, variant.name
@@ -1339,13 +1429,13 @@ task extract-document-symbols
               bind documentation, ''
               bind owner, name
               bind type-name, name
-              bind start-line, span.start.line
-              bind start-column, span.start.column
-              bind end-line, span.end.line
-              bind end-column, span.end.column
-              bind name-line, span.start.line
-              bind name-column, span.start.column
-              bind name-length, to-runes(variant.name).length
+              bind start-line, variant-line
+              bind start-column, variant-column
+              bind end-line, variant-line
+              bind end-column, add(variant-column, variant-length)
+              bind name-line, variant-line
+              bind name-column, variant-column
+              bind name-length, variant-length
       case mask
         save documentation, leading-documentation(lines, span.start.line)
         save name-column, find-name-column(lines, span.start.line, name, span.start.column)
@@ -1365,16 +1455,17 @@ task extract-document-symbols
             bind name-column, name-column
             bind name-length, to-runes(name).length
       case let
+        save display-name, written-name(name)
         save documentation, leading-documentation(lines, span.start.line)
         save type-text, type-label-from-maybe(type)
-        save detail-text, 'host {name}'
+        save detail-text, 'host {display-name}'
         fork test, is-unequal(type-text, '')
           hold
-            save detail-text, 'host {name}: {type-text}'
-        save name-column, find-name-column(lines, span.start.line, name, span.start.column)
+            save detail-text, 'host {display-name}: {type-text}'
+        save name-column, find-name-column(lines, span.start.line, display-name, span.start.column)
         collector.items.push
           make lsp-symbol-record
-            bind name, name
+            bind name, display-name
             bind kind, 'host'
             bind detail, detail-text
             bind documentation, documentation
@@ -1386,7 +1477,7 @@ task extract-document-symbols
             bind end-column, span.end.column
             bind name-line, span.start.line
             bind name-column, name-column
-            bind name-length, to-runes(name).length
+            bind name-length, to-runes(display-name).length
       case view
         save documentation, leading-documentation(lines, span.start.line)
         save name-column, find-name-column(lines, span.start.line, name, span.start.column)
@@ -1501,8 +1592,9 @@ task analyze-document
     case none
       save role-name, ''
   save compiled-text, document.content
+  save built, buildable(document.file-path, document.content, role-name)
 
-  sift buildable(document.file-path, document.content, role-name)
+  sift built
     case refused
       save compiled-text, document.content
     case readable
@@ -1524,14 +1616,14 @@ task analyze-document
         take item, like diagnostic
         fork test, or(is-equal(item.file, document.file-path), is-equal(item.file, ''))
           hold
-            diagnostics.push(item)
+            diagnostics.push(place-problem(built, item).diagnostic)
     miss
       save document.typed, false
       walk compiled.diagnostics
         take item, like diagnostic
         fork test, or(is-equal(item.file, document.file-path), is-equal(item.file, ''))
           hold
-            diagnostics.push(item)
+            diagnostics.push(place-problem(built, item).diagnostic)
   save role-setting, role-value-for(reader, document.file-path)
   save lean-setting, lean-of(reader, document.file-path)
   save parsed-analysis
@@ -1541,12 +1633,13 @@ task analyze-document
       lean-setting
       empty-view-catalog()
 
-  fork test, is-equal(own-program.length, 0)
+  save symbol-program, own-program
+  fork test, or(is-equal(symbol-program.length, 0), is-unequal(compiled-text, document.content))
     hold
       sift parsed-analysis.program
         case some
           link milled
-          save own-program, milled
+          save symbol-program, milled
         case none
           skip-empty()
   save findings, make list
@@ -1556,8 +1649,8 @@ task analyze-document
       save findings, apply-lint(parsed-analysis.held, empty-lint-options())
   save document.diagnostics, diagnostics
   save document.lint-findings, findings
-  save document.program, own-program
-  save document.symbols, extract-document-symbols(own-program, document.content)
+  save document.program, symbol-program
+  save document.symbols, extract-document-symbols(symbol-program, document.content)
   save document.analyzed, true
 
 task severity-to-lsp-number
@@ -1972,6 +2065,34 @@ task symbol-kind-to-lsp-number
       back 22
   back 13
 
+task symbol-range-json
+  take record, like lsp-symbol-record
+
+  like dynamic
+
+  mark private
+
+  save start-line, clamp-non-negative(record.start-line)
+  save start-column, clamp-non-negative(record.start-column)
+  save end-line, clamp-non-negative(record.end-line)
+  save end-column, clamp-non-negative(record.end-column)
+  save select-line, clamp-non-negative(record.name-line)
+  save select-start, clamp-non-negative(record.name-column)
+  save select-end, add(select-start, clamp-non-negative(record.name-length))
+  fork test
+    or is-below(select-line, start-line)
+      and(is-equal(select-line, start-line), is-below(select-start, start-column))
+    hold
+      save start-line, select-line
+      save start-column, select-start
+  fork test
+    or is-below(end-line, select-line)
+      and(is-equal(end-line, select-line), is-below(end-column, select-end))
+    hold
+      save end-line, select-line
+      save end-column, select-end
+  back make-range-json(start-line, start-column, end-line, end-column)
+
 task provide-document-symbols
   take server, like native-lsp
   take document, like lsp-document
@@ -1999,10 +2120,7 @@ task provide-document-symbols
                 json-set child-json
                   'kind'
                   json-number(to-decimal(symbol-kind-to-lsp-number(child.kind)))
-              save child-json
-                json-set child-json
-                  'range'
-                  make-range-json(child.start-line, child.start-column, child.end-line, child.end-column)
+              save child-json, json-set(child-json, 'range', symbol-range-json(child))
               save child-json
                 json-set child-json
                   'selectionRange'
@@ -2019,10 +2137,7 @@ task provide-document-symbols
           json-set entry
             'kind'
             json-number(to-decimal(symbol-kind-to-lsp-number(record.kind)))
-        save entry
-          json-set entry
-            'range'
-            make-range-json(record.start-line, record.start-column, record.end-line, record.end-column)
+        save entry, json-set(entry, 'range', symbol-range-json(record))
         save entry
           json-set entry
             'selectionRange'
