@@ -99,18 +99,16 @@ form request
   link body-bytes, like bytes
     fall empty-request-bytes()
 
-# Configurable wire and decoded body size limits enforced before buffering
-# incoming request bodies and while parsing multipart payloads.
+# Immutable wire and decoded body size limits enforced before buffering
+# incoming request bodies and while parsing multipart payloads. Attached per
+# route or per server instance so concurrent requests never share mutable global
+# state.
 form body-limits
   link maximum-wire-bytes, like number
   link maximum-decoded-bytes, like number
   link maximum-part-count, like number
   link maximum-part-bytes, like number
   link maximum-header-bytes, like number
-
-form body-limit-state
-  mark shared
-  link current, like body-limits
 
 # Default request body limits: 16 MiB wire body, 64 MiB decoded tree/code body,
 # 128 multipart parts, 16 MiB per part, and 16 KiB per part header block.
@@ -125,28 +123,42 @@ task default-body-limits
       bind maximum-part-bytes, 16777216
       bind maximum-header-bytes, 16384
 
-host active-body-limits
-  make body-limit-state
-    bind current, default-body-limits()
+# Return the stricter positive bound between two limit values.
+task strictest-limit-value
+  mark private
+  take left, like number
+  take right, like number
+  like number
 
-# Override active HTTP transport body size limits.
-task configure-body-limits
-  take limits, like body-limits
-  like void
+  fork test
+    hook test, is-maximum(left, 0)
+    hold
+      back right
+  fork test
+    hook test, is-maximum(right, 0)
+    hold
+      back left
+  fork test
+    hook test, is-below(left, right)
+    hold
+      back left
 
-  save active-body-limits.current, limits
+  back right
 
-# Read active HTTP transport body size limits.
-task current-body-limits
+# Combine two `body-limits` records by keeping the strictest positive bound for
+# every field.
+task strictest-body-limits
+  take left, like body-limits
+  take right, like body-limits
   like body-limits
 
-  back active-body-limits.current
-
-# Restore default HTTP transport body size limits.
-task reset-body-limits
-  like void
-
-  save active-body-limits.current, default-body-limits()
+  back
+    make body-limits
+      bind maximum-wire-bytes, strictest-limit-value(left.maximum-wire-bytes, right.maximum-wire-bytes)
+      bind maximum-decoded-bytes, strictest-limit-value(left.maximum-decoded-bytes, right.maximum-decoded-bytes)
+      bind maximum-part-count, strictest-limit-value(left.maximum-part-count, right.maximum-part-count)
+      bind maximum-part-bytes, strictest-limit-value(left.maximum-part-bytes, right.maximum-part-bytes)
+      bind maximum-header-bytes, strictest-limit-value(left.maximum-header-bytes, right.maximum-header-bytes)
 
 # Decode a single application/x-www-form-urlencoded component (`+` -> space,
 # then UTF-8 percent-decode; invalid `%` sequences stay literal per WHATWG URL).
@@ -484,11 +496,10 @@ form response
   link upstream, like maybe, like upstream-fetch
     fall make none
 
-# a registered route: a method, a path pattern (`/users/:id`, `/files/**`), and its
-# handler. A handler may raise any
-# exception, which `handle-request` answers with a 500: the router keeps the handler
-# for the server loop and guards
-# the call (host-loop raise guard)
+# a registered route: a method, a path pattern (`/users/:id`, `/files/**`), its
+# handler, and optional immutable per-route `body-limits`. A handler may raise
+# any exception, which `handle-request` answers with a 500: the router keeps the
+# handler for the server loop and guards the call (host-loop raise guard)
 form route
   link method, like text
   link path, like text
@@ -501,6 +512,8 @@ form route
           like text
       like response
       halt exception
+  link body-limits, like maybe, like body-limits
+    fall make none
 
 # one positional parameter a matched handler binds: the segment `index`, the param
 # `name`, and whether it is the
@@ -514,7 +527,8 @@ form param-spec
   link name, like text
   link rest, like boolean
 
-# a handler plus the parameter slots to fill from the matched path
+# a handler plus the parameter slots to fill from the matched path and any
+# immutable per-route body limits
 form handler-data
   link handle
     like task
@@ -526,6 +540,8 @@ form handler-data
       like response
       halt exception
   link params, like list, like param-spec
+  link body-limits, like maybe, like body-limits
+    fall make none
 
 # a trie node: static children (segment -> node), an optional `:param` child, an
 # optional catch-all child, and the
@@ -551,9 +567,11 @@ form node
       like text
       like handler-data
 
-# the router: just the trie root
+# the router: the trie entry node plus immutable server-wide default body limits
 form server
   link root, like node
+  link body-limits, like body-limits
+    fall default-body-limits()
 
 task empty-node
   like node
@@ -640,11 +658,12 @@ task add-route
           like text
       like response
       halt exception
+  take limits, like maybe, like body-limits
   like node
   mark private
 
   save specs, make list
-  back insert-route(root, split(path, '/'), 0, method, handle, specs)
+  back insert-route(root, split(path, '/'), 0, method, handle, limits, specs)
 
 task insert-route
   take node, like node
@@ -662,6 +681,7 @@ task insert-route
           like text
       like response
       halt exception
+  take limits, like maybe, like body-limits
   take specs, like list, like param-spec
   like node
 
@@ -674,6 +694,7 @@ task insert-route
         make handler-data
           bind handle, handle
           bind params, specs
+          bind body-limits, limits
 
       back node
 
@@ -697,6 +718,7 @@ task insert-route
           length(segments)
           method
           handle
+          limits
           specs
       save node.wildcard, one-child(child)
       save node.wildcard-name, param-name-of(segment)
@@ -718,6 +740,7 @@ task insert-route
           add(index, 1)
           method
           handle
+          limits
           specs
       save node.param, one-child(child)
       save node.param-name, param-name-of(segment)
@@ -730,23 +753,56 @@ task insert-route
       add(index, 1)
       method
       handle
+      limits
       specs
   set(node.static, segment, child)
 
   back node
 
-# build a router from a list of routes (the trie is built once, here)
+# Return a new immutable `route` carrying explicit per-route `body-limits`.
+task route-with-body-limits
+  take entry, like route
+  take limits, like body-limits
+  like route
+
+  back
+    make route
+      bind method, entry.method
+      bind path, entry.path
+      bind handle, entry.handle
+      bind body-limits, make some, bind value, limits
+
+# Return a new immutable `server` with `limits` as its server-wide default body
+# limits, leaving the original server unchanged.
+task server-with-body-limits
+  take target, like server
+  take limits, like body-limits
+  like server
+
+  back
+    make server
+      bind root, target.root
+      bind body-limits, limits
+
+# Build an immutable router from a list of routes (the trie is built once, here)
+# with optional server-wide default body limits. Per-route `body-limits` attach
+# directly to each compiled handler without mutating any module-global state.
 task route-server
   take routes, like list, like route
+  take limits, like body-limits
+    fall default-body-limits()
   like server
 
   save root, empty-node()
 
   walk routes
     take site, name r
-    save root, add-route(root, r.method, r.path, r.handle)
+    save root, add-route(root, r.method, r.path, r.handle, r.body-limits)
 
-  back make server, bind root, root
+  back
+    make server
+      bind root, root
+      bind body-limits, limits
 
 # Structured single-pass trie lookup outcome distinguishing a matched handler,
 # a matched path whose registered methods exclude the requested verb (`405`),
@@ -932,6 +988,34 @@ task lookup-route
 
   save segments, split(path, '/')
   back lookup-node(server.root, to-upper-case(trim(method)), segments, 0)
+
+# Resolve the immutable `body-limits` for an incoming `(method, path)` on
+# `target`: returns the matched route's own `body-limits` when configured, or
+# `target.body-limits` (the server instance's immutable default) otherwise.
+task resolve-body-limits
+  mark roam
+  take target, like server
+  take method, like text
+  take path, like text
+  like body-limits
+
+  save lookup, lookup-route(target, method, path)
+
+  sift lookup
+    case matched
+      link handler
+      sift handler.body-limits
+        case some
+          link route-limits
+          back route-limits
+        case none
+          back target.body-limits
+    case method-not-allowed
+      link allowed
+      read allowed
+      back target.body-limits
+    case not-found
+      back target.body-limits
 
 # look up a path in the trie: try the static child, then the `:param` child, then
 # the catch-all. Recursive, so it

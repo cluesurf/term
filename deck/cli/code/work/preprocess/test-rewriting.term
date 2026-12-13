@@ -113,6 +113,20 @@ form want-written
   link lines, like list, like text
   link from, like list, like number
 
+# mutable accumulator threaded through recursive `want` rewriting inside a test body
+form want-rewrite-state
+  mark shared
+
+  link out, like list, like text
+  link origin, like list, like number
+  link label, like text
+  link snapshots, like snapshot-ask
+  link plain, like boolean
+  link mode, like text
+  link compares, like boolean
+  link snapshotted, like boolean
+  link snapshots-taken, like number
+
 # a test file rewritten: the text, each test's label and `test` line by its task
 # name, and for every line of the text
 # the source line it came from. `cases` names each enumerated test (decision 022
@@ -583,6 +597,273 @@ task group-lines
     take at, like number
     texts.push(lines.{at})
   back texts
+
+# a string of `count` ASCII space characters
+task spaces-of
+  take count, like number
+
+  like text
+
+  mark private
+
+  save result, ''
+  save remaining, count
+
+  walk test
+    hook test, is-above(remaining, 0)
+    hook hold
+      save result, '{result} '
+      save remaining, subtract(remaining, 1)
+  back result
+
+# remove `extra` leading spaces from each non-blank line so nested `want` blocks
+# look identical to top-level `want` blocks at indent 2
+task dedent-lines
+  take raw-lines, like list, like text
+  take extra, like number
+
+  like list, like text
+
+  mark private
+
+  fork test, is-maximum(extra, 0)
+    hold
+      back raw-lines
+  save result, make list
+
+  walk raw-lines
+    take line, like text
+    fork test, or(rewrite-is-blank(line), is-below(rewrite-indent(line), extra))
+      hold
+        result.push(line)
+      miss
+        result.push(substring(line, extra, char-count(line)))
+  back result
+
+# re-indent every non-blank rewritten line by `extra` spaces to restore nesting depth
+task indent-lines
+  take raw-lines, like list, like text
+  take extra, like number
+
+  like list, like text
+
+  mark private
+
+  fork test, is-maximum(extra, 0)
+    hold
+      back raw-lines
+  save prefix, spaces-of(extra)
+  save result, make list
+
+  walk raw-lines
+    take line, like text
+    fork test, rewrite-is-blank(line)
+      hold
+        result.push(line)
+      miss
+        result.push('{prefix}{line}')
+  back result
+
+# statement heads whose indented children hold executable statements (and may contain
+# nested `want` assertions). Excludes raw literal / data / role blocks so `role`,
+# `text`, `host`, and multiline string literals are never rewritten.
+task is-control-block-head
+  take head, like text
+
+  like boolean
+
+  mark private
+
+  fork test
+    or is-equal(head, 'walk')
+      or is-equal(head, 'sift')
+        or is-equal(head, 'fork')
+          or is-equal(head, 'case')
+            or is-equal(head, 'hold')
+              or is-equal(head, 'miss')
+                or is-equal(head, 'hook')
+                  is-equal(head, 'halt')
+    hold
+      back true
+  back false
+
+# rewrite a single `want` statement group at `base` indentation (2 for top-level,
+# deeper inside `walk` / `sift` / `fork` / `case` / `hold` / `miss` / `hook` / `halt`)
+task emit-want-group
+  take state, like want-rewrite-state
+  take raw-lines, like list, like text
+  take numbers, like list, like number
+  take base, like number
+
+  mark private
+
+  save extra, subtract(base, 2)
+  save dedented, dedent-lines(raw-lines, extra)
+  save first, trim(dedented.0)
+  save written
+    make want-written
+      bind lines, make list
+      bind from, make list
+
+  fork test, and(is-equal(state.mode, 'plain'), is-snapshot-head(first))
+    hold
+      save written
+        snapshot-want dedented
+          numbers
+          state.label
+          state.snapshots-taken
+          state.snapshots
+          state.plain
+      save state.snapshots-taken, add(state.snapshots-taken, 1)
+      save state.snapshotted, true
+    miss
+      fork test, and(is-equal(state.mode, 'enumerated'), is-snapshot-head(first))
+        hold
+          save written
+            case-snapshot-want dedented
+              numbers
+              state.label
+              state.snapshots-taken
+              state.snapshots
+              state.plain
+          save state.snapshots-taken, add(state.snapshots-taken, 1)
+          save state.snapshotted, true
+        miss
+          save written, guard(dedented, numbers, state.plain, 0, 0)
+  fork test, and(not(is-equal(state.mode, 'sampled')), raises-values(written.lines))
+    hold
+      save state.compares, true
+  save indented, indent-lines(written.lines, extra)
+
+  walk indented
+    take text, like text
+    state.out.push(text)
+  walk written.from
+    take one, like number
+    state.origin.push(one)
+
+# recursively rewrite `want` groups inside control-flow blocks (`walk`, `sift`,
+# `fork`, `case`, `hold`, `miss`, `hook`, `halt`) while preserving exact indentation
+# and source-line origin mapping, and leaving raw `role` / `text` blocks untouched
+task rewrite-group
+  take state, like want-rewrite-state
+  take lines, like list, like text
+  take group, like list, like number
+  take base, like number
+  take depth, like number
+
+  mark private
+
+  fork test, is-equal(group.length, 0)
+    hold
+      back
+  save group-start, get(group, 0)
+  save first-line, lines.{group-start}
+  save head, statement-head(first-line)
+
+  fork test, is-equal(head, 'want')
+    hold
+      emit-want-group(state, group-lines(lines, group), group, base)
+      back
+  fork test, is-equal(group.length, 1)
+    hold
+      save trimmed, trim(first-line)
+      fork test
+        or starts-with(trimmed, 'miss want ')
+          starts-with(trimmed, 'miss want,')
+        hold
+          save prefix, spaces-of(base)
+          state.out.push('{prefix}miss')
+          state.origin.push(group-start)
+          save want-tail, substring(trimmed, 5, char-count(trimmed))
+          save single-lines, make list
+          single-lines.push('  {want-tail}')
+          save single-numbers, make list
+          single-numbers.push(group-start)
+          emit-want-group(state, single-lines, single-numbers, add(base, 2))
+          back
+      fork test
+        or starts-with(trimmed, 'hold want ')
+          starts-with(trimmed, 'hold want,')
+        hold
+          save prefix, spaces-of(base)
+          state.out.push('{prefix}hold')
+          state.origin.push(group-start)
+          save want-tail, substring(trimmed, 5, char-count(trimmed))
+          save single-lines, make list
+          single-lines.push('  {want-tail}')
+          save single-numbers, make list
+          single-numbers.push(group-start)
+          emit-want-group(state, single-lines, single-numbers, add(base, 2))
+          back
+      state.out.push(first-line)
+      state.origin.push(group-start)
+      back
+  fork test, or(is-maximum(depth, 0), not(is-control-block-head(head)))
+    hold
+      walk group
+        take line-number, like number
+        state.out.push(lines.{line-number})
+        state.origin.push(line-number)
+      back
+  state.out.push(first-line)
+  state.origin.push(group-start)
+  save child-indent, -1
+  save index, 1
+
+  walk test
+    hook test, is-below(index, group.length)
+    hook hold
+      save line-number, get(group, index)
+      save text, lines.{line-number}
+      fork test, not(rewrite-is-blank(text))
+        hold
+          save current-indent, rewrite-indent(text)
+          fork test, is-above(current-indent, base)
+            hold
+              fork test, or(is-below(child-indent, 0), is-below(current-indent, child-indent))
+                hold
+                  save child-indent, current-indent
+      save index, add(index, 1)
+  fork test, is-below(child-indent, 0)
+    hold
+      save tail-index, 1
+      walk test
+        hook test, is-below(tail-index, group.length)
+        hook hold
+          save line-number, get(group, tail-index)
+          state.out.push(lines.{line-number})
+          state.origin.push(line-number)
+          save tail-index, add(tail-index, 1)
+      back
+  save cursor, 1
+  save saw-child, false
+
+  walk test
+    hook test, and(is-below(cursor, group.length), not(saw-child))
+    hook hold
+      save line-number, get(group, cursor)
+      save text, lines.{line-number}
+      fork test
+        and(not(rewrite-is-blank(text)), is-equal(rewrite-indent(text), child-indent))
+        hold
+          save saw-child, true
+        miss
+          state.out.push(text)
+          state.origin.push(line-number)
+          save cursor, add(cursor, 1)
+  save remaining, make list
+
+  walk test
+    hook test, is-below(cursor, group.length)
+    hook hold
+      remaining.push(get(group, cursor))
+      save cursor, add(cursor, 1)
+  save child-groups, statements(lines, remaining, child-indent)
+
+  walk child-groups
+    take child-group, like list, like number
+    rewrite-group(state, lines, child-group, child-indent, subtract(depth, 1))
 
 # a guard's condition rows: the lines under the `want`, each with its number, the
 # blank ones left out
@@ -1178,26 +1459,25 @@ task sampled-test
   out.push('  like boolean')
   origin.push(at)
 
+  save rewrite-state
+    make want-rewrite-state
+      bind out, out
+      bind origin, origin
+      bind label, label
+      bind snapshots, no-snapshots()
+      bind plain, true
+      bind mode, 'sampled'
+      bind compares, false
+      bind snapshotted, false
+      bind snapshots-taken, 0
+
   walk groups
     take group, like list, like number
     save group-start, get(group, 0)
     save head, statement-head(lines.{group-start})
-    fork test, is-equal(head, 'want')
+    fork test, not(is-equal(head, 'take'))
       hold
-        save written, guard(group-lines(lines, group), group, true, 0, 0)
-        walk written.lines
-          take text, like text
-          out.push(text)
-        walk written.from
-          take one, like number
-          origin.push(one)
-      miss
-        fork test, not(is-equal(head, 'take'))
-          hold
-            walk group
-              take n, like number
-              out.push(lines.{n})
-              origin.push(n)
+        rewrite-group(rewrite-state, lines, group, 2, 64)
   out.push('  send back')
   origin.push(at)
   out.push('    true')
@@ -1530,56 +1810,28 @@ task enumerated-test
   from.push(at)
   out.push('  like boolean')
   from.push(at)
-  save compares, false
-  save snapshotted, false
-  save snapshots-taken, 0
+  save rewrite-state
+    make want-rewrite-state
+      bind out, out
+      bind origin, from
+      bind label, label
+      bind snapshots, snapshots
+      bind plain, plain
+      bind mode, 'enumerated'
+      bind compares, false
+      bind snapshotted, false
+      bind snapshots-taken, 0
 
   walk groups
     take group, like list, like number
     save group-start, get(group, 0)
-    save first, trim(lines.{group-start})
     save head, statement-head(lines.{group-start})
     fork test, is-equal(head, 'take')
       hold
         turn next
-    save written
-      make want-written
-        bind lines, make list
-        bind from, make list
-    save is-want, false
-    fork test, and(is-equal(head, 'want'), is-snapshot-head(first))
-      hold
-        save written
-          case-snapshot-want group-lines(lines, group)
-            group
-            label
-            snapshots-taken
-            snapshots
-            plain
-        save snapshots-taken, add(snapshots-taken, 1)
-        save snapshotted, true
-        save is-want, true
-      miss
-        fork test, is-equal(head, 'want')
-          hold
-            save written, guard(group-lines(lines, group), group, plain, 0, 0)
-            save is-want, true
-    fork test, is-want
-      hold
-        fork test, raises-values(written.lines)
-          hold
-            save compares, true
-        walk written.lines
-          take text, like text
-          out.push(text)
-        walk written.from
-          take one, like number
-          from.push(one)
-      miss
-        walk group
-          take n, like number
-          out.push(lines.{n})
-          from.push(n)
+    rewrite-group(rewrite-state, lines, group, 2, 64)
+  save compares, rewrite-state.compares
+  save snapshotted, rewrite-state.snapshotted
   out.push('  send back')
   from.push(at)
   out.push('    true')
@@ -1837,51 +2089,22 @@ task preprocess-tests
               origin.push(at)
               # how many snapshots this test has taken, so each is matched to its
               # stored one by its place
-              save snapshots-taken, 0
+              save rewrite-state
+                make want-rewrite-state
+                  bind out, out
+                  bind origin, origin
+                  bind label, label
+                  bind snapshots, snapshots
+                  bind plain, plain
+                  bind mode, 'plain'
+                  bind compares, compares
+                  bind snapshotted, snapshotted
+                  bind snapshots-taken, 0
               walk groups
                 take group, like list, like number
-                save group-start, get(group, 0)
-                save first, trim(lines.{group-start})
-                save head, statement-head(lines.{group-start})
-                fork test, and(is-equal(head, 'want'), is-snapshot-head(first))
-                  hold
-                    save written
-                      snapshot-want group-lines(lines, group)
-                        group
-                        label
-                        snapshots-taken
-                        snapshots
-                        plain
-                    save snapshots-taken, add(snapshots-taken, 1)
-                    save snapshotted, true
-                    fork test, raises-values(written.lines)
-                      hold
-                        save compares, true
-                    walk written.lines
-                      take text, like text
-                      out.push(text)
-                    walk written.from
-                      take one, like number
-                      origin.push(one)
-                  miss
-                    fork test, is-equal(head, 'want')
-                      hold
-                        save written
-                          guard(group-lines(lines, group), group, plain, 0, 0)
-                        fork test, raises-values(written.lines)
-                          hold
-                            save compares, true
-                        walk written.lines
-                          take text, like text
-                          out.push(text)
-                        walk written.from
-                          take one, like number
-                          origin.push(one)
-                      miss
-                        walk group
-                          take n, like number
-                          out.push(lines.{n})
-                          origin.push(n)
+                rewrite-group(rewrite-state, lines, group, 2, 64)
+              save compares, rewrite-state.compares
+              save snapshotted, rewrite-state.snapshotted
               out.push('  send back')
               origin.push(at)
               out.push('    true')

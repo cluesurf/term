@@ -18,7 +18,9 @@ load ../../http
   find stream-producer
   find stream-close
   find upstream-fetch
-  find current-body-limits
+  find body-limits
+  find default-body-limits
+  find resolve-body-limits
   find is-text-content-type
   find parse-urlencoded-pairs
   find pairs-to-hash
@@ -97,7 +99,11 @@ form wire-response
 # `hyper::upgrade::on` + `tokio-tungstenite`, and stopping cleanly on Ctrl-C.
 bind rust-http-listen, take host, like text
   take port, like u16
-  take maximum-wire-bytes, like number
+  take resolve-maximum-wire-bytes
+    like task
+      take method, like text
+      take path, like text
+      like number
   take dispatch
     like task
       mark async
@@ -218,7 +224,7 @@ bind rust-http-listen, take host, like text
           let local = tokio::task::LocalSet::new();
           let bind_host = ({host}).clone();
           let bind_port = ({port}) as u16;
-          let max_wire = ({maximum-wire-bytes}) as usize;
+          let limit_resolver = ({resolve-maximum-wire-bytes}).clone();
           let handler = ({dispatch}).clone();
           let stream_starter = ({start-stream}).clone();
           let ws_list = ({ws-handlers}).clone();
@@ -259,7 +265,7 @@ bind rust-http-listen, take host, like text
                   let conn_ws_on_bin = ws_on_bin.clone();
                   let conn_ws_on_close = ws_on_close.clone();
                   let conn_ws_on_err = ws_on_err.clone();
-                  let conn_max_wire = max_wire;
+                  let conn_limit_resolver = limit_resolver.clone();
                   tokio::task::spawn_local(async move {
                     let io = hyper_util::rt::TokioIo::new(stream);
                     let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
@@ -273,7 +279,7 @@ bind rust-http-listen, take host, like text
                       let req_ws_on_bin = conn_ws_on_bin.clone();
                       let req_ws_on_close = conn_ws_on_close.clone();
                       let req_ws_on_err = conn_ws_on_err.clone();
-                      let req_max_wire = conn_max_wire;
+                      let req_limit_resolver = conn_limit_resolver.clone();
                       async move {
                         let method = req.method().as_str().to_string();
                         let path = req.uri().path().to_string();
@@ -450,6 +456,7 @@ bind rust-http-listen, take host, like text
                             }
                           }
                         }
+                        let req_max_wire = (req_limit_resolver(method.clone(), path.clone())) as usize;
                         let declared_too_large = req_max_wire > 0
                           && req
                             .headers()
@@ -780,6 +787,7 @@ task fetch-rust-upstream
   take target-url, like text
   take upstream-method, like text
   take timeout-ms, like number
+  take maximum-decoded-bytes, like number
   take is-head, like boolean
   take given
     like hash
@@ -845,8 +853,7 @@ task fetch-rust-upstream
       hold
         cancel-exchange(exchange)
       miss
-        save limit, current-body-limits().maximum-decoded-bytes
-        save upstream-bytes, read-exchange(exchange, limit, wait true)
+        save upstream-bytes, read-exchange(exchange, maximum-decoded-bytes, wait true)
 
   halt take
     take problem
@@ -894,6 +901,7 @@ task build-wire-response
   take method, like text
   take path, like text
   take answer, like response
+  take maximum-decoded-bytes, like number
   take on-complete, like maybe, like task, like void
     fall make none
   like wire-response
@@ -927,6 +935,7 @@ task build-wire-response
           bind target-url, spec.url
           bind upstream-method, spec.method
           bind timeout-ms, spec.timeout-milliseconds
+          bind maximum-decoded-bytes, maximum-decoded-bytes
           bind is-head, is-head
           bind given, given
           bind extra, extra
@@ -973,6 +982,7 @@ task build-wire-response
           bind target-url, out
           bind upstream-method, 'GET'
           bind timeout-ms, 30000
+          bind maximum-decoded-bytes, maximum-decoded-bytes
           bind is-head, is-head
           bind given, given
           bind extra, extra
@@ -1133,17 +1143,25 @@ task serve-host
 
 # Start the native Rust HTTP/1.1 + WebSocket server on an explicit `host` and `port`.
 # Uses `dispatch-route` once so explicit `HEAD` handlers are never retried as `GET`
-# when they intentionally return 404.
+# when they intentionally return 404, and resolves immutable per-route `body-limits`
+# for every request without mutable global state.
 task serve-host-with-websockets
   take server, like server
   take host, like text
   take port, like u16
   take ws-handlers, like list, like websocket-handler
 
-  call serve-async-host
+  call serve-async-host-with-limits
     bind host, read host
     bind port, port
     bind ws-handlers, ws-handlers
+    bind resolve-limits
+      task resolve-server-route-limits
+        take method, like text
+        take path, like text
+        like body-limits
+
+        back resolve-body-limits(server, method, path)
     bind handler
       task dispatch-sync-router
         mark async
@@ -1154,8 +1172,8 @@ task serve-host-with-websockets
 
 # Start an async Tokio + hyper 1 HTTP/1.1 server on `host:port` dispatching every
 # request to async `handler`, supporting raw byte-preserving bodies, bounded
-# live streamed responses, typed upstream fetches, and `tokio-tungstenite`
-# WebSocket upgrades on `ws-handlers`.
+# live streamed responses, typed upstream fetches, immutable server body limits,
+# and `tokio-tungstenite` WebSocket upgrades on `ws-handlers`.
 task serve-async-host
   take host, like text
   take port, like u16
@@ -1165,13 +1183,51 @@ task serve-async-host
       take req, like request
       like response
   take ws-handlers, like list, like websocket-handler
+  take limits, like body-limits
+    fall default-body-limits()
 
-  save limits, current-body-limits()
+  call serve-async-host-with-limits
+    bind host, read host
+    bind port, port
+    bind handler, handler
+    bind ws-handlers, ws-handlers
+    bind resolve-limits
+      task resolve-static-limits
+        take method, like text
+        take path, like text
+        like body-limits
+
+        read method
+        read path
+        back limits
+
+task serve-async-host-with-limits
+  mark private
+  take host, like text
+  take port, like u16
+  take handler
+    like task
+      mark async
+      take req, like request
+      like response
+  take ws-handlers, like list, like websocket-handler
+  take resolve-limits
+    like task
+      take method, like text
+      take path, like text
+      like body-limits
 
   call rust-http-listen
     bind host, read host
     bind port, port
-    bind maximum-wire-bytes, limits.maximum-wire-bytes
+    bind resolve-maximum-wire-bytes
+      task resolve-wire-limit
+        take method, like text
+        take path, like text
+        like number
+
+        save resolved, resolve-limits(method, path)
+        back resolved.maximum-wire-bytes
     bind dispatch
       task on-incoming
         mark async
@@ -1185,6 +1241,7 @@ task serve-async-host
         take body-bytes, like bytes
         like wire-response
 
+        save limits, resolve-limits(method, path)
         save query-pairs, parse-urlencoded-pairs(raw-query)
         save query, pairs-to-hash(query-pairs)
         save content-type, get-or-default(headers, 'content-type', '')
@@ -1227,9 +1284,9 @@ task serve-async-host
                       stream-status
                       headers
                       no-log-error()
-            back build-wire-response(method, path, answer, finish-scope, wait true)
+            back build-wire-response(method, path, answer, limits.maximum-decoded-bytes, finish-scope, wait true)
           case none
-            save wire, build-wire-response(method, path, answer, make none, wait true)
+            save wire, build-wire-response(method, path, answer, limits.maximum-decoded-bytes, make none, wait true)
 
             end-http-request-scope request-scope
               method

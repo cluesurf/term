@@ -4,9 +4,14 @@
 # isolated `BEGIN` / `COMMIT` / `ROLLBACK` transactions via `tokio::task_local!`).
 # Conforms to the uniform database API in `../../postgres` and matches
 # `native/node/postgres`'s full typed surface (`connect`, `query`, `run`, `field`,
-# `field-maybe`, `field-number`, `field-boolean`, `with-transaction`, `release`).
+# `field-maybe`, `field-number`, `field-boolean`, `with-transaction`,
+# `with-transaction-decision`, `release`). For explicit non-global connection
+# pools, import `@term/base/database/postgres` directly.
 load @term/base/maybe
   find maybe
+
+load @term/base/result
+  find result
 
 load @term/base/list
   find list
@@ -507,7 +512,88 @@ task with-transaction
 
             halt take
               take rollback-error
-              read rollback-error
+              halt failure
+                bind thing, 'transaction failed ({problem.note}); rollback also failed ({rollback-error.note})'
+
+            halt kink
+              read problem
+      wait true
+
+# Run async `work` inside a dedicated PostgreSQL client transaction that commits
+# ONLY when `work` returns `okay` and rolls back on both returned `error` and
+# thrown exceptions, preventing silent commit-on-error.
+task with-transaction-decision
+  mark async
+  head t
+  head e
+  take work
+    like task
+      mark async
+      like result t e
+  like result t e
+
+  save transaction-client, rust-pg-open-tx-client(pg-state, wait true)
+  check-rust-pg-error(pg-state)
+  back
+    call rust-pg-in-tx-scope
+      bind state, pg-state
+      bind tx-client, transaction-client
+      bind work
+        task run-decision-transaction
+          mark async
+          like result t e
+
+          save empty, like list, like unknown
+            make list
+
+          call rust-pg-run
+            bind state, pg-state
+            bind sql, 'BEGIN'
+            bind params, empty
+            wait true
+          check-rust-pg-error(pg-state)
+
+          fork
+            mark unsafe
+            save answer, call work, wait true
+
+            sift answer
+              case okay
+                link value
+                read value
+                call rust-pg-run
+                  bind state, pg-state
+                  bind sql, 'COMMIT'
+                  bind params, empty
+                  wait true
+                check-rust-pg-error(pg-state)
+                back answer
+              case error
+                link reason
+                read reason
+                call rust-pg-run
+                  bind state, pg-state
+                  bind sql, 'ROLLBACK'
+                  bind params, empty
+                  wait true
+                check-rust-pg-error(pg-state)
+                back answer
+
+          halt take
+            take problem
+            fork
+              mark unsafe
+              call rust-pg-run
+                bind state, pg-state
+                bind sql, 'ROLLBACK'
+                bind params, empty
+                wait true
+              check-rust-pg-error(pg-state)
+
+            halt take
+              take rollback-error
+              halt failure
+                bind thing, 'transaction failed ({problem.note}); rollback also failed ({rollback-error.note})'
 
             halt kink
               read problem

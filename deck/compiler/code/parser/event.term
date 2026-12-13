@@ -202,6 +202,9 @@ form context-frame
   # the span of the token that opened it, for a parenthesis and an interpolation;
   # empty otherwise
   link span, like span
+  # the opening head word of a group frame, empty for non-group frames
+  link head, like text
+    fall ''
 
 form indent-frame
   link depth, like number
@@ -290,7 +293,7 @@ task build-events
             hold
               save after-leaf, make a-call
         case comma
-          comma(b, leaf-before, after-leaf-rule)
+          comma(b, leaf-before, after-leaf-rule, list, at)
         case hash-comment
           # a comment is trivia: keep it in the stream so the tree builder can
           # attach it to the CST (for the
@@ -861,9 +864,9 @@ task read-name
     hold
       push(b.events, make open-group)
       push b.contexts
-        frame-of
-          make in-group
+        group-frame-of
           zero-span()
+          token.text
       push(b.events, make open-name)
       push b.contexts
         frame-of
@@ -1140,6 +1143,8 @@ task comma
   take b, like builder
   take before, like leaf
   take rule, like comma-after-leaf
+  take tokens, like list, like token
+  take at, like number
 
   mark private
 
@@ -1162,12 +1167,177 @@ task comma
   fork test, is-below(b.contexts.length, 2)
     hold
       back
+  save closed-head, top-frame(b).head
   sift get(b.contexts, subtract(b.contexts.length, 2)).kind
     case in-indent
       back
     case at-root
       back
-    miss pop-context(b), push(b.events, make close-group)
+    miss
+      pop-context(b)
+      push(b.events, make close-group)
+      # A bare zero-argument `make none` (or `make hash` not followed by `save` /
+      # `bind` inside a parenthesized call or nested construction) closes its
+      # owning `make` group at the comma so sibling arguments are never swallowed.
+      fork test, should-close-empty-make(b, tokens, at, closed-head)
+        hold
+          pop-context(b)
+          push(b.events, make close-group)
+
+task previous-non-space-index
+  take tokens, like list, like token
+  take before-index, like number
+
+  like number
+
+  mark private
+
+  save cursor, subtract(before-index, 1)
+
+  walk test
+    hook test, is-minimum(cursor, 0)
+    hook hold
+      save is-space, false
+      sift get(tokens, cursor).kind
+        case space
+          save is-space, true
+        miss save is-space, false
+      fork test, not(is-space)
+        hold
+          back cursor
+      save cursor, subtract(cursor, 1)
+  back -1
+
+task next-non-space-word
+  take tokens, like list, like token
+  take after-index, like number
+
+  like text
+
+  mark private
+
+  save cursor, add(after-index, 1)
+
+  walk test
+    hook test, is-below(cursor, tokens.length)
+    hook hold
+      save candidate, get(tokens, cursor)
+      save is-space, false
+      sift candidate.kind
+        case space
+          save is-space, true
+        case word
+          back candidate.text
+        miss back ''
+      fork test, not(is-space)
+        hold
+          back ''
+      save cursor, add(cursor, 1)
+  back ''
+
+task is-bare-empty-make
+  take tokens, like list, like token
+  take comma-index, like number
+  take expected-head, like text
+
+  like boolean
+
+  mark private
+
+  save head-index, previous-non-space-index(tokens, comma-index)
+
+  fork test, is-below(head-index, 2)
+    hold
+      back false
+  save head-token, get(tokens, head-index)
+  save head-is-word, false
+
+  sift head-token.kind
+    case word
+      save head-is-word, is-equal(head-token.text, expected-head)
+    miss save head-is-word, false
+  fork test, not(head-is-word)
+    hold
+      back false
+  save gap-token, get(tokens, subtract(head-index, 1))
+  save gap-is-space, false
+
+  sift gap-token.kind
+    case space
+      save gap-is-space, true
+    miss save gap-is-space, false
+  fork test, not(gap-is-space)
+    hold
+      back false
+  save owner-token, get(tokens, subtract(head-index, 2))
+
+  sift owner-token.kind
+    case word
+      back is-equal(owner-token.text, 'make')
+    miss back false
+
+task is-value-owner-head
+  take head, like text
+
+  like boolean
+
+  mark private
+
+  fork test
+    or is-equal(head, 'save')
+      or(is-equal(head, 'firm'), or(is-equal(head, 'flex'), is-equal(head, 'host')))
+    hold
+      back true
+  fork test
+    or is-equal(head, 'back')
+      or(is-equal(head, 'send'), or(is-equal(head, 'bind'), is-equal(head, 'fall')))
+    hold
+      back true
+  back
+    or is-equal(head, 'link')
+      or(is-equal(head, 'slot'), or(is-equal(head, 'take'), is-equal(head, 'like')))
+
+task should-close-empty-make
+  take b, like builder
+  take tokens, like list, like token
+  take comma-index, like number
+  take closed-head, like text
+
+  like boolean
+
+  mark private
+
+  fork test, or(not(is-group(top-context(b))), is-below(b.contexts.length, 2))
+    hold
+      back false
+  fork test, is-unequal(top-frame(b).head, 'make')
+    hold
+      back false
+  save enclosing, get(b.contexts, subtract(b.contexts.length, 2))
+
+  fork test, and(is-equal(closed-head, 'none'), is-bare-empty-make(tokens, comma-index, 'none'))
+    hold
+      sift enclosing.kind
+        case in-paren
+          back true
+        case in-group
+          back true
+        case in-indent
+          back true
+        miss back false
+  fork test, and(is-equal(closed-head, 'hash'), is-bare-empty-make(tokens, comma-index, 'hash'))
+    hold
+      save following, next-non-space-word(tokens, comma-index)
+      fork test, or(is-equal(following, 'save'), is-equal(following, 'bind'))
+        hold
+          back false
+      sift enclosing.kind
+        case in-paren
+          back true
+        case in-group
+          back not(is-value-owner-head(enclosing.head))
+        miss back false
+  back false
 
 # whether the part after a comma stays at the level of the leaf before it
 task stays-after
@@ -1313,6 +1483,21 @@ task frame-of
     make context-frame
       bind kind, kind
       bind span, at
+      bind head, ''
+
+task group-frame-of
+  take at, like span
+  take head, like text
+
+  like context-frame
+
+  mark private
+
+  back
+    make context-frame
+      bind kind, make in-group
+      bind span, at
+      bind head, head
 
 task indent-of
   take depth, like number

@@ -1,0 +1,479 @@
+# Wave C1b stdlib convergence regression suite.
+#
+# Covers:
+#
+# - `@term/base/change` (`change`, `replacement`, `.apply`, `.apply-to-maybe`,
+#   `.map`, `.to-change`)
+# - Result-aware SQLite transaction rollback (`with-transaction-decision` commits
+#   on `commit`, rolls back to zero committed rows on returned `reject`, and rolls
+#   back to zero committed rows on thrown exception)
+# - `T050` single-pass `hash.entries` order, snapshot isolation, and `get-or`
+# - Typed time (`instant`, `monotonic-time`, `clock.sleep`, `date`)
+# - Thin native `bytes` (`allocate`, `byte-at`, `is-empty`, `decode-utf8`,
+#   `decode-utf8-lossy`, `parse-hex`, `parse-base64`, `utf8-stream-decoder`) and
+#   `byte-builder` (`.is-empty`)
+# - Uniform 64-bit shift-count contract (`-65`, `-1`, `0`, `1`, `31`, `32`, `63`,
+#   `64`, `100`)
+
+load @term/base/bit
+  find shift-left
+  find shift-right
+  find unsigned-shift-right
+
+load @term/base/byte-builder
+  find make-byte-builder
+
+load @term/base/bytes
+  find allocate
+  find byte-at
+  find decode-utf8
+  find decode-utf8-lossy
+  find from-byte-list
+  find from-text
+  find is-empty, name bytes-is-empty
+  find length, name bytes-length
+  find make-utf8-stream-decoder
+  find parse-base64
+  find parse-hex
+  find to-text
+
+load @term/base/change
+  find change
+  find replacement
+
+load @term/base/clock
+  find monotonic-time
+  find now-monotonic
+  find sleep
+
+load @term/base/database/sqlite
+  find open-sqlite
+  find sqlite-db
+
+load @term/base/database/value
+  find sql-param
+  find transaction-decision
+  find transaction-outcome
+
+load @term/base/date
+  find epoch-milliseconds
+
+load @term/base/duration
+  find from-milliseconds
+
+load @term/base/exception
+  find failure
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/time
+  find from-epoch-milliseconds
+  find instant
+  find instant-from-epoch-milliseconds
+  find now-instant
+
+# ---- helper forms and tasks ----
+
+form pair-key
+  link first, like text
+  link second, like number
+
+task double-number
+  take value, like number
+  like number
+
+  back multiply(value, 2)
+
+task unwrap-maybe-number
+  take item, like maybe, like number
+  take fallback, like number
+  like number
+
+  fork case, item
+    case some
+      back item.value
+    case none
+      back fallback
+
+task unwrap-maybe-text
+  take item, like maybe, like text
+  take fallback, like text
+  like text
+
+  fork case, item
+    case some
+      back item.value
+    case none
+      back fallback
+
+task count-ledger-rows
+  take database, like sqlite-db
+  like number
+
+  save empty, like list, like sql-param
+    make list
+  save rows, database.query-all('SELECT COUNT(*) AS total FROM ledger', empty)
+  save first-row, get(rows, 0)
+  back unwrap-maybe-number(first-row.get-number('total'), -1)
+
+# ---- 1. @term/base/change ----
+
+test 'change handles keep clear and put over optional fields'
+  save current-some, like maybe, like number
+    make some, bind value, 42
+  save current-none, like maybe, like number
+    make none
+
+  save keep-change, like change, like number
+    make keep
+  save clear-change, like change, like number
+    make clear
+  save put-change, like change, like number
+    make put, bind value, 99
+
+  want hold, keep-change.is-keep()
+  want hold, not(keep-change.is-clear())
+  want hold, not(keep-change.is-put())
+  want hold, clear-change.is-clear()
+  want hold, put-change.is-put()
+
+  want hold, is-equal(unwrap-maybe-number(keep-change.apply-to-maybe(current-some), -1), 42)
+  want hold, is-equal(unwrap-maybe-number(keep-change.apply-to-maybe(current-none), -1), -1)
+  want hold, is-equal(unwrap-maybe-number(clear-change.apply-to-maybe(current-some), -1), -1)
+  want hold, is-equal(unwrap-maybe-number(put-change.apply-to-maybe(current-none), -1), 99)
+  want hold, is-equal(unwrap-maybe-number(put-change.apply(current-some), -1), 99)
+
+  save doubled-put, put-change.map(double-number)
+  save doubled-clear, clear-change.map(double-number)
+  want hold, is-equal(unwrap-maybe-number(doubled-put.apply(current-none), -1), 198)
+  want hold, doubled-clear.is-clear()
+
+test 'replacement handles keep put map apply and to-change'
+  save keep-replacement, like replacement, like number
+    make keep
+  save put-replacement, like replacement, like number
+    make put, bind value, 15
+
+  want hold, keep-replacement.is-keep()
+  want hold, not(keep-replacement.is-put())
+  want hold, put-replacement.is-put()
+  want hold, is-equal(keep-replacement.apply(7), 7)
+  want hold, is-equal(put-replacement.apply(7), 15)
+
+  save mapped, put-replacement.map(double-number)
+  want hold, is-equal(mapped.apply(7), 30)
+
+  save widened, put-replacement.to-change()
+  save current-none, like maybe, like number
+    make none
+  want hold, is-equal(unwrap-maybe-number(widened.apply-to-maybe(current-none), -1), 15)
+
+# ---- 2. Result-aware SQLite transaction rollback ----
+
+test 'with-transaction-decision commits on commit and rolls back on domain rejection'
+  save database, open-sqlite(':memory:')
+  save empty, like list, like sql-param
+    make list
+  database.run('CREATE TABLE ledger (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL)', empty)
+
+  # Domain rejection after an INSERT must execute ROLLBACK and leave zero rows.
+  save rejected-outcome
+    database.with-transaction-decision
+      task
+        like transaction-decision
+          like number
+          like text
+
+        save parameters, like list, like sql-param
+          make list
+        parameters.push(make text, bind value, 'should-rollback')
+        database.run('INSERT INTO ledger (label) VALUES (?)', parameters)
+        back make reject, bind reason, 'insufficient-funds'
+
+  want hold, rejected-outcome.is-rejected()
+  save reject-reason, ''
+  fork case, rejected-outcome
+    case rejected
+      save reject-reason, rejected-outcome.reason
+    case committed
+      save reject-reason, 'unexpected-commit'
+    case uncertain
+      save reject-reason, 'unexpected-uncertain'
+
+  want hold, is-equal(reject-reason, 'insufficient-funds')
+  want hold, is-equal(count-ledger-rows(database), 0)
+
+  # Domain commit after an INSERT must execute COMMIT and persist the row.
+  save committed-outcome
+    database.with-transaction-decision
+      task
+        like transaction-decision
+          like number
+          like text
+
+        save parameters, like list, like sql-param
+          make list
+        parameters.push(make text, bind value, 'persisted-entry')
+        save insert-change, database.run('INSERT INTO ledger (label) VALUES (?)', parameters)
+        back make commit, bind value, insert-change.changes
+
+  want hold, committed-outcome.is-committed()
+  save committed-count, 0
+  fork case, committed-outcome
+    case committed
+      save committed-count, committed-outcome.value
+    case rejected
+      save committed-count, -1
+    case uncertain
+      save committed-count, -2
+
+  want hold, is-equal(committed-count, 1)
+  want hold, is-equal(count-ledger-rows(database), 1)
+
+  # Thrown exception inside with-transaction-decision must also execute ROLLBACK.
+  save caught-exception, false
+  fork
+    mark unsafe
+    database.with-transaction-decision
+      task
+        like transaction-decision
+          like number
+          like text
+
+        save parameters, like list, like sql-param
+          make list
+        parameters.push(make text, bind value, 'should-rollback-on-halt')
+        database.run('INSERT INTO ledger (label) VALUES (?)', parameters)
+        halt failure, bind thing, 'simulated-boom'
+
+  halt take
+    take problem
+    save caught-exception, true
+
+  want hold, caught-exception
+  want hold, is-equal(count-ledger-rows(database), 1)
+
+  database.close()
+
+# ---- 3. T050 single-pass hash.entries and get-or ----
+
+test 'hash entries preserves insertion order overwrite position reinsert tail and snapshot isolation'
+  save scores
+    like hash
+      like text
+      like number
+    make hash
+  want hold, is-equal(scores.entries().length, 0)
+
+  scores.set('alpha', 10)
+  scores.set('beta', 20)
+  scores.set('gamma', 30)
+  scores.set('beta', 25)
+  scores.remove('alpha')
+  scores.set('alpha', 15)
+
+  save snapshot, scores.entries()
+  want hold, is-equal(snapshot.length, 3)
+
+  save first, get(snapshot, 0)
+  save second, get(snapshot, 1)
+  save third, get(snapshot, 2)
+  want hold, and(is-equal(first.first, 'beta'), is-equal(first.second, 25))
+  want hold, and(is-equal(second.first, 'gamma'), is-equal(second.second, 30))
+  want hold, and(is-equal(third.first, 'alpha'), is-equal(third.second, 15))
+
+  # Mutating the map after entries() must not mutate the returned snapshot list.
+  scores.set('delta', 40)
+  scores.remove('beta')
+  want hold, is-equal(snapshot.length, 3)
+  want hold, is-equal(scores.get-or('delta', 0), 40)
+  want hold, is-equal(scores.get-or('missing', 99), 99)
+
+test 'hash entries works with structured record keys and change helper'
+  save table
+    like hash
+      like pair-key
+      like number
+    make hash
+  save key-one
+    make pair-key
+      bind first, 'a'
+      bind second, 1
+  save key-two
+    make pair-key
+      bind first, 'b'
+      bind second, 2
+  table.set(key-one, 100)
+  table.set(key-two, 200)
+  table.change(key-one, 0, double-number)
+
+  save pairs, table.entries()
+  want hold, is-equal(pairs.length, 2)
+  want hold, is-equal(get(pairs, 0).second, 200)
+  want hold, is-equal(get(pairs, 1).second, 200)
+
+# ---- 4. Typed time (instant and monotonic-time) ----
+
+test 'instant supports epoch construction ordering arithmetic and now-instant'
+  save earlier, instant-from-epoch-milliseconds(1000)
+  save alias-earlier, from-epoch-milliseconds(1000)
+  save later, earlier.add(from-milliseconds(250))
+
+  want hold, is-equal(earlier.to-epoch-milliseconds(), 1000)
+  want hold, is-equal(alias-earlier.to-epoch-milliseconds(), 1000)
+  want hold, is-equal(later.to-epoch-milliseconds(), 1250)
+  want hold, earlier.is-before(later)
+  want hold, not(later.is-before(earlier))
+  want hold, later.is-after(earlier)
+  want hold, not(earlier.is-after(later))
+  want hold, is-equal(later.difference(earlier).to-milliseconds(), 250)
+  want hold, is-equal(later.subtract(from-milliseconds(250)).to-epoch-milliseconds(), 1000)
+
+  save wall, now-instant()
+  save wall-date, epoch-milliseconds()
+  want hold, is-above(wall.to-epoch-milliseconds(), 1700000000000)
+  want hold, is-below(subtract(wall-date, wall.to-epoch-milliseconds()), 10000)
+
+test 'monotonic-time never goes backward and measures elapsed sleep'
+  save start, now-monotonic()
+  sleep(3)
+  save after, now-monotonic()
+
+  want hold, is-minimum(start.to-nanoseconds(), 0)
+  want hold, is-minimum(start.to-milliseconds(), 0)
+  want hold, is-minimum(after.to-nanoseconds(), start.to-nanoseconds())
+  want hold, is-minimum(after.difference(start).to-milliseconds(), 0)
+  want hold, is-minimum(start.elapsed().to-milliseconds(), 0)
+
+# ---- 5. Thin native bytes (4.1D) and byte-builder ----
+
+test 'bytes allocate byte-at decode-utf8 parse-hex parse-base64 and stream decoder'
+  save empty-buffer, allocate(0)
+  save zero-buffer, allocate(4)
+  want hold, bytes-is-empty(empty-buffer)
+  want hold, not(bytes-is-empty(zero-buffer))
+  want hold, is-equal(bytes-length(zero-buffer), 4)
+  want hold, is-equal(unwrap-maybe-number(byte-at(zero-buffer, 0), -1), 0)
+  want hold, is-equal(unwrap-maybe-number(byte-at(zero-buffer, 3), -1), 0)
+  want hold, is-equal(unwrap-maybe-number(byte-at(zero-buffer, -1), -1), -1)
+  want hold, is-equal(unwrap-maybe-number(byte-at(zero-buffer, 4), -1), -1)
+
+  save hello-bytes, from-text('hello')
+  want hold, is-equal(unwrap-maybe-number(byte-at(hello-bytes, 0), -1), 104)
+  want hold, is-equal(unwrap-maybe-text(decode-utf8(hello-bytes), ''), 'hello')
+
+  save invalid-list, make list
+  invalid-list.push(255)
+  invalid-list.push(254)
+  save invalid-bytes, from-byte-list(invalid-list)
+  want hold, is-equal(unwrap-maybe-text(decode-utf8(invalid-bytes), 'invalid'), 'invalid')
+  want hold, is-unequal(decode-utf8-lossy(invalid-bytes), '')
+
+  save parsed-hex, parse-hex('68656c6c6f')
+  save hex-text, ''
+  fork case, parsed-hex
+    case some
+      save hex-text, to-text(parsed-hex.value)
+    case none
+      save hex-text, 'failed'
+  want hold, is-equal(hex-text, 'hello')
+
+  save bad-hex, parse-hex('abc')
+  save bad-hex-none, false
+  fork case, bad-hex
+    case some
+      save bad-hex-none, false
+    case none
+      save bad-hex-none, true
+  want hold, bad-hex-none
+
+  save parsed-base64, parse-base64('aGVsbG8=')
+  save base64-text, ''
+  fork case, parsed-base64
+    case some
+      save base64-text, to-text(parsed-base64.value)
+    case none
+      save base64-text, 'failed'
+  want hold, is-equal(base64-text, 'hello')
+
+  # Split two-byte UTF-8 sequence for U+00E9 (0xC3 0xA9) across chunks.
+  save decoder, make-utf8-stream-decoder()
+  save part-one-list, make list
+  part-one-list.push(195)
+  save part-two-list, make list
+  part-two-list.push(169)
+  save out-one, unwrap-maybe-text(decoder.push-strict(from-byte-list(part-one-list)), 'err')
+  save out-two, unwrap-maybe-text(decoder.push-strict(from-byte-list(part-two-list)), 'err')
+  save out-end, unwrap-maybe-text(decoder.finish-strict(), 'err')
+  want hold, is-equal(out-one, '')
+  want hold, is-equal('{out-two}{out-end}', 'é')
+
+test 'byte-builder reports is-empty and builds exact bytes'
+  save builder, make-byte-builder()
+  want hold, builder.is-empty()
+  want hold, is-equal(builder.length(), 0)
+
+  builder.append-text('hi')
+  builder.append-byte(33)
+  want hold, not(builder.is-empty())
+  want hold, is-equal(builder.length(), 3)
+  want hold, is-equal(to-text(builder.finish()), 'hi!')
+
+  builder.clear()
+  want hold, builder.is-empty()
+  want hold, is-equal(builder.length(), 0)
+
+# ---- 6. Uniform 64-bit shift-count contract ----
+
+test 'shift-left obeys uniform 64-bit contract across negative in-range and overflow counts'
+  want hold, is-equal(shift-left(1, -65), 0)
+  want hold, is-equal(shift-left(1, -1), 0)
+  want hold, is-equal(shift-left(-1, -1), 0)
+  want hold, is-equal(shift-left(13, 0), 13)
+  want hold, is-equal(shift-left(13, 1), 26)
+  want hold, is-equal(shift-left(1, 31), 2147483648)
+  want hold, is-equal(shift-left(1, 32), 4294967296)
+  want hold, is-equal(shift-left(2, 63), 0)
+  want hold, is-equal(shift-left(1, 64), 0)
+  want hold, is-equal(shift-left(-1, 64), 0)
+  want hold, is-equal(shift-left(1, 100), 0)
+  want hold, is-equal(shift-left(-1, 100), 0)
+
+test 'shift-right obeys uniform 64-bit arithmetic contract across edge counts'
+  want hold, is-equal(shift-right(16, -65), 0)
+  want hold, is-equal(shift-right(16, -1), 0)
+  want hold, is-equal(shift-right(-16, -1), 0)
+  want hold, is-equal(shift-right(16, 0), 16)
+  want hold, is-equal(shift-right(-16, 0), -16)
+  want hold, is-equal(shift-right(16, 1), 8)
+  want hold, is-equal(shift-right(-16, 1), -8)
+  want hold, is-equal(shift-right(2147483648, 31), 1)
+  want hold, is-equal(shift-right(4294967296, 32), 1)
+  want hold, is-equal(shift-right(16, 63), 0)
+  want hold, is-equal(shift-right(-16, 63), -1)
+  want hold, is-equal(shift-right(16, 64), 0)
+  want hold, is-equal(shift-right(-16, 64), -1)
+  want hold, is-equal(shift-right(16, 100), 0)
+  want hold, is-equal(shift-right(-16, 100), -1)
+
+test 'unsigned-shift-right obeys uniform 64-bit logical contract across edge counts'
+  want hold, is-equal(unsigned-shift-right(16, -65), 0)
+  want hold, is-equal(unsigned-shift-right(-1, -1), 0)
+  want hold, is-equal(unsigned-shift-right(16, -1), 0)
+  want hold, is-equal(unsigned-shift-right(13, 0), 13)
+  want hold, is-equal(unsigned-shift-right(16, 1), 8)
+  want hold, is-equal(unsigned-shift-right(2147483648, 31), 1)
+  want hold, is-equal(unsigned-shift-right(4294967296, 32), 1)
+  want hold, is-equal(unsigned-shift-right(-1, 63), 1)
+  want hold, is-equal(unsigned-shift-right(-1, 64), 0)
+  want hold, is-equal(unsigned-shift-right(16, 64), 0)
+  want hold, is-equal(unsigned-shift-right(-1, 100), 0)
+  want hold, is-equal(unsigned-shift-right(16, 100), 0)

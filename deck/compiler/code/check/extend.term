@@ -50,6 +50,7 @@ load ../parser/diagnostic
   find span
 
 load ../compile/node
+  find binary-op
   find expression
   find field-value
   find form-field
@@ -58,6 +59,11 @@ load ../compile/node
   find expression-span
   find type
   find form-extend
+  find unary-op
+
+load ../compile/surface
+  find binary-builtin-op
+  find is-binary-builtin
 
 load ../compile/node-rewrite
   find copy-expression
@@ -1248,6 +1254,362 @@ task backtick-bind
 
   back '`bind {name}`'
 
+task span-is-before
+  take left, like span
+  take right, like span
+
+  like boolean
+
+  mark private
+
+  fork test, is-unequal(left.start.line, right.start.line)
+    hold
+      back is-below(left.start.line, right.start.line)
+  back is-below(left.start.column, right.start.column)
+
+task merge-expressions-by-span
+  take first, like list, like expression
+  take second, like list, like expression
+
+  like list, like expression
+
+  mark private
+
+  save merged, make list
+
+  walk first
+    take item
+    push(merged, item)
+  walk second
+    take item
+    push(merged, item)
+  save out, make list
+
+  walk merged
+    take item
+    save placed, false
+    save next-out, make list
+    save item-span, expression-span(item)
+    walk out
+      take existing
+      fork test, and(not(placed), span-is-before(item-span, expression-span(existing)))
+        hold
+          push(next-out, item)
+          save placed, true
+      push(next-out, existing)
+    fork test, not(placed)
+      hold
+        push(next-out, item)
+    save out, next-out
+  back out
+
+# Rebuild a concise-mode non-field call captured as `field(name, array(args))`
+# inside `make some, f(x)` or `make pair, add(1, 2), g(y)` into a call or folded
+# operator expression.
+task rebuild-lean-field-call
+  take callee-name, like text
+  take call-arguments, like list, like expression
+  take location, like span
+
+  like expression
+
+  mark private
+
+  fork test, and(is-binary-builtin(callee-name), is-equal(call-arguments.length, 2))
+    hold
+      back
+        make expression.binary
+          bind op, binary-builtin-op(callee-name)
+          bind left, get(call-arguments, 0)
+          bind right, get(call-arguments, 1)
+          bind span, location
+  fork test
+    and or(is-equal(callee-name, 'increment'), is-equal(callee-name, 'decrement'))
+      is-equal(call-arguments.length, 1)
+    hold
+      save operator, make plus
+      fork test, is-equal(callee-name, 'decrement')
+        hold
+          save operator, make minus
+      save one
+        make expression.integer
+          bind value, 1
+          bind span, location
+      back
+        make expression.binary
+          bind op, operator
+          bind left, get(call-arguments, 0)
+          bind right, one
+          bind span, location
+  fork test, and(is-equal(callee-name, 'not'), is-equal(call-arguments.length, 1))
+    hold
+      back
+        make expression.unary
+          bind op, make not
+          bind operand, get(call-arguments, 0)
+          bind span, location
+  save callee
+    make expression.variable
+      bind name, callee-name
+      bind span, location
+  back
+    make expression.call
+      bind callee, callee
+      bind args, call-arguments
+      bind span, location
+      bind lean, true
+
+# Promote concise-mode call expressions (`make some, f(x)`, `make some, add(1, 2)`)
+# that the mill read as lean named fields because of `mark lean` on `make`, whenever
+# the label does not name any declared field of the form or variant.
+task promote-non-field-lean-calls
+  take node, like expression
+  take declared-fields, like list, like text
+
+  like expression
+
+  mark private
+
+  sift node
+    case record
+      fork test, or(not(lean), is-equal(fields.length, 0))
+        hold
+          back node
+      save kept-fields, make list
+      save promoted, make list
+      walk fields
+        take field
+        fork test, has-text(declared-fields, field.name)
+          hold
+            push(kept-fields, field)
+          miss
+            save was-promoted, false
+            sift field.value
+              case array
+                link items, name call-items
+                link span, name call-span
+                link type, name call-type
+                link place-row, name call-place-row
+                push(promoted, rebuild-lean-field-call(field.name, call-items, call-span))
+                save was-promoted, true
+              miss save was-promoted, false
+            fork test, not(was-promoted)
+              hold
+                push(kept-fields, field)
+      fork test, is-equal(promoted.length, 0)
+        hold
+          back node
+      save node.fields, kept-fields
+      save node.positional, merge-expressions-by-span(positional, promoted)
+      fork test, is-equal(kept-fields.length, 0)
+        hold
+          save node.lean, false
+    miss save nothing, 0
+  back node
+
+task expression-syntax-kind
+  take given, like expression
+
+  like text
+
+  mark private
+
+  sift given
+    case map
+      back 'map'
+    case array
+      back 'array'
+    case string
+      back 'string'
+    case template
+      back 'string'
+    case integer
+      back 'integer'
+    case float
+      back 'float'
+    case boolean
+      back 'boolean'
+    case record
+      back 'named'
+    miss back ''
+
+task type-syntax-kind
+  take given, like type
+
+  like text
+
+  mark private
+
+  sift given
+    case map
+      back 'map'
+    case array
+      back 'array'
+    case string
+      back 'string'
+    case number
+      back 'integer'
+    case float
+      back 'float'
+    case boolean
+      back 'boolean'
+    case named
+      back 'named'
+    miss back ''
+
+task is-heterogeneous-items
+  take items, like list, like expression
+
+  like boolean
+
+  mark private
+
+  save seen-kind, ''
+
+  walk items
+    take item
+    save item-kind, expression-syntax-kind(item)
+    fork test, is-unequal(item-kind, '')
+      hold
+        fork test, is-equal(seen-kind, '')
+          hold
+            save seen-kind, item-kind
+          miss
+            fork test, is-unequal(seen-kind, item-kind)
+              hold
+                back true
+  back false
+
+task is-swallowed-list-tail
+  take element-type, like type
+  take next-slot-type, like maybe, like type
+  take items, like list, like expression
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(items.length, 0)
+    hold
+      back false
+  save first-kind, expression-syntax-kind(get(items, 0))
+  save expected-kind, type-syntax-kind(element-type)
+
+  fork test
+    and is-unequal(first-kind, '')
+      and(is-unequal(expected-kind, ''), is-unequal(first-kind, expected-kind))
+    hold
+      back true
+  sift next-slot-type
+    case some
+      link following-type
+      save following-kind, type-syntax-kind(following-type)
+      fork test
+        and is-unequal(first-kind, '')
+          and is-equal(first-kind, following-kind)
+            is-unequal(expected-kind, first-kind)
+        hold
+          back true
+    case none
+      save nothing, 0
+  back is-heterogeneous-items(items)
+
+# When a slotted construction like `make pair, make list, make hash` has fewer
+# positional arguments than slots because an empty `make list` swallowed sibling
+# arguments that are syntactically incompatible with the list's element type,
+# split the empty list cleanly from the trailing sibling arguments.
+task unswallow-empty-list-in-slots
+  take node, like expression
+  take slot-types, like list, like type
+
+  like expression
+
+  mark private
+
+  sift node
+    case record
+      fork test, or(is-equal(positional.length, 0), is-minimum(positional.length, slot-types.length))
+        hold
+          back node
+      save expanded, make list
+      save changed, false
+      save current-count, positional.length
+      save slot-cursor, 0
+      walk positional
+        take item
+        save did-split, false
+        fork test, and(not(changed), is-below(slot-cursor, slot-types.length))
+          hold
+            save expected-type, get(slot-types, slot-cursor)
+            save next-slot, make none
+            fork test, is-below(add(slot-cursor, 1), slot-types.length)
+              hold
+                save following-slot-type, get(slot-types, add(slot-cursor, 1))
+                save next-slot, make some, following-slot-type
+            sift item
+              case array
+                link items, name list-items
+                link span, name list-span
+                link type, name list-type
+                link place-row, name list-place-row
+                fork test
+                  and is-above(list-items.length, 0)
+                    is-maximum(add(current-count, list-items.length), slot-types.length)
+                  hold
+                    save should-split, false
+                    sift expected-type
+                      case array
+                        link element, name slot-element-type
+                        save should-split, is-swallowed-list-tail(slot-element-type, next-slot, list-items)
+                      case variable
+                        save should-split
+                          or is-heterogeneous-items(list-items)
+                            is-equal(expression-syntax-kind(get(list-items, 0)), 'map')
+                      case unknown
+                        save should-split
+                          or is-heterogeneous-items(list-items)
+                            is-equal(expression-syntax-kind(get(list-items, 0)), 'map')
+                      case dynamic
+                        save should-split
+                          or is-heterogeneous-items(list-items)
+                            is-equal(expression-syntax-kind(get(list-items, 0)), 'map')
+                      miss save should-split, false
+                    fork test, should-split
+                      hold
+                        save empty-list
+                          make expression.array
+                            bind items, make list
+                            bind span, list-span
+                        push(expanded, empty-list)
+                        walk list-items
+                          take trailing
+                          push(expanded, trailing)
+                        save slot-cursor, add(slot-cursor, add(1, list-items.length))
+                        save changed, true
+                        save did-split, true
+              miss save did-split, false
+        fork test, not(did-split)
+          hold
+            push(expanded, item)
+            save slot-cursor, add(slot-cursor, 1)
+      fork test, changed
+        hold
+          save node.positional, expanded
+    miss save nothing, 0
+  back node
+
+task record-positional-count
+  take node, like expression
+
+  like number
+
+  mark private
+
+  sift node
+    case record
+      back positional.length
+    miss back 0
+
 # a construction of a VARIANT given a bare value: `make full, <apples>` for `case
 # full, like text`. A one-value case has
 # one field, `value`, so the one value is it. A case whose fields are `slot`s takes
@@ -1265,76 +1627,105 @@ task fill-variant
 
   sift node
     case record
-      fork test, is-equal(positional.length, 0)
+      fork test, and(is-equal(positional.length, 0), or(not(lean), is-equal(fields.length, 0)))
         hold
           back node
-      save count, positional.length
       # read before the arm over each form, whose own `name` hides the
       # construction's
       save wanted, name
+      save dot-index, index-of(wanted, '.')
+      save wanted-owner, ''
+      save wanted-case, wanted
+      fork test, is-above(dot-index, 0)
+        hold
+          save wanted-owner, substring(wanted, 0, dot-index)
+          save wanted-case, substring(wanted, add(dot-index, 1))
       save found, false
       save variant-name, ''
       save variant-fields, make list
+      save all-declared-fields, make list
       save slot-names, make list
+      save slot-types, make list
       walk state.names
         take form-name
-        fork test, found
+        fork test, and(is-unequal(wanted-owner, ''), is-unequal(form-name, wanted-owner))
           hold
             turn next
         sift state.forms.get(form-name)
           case record-type
             walk variants
               take variant
-              fork test, and(not(found), is-equal(variant.name, wanted))
+              fork test, is-equal(variant.name, wanted-case)
                 hold
-                  save found, true
-                  save variant-name, variant.name
                   walk variant.fields
-                    take field
-                    push(variant-fields, field.name)
-                    fork test, field.positional
+                    take declared-field
+                    fork test, not(has-text(all-declared-fields, declared-field.name))
                       hold
-                        push(slot-names, field.name)
+                        push(all-declared-fields, declared-field.name)
+                  fork test, not(found)
+                    hold
+                      save found, true
+                      save variant-name, variant.name
+                      walk variant.fields
+                        take field
+                        push(variant-fields, field.name)
+                        fork test, field.positional
+                          hold
+                            push(slot-names, field.name)
+                            push(slot-types, field.type)
           miss save nothing, 0
       fork test, not(found)
         hold
           back node
-      save given, names-given(fields)
-      save open, make list
-      walk variant-fields
-        take one
-        fork test, not(has-text(given, one))
-          hold
-            push(open, one)
-      fork test, is-above(slot-names.length, 0)
+      fork test, or(is-above(slot-names.length, 0), is-equal(variant-fields.length, 1))
         hold
-          save node, fill-slots(state, top, node, variant-name, slot-names)
-        miss
-          fork test, and(is-equal(open.length, 1), is-equal(count, 1))
+          save node, promote-non-field-lean-calls(node, all-declared-fields)
+      fork test, is-above(slot-types.length, 0)
+        hold
+          save node, unswallow-empty-list-in-slots(node, slot-types)
+      save count, record-positional-count(node)
+      fork test, is-equal(count, 0)
+        hold
+          back node
+      sift node
+        case record
+          save given, names-given(fields)
+          save open, make list
+          walk variant-fields
+            take one
+            fork test, not(has-text(given, one))
+              hold
+                push(open, one)
+          fork test, is-above(slot-names.length, 0)
             hold
-              # the one value, read where it stands: a `need false` list handed to a
-              # call is written into the program
-              walk positional
-                take first-value
-                push(fields, new-field(get(open, 0), first-value))
-              save node.fields, fields
+              save node, fill-slots(state, top, node, variant-name, slot-names)
             miss
-              fork test, is-equal(variant-fields.length, 0)
+              fork test, and(is-equal(open.length, 1), is-equal(count, 1))
                 hold
-                  error state
-                    top
-                    span
-                    '"{variant-name}" holds no value, and this gives {count}'
+                  # the one value, read where it stands: a `need false` list handed to a
+                  # call is written into the program
+                  walk positional
+                    take first-value
+                    push(fields, new-field(get(open, 0), first-value))
+                  save node.fields, fields
                 miss
-                  save shown, make list
-                  walk variant-fields
-                    take one
-                    push(shown, backtick-bind(one))
-                  save listed, join(shown, ', ')
-                  error state
-                    top
-                    span
-                    '"{variant-name}" takes its fields by name ({listed}), and this gives {count} by position'
+                  fork test, is-equal(variant-fields.length, 0)
+                    hold
+                      error state
+                        top
+                        span
+                        '"{variant-name}" holds no value, and this gives {count}'
+                    miss
+                      save shown, make list
+                      walk variant-fields
+                        take one
+                        push(shown, backtick-bind(one))
+                      save listed, join(shown, ', ')
+                      error state
+                        top
+                        span
+                        '"{variant-name}" takes its fields by name ({listed}), and this gives {count} by position'
+        miss save nothing, 0
       back clear-positional(node)
     miss back node
 
@@ -1375,24 +1766,32 @@ task fill-record
       save rt-fields, fields-of(rt)
       save rt-pins, pins-of(rt)
       save rt-chain, chain-of(rt)
+      save declared-fields, make list
+      save slots, make list
+      save slot-types, make list
+      walk rt-fields
+        take field
+        push(declared-fields, field.name)
+        fork test, field.positional
+          hold
+            push(slots, field.name)
+            push(slot-types, field.type)
       save filled, node
-      fork test, is-above(positional.length, 0)
+      fork test, is-above(slots.length, 0)
         hold
-          save slots, make list
-          walk rt-fields
-            take field
-            fork test, field.positional
-              hold
-                push(slots, field.name)
+          save filled, promote-non-field-lean-calls(filled, declared-fields)
+          save filled, unswallow-empty-list-in-slots(filled, slot-types)
+      fork test, is-above(record-positional-count(filled), 0)
+        hold
           fork test, is-equal(slots.length, 0)
             hold
               error state
                 top
                 span
                 '"{rt-name}" has no slots, so its fields are given by name (`bind <field>, <value>`)'
-              save filled, clear-positional(node)
+              save filled, clear-positional(filled)
             miss
-              save filled, fill-slots(state, top, node, rt-name, slots)
+              save filled, fill-slots(state, top, filled, rt-name, slots)
       back fill-defaults(state, top, filled, rt-name, rt-fields, rt-pins, rt-chain)
     miss back node
 

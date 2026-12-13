@@ -1,0 +1,280 @@
+# Regression suite for the four Pre-4.0.0 concise-mode grammar and CLI fixes:
+#
+# - Concise-mode `make some, f(x)` call payloads inside 1-field variants and
+#   slotted forms without breaking declared named fields.
+# - Zero-argument `make none` / `make hash` / `make list` sibling isolation in
+#   calls and slotted constructions while preserving Decision 1188 and
+#   `make hash` dropped-part diagnostics.
+# - Nested `want hold` / `want miss` rewriting inside `walk`, `sift`, `fork`,
+#   and try blocks while skipping raw `role` and `text` blocks.
+# - Trailing global flags after `term run <script>` before `--` while
+#   forwarding everything after `--` and after subcommands verbatim.
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+  find compile-outcome
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains, name text-contains
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find parse, name parse-tree
+  find node
+
+load @term/cli/work/preprocess/test-rewriting
+  find preprocess-tests
+  find no-rewrite-options
+
+load @term/cli/work/inspect-verbs
+  find boot-resolve-run
+  find boot-resolved
+  find leading-global-tokens
+
+# ---- compile and inspect helpers ----
+
+task compile-lean
+  take source-text, like text
+
+  like compile-outcome
+
+  back
+    compile-text source-text
+      make compile-choice
+        bind file, '/gate/code/main.term'
+        bind lean, true
+        bind stdlib, 'node'
+
+task diagnostic-messages
+  take source-text, like text
+
+  like text
+
+  save outcome, compile-lean(source-text)
+  back outcome.messages.join(' | ')
+
+task diagnostic-hints
+  take source-text, like text
+
+  like text
+
+  save lines, like list, like text
+    make list
+  save outcome, compile-lean(source-text)
+
+  walk outcome.notes
+    take item
+    lines.push(item.hint)
+  back lines.join(' | ')
+
+task maybe-text-or-empty
+  take item, like maybe, like text
+
+  like text
+
+  sift item
+    case some
+      link value
+      back value
+    case none
+      back ''
+
+task maybe-text-is-none
+  take item, like maybe, like text
+
+  like boolean
+
+  sift item
+    case some
+      back false
+    case none
+      back true
+
+task resolve-words
+  take words, like list, like text
+
+  like boot-resolved
+
+  save no-text, like maybe, like text
+    make none
+  save no-number, like maybe, like number
+    make none
+  save empty-list, like list, like text
+    make list
+  back
+    boot-resolve-run
+      bind words, words
+      bind mode, no-text
+      bind entry, no-text
+      bind rest, empty-list
+      bind port, no-number
+      bind environment, no-text
+      bind remote, ''
+      bind remote-token, ''
+      bind output, ''
+      bind sandbox, no-text
+      bind allow-read, empty-list
+      bind allow-write, empty-list
+      bind allow-net, false
+      bind root, ''
+
+task top-call-child-count
+  take source-text, like text
+
+  like number
+
+  save parsed
+    parse-tree
+      make token-source
+        bind file, '/gate/code/probe.term'
+        bind text, source-text
+  fork test, is-equal(parsed.tree.nodes.length, 0)
+    hold
+      back 0
+  save first-node, get(parsed.tree.nodes, 0)
+  sift first-node
+    case group
+      link nodes, name children
+      back children.length
+    miss back 0
+
+# ---- 1. Concise-mode `make some, f(x)` call payloads ----
+
+test 'concise make some accepts unary, binary, zero-parameter, and nested call payloads'
+  host source-text
+    'load @term/base/maybe\n  find maybe\n\ntask double\n  take number-value, like number\n  like number\n  back add(number-value, number-value)\n\ntask zero-parameter\n  like number\n  back 7\n\ntask wrap-option\n  take inner, like maybe, like number\n  like number\n  sift inner\n    case some\n      link value\n      back value\n    case none\n      back 0\n\ntask probe-add\n  like maybe, like number\n  back make some, add(1, 2)\n\ntask probe-unary\n  like maybe, like number\n  save wrapped, make some, double(21)\n  back wrapped\n\ntask probe-not\n  take flag, like boolean\n  like maybe, like boolean\n  save inverted, make some, not(flag)\n  back inverted\n\ntask probe-zero\n  like maybe, like number\n  back make some, zero-parameter()\n\ntask probe-nested\n  like maybe, like number\n  back make some, wrap-option(make some, add(3, 4))\n'
+  want hold, is-equal(diagnostic-messages(source-text), '')
+
+test 'concise make slotted forms accept call payloads while preserving declared fields'
+  host source-text
+    'load @term/base/maybe\n  find maybe\n\nform number-pair\n  slot left, like number\n  slot right, like number\n\nform route-box\n  link program, like maybe, like text\n  link commands, like list, like text\n\ntask double\n  take value, like number\n  like number\n  back add(value, value)\n\ntask build-pair\n  like number-pair\n  back make number-pair, add(1, 2), double(4)\n\ntask build-box\n  take only, like text\n  take items, like list, like text\n  like route-box\n  back make route-box, program(make some, only), commands(items)\n'
+  want hold, is-equal(diagnostic-messages(source-text), '')
+
+test 'concise make still rejects unknown fields on non-slot forms and explicit bind typos'
+  host non-slot-source
+    'form point\n  link a, like number\n  link b, like number\n\ntask build-point\n  like point\n  back make point, a(10), b(20), c(30)\n'
+  host bind-typo-source
+    'load @term/base/maybe\n  find maybe\n\ntask build-typo\n  like maybe, like number\n  back make some, bind bogus, 1\n'
+  want hold, text-contains(diagnostic-messages(non-slot-source), 'has no field "c"')
+  want hold, text-contains(diagnostic-messages(bind-typo-source), 'has no field "bogus"')
+
+# ---- 2. Zero-argument `make none` / `make hash` / `make list` sibling isolation ----
+
+test 'make none closes before comma siblings in calls and slotted forms'
+  want hold, is-equal(top-call-child-count('call(make none, 42)\n'), 3)
+  want hold, is-equal(top-call-child-count('mill(tree, file, make none, true)\n'), 5)
+  host source-text
+    'load @term/base/maybe\n  find maybe\n\nform tagged\n  slot note, like maybe, like text\n  slot label, like text\n\ntask accept-four\n  take first, like text\n  take second, like text\n  take option, like maybe, like text\n  take flag, like boolean\n  like boolean\n  back flag\n\ntask accept-pair\n  take option, like maybe, like text\n  take count, like number\n  like number\n  back count\n\ntask probe\n  like tagged\n  save ok, accept-four(\'a\', \'b\', make none, true)\n  save total, accept-pair(make none, 42)\n  fork test, and(ok, is-equal(total, 42))\n    hold\n      back make tagged, make none, \'ok\'\n  back make tagged, make none, \'fallback\'\n'
+  want hold, is-equal(diagnostic-messages(source-text), '')
+
+test 'make hash closes before comma siblings while preserving save entries and dropped-part refusals'
+  want hold, is-equal(top-call-child-count('call(make hash, \'ok\')\n'), 3)
+  host valid-source
+    'load @term/base/hash\n  find hash\n\nform table-box\n  slot table, like hash, like text, like text\n  slot label, like text\n\ntask inspect-table\n  take table, like hash, like text, like text\n  take label, like text\n  like text\n  back label\n\ntask probe\n  like table-box\n  save environment-table, make hash, save \'K\', \'V\'\n  save label, inspect-table(make hash, \'ok\')\n  fork test, is-equal(label, \'ok\')\n    hold\n      back make table-box, make hash, \'done\'\n  back make table-box, environment-table, label\n'
+  host dropped-source
+    'load @term/base/hash\n  find hash\n\ntask probe\n  like hash, like text, like text\n  save table, make hash, \'a\'\n  back table\n'
+  want hold, is-equal(diagnostic-messages(valid-source), '')
+  want hold
+    text-contains diagnostic-messages(dropped-source)
+      '`make hash` takes its entries as `save` lines'
+
+test 'make list splits cleanly before incompatible siblings while preserving non-empty lists and Decision 1188'
+  host compatible-source
+    'load @term/base/list\n  find list\n\nload @term/base/hash\n  find hash\n\nform list-table-pair\n  slot items, like list, like text\n  slot table, like hash, like text, like text\n\ntask combine\n  take items, like list, like text\n  take table, like hash, like text, like text\n  take label, like text\n  like text\n  back label\n\ntask with-count\n  take items, like list, like text\n  take total, like number\n  like number\n  back total\n\ntask probe\n  like list-table-pair\n  save nested, like list, like list, like number\n    make list\n  nested.push(make list, 0, 1)\n  save label, combine(make list, make hash, \'ok\')\n  save total, with-count(make list, 42)\n  fork test, and(is-equal(label, \'ok\'), is-equal(total, 42))\n    hold\n      back make list-table-pair, make list, make hash\n  back make list-table-pair, make list, make hash\n'
+  host decision-1188-source
+    'load @term/base/list\n  find list\n\ntask count\n  take first, like text\n  take items, like list, like text\n  take second, like text\n  like text\n  back \'\{first\} \{items.length\} \{second\}\'\n\ntask probe\n  like text\n  back count(\'a\', make list, \'b\')\n'
+  want hold, is-equal(diagnostic-messages(compatible-source), '')
+  want hold
+    text-contains diagnostic-messages(decision-1188-source)
+      '"count" needs "second", which this call leaves out'
+  want hold
+    text-contains diagnostic-hints(decision-1188-source)
+      'An empty list as an argument is `make(list)`'
+
+# ---- 3. `want hold` nested inside `walk`, `sift`, `fork`, and try blocks ----
+
+test 'preprocess-tests rewrites want hold and want miss nested inside walk, sift, fork, and try'
+  host test-source
+    'load @term/base/list\n  find list\n\nload @term/base/maybe\n  find maybe\n\ntest \'nested wants across control flow\'\n  save numbers, make list, 1, 2, 3\n  walk numbers\n    take item\n    want hold, is-above(item, 0)\n  save option, like maybe, like number\n    make some, 42\n  sift option\n    case some\n      link inner\n      want hold, is-equal(inner, 42)\n    case none\n      want miss, true\n  fork test, true\n    hold\n      want hold, is-equal(1, 1)\n    miss\n      want miss, false\n  fork\n    mark unsafe\n    want hold, is-equal(2, 2)\n    halt take\n      want miss, true\n  save options, like list, like maybe, like number\n    make list\n  options.push(option)\n  walk options\n    take entry\n    sift entry\n      case some\n        link inner\n        fork test, is-above(inner, 0)\n          hold\n            want hold, is-equal(inner, 42)\n      miss want hold, false\n'
+  save rewritten, preprocess-tests(test-source, no-rewrite-options())
+  save parsed
+    parse-tree
+      make token-source
+        bind file, '/gate/code/nested-wants.term'
+        bind text, rewritten.text
+  want hold, not(text-contains(rewritten.text, 'want hold'))
+  want hold, not(text-contains(rewritten.text, 'want miss'))
+  want hold, text-contains(rewritten.text, 'form want-missed')
+  want hold, is-equal(parsed.diagnostics.length, 0)
+  want hold, is-equal(diagnostic-messages(rewritten.text), '')
+
+test 'preprocess-tests preserves literal want text inside role and text blocks'
+  host raw-source
+    'test \'raw blocks stay untouched\'\n  host role-fixture\n    role term\n      want hold, true\n  host text-fixture\n    text\n      want miss, false\n  save items, make list, 1\n  walk items\n    take item\n    want hold, is-equal(item, 1)\n'
+  save rewritten, preprocess-tests(raw-source, no-rewrite-options())
+  want hold, text-contains(rewritten.text, 'want hold, true')
+  want hold, text-contains(rewritten.text, 'want miss, false')
+  want hold, text-contains(rewritten.text, 'want-left-')
+
+# ---- 4. Trailing global flags after `term run <script>` ----
+
+test 'boot-resolve-run captures trailing global flags after script before --'
+  save format-after
+    resolve-words(make list, 'run', 'script.term', '--format', 'json')
+  save mixed-after
+    resolve-words
+      make list, 'run', 'script.term', '--dry-run', '--format', 'json', '--log-level', 'debug', '--no-color'
+  save inline-after
+    resolve-words(make list, 'run', 'dev', 'script.term', '--format=json', '-q')
+  save pre-dash-entry
+    resolve-words(make list, 'run', 'myscript', '--format', 'json', '--', 'argument-one')
+  want hold, is-equal(maybe-text-or-empty(format-after.entry), 'script.term')
+  want hold, is-equal(format-after.args.length, 0)
+  want hold, is-equal(format-after.global-tokens.join(','), '--format,json')
+  want hold, is-equal(maybe-text-or-empty(mixed-after.entry), 'script.term')
+  want hold, mixed-after.dry-run
+  want hold, is-equal(mixed-after.args.length, 0)
+  want hold
+    is-equal
+      mixed-after.global-tokens.join(',')
+      '--format,json,--log-level,debug,--no-color'
+  want hold, is-equal(maybe-text-or-empty(inline-after.mode), 'dev')
+  want hold, is-equal(maybe-text-or-empty(inline-after.entry), 'script.term')
+  want hold, is-equal(inline-after.args.length, 0)
+  want hold, is-equal(inline-after.global-tokens.join(','), '--format=json,-q')
+  want hold, is-equal(maybe-text-or-empty(pre-dash-entry.entry), 'myscript')
+  want hold, is-equal(pre-dash-entry.args.join(','), 'argument-one')
+  want hold, is-equal(pre-dash-entry.global-tokens.join(','), '--format,json')
+
+test 'boot-resolve-run forwards flags verbatim after -- and after subcommands'
+  save split-dash
+    resolve-words
+      make list, 'run', 'script.term', '--format', 'json', '--', '--format', 'xml', '--dry-run'
+  save dash-only
+    resolve-words(make list, 'run', 'script.term', '--', '--format', 'json')
+  save subcommand-flags
+    resolve-words(make list, 'run', 'showcase', '--format', 'xml')
+  save leading
+    leading-global-tokens
+      make list, '--quiet', '--log-level', 'warn', 'run', 'script.term', '--format', 'json'
+  want hold, is-equal(maybe-text-or-empty(split-dash.entry), 'script.term')
+  want hold, not(split-dash.dry-run)
+  want hold, is-equal(split-dash.args.join(','), '--format,xml,--dry-run')
+  want hold, is-equal(split-dash.global-tokens.join(','), '--format,json')
+  want hold, is-equal(maybe-text-or-empty(dash-only.entry), 'script.term')
+  want hold, is-equal(dash-only.args.join(','), '--format,json')
+  want hold, is-equal(dash-only.global-tokens.length, 0)
+  want hold, maybe-text-is-none(subcommand-flags.entry)
+  want hold, is-equal(subcommand-flags.args.join(','), 'showcase,--format,xml')
+  want hold, is-equal(subcommand-flags.global-tokens.length, 0)
+  want hold, is-equal(leading.join(','), '--quiet,--log-level,warn')

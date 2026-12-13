@@ -39,7 +39,6 @@ load @term/base/list
 
 load @term/base/hash
   find hash
-  find get-or-default
 
 load @term/base/exception
   find mismatch
@@ -58,11 +57,12 @@ form match-tables
   link distance-base, like list, like number
   link distance-extra, like list, like number
 
-# a canonical Huffman code: how many codes each length has, and the symbols in code
-# order
+# a canonical Huffman code: how many codes each length has, the symbols in code
+# order, and an optional 9-bit LSB-first prefix lookup table (512 entries)
 form huffman-table
   link counts, like list, like number
   link symbols, like list, like number
+  link fast, like list, like number
 
 form block-tables
   link literals, like huffman-table
@@ -153,11 +153,13 @@ task filled
 
 # ---------------------------------------------------------------- CRC-32 (the IEEE
 # polynomial, reflected)
-task crc-table
-  mark private
-  like list, like number
+host cached-crc-table, like list, like number
+  make list
 
-  save table, make list
+task fill-crc-table
+  mark private
+  like void
+
   save n, 0
 
   walk test, down call subtract, code(256), read n
@@ -175,10 +177,8 @@ task crc-table
             miss
               save c, shift-right(c, 1)
           save k, add(k, 1)
-      table.push(c)
+      cached-crc-table.push(c)
       save n, add(n, 1)
-
-  back table
 
 # the CRC-32 of the bytes from `from` up to `to`
 task crc-32
@@ -187,7 +187,12 @@ task crc-32
   take to, like number
   like number
 
-  save table, crc-table()
+  fork test
+    hook test, is-equal(cached-crc-table.length, 0)
+    hold
+      fill-crc-table()
+
+  save table, cached-crc-table
   save c, 4294967295
   save k, from
 
@@ -335,6 +340,35 @@ task distance-extra
       save k, add(k, 1)
 
   back t
+
+host cached-match-tables, like list, like match-tables
+  make list
+
+task get-match-tables
+  mark private
+  like match-tables
+
+  fork test
+    hook test, is-equal(cached-match-tables.length, 0)
+    hold
+      cached-match-tables.push
+        make match-tables
+          bind length-base, length-base()
+          bind length-extra, length-extra()
+          bind distance-base, distance-base()
+          bind distance-extra, distance-extra()
+
+  fork test
+    hook test, is-above(cached-match-tables.length, 0)
+    hold
+      back get(cached-match-tables, 0)
+
+  back
+    make match-tables
+      bind length-base, length-base()
+      bind length-extra, length-extra()
+      bind distance-base, distance-base()
+      bind distance-extra, distance-extra()
 
 # ---------------------------------------------------------------- writing: bits
 # out, least significant first
@@ -513,17 +547,19 @@ task deflate-fixed
   # final, fixed
   put-bits(out, state, 3, 3)
 
-  save tables
-    make match-tables
-      bind length-base, length-base()
-      bind length-extra, length-extra()
-      bind distance-base, distance-base()
-      bind distance-extra, distance-extra()
+  save tables, get-match-tables()
   save n, list-length(data)
-  # the last place each three-byte key was seen, and for each place the one before
-  # it with the same key
+  # the last place each three-byte key was seen, and for each place in the 32 KiB
+  # window the one before it with the same key
   save head, make hash
-  save previous, filled(n, subtract(0, 1))
+  save window-size, n
+
+  fork test
+    hook test, is-above(n, 32768)
+    hold
+      save window-size, 32768
+
+  save previous, filled(window-size, subtract(0, 1))
   save i, 0
 
   walk test
@@ -535,12 +571,12 @@ task deflate-fixed
         hook test, is-below(add(i, 2), n)
         hold
           save key, triple-key(data, i)
-          save candidate, get-or-default(read(head), key, subtract(0, 1))
+          save candidate, head.get-or(key, subtract(0, 1))
           save tries, 0
 
           walk test, down call subtract, code(64), read tries
             hook test
-              and is-below(tries, 64)
+              and and(is-below(tries, 64), is-below(best, 258))
                 and(is-minimum(candidate, 0), is-maximum(subtract(i, candidate), 32768))
             hook step
               save got, match-length(data, candidate, i)
@@ -549,7 +585,7 @@ task deflate-fixed
                 hold
                   save best, got
                   save best-from, candidate
-              save candidate, byte-at(previous, candidate)
+              save candidate, byte-at(previous, bitwise-and(candidate, 32767))
               save tries, add(tries, 1)
       save step, 1
       fork test
@@ -565,15 +601,29 @@ task deflate-fixed
         hook test, is-below(k, read step)
         hook step
           save at, add(i, k)
-          # `previous` holds one place per byte; the writes above leave the prover
-          # unsure of its length, so it is tested
+          # absolute offsets in head and ring links. Search precedes insertion, so
+          # the oldest legal candidate still owns its ring slot.
+          save slot, bitwise-and(at, 32767)
           fork test
-            hook test
-              and is-below(add(at, 2), n)
-                and(is-minimum(at, 0), is-below(at, previous.length))
+            hook test, is-below(add(at, 2), n)
             hold
+              # expire the outgoing triple key only when head still names the exact
+              # position leaving the 32 KiB window
+              fork test
+                hook test, is-minimum(at, 32768)
+                hold
+                  save evicted, subtract(at, 32768)
+                  save evicted-key, triple-key(data, evicted)
+                  fork test
+                    hook test
+                      is-equal(head.get-or(evicted-key, subtract(0, 1)), evicted)
+                    hold
+                      head.remove(evicted-key)
               save key, triple-key(data, at)
-              previous.set(at, get-or-default(read(head), key, subtract(0, 1)))
+              fork test
+                hook test, and(is-minimum(slot, 0), is-below(slot, previous.length))
+                hold
+                  previous.set(slot, head.get-or(key, subtract(0, 1)))
               call head.set, key, at
           save k, add(k, 1)
       save i, add(i, read step)
@@ -666,11 +716,67 @@ task read-bits
 
   back value
 
+# build a 9-bit LSB-first primary decode table from canonical counts and symbols.
+# Entry is `(symbol << 4) | bit-length`, or 0 when the code exceeds 9 bits or is
+# invalid. Returns an empty list if an input tree is over-subscribed so decoding
+# falls back to the exact canonical loop.
+task build-fast-table
+  mark private
+  take counts, like list, like number
+  take symbols, like list, like number
+  like list, like number
+
+  save fast, filled(512, 0)
+  save code, 0
+  save symbol-index, 0
+  save bit-length, 1
+
+  walk test, down call subtract, code(10), read bit-length
+    hook test, is-maximum(bit-length, 9)
+    hook step
+      save count, byte-at(counts, bit-length)
+      save stride, shift-left(1, bit-length)
+      save offset, 0
+
+      walk test, down call subtract, read(count), read offset
+        hook test, is-below(offset, count)
+        hook step
+          fork test
+            hook test, is-minimum(read(code), stride)
+            hold
+              back make list
+
+          save symbol, byte-at(symbols, symbol-index)
+          save packed, bitwise-or(shift-left(symbol, 4), bit-length)
+          save base-slot, reverse-bits(read(code), bit-length)
+          save copies, shift-right(512, bit-length)
+          save copy, 0
+
+          walk test, down call subtract, read(copies), read copy
+            hook test, is-below(copy, copies)
+            hook step
+              save slot, add(base-slot, multiply(copy, stride))
+              fork test
+                hook test, and(is-minimum(slot, 0), is-below(slot, fast.length))
+                hold
+                  fast.set(slot, packed)
+              save copy, add(copy, 1)
+
+          save code, add(read(code), 1)
+          save symbol-index, add(symbol-index, 1)
+          save offset, add(offset, 1)
+
+      save code, multiply(read(code), 2)
+      save bit-length, add(bit-length, 1)
+
+  back fast
+
 # the canonical code for symbol lengths: [count per length 0..15] then [symbols by
-# code]
+# code], plus an optional 9-bit prefix lookup table
 task huffman
   mark private
   take lengths, like list, like number
+  take with-fast, like boolean
   like huffman-table
 
   save counts, filled(16, 0)
@@ -714,10 +820,18 @@ task huffman
 
     save symbol, add(symbol, 1)
 
+  save fast, make list
+
+  fork test
+    hook test, with-fast
+    hold
+      save fast, build-fast-table(counts, symbols)
+
   back
     make huffman-table
       bind counts, counts
       bind symbols, symbols
+      bind fast, fast
 
 task decode
   mark private
@@ -725,6 +839,39 @@ task decode
   take reader, like bit-reader
   take table, like huffman-table
   like number
+
+  save fast, table.fast
+
+  fork test
+    hook test, is-equal(fast.length, 512)
+    hold
+      save at, reader.at
+      save buffer, reader.buffer
+      save held, reader.held
+      save data-length, list-length(data)
+
+      walk test, down call subtract, code(9), read held
+        hook test, and(is-below(held, 9), is-below(at, data-length))
+        hook step
+          save next-byte, byte-at(data, at)
+          save buffer, bitwise-or(buffer, shift-left(next-byte, held))
+          save at, add(at, 1)
+          save held, add(held, 8)
+
+      save entry, byte-at(fast, bitwise-and(buffer, 511))
+      save bit-length, bitwise-and(entry, 15)
+
+      fork test
+        hook test, and(is-above(bit-length, 0), is-minimum(held, bit-length))
+        hold
+          save reader.at, at
+          save reader.buffer, shift-right(buffer, bit-length)
+          save reader.held, subtract(held, bit-length)
+          back shift-right(entry, 4)
+
+      save reader.at, at
+      save reader.buffer, buffer
+      save reader.held, held
 
   save counts, table.counts
   save symbols, table.symbols
@@ -768,10 +915,11 @@ task inflate-codes
   take bound, like number
   like number
 
-  save length-bases, length-base()
-  save length-extras, length-extra()
-  save distance-bases, distance-base()
-  save distance-extras, distance-extra()
+  save shared-tables, get-match-tables()
+  save length-bases, shared-tables.length-base
+  save length-extras, shared-tables.length-extra
+  save distance-bases, shared-tables.distance-base
+  save distance-extras, shared-tables.distance-extra
   save going, true
   # every symbol takes one bit of the data or more, so no block has more symbols
   # than the data has bits; past that
@@ -877,8 +1025,27 @@ task fixed-tables
 
   back
     make block-tables
-      bind literals, huffman(lengths)
-      bind distances, huffman(filled(30, 5))
+      bind literals, huffman(lengths, true)
+      bind distances, huffman(filled(30, 5), true)
+
+host cached-fixed-tables, like list, like block-tables
+  make list
+
+task get-fixed-tables
+  mark private
+  like block-tables
+
+  fork test
+    hook test, is-equal(cached-fixed-tables.length, 0)
+    hold
+      cached-fixed-tables.push(fixed-tables())
+
+  fork test
+    hook test, is-above(cached-fixed-tables.length, 0)
+    hold
+      back get(cached-fixed-tables, 0)
+
+  back fixed-tables()
 
 # the code lengths of a dynamic block's two tables (RFC 1951, 3.2.7)
 task dynamic-tables
@@ -942,7 +1109,7 @@ task dynamic-tables
           code-lengths.set(read(slot), bits)
       save k, add(k, 1)
 
-  save code-table, huffman(code-lengths)
+  save code-table, huffman(code-lengths, false)
   save total, add(literal-count, distance-count)
   save lengths, make list
   # each symbol takes a bit of the data or more, so the count of turns is bounded by
@@ -1022,8 +1189,8 @@ task dynamic-tables
 
   back
     make block-tables
-      bind literals, huffman(literal-lengths)
-      bind distances, huffman(distance-lengths)
+      bind literals, huffman(literal-lengths, true)
+      bind distances, huffman(distance-lengths, true)
 
 # a DEFLATE stream from `reader`'s position into `out`, leaving `reader` at the byte
 # after it
@@ -1059,8 +1226,10 @@ task inflate
       fork test
         hook test, is-equal(kind, 0)
         hold
-          # stored: the rest of this byte is dropped, then a length and its
-          # complement
+          # stored: return any whole buffered bytes, drop the rest of this byte,
+          # then read the stored length and its complement
+          save whole-bytes, divide(reader.held, 8)
+          save reader.at, subtract(reader.at, whole-bytes)
           save reader.buffer, 0
           save reader.held, 0
           save at, reader.at
@@ -1097,7 +1266,7 @@ task inflate
           save reader.at, add(add(at, 4), stored-length)
         hook test, is-equal(kind, 1)
         hold
-          save tables, fixed-tables()
+          save tables, get-fixed-tables()
 
           inflate-codes data, reader, out, tables.literals, tables.distances, bound
             halt kink
@@ -1113,7 +1282,9 @@ task inflate
           refuse-gzip reader.at, 'a block type is reserved'
             halt kink
 
-  # the rest of the last byte is padding
+  # return any whole buffered bytes; the rest of the last byte is padding
+  save trailing-bytes, divide(reader.held, 8)
+  save reader.at, subtract(reader.at, trailing-bytes)
   save reader.buffer, 0
   save reader.held, 0
 
