@@ -118,6 +118,13 @@ load ../compile/text-methods
 load ../compile/node-rewrite
   find copy-expression
 
+load ../compile/import-scope
+  find scope-of
+  find targets-of
+  find new-file-set
+  find gather-exported
+  find holds-file
+
 load ./scheme
   find scheme
   find free-type-vars
@@ -165,10 +172,16 @@ load ./type-relations
 load ./instance-search
   find instance-goal
   find local-bound
+  find mask-ancestors
   find resolve-instance-outcome
+
+load ./scope
+  find written-form-name
 
 load ./inferring-state
   find infer-state
+  find symbol-id
+  find format-symbol-id
   find hole
   find arrangement
   find task-signature
@@ -218,6 +231,12 @@ form narrowed
 form arranged
   link node, like expression
   link arrangement, like arrangement
+
+# outcome of resolving a dotted member call (`receiver.method(...)`)
+form member-bind-result
+  link node, like expression
+  link handled, like boolean
+  link result-type, like type
 
 # a single flow-sensitive narrowing learned from a condition branch
 form narrowing-fact
@@ -1761,17 +1780,363 @@ task unwrap-lean-fields
       back node
     miss back node
 
-# A MEMBER CALL ONTO A FORM'S OWN METHOD (part 7). `call peer/send / read line`,
-# where `peer` is a `socket` record and
-# `send` is declared under `form socket` with `take self` first, becomes a call of
-# the mangled method with the member's
-# target as its first argument, what receiver dispatch builds for `call send / read
-# peer / read line`. Only a method
-# whose first parameter is `self` is rewritten: a native DOM method takes no `self`.
-# On a native map or list only a
-# method that is not a thin native wrapper, and not a member the native object
-# answers itself, dispatches
-task bind-member-method
+# canonical receiver owner name for a resolved type (unfolding transparent
+# aliases): shared across member calls, labelled calls, pre-dispatch, and bare
+# receiver dispatch
+task receiver-owner-of
+  take st, like infer-state
+  take given, like type
+
+  like text
+
+  save resolved, unfold-held(st, resolve-held(st, given))
+
+  sift resolved
+    case map
+      back 'hash'
+    case array
+      back 'list'
+    case string
+      back 'text'
+    case bytes
+      back 'bytes'
+    case number
+      back 'number'
+    case float
+      back 'float'
+    case boolean
+      back 'boolean'
+    case named
+      link name, name form-name
+      back form-name
+    miss back ''
+
+task is-primitive-owner
+  take owner, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or or(is-equal(owner, 'text'), is-equal(owner, 'bytes'))
+      or(is-equal(owner, 'number'), or(is-equal(owner, 'float'), is-equal(owner, 'boolean')))
+
+task narrowed-variant-has-field
+  take st, like infer-state
+  take target-held, like type
+  take variant, like text
+  take field-name, like text
+
+  like boolean
+
+  mark private
+
+  save owner, ''
+
+  sift target-held
+    case named
+      link name, name subject-name
+      fork test, st.case-fields.has('{subject-name}/{variant}')
+        hold
+          save owner, subject-name
+    miss save nothing, 0
+  fork test, is-unequal(owner, '')
+    hold
+      back st.case-fields.get('{owner}/{variant}').has(field-name)
+  fork test, st.variant-fields.has(variant)
+    hold
+      back st.variant-fields.get(variant).has(field-name)
+  back false
+
+task method-candidates-of
+  take st, like infer-state
+  take owner, like text
+  take name, like text
+
+  like list, like text
+
+  mark private
+
+  save out, make list
+
+  fork test, st.method-candidates.has(owner)
+    hold
+      save by-name, st.method-candidates.get(owner)
+      fork test, by-name.has(name)
+        hold
+          walk by-name.get(name)
+            take candidate
+            fork test, not(contains(out, candidate))
+              hold
+                push(out, candidate)
+          back out
+  save single, method-of(st, owner, name)
+  fork test, is-unequal(single, '')
+    hold
+      push(out, single)
+  back out
+
+task filter-candidates-by-arity
+  take st, like infer-state
+  take candidates, like list, like text
+  take total-arity, like number
+
+  like list, like text
+
+  mark private
+
+  fork test, is-maximum(candidates.length, 1)
+    hold
+      back candidates
+  save matching, make list
+
+  walk candidates
+    take candidate
+    fork test, st.functions.has(candidate)
+      hold
+        save signature, st.functions.get(candidate)
+        fork test
+          and is-minimum(total-arity, signature.min-args)
+            is-maximum(total-arity, signature.params.length)
+          hold
+            push(matching, candidate)
+  fork test, is-above(matching.length, 0)
+    hold
+      back matching
+  back candidates
+
+task format-candidate-ids
+  take st, like infer-state
+  take candidates, like list, like text
+
+  like text
+
+  mark private
+
+  save shown, make list
+
+  walk candidates
+    take candidate
+    fork test, st.symbol-ids.has(candidate)
+      hold
+        push(shown, format-symbol-id(st.symbol-ids.get(candidate)))
+      miss
+        push(shown, candidate)
+  back shown.join(', ')
+
+task is-function-visible-in-file
+  take st, like infer-state
+  take symbol-module, like text
+  take written-name, like text
+
+  like boolean
+
+  mark private
+
+  fork test
+    or is-equal(symbol-module, st.current-file)
+      or(is-equal(symbol-module, ''), is-equal(st.scopes.length, 0))
+    hold
+      back true
+  sift scope-of(st.scopes, st.current-file)
+    case some
+      link own
+      save reach, new-file-set()
+      sift targets-of(own.finds, written-name)
+        case some
+          link targets
+          walk targets
+            take target
+            gather-exported(st.scopes, target, reach)
+        case none
+          save nothing, 0
+      sift targets-of(own.aliases, written-name)
+        case some
+          link targets
+          walk targets
+            take target
+            gather-exported(st.scopes, target, reach)
+        case none
+          save nothing, 0
+      back holds-file(reach, symbol-module)
+    case none
+      back false
+
+task visible-primitive-functions
+  take st, like infer-state
+  take owner, like text
+  take method-name, like text
+  take total-arity, like number
+
+  like list, like text
+
+  mark private
+
+  save matched, make list
+
+  walk st.functions.keys()
+    take function-name
+    fork test, st.symbol-ids.has(function-name)
+      hold
+        save identity, st.symbol-ids.get(function-name)
+        fork test
+          and is-equal(identity.owner, '')
+            is-equal(identity.name, method-name)
+          hold
+            fork test, is-function-visible-in-file(st, identity.module, method-name)
+              hold
+                save signature, st.functions.get(function-name)
+                fork test, is-above(signature.params.length, 0)
+                  hold
+                    save first-owner, receiver-owner-of(st, get(signature.params, 0))
+                    fork test, is-equal(first-owner, owner)
+                      hold
+                        fork test, not(contains(matched, function-name))
+                          hold
+                            push(matched, function-name)
+  back filter-candidates-by-arity(st, matched, total-arity)
+
+task bounded-mask-candidates
+  take st, like infer-state
+  take target-id, like number
+  take method-name, like text
+
+  like list, like text
+
+  mark private
+
+  save matched, make list
+
+  walk st.current-bounds
+    take bound
+    save resolved-bound, resolve-held(st, bound.variable)
+    sift resolved-bound
+      case variable
+        link bound-id
+        fork test, is-equal(bound-id, target-id)
+          hold
+            save all-masks, make list
+            push(all-masks, bound.mask)
+            walk mask-ancestors(st.search-table, bound.mask)
+              take ancestor-mask
+              fork test, not(contains(all-masks, ancestor-mask))
+                hold
+                  push(all-masks, ancestor-mask)
+            walk all-masks
+              take current-mask
+              fork test, st.mask-declared-methods.has(current-mask)
+                hold
+                  fork test, st.mask-declared-methods.get(current-mask).has(method-name)
+                    hold
+                      fork test, not(contains(matched, current-mask))
+                        hold
+                          push(matched, current-mask)
+      miss save nothing, 0
+  back matched
+
+task infer-bounded-mask-call
+  take st, like infer-state
+  take node, like expression
+  take target-held, like type
+  take matched-mask, like text
+  take method-name, like text
+  take method-span, like span
+  take target-node, like expression
+  take env
+    like hash
+      like text
+      like scheme
+
+  like member-bind-result
+
+  mark private
+
+  save rewritten, member-rewritten(node, method-name, method-span, target-node)
+  save given-arguments, arguments-of(rewritten)
+  save inferred-arguments, make list
+  save argument-types, make list
+  save index, 0
+
+  walk given-arguments
+    take argument
+    fork test, is-equal(index, 0)
+      hold
+        push(inferred-arguments, argument)
+        push(argument-types, target-held)
+      miss
+        save found, infer-expression(st, argument, env)
+        push(inferred-arguments, found.node)
+        push(argument-types, found.type)
+    save index, add(index, 1)
+  save rewritten, with-arguments(rewritten, inferred-arguments)
+  save declared, st.mask-declared-methods.get(matched-mask).get(method-name)
+  save self-of, make hash
+  save self-key, 'self'
+  save self-of.{self-key}, target-held
+
+  fork test, is-unequal(argument-types.length, declared.params.length)
+    hold
+      say st
+        make type-mismatch
+        method-span
+        '"{matched-mask}.{method-name}" expects {declared.params.length} arguments (including self), found {argument-types.length}'
+      save poisoned, error-type()
+      back
+        make member-bind-result
+          bind node, rewritten
+          bind handled, true
+          bind result-type, poisoned
+  save position, 0
+
+  walk declared.params
+    take parameter
+    fork test, is-above(position, 0)
+      hold
+        sift parameter.type
+          case some
+            link parameter-type
+            save seeded, seed-given-type(st, parameter-type, self-of)
+            expect st
+              get(argument-types, position)
+              seeded
+              expression-span(get(inferred-arguments, position))
+              'argument'
+          case none
+            save nothing, 0
+    save position, add(position, 1)
+  save result-type, unknown-type()
+
+  sift declared.result
+    case some
+      link declared-result
+      save result-type, seed-given-type(st, declared-result, self-of)
+    case none
+      save nothing, 0
+  back
+    make member-bind-result
+      bind node, rewritten
+      bind handled, true
+      bind result-type, result-type
+
+task unhandled-member-bind
+  take node, like expression
+
+  like member-bind-result
+
+  mark private
+
+  back
+    make member-bind-result
+      bind node, node
+      bind handled, false
+      bind result-type, unknown-type()
+
+# A MEMBER CALL ONTO A FORM'S, UNION'S, PRIMITIVE'S, OR WORN MASK'S METHOD (part 7).
+# Resolves strictly against the receiver's method set, emitting an explicit
+# ambiguity diagnostic citing canonical `format-symbol-id` if multiple candidates
+# tie instead of falling back to an unrelated global
+task resolve-member-method
   take st, like infer-state
   take node, like expression
   take env
@@ -1779,7 +2144,9 @@ task bind-member-method
       like text
       like scheme
 
-  like expression
+  like member-bind-result
+
+  mark private
 
   save current, node
   save called, callee-of(node)
@@ -1792,19 +2159,13 @@ task bind-member-method
       link nick, name method-nick
       link tag, name method-tag
       link span, name method-span
-      # a narrowed case subject (local or field path) reads its variant's fields, never a method
-      save narrowed-target-path, narrow-path-key(method-target)
-      fork test
-        and(is-unequal(narrowed-target-path, ''), st.narrowing.has(narrowed-target-path))
-        hold
-          back current
       save target-node, method-target
       save target-known, expression-type(method-target)
       save target-held, unknown-type()
       sift target-known
         case some
           link known-target-type
-          save target-held, resolve-held(st, known-target-type)
+          save target-held, unfold-held(st, resolve-held(st, known-target-type))
         case none
           # inferred where it stands, as the original's inference wrote the target
           # in place
@@ -1812,27 +2173,104 @@ task bind-member-method
           save target-node, target-found.node
           save called.target, target-node
           save current, with-callee(current, called)
-          save target-held, resolve-held(st, target-found.type)
-      save native, ''
-      sift target-held
-        case map
-          save native, 'hash'
-        case array
-          save native, 'list'
-        miss save nothing, 0
-      fork test, is-unequal(native, '')
+          save target-held, unfold-held(st, resolve-held(st, target-found.type))
+      # a narrowed case subject reads its variant's field ONLY when `method-name`
+      # is an actual field of that narrowed variant; otherwise union methods still
+      # dispatch cleanly via dot syntax inside `sift` arms
+      save narrowed-target-path, narrow-path-key(method-target)
+      fork test
+        and(is-unequal(narrowed-target-path, ''), st.narrowing.has(narrowed-target-path))
         hold
-          save native-mangled, method-of(st, native, method-name)
-          fork test
-            or(is-equal(native-mangled, ''), not(st.functions.has(native-mangled)))
+          save narrowed-variant, st.narrowing.get(narrowed-target-path)
+          fork test, narrowed-variant-has-field(st, target-held, narrowed-variant, method-name)
             hold
-              back current
+              back unhandled-member-bind(current)
+      save total-arity, add(arguments-of(current).length, 1)
+
+      # bounded generic receiver (`head t / need <mask>`): resolve against
+      # `st.current-bounds` + `mask-ancestors` so `ir/dictionary.term` lowers it
+      sift target-held
+        case variable
+          link target-id
+          save matching-masks, bounded-mask-candidates(st, target-id, method-name)
+          fork test, is-equal(matching-masks.length, 1)
+            hold
+              back
+                infer-bounded-mask-call st
+                  current
+                  target-held
+                  get(matching-masks, 0)
+                  method-name
+                  method-span
+                  target-node
+                  env
+          fork test, is-above(matching-masks.length, 1)
+            hold
+              save mask-ids, make list
+              walk matching-masks
+                take mask-name
+                save mask-file, ''
+                fork test, st.mask-files.has(mask-name)
+                  hold
+                    save mask-file, st.mask-files.get(mask-name)
+                save mask-arity, st.mask-declared-methods.get(mask-name).get(method-name).params.length
+                save mask-symbol
+                  make symbol-id
+                    bind module, mask-file
+                    bind owner, written-form-name(mask-name)
+                    bind name, method-name
+                    bind arity, mask-arity
+                push(mask-ids, format-symbol-id(mask-symbol))
+              save joined-ids, mask-ids.join(', ')
+              say-hinted st
+                make type-mismatch
+                method-span
+                'ambiguous method "{method-name}": {matching-masks.length} worn masks declare it ({joined-ids})'
+                'disambiguate by calling the specific mask method or narrowing the generic bounds'
+              back
+                make member-bind-result
+                  bind node, current
+                  bind handled, true
+                  bind result-type, error-type()
+          back unhandled-member-bind(current)
+        miss save nothing, 0
+
+      save owner, receiver-owner-of(st, target-held)
+      fork test, is-equal(owner, '')
+        hold
+          back unhandled-member-bind(current)
+
+      # native map / list collections
+      fork test, or(is-equal(owner, 'hash'), is-equal(owner, 'list'))
+        hold
+          save candidates
+            filter-candidates-by-arity st
+              method-candidates-of(st, owner, method-name)
+              total-arity
+          fork test, is-above(candidates.length, 1)
+            hold
+              save joined-ids, format-candidate-ids(st, candidates)
+              say-hinted st
+                make type-mismatch
+                method-span
+                'ambiguous method "{method-name}" on "{owner}": {candidates.length} candidates match ({joined-ids})'
+                'define an explicit override on "{owner}" or call the intended symbol directly'
+              back
+                make member-bind-result
+                  bind node, current
+                  bind handled, true
+                  bind result-type, error-type()
+          fork test, is-equal(candidates.length, 0)
+            hold
+              back unhandled-member-bind(current)
+          save native-mangled, get(candidates, 0)
+          fork test, not(st.functions.has(native-mangled))
+            hold
+              back unhandled-member-bind(current)
           save native-method, st.functions.get(native-mangled)
-          # the name as a native member: every emitter handles these on a map or
-          # list itself (`xs/get(i)` is `xs[i]`)
           save camel, member-camel(method-name)
           save native-members, native-list-members()
-          fork test, is-equal(native, 'hash')
+          fork test, is-equal(owner, 'hash')
             hold
               save native-members, native-map-members()
           fork test
@@ -1840,30 +2278,99 @@ task bind-member-method
               or(is-unequal(text-at(native-method.names, 0), 'self'), contains(native-members, camel))
               st.native-wrappers.has(native-mangled)
             hold
-              back current
-          back member-rewritten(current, native-mangled, method-span, target-node)
-      sift target-held
-        case named
-          link name, name target-form
-          fork test, not(st.records.has(target-form))
+              back unhandled-member-bind(current)
+          back unhandled-member-bind(member-rewritten(current, native-mangled, method-span, target-node))
+
+      # primitives (`text`, `bytes`, `number`, `float`, `boolean`)
+      fork test, is-primitive-owner(owner)
+        hold
+          save direct-candidates
+            filter-candidates-by-arity st
+              method-candidates-of(st, owner, method-name)
+              total-arity
+          fork test
+            and is-equal(owner, 'text')
+              and(is-string-method(host-method(method-name)), is-equal(direct-candidates.length, 0))
             hold
-              back current
-          save target-fields, st.records.get(target-form)
+              back unhandled-member-bind(current)
+          save candidates, direct-candidates
+          fork test, is-equal(candidates.length, 0)
+            hold
+              save candidates, visible-primitive-functions(st, owner, method-name, total-arity)
+          fork test, is-above(candidates.length, 1)
+            hold
+              save joined-ids, format-candidate-ids(st, candidates)
+              say-hinted st
+                make type-mismatch
+                method-span
+                'ambiguous method "{method-name}" on "{owner}": {candidates.length} candidates match ({joined-ids})'
+                'import or call the intended function explicitly to disambiguate'
+              back
+                make member-bind-result
+                  bind node, current
+                  bind handled, true
+                  bind result-type, error-type()
+          fork test, is-equal(candidates.length, 1)
+            hold
+              save chosen, get(candidates, 0)
+              fork test, st.functions.has(chosen)
+                hold
+                  back unhandled-member-bind(member-rewritten(current, chosen, method-span, target-node))
+          back unhandled-member-bind(current)
+
+      # named forms (records, unions, opaque types, and worn masks)
+      fork test
+        not(or(st.records.has(owner), or(st.opaque-types.has(owner), st.method-candidates.has(owner))))
+        hold
+          back unhandled-member-bind(current)
+      fork test, st.records.has(owner)
+        hold
+          save target-fields, st.records.get(owner)
           fork test, target-fields.has(method-name)
             hold
-              back current
-          save form-mangled, method-of(st, target-form, method-name)
-          fork test
-            or(is-equal(form-mangled, ''), not(st.functions.has(form-mangled)))
-            hold
-              back current
-          save form-method, st.functions.get(form-mangled)
-          fork test, is-unequal(text-at(form-method.names, 0), 'self')
-            hold
-              back current
-          back member-rewritten(current, form-mangled, method-span, target-node)
-        miss back current
-    miss back current
+              back unhandled-member-bind(current)
+      save form-candidates
+        filter-candidates-by-arity st
+          method-candidates-of(st, owner, method-name)
+          total-arity
+      fork test, is-above(form-candidates.length, 1)
+        hold
+          save joined-ids, format-candidate-ids(st, form-candidates)
+          say-hinted st
+            make type-mismatch
+            method-span
+            'ambiguous method "{method-name}" on "{owner}": {form-candidates.length} candidates match ({joined-ids})'
+            'define an explicit override on "{owner}" or call the intended symbol directly'
+          back
+            make member-bind-result
+              bind node, current
+              bind handled, true
+              bind result-type, error-type()
+      fork test, is-equal(form-candidates.length, 0)
+        hold
+          back unhandled-member-bind(current)
+      save form-mangled, get(form-candidates, 0)
+      fork test, not(st.functions.has(form-mangled))
+        hold
+          back unhandled-member-bind(current)
+      save form-method, st.functions.get(form-mangled)
+      fork test, is-unequal(text-at(form-method.names, 0), 'self')
+        hold
+          back unhandled-member-bind(current)
+      back unhandled-member-bind(member-rewritten(current, form-mangled, method-span, target-node))
+    miss back unhandled-member-bind(current)
+
+task bind-member-method
+  take st, like infer-state
+  take node, like expression
+  take env
+    like hash
+      like text
+      like scheme
+
+  like expression
+
+  back resolve-member-method(st, node, env).node
 
 # A LABELLED CALL TO A SHADOWED FORM METHOD (part 7). `call get / bind self, read xs
 # / bind index, code 0` names list's
@@ -1934,17 +2441,7 @@ task bind-labelled-method
       save current
         with-arguments(current, expressions-with(given, at, receiver-found.node))
       save receiver, resolve-held(st, receiver-found.type)
-  save owner, ''
-
-  sift receiver
-    case named
-      link name, name receiver-form
-      save owner, receiver-form
-    case array
-      save owner, 'list'
-    case map
-      save owner, 'hash'
-    miss save nothing, 0
+  save owner, receiver-owner-of(st, receiver)
   fork test, is-equal(owner, '')
     hold
       back current
@@ -10326,9 +10823,8 @@ task infer-call
         case none
           save nothing, 0
     miss save nothing, 0
-  # `call peer/send / read line` on a form whose `send` is a Term method is a call
-  # of that method with `peer` as its
-  # receiver (bind-member-method)
+  # `call peer/send / read line` on a form, union, primitive, or worn mask is a
+  # call of that method with `peer` as its receiver (`resolve-member-method`)
   save called, callee-of(current)
   sift called
     case member
@@ -10337,7 +10833,13 @@ task infer-call
       link index, name member-index
       sift member-index
         case none
-          save current, bind-member-method(st, current, env)
+          save member-bound, resolve-member-method(st, current, env)
+          fork test, member-bound.handled
+            hold
+              back
+                inferred-of member-bound.result-type
+                  with-type(member-bound.node, member-bound.result-type)
+          save current, member-bound.node
         case some
           save nothing, 0
     miss save nothing, 0
@@ -10462,24 +10964,17 @@ task infer-call
           save zero-index, 0
           save pre-typed-arguments.{zero-index}, receiver-node-value
           save pre-typed-types.{zero-index}, receiver-type-value
-          save resolved-receiver, resolve-held(st, receiver-type-value)
-          save receiver-owner, ''
-          sift resolved-receiver
-            case named
-              link name, name receiver-form-name
-              save receiver-owner, receiver-form-name
-            case array
-              save receiver-owner, 'list'
-            case map
-              save receiver-owner, 'hash'
-            miss save receiver-owner, ''
+          save receiver-owner, receiver-owner-of(st, receiver-type-value)
           save dispatched, ''
-          fork test, and(is-unequal(receiver-owner, ''), st.method-table.has(receiver-owner))
+          fork test, is-unequal(receiver-owner, '')
             hold
-              save owner-methods, st.method-table.get(receiver-owner)
-              fork test, owner-methods.has(name)
+              save dispatch-candidates
+                filter-candidates-by-arity st
+                  method-candidates-of(st, receiver-owner, name)
+                  call-arguments.length
+              fork test, is-equal(dispatch-candidates.length, 1)
                 hold
-                  save dispatched, owner-methods.get(name)
+                  save dispatched, get(dispatch-candidates, 0)
           save own-task-here, false
           fork test, and(st.functions.has(name), st.own-task-files.has(name))
             hold
@@ -10626,23 +11121,26 @@ task infer-call
       save mangled, ''
       fork test, is-above(arg-types.length, 0)
         hold
-          save receiver, resolve-held(st, get(arg-types, 0))
-          save owner, ''
-          sift receiver
-            case named
-              link name, name receiver-name
-              save owner, receiver-name
-            case array
-              save owner, 'list'
-            case map
-              save owner, 'hash'
-            miss save nothing, 0
-          fork test, and(is-unequal(owner, ''), st.method-table.has(owner))
+          save owner, receiver-owner-of(st, get(arg-types, 0))
+          fork test, is-unequal(owner, '')
             hold
-              save methods, st.method-table.get(owner)
-              fork test, methods.has(name)
+              save dispatch-candidates
+                filter-candidates-by-arity st
+                  method-candidates-of(st, owner, name)
+                  arg-types.length
+              fork test, is-above(dispatch-candidates.length, 1)
                 hold
-                  save mangled, methods.get(name)
+                  save joined-ids, format-candidate-ids(st, dispatch-candidates)
+                  say-hinted st
+                    make type-mismatch
+                    call-span
+                    'ambiguous method "{name}" on "{owner}": {dispatch-candidates.length} candidates match ({joined-ids})'
+                    'define an explicit override on "{owner}" or call the intended symbol directly'
+                  save poisoned, error-type()
+                  back inferred-of(poisoned, with-type(current, poisoned))
+              fork test, is-equal(dispatch-candidates.length, 1)
+                hold
+                  save mangled, get(dispatch-candidates, 0)
       # no argument pins the form but exactly one form owns the method: unambiguous,
       # unless a task of the program has
       # the name too, which the call may mean

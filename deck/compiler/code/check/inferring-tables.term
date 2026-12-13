@@ -29,6 +29,11 @@ load @term/base/maybe
 
 load @term/base/text
   find ends-with
+  find index-of
+  find last-index-of
+  find substring
+  find rune-count
+  find rune-at
 
 load ../parser/diagnostic
   find diagnose
@@ -46,6 +51,7 @@ load ../compile/node
   find form-variant
   find variant-field
   find mask-task
+  find method-of
   find declared-signature
   find declared-param
   find generic-param
@@ -65,9 +71,14 @@ load ./type-seed
 load ./instance-search
   find all-generic-bounds
   find build-search-table
+  find mask-ancestors
+
+load ./scope
+  find written-form-name
 
 load ./inferring-state
   find infer-state
+  find symbol-id
   find task-signature
   find generic-bound
   find file-or
@@ -720,18 +731,26 @@ task fill-masks
         link name, name mask-name
         link methods, name mask-methods
         link tasks, name mask-tasks
+        link span, name mask-span
+        save st.mask-files.{mask-name}, file-or(mask-span, st.file)
+        save declared-map, make hash
+        fork test, st.mask-declared-methods.has(mask-name)
+          hold
+            save declared-map, st.mask-declared-methods.get(mask-name)
         walk mask-methods
           take method
           save st.mask-methods.{method}, true
         walk mask-tasks
           take declared
           save declared-name, declared.name
+          save declared-map.{declared-name}, declared.signature
           fork test, st.mask-tasks.has(declared-name)
             hold
               fork test, not(contains(clash, declared-name))
                 hold
                   push(clash, declared-name)
           save st.mask-tasks.{declared-name}, declared.signature
+        save st.mask-declared-methods.{mask-name}, declared-map
       miss turn next
   walk clash
     take clashed
@@ -924,6 +943,119 @@ task signature-of
       bind holes, holes
   back made
 
+# whether a non-empty text holds only ASCII digits
+task is-all-digits
+  take value, like text
+
+  like boolean
+
+  mark private
+
+  save count, rune-count(value)
+
+  fork test, is-equal(count, 0)
+    hold
+      back false
+  save index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      save character, rune-at(value, index)
+      fork test, is-below(index-of('0123456789', character, 0), 0)
+        hold
+          back false
+      save index, add(index, 1)
+  back true
+
+# a function or binding name stripped of arity (`__<n>`) and module-scope
+# (`__in<g>_<k>`) suffixes, for canonical `symbol-id` construction
+task written-symbol-name
+  take name, like text
+
+  like text
+
+  mark private
+
+  save rest, name
+  save going, true
+
+  walk test
+    hook test, going
+    hook hold
+      save cut, last-index-of(rest, '__')
+      save going, false
+      fork test, is-minimum(cut, 0)
+        hold
+          save digits, substring(rest, add(cut, 2), rune-count(rest))
+          fork test, is-all-digits(digits)
+            hold
+              save rest, substring(rest, 0, cut)
+              save going, true
+  save split-at, last-index-of(rest, '__in')
+
+  fork test, is-minimum(split-at, 0)
+    hold
+      save tail, substring(rest, add(split-at, 4), rune-count(rest))
+      save separator, last-index-of(tail, '_')
+      fork test, is-above(separator, 0)
+        hold
+          save before, substring(tail, 0, separator)
+          save after, substring(tail, add(separator, 1), rune-count(tail))
+          fork test, and(is-all-digits(before), is-all-digits(after))
+            hold
+              save rest, substring(rest, 0, split-at)
+  back rest
+
+# canonical `symbol-id` for a `case function` statement
+task function-symbol-id
+  take st, like infer-state
+  take name, like text
+  take method, like maybe, like method-of
+  take arity, like number
+  take at, like span
+
+  like symbol-id
+
+  mark private
+
+  save module-file, file-or(at, st.file)
+
+  sift method
+    case some
+      link method-owner
+      back
+        make symbol-id
+          bind module, module-file
+          bind owner, written-form-name(method-owner.form)
+          bind name, method-owner.name
+          bind arity, arity
+    case none
+      save base-name, written-symbol-name(name)
+      save separator, index-of(base-name, '_', 0)
+      fork test
+        and(is-above(separator, 0), is-below(add(separator, 1), rune-count(base-name)))
+        hold
+          save maybe-mask, substring(base-name, 0, separator)
+          save maybe-method, substring(base-name, add(separator, 1), rune-count(base-name))
+          fork test
+            and(st.mask-names.has(maybe-mask), st.mask-declared-methods.has(maybe-mask))
+            hold
+              fork test, st.mask-declared-methods.get(maybe-mask).has(maybe-method)
+                hold
+                  back
+                    make symbol-id
+                      bind module, module-file
+                      bind owner, written-form-name(maybe-mask)
+                      bind name, maybe-method
+                      bind arity, arity
+      back
+        make symbol-id
+          bind module, module-file
+          bind owner, ''
+          bind name, base-name
+          bind arity, arity
+
 # every task's signature by name. A redefinition keeps the first; one with a
 # different number of parameters, in the
 # entry module, is refused (imported packages carry same-name overloads, which the
@@ -1003,6 +1135,8 @@ task fill-functions
             save nothing, 0
         save st.functions.{name}
           signature-of(st, params, result, generics, inherited)
+        save st.symbol-ids.{name}
+          function-symbol-id(st, name, one.method, params.length, span)
       miss turn next
 
 # `inspect` and `print` of @term/base/debug, lowered at each call by the argument's
@@ -1062,6 +1196,12 @@ task fill-binds
         save no-inherited, make list
         save st.functions.{bind-name}
           signature-of(st, taken, bind-result, one.generics, no-inherited)
+        save st.symbol-ids.{bind-name}
+          make symbol-id
+            bind module, file-or(one.span, st.file)
+            bind owner, ''
+            bind name, written-symbol-name(bind-name)
+            bind arity, bind-params.length
       miss turn next
 
 # ---- each task a form wears fits its mask ----
@@ -1229,35 +1369,202 @@ task check-mask-wear
       miss turn next
 
 # ---- the methods ----
+# record one candidate implementation `(owner, bare-name) -> mangled` without
+# silently overwriting ties
+task add-method-candidate
+  take st, like infer-state
+  take owner, like text
+  take bare-name, like text
+  take mangled, like text
+
+  mark private
+
+  save by-name, make hash
+  fork test, st.method-table.has(owner)
+    hold
+      save by-name, st.method-table.get(owner)
+  fork test, not(by-name.has(bare-name))
+    hold
+      save by-name.{bare-name}, mangled
+      save st.method-table.{owner}, by-name
+  save st.method-names.{bare-name}, true
+  save candidates-by-name, make hash
+  fork test, st.method-candidates.has(owner)
+    hold
+      save candidates-by-name, st.method-candidates.get(owner)
+  save entries, make list
+  fork test, candidates-by-name.has(bare-name)
+    hold
+      save entries, candidates-by-name.get(bare-name)
+  fork test, not(contains(entries, mangled))
+    hold
+      push(entries, mangled)
+  save candidates-by-name.{bare-name}, entries
+  save st.method-candidates.{owner}, candidates-by-name
+
+# when `fill-mask-defaults` synthesized a thin method forwarding directly to
+# `<mask>_<bare-name>`, return that delegated mask default name; otherwise `''`
+task delegated-mask-default
+  take st, like infer-state
+  take body, like list, like statement
+  take bare-name, like text
+
+  like text
+
+  mark private
+
+  fork test, is-unequal(body.length, 1)
+    hold
+      back ''
+  save only-statement, get(body, 0)
+  sift only-statement
+    case return
+      link value
+      sift value
+        case some
+          link returned
+          sift returned
+            case call
+              link callee
+              sift callee
+                case variable
+                  link name, name called-name
+                  save suffix, '_{bare-name}'
+                  fork test, ends-with(called-name, suffix)
+                    hold
+                      save prefix-length, subtract(rune-count(called-name), rune-count(suffix))
+                      fork test, is-above(prefix-length, 0)
+                        hold
+                          save maybe-mask, substring(called-name, 0, prefix-length)
+                          fork test, st.mask-names.has(maybe-mask)
+                            hold
+                              back called-name
+                miss back ''
+            miss back ''
+        case none
+          back ''
+    miss back ''
+  back ''
+
 # receiver dispatch: a form's mangled method by form name then bare method name,
-# every bare method name, and each
-# method's file
+# every bare method name, each method's file, and all candidate implementations
+# (direct methods plus worn/parent mask defaults) so ties are detected explicitly
 task fill-methods
   take st, like infer-state
 
   mark private
+
+  save direct-override, make hash
+  save synthesized, make hash
+  save worn-defaults, make hash
 
   walk st.program
     take one
     sift one
       case function
         link name
+        link body
         link method
         link span
+        link private
         sift method
           case some
             link method-of
-            save by-name, make hash
-            fork test, st.method-table.has(method-of.form)
-              hold
-                save by-name, st.method-table.get(method-of.form)
-            save by-name.{method-of.name}, name
-            save st.method-table.{method-of.form}, by-name
-            save st.method-names.{method-of.name}, true
             save st.method-files.{name}, file-or(span, st.file)
+            fork test, private
+              hold
+                save st.private-methods.{name}, true
+            save owner-key, '{method-of.form}:{method-of.name}'
+            save delegated, delegated-mask-default(st, body, method-of.name)
+            fork test, is-equal(delegated, '')
+              hold
+                save direct-override.{owner-key}, true
+                add-method-candidate(st, method-of.form, method-of.name, name)
+              miss
+                fork test, not(synthesized.has(owner-key))
+                  hold
+                    save synthesized.{owner-key}, name
+                save defaults-list, make list
+                fork test, worn-defaults.has(owner-key)
+                  hold
+                    save defaults-list, worn-defaults.get(owner-key)
+                fork test, not(contains(defaults-list, delegated))
+                  hold
+                    push(defaults-list, delegated)
+                save worn-defaults.{owner-key}, defaults-list
           case none
             turn next
       miss turn next
+
+  # index worn mask methods (including default and parent mask methods via
+  # `st.search-table`) for every `case instance`
+  walk st.program
+    take one
+    sift one
+      case instance
+        link mask, name instance-mask
+        link target, name instance-target
+        save checked-masks, make list
+        push(checked-masks, instance-mask)
+        walk mask-ancestors(st.search-table, instance-mask)
+          take ancestor-mask
+          fork test, not(contains(checked-masks, ancestor-mask))
+            hold
+              push(checked-masks, ancestor-mask)
+        walk checked-masks
+          take current-mask
+          fork test, st.mask-declared-methods.has(current-mask)
+            hold
+              save declared-methods, st.mask-declared-methods.get(current-mask)
+              walk declared-methods.keys()
+                take bare-name
+                save owner-key, '{instance-target}:{bare-name}'
+                fork test, direct-override.has(owner-key)
+                  hold
+                    turn next
+                save default-task, '{current-mask}_{bare-name}'
+                fork test, st.functions.has(default-task)
+                  hold
+                    save defaults-list, make list
+                    fork test, worn-defaults.has(owner-key)
+                      hold
+                        save defaults-list, worn-defaults.get(owner-key)
+                    fork test, not(contains(defaults-list, default-task))
+                      hold
+                        push(defaults-list, default-task)
+                    save worn-defaults.{owner-key}, defaults-list
+      miss turn next
+
+  walk worn-defaults.keys()
+    take owner-key
+    save split-at, index-of(owner-key, ':', 0)
+    fork test, is-above(split-at, 0)
+      hold
+        save owner, substring(owner-key, 0, split-at)
+        save bare-name, substring(owner-key, add(split-at, 1), rune-count(owner-key))
+        save defaults-list, worn-defaults.get(owner-key)
+        fork test, is-equal(defaults-list.length, 1)
+          hold
+            fork test, synthesized.has(owner-key)
+              hold
+                add-method-candidate(st, owner, bare-name, synthesized.get(owner-key))
+              miss
+                add-method-candidate(st, owner, bare-name, get(defaults-list, 0))
+          miss
+            walk defaults-list
+              take candidate
+              add-method-candidate(st, owner, bare-name, candidate)
+
+  walk synthesized.keys()
+    take owner-key
+    fork test, not(worn-defaults.has(owner-key))
+      hold
+        save split-at, index-of(owner-key, ':', 0)
+        fork test, is-above(split-at, 0)
+          hold
+            save owner, substring(owner-key, 0, split-at)
+            save bare-name, substring(owner-key, add(split-at, 1), rune-count(owner-key))
+            add-method-candidate(st, owner, bare-name, synthesized.get(owner-key))
 
 # A FILE'S OWN TASK WINS (module-scope-0008): the files that define a top-level task
 # of each name
