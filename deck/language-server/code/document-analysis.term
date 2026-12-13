@@ -95,14 +95,25 @@ load @term/compiler/compile/templates
 load @term/compiler/check/inferring-main
   find infer-program
 
+load @term/compiler/check/instance-search
+  find build-search-table
+  find mask-ancestors
+
+load @term/compiler/check/scope
+  find written-form-name
+
 load @term/compiler/check/checker-switches
   find switches-from-env
 
 load @term/compiler/compile/node
   find statement
+  find type
   find unknown-type
   find unit-type
   find twin
+
+load @term/cli/context-slice
+  find written-name
 
 load @term/compiler/compile/type-text
   find show-type
@@ -1092,6 +1103,82 @@ task signature-of
     save at, add(at, 1)
   back '({joined}) -> {result-text}'
 
+task add-summary-method
+  take method-lists
+    like hash
+      like text
+      like list, like method-entry
+  take owner, like text
+  take method-name, like text
+  take detail, like text
+
+  like void
+
+  mark private
+
+  fork test, or(is-equal(owner, ''), is-equal(method-name, ''))
+    hold
+      back
+  save listed, make list
+  fork test, method-lists.has(owner)
+    hold
+      save listed, method-lists.get(owner)
+  walk listed
+    take existing
+    fork test, is-equal(existing.name, method-name)
+      hold
+        back
+  push listed
+    make method-entry
+      bind name, method-name
+      bind detail, detail
+  method-lists.set(owner, listed)
+
+task primitive-owner-of-parameter
+  take parameter-type, like maybe, like type
+
+  like text
+
+  mark private
+
+  sift parameter-type
+    case some
+      link given
+      sift given
+        case string
+          back 'text'
+        case bytes
+          back 'bytes'
+        case number
+          back 'number'
+        case float
+          back 'float'
+        case boolean
+          back 'boolean'
+        case named
+          link name, name type-name
+          fork test, or(is-equal(type-name, 'text'), is-equal(type-name, 'string'))
+            hold
+              back 'text'
+          fork test, is-equal(type-name, 'bytes')
+            hold
+              back 'bytes'
+          fork test
+            or or(is-equal(type-name, 'number'), is-equal(type-name, 'integer'))
+              or(is-equal(type-name, 'size'), is-equal(type-name, 'natural'))
+            hold
+              back 'number'
+          fork test, or(is-equal(type-name, 'float'), is-equal(type-name, 'decimal'))
+            hold
+              back 'float'
+          fork test, is-equal(type-name, 'boolean')
+            hold
+              back 'boolean'
+          back ''
+        miss back ''
+    case none
+      back ''
+
 # span-free facts about the whole closure, kept when the merged program itself is
 # dropped
 task summarize
@@ -1102,31 +1189,44 @@ task summarize
   save top-level, make list
   save field-lists, make hash
   save method-lists, make hash
+  save mask-methods, make hash
+  save search-table, build-search-table(program)
 
   walk program
     take one
     sift one
       case function
+        save detail, signature-of(one)
         sift method
           case some
             link owner
-            save listed, make list
-            fork test, method-lists.has(owner.form)
+            save canonical-owner, written-form-name(owner.form)
+            add-summary-method(method-lists, canonical-owner, owner.name, detail)
+            fork test, is-unequal(canonical-owner, owner.form)
               hold
-                save listed, method-lists.get(owner.form)
-            push listed
-              make(method-entry, bind(name, owner.name), bind detail, signature-of(one))
-            method-lists.set(owner.form, listed)
+                add-summary-method(method-lists, owner.form, owner.name, detail)
           case none
             push top-level
-              make(summary-entry, bind(name, name), bind(kind, 3), bind detail, signature-of(one))
+              make summary-entry
+                bind name, name
+                bind kind, 3
+                bind detail, detail
+            fork test, is-above(params.length, 0)
+              hold
+                save primitive-owner, primitive-owner-of-parameter(get(params, 0).type)
+                fork test, is-unequal(primitive-owner, '')
+                  hold
+                    add-summary-method(method-lists, primitive-owner, written-name(name), detail)
       case record-type
         save kind, 22
         fork test, is-above(variants.length, 0)
           hold
             save kind, 13
         push top-level
-          make(summary-entry, bind(name, name), bind(kind, kind), bind detail, 'form')
+          make summary-entry
+            bind name, name
+            bind kind, kind
+            bind detail, 'form'
         save shown, make list
         walk fields
           take field
@@ -1138,14 +1238,72 @@ task summarize
             case none
               save has-def, false
           push shown
-            make(field-entry, bind(name, field.name), bind(type, show-type(field.type)), bind(optional, is-opt), bind has-default, has-def)
+            make field-entry
+              bind name, field.name
+              bind type, show-type(field.type)
+              bind optional, is-opt
+              bind has-default, has-def
         field-lists.set(name, shown)
       case mask
         push top-level
-          make(summary-entry, bind(name, name), bind(kind, 8), bind detail, 'mask')
+          make summary-entry
+            bind name, name
+            bind kind, 8
+            bind detail, 'mask'
+        save declared-entries, make list
+        walk tasks
+          take declared
+          save parts, make list
+          walk declared.signature.params
+            take declared-parameter
+            save shown, 'unknown'
+            sift declared-parameter.type
+              case some
+                link given
+                save shown, join(split(show-type(given), ', like '), ' ')
+              case none
+                save nothing, 0
+            push(parts, shown)
+          save result-text, show-type(unit-type())
+          sift declared.signature.result
+            case some
+              link given
+              save result-text, join(split(show-type(given), ', like '), ' ')
+            case none
+              save nothing, 0
+          push declared-entries
+            make method-entry
+              bind name, declared.name
+              bind detail, '({join(parts, ', ')}) -> {result-text}'
+        mask-methods.set(name, declared-entries)
       case let
         push top-level
-          make(summary-entry, bind(name, name), bind(kind, 6), bind detail, 'host')
+          make summary-entry
+            bind name, name
+            bind kind, 6
+            bind detail, 'host'
+      miss save skipped, true
+  # attach worn mask methods (including ancestor masks) onto their wearing form
+  walk program
+    take one
+    sift one
+      case instance
+        save canonical-target, written-form-name(target)
+        save checked-masks, make list
+        push(checked-masks, mask)
+        walk mask-ancestors(search-table, mask)
+          take ancestor-mask
+          push(checked-masks, ancestor-mask)
+        walk checked-masks
+          take current-mask
+          fork test, mask-methods.has(current-mask)
+            hold
+              walk mask-methods.get(current-mask)
+                take method-item
+                add-summary-method(method-lists, canonical-target, method-item.name, method-item.detail)
+                fork test, is-unequal(canonical-target, target)
+                  hold
+                    add-summary-method(method-lists, target, method-item.name, method-item.detail)
       miss save skipped, true
   back
     make summary
