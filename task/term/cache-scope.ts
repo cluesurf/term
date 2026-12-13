@@ -333,7 +333,7 @@ export function render(scope: Record<string, string[]>): string {
     '    like text',
     '    like list, like text',
     '',
-    '  save scope',
+    '  flex scope',
     '    like hash',
     '      like text',
     '      like list, like text',
@@ -345,7 +345,7 @@ export function render(scope: Record<string, string[]>): string {
       throw new Error(`cache scope kind ${kind} is not a lower-case word, so it cannot name its task`)
     }
 
-    out.push(`  save ${kind}-kind, '${kind}'`, `  save scope/{${kind}-kind}, ${kind}-files()`)
+    out.push(`  flex ${kind}-kind, '${kind}'`, `  save scope.{${kind}-kind}, ${kind}-files()`)
   }
 
   out.push('  back scope', '')
@@ -356,7 +356,7 @@ export function render(scope: Record<string, string[]>): string {
       '  like list, like text',
       '  mark private',
       '',
-      '  save files, like list, like text',
+      '  flex files, like list, like text',
       '    make list',
       ...files.map(file => `  push(files, '${escaped(file)}')`),
       '  back files',

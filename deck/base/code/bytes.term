@@ -162,6 +162,94 @@ task length
 
   back octets-length(value)
 
+# true when the byte buffer holds zero bytes
+task is-empty
+  take value, like bytes
+  like boolean
+
+  back is-equal(octets-length(value), 0)
+
+# thin native primitive: allocate a zero-filled byte buffer of `count` bytes
+# (clamped at 0 for negative counts)
+bind allocate, take count, like number
+  like bytes
+  case node
+    role typescript
+      new Uint8Array(Math.max(0, Math.trunc({count})))
+  case browser
+    role typescript
+      new Uint8Array(Math.max(0, Math.trunc({count})))
+  case rust
+    role rust
+      vec![0_u8; if ({count}) <= 0 { 0 } else { ({count}) as usize }]
+  case swift
+    role swift
+      Data(count: max(0, {count}))
+  case kotlin
+    role kotlin
+      ByteArray(if ({count} <= 0L) 0 else ({count}).toInt())
+
+# thin native primitive: read one unsigned byte (0..255) at `index`, or -1 when
+# `index` is out of bounds. Internal primitive backing `byte-at` and streaming
+# decoders so pure-Term codecs avoid temporary `list<number>` copies.
+bind host-byte-at
+  mark private
+  take value, like bytes
+  take index, like number
+  like number
+  case node
+    role typescript
+      ((buffer: Uint8Array, position: number): number => {
+        const at = Math.trunc(position)
+        return at >= 0 && at < buffer.length ? buffer[at]! : -1
+      })({value}, {index})
+  case browser
+    role typescript
+      ((buffer: Uint8Array, position: number): number => {
+        const at = Math.trunc(position)
+        return at >= 0 && at < buffer.length ? buffer[at]! : -1
+      })({value}, {index})
+  case rust
+    role rust
+      {
+        let __bytes = &({value});
+        let __at = {index};
+        if __at < 0 || (__at as usize) >= __bytes.len() {
+          -1_i64
+        } else {
+          __bytes[__at as usize] as i64
+        }
+      }
+  case swift
+    role swift
+      ({ () -> Int in
+        let __bytes = {value}
+        let __at = {index}
+        if __at < 0 || __at >= __bytes.count { return -1 }
+        return Int(__bytes[__bytes.index(__bytes.startIndex, offsetBy: __at)])
+      })()
+  case kotlin
+    role kotlin
+      kotlin.run {
+        val __bytes = {value}
+        val __at = ({index}).toInt()
+        if ({index} < 0L || __at >= __bytes.size) -1L else (__bytes[__at].toInt() and 255).toLong()
+      }
+
+# read the byte (0..255) at `index`, or `none` when `index` is out of range
+task byte-at
+  take value, like bytes
+  take index, like number
+  like maybe, head number
+
+  flex octet, host-byte-at(value, index)
+
+  fork test, is-below(octet, 0)
+    hold
+      back make none
+    miss
+      back make some, bind value, octet
+
 task concat
   take left, like bytes
   take right, like bytes
@@ -235,30 +323,28 @@ task utf8-incomplete-tail-length
   take chunk, like bytes
   like number
 
-  host total, octets-length(chunk)
+  firm total, octets-length(chunk)
 
   fork test
     hook test, is-equal(total, 0)
     hold
       back 0
 
-  save window-size, 3
+  flex window-size, 3
 
   fork test
     hook test, is-below(total, window-size)
     hold
       save window-size, total
 
-  host tail, to-byte-list(bytes-slice(chunk, subtract(total, window-size), total))
-  host tail-length, tail.length
-  save step, 0
+  flex step, 0
 
   walk test
-    hook test, is-below(step, tail-length)
+    hook test, is-below(step, window-size)
     hook hold
-      host index, subtract(subtract(tail-length, 1), step)
-      host octet, tail.at(index)
-      host have, subtract(tail-length, index)
+      firm index, subtract(subtract(total, 1), step)
+      firm octet, host-byte-at(chunk, index)
+      firm have, subtract(total, index)
 
       # ASCII byte ends any preceding sequence; nothing incomplete at the end.
       fork test
@@ -271,7 +357,7 @@ task utf8-incomplete-tail-length
         hook test, is-minimum(octet, 192)
         hold
           # Lead byte found at `index` with `have` bytes available (1..3).
-          save expected, 0
+          flex expected, 0
 
           fork test
             hook test, and(is-minimum(octet, 194), is-maximum(octet, 223))
@@ -293,9 +379,9 @@ task utf8-incomplete-tail-length
           fork test
             hook test, is-minimum(have, 2)
             hold
-              host first-cont, tail.at(add(index, 1))
-              save low-bound, 128
-              save high-bound, 191
+              firm first-cont, host-byte-at(chunk, add(index, 1))
+              flex low-bound, 128
+              flex high-bound, 191
 
               fork test
                 hook test, is-equal(octet, 224)
@@ -319,7 +405,7 @@ task utf8-incomplete-tail-length
           fork test
             hook test, is-minimum(have, 3)
             hold
-              host second-cont, tail.at(add(index, 2))
+              firm second-cont, host-byte-at(chunk, add(index, 2))
 
               fork test
                 hook test, or(is-below(second-cont, 128), is-above(second-cont, 191))
@@ -345,16 +431,16 @@ form utf8-stream-decoder
     take chunk, like bytes
     like maybe, head text
 
-    save combined, chunk
+    flex combined, chunk
 
     fork test
       hook test, is-above(octets-length(self.pending), 0)
       hold
         save combined, bytes-concat(self.pending, chunk)
 
-    host total, octets-length(combined)
-    host tail-count, utf8-incomplete-tail-length(combined)
-    host cut, subtract(total, tail-count)
+    firm total, octets-length(combined)
+    firm tail-count, utf8-incomplete-tail-length(combined)
+    firm cut, subtract(total, tail-count)
     save self.pending, bytes-slice(combined, cut, total)
 
     fork test
@@ -371,16 +457,16 @@ form utf8-stream-decoder
     take chunk, like bytes
     like text
 
-    save combined, chunk
+    flex combined, chunk
 
     fork test
       hook test, is-above(octets-length(self.pending), 0)
       hold
         save combined, bytes-concat(self.pending, chunk)
 
-    host total, octets-length(combined)
-    host tail-count, utf8-incomplete-tail-length(combined)
-    host cut, subtract(total, tail-count)
+    firm total, octets-length(combined)
+    firm tail-count, utf8-incomplete-tail-length(combined)
+    firm cut, subtract(total, tail-count)
     save self.pending, bytes-slice(combined, cut, total)
 
     fork test
@@ -396,7 +482,7 @@ form utf8-stream-decoder
     take self
     like maybe, head text
 
-    host leftover, octets-length(self.pending)
+    firm leftover, octets-length(self.pending)
     save self.pending, octets-from-text('')
 
     fork test
@@ -411,7 +497,7 @@ form utf8-stream-decoder
     take self
     like text
 
-    host remaining, self.pending
+    firm remaining, self.pending
     save self.pending, octets-from-text('')
 
     fork test

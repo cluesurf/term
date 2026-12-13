@@ -28,7 +28,7 @@ load @term/base/hash
   find set
   find has
   find keys
-  find get-or-default
+  find get-or
 
 load @term/base/text
   find split
@@ -99,18 +99,16 @@ form request
   link body-bytes, like bytes
     fall empty-request-bytes()
 
-# Configurable wire and decoded body size limits enforced before buffering
-# incoming request bodies and while parsing multipart payloads.
+# Immutable wire and decoded body size limits enforced before buffering
+# incoming request bodies and while parsing multipart payloads. Attached per
+# route or per server instance so concurrent requests never share mutable global
+# state.
 form body-limits
   link maximum-wire-bytes, like number
   link maximum-decoded-bytes, like number
   link maximum-part-count, like number
   link maximum-part-bytes, like number
   link maximum-header-bytes, like number
-
-form body-limit-state
-  mark shared
-  link current, like body-limits
 
 # Default request body limits: 16 MiB wire body, 64 MiB decoded tree/code body,
 # 128 multipart parts, 16 MiB per part, and 16 KiB per part header block.
@@ -125,28 +123,42 @@ task default-body-limits
       bind maximum-part-bytes, 16777216
       bind maximum-header-bytes, 16384
 
-host active-body-limits
-  make body-limit-state
-    bind current, default-body-limits()
+# Return the stricter positive bound between two limit values.
+task strictest-limit-value
+  mark private
+  take left, like number
+  take right, like number
+  like number
 
-# Override active HTTP transport body size limits.
-task configure-body-limits
-  take limits, like body-limits
-  like void
+  fork test
+    hook test, is-maximum(left, 0)
+    hold
+      back right
+  fork test
+    hook test, is-maximum(right, 0)
+    hold
+      back left
+  fork test
+    hook test, is-below(left, right)
+    hold
+      back left
 
-  save active-body-limits.current, limits
+  back right
 
-# Read active HTTP transport body size limits.
-task current-body-limits
+# Combine two `body-limits` records by keeping the strictest positive bound for
+# every field.
+task strictest-body-limits
+  take left, like body-limits
+  take right, like body-limits
   like body-limits
 
-  back active-body-limits.current
-
-# Restore default HTTP transport body size limits.
-task reset-body-limits
-  like void
-
-  save active-body-limits.current, default-body-limits()
+  back
+    make body-limits
+      bind maximum-wire-bytes, strictest-limit-value(left.maximum-wire-bytes, right.maximum-wire-bytes)
+      bind maximum-decoded-bytes, strictest-limit-value(left.maximum-decoded-bytes, right.maximum-decoded-bytes)
+      bind maximum-part-count, strictest-limit-value(left.maximum-part-count, right.maximum-part-count)
+      bind maximum-part-bytes, strictest-limit-value(left.maximum-part-bytes, right.maximum-part-bytes)
+      bind maximum-header-bytes, strictest-limit-value(left.maximum-header-bytes, right.maximum-header-bytes)
 
 # Decode a single application/x-www-form-urlencoded component (`+` -> space,
 # then UTF-8 percent-decode; invalid `%` sequences stay literal per WHATWG URL).
@@ -154,12 +166,12 @@ task decode-urlencoded-component
   take source, like text
   like text
 
-  save spaced
+  flex spaced
     call replace-all
       bind value, source
       bind search, '+'
       bind replacement, ' '
-  save decoded-bytes, percent-decode(to-runes(spaced))
+  flex decoded-bytes, percent-decode(to-runes(spaced))
 
   back from-runes(utf-8-decode(decoded-bytes))
 
@@ -169,7 +181,7 @@ task parse-urlencoded-pairs
   take source, like text
   like list, like header-pair
 
-  save out, like list, like header-pair
+  flex out, like list, like header-pair
     make list
 
   fork test
@@ -184,17 +196,17 @@ task parse-urlencoded-pairs
       hold
         turn next
 
-    save equals-at, index-of(pair, '=')
+    flex equals-at, index-of(pair, '=')
 
     fork test
       hook test, is-minimum(equals-at, 0)
       hold
-        save raw-key
+        flex raw-key
           call substring
             bind value, pair
             bind start-index, 0
             bind end-index, equals-at
-        save raw-value
+        flex raw-value
           call substring
             bind value, pair
             bind start-index, add(equals-at, 1)
@@ -240,7 +252,7 @@ task pairs-to-hash
     like text
     like text
 
-  save out
+  flex out
     like hash
       like text
       like text
@@ -258,7 +270,7 @@ task pair-values
   take name, like text
   like list, like text
 
-  save out, like list, like text
+  flex out, like list, like text
     make list
 
   walk pairs
@@ -284,7 +296,7 @@ task query-values
     hold
       back pair-values(req.query-pairs, read name)
 
-  save out, like list, like text
+  flex out, like list, like text
     make list
 
   fork test
@@ -292,7 +304,7 @@ task query-values
     hold
       call push
         bind list, out
-        bind item, get-or-default(req.query, read(name), '')
+        bind item, get-or(req.query, read(name), '')
 
   back out
 
@@ -302,7 +314,7 @@ task query-first
   take name, like text
   like maybe, like text
 
-  save values, query-values(req, read name)
+  flex values, query-values(req, read name)
 
   fork test
     hook test, is-above(length(values), 0)
@@ -317,8 +329,8 @@ task query-last
   take name, like text
   like maybe, like text
 
-  save values, query-values(req, read name)
-  save count, length(values)
+  flex values, query-values(req, read name)
+  flex count, length(values)
 
   fork test
     hook test, is-above(count, 0)
@@ -333,8 +345,8 @@ task is-text-content-type
   take content-type, like text
   like boolean
 
-  save parts, split(to-lower-case(content-type), ';')
-  save media, trim(get(parts, 0))
+  flex parts, split(to-lower-case(content-type), ';')
+  flex media, trim(get(parts, 0))
 
   fork test
     hook test, is-equal(media, '')
@@ -484,11 +496,10 @@ form response
   link upstream, like maybe, like upstream-fetch
     fall make none
 
-# a registered route: a method, a path pattern (`/users/:id`, `/files/**`), and its
-# handler. A handler may raise any
-# exception, which `handle-request` answers with a 500: the router keeps the handler
-# for the server loop and guards
-# the call (host-loop raise guard)
+# a registered route: a method, a path pattern (`/users/:id`, `/files/**`), its
+# handler, and optional immutable per-route `body-limits`. A handler may raise
+# any exception, which `handle-request` answers with a 500: the router keeps the
+# handler for the server loop and guards the call (host-loop raise guard)
 form route
   link method, like text
   link path, like text
@@ -501,6 +512,8 @@ form route
           like text
       like response
       halt exception
+  link body-limits, like maybe, like body-limits
+    fall make none
 
 # one positional parameter a matched handler binds: the segment `index`, the param
 # `name`, and whether it is the
@@ -514,7 +527,8 @@ form param-spec
   link name, like text
   link rest, like boolean
 
-# a handler plus the parameter slots to fill from the matched path
+# a handler plus the parameter slots to fill from the matched path and any
+# immutable per-route body limits
 form handler-data
   link handle
     like task
@@ -526,6 +540,8 @@ form handler-data
       like response
       halt exception
   link params, like list, like param-spec
+  link body-limits, like maybe, like body-limits
+    fall make none
 
 # a trie node: static children (segment -> node), an optional `:param` child, an
 # optional catch-all child, and the
@@ -551,9 +567,11 @@ form node
       like text
       like handler-data
 
-# the router: just the trie root
+# the router: the trie entry node plus immutable server-wide default body limits
 form server
   link root, like node
+  link body-limits, like body-limits
+    fall default-body-limits()
 
 task empty-node
   like node
@@ -583,7 +601,7 @@ task param-name-of
   like text
   mark private
 
-  save bare, replace-all(replace-all(segment, ':', ''), '*', '')
+  flex bare, replace-all(replace-all(segment, ':', ''), '*', '')
 
   fork test
     hook test, is-equal(bare, '')
@@ -611,7 +629,7 @@ task one-child
   like list, like node
   mark private
 
-  save slot, make list
+  flex slot, make list
 
   call push
     bind list, read slot
@@ -640,11 +658,12 @@ task add-route
           like text
       like response
       halt exception
+  take limits, like maybe, like body-limits
   like node
   mark private
 
-  save specs, make list
-  back insert-route(root, split(path, '/'), 0, method, handle, specs)
+  flex specs, make list
+  back insert-route(root, split(path, '/'), 0, method, handle, limits, specs)
 
 task insert-route
   take node, like node
@@ -662,6 +681,7 @@ task insert-route
           like text
       like response
       halt exception
+  take limits, like maybe, like body-limits
   take specs, like list, like param-spec
   like node
 
@@ -674,10 +694,11 @@ task insert-route
         make handler-data
           bind handle, handle
           bind params, specs
+          bind body-limits, limits
 
       back node
 
-  save segment, get(segments, index)
+  flex segment, get(segments, index)
 
   fork test
     hook test, is-wildcard(segment)
@@ -691,12 +712,13 @@ task insert-route
             bind name, param-name-of(segment)
             bind rest, true
 
-      save child
+      flex child
         insert-route child-or-empty(node.wildcard)
           segments
           length(segments)
           method
           handle
+          limits
           specs
       save node.wildcard, one-child(child)
       save node.wildcard-name, param-name-of(segment)
@@ -712,41 +734,75 @@ task insert-route
             bind name, param-name-of(segment)
             bind rest, false
 
-      save child
+      flex child
         insert-route child-or-empty(node.param)
           segments
           add(index, 1)
           method
           handle
+          limits
           specs
       save node.param, one-child(child)
       save node.param-name, param-name-of(segment)
       back node
 
-  save existing, get(node.static, segment)
-  save child
+  flex existing, get(node.static, segment)
+  flex child
     insert-route unwrap-or(existing, empty-node())
       segments
       add(index, 1)
       method
       handle
+      limits
       specs
   set(node.static, segment, child)
 
   back node
 
-# build a router from a list of routes (the trie is built once, here)
-task route-server
-  take routes, like list, like route
+# Return a new immutable `route` carrying explicit per-route `body-limits`.
+task route-with-body-limits
+  take entry, like route
+  take limits, like body-limits
+  like route
+
+  back
+    make route
+      bind method, entry.method
+      bind path, entry.path
+      bind handle, entry.handle
+      bind body-limits, make some, bind value, limits
+
+# Return a new immutable `server` with `limits` as its server-wide default body
+# limits, leaving the original server unchanged.
+task server-with-body-limits
+  take target, like server
+  take limits, like body-limits
   like server
 
-  save root, empty-node()
+  back
+    make server
+      bind root, target.root
+      bind body-limits, limits
+
+# Build an immutable router from a list of routes (the trie is built once, here)
+# with optional server-wide default body limits. Per-route `body-limits` attach
+# directly to each compiled handler without mutating any module-global state.
+task route-server
+  take routes, like list, like route
+  take limits, like body-limits
+    fall default-body-limits()
+  like server
+
+  flex root, empty-node()
 
   walk routes
     take site, name r
-    save root, add-route(root, r.method, r.path, r.handle)
+    save root, add-route(root, r.method, r.path, r.handle, r.body-limits)
 
-  back make server, bind root, root
+  back
+    make server
+      bind root, root
+      bind body-limits, limits
 
 # Structured single-pass trie lookup outcome distinguishing a matched handler,
 # a matched path whose registered methods exclude the requested verb (`405`),
@@ -786,7 +842,7 @@ task format-allow-header
   take allowed, like list, like text
   like text
 
-  save methods, like list, like text
+  flex methods, like list, like text
     make list
 
   walk allowed
@@ -821,7 +877,7 @@ task lookup-node-exact
   fork test
     hook test, is-minimum(index, segments.length)
     hold
-      save direct, get(node.handlers, method)
+      flex direct, get(node.handlers, method)
 
       sift direct
         case some
@@ -831,15 +887,15 @@ task lookup-node-exact
           record-allowed-methods(node, collector)
           back make none
     miss
-      save segment, get(segments, index)
-      save next, add(index, 1)
-      save static-child, get(node.static, segment)
+      flex segment, get(segments, index)
+      flex next, add(index, 1)
+      flex static-child, get(node.static, segment)
 
       # 1. static child (most specific)
       sift static-child
         case some
           link child
-          save via, lookup-node-exact(child, method, segments, read(next), collector)
+          flex via, lookup-node-exact(child, method, segments, read(next), collector)
 
           sift via
             case some
@@ -853,7 +909,7 @@ task lookup-node-exact
       fork test
         hook test, is-above(length(node.param), 0)
         hold
-          save via, lookup-node-exact(get(node.param, 0), method, segments, read(next), collector)
+          flex via, lookup-node-exact(get(node.param, 0), method, segments, read(next), collector)
 
           sift via
             case some
@@ -865,9 +921,9 @@ task lookup-node-exact
       fork test
         hook test, is-above(length(node.wildcard), 0)
         hold
-          host wild-node, like node
+          firm wild-node, like node
             get(node.wildcard, 0)
-          save wild-found, get(wild-node.handlers, method)
+          flex wild-found, get(wild-node.handlers, method)
 
           sift wild-found
             case some
@@ -890,10 +946,10 @@ task lookup-node
   like route-lookup
   mark private
 
-  save collector
+  flex collector
     make allowed-collector
       bind methods, make list
-  save direct, lookup-node-exact(node, method, segments, index, collector)
+  flex direct, lookup-node-exact(node, method, segments, index, collector)
 
   sift direct
     case some
@@ -903,10 +959,10 @@ task lookup-node
       fork test
         hook test, and(is-equal(method, 'HEAD'), list-contains(collector.methods, 'GET'))
         hold
-          save scratch
+          flex scratch
             make allowed-collector
               bind methods, make list
-          save get-fallback, lookup-node-exact(node, 'GET', segments, index, scratch)
+          flex get-fallback, lookup-node-exact(node, 'GET', segments, index, scratch)
 
           sift get-fallback
             case some
@@ -930,8 +986,36 @@ task lookup-route
   take path, like text
   like route-lookup
 
-  save segments, split(path, '/')
+  flex segments, split(path, '/')
   back lookup-node(server.root, to-upper-case(trim(method)), segments, 0)
+
+# Resolve the immutable `body-limits` for an incoming `(method, path)` on
+# `target`: returns the matched route's own `body-limits` when configured, or
+# `target.body-limits` (the server instance's immutable default) otherwise.
+task resolve-body-limits
+  mark roam
+  take target, like server
+  take method, like text
+  take path, like text
+  like body-limits
+
+  flex lookup, lookup-route(target, method, path)
+
+  sift lookup
+    case matched
+      link handler
+      sift handler.body-limits
+        case some
+          link route-limits
+          back route-limits
+        case none
+          back target.body-limits
+    case method-not-allowed
+      link allowed
+      read allowed
+      back target.body-limits
+    case not-found
+      back target.body-limits
 
 # look up a path in the trie: try the static child, then the `:param` child, then
 # the catch-all. Recursive, so it
@@ -947,7 +1031,7 @@ task find-node
   take index, like number
   like maybe, like handler-data
 
-  save scratch
+  flex scratch
     make allowed-collector
       bind methods, make list
   back lookup-node-exact(node, method, segments, index, scratch)
@@ -997,23 +1081,23 @@ task dispatch-route-outcome
     fall false
   like dispatch-outcome
 
-  save segments, split(request.path, '/')
-  save lookup, lookup-node(server.root, to-upper-case(trim(request.method)), segments, 0)
+  flex segments, split(request.path, '/')
+  flex lookup, lookup-node(server.root, to-upper-case(trim(request.method)), segments, 0)
 
   sift lookup
     case matched
       link handler
-      save params, bind-params(handler.params, segments, make hash)
+      flex params, bind-params(handler.params, segments, make hash)
       # a handler's raise has no caller above the transport to go to, so it is
       # answered here, as a 500. The answer
       # is held in a local and sent after the guard (a guard whose body and handler
       # each send back does not build on
       # Rust, term-self-host-001-0498)
-      save answered
+      flex answered
         make response
           bind status, 500
           bind body, 'internal error'
-      save failure, no-log-error()
+      flex failure, no-log-error()
 
       fork
         mark unsafe
@@ -1035,7 +1119,7 @@ task dispatch-route-outcome
       fork test
         hook test, report-method-not-allowed
         hold
-          save headers, make hash
+          flex headers, make hash
           set(headers, 'Allow', format-allow-header(allowed))
           back
             make dispatch-outcome
@@ -1070,7 +1154,7 @@ task dispatch-route-strict
   take request, like request
   like response
 
-  save outcome, dispatch-route-outcome(server, request, true)
+  flex outcome, dispatch-route-outcome(server, request, true)
   back outcome.answer
 
 # Match and invoke a route handler without opening a request logging scope.
@@ -1082,7 +1166,7 @@ task dispatch-route
   take request, like request
   like response
 
-  save outcome, dispatch-route-outcome(server, request, true)
+  flex outcome, dispatch-route-outcome(server, request, true)
   back outcome.answer
 
 # Find the matching handler and call it with the request + bound params inside
@@ -1094,8 +1178,8 @@ task handle-request
   take request, like request
   like response
 
-  save request-scope, begin-http-request-scope(request.headers)
-  save outcome, dispatch-route-outcome(server, request, false)
+  flex request-scope, begin-http-request-scope(request.headers)
+  flex outcome, dispatch-route-outcome(server, request, false)
 
   end-http-request-scope request-scope
     request.method
@@ -1114,8 +1198,8 @@ task handle-request-strict
   take request, like request
   like response
 
-  save request-scope, begin-http-request-scope(request.headers)
-  save outcome, dispatch-route-outcome(server, request, true)
+  flex request-scope, begin-http-request-scope(request.headers)
+  flex outcome, dispatch-route-outcome(server, request, true)
 
   end-http-request-scope request-scope
     request.method
@@ -1138,11 +1222,11 @@ task clone-headers
     like text
     like text
 
-  save out, make hash
+  flex out, make hash
 
   walk keys(source)
     take site, name key
-    set(out, key, get-or-default(source, key, ''))
+    set(out, key, get-or(source, key, ''))
 
   back out
 
@@ -1153,7 +1237,7 @@ task clone-header-pairs
   take source, like list, like header-pair
   like list, like header-pair
 
-  save out, make list
+  flex out, make list
 
   walk source
     take site, name pair
@@ -1173,19 +1257,19 @@ task set-header
   take value, like text
   like response
 
-  save needle, to-lower-case(read name)
-  save next-headers, make hash
+  flex needle, to-lower-case(read name)
+  flex next-headers, make hash
 
   walk keys(res.headers)
     take site, name key
     fork test
       hook test, is-unequal(to-lower-case(key), needle)
       hold
-        set(next-headers, key, get-or-default(res.headers, key, ''))
+        set(next-headers, key, get-or(res.headers, key, ''))
 
   set(next-headers, read(name), value)
 
-  save next-extra, clone-header-pairs(res.extra-headers)
+  flex next-extra, clone-header-pairs(res.extra-headers)
   back
     make response
       bind status, res.status
@@ -1204,8 +1288,8 @@ task append-header
   take value, like text
   like response
 
-  save next-headers, clone-headers(res.headers)
-  save next-extra, clone-header-pairs(res.extra-headers)
+  flex next-headers, clone-headers(res.headers)
+  flex next-extra, clone-header-pairs(res.extra-headers)
 
   call push
     bind list, next-extra
@@ -1229,12 +1313,12 @@ task get-header
   take name, like text
   like maybe, like text
 
-  save needle, to-lower-case(read name)
+  flex needle, to-lower-case(read name)
 
   fork test
     hook test, has(req.headers, needle)
     hold
-      save direct, get-or-default(req.headers, needle, '')
+      flex direct, get-or(req.headers, needle, '')
       back make some, bind value, direct
 
   walk keys(req.headers)
@@ -1242,7 +1326,7 @@ task get-header
     fork test
       hook test, is-equal(to-lower-case(key), needle)
       hold
-        save matched, get-or-default(req.headers, key, '')
+        flex matched, get-or(req.headers, key, '')
         back make some, bind value, matched
 
   back make none
@@ -1253,11 +1337,11 @@ task all-response-headers
   take res, like response
   like list, like header-pair
 
-  save out, make list
+  flex out, make list
 
   walk keys(res.headers)
     take site, name key
-    save val, get-or-default(res.headers, key, '')
+    flex val, get-or(res.headers, key, '')
 
     call push
       bind list, out
@@ -1407,8 +1491,8 @@ task notify-buffer-close
   take state, like buffer-stream
   like void
 
-  save handlers, state.close-handlers
-  save empty, like list, like task, like void
+  flex handlers, state.close-handlers
+  flex empty, like list, like task, like void
     make list
   save state.close-handlers, empty
 
@@ -1422,13 +1506,13 @@ task make-bounded-buffer-stream
   take maximum-bytes, like number
   like buffer-stream
 
-  save noop-write
+  flex noop-write
     task noop-write-chunk
       take chunk, like text
       like void
 
       read chunk
-  save noop-write-async
+  flex noop-write-async
     task noop-write-chunk-async
       mark async
       take chunk, like text
@@ -1436,23 +1520,23 @@ task make-bounded-buffer-stream
 
       read chunk
       back false
-  save noop-flush
+  flex noop-flush
     task noop-flush-stream
       like void
 
-      save skip, 0
-  save noop-close
+      flex skip, 0
+  flex noop-close
     task noop-close-stream
       like void
 
-      save skip, 0
-  save noop-on-close
+      flex skip, 0
+  flex noop-on-close
     task noop-register-close
       take handler, like task, like void
       like void
 
       read handler
-  save placeholder
+  flex placeholder
     make stream-writer
       bind write, noop-write
       bind write-async, noop-write-async
@@ -1460,7 +1544,7 @@ task make-bounded-buffer-stream
       bind close, noop-close
       bind on-close, noop-on-close
       bind closed, false
-  save state
+  flex state
     make buffer-stream
       bind chunks, make list
       bind flush-count, 0
@@ -1470,7 +1554,7 @@ task make-bounded-buffer-stream
       bind overflowed, false
       bind close-handlers, make list
       bind writer, placeholder
-  save append-chunk
+  flex append-chunk
     task record-chunk-checked
       take chunk, like text
       like boolean
@@ -1480,8 +1564,8 @@ task make-bounded-buffer-stream
         hold
           back false
 
-      save chunk-size, bytes-length(bytes-from-text(chunk))
-      save next-total, add(state.buffered-bytes, chunk-size)
+      flex chunk-size, bytes-length(bytes-from-text(chunk))
+      flex next-total, add(state.buffered-bytes, chunk-size)
 
       fork test
         hook test, and(is-above(state.maximum-bytes, 0), is-above(next-total, state.maximum-bytes))
@@ -1504,7 +1588,7 @@ task make-bounded-buffer-stream
           take chunk, like text
           like void
 
-          save accepted, append-chunk(chunk)
+          flex accepted, append-chunk(chunk)
           read accepted
       bind write-async
         task record-chunk-async

@@ -18,7 +18,9 @@ load ../../http
   find stream-producer
   find stream-close
   find upstream-fetch
-  find current-body-limits
+  find body-limits
+  find default-body-limits
+  find resolve-body-limits
   find is-text-content-type
   find parse-urlencoded-pairs
   find pairs-to-hash
@@ -66,7 +68,7 @@ load @term/base/hash
   find set
   find has
   find keys
-  find get-or-default
+  find get-or
 
 load @term/base/maybe
   find maybe
@@ -97,7 +99,11 @@ form wire-response
 # `hyper::upgrade::on` + `tokio-tungstenite`, and stopping cleanly on Ctrl-C.
 bind rust-http-listen, take host, like text
   take port, like u16
-  take maximum-wire-bytes, like number
+  take resolve-maximum-wire-bytes
+    like task
+      take method, like text
+      take path, like text
+      like number
   take dispatch
     like task
       mark async
@@ -218,7 +224,7 @@ bind rust-http-listen, take host, like text
           let local = tokio::task::LocalSet::new();
           let bind_host = ({host}).clone();
           let bind_port = ({port}) as u16;
-          let max_wire = ({maximum-wire-bytes}) as usize;
+          let limit_resolver = ({resolve-maximum-wire-bytes}).clone();
           let handler = ({dispatch}).clone();
           let stream_starter = ({start-stream}).clone();
           let ws_list = ({ws-handlers}).clone();
@@ -259,7 +265,7 @@ bind rust-http-listen, take host, like text
                   let conn_ws_on_bin = ws_on_bin.clone();
                   let conn_ws_on_close = ws_on_close.clone();
                   let conn_ws_on_err = ws_on_err.clone();
-                  let conn_max_wire = max_wire;
+                  let conn_limit_resolver = limit_resolver.clone();
                   tokio::task::spawn_local(async move {
                     let io = hyper_util::rt::TokioIo::new(stream);
                     let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
@@ -273,7 +279,7 @@ bind rust-http-listen, take host, like text
                       let req_ws_on_bin = conn_ws_on_bin.clone();
                       let req_ws_on_close = conn_ws_on_close.clone();
                       let req_ws_on_err = conn_ws_on_err.clone();
-                      let req_max_wire = conn_max_wire;
+                      let req_limit_resolver = conn_limit_resolver.clone();
                       async move {
                         let method = req.method().as_str().to_string();
                         let path = req.uri().path().to_string();
@@ -450,6 +456,7 @@ bind rust-http-listen, take host, like text
                             }
                           }
                         }
+                        let req_max_wire = (req_limit_resolver(method.clone(), path.clone())) as usize;
                         let declared_too_large = req_max_wire > 0
                           && req
                             .headers()
@@ -714,15 +721,15 @@ task merge-headers
     like text
     like text
 
-  save out, make hash
+  flex out, make hash
 
   walk keys(first)
     take site, name key
-    set(out, key, get-or-default(first, key, ''))
+    set(out, key, get-or(first, key, ''))
 
   walk keys(second)
     take site, name key
-    set(out, key, get-or-default(second, key, ''))
+    set(out, key, get-or(second, key, ''))
 
   back out
 
@@ -735,7 +742,7 @@ task single-header
     like text
     like text
 
-  save out, make hash
+  flex out, make hash
   set(out, read(name), value)
 
   back out
@@ -751,7 +758,7 @@ task collect-wire-headers
   take extra, like list, like header-pair
   like list, like header-pair
 
-  save out, like list, like header-pair
+  flex out, like list, like header-pair
     make list
 
   walk keys(base-headers)
@@ -761,7 +768,7 @@ task collect-wire-headers
       bind item
         make header-pair
           bind name, key
-          bind value, get-or-default(base-headers, key, '')
+          bind value, get-or(base-headers, key, '')
 
   walk extra
     take site, name pair
@@ -780,6 +787,7 @@ task fetch-rust-upstream
   take target-url, like text
   take upstream-method, like text
   take timeout-ms, like number
+  take maximum-decoded-bytes, like number
   take is-head, like boolean
   take given
     like hash
@@ -788,26 +796,26 @@ task fetch-rust-upstream
   take extra, like list, like header-pair
   like wire-response
 
-  save request-method, upstream-method
+  flex request-method, upstream-method
 
   fork test
     hook test, is-head
     hold
       save request-method, 'HEAD'
 
-  save empty-headers
+  flex empty-headers
     like hash
       like text
       like text
     make hash
-  save failed-status, 0
-  save upstream-status, 502
-  save upstream-headers, make hash
-  save upstream-bytes, from-text('')
+  flex failed-status, 0
+  flex upstream-status, 502
+  flex upstream-headers, make hash
+  flex upstream-bytes, from-text('')
 
   fork
     mark unsafe
-    save exchange
+    flex exchange
       call open-exchange
         bind method, request-method
         bind url, target-url
@@ -817,7 +825,7 @@ task fetch-rust-upstream
         bind redirect, 'follow'
         wait true
     save upstream-status, exchange.status
-    save safe-names
+    flex safe-names
       make list
         'content-type'
         'etag'
@@ -834,7 +842,7 @@ task fetch-rust-upstream
       fork test
         hook test, has(exchange.headers, header-name)
         hold
-          set(upstream-headers, header-name, get-or-default(exchange.headers, header-name, ''))
+          set(upstream-headers, header-name, get-or(exchange.headers, header-name, ''))
 
     fork test
       hook test, not(has(upstream-headers, 'content-type'))
@@ -845,8 +853,7 @@ task fetch-rust-upstream
       hold
         cancel-exchange(exchange)
       miss
-        save limit, current-body-limits().maximum-decoded-bytes
-        save upstream-bytes, read-exchange(exchange, limit, wait true)
+        save upstream-bytes, read-exchange(exchange, maximum-decoded-bytes, wait true)
 
   halt take
     take problem
@@ -860,15 +867,15 @@ task fetch-rust-upstream
   fork test
     hook test, is-unequal(failed-status, 0)
     hold
-      save message, 'Bad Gateway'
+      flex message, 'Bad Gateway'
 
       fork test
         hook test, is-equal(failed-status, 504)
         hold
           save message, 'Gateway Timeout'
 
-      save err-headers, single-header('content-type', 'text/plain; charset=utf-8')
-      save no-extra, like list, like header-pair
+      flex err-headers, single-header('content-type', 'text/plain; charset=utf-8')
+      flex no-extra, like list, like header-pair
         make list
       back
         make wire-response
@@ -877,7 +884,7 @@ task fetch-rust-upstream
           bind body, from-text(message)
           bind omit-body, is-head
 
-  save merged, merge-headers(upstream-headers, given)
+  flex merged, merge-headers(upstream-headers, given)
   back
     make wire-response
       bind status, upstream-status
@@ -894,15 +901,16 @@ task build-wire-response
   take method, like text
   take path, like text
   take answer, like response
+  take maximum-decoded-bytes, like number
   take on-complete, like maybe, like task, like void
     fall make none
   like wire-response
 
-  save out, answer.body
-  save code, answer.status
-  save given, answer.headers
-  save extra, answer.extra-headers
-  save is-head, is-equal(method, 'HEAD')
+  flex out, answer.body
+  flex code, answer.status
+  flex given, answer.headers
+  flex extra, answer.extra-headers
+  flex is-head, is-equal(method, 'HEAD')
 
   # streaming response (live SSE, chunked streaming SSR, or custom producer)
   fork case, answer.stream
@@ -927,6 +935,7 @@ task build-wire-response
           bind target-url, spec.url
           bind upstream-method, spec.method
           bind timeout-ms, spec.timeout-milliseconds
+          bind maximum-decoded-bytes, maximum-decoded-bytes
           bind is-head, is-head
           bind given, given
           bind extra, extra
@@ -934,10 +943,10 @@ task build-wire-response
     case none
       read code
 
-  save redirect, answer-is-redirect(read code)
-  save proxied, is-equal(read(code), 1)
-  save extension, answer-path-extension(path)
-  save asset-content-type, asset-type(extension)
+  flex redirect, answer-is-redirect(read code)
+  flex proxied, is-equal(read(code), 1)
+  flex extension, answer-path-extension(path)
+  flex asset-content-type, asset-type(extension)
 
   # tree/code binary wire body
   fork test
@@ -945,7 +954,7 @@ task build-wire-response
       and answer-is-tree-code(answer-given-type(given))
         and(not(proxied), not(redirect))
     hold
-      save sent, merge-headers(given, single-header('Vary', 'Accept-Encoding'))
+      flex sent, merge-headers(given, single-header('Vary', 'Accept-Encoding'))
       back
         make wire-response
           bind status, read code
@@ -973,6 +982,7 @@ task build-wire-response
           bind target-url, out
           bind upstream-method, 'GET'
           bind timeout-ms, 30000
+          bind maximum-decoded-bytes, maximum-decoded-bytes
           bind is-head, is-head
           bind given, given
           bind extra, extra
@@ -982,7 +992,7 @@ task build-wire-response
   fork test
     hook test, and(redirect, is-unequal(out, ''))
     hold
-      save sent, merge-headers(given, single-header('Location', out))
+      flex sent, merge-headers(given, single-header('Location', out))
       back
         make wire-response
           bind status, read code
@@ -993,7 +1003,7 @@ task build-wire-response
   fork test
     hook test, is-unequal(asset-content-type, '')
     hold
-      save sent
+      flex sent
         merge-headers(single-header('Content-Type', asset-content-type), given)
 
       fork test
@@ -1016,7 +1026,7 @@ task build-wire-response
   fork test
     hook test, answer-is-html(out)
     hold
-      save sent
+      flex sent
         merge-headers single-header('Content-Type', 'text/html; charset=UTF-8')
           given
       back
@@ -1058,7 +1068,7 @@ task run-rust-stream
       like void
   like void
 
-  save writer
+  flex writer
     make stream-writer
       bind write, write-fn
       bind write-async, write-async-fn
@@ -1094,8 +1104,8 @@ task build-ws-request
       like text
   like request
 
-  save query-pairs, parse-urlencoded-pairs(raw-query)
-  save query, pairs-to-hash(query-pairs)
+  flex query-pairs, parse-urlencoded-pairs(raw-query)
+  flex query, pairs-to-hash(query-pairs)
 
   back
     make request
@@ -1127,23 +1137,31 @@ task serve-host
   take host, like text
   take port, like u16
 
-  save no-ws, like list, like websocket-handler
+  flex no-ws, like list, like websocket-handler
     make list
   serve-host-with-websockets(server, read(host), port, no-ws)
 
 # Start the native Rust HTTP/1.1 + WebSocket server on an explicit `host` and `port`.
 # Uses `dispatch-route` once so explicit `HEAD` handlers are never retried as `GET`
-# when they intentionally return 404.
+# when they intentionally return 404, and resolves immutable per-route `body-limits`
+# for every request without mutable global state.
 task serve-host-with-websockets
   take server, like server
   take host, like text
   take port, like u16
   take ws-handlers, like list, like websocket-handler
 
-  call serve-async-host
+  call serve-async-host-with-limits
     bind host, read host
     bind port, port
     bind ws-handlers, ws-handlers
+    bind resolve-limits
+      task resolve-server-route-limits
+        take method, like text
+        take path, like text
+        like body-limits
+
+        back resolve-body-limits(server, method, path)
     bind handler
       task dispatch-sync-router
         mark async
@@ -1154,8 +1172,8 @@ task serve-host-with-websockets
 
 # Start an async Tokio + hyper 1 HTTP/1.1 server on `host:port` dispatching every
 # request to async `handler`, supporting raw byte-preserving bodies, bounded
-# live streamed responses, typed upstream fetches, and `tokio-tungstenite`
-# WebSocket upgrades on `ws-handlers`.
+# live streamed responses, typed upstream fetches, immutable server body limits,
+# and `tokio-tungstenite` WebSocket upgrades on `ws-handlers`.
 task serve-async-host
   take host, like text
   take port, like u16
@@ -1165,13 +1183,51 @@ task serve-async-host
       take req, like request
       like response
   take ws-handlers, like list, like websocket-handler
+  take limits, like body-limits
+    fall default-body-limits()
 
-  save limits, current-body-limits()
+  call serve-async-host-with-limits
+    bind host, read host
+    bind port, port
+    bind handler, handler
+    bind ws-handlers, ws-handlers
+    bind resolve-limits
+      task resolve-static-limits
+        take method, like text
+        take path, like text
+        like body-limits
+
+        read method
+        read path
+        back limits
+
+task serve-async-host-with-limits
+  mark private
+  take host, like text
+  take port, like u16
+  take handler
+    like task
+      mark async
+      take req, like request
+      like response
+  take ws-handlers, like list, like websocket-handler
+  take resolve-limits
+    like task
+      take method, like text
+      take path, like text
+      like body-limits
 
   call rust-http-listen
     bind host, read host
     bind port, port
-    bind maximum-wire-bytes, limits.maximum-wire-bytes
+    bind resolve-maximum-wire-bytes
+      task resolve-wire-limit
+        take method, like text
+        take path, like text
+        like number
+
+        flex resolved, resolve-limits(method, path)
+        back resolved.maximum-wire-bytes
     bind dispatch
       task on-incoming
         mark async
@@ -1185,10 +1241,11 @@ task serve-async-host
         take body-bytes, like bytes
         like wire-response
 
-        save query-pairs, parse-urlencoded-pairs(raw-query)
-        save query, pairs-to-hash(query-pairs)
-        save content-type, get-or-default(headers, 'content-type', '')
-        save body-text, ''
+        flex limits, resolve-limits(method, path)
+        flex query-pairs, parse-urlencoded-pairs(raw-query)
+        flex query, pairs-to-hash(query-pairs)
+        flex content-type, get-or(headers, 'content-type', '')
+        flex body-text, ''
 
         fork test
           hook test, answer-is-tree-code(content-type)
@@ -1198,7 +1255,7 @@ task serve-async-host
           hold
             save body-text, to-text(body-bytes)
 
-        save req
+        flex req
           make request
             bind method, method
             bind path, path
@@ -1207,15 +1264,15 @@ task serve-async-host
             bind query, query
             bind query-pairs, query-pairs
             bind body-bytes, body-bytes
-        save request-scope, begin-http-request-scope(headers)
-        save answer, handler(req, wait true)
+        flex request-scope, begin-http-request-scope(headers)
+        flex answer, handler(req, wait true)
 
         sift answer.stream
           case some
             link producer
             read producer
-            save stream-status, answer.status
-            save finish-scope
+            flex stream-status, answer.status
+            flex finish-scope
               make some
                 bind value
                   task complete-rust-stream-scope
@@ -1227,9 +1284,9 @@ task serve-async-host
                       stream-status
                       headers
                       no-log-error()
-            back build-wire-response(method, path, answer, finish-scope, wait true)
+            back build-wire-response(method, path, answer, limits.maximum-decoded-bytes, finish-scope, wait true)
           case none
-            save wire, build-wire-response(method, path, answer, make none, wait true)
+            flex wire, build-wire-response(method, path, answer, limits.maximum-decoded-bytes, make none, wait true)
 
             end-http-request-scope request-scope
               method

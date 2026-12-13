@@ -31,6 +31,8 @@ load ./value
   find sql-param
   find sql-row
   find sql-change
+  find transaction-decision
+  find transaction-outcome
   find encode-postgres-params
   find decode-host-sql-rows
   find sql-error-text
@@ -55,8 +57,8 @@ form postgres-pool
     take parameters, like list, like sql-param
     like sql-change
 
-    save bound, encode-postgres-params(parameters)
-    save count
+    flex bound, encode-postgres-params(parameters)
+    flex count
       call pg-execute-host
         bind dock, self.dock
         bind sql, sql
@@ -77,8 +79,8 @@ form postgres-pool
     take parameters, like list, like sql-param
     like list, like sql-row
 
-    save bound, encode-postgres-params(parameters)
-    save raw-rows
+    flex bound, encode-postgres-params(parameters)
+    flex raw-rows
       call pg-query-all-host
         bind dock, self.dock
         bind sql, sql
@@ -97,7 +99,7 @@ form postgres-pool
     take parameters, like list, like sql-param
     like maybe, like sql-row
 
-    save rows, self.query-all(sql, parameters, wait true)
+    flex rows, self.query-all(sql, parameters, wait true)
 
     fork test, is-above(rows.length, 0)
       hold
@@ -110,7 +112,7 @@ form postgres-pool
   # and failure. If `ROLLBACK` itself fails, both errors are surfaced.
   task with-transaction
     mark async
-    head t
+    suit t
     take self
     take work
       like task
@@ -119,11 +121,11 @@ form postgres-pool
         like t
     like t
 
-    save empty, like list, like sql-param
+    flex empty, like list, like sql-param
       make list
-    save tx-dock, pg-checkout-client-host(self.dock)
+    flex tx-dock, pg-checkout-client-host(self.dock)
     check-postgres-error(tx-dock)
-    save tx
+    flex tx
       make postgres-pool
         bind dock, tx-dock
         bind url, self.url
@@ -131,15 +133,15 @@ form postgres-pool
     fork
       mark unsafe
       tx.run('BEGIN', empty, wait true)
-      save answer, work(tx, wait true)
+      flex answer, work(tx, wait true)
       tx.run('COMMIT', empty, wait true)
       pg-release-client-host(tx-dock)
       back answer
 
     halt take
       take problem
-      save rollback-failed, false
-      save rollback-note, ''
+      flex rollback-failed, false
+      flex rollback-note, ''
 
       fork
         mark unsafe
@@ -154,10 +156,155 @@ form postgres-pool
 
       fork test, rollback-failed
         hold
-          save primary-note, sql-error-text(problem)
+          flex primary-note, sql-error-text(problem)
           halt failure
             bind thing, 'transaction failed ({primary-note}); rollback also failed ({rollback-note})'
 
+      halt kink
+        read problem
+
+  # Run async `work(transaction)` inside a dedicated PostgreSQL transaction driven
+  # by a domain `transaction-decision`, always releasing or discarding the
+  # checked-out client on every exit path.
+  #
+  # - `commit(value)`: executes `COMMIT` and returns `committed(value)` (or
+  #   discards the client and returns `uncertain` if `COMMIT` fails).
+  # - `reject(reason)`: executes `ROLLBACK` and returns `rejected(reason)` with
+  #   zero committed writes (or discards the client and returns `uncertain`
+  #   carrying both the rollback error and `some(reason)` if `ROLLBACK` fails).
+  # - Thrown exception: executes `ROLLBACK`, releases or discards the client,
+  #   and re-raises (surfacing both primary and rollback errors if `ROLLBACK`
+  #   also fails).
+  task with-transaction-decision
+    mark async
+    suit t
+    suit e
+    take self
+    take work
+      like task
+        mark async
+        take transaction, like postgres-pool
+        like transaction-decision
+          like t
+          like e
+    like transaction-outcome
+      like t
+      like e
+
+    flex empty, like list, like sql-param
+      make list
+    flex transaction-dock, pg-checkout-client-host(self.dock)
+    check-postgres-error(transaction-dock)
+    flex transaction
+      make postgres-pool
+        bind dock, transaction-dock
+        bind url, self.url
+
+    fork
+      mark unsafe
+      transaction.run('BEGIN', empty, wait true)
+
+    halt take
+      take begin-error
+      pg-discard-client-host(transaction-dock)
+      halt kink
+        read begin-error
+
+    fork
+      mark unsafe
+      flex decision, work(transaction, wait true)
+
+      fork case, decision
+        case commit
+          flex commit-failed, false
+          flex commit-note, ''
+
+          fork
+            mark unsafe
+            transaction.run('COMMIT', empty, wait true)
+
+          halt take
+            take commit-error
+            save commit-failed, true
+            save commit-note, sql-error-text(commit-error)
+
+          fork test, commit-failed
+            hold
+              flex rollback-failed, false
+              flex rollback-note, ''
+
+              fork
+                mark unsafe
+                transaction.run('ROLLBACK', empty, wait true)
+
+              halt take
+                take rollback-error
+                save rollback-failed, true
+                save rollback-note, sql-error-text(rollback-error)
+
+              pg-discard-client-host(transaction-dock)
+
+              fork test, rollback-failed
+                hold
+                  back
+                    make uncertain
+                      bind note, 'commit failed ({commit-note}); rollback also failed ({rollback-note})'
+                      bind rejection, make none
+
+              back
+                make uncertain
+                  bind note, 'commit failed ({commit-note})'
+                  bind rejection, make none
+
+          pg-release-client-host(transaction-dock)
+          back make committed, bind value, decision.value
+
+        case reject
+          flex rollback-failed, false
+          flex rollback-note, ''
+
+          fork
+            mark unsafe
+            transaction.run('ROLLBACK', empty, wait true)
+
+          halt take
+            take rollback-error
+            save rollback-failed, true
+            save rollback-note, sql-error-text(rollback-error)
+
+          fork test, rollback-failed
+            hold
+              pg-discard-client-host(transaction-dock)
+              back
+                make uncertain
+                  bind note, 'transaction rejected; rollback failed ({rollback-note})'
+                  bind rejection, make some, bind value, decision.reason
+
+          pg-release-client-host(transaction-dock)
+          back make rejected, bind reason, decision.reason
+
+    halt take
+      take problem
+      flex rollback-failed, false
+      flex rollback-note, ''
+
+      fork
+        mark unsafe
+        transaction.run('ROLLBACK', empty, wait true)
+
+      halt take
+        take rollback-error
+        save rollback-failed, true
+        save rollback-note, sql-error-text(rollback-error)
+
+      fork test, rollback-failed
+        hold
+          pg-discard-client-host(transaction-dock)
+          flex primary-note, sql-error-text(problem)
+          halt failure
+            bind thing, 'transaction failed ({primary-note}); rollback also failed ({rollback-note})'
+
+      pg-release-client-host(transaction-dock)
       halt kink
         read problem
 
@@ -631,9 +778,9 @@ bind pg-checkout-client-host, take dock, like dynamic
           async ensure() {
             return client;
           },
-          release() {
+          release(destroy) {
             if (typeof client.release === "function") {
-              client.release();
+              client.release(destroy);
             }
           },
         };
@@ -687,7 +834,48 @@ bind pg-release-client-host, take dock, like dynamic
     role typescript
       (() => {
         if ({dock} && typeof ({dock}).release === "function") {
-          ({dock}).release();
+          ({dock}).release(false);
+        }
+      })()
+  case browser
+    role typescript
+      (() => {
+        throw new Error("PostgreSQL connections are not available in a browser runtime");
+      })()
+  case cloudflare
+    role typescript
+      (() => {
+        throw new Error("Direct PostgreSQL connections are not available in Cloudflare Workers (use Hyperdrive or D1)");
+      })()
+  case rust
+    role rust
+      {
+        if let Some(state) = ({dock}).downcast_ref::<(String, i64, i64, std::cell::RefCell<Option<(tokio::runtime::Runtime, tokio_postgres::Client)>>, std::cell::RefCell<String>)>() {
+          *state.3.borrow_mut() = None;
+        }
+      }
+  case swift
+    role swift
+      ({ () -> Void in
+        _ = {dock}
+        fatalError("PostgreSQL native driver is not yet implemented on Swift")
+      })()
+  case kotlin
+    role kotlin
+      kotlin.run {
+        {dock}
+        throw UnsupportedOperationException("PostgreSQL native driver is not yet implemented on Kotlin")
+      }
+
+bind pg-discard-client-host
+  mark private
+  take dock, like dynamic
+  like void
+  case node
+    role typescript
+      (() => {
+        if ({dock} && typeof ({dock}).release === "function") {
+          ({dock}).release(true);
         }
       })()
   case browser
@@ -766,7 +954,7 @@ task check-postgres-error
   take dock, like dynamic
   like void
 
-  save problem, pg-take-error-host(dock)
+  flex problem, pg-take-error-host(dock)
 
   fork test, is-unequal(problem, '')
     hold
@@ -793,7 +981,7 @@ task connect-postgres
         bind thing, 'maximum-connections'
         bind expected, 'positive integer'
 
-  save dock
+  flex dock
     call pg-make-pool-host
       bind url, url
       bind limit, maximum-connections
@@ -820,7 +1008,7 @@ task connect-postgres-configuration
         bind thing, 'maximum-connections'
         bind expected, 'positive integer'
 
-  save dock
+  flex dock
     call pg-make-pool-host
       bind url, configuration.url
       bind limit, configuration.maximum-connections

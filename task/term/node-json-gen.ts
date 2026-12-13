@@ -81,13 +81,13 @@ function writeField(field: Field, read: string, indent: string, path = read): vo
     const held = `held-${++counter}`
     put(`${indent}fork test, enters(skip-keys, <${key}>)`)
     put(`${indent}  hold`)
-    put(`${indent}    save ${held}, ${read}`)
+    put(`${indent}    firm ${held}, ${read}`)
     put(`${indent}    sift ${held}`)
     put(`${indent}      case some`)
     put(`${indent}        link inner`)
     put(`${indent}        push(members, <"${key}":{${valueCall(ty.of, 'inner')}}>)`)
     put(`${indent}      case none`)
-    put(`${indent}        save ignored, true`)
+    put(`${indent}        firm ignored, true`)
     return
   }
 
@@ -105,7 +105,7 @@ function writeField(field: Field, read: string, indent: string, path = read): vo
     const one = ty.of.k === 'form' ? (known.get(ty.of.name)!.text ? `json-of-${ty.of.name}(one)` : `json-of-${ty.of.name}(skip-keys, one)`) : valueCall(ty.of, 'one')
     put(`${indent}fork test, ${guard(`is-above(${path}/length, 0)`)}`)
     put(`${indent}  hold`)
-    put(`${indent}    save ${parts}, make list`)
+    put(`${indent}    firm ${parts}, make list`)
     put(`${indent}    walk ${path}`)
     put(`${indent}      take one`)
     put(`${indent}      push(${parts}, ${one})`)
@@ -290,7 +290,7 @@ function scalarLists(): void {
     put('  like text')
     put('  mark private')
     put('')
-    put('  save parts, make list')
+    put('  firm parts, make list')
     put('  walk items')
     put('    take one')
     put(`    push(parts, ${call})`)
@@ -307,7 +307,7 @@ function formList(name: string): void {
   put('  like text')
   put('  mark private')
   put('')
-  put('  save parts, make list')
+  put('  firm parts, make list')
   put('  walk items')
   put('    take one')
   put(`    push(parts, ${record.text ? `json-of-${name}(one)` : `json-of-${name}(skip-keys, one)`})`)
@@ -332,7 +332,7 @@ function writeRecord(record: Record): void {
   put('  like text')
   put('  mark private')
   put('')
-  put('  save members, make list')
+  put('  firm members, make list')
   if (record.variants.length === 0) {
     for (const field of record.fields) writeField(field, `subject/${field.name}`, '  ')
   } else {

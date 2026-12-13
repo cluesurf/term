@@ -11,12 +11,7 @@
 mark stable
 
 load @term/base/text
-  find rune-at
-  find rune-code-at
   find contains
-
-load @term/base/text/string
-  find concat
 
 load @term/base/list
   find list
@@ -45,175 +40,237 @@ task parse-with
   take delimiter, like text
   like list
 
-  save rows, make list
-  save row, make list
-  save field, ''
-  save quoted, false
-  save pending, false
-  save index, 0
-  # where the open quoted field began, for the refusal when it never closes
-  save opened, 0
+  flex rows, make list
+  flex row, make list
+  flex total-length, input.length
+  flex delimiter-code, subtract(0, 1)
 
-  walk test
-    hook test, is-below(index, input.length)
+  fork test
+    hook test, is-above(delimiter.length, 0)
+    hold
+      save delimiter-code, delimiter.char-code-at(0)
+
+  flex pending, false
+  flex index, 0
+
+  walk test, down call subtract, read(total-length), read index
+    hook test, is-below(index, total-length)
     hook hold
-      save glyph, rune-at(input, index)
-      save glyph-code, rune-code-at(input, index)
+      flex glyph-code, input.char-code-at(index)
 
       fork test
-        hook test, quoted
+        hook test, is-equal(glyph-code, 34)
         hold
-          # inside quotes: a doubled quote is a literal quote, a single quote
-          # closes, anything else is content
-          fork test
-            hook test, is-equal(glyph-code, 34)
-            hold
-              fork test
-                hook test, is-quote-at(input, add(index, 1))
-                hold
-                  save field, concat(field, '"')
-                  save index, add(index, 2)
-                miss
-                  save quoted, false
-                  save index, add(index, 1)
-            miss
-              save field, concat(field, glyph)
-              save index, add(index, 1)
-        miss
-          fork test
-            hook test, is-equal(glyph-code, 34)
-            hold
-              # an opening quote (RFC quotes whole fields; a quote mid-field is kept
-              # as content)
-              fork test
-                hook test, is-equal(field, '')
-                hold
-                  save quoted, true
-                  save pending, true
-                  save opened, index
-                  save index, add(index, 1)
-                miss
-                  save field, concat(field, glyph)
-                  save index, add(index, 1)
-            miss
-              fork test
-                hook test, is-equal(glyph, delimiter)
-                hold
-                  push(row, field)
-                  save field, ''
-                  save pending, true
-                  save index, add(index, 1)
-                miss
-                  fork test
-                    hook test, is-newline(glyph-code)
-                    hold
-                      push(row, field)
-                      push(rows, row)
-                      save row, make list
-                      save field, ''
-                      save pending, false
+          # opening quote: scan to closing quote, buffering only when doubled quotes
+          # appear
+          flex opened, index
+          save index, add(index, 1)
+          flex segment-start, index
+          flex chunks, make list
+          flex closed, false
 
-                      # a CR followed by LF is one record end
-                      fork test
-                        hook test, is-crlf-at(input, index)
-                        hold
-                          save index, add(index, 2)
-                        miss
-                          save index, add(index, 1)
+          walk test, down call subtract, read(total-length), read index
+            hook test, is-below(index, total-length)
+            hook hold
+              flex inner-code, input.char-code-at(index)
+
+              fork test
+                hook test, is-equal(inner-code, 34)
+                hold
+                  fork test
+                    hook test
+                      and
+                        is-below(add(index, 1), total-length)
+                        is-equal(input.char-code-at(add(index, 1)), 34)
+                    hold
+                      chunks.push(input.substring(segment-start, add(index, 1)))
+                      save index, add(index, 2)
+                      save segment-start, index
                     miss
-                      save field, concat(field, glyph)
-                      save pending, true
+                      save closed, true
+                      halt
+                miss
+                  save index, add(index, 1)
+
+          fork test
+            hook test, is-equal(closed, false)
+            hold
+              halt csv-mismatch
+                bind thing, 'csv'
+                bind at, opened
+                bind reason, 'a quoted field is never closed'
+
+          flex field, ''
+
+          fork test
+            hook test, is-equal(chunks.length, 0)
+            hold
+              save field, input.substring(segment-start, index)
+            miss
+              fork test
+                hook test, is-below(segment-start, index)
+                hold
+                  chunks.push(input.substring(segment-start, index))
+              save field, chunks.join('')
+
+          save index, add(index, 1)
+
+          # preserve any trailing non-delimiter text after a closing quote before
+          # the next delimiter or record end
+          fork test
+            hook test, is-below(index, total-length)
+            hold
+              flex after-code, input.char-code-at(index)
+
+              fork test
+                hook test
+                  and
+                    is-unequal(after-code, delimiter-code)
+                    and(is-unequal(after-code, 10), is-unequal(after-code, 13))
+                hold
+                  flex tail-start, index
+                  save index, add(index, 1)
+
+                  walk test, down call subtract, read(total-length), read index
+                    hook test, is-below(index, total-length)
+                    hook hold
+                      flex tail-code, input.char-code-at(index)
+
+                      fork test
+                        hook test
+                          or
+                            is-equal(tail-code, delimiter-code)
+                            or(is-equal(tail-code, 10), is-equal(tail-code, 13))
+                        hold
+                          halt
+
                       save index, add(index, 1)
 
-  fork test
-    hook test, quoted
-    hold
-      halt csv-mismatch
-        bind thing, 'csv'
-        bind at, opened
-        bind reason, 'a quoted field is never closed'
-  # the final record (no trailing newline): flush when it has any content
-  fork test
-    hook test, last-row-live(field, row, pending)
-    hold
-      push(row, field)
-      push(rows, row)
+                  flex tail-parts, make list
+                  tail-parts.push(field)
+                  tail-parts.push(input.substring(tail-start, index))
+                  save field, tail-parts.join('')
 
-  back rows
+          fork test
+            hook test, is-below(index, total-length)
+            hold
+              flex end-code, input.char-code-at(index)
 
-# is the character at the index a quote? (false past the end)
-task is-quote-at
-  mark private
-  take input, like text
-  take index, like number
-  like boolean
+              fork test
+                hook test, is-equal(end-code, delimiter-code)
+                hold
+                  push(row, field)
+                  save pending, true
+                  save index, add(index, 1)
+                miss
+                  push(row, field)
+                  push(rows, row)
+                  save row, make list
+                  save pending, false
 
-  fork test
-    hook test, is-below(index, input.length)
-    hold
-      back is-equal(rune-code-at(input, index), 34)
-    miss
-      back false
+                  fork test
+                    hook test
+                      and
+                        is-equal(end-code, 13)
+                        and
+                          is-below(add(index, 1), total-length)
+                          is-equal(input.char-code-at(add(index, 1)), 10)
+                    hold
+                      save index, add(index, 2)
+                    miss
+                      save index, add(index, 1)
+            miss
+              push(row, field)
+              push(rows, row)
+              save row, make list
+              save pending, false
+        hook test, is-equal(glyph-code, delimiter-code)
+        hold
+          push(row, '')
+          save pending, true
+          save index, add(index, 1)
+        hook test, or(is-equal(glyph-code, 10), is-equal(glyph-code, 13))
+        hold
+          push(row, '')
+          push(rows, row)
+          save row, make list
+          save pending, false
 
-# LF or CR ends a record
-task is-newline
-  mark private
-  take glyph-code, like number
-  like boolean
+          fork test
+            hook test
+              and
+                is-equal(glyph-code, 13)
+                and
+                  is-below(add(index, 1), total-length)
+                  is-equal(input.char-code-at(add(index, 1)), 10)
+            hold
+              save index, add(index, 2)
+            miss
+              save index, add(index, 1)
+        miss
+          # unquoted field: scan to delimiter or record end and slice once
+          flex field-start, index
+          save index, add(index, 1)
 
-  fork test
-    hook test, is-equal(glyph-code, 10)
-    hold
-      back true
-    miss
-      back is-equal(glyph-code, 13)
+          walk test, down call subtract, read(total-length), read index
+            hook test, is-below(index, total-length)
+            hook hold
+              flex next-code, input.char-code-at(index)
 
-# a CR at the index followed by an LF (the two-character record end)
-task is-crlf-at
-  mark private
-  take input, like text
-  take index, like number
-  like boolean
+              fork test
+                hook test
+                  or
+                    is-equal(next-code, delimiter-code)
+                    or(is-equal(next-code, 10), is-equal(next-code, 13))
+                hold
+                  halt
 
-  fork test
-    hook test, is-equal(rune-code-at(input, index), 13)
-    hold
-      back is-quoteless-lf-at(input, add(index, 1))
-    miss
-      back false
+              save index, add(index, 1)
 
-task is-quoteless-lf-at
-  mark private
-  take input, like text
-  take index, like number
-  like boolean
+          flex field, input.substring(field-start, index)
 
-  fork test
-    hook test, is-below(index, input.length)
-    hold
-      back is-equal(rune-code-at(input, index), 10)
-    miss
-      back false
+          fork test
+            hook test, is-below(index, total-length)
+            hold
+              flex end-code, input.char-code-at(index)
 
-# does the last (unterminated) record carry anything worth flushing?
-task last-row-live
-  mark private
-  take field, like text
-  take row, like list
-  take pending, like boolean
-  like boolean
+              fork test
+                hook test, is-equal(end-code, delimiter-code)
+                hold
+                  push(row, field)
+                  save pending, true
+                  save index, add(index, 1)
+                miss
+                  push(row, field)
+                  push(rows, row)
+                  save row, make list
+                  save pending, false
 
+                  fork test
+                    hook test
+                      and
+                        is-equal(end-code, 13)
+                        and
+                          is-below(add(index, 1), total-length)
+                          is-equal(input.char-code-at(add(index, 1)), 10)
+                    hold
+                      save index, add(index, 2)
+                    miss
+                      save index, add(index, 1)
+            miss
+              push(row, field)
+              push(rows, row)
+              save row, make list
+              save pending, false
+
+  # trailing delimiter with no following field: flush the final empty field
   fork test
     hook test, pending
     hold
-      back true
-    miss
-      fork test
-        hook test, is-above(field.length, 0)
-        hold
-          back true
-        miss
-          back is-above(length(row), 0)
+      push(row, '')
+      push(rows, row)
+
+  back rows
 
 # write rows back to comma-separated text (LF records, fields quoted only when
 # needed)
@@ -229,8 +286,8 @@ task format-with
   take delimiter, like text
   like text
 
-  save out, ''
-  save first-row, true
+  flex chunks, make list
+  flex first-row, true
 
   walk rows
     take site, name row
@@ -239,9 +296,9 @@ task format-with
       hold
         save first-row, false
       miss
-        save out, concat(out, '\n')
+        chunks.push('\n')
 
-    save first-field, true
+    flex first-field, true
 
     walk row
       take site, name field
@@ -250,11 +307,11 @@ task format-with
         hold
           save first-field, false
         miss
-          save out, concat(out, delimiter)
+          chunks.push(delimiter)
 
-      save out, concat(out, encode-field(field, delimiter))
+      chunks.push(encode-field(field, delimiter))
 
-  back out
+  back chunks.join('')
 
 # quote a field when it contains the delimiter, a quote, or a record end; double any
 # quotes inside
@@ -267,24 +324,31 @@ task encode-field
   fork test
     hook test, needs-quoting(field, delimiter)
     hold
-      save quoted-body, ''
-      save index, 0
+      flex chunks, make list
+      chunks.push('"')
+      flex total-length, field.length
+      flex segment-start, 0
+      flex index, 0
 
-      walk test
-        hook test, is-below(index, field.length)
+      walk test, down call subtract, read(total-length), read index
+        hook test, is-below(index, total-length)
         hook hold
-          save glyph, rune-at(field, index)
-
           fork test
-            hook test, is-equal(rune-code-at(field, index), 34)
+            hook test, is-equal(field.char-code-at(index), 34)
             hold
-              save quoted-body, concat(quoted-body, '""')
-            miss
-              save quoted-body, concat(quoted-body, glyph)
+              chunks.push(field.substring(segment-start, add(index, 1)))
+              chunks.push('"')
+              save segment-start, add(index, 1)
 
           save index, add(index, 1)
 
-      back concat(concat('"', quoted-body), '"')
+      fork test
+        hook test, is-below(segment-start, total-length)
+        hold
+          chunks.push(field.substring(segment-start, total-length))
+
+      chunks.push('"')
+      back chunks.join('')
     miss
       back field
 
