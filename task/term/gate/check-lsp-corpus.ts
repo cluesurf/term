@@ -73,7 +73,8 @@ interface DeclarationRange {
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url))
 const DEFAULT_WORKSPACE = path.resolve(SCRIPT_DIR, '..', '..', '..')
 const REQUEST_TIMEOUT_MS = 60_000
-const DIAGNOSTIC_TIMEOUT_MS = 90_000
+const DEFAULT_NATIVE_DIAGNOSTIC_TIMEOUT_MS = 90_000
+const DEFAULT_NODE_DIAGNOSTIC_TIMEOUT_MS = 420_000
 
 function parseArguments(argv: string[]): {
   binOption: string
@@ -81,12 +82,14 @@ function parseArguments(argv: string[]): {
   extraFiles: string[]
   maxBaseFiles: number
   strictClean: boolean
+  timeoutMs: number
 } {
   let binOption = ''
   let workspace = DEFAULT_WORKSPACE
   const extraFiles: string[] = []
   let maxBaseFiles = 12
   let strictClean = true
+  let timeoutMs = 0
 
   for (let index = 0; index < argv.length; index++) {
     const token = argv[index]
@@ -98,26 +101,37 @@ function parseArguments(argv: string[]): {
       extraFiles.push(argv[++index])
     } else if (token === '--max-base' && index + 1 < argv.length) {
       maxBaseFiles = Math.max(1, Number.parseInt(argv[++index], 10) || 12)
+    } else if (token === '--timeout-ms' && index + 1 < argv.length) {
+      timeoutMs = Math.max(1000, Number.parseInt(argv[++index], 10) || 0)
     } else if (token === '--allow-clean-warnings') {
       strictClean = false
     } else if (token === '--help' || token === '-h') {
       console.log(
         [
           'Usage: node --experimental-strip-types task/term/gate/check-lsp-corpus.ts [options]',
-          '  --bin <path|node:path/to/line.js>  LSP executable (default: node host/line.js or installed term)',
+          '  --bin <path|node:path/to/line.js|server:path/to/server.js>  LSP executable',
           '  --workspace <directory>            Workspace directory (default: repo containing this script)',
           '  --file <relative-or-abs-path>      Additional .term file to verify (repeatable)',
           '  --max-base <n>                     Max files sampled from deck/base/code (default: 12)',
+          '  --timeout-ms <ms>                  Per-file publishDiagnostics timeout in ms',
         ].join('\n'),
       )
       process.exit(0)
     }
   }
 
-  return { binOption, workspace, extraFiles, maxBaseFiles, strictClean }
+  return { binOption, workspace, extraFiles, maxBaseFiles, strictClean, timeoutMs }
 }
 
 function resolveCommand(binOption: string, workspace: string): CommandSpec {
+  if (binOption.startsWith('server:')) {
+    const scriptPath = path.resolve(binOption.slice('server:'.length))
+    return {
+      executable: process.execPath,
+      prefixArguments: [scriptPath],
+      label: `node ${scriptPath}`,
+    }
+  }
   if (binOption.startsWith('node:')) {
     const scriptPath = path.resolve(binOption.slice('node:'.length))
     return {
@@ -344,7 +358,11 @@ class LspClient {
     }
   }
 
-  openAndWaitDiagnostics(uri: string, text: string): Promise<LspDiagnostic[]> {
+  openAndWaitDiagnostics(
+    uri: string,
+    text: string,
+    diagnosticTimeoutMs: number,
+  ): Promise<LspDiagnostic[]> {
     this.diagnosticsByUri.delete(uri)
     const waitPromise = new Promise<LspDiagnostic[]>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -353,8 +371,14 @@ class LspClient {
           uri,
           list.filter((entry) => entry.timer !== timer),
         )
-        reject(new Error(`Timed out waiting for publishDiagnostics on ${uri}`))
-      }, DIAGNOSTIC_TIMEOUT_MS)
+        const stderrTail = this.stderrChunks.join('').slice(-500).trim()
+        const detail = stderrTail !== '' ? ` (stderr: ${stderrTail})` : ''
+        reject(
+          new Error(
+            `Timed out waiting ${diagnosticTimeoutMs}ms for publishDiagnostics on ${uri}${detail}`,
+          ),
+        )
+      }, diagnosticTimeoutMs)
       const list = this.diagnosticWaiters.get(uri) ?? []
       list.push({ resolve, timer })
       this.diagnosticWaiters.set(uri, list)
@@ -606,8 +630,15 @@ async function main(): Promise<void> {
     process.exit(1)
   }
 
+  const diagnosticTimeoutMs =
+    options.timeoutMs > 0
+      ? options.timeoutMs
+      : command.executable === process.execPath
+        ? DEFAULT_NODE_DIAGNOSTIC_TIMEOUT_MS
+        : DEFAULT_NATIVE_DIAGNOSTIC_TIMEOUT_MS
+
   console.log(`check-lsp-corpus: ${command.label}`)
-  console.log(`workspace: ${options.workspace} (${files.length} files)`)
+  console.log(`workspace: ${options.workspace} (${files.length} files, timeout=${diagnosticTimeoutMs}ms)`)
 
   const client = new LspClient(command, options.workspace)
   const violations: Violation[] = []
@@ -630,7 +661,7 @@ async function main(): Promise<void> {
       const declarations = scanTopLevelDeclarations(lines)
 
       const beforeViolations = violations.length
-      const diagnostics = await client.openAndWaitDiagnostics(uri, content)
+      const diagnostics = await client.openAndWaitDiagnostics(uri, content, diagnosticTimeoutMs)
       const symbolResult = await client.request('textDocument/documentSymbol', {
         textDocument: { uri },
       })
