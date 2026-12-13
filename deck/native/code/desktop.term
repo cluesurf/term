@@ -1,14 +1,14 @@
 # Cask Desktop Shell APIs for macOS (AppKit), Linux (GTK), and Windows (Win32).
 #
 # Exposes typed forms and tasks for native application menus, system tray icons,
-# native open/save file dialogs,
-# OS notifications, and global keyboard hotkeys with strict accelerator validation.
-# When running inside a Cask
-# desktop host, the platform bootstrap registers its AppKit/GTK/Win32 bridge via
+# native open/save file dialogs, OS notifications, and global keyboard hotkeys with
+# strict accelerator validation. When running inside a Cask desktop host, the
+# platform bootstrap registers its AppKit/GTK/Win32 bridge via
 # `install-desktop-driver`.
-# Outside a Cask window (CLI, headless CI, unit tests), every task executes
-# deterministically through the
-# built-in in-memory fallback driver with zero GUI popups.
+#
+# Without an installed driver, shell tasks fail closed instead of mutating hidden
+# in-memory state. Unit tests must explicitly opt in via
+# `install-test-desktop-driver` and tear down via `clear-test-desktop-driver`.
 load @term/base/list
   find list
   find get
@@ -246,6 +246,7 @@ form desktop-driver
 
 form desktop-host-state
   mark shared
+  link test-host-enabled, like boolean
   link driver, like maybe, like desktop-driver
   link app-menu, like maybe, like menu-bar
   link next-tray-id, like number
@@ -263,6 +264,7 @@ form desktop-host-state
 
 host desktop-state
   make desktop-host-state
+    bind test-host-enabled, false
     bind driver, make none
     bind app-menu, make none
     bind next-tray-id, 1
@@ -278,12 +280,13 @@ task install-desktop-driver
 
   save desktop-state.driver, make some, bind value, driver
 
-# clear the platform bridge and return to the built-in fallback/test host
+# clear the platform bridge; shell operations fail closed until a driver is installed
 task clear-desktop-driver
   save desktop-state.driver, make none
 
-# reset fallback host state between deterministic unit tests
+# reset host state and disable any test driver
 task reset-desktop-host
+  save desktop-state.test-host-enabled, false
   save desktop-state.driver, make none
   save desktop-state.app-menu, make none
   save desktop-state.next-tray-id, 1
@@ -293,14 +296,49 @@ task reset-desktop-host
   save desktop-state.mock-open-result, make none
   save desktop-state.mock-save-result, make none
 
+# opt into the deterministic in-memory desktop host for unit tests
+task install-test-desktop-driver
+  reset-desktop-host()
+  save desktop-state.test-host-enabled, true
+
+# disable the deterministic in-memory desktop host and clear all test state
+task clear-test-desktop-driver
+  reset-desktop-host()
+
+task require-desktop-host
+  mark private
+
+  fork test, desktop-state.test-host-enabled
+    hold
+      read desktop-state.next-tray-id
+    miss
+      sift desktop-state.driver
+        case some
+          link active
+          read active
+        case none
+          halt failure
+            bind thing, 'desktop driver is not installed'
+
+task require-test-desktop-host
+  mark private
+  take operation, like text
+
+  fork test, not(desktop-state.test-host-enabled)
+    hold
+      halt failure
+        bind thing, 'desktop {operation} requires install-test-desktop-driver'
+
 task set-mock-open-dialog-result
   take result, like maybe, like list, like text
 
+  require-test-desktop-host('set-mock-open-dialog-result')
   save desktop-state.mock-open-result, result
 
 task set-mock-save-dialog-result
   take result, like maybe, like text
 
+  require-test-desktop-host('set-mock-save-dialog-result')
   save desktop-state.mock-save-result, result
 
 # ---------------------------------------------------------------------------
@@ -578,6 +616,8 @@ task validate-file-filters
 task set-app-menu
   take bar, like menu-bar
 
+  require-desktop-host()
+
   call validate-menu-items
     bind items, bar.menus
     bind remaining, 16
@@ -600,6 +640,8 @@ task get-app-menu
 task create-tray
   take options, like tray-options
   like tray-handle
+
+  require-desktop-host()
 
   fork test
     and is-equal(trim(options.title).length, 0)
@@ -639,6 +681,8 @@ task update-tray-menu
   take tray, like tray-handle
   take menu, like list, like menu-item
 
+  require-desktop-host()
+
   fork test, not(tray.active)
     hold
       halt failure
@@ -663,6 +707,8 @@ task update-tray-menu
 task destroy-tray
   take tray, like tray-handle
 
+  require-desktop-host()
+
   fork test, tray.active
     hold
       save tray.active, false
@@ -685,6 +731,7 @@ task show-open-dialog
   take options, like open-dialog-options
   like maybe, like list, like text
 
+  require-desktop-host()
   call validate-file-filters, bind filters, options.filters
 
   save active-driver, desktop-state.driver
@@ -700,6 +747,7 @@ task show-save-dialog
   take options, like save-dialog-options
   like maybe, like text
 
+  require-desktop-host()
   call validate-file-filters, bind filters, options.filters
 
   save active-driver, desktop-state.driver
@@ -713,6 +761,8 @@ task show-save-dialog
 
 task send-notification
   take options, like notification-options
+
+  require-desktop-host()
 
   fork test
     is-equal(trim(options.title).length, 0)
@@ -739,6 +789,8 @@ task sent-notifications
 task register-hotkey
   take accelerator, like text
   take handler, like task, like void
+
+  require-desktop-host()
 
   fork test, not(is-valid-accelerator(accelerator))
     hold
@@ -768,6 +820,8 @@ task register-hotkey
 task unregister-hotkey
   take accelerator, like text
 
+  require-desktop-host()
+
   save key, normalize-accelerator(accelerator)
 
   fork test, desktop-state.hotkeys.has(key)
@@ -788,11 +842,13 @@ task has-hotkey
 
   back desktop-state.hotkeys.has(normalize-accelerator(accelerator))
 
-# simulate firing a registered hotkey under the fallback/test host; returns true if
+# simulate firing a registered hotkey under the explicit test host; returns true if
 # a handler ran
 task trigger-hotkey
   take accelerator, like text
   like boolean
+
+  require-test-desktop-host('trigger-hotkey')
 
   save key, normalize-accelerator(accelerator)
 
