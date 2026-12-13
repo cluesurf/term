@@ -1,23 +1,22 @@
-# the posts repository compiles against the abstract db, and its posts persist in a live Postgres
+# the posts repository compiles against the abstract db, and its posts persist in a live disposable Postgres
 
-# Ported from test/site/blog-db.ts by statement (item term-self-host-001-0679), one
-# test per ok in its order. Live
-# Postgres persistence: compile the posts repository (which uses only the abstract
-# @term/application/code/base/postgres), with
-# the Postgres runtime shim the native-env prelude prepends, and run it against the
-# Postgres DATABASE_URL names. The
-# schema is created, posts persist, list returns them in order, and get-by-id reads
-# one back. Without DATABASE_URL every
-# test skips: the database is the one DATABASE_URL names, never a default, since
-# without it there is nothing to write to.
+# Live Postgres persistence: compile the posts repository (which uses only the abstract
+# @term/application/code/base/postgres), with the Postgres runtime shim the native-env
+# prelude prepends, and run it against the disposable Postgres database named by
+# TERM_TEST_BLOG_DB_URL (never DATABASE_URL).
 #
-# The original bundled the program with esbuild, the driver `pg` left out, and
-# imported it. Here a driver program loads
-# the repository and runs in a child (run-text), in a folder under this repository
-# so node finds `pg` in its
-# node_modules, as the original's bundle did. The driver writes what it read and
-# ends the process itself: the open
-# connection would hold node's loop.
+# Before creating tables or running DELETE FROM post, the driver requires the target
+# database to carry an explicit disposable marker table and verifies a per-run nonce:
+#   CREATE TABLE term_test_disposable_marker (
+#     marker TEXT PRIMARY KEY,
+#     run_nonce TEXT NOT NULL DEFAULT ''
+#   );
+#   INSERT INTO term_test_disposable_marker (marker, run_nonce)
+#   VALUES ('term-disposable-test-db', '');
+#
+# Without TERM_TEST_BLOG_DB_URL the live persistence tests skip while the safety guard
+# tests always run and verify refusal on bare DATABASE_URL or unmarked databases.
+
 load ../support/running
   find run-text
   find ran-program
@@ -39,8 +38,13 @@ load @term/base/process/current
 load @term/base/environment
   find variable
 
+load @term/base/hash
+  find hash
+
 load @term/base/text
   find split, name text-split
+  find contains, name text-contains
+  find index-of
 
 load @term/base/text/hex
   find decode-hex
@@ -51,8 +55,9 @@ load @term/base/pattern
 
 host entry, 'deck/application/test/site/back/post.term'
 
-# the driver: the repository's own tasks, then what they read back, each field hex,
-# as `<posts>\n<one>`
+# the driver: verify TERM_TEST_BLOG_DB_URL and the disposable marker + per-run nonce
+# BEFORE touching the post table, then run the repository's tasks and print
+# `<posts>\n<one>` with each field hex-encoded
 host driver
   role term
     load @term/application/test/site/back/post
@@ -63,7 +68,10 @@ host driver
       find post
 
     load @term/application/base/postgres
+      find connect
+      find query, name query-sql
       find run, name run-sql
+      find field, name row-field
 
     load @term/base/list
       find list
@@ -76,22 +84,91 @@ host driver
     load @term/base/environment
       find variable
 
+    load @term/base/clock
+      find now, name clock-now
+
     load @term/base/console
       find write, name write-out
+      find error, name write-error
 
     load @term/base/process/current
+      find read, name process-now
       find exit
+
+    host disposable-marker-value, 'term-disposable-test-db'
 
     task shown
       take one, like post
       like text
-      save parts, make list(encode-hex(one.id), encode-hex(one.title), encode-hex(one.body))
+      save parts, make list, encode-hex(one.id), encode-hex(one.title), encode-hex(one.body)
       back join(parts, '|')
+
+    task verify-disposable-database
+      mark async
+      take database-url, like text
+      like text
+
+      fork test, is-equal(database-url, '')
+        hold
+          back 'refused: TERM_TEST_BLOG_DB_URL is empty; bare DATABASE_URL is never used and DELETE FROM post will not run'
+
+      save marker-present, false
+      save nonce-matched, false
+      save refusal-reason, ''
+
+      fork
+        mark unsafe
+        connect(database-url)
+        save marker-rows
+          query-sql
+            'SELECT marker FROM term_test_disposable_marker WHERE marker = $1'
+            make list, disposable-marker-value
+        fork test, is-above(marker-rows.length, 0)
+          hold
+            save marker-present, true
+            save run-nonce, 'blog-db-\{process-now().id\}-\{clock-now()\}'
+            run-sql
+              'UPDATE term_test_disposable_marker SET run_nonce = $1 WHERE marker = $2'
+              make list, run-nonce, disposable-marker-value
+            save nonce-rows
+              query-sql
+                'SELECT run_nonce FROM term_test_disposable_marker WHERE marker = $1'
+                make list, disposable-marker-value
+            fork test, is-above(nonce-rows.length, 0)
+              hold
+                save read-back, row-field(nonce-rows.get(0), 'run_nonce')
+                fork test, is-equal(read-back, run-nonce)
+                  hold
+                    save nonce-matched, true
+                  miss
+                    save refusal-reason, 'refused: term_test_disposable_marker nonce round-trip mismatch; DELETE FROM post will not run'
+              miss
+                save refusal-reason, 'refused: term_test_disposable_marker nonce row vanished; DELETE FROM post will not run'
+          miss
+            save refusal-reason, 'refused: database is missing term_test_disposable_marker row term-disposable-test-db; DELETE FROM post will not run'
+      halt take
+        take problem
+        save refusal-reason, 'refused: database is not marked disposable via term_test_disposable_marker (\{problem.note\}); DELETE FROM post will not run'
+
+      fork test, and(marker-present, nonce-matched)
+        hold
+          back ''
+      fork test, is-unequal(refusal-reason, '')
+        hold
+          back refusal-reason
+      back 'refused: disposable database verification did not pass; DELETE FROM post will not run'
 
     task run
       mark async
       like text
-      setup(variable('DATABASE_URL'))
+      save database-url, variable('TERM_TEST_BLOG_DB_URL')
+      save refusal, verify-disposable-database(database-url)
+      fork test, is-unequal(refusal, '')
+        hold
+          write-error(refusal)
+          exit(2)
+          back ''
+      setup(database-url)
       run-sql('DELETE FROM post', make list)
       create-post('p1', 'First Post', 'Hello world')
       create-post('p2', 'Second Post', 'More text')
@@ -106,6 +183,42 @@ host driver
       write-out('\{listed\}\\n\{single\}')
       exit(0)
       back ''
+
+# pure guard evaluation for unit-level negative testing
+form guard-verdict
+  link delete-allowed, like boolean
+  link reason, like text
+
+task evaluate-disposable-guard
+  take dedicated-url, like text
+  take marker-present, like boolean
+  take expected-nonce, like text
+  take observed-nonce, like text
+
+  like guard-verdict
+
+  fork test, is-equal(dedicated-url, '')
+    hold
+      back
+        make guard-verdict
+          bind delete-allowed, false
+          bind reason, 'TERM_TEST_BLOG_DB_URL is empty'
+  fork test, not(marker-present)
+    hold
+      back
+        make guard-verdict
+          bind delete-allowed, false
+          bind reason, 'term_test_disposable_marker row absent'
+  fork test, or(is-equal(expected-nonce, ''), is-unequal(expected-nonce, observed-nonce))
+    hold
+      back
+        make guard-verdict
+          bind delete-allowed, false
+          bind reason, 'term_test_disposable_marker nonce mismatch'
+  back
+    make guard-verdict
+      bind delete-allowed, true
+      bind reason, ''
 
 # one post as the driver wrote it
 form read-post
@@ -203,10 +316,44 @@ task listed
 task skip-reason
   like text
 
-  fork test, is-equal(variable('DATABASE_URL'), '')
+  fork test, is-equal(variable('TERM_TEST_BLOG_DB_URL'), '')
     hold
-      back 'blog-db: set DATABASE_URL to a Postgres the suite may write'
+      back 'blog-db: set TERM_TEST_BLOG_DB_URL to a disposable test database'
   back ''
+
+test 'driver reads TERM_TEST_BLOG_DB_URL and checks term_test_disposable_marker before DELETE'
+  want hold, text-contains(driver, 'TERM_TEST_BLOG_DB_URL')
+  want hold, text-contains(driver, 'term_test_disposable_marker')
+  want hold, text-contains(driver, 'run_nonce')
+  want hold, not(text-contains(driver, 'variable(\'DATABASE_URL\')'))
+  want hold, is-below(index-of(driver, 'SELECT marker FROM term_test_disposable_marker'), index-of(driver, 'run-sql(\'DELETE FROM post\''))
+
+test 'disposable guard refuses bare DATABASE_URL or unmarked database without running DELETE'
+  host bare-only, evaluate-disposable-guard('', true, 'nonce-1', 'nonce-1')
+  want hold, not(bare-only.delete-allowed)
+  host unmarked, evaluate-disposable-guard('postgres://127.0.0.1:5432/prod', false, 'nonce-1', 'nonce-1')
+  want hold, not(unmarked.delete-allowed)
+  host bad-nonce, evaluate-disposable-guard('postgres://127.0.0.1:5432/test', true, 'nonce-1', 'nonce-2')
+  want hold, not(bad-nonce.delete-allowed)
+  host verified, evaluate-disposable-guard('postgres://127.0.0.1:5432/test', true, 'nonce-1', 'nonce-1')
+  want hold, verified.delete-allowed
+
+  save folder, 'test/tmp/term-blogdb-guard-{process-now().id}'
+  make-folder(folder)
+  remove-at-exit(folder)
+  save isolated-environment, make hash
+  isolated-environment.set('DATABASE_URL', 'postgres://production.example/live')
+  isolated-environment.set('TERM_TEST_BLOG_DB_URL', '')
+  save refused-run
+    run-text
+      bind program, driver
+      bind backend, 'typescript'
+      bind folder, folder
+      bind name, 'blogdb-guard'
+      bind environment, isolated-environment
+  want hold, is-equal(refused-run.state, 'failed')
+  want hold, is-equal(refused-run.stage, 'run')
+  want hold, text-contains(refused-run.reason, 'TERM_TEST_BLOG_DB_URL is empty')
 
 test 'repository compiles against the abstract db'
   fork test, is-unequal(skip-reason(), '')
@@ -234,8 +381,7 @@ test 'bundles to a single node module'
   want hold, is-unequal(ran.stage, 'compile')
   want hold, is-unequal(ran.stage, 'build')
 
-# the reason is <> exactly when the driver ran, and names what failed when it did
-# not
+# the reason is '' exactly when the driver ran, and names what failed when it did not
 test 'connects to Postgres + ensures schema'
   fork test, is-unequal(skip-reason(), '')
     hold

@@ -30,6 +30,8 @@ type ScopeName =
   | 'interface'
   | 'web'
   | 'grammar'
+  | 'packaging'
+  | 'runner'
   | 'tests'
   | 'docs'
 
@@ -189,9 +191,23 @@ function classifyScopes(files: string[]): ScopeName[] {
     } else if (file.startsWith('deck/cli/')) {
       scopes.add('cli')
     } else if (
+      file.startsWith('deck/package/') ||
+      file === 'task/release.term' ||
+      file === 'task/distro.term' ||
+      file === 'task/term/release-user.ts' ||
+      file.startsWith('task/term/bundle-')
+    ) {
+      scopes.add('packaging')
+    } else if (
+      file === 'task/test.term' ||
+      file === 'task/run.sh' ||
+      file === 'task/term/check-pr.ts' ||
+      file.startsWith('task/check/')
+    ) {
+      scopes.add('runner')
+    } else if (
       file.startsWith('deck/base/') ||
       file.startsWith('deck/data/') ||
-      file.startsWith('deck/package/') ||
       file.startsWith('deck/platform/') ||
       file.startsWith('deck/test/') ||
       file.startsWith('deck/native/') ||
@@ -229,18 +245,34 @@ function classifyScopes(files: string[]): ScopeName[] {
     'interface',
     'web',
     'grammar',
+    'packaging',
+    'runner',
     'tests',
     'docs',
   ]
   return order.filter(scope => scopes.has(scope))
 }
 
+function isSupportRunnableTest(file: string): boolean {
+  if (file === 'test/support/support.term' || file === 'test/support/compiling-fields.term') {
+    return true
+  }
+  if (file === 'test/support/device/device-check.term') {
+    return true
+  }
+  return /^test\/support\/[^/]+-check\.term$/.test(file)
+}
+
 function isTestFixturePath(file: string): boolean {
   if (!file.startsWith('test/')) return false
+  if (isSupportRunnableTest(file)) return false
   if (file.startsWith('test/fixture/')) return true
   if (file.startsWith('test/parser/file/')) return true
   if (file.startsWith('test/server/fixture/')) return true
   if (file.startsWith('test/support/')) return true
+  if (file.startsWith('test/assurance/library/')) return true
+  if (file.startsWith('test/assurance/notes/')) return true
+  if (file.startsWith('test/assurance/twin/')) return true
   const segments = file.split('/')
   return segments.some(
     seg => seg === 'fixture' || seg === 'fixtures' || seg.endsWith('-fixture'),
@@ -279,19 +311,35 @@ function collectTargetedTests(changedFiles: string[]): string[] {
     }
   }
 
+  let hasCodeOrRunnerChange = false
+
   for (const file of changedFiles) {
+    const isDocsOnlyFile =
+      file.endsWith('.md') || file.startsWith('note/') || file.startsWith('docs/') || file.startsWith('doc/')
+    if (!isDocsOnlyFile) {
+      hasCodeOrRunnerChange = true
+    }
+
     if (file.startsWith('test/') && file.endsWith('.term') && !isTestFixturePath(file)) {
       addExisting(file)
     }
 
-    if (file.startsWith('deck/interface/code/style/')) {
+    if (file.startsWith('deck/interface/')) {
       for (const candidate of listTermFilesIn('test/interface')) {
         addExisting(candidate)
       }
     }
 
-    if (file.startsWith('deck/application/code/http/')) {
+    if (file.startsWith('deck/application/')) {
       for (const candidate of listTermFilesIn('test/site')) {
+        if (candidate !== 'test/site/blog-db.term' && candidate !== 'test/site/blog-loop.term') {
+          addExisting(candidate)
+        }
+      }
+    }
+
+    if (file.startsWith('deck/native/')) {
+      for (const candidate of listTermFilesIn('test/native')) {
         addExisting(candidate)
       }
     }
@@ -303,9 +351,27 @@ function collectTargetedTests(changedFiles: string[]): string[] {
       }
     }
 
-    if (file.startsWith('deck/compiler/code/compile/rust-') && file.endsWith('.term')) {
-      addExisting('test/compile/rust-parity-and-runtime.term')
+    if (file.startsWith('deck/compiler/code/compile/') && file.endsWith('.term')) {
       const stem = basename(file, '.term')
+      addExisting('test/emit/format.term')
+      addExisting('test/emit/idiomatic.term')
+      if (stem.startsWith('rust-')) {
+        addExisting('test/compile/rust-parity-and-runtime.term')
+        addExisting('test/runtime/rust-exception-leak.term')
+      } else if (stem.startsWith('swift-') || stem.startsWith('kotlin-')) {
+        addExisting('test/emit/mobile-native.term')
+        addExisting('test/runtime/runtime-soundness-parity.term')
+      } else if (stem.startsWith('typescript-') || stem.startsWith('js-') || stem.startsWith('node-')) {
+        addExisting('test/emit/sourcemap.term')
+        addExisting('test/runtime/runtime-soundness-parity.term')
+      } else if (stem.startsWith('expo-')) {
+        addExisting('test/emit/expo.term')
+      } else if (stem.startsWith('shader-') || stem.startsWith('wgsl-') || stem.startsWith('glsl-')) {
+        addExisting('test/emit/shader-dual.term')
+      } else {
+        // shared emitter or lowering change: run cross-backend emit & soundness parity
+        addExisting('test/runtime/runtime-soundness-parity.term')
+      }
       for (const candidate of matchingTermFilesByStem('test/compile', stem)) {
         addExisting(candidate)
       }
@@ -325,6 +391,17 @@ function collectTargetedTests(changedFiles: string[]): string[] {
       addExisting('test/call/cli-verbs.term')
     }
 
+    if (
+      file.startsWith('deck/package/') ||
+      file === 'task/release.term' ||
+      file === 'task/distro.term' ||
+      file === 'task/term/release-user.ts' ||
+      file.startsWith('task/term/bundle-')
+    ) {
+      addExisting('test/package/zsh-glob.term')
+      addExisting('test/call/need-resolve.term')
+    }
+
     if (file.startsWith('deck/grammar/')) {
       for (const candidate of listTermFilesIn('test/grammar')) {
         addExisting(candidate)
@@ -338,10 +415,31 @@ function collectTargetedTests(changedFiles: string[]): string[] {
 
     if (file.startsWith('deck/base/code/') && file.endsWith('.term')) {
       const stem = basename(file, '.term')
+      addExisting('test/runtime/runtime-soundness-parity.term')
+      addExisting('test/base/runtime-hardening.term')
       for (const candidate of matchingTermFilesByStem('test/stdlib', stem)) {
         addExisting(candidate)
       }
     }
+
+    if (file.startsWith('deck/platform/code/')) {
+      addExisting('test/runtime/runtime-soundness-parity.term')
+      addExisting('test/native/fail-closed.term')
+    }
+
+    if (
+      file === 'task/test.term' ||
+      file === 'task/run.sh' ||
+      file === 'task/term/check-pr.ts' ||
+      file.startsWith('task/check/')
+    ) {
+      addExisting('test/integration/edit-cycle.term')
+    }
+  }
+
+  // Guaranteed non-empty baseline: any non-docs change runs the black-box dependency edit-cycle test
+  if (hasCodeOrRunnerChange) {
+    addExisting('test/integration/edit-cycle.term')
   }
 
   return [...tests].sort()
@@ -437,15 +535,22 @@ function buildPlan(
     file => file.endsWith('.term') && !isTestFixturePath(file),
   )
   const needsLineBuild = changedFiles.some(
-    file => file.startsWith('deck/compiler/') || file.startsWith('deck/cli/'),
+    file => file.startsWith('deck/compiler/') || file.startsWith('deck/cli/') || file.startsWith('deck/package/'),
   )
   const needsRustCheck =
     options.native ||
     changedFiles.some(
       file =>
         file.startsWith('deck/cli/') ||
+        file.startsWith('deck/base/code/native/rust/') ||
         /^deck\/compiler\/code\/compile\/rust-[^/]+\.term$/.test(file),
     )
+  const needsCatalogCheck = changedFiles.some(
+    file =>
+      file === 'task/test.term' ||
+      file === 'task/check/test-catalog.term' ||
+      file.startsWith('test/'),
+  )
   const targetedTests = collectTargetedTests(changedFiles)
 
   const steps: PlanStep[] = []
@@ -482,6 +587,16 @@ function buildPlan(
     args: ['run', 'term:self-contained'],
     kind: 'self-contained',
   })
+
+  if (needsCatalogCheck && existsSync(join(TERM_ROOT, 'task/check/test-catalog.term'))) {
+    steps.push({
+      id: 'test-catalog',
+      label: 'validate test catalog (task/check/test-catalog.term)',
+      command: 'sh',
+      args: ['task/run.sh', 'task/check/test-catalog.term', '--', 'test-catalog'],
+      kind: 'standard',
+    })
+  }
 
   if (needsLineBuild) {
     if (!buildBeforeStrict) {
