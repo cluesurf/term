@@ -1,0 +1,907 @@
+# Verification suite for release emit-only multi-crate workspace, isolated native
+# workspace export/scan/binary discovery, parameterized EC2 Cargo tuning,
+# launch.mjs cache telemetry, and critical-path port-build DAG scheduling.
+#
+# Pure Term port of test/harness/release-emit-and-dag.test.ts.
+# All temporary fixtures live strictly inside `<base>/tmp/`.
+load @term/base/list
+  find list
+  find get, name list-get
+  find join, name list-join
+  find contains, name list-contains
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find split
+  find trim
+  find ends-with
+  find contains, name text-contains
+
+load @term/base/path
+  find join, name path-join
+  find directory, name path-directory
+
+load @term/base/environment/path
+  find known-directory
+
+load @term/base/file/blocking
+  find exists, name path-exists
+  find read, name read-file
+  find read-bytes
+  find write-path
+  find make-folder-link
+
+load @term/base/file/create
+  find make-folder
+
+load @term/base/file/remove
+  find remove-all
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/base/process/current
+  find read, name read-current-process
+
+load @term/base/bytes
+  find to-text, name bytes-to-text
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+  find digest-sha256-bytes-text
+
+load @term/base/uuid
+  find version4
+
+load @term/base/pattern
+  find pattern
+  find matches
+
+load @term/base/json
+  find parse, name json-parse
+  find stringify, name json-stringify
+  find get-field
+  find field-number
+  find is-array
+  find array-size
+  find array-item
+  find as-text
+  find make-object
+  find set-field
+  find make-array
+  find push-item
+  find from-text
+  find from-number
+
+load @term/base/json/indent
+  find stringify-indented
+
+load ../../task/lib/root
+  find term-root, name term-base-directory
+
+load ../../task/native
+  find binary-discovery-request
+  find make-emit-stage-directory
+  find verify-host-line-freshness
+  find scan-emitted-rust-workspace
+  find export-rust-workspace
+  find verify-cargo-lock-file
+  find collect-effective-cargo-flags
+  find discover-built-binary
+
+form command-outcome
+  link code, like number
+  link stdout, like text
+  link stderr, like text
+  link combined, like text
+
+bind run-stage0-dag-and-telemetry-probe
+  take repository-base, like text
+  take workspace-directory, like text
+  like text
+  mark async
+  case node
+    role typescript
+      (async () => {
+        const fs = require("node:fs")
+        const os = require("node:os")
+        const path = require("node:path")
+        const { pathToFileURL } = require("node:url")
+        const base = {repository-base}
+        const workspace = {workspace-directory}
+        const pin = JSON.parse(fs.readFileSync(path.join(base, "task", "stage0.json"), "utf8"))
+        const bundle = path.join(os.homedir(), ".base", "@term", "code", "stage0", pin.id, "compile.mjs")
+        if (!fs.existsSync(bundle)) return "missing stage0 bundle: " + bundle
+        const stage0 = await import(pathToFileURL(bundle).href)
+        const previousReport = process.env.TERM_TEST_REPORT
+        const previousTaskProgram = process.env.TERM_TASK_PROGRAM
+        process.env.TERM_STDLIB = path.join(base, "deck", "base")
+        if (!previousReport) process.env.TERM_TEST_REPORT = "1"
+        delete process.env.TERM_TASK_PROGRAM
+        try {
+          const probeSource = [
+            "load ./port-build",
+            "  find make-unified-dag-queue",
+            "  find summarize-dag-telemetry",
+            "  find merge-manifest-timings",
+            "  find create-dag-telemetry",
+            "task create-queue",
+            "  take total, like number",
+            "  take deps, like dynamic",
+            "  take weights, like dynamic",
+            "  take on-ready, like dynamic",
+            "  like dynamic",
+            "  back make-unified-dag-queue(total, deps, weights, on-ready)",
+            "task make-telemetry",
+            "  take total, like number",
+            "  take names, like dynamic",
+            "  take bytes, like dynamic",
+            "  like dynamic",
+            "  back create-dag-telemetry(total, names, bytes)",
+            "task summarize",
+            "  take names, like dynamic",
+            "  take deps, like dynamic",
+            "  take telemetry, like dynamic",
+            "  take jobs, like number",
+            "  like dynamic",
+            "  back summarize-dag-telemetry(names, deps, telemetry, jobs)",
+            "task merge-timings",
+            "  take previous, like dynamic",
+            "  take names, like dynamic",
+            "  take telemetry, like dynamic",
+            "  like dynamic",
+            "  back merge-manifest-timings(previous, names, telemetry)",
+          ].join("\n")
+          const virtualFile = path.join(base, "task", "__probe-dag-cp.term")
+          const result = stage0.compile(
+            { file: virtualFile, text: probeSource },
+            { resolve: stage0.projectResolver(base), leanOf: stage0.projectLeanOf(base) },
+          )
+          if (!result.ok) return "compile failed: " + (result.diagnostics || []).slice(0, 3).map((d) => d.message).join("; ")
+          for (const token of ["{total}", "{deps}", "{weights}", "{on-ready}", "{telemetry}"]) {
+            if (result.typescript.includes(token)) return "unsubstituted token: " + token
+          }
+          const given = new Set()
+          const prelude = stage0.nativePrelude(result.program, "node", (shimPath) => {
+            if (!fs.existsSync(shimPath)) return undefined
+            const st = fs.statSync(shimPath)
+            const key = st.dev + ":" + st.ino
+            if (given.has(key)) return ""
+            given.add(key)
+            return fs.readFileSync(shimPath, "utf8")
+          })
+          const esbuild = require(require.resolve("esbuild", { paths: [base] }))
+          const jsCode = esbuild.transformSync((prelude ? prelude + "\n" : "") + result.typescript, { loader: "ts", format: "esm" }).code
+          const outFile = path.join(workspace, "probe_dag_" + Date.now() + ".mjs")
+          fs.writeFileSync(outFile, jsCode)
+          const mod = await import(pathToFileURL(outFile).href)
+          const deps = [[], [], [], [2, 2], [3], [0]]
+          const weights = [10, 10, 50, 200, 600000, 20]
+          const readyLog = []
+          const queue = mod.createQueue(6, deps, weights, (idx) => readyLog.push(idx))
+          if (queue.criticalWeights[2] !== 600250) return "bad cp[2]: " + queue.criticalWeights[2]
+          if (queue.criticalWeights[3] !== 600200) return "bad cp[3]: " + queue.criticalWeights[3]
+          if (queue.criticalWeights[4] !== 600000) return "bad cp[4]: " + queue.criticalWeights[4]
+          if (queue.criticalWeights[0] !== 30) return "bad cp[0]: " + queue.criticalWeights[0]
+          if (queue.criticalWeights[1] !== 10) return "bad cp[1]: " + queue.criticalWeights[1]
+          if ([...readyLog].sort((a, b) => a - b).join(",") !== "0,1,2") return "bad readyLog: " + readyLog.join(",")
+          const singleWorkerOrder = []
+          while (!queue.done()) {
+            const next = queue.nextReady()
+            if (next < 0) return "queue stalled"
+            singleWorkerOrder.push(next)
+            queue.finish(next)
+            queue.finish(next)
+          }
+          if (singleWorkerOrder.join(",") !== "2,3,4,0,5,1") return "bad single order: " + singleWorkerOrder.join(",")
+          if (queue.topoOrder().join(",") !== singleWorkerOrder.join(",")) return "topo mismatch"
+          const multiQueue = mod.createQueue(6, deps, weights, undefined)
+          const finishedAt = new Map()
+          const startedAt = new Map()
+          const inFlight = []
+          const durations = [10, 10, 50, 200, 600, 20]
+          let clock = 0
+          while (!multiQueue.done()) {
+            while (inFlight.length < 3) {
+              const next = multiQueue.nextReady()
+              if (next < 0) break
+              startedAt.set(next, clock)
+              inFlight.push({ node: next, doneAt: clock + durations[next] })
+            }
+            if (inFlight.length === 0) return "multi-worker deadlocked"
+            inFlight.sort((a, b) => a.doneAt - b.doneAt || a.node - b.node)
+            const done = inFlight.shift()
+            clock = done.doneAt
+            finishedAt.set(done.node, clock)
+            multiQueue.finish(done.node)
+          }
+          if (finishedAt.size !== 6) return "not all finished"
+          if (startedAt.get(2) !== 0) return "node 2 did not start at t=0"
+          for (let node = 0; node < deps.length; node++) {
+            for (const dep of new Set(deps[node])) {
+              if (finishedAt.get(dep) > startedAt.get(node)) return "dependency order violated"
+            }
+          }
+          const names = [
+            "deck/base/a.term",
+            "deck/base/b.term",
+            "deck/compiler/base.term",
+            "deck/compiler/mid.term",
+            "deck/compiler/rust-emit.term",
+            "deck/cli/leaf.term",
+          ]
+          const liveTel = mod.makeTelemetry(6, names, [100, 100, 500, 2000, 60000, 200])
+          liveTel.markReady(0)
+          liveTel.markStart(0)
+          liveTel.markFinish(0)
+          if (!(liveTel.events[0].durationMs > 0)) return "live telemetry duration <= 0"
+          const fakeTelemetry = {
+            events: names.map((name, index) => ({
+              index,
+              name,
+              bytes: (index + 1) * 1000,
+              readyMs: 0,
+              startedMs: startedAt.get(index) ?? 0,
+              finishedMs: finishedAt.get(index) ?? durations[index],
+              durationMs: durations[index],
+            })),
+            wallMs: () => clock,
+          }
+          const summary = mod.summarize(names, queue.deps, fakeTelemetry, 3)
+          if (summary.workMs !== 890) return "bad workMs: " + summary.workMs
+          if (summary.criticalPathMs !== 850) return "bad criticalPathMs: " + summary.criticalPathMs
+          if (summary.makespanMs !== clock) return "bad makespanMs: " + summary.makespanMs
+          if (summary.criticalChain.join(",") !== "deck/compiler/base.term,deck/compiler/mid.term,deck/compiler/rust-emit.term") {
+            return "bad criticalChain: " + summary.criticalChain.join(",")
+          }
+          if (!/term port-build --timings: W=890ms L=850ms M=850ms/.test(summary.lines[0])) {
+            return "bad summary line: " + summary.lines[0]
+          }
+          const merged = mod.mergeTimings({ "old/entry.term": 12 }, names, fakeTelemetry)
+          if (merged["deck/compiler/rust-emit.term"] !== 600 || merged["old/entry.term"] !== 12) {
+            return "bad merged timings"
+          }
+          return "ok"
+        } finally {
+          if (previousReport === undefined) delete process.env.TERM_TEST_REPORT
+          else process.env.TERM_TEST_REPORT = previousReport
+          if (previousTaskProgram === undefined) delete process.env.TERM_TASK_PROGRAM
+          else process.env.TERM_TASK_PROGRAM = previousTaskProgram
+        }
+      })()
+
+bind run-stage0-building-emit-only-probe
+  take repository-base, like text
+  take workspace-directory, like text
+  like text
+  mark async
+  case node
+    role typescript
+      (async () => {
+        const fs = require("node:fs")
+        const os = require("node:os")
+        const path = require("node:path")
+        const { pathToFileURL } = require("node:url")
+        const base = {repository-base}
+        const workspace = {workspace-directory}
+        const pin = JSON.parse(fs.readFileSync(path.join(base, "task", "stage0.json"), "utf8"))
+        const bundle = path.join(os.homedir(), ".base", "@term", "code", "stage0", pin.id, "compile.mjs")
+        if (!fs.existsSync(bundle)) return "missing stage0 bundle"
+        const stage0 = await import(pathToFileURL(bundle).href)
+        process.env.TERM_STDLIB = path.join(base, "deck", "base")
+        const stubs = {
+          "@term/compiler/compile/kotlin-program": "task hoist-kotlin-imports\n  take source, like text\n  like text\n  back source\n",
+          "@term/cli/work/build/project-search": "load @term/base/maybe\n  find maybe\ntask running-stdlib-base\n  like maybe, like text\n  back make none\n",
+          "@term/cli/work/output/printer": "task raised-message\n  take problem, like dynamic\n  like text\n  back ''\n",
+          "../cask/toolchain": "load @term/base/list\n  find list\ntask swift-flags\n  like list, like text\n  back make list\ntask stack-flags\n  take script-name, like text\n  like text\n  back ''\n",
+          "../bundle/bundling": "load @term/base/list\n  find list\nform bundle-note\n  link kind, like text\n  link text, like text\nform bundle-ask\n  link entries, like list, like text\n  link bundle, like boolean, fall false\n  link platform, like text, fall ''\n  link format, like text, fall ''\n  link outfile, like text, fall ''\nform bundle-answer\n  link ok, like boolean\n  link notes, like list, like bundle-note\ntask bundle-options\n  take entries, like list, like text\n  like bundle-ask\n  back\n    make bundle-ask\n      bind entries, entries\ntask build-bundle\n  take asked, like bundle-ask\n  like bundle-answer\n  back\n    make bundle-answer\n      bind ok, true\n      bind notes, make list\ntask notes-said\n  take notes, like list, like bundle-note\n  like text\n  back ''\n",
+        }
+        const baseResolve = stage0.projectResolver(base)
+        const resolve = (spec, from, how) => {
+          if (Object.prototype.hasOwnProperty.call(stubs, spec)) {
+            const stubFile = path.join(workspace, "stub_" + spec.replace(/[^A-Za-z0-9_-]+/g, "_") + ".term")
+            return { file: stubFile, text: stubs[spec] }
+          }
+          return baseResolve(spec, from, how)
+        }
+        const buildingFile = path.join(base, "deck", "cli", "code", "work", "native", "building.term")
+        const result = stage0.compile(
+          { file: buildingFile, text: fs.readFileSync(buildingFile, "utf8") },
+          { resolve, leanOf: stage0.projectLeanOf(base) },
+        )
+        if (!result.ok) return "building.term compile failed"
+        const given = new Set()
+        const prelude = stage0.nativePrelude(result.program, "node", (shimPath) => {
+          if (!fs.existsSync(shimPath)) return undefined
+          const st = fs.statSync(shimPath)
+          const key = st.dev + ":" + st.ino
+          if (given.has(key)) return ""
+          given.add(key)
+          return fs.readFileSync(shimPath, "utf8")
+        })
+        const esbuild = require(require.resolve("esbuild", { paths: [base] }))
+        const jsCode = esbuild.transformSync((prelude ? prelude + "\n" : "") + result.typescript, { loader: "ts", format: "esm" }).code
+        const outFile = path.join(workspace, "building_probe_" + Date.now() + ".mjs")
+        fs.writeFileSync(outFile, jsCode)
+        const mod = await import(pathToFileURL(outFile).href)
+        const baseUnit = "struct BaseVal { x: i64 }\nfn get_base() -> i64 { BaseVal { x: 42 }.x }\n"
+        const leafUnit = "fn run() -> i64 { get_base() + 1 }\n"
+        const mainUnit = "// __TERM_RUNTIME_START__\npub struct TermRuntimeStub;\n// __TERM_RUNTIME_END__\ninclude!(\"u_base.rs\");\ninclude!(\"u_leaf.rs\");"
+        const cleanUnits = { main: "main.rs", files: [{ name: "main.rs", text: mainUnit }, { name: "u_base.rs", text: baseUnit }, { name: "u_leaf.rs", text: leafUnit }] }
+        if (mod.canPlanMultiCrate(cleanUnits, false) !== true) return "cleanUnits should allow multi-crate"
+        const dirtyUnits = { main: "main.rs", files: [{ name: "main.rs", text: mainUnit + "\nfn shared_helper() -> i64 { 1 }\n" }, { name: "u_base.rs", text: baseUnit }, { name: "u_leaf.rs", text: leafUnit }] }
+        if (mod.canPlanMultiCrate(dirtyUnits, false) !== false) return "dirtyUnits should reject without force"
+        if (mod.canPlanMultiCrate(dirtyUnits, true) !== true) return "dirtyUnits should allow with force"
+        const prevEmitOnly = process.env.TERM_CARGO_EMIT_ONLY
+        const prevSingle = process.env.TERM_RUST_SINGLE_CRATE
+        try {
+          process.env.TERM_CARGO_EMIT_ONLY = "1"
+          delete process.env.TERM_RUST_SINGLE_CRATE
+          const multiOut = path.join(workspace, "multi-out")
+          const resMulti = await mod.buildNativeTyped({
+            source: "",
+            target: "rust",
+            folder: multiOut,
+            name: "sample",
+            entry: "run",
+            profile: "dev",
+            targetDir: "",
+            unitMain: "main.rs",
+            unitFiles: [["main.rs", mainUnit], ["u_base.rs", baseUnit], ["u_leaf.rs", leafUnit]],
+          })
+          if (!resMulti.ok) return "multi emit-only failed: " + resMulti.reason
+          const projMulti = path.join(multiOut, "sample-cargo")
+          const cargoTomlMulti = fs.readFileSync(path.join(projMulti, "Cargo.toml"), "utf8")
+          if (!cargoTomlMulti.includes("[workspace]")) return "missing [workspace]"
+          if (!cargoTomlMulti.includes("\"term_runtime\"")) return "missing term_runtime member"
+          if (!cargoTomlMulti.includes("term_runtime = { path = \"term_runtime\" }")) return "missing local term_runtime path"
+          if (!fs.existsSync(path.join(projMulti, "term_runtime", "Cargo.toml"))) return "missing term_runtime/Cargo.toml"
+          if (!fs.existsSync(path.join(projMulti, "crates"))) return "missing crates/"
+          process.env.TERM_RUST_SINGLE_CRATE = "1"
+          const singleOut = path.join(workspace, "single-out")
+          const resSingle = await mod.buildNativeTyped({
+            source: "",
+            target: "rust",
+            folder: singleOut,
+            name: "sample",
+            entry: "run",
+            profile: "release",
+            targetDir: "",
+            unitMain: "main.rs",
+            unitFiles: [["main.rs", mainUnit], ["u_base.rs", baseUnit], ["u_leaf.rs", leafUnit]],
+          })
+          if (!resSingle.ok) return "single emit-only failed: " + resSingle.reason
+          const projSingle = path.join(singleOut, "sample-cargo")
+          const cargoTomlSingle = fs.readFileSync(path.join(projSingle, "Cargo.toml"), "utf8")
+          if (cargoTomlSingle.includes("[workspace]")) return "single crate should not emit [workspace]"
+          if (fs.existsSync(path.join(projSingle, "crates"))) return "single crate should not emit crates/"
+          return "ok"
+        } finally {
+          if (prevEmitOnly === undefined) delete process.env.TERM_CARGO_EMIT_ONLY
+          else process.env.TERM_CARGO_EMIT_ONLY = prevEmitOnly
+          if (prevSingle === undefined) delete process.env.TERM_RUST_SINGLE_CRATE
+          else process.env.TERM_RUST_SINGLE_CRATE = prevSingle
+        }
+      })()
+
+bind run-stage0-ec2-tuning-probe
+  take repository-base, like text
+  take workspace-directory, like text
+  like text
+  mark async
+  case node
+    role typescript
+      (async () => {
+        const fs = require("node:fs")
+        const os = require("node:os")
+        const path = require("node:path")
+        const { pathToFileURL } = require("node:url")
+        const base = {repository-base}
+        const workspace = {workspace-directory}
+        const pin = JSON.parse(fs.readFileSync(path.join(base, "task", "stage0.json"), "utf8"))
+        const bundle = path.join(os.homedir(), ".base", "@term", "code", "stage0", pin.id, "compile.mjs")
+        if (!fs.existsSync(bundle)) return "missing stage0 bundle"
+        const stage0 = await import(pathToFileURL(bundle).href)
+        process.env.TERM_STDLIB = path.join(base, "deck", "base")
+        const releasePackStub = [
+          "form packed-payload",
+          "  link digest, like text",
+          "  link bytes, like number",
+          "task pack-payload",
+          "  take stage, like text",
+          "  take out, like text",
+          "  like packed-payload",
+          "  back",
+          "    make packed-payload",
+          "      bind digest, ''",
+          "      bind bytes, 0",
+        ].join("\n")
+        const compileProbe = async (virtualFile, sourceText) => {
+          const baseResolve = stage0.projectResolver(base)
+          const resolve = (spec, from, how) => {
+            if (spec === "./release-pack") {
+              return { file: path.join(workspace, "stub_release_pack.term"), text: releasePackStub }
+            }
+            return baseResolve(spec, from, how)
+          }
+          const result = stage0.compile({ file: virtualFile, text: sourceText }, { resolve, leanOf: stage0.projectLeanOf(base) })
+          if (!result.ok) throw new Error("compile failed for " + virtualFile)
+          if (result.typescript.includes("{from}") || result.typescript.includes("{into}")) {
+            throw new Error("unsubstituted bind hole in " + virtualFile)
+          }
+          const given = new Set()
+          const prelude = stage0.nativePrelude(result.program, "node", (shimPath) => {
+            if (!fs.existsSync(shimPath)) return undefined
+            const st = fs.statSync(shimPath)
+            const key = st.dev + ":" + st.ino
+            if (given.has(key)) return ""
+            given.add(key)
+            return fs.readFileSync(shimPath, "utf8")
+          })
+          const esbuild = require(require.resolve("esbuild", { paths: [base] }))
+          const jsCode = esbuild.transformSync((prelude ? prelude + "\n" : "") + result.typescript, { loader: "ts", format: "esm" }).code
+          const outFile = path.join(workspace, path.basename(virtualFile) + "_" + Date.now() + ".mjs")
+          fs.writeFileSync(outFile, jsCode)
+          return import(pathToFileURL(outFile).href)
+        }
+        const linuxMod = await compileProbe(
+          path.join(base, "task", "__probe-linux.term"),
+          "load ./release-linux\n  find resolve-linux-cargo-tuning\n  find build-script\n  find prepare-crate-upload\ntask linux-script\n  take bin-name, like text\n  like text\n  back build-script(bin-name, resolve-linux-cargo-tuning())\ntask linux-upload\n  take from, like text\n  take into, like text\n  like void\n  prepare-crate-upload(from, into)\n",
+        )
+        const winMod = await compileProbe(
+          path.join(base, "task", "__probe-windows.term"),
+          "load ./release-windows\n  find resolve-windows-cargo-tuning\n  find build-command\n  find prepare-crate-upload\ntask win-command\n  take remote, like text\n  like text\n  back build-command(remote, resolve-windows-cargo-tuning())\ntask win-upload\n  take from, like text\n  take into, like text\n  like void\n  prepare-crate-upload(from, into)\n",
+        )
+        const saved = {
+          jobs: process.env.TERM_EC2_CARGO_JOBS,
+          cgu: process.env.TERM_EC2_CODEGEN_UNITS,
+          opt: process.env.TERM_EC2_OPT_LEVEL,
+          timings: process.env.TERM_EC2_CARGO_TIMINGS,
+        }
+        try {
+          delete process.env.TERM_EC2_CARGO_JOBS
+          delete process.env.TERM_EC2_CODEGEN_UNITS
+          delete process.env.TERM_EC2_OPT_LEVEL
+          delete process.env.TERM_EC2_CARGO_TIMINGS
+          const linuxAuto = linuxMod.linuxScript("term")
+          if (linuxAuto.includes("CARGO_BUILD_JOBS=2")) return "Linux hardcoded CARGO_BUILD_JOBS=2"
+          if (!linuxAuto.includes("nproc") || !linuxAuto.includes("--timings")) return "Linux missing nproc or --timings"
+          const winAuto = winMod.winCommand("term-release")
+          if (winAuto.includes("CARGO_BUILD_JOBS=4&&")) return "Windows hardcoded CARGO_BUILD_JOBS=4"
+          if (!winAuto.includes("CARGO_BUILD_JOBS=%NUMBER_OF_PROCESSORS%") || !winAuto.includes("--timings")) return "Windows missing auto scaling or --timings"
+          process.env.TERM_EC2_CARGO_JOBS = "12"
+          process.env.TERM_EC2_CODEGEN_UNITS = "16"
+          process.env.TERM_EC2_OPT_LEVEL = "3"
+          process.env.TERM_EC2_CARGO_TIMINGS = "0"
+          const linuxCustom = linuxMod.linuxScript("term")
+          if (!linuxCustom.includes("cargo_jobs=\"12\"") || !linuxCustom.includes("cargo_cgu=\"16\"") || !linuxCustom.includes("CARGO_PROFILE_RELEASE_OPT_LEVEL=3") || linuxCustom.includes("--timings")) {
+            return "Linux custom tuning mismatch"
+          }
+          const winCustom = winMod.winCommand("term-release")
+          if (!winCustom.includes("set \"CARGO_BUILD_JOBS=12\"") || !winCustom.includes("set \"CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16\"") || !winCustom.includes("set \"CARGO_PROFILE_RELEASE_OPT_LEVEL=3\"") || winCustom.includes("--timings")) {
+            return "Windows custom tuning mismatch"
+          }
+          const srcWs = path.join(workspace, "ws-src")
+          fs.mkdirSync(path.join(srcWs, "src"), { recursive: true })
+          fs.mkdirSync(path.join(srcWs, "term_runtime", "src"), { recursive: true })
+          fs.mkdirSync(path.join(srcWs, "crates", "u_mod", "src"), { recursive: true })
+          fs.mkdirSync(path.join(srcWs, "crates", "u_mod", "target"), { recursive: true })
+          fs.mkdirSync(path.join(srcWs, "target"), { recursive: true })
+          fs.writeFileSync(path.join(srcWs, "Cargo.toml"), "[workspace]\n")
+          fs.writeFileSync(path.join(srcWs, "src", "main.rs"), "fn main() {}\n")
+          fs.writeFileSync(path.join(srcWs, "term_runtime", "src", "lib.rs"), "pub fn ok() {}\n")
+          fs.writeFileSync(path.join(srcWs, "crates", "u_mod", "src", "lib.rs"), "pub fn m() {}\n")
+          fs.writeFileSync(path.join(srcWs, "crates", "u_mod", "target", "junk.bin"), "junk")
+          fs.writeFileSync(path.join(srcWs, "target", "junk.bin"), "junk")
+          const linuxDst = path.join(workspace, "ws-linux-dst")
+          const winDst = path.join(workspace, "ws-win-dst")
+          linuxMod.linuxUpload(srcWs, linuxDst)
+          winMod.winUpload(srcWs, winDst)
+          for (const dst of [linuxDst, winDst]) {
+            if (!fs.existsSync(path.join(dst, "term_runtime", "src", "lib.rs"))) return "missing term_runtime/src/lib.rs"
+            if (!fs.existsSync(path.join(dst, "crates", "u_mod", "src", "lib.rs"))) return "missing crates/u_mod/src/lib.rs"
+            if (fs.existsSync(path.join(dst, "target"))) return "copied base target/"
+            if (fs.existsSync(path.join(dst, "crates", "u_mod", "target"))) return "copied nested target/"
+          }
+          return "ok"
+        } finally {
+          if (saved.jobs === undefined) delete process.env.TERM_EC2_CARGO_JOBS
+          else process.env.TERM_EC2_CARGO_JOBS = saved.jobs
+          if (saved.cgu === undefined) delete process.env.TERM_EC2_CODEGEN_UNITS
+          else process.env.TERM_EC2_CODEGEN_UNITS = saved.cgu
+          if (saved.opt === undefined) delete process.env.TERM_EC2_OPT_LEVEL
+          else process.env.TERM_EC2_OPT_LEVEL = saved.opt
+          if (saved.timings === undefined) delete process.env.TERM_EC2_CARGO_TIMINGS
+          else process.env.TERM_EC2_CARGO_TIMINGS = saved.timings
+        }
+      })()
+
+task make-scratch-directory
+  take prefix, like text
+
+  like text
+
+  save scratch-base, path-join(term-base-directory(), 'tmp')
+  make-folder scratch-base
+  save workspace, path-join(scratch-base, '{prefix}{read-current-process().id}-{version4()}')
+  make-folder workspace
+  back workspace
+
+task node-executable-path
+  like text
+
+  save current-executable, read-current-process().executable
+
+  fork test, or ends-with(current-executable, '/node'), ends-with(current-executable, 'node.exe')
+    hold
+      back current-executable
+  back 'node'
+
+task count-non-empty-lines
+  take file-path, like text
+
+  like number
+
+  fork test, not path-exists(file-path)
+    hold
+      back 0
+  save count, 0
+
+  walk split(trim(read-file(file-path)), '\n')
+    take line
+    fork test, is-unequal(trim(line), '')
+      hold
+        save count, add(count, 1)
+  back count
+
+# ---------------------------------------------------------------------------
+# 1. port-build.term critical-path DAG scheduler & W/L/M telemetry
+# ---------------------------------------------------------------------------
+test 'port-build.term critical-path queue schedules heavy/deep chains first, suppresses duplicates, and stays deterministic 1-worker vs N-worker'
+  save workspace, make-scratch-directory('term-dag-cp-')
+  save outcome, ''
+
+  fork
+    mark unsafe
+    save outcome, wait run-stage0-dag-and-telemetry-probe(term-base-directory(), workspace)
+  halt take
+    take problem
+    save outcome, '{problem}'
+  remove-all workspace
+  want hold, is-equal(outcome, 'ok')
+
+# ---------------------------------------------------------------------------
+# 2. task/launch.mjs env invalidation, absent probes, miss reason, stage0.compile ms
+# ---------------------------------------------------------------------------
+test 'launch.mjs invalidates on build-affecting env vars and absent probes, logging exact miss reason and stage0.compile ms'
+  save base-directory, term-base-directory()
+  save launch-script, path-join(base-directory, 'task/launch.mjs')
+  save workspace, make-scratch-directory('term-launch-telemetry-')
+  save passed, false
+
+  fork
+    mark unsafe
+    save fake-home, path-join(workspace, 'home')
+    save task-directory, path-join(workspace, 'task')
+    make-folder task-directory
+    make-folder path-join(workspace, 'deck/base')
+    save source-modules, path-join(base-directory, 'node_modules')
+    fork test, path-exists(source-modules)
+      hold
+        make-folder-link source-modules, path-join(workspace, 'node_modules')
+    save compile-log, path-join(workspace, 'compile-count.log')
+    save entry-file, path-join(task-directory, 'probe.term')
+    save optional-file, path-join(task-directory, 'optional.term')
+    write-path entry-file, 'probe-v1\n'
+    save stage0-lines, make list
+    stage0-lines.push 'import \{ appendFileSync, existsSync, readFileSync \} from "node:fs"'
+    stage0-lines.push 'const LOG = "{compile-log}"'
+    stage0-lines.push 'const OPTIONAL = "{optional-file}"'
+    stage0-lines.push 'export function projectResolver() \{'
+    stage0-lines.push '  return (spec) => \{'
+    stage0-lines.push '    if (spec === "./optional" && existsSync(OPTIONAL)) return \{ file: OPTIONAL, text: readFileSync(OPTIONAL, "utf8") \}'
+    stage0-lines.push '    return undefined'
+    stage0-lines.push '  \}'
+    stage0-lines.push '\}'
+    stage0-lines.push 'export function projectLeanOf() \{ return () => undefined \}'
+    stage0-lines.push 'export function compile(input, options) \{'
+    stage0-lines.push '  appendFileSync(LOG, "compile\\n")'
+    stage0-lines.push '  const opt = options.resolve("./optional", input.file)'
+    stage0-lines.push '  const tag = input.text.trim() + ":" + (opt ? opt.text.trim() : "none") + ":" + (process.env.TERM_BUILD_MODE ?? "std") + ":" + (process.env.NODE_ENV ?? "unset")'
+    stage0-lines.push '  return \{ ok: true, program: [], typescript: "console.log(" + JSON.stringify(tag) + ")\\n", diagnostics: [] \}'
+    stage0-lines.push '\}'
+    stage0-lines.push 'export function nativePrelude() \{ return "" \}'
+    stage0-lines.push ''
+    save mock-stage0-source, list-join(stage0-lines, '\n')
+    save stage0-identifier, digest-sha256-text(mock-stage0-source)
+    save stage0-folder, path-join(fake-home, '.base/@term/code/stage0/{stage0-identifier}')
+    make-folder stage0-folder
+    write-path path-join(stage0-folder, 'compile.mjs'), mock-stage0-source
+    save pin-object, set-field(make-object(), 'id', from-text(stage0-identifier))
+    write-path path-join(task-directory, 'stage0.json'), stringify-indented(pin-object, 2)
+    save base-env, make hash
+    base-env.set 'HOME', fake-home
+    base-env.set 'TERM_LAUNCH_TRACE', '1'
+    base-env.set 'TERM_BUILD_MODE', ''
+    base-env.set 'NODE_ENV', ''
+    save run1, run-wait(node-executable-path(), make(list, launch-script, 'probe'), '', workspace, base-env)
+    save manifest-path, path-join(workspace, '.base/@term/code/task/probe/manifest.json')
+    save manifest1, json-parse(read-file(manifest-path))
+    save absent-probes, get-field(manifest1, 'absentProbes')
+    save recorded-optional, false
+    fork test, is-array(absent-probes)
+      hold
+        save probe-index, 0
+        walk test
+          hook test, is-below(probe-index, array-size(absent-probes))
+          hook hold
+            fork test, is-equal(as-text(array-item(absent-probes, probe-index)), optional-file)
+              hold
+                save recorded-optional, true
+            save probe-index, add(probe-index, 1)
+    save env2, make hash
+    env2.set 'HOME', fake-home
+    env2.set 'TERM_LAUNCH_TRACE', '1'
+    env2.set 'TERM_BUILD_MODE', ''
+    env2.set 'NODE_ENV', ''
+    env2.set 'TERM_PROGRAM', 'AnotherTerminal'
+    save run2, run-wait(node-executable-path(), make(list, launch-script, 'probe'), '', workspace, env2)
+    save env3, make hash
+    env3.set 'HOME', fake-home
+    env3.set 'TERM_LAUNCH_TRACE', '1'
+    env3.set 'TERM_BUILD_MODE', 'fast'
+    env3.set 'NODE_ENV', ''
+    save run3, run-wait(node-executable-path(), make(list, launch-script, 'probe'), '', workspace, env3)
+    save env4, make hash
+    env4.set 'HOME', fake-home
+    env4.set 'TERM_LAUNCH_TRACE', '1'
+    env4.set 'TERM_BUILD_MODE', 'fast'
+    env4.set 'NODE_ENV', 'production'
+    save run4, run-wait(node-executable-path(), make(list, launch-script, 'probe'), '', workspace, env4)
+    write-path optional-file, 'opt-v1\n'
+    save run5, run-wait(node-executable-path(), make(list, launch-script, 'probe'), '', workspace, env4)
+    save miss-missing, make pattern, 'launch: cache miss for probe .* reason=manifest missing stage0\\.compile=\\d+(\\.\\d+)?ms'
+    save miss-build-mode, make pattern, 'reason=env TERM_BUILD_MODE changed stage0\\.compile=\\d+(\\.\\d+)?ms'
+    save miss-node-env, make pattern, 'reason=env NODE_ENV changed stage0\\.compile=\\d+(\\.\\d+)?ms'
+    save miss-absent, make pattern, 'reason=absent probe now exists: .*optional\\.term stage0\\.compile=\\d+(\\.\\d+)?ms'
+    save passed
+      and is-equal(run1.code, 0)
+        and matches(miss-missing, bytes-to-text(run1.error))
+          and recorded-optional
+            and is-equal(run2.code, 0)
+              and text-contains(bytes-to-text(run2.error), 'launch: cache hit for probe')
+                and is-equal(run3.code, 0)
+                  and matches(miss-build-mode, bytes-to-text(run3.error))
+                    and is-equal(run4.code, 0)
+                      and matches(miss-node-env, bytes-to-text(run4.error))
+                        and is-equal(run5.code, 0)
+                          and matches(miss-absent, bytes-to-text(run5.error))
+                            is-equal(count-non-empty-lines(compile-log), 4)
+  halt take
+    take _problem
+    save passed, false
+  remove-all workspace
+  want hold, passed
+
+# ---------------------------------------------------------------------------
+# 3. task/native.term Wave 1C helpers (pure Term direct imports)
+# ---------------------------------------------------------------------------
+test 'task/native.term isolates emit stage, checks freshness, scans crates/**/*.rs for leaks, exports full workspace, and resolves custom CARGO_TARGET_DIR'
+  save workspace, make-scratch-directory('term-native-build-unit-')
+  save passed, false
+
+  fork
+    mark unsafe
+    # 3a. Isolated per-run emit stage directories inside tmp/
+    save stage-base, path-join(workspace, 'emit-stages')
+    save stage-a, make-emit-stage-directory(stage-base)
+    save stage-b, make-emit-stage-directory(stage-base)
+    save stages-ok, and(is-unequal(stage-a, stage-b), and(path-exists(stage-a), path-exists(stage-b)))
+
+    # 3b. host/artifact-manifest.json freshness verification
+    save fake-repository, path-join(workspace, 'repository')
+    make-folder path-join(fake-repository, 'host')
+    make-folder path-join(fake-repository, '.base/@term/code')
+    save line-file, path-join(fake-repository, 'host/line.js')
+    save port-manifest, path-join(fake-repository, '.base/@term/code/port-build.json')
+    write-path line-file, 'console.log("line-v1")\n'
+    write-path port-manifest, '\{"schema":3\}\n'
+    save line-hash, digest-sha256-bytes-text(read-bytes(line-file))
+    save port-hash, digest-sha256-bytes-text(read-bytes(port-manifest))
+    save missing-non-strict, verify-host-line-freshness(fake-repository, false)
+    save missing-strict, verify-host-line-freshness(fake-repository, true)
+    save output-hashes, set-field(make-object(), 'host/line.js', from-text(line-hash))
+    save manifest-object, make-object()
+    save manifest-object, set-field(manifest-object, 'schema', from-number(1))
+    save manifest-object, set-field(manifest-object, 'target', from-text('node-cli'))
+    save manifest-object, set-field(manifest-object, 'portManifestHash', from-text(port-hash))
+    save manifest-object, set-field(manifest-object, 'outputHashes', output-hashes)
+    save manifest-object, set-field(manifest-object, 'artifactHash', from-text('abc123def456'))
+    write-path path-join(fake-repository, 'host/artifact-manifest.json'), json-stringify(manifest-object)
+    save fresh-check, verify-host-line-freshness(fake-repository, true)
+    write-path line-file, 'console.log("line-v2")\n'
+    save stale-line, verify-host-line-freshness(fake-repository, false)
+    write-path line-file, 'console.log("line-v1")\n'
+    write-path port-manifest, '\{"schema":3,"changed":true\}\n'
+    save stale-port, verify-host-line-freshness(fake-repository, false)
+    save freshness-ok
+      and missing-non-strict.ok
+        and not(missing-strict.ok)
+          and fresh-check.ok
+            and is-equal(fresh-check.artifact-hash, 'abc123def456')
+              and not(stale-line.ok)
+                and text-contains(stale-line.reason, 'host/line.js does not match')
+                  and not(stale-port.ok)
+                    text-contains(stale-port.reason, 'stale relative to .base/@term/code/port-build.json')
+
+    # 3c. Full multi-crate workspace export + recursive .rs scan
+    save staged, path-join(workspace, 'staged-cargo')
+    make-folder path-join(staged, 'src')
+    make-folder path-join(staged, 'term_runtime/src')
+    make-folder path-join(staged, 'crates/u_foo/src')
+    make-folder path-join(staged, 'crates/u_foo/target/debug')
+    make-folder path-join(staged, 'target/release')
+    write-path path-join(staged, 'Cargo.toml')
+      role text
+        [workspace]
+        members = ["term_runtime", "crates/u_foo"]
+        resolver = "2"
+
+        [package]
+        name = "term"
+        version = "0.1.0"
+        edition = "2021"
+    write-path path-join(staged, 'Cargo.lock')
+      role text
+        version = 3
+
+        [[package]]
+        name = "term"
+        version = "0.1.0"
+    write-path path-join(staged, 'rust-toolchain.toml')
+      role text
+        [toolchain]
+        channel = "1.88.0"
+    write-path path-join(staged, 'src/main.rs')
+      role rust
+        static CONSOLE_FORWARDED: Vec<String> = vec![];
+        fn console_call(task_name: &str) {
+          if task_name == "build" { u_foo::run_build(); }
+        }
+        fn main() {}
+    write-path path-join(staged, 'term_runtime/Cargo.toml')
+      role text
+        [package]
+        name = "term_runtime"
+        version = "0.1.0"
+        edition = "2021"
+    write-path path-join(staged, 'term_runtime/src/lib.rs'), 'pub fn rt_ok() -> bool \{ true \}\n'
+    write-path path-join(staged, 'crates/u_foo/Cargo.toml')
+      role text
+        [package]
+        name = "u_foo"
+        version = "0.1.0"
+        edition = "2021"
+    write-path path-join(staged, 'crates/u_foo/src/lib.rs'), 'pub fn run_build() \{\}\n'
+    write-path path-join(staged, 'crates/u_foo/target/debug/ignored.rs'), 'const LEAK: &str = "/Users/dev/secret";\n'
+    save clean-scan, scan-emitted-rust-workspace(staged)
+    save exported-directory, path-join(workspace, 'exported-workspace')
+    save exported, export-rust-workspace(staged, exported-directory)
+    save lock-ok, verify-cargo-lock-file(exported-directory).ok
+    write-path path-join(exported-directory, 'crates/u_foo/src/lib.rs')
+      role rust
+        pub static MODULE_CONSOLE_FORWARDED: Vec<String> = vec!["term secret-route".to_string()];
+        pub const BAD_PATH: &str = "/Users/alice/private/checkout/file.term";
+    save dirty-scan, scan-emitted-rust-workspace(exported-directory)
+    save workspace-ok
+      and clean-scan.forwarded-found
+        and clean-scan.arms-found
+          and is-equal(clean-scan.forwarded.length, 0)
+            and is-equal(list-join(clean-scan.native-tasks, ','), 'build')
+              and is-equal(clean-scan.path-leaks.length, 0)
+                and is-equal(list-join(clean-scan.rust-files, ','), 'crates/u_foo/src/lib.rs,src/main.rs,term_runtime/src/lib.rs')
+                  and is-equal(list-join(exported.workspace-members, ','), 'crates/u_foo,term_runtime')
+                    and path-exists(path-join(exported-directory, 'Cargo.toml'))
+                      and path-exists(path-join(exported-directory, 'Cargo.lock'))
+                        and path-exists(path-join(exported-directory, 'rust-toolchain.toml'))
+                          and path-exists(path-join(exported-directory, 'src/main.rs'))
+                            and path-exists(path-join(exported-directory, 'term_runtime/src/lib.rs'))
+                              and path-exists(path-join(exported-directory, 'crates/u_foo/src/lib.rs'))
+                                and not(path-exists(path-join(exported-directory, 'crates/u_foo/target')))
+                                  and lock-ok
+                                    and is-equal(list-join(dirty-scan.forwarded, ','), 'term secret-route')
+                                      and is-equal(list-get(dirty-scan.forwarded-locations, 0).file, 'crates/u_foo/src/lib.rs')
+                                        and is-equal(dirty-scan.path-leaks.length, 1)
+                                          and is-equal(list-get(dirty-scan.path-leaks, 0).file, 'crates/u_foo/src/lib.rs')
+                                            text-contains(list-get(dirty-scan.path-leaks, 0).match, '/Users/alice/')
+
+    # 3d. Custom CARGO_TARGET_DIR binary discovery (Unix + Windows + JSON artifact stdout)
+    save custom-target-directory, path-join(workspace, 'custom-cargo-target')
+    save unix-binary, path-join(custom-target-directory, 'aarch64-apple-darwin/release/term')
+    save windows-binary, path-join(custom-target-directory, 'x86_64-pc-windows-msvc/release/term.exe')
+    make-folder path-directory(unix-binary)
+    make-folder path-directory(windows-binary)
+    write-path unix-binary, 'binary-arm64'
+    write-path windows-binary, 'binary-win64'
+    save found-unix
+      discover-built-binary
+        make binary-discovery-request
+          bind crate-directory, exported-directory
+          bind package-name, 'term'
+          bind target, 'aarch64-apple-darwin'
+          bind profile-directory, 'release'
+          bind cargo-target-directory, custom-target-directory
+    save found-windows
+      discover-built-binary
+        make binary-discovery-request
+          bind crate-directory, exported-directory
+          bind package-name, 'term'
+          bind target, 'x86_64-pc-windows-msvc'
+          bind profile-directory, 'release'
+          bind cargo-target-directory, custom-target-directory
+    save json-binary, path-join(workspace, 'json-target/term')
+    make-folder path-directory(json-binary)
+    write-path json-binary, 'binary-json'
+    save kind-array, push-item(make-array(), from-text('bin'))
+    save target-object, set-field(set-field(make-object(), 'name', from-text('term')), 'kind', kind-array)
+    save event-object, set-field(set-field(set-field(make-object(), 'reason', from-text('compiler-artifact')), 'target', target-object), 'executable', from-text(json-binary))
+    save found-from-json
+      discover-built-binary
+        make binary-discovery-request
+          bind crate-directory, exported-directory
+          bind package-name, 'term'
+          bind target, 'aarch64-apple-darwin'
+          bind message-json-output, '{json-stringify(event-object)}\n'
+    save flag-environment, make hash
+    flag-environment.set 'CARGO_BUILD_JOBS', '8'
+    flag-environment.set 'CARGO_TARGET_DIR', custom-target-directory
+    flag-environment.set 'TERM_RUST_MULTI_CRATE', '1'
+    save flags, collect-effective-cargo-flags(flag-environment, exported-directory)
+    save discovery-ok
+      and is-equal(found-unix, unix-binary)
+        and is-equal(found-windows, windows-binary)
+          and is-equal(found-from-json, json-binary)
+            and is-equal(flags.cargo-build-jobs, '8')
+              and is-equal(flags.target-directory, custom-target-directory)
+                and flags.multi-crate
+                  not(flags.single-crate)
+    save passed, and(stages-ok, and(freshness-ok, and(workspace-ok, discovery-ok)))
+  halt take
+    take _problem
+    save passed, false
+  remove-all workspace
+  want hold, passed
+
+# ---------------------------------------------------------------------------
+# 4. building.term multi-crate workspace unlocked in emit-only mode
+# ---------------------------------------------------------------------------
+test 'building.term unlocks self-contained multi-crate workspace in emit-only mode and honors TERM_RUST_SINGLE_CRATE=1'
+  save workspace, make-scratch-directory('term-building-emit-only-')
+  save outcome, ''
+
+  fork
+    mark unsafe
+    save outcome, wait run-stage0-building-emit-only-probe(term-base-directory(), workspace)
+  halt take
+    take problem
+    save outcome, '{problem}'
+  remove-all workspace
+  want hold, is-equal(outcome, 'ok')
+
+# ---------------------------------------------------------------------------
+# 5. release-linux.term and release-windows.term parameterized EC2 Cargo limits
+# ---------------------------------------------------------------------------
+test 'release-linux.term and release-windows.term parameterize Cargo jobs/codegen-units/opt-level, enable --timings, and copy multi-crate workspaces'
+  save workspace, make-scratch-directory('term-ec2-tuning-')
+  save outcome, ''
+
+  fork
+    mark unsafe
+    save outcome, wait run-stage0-ec2-tuning-probe(term-base-directory(), workspace)
+  halt take
+    take problem
+    save outcome, '{problem}'
+  remove-all workspace
+  want hold, is-equal(outcome, 'ok')
