@@ -1,0 +1,544 @@
+# Compiler native capability allowlists, operation-level Capability Resolution
+# Ledger, ledger-driven OS grants, and `term show capabilities` regression tests.
+load ../support/compiling
+  find compile-text
+  find compile-choice
+
+load @term/base/environment
+  find directory, name working-directory
+
+load @term/base/list
+  find list
+  find get
+  find contains, name list-contains
+
+load @term/base/text
+  find contains, name text-contains
+
+load @term/base/json
+  find parse, name json-parse
+  find is-object, name json-is-object
+  find get-field, name json-field
+  find as-text, name json-as-text
+
+load @term/compiler/compile/native-env
+  find native-env
+  find native-env-of
+  find env-chain-for
+  find context-for-environment
+  find context-capability-allowlist
+  find is-capability-allowed
+  find is-context-allowed-browser-path
+  find is-context-allowed-browser-runtime
+  find is-cloudflare-blocked-browser-path
+  find is-cloudflare-blocked-browser-runtime
+  find context-unsupported-reason
+  find capability-metadata-for
+
+load @term/compiler/compile/capability-ledger
+  find build-capability-ledger
+  find capability-ledger-from-runtimes
+  find enforce-production-capabilities
+  find format-capability-ledger-json
+  find format-capability-ledger-line
+
+load @term/cli/device-grant
+  find android-permissions
+  find apple-usage
+  find permission-lines
+  find android-permissions-from-ledger
+  find android-manifest-features-from-ledger
+  find apple-usage-from-ledger
+  find permission-lines-from-ledger
+
+load @term/cli/compose-plan
+  find android-manifest
+  find android-manifest-from-ledger
+
+load @term/cli/work/tool/show-command
+  find evaluate-show-capabilities-source
+
+# ---------------------------------------------------------------------------
+# 1. Positive per-context capability allowlists and metadata
+# ---------------------------------------------------------------------------
+test 'positive cloudflare allowlist permits Web-standard modules and rejects DOM, graphics, device, file, process, and secret'
+  save cloudflare-environment, make native-env.cloudflare
+
+  # Allowed portable Web-standard modules
+  save allowed-paths, like list, like text
+    make list
+  allowed-paths.push('@term/base/native/\{platform\}/fetch')
+  allowed-paths.push('@term/base/native/\{platform\}/crypto')
+  allowed-paths.push('@term/base/native/\{platform\}/cryptography/digest')
+  allowed-paths.push('@term/base/native/\{platform\}/streams')
+  allowed-paths.push('@term/base/native/\{platform\}/text')
+  allowed-paths.push('@term/base/native/\{platform\}/text/base64')
+  allowed-paths.push('@term/base/native/\{platform\}/base64')
+  allowed-paths.push('@term/base/native/\{platform\}/json')
+  allowed-paths.push('@term/base/native/\{platform\}/network/http')
+  allowed-paths.push('@term/base/native/\{platform\}/network/websocket')
+  allowed-paths.push('@term/base/native/\{platform\}/time')
+  allowed-paths.push('@term/base/native/\{platform\}/uuid')
+
+  save all-allowed-pass, true
+  walk allowed-paths
+    take path
+    fork test
+      or not(is-context-allowed-browser-path(cloudflare-environment, path))
+        is-cloudflare-blocked-browser-path(path)
+      hold
+        save all-allowed-pass, false
+  want hold, all-allowed-pass
+
+  # Blocked non-allowlisted browser/device/OS modules (fail-closed)
+  save blocked-paths, like list, like text
+    make list
+  blocked-paths.push('@term/application/graphics/native/\{platform\}/graphics')
+  blocked-paths.push('@term/application/dom/native/\{platform\}/dom')
+  blocked-paths.push('@term/application/view/native/\{platform\}/device')
+  blocked-paths.push('@term/base/native/\{platform\}/file')
+  blocked-paths.push('@term/base/native/\{platform\}/process')
+  blocked-paths.push('@term/application/view/native/\{platform\}/camera')
+  blocked-paths.push('@term/application/view/native/\{platform\}/location')
+  blocked-paths.push('@term/application/view/native/\{platform\}/secret')
+  blocked-paths.push('@term/application/view/native/\{platform\}/biometric')
+  blocked-paths.push('@term/application/view/native/\{platform\}/unknown-page-sensor')
+
+  save all-blocked-fail-closed, true
+  walk blocked-paths
+    take path
+    fork test
+      or is-context-allowed-browser-path(cloudflare-environment, path)
+        not(is-cloudflare-blocked-browser-path(path))
+      hold
+        save all-blocked-fail-closed, false
+  want hold, all-blocked-fail-closed
+
+  # Positive runtime allowlist for Cloudflare
+  want hold, is-context-allowed-browser-runtime(cloudflare-environment, 'crypto')
+  want hold, is-context-allowed-browser-runtime(cloudflare-environment, 'streams')
+  want hold, is-context-allowed-browser-runtime(cloudflare-environment, 'json')
+  want hold, is-context-allowed-browser-runtime(cloudflare-environment, 'base64')
+  want hold, not(is-context-allowed-browser-runtime(cloudflare-environment, 'dom'))
+  want hold, not(is-context-allowed-browser-runtime(cloudflare-environment, 'graphics'))
+  want hold, not(is-context-allowed-browser-runtime(cloudflare-environment, 'native-camera'))
+  want hold, is-cloudflare-blocked-browser-runtime('dom')
+  want hold, not(is-cloudflare-blocked-browser-runtime('http'))
+
+test 'browser-worker, service-worker, and all 14 build contexts have explicit positive allowlists and metadata'
+  save contexts, like list, like text
+    make list
+  contexts.push('cloudflare')
+  contexts.push('browser')
+  contexts.push('browser-worker')
+  contexts.push('service-worker')
+  contexts.push('node')
+  contexts.push('rust')
+  contexts.push('ios')
+  contexts.push('macos')
+  contexts.push('android')
+  contexts.push('compose')
+  contexts.push('compose-android')
+  contexts.push('linux')
+  contexts.push('windows')
+  contexts.push('webview')
+
+  save all-resolved, true
+  walk contexts
+    take name
+    sift native-env-of(name)
+      case some
+        link environment
+        save allowed, context-capability-allowlist(environment)
+        fork test, not(is-above(allowed.length, 0))
+          hold
+            save all-resolved, false
+      case none
+        save all-resolved, false
+  want hold, all-resolved
+
+  # Worker contexts forbid DOM while permitting their reviewed Web capabilities
+  save worker-checks-ok, false
+  sift native-env-of('browser-worker')
+    case some
+      link web-worker
+      sift native-env-of('service-worker')
+        case some
+          link service-worker
+          save worker-reason-present, false
+          sift context-unsupported-reason(web-worker, '@term/application/dom/native/\{platform\}/dom')
+            case some
+              link reason
+              save worker-reason-present, text-contains(reason, 'Browser Worker')
+            case none
+              save worker-reason-present, false
+          save worker-checks-ok
+            and
+              and
+                and(is-equal(to-text(context-for-environment(web-worker)), 'web-worker'), is-equal(to-text(context-for-environment(service-worker)), 'service-worker'))
+                and(is-context-allowed-browser-path(web-worker, '@term/base/native/\{platform\}/file'), not(is-context-allowed-browser-path(web-worker, '@term/application/dom/native/\{platform\}/dom')))
+              and
+                and(is-equal(env-chain-for(web-worker, '@term/application/dom/native/\{platform\}/dom').length, 1), is-equal(env-chain-for(web-worker, '@term/base/native/\{platform\}/streams').length, 2))
+                and
+                  and(is-context-allowed-browser-path(service-worker, '@term/application/view/native/\{platform\}/notification'), not(is-context-allowed-browser-path(service-worker, '@term/application/view/native/\{platform\}/camera')))
+                  worker-reason-present
+        case none
+          save worker-checks-ok, false
+    case none
+      save worker-checks-ok, false
+  want hold, worker-checks-ok
+
+  # Structured capability metadata carries OS grants and unavailable status
+  save ios-environment, make native-env.ios
+  save ios-camera, capability-metadata-for(ios-environment, 'camera')
+  want hold, is-equal(to-text(ios-camera.provider-status), 'implemented')
+  want hold, is-equal(ios-camera.apple-usage-key, 'NSCameraUsageDescription')
+  want hold, list-contains(ios-camera.android-permissions, 'android.permission.CAMERA')
+
+  save cf-environment, make native-env.cloudflare
+  save cf-camera, capability-metadata-for(cf-environment, 'camera')
+  want hold, is-equal(to-text(cf-camera.provider-status), 'unavailable')
+  want hold, not(is-capability-allowed(cf-environment, 'camera'))
+
+# ---------------------------------------------------------------------------
+# 2. Per-operation granularity: open-address never pulls share-file / FileProvider
+# ---------------------------------------------------------------------------
+test 'capability-ledger keeps open-address separate from share-file and Android FileProvider'
+  save workspace, working-directory()
+
+  save open-only-source
+    role code
+      load @term/application/view/open
+        find open-address
+
+      task boot
+        like text
+
+        back open-address('https://term.surf')
+
+  save compiled-open
+    compile-text open-only-source
+      make compile-choice
+        bind file, '{workspace}/tmp/cap-open-only.term'
+        bind project, workspace
+        bind project-env, 'android'
+        bind env, 'android'
+  want hold, compiled-open.ok
+
+  save open-ledger, build-capability-ledger(compiled-open.program, make native-env.android)
+  want hold, is-equal(open-ledger.android-manifest-features.length, 0)
+  want hold, is-equal(open-ledger.android-permissions.length, 0)
+  want hold, is-equal(open-ledger.unavailable-required-count, 0)
+  want hold, is-equal(enforce-production-capabilities(open-ledger).length, 0)
+
+  save saw-open-address, false
+  save saw-share-file, false
+  walk open-ledger.operations
+    take entry
+    fork test, is-equal(entry.operation, 'open-address')
+      hold
+        save saw-open-address, is-equal(to-text(entry.provider-status), 'implemented')
+    fork test, or(is-equal(entry.operation, 'share-file'), is-equal(entry.operation, 'present-share-file'))
+      hold
+        save saw-share-file, true
+  want hold, saw-open-address
+  want hold, not(saw-share-file)
+
+  # Calling share-file on Android DOES surface FileProvider and unavailable violation
+  save share-file-source
+    role code
+      load @term/application/view/open
+        find share-file
+
+      task boot
+        like text
+
+        back share-file('/tmp/doc.pdf')
+
+  save compiled-share
+    compile-text share-file-source
+      make compile-choice
+        bind file, '{workspace}/tmp/cap-share-file.term'
+        bind project, workspace
+        bind project-env, 'android'
+        bind env, 'android'
+  want hold, compiled-share.ok
+
+  save share-ledger, build-capability-ledger(compiled-share.program, make native-env.android)
+  want hold, list-contains(share-ledger.android-manifest-features, 'FileProvider')
+  want hold, is-minimum(share-ledger.unavailable-required-count, 1)
+  want hold, is-minimum(enforce-production-capabilities(share-ledger).length, 1)
+
+# ---------------------------------------------------------------------------
+# 3. Guarded optional usage vs unconditional required calls
+# ---------------------------------------------------------------------------
+test 'availability guard marks unavailable calls optional and passes production enforcement'
+  save workspace, working-directory()
+
+  save guarded-source
+    role code
+      load @term/application/view/open
+        find share-file
+
+      task availability
+        take name, like text
+        like boolean
+
+        back is-equal(name, 'share-file')
+
+      task boot
+        like text
+
+        fork test, availability('share-file')
+          hold
+            back share-file('/tmp/doc.pdf')
+        back 'skipped'
+
+  save compiled
+    compile-text guarded-source
+      make compile-choice
+        bind file, '{workspace}/tmp/cap-guarded-share.term'
+        bind project, workspace
+        bind project-env, 'android'
+        bind env, 'android'
+  want hold, compiled.ok
+
+  save ledger, build-capability-ledger(compiled.program, make native-env.android)
+  save found-optional-share, false
+  walk ledger.operations
+    take entry
+    fork test, is-equal(entry.operation, 'share-file')
+      hold
+        save found-optional-share, not(entry.required)
+  want hold, found-optional-share
+  want hold, is-equal(ledger.unavailable-required-count, 0)
+  want hold, is-equal(enforce-production-capabilities(ledger).length, 0)
+
+# ---------------------------------------------------------------------------
+# 4. Snapshot-only watchers & production test-driver ban
+# ---------------------------------------------------------------------------
+test 'capability-ledger tags Rust and Compose watchers as snapshot-only and bans test-only drivers in production'
+  save workspace, working-directory()
+
+  save watcher-source
+    role code
+      load @term/application/view/native/rust/network
+        find follow-network
+
+      load @term/application/view/native/rust/battery
+        find follow-battery
+
+      task noop
+        take value, like text
+        like void
+
+        read value
+
+      task boot
+        like void
+
+        save stop-network, follow-network(noop)
+        save stop-battery, follow-battery(noop)
+        read stop-network
+        read stop-battery
+
+  save compiled-watchers
+    compile-text watcher-source
+      make compile-choice
+        bind file, '{workspace}/tmp/cap-rust-watchers.term'
+        bind project, workspace
+        bind project-env, 'rust'
+        bind env, 'rust'
+  want hold, compiled-watchers.ok
+
+  save rust-ledger, build-capability-ledger(compiled-watchers.program, make native-env.rust)
+  want hold, is-minimum(rust-ledger.snapshot-only-count, 2)
+  save net-snapshot, false
+  save bat-snapshot, false
+  walk rust-ledger.operations
+    take entry
+    fork test, is-equal(entry.operation, 'follow-network')
+      hold
+        save net-snapshot
+          and is-equal(to-text(entry.provider-kind), 'snapshot-only')
+            is-equal(to-text(entry.provider-status), 'snapshot-only')
+    fork test, is-equal(entry.operation, 'follow-battery')
+      hold
+        save bat-snapshot
+          and is-equal(to-text(entry.provider-kind), 'snapshot-only')
+            is-equal(to-text(entry.provider-status), 'snapshot-only')
+  want hold, net-snapshot
+  want hold, bat-snapshot
+
+  # Test-only driver usage MUST be rejected by enforce-production-capabilities
+  save test-driver-source
+    role code
+      load @term/native/device
+        find enable-test-device-host
+
+      task boot
+        like void
+
+        enable-test-device-host()
+
+  save compiled-driver
+    compile-text test-driver-source
+      make compile-choice
+        bind file, '{workspace}/tmp/cap-test-driver.term'
+        bind project, workspace
+        bind project-env, 'node'
+        bind env, 'node'
+  want hold, compiled-driver.ok
+
+  save driver-ledger, build-capability-ledger(compiled-driver.program, make native-env.node)
+  want hold, is-minimum(driver-ledger.test-only-count, 1)
+  save violations, enforce-production-capabilities(driver-ledger)
+  want hold, is-minimum(violations.length, 1)
+  want hold, is-equal(get(violations, 0).kind, 'test-only-production')
+  want hold, text-contains(get(violations, 0).message, 'enable-test-device-host')
+
+# ---------------------------------------------------------------------------
+# 5. Ledger-driven device-grant parity across Android and Apple
+# ---------------------------------------------------------------------------
+test 'device-grant ledger derivation matches sorted Android permissions, Apple usage order, and Compose manifest'
+  save runtimes, like list, like text
+    make list
+  runtimes.push('nativeCamera')
+  runtimes.push('nativeTorch')
+  runtimes.push('nativeLocation')
+  runtimes.push('nativeBiometric')
+  runtimes.push('nativePhotos')
+  runtimes.push('nativePermission')
+
+  save android-ledger, capability-ledger-from-runtimes(runtimes, make native-env.android)
+  save ios-ledger, capability-ledger-from-runtimes(runtimes, make native-env.ios)
+
+  save native-kotlin
+    'object nativeCamera\nobject nativeTorch\nobject nativeLocation\nobject nativeBiometric\nobject nativePhotos\nobject nativePermission\n'
+  save native-swift
+    'enum nativeCamera\nenum nativeTorch\nenum nativeLocation\nenum nativeBiometric\nenum nativePhotos\nenum nativePermission\n'
+
+  save perms-from-ledger, android-permissions-from-ledger(android-ledger)
+  save perms-from-text, android-permissions(native-kotlin)
+  want hold, is-equal(perms-from-ledger.length, perms-from-text.length)
+
+  save index, 0
+  save perms-identical, true
+  walk test
+    hook test, is-below(index, perms-from-ledger.length)
+    hook hold
+      fork test, is-unequal(get(perms-from-ledger, index), get(perms-from-text, index))
+        hold
+          save perms-identical, false
+      save index, add(index, 1)
+  want hold, perms-identical
+  want hold, is-equal(android-manifest-features-from-ledger(android-ledger).length, 0)
+
+  # Apple usage strings keep camera text ahead of torch for shared NSCameraUsageDescription
+  save usage-from-ledger, apple-usage-from-ledger(ios-ledger)
+  save usage-from-text, apple-usage(native-swift)
+  want hold, is-equal(usage-from-ledger.length, usage-from-text.length)
+  want hold, is-equal(get(usage-from-ledger, 0).key, 'NSCameraUsageDescription')
+  want hold, is-equal(get(usage-from-ledger, 0).text, 'Takes the photos you ask for.')
+
+  # Compose manifest generated from ledger matches text-derived manifest byte-for-byte
+  save manifest-ledger, android-manifest-from-ledger('surf.term.demo', 'Demo', android-ledger)
+  save manifest-text, android-manifest('surf.term.demo', 'Demo', native-kotlin)
+  want hold, is-equal(manifest-ledger, manifest-text)
+
+  # Permission XML lines match too
+  want hold, is-equal(permission-lines-from-ledger(android-ledger).length, permission-lines(native-kotlin).length)
+
+# ---------------------------------------------------------------------------
+# 6. `term show capabilities` JSON/line rendering and `--strict` exit code
+# ---------------------------------------------------------------------------
+test 'show-capabilities formats valid JSON and line output and exits 1 under --strict for violations'
+  save workspace, working-directory()
+
+  save clean-source
+    role code
+      load @term/application/view/open
+        find open-address
+
+      task boot
+        like text
+
+        back open-address('https://term.surf')
+
+  save json-ok
+    evaluate-show-capabilities-source
+      workspace
+      '{workspace}/tmp/cap-cli-clean.term'
+      clean-source
+      'ios'
+      'json'
+      false
+      true
+  want hold, json-ok.ok
+  want hold, is-equal(json-ok.exit-code, 0)
+  save parsed-ok, json-parse(json-ok.output)
+  want hold, json-is-object(parsed-ok)
+  want hold, is-equal(json-as-text(json-field(parsed-ok, 'target')), 'ios')
+  want hold, text-contains(json-ok.output, '"operation":"open-address"')
+  want hold, text-contains(json-ok.output, '"provider_status":"implemented"')
+
+  save line-ok
+    evaluate-show-capabilities-source
+      workspace
+      '{workspace}/tmp/cap-cli-clean.term'
+      clean-source
+      'ios'
+      'line'
+      false
+      true
+  want hold, line-ok.ok
+  want hold, is-equal(line-ok.exit-code, 0)
+  want hold, text-contains(line-ok.output, 'target    ios (mobile-native)')
+  want hold, text-contains(line-ok.output, 'open-address')
+
+  # Cloudflare target calling a blocked camera capability fails under --strict
+  save blocked-source
+    role code
+      load @term/application/view/camera
+        find take-photo
+
+      task boot
+        like text
+
+        back take-photo()
+
+  save non-strict
+    evaluate-show-capabilities-source
+      workspace
+      '{workspace}/tmp/cap-cli-cf-camera.term'
+      blocked-source
+      'cloudflare'
+      'json'
+      false
+      false
+  want hold, non-strict.ok
+  want hold, is-equal(non-strict.exit-code, 0)
+  want hold, text-contains(non-strict.output, '"provider_status":"unavailable"')
+  want hold, text-contains(non-strict.output, '"rejected_fallback":"browser"')
+
+  save strict-fail
+    evaluate-show-capabilities-source
+      workspace
+      '{workspace}/tmp/cap-cli-cf-camera.term'
+      blocked-source
+      'cloudflare'
+      'json'
+      true
+      true
+  want hold, not(strict-fail.ok)
+  want hold, is-equal(strict-fail.exit-code, 1)
+  want hold, text-contains(strict-fail.output, '"kind":"unavailable-required"')
+
+  # Direct formatters produce valid JSON and readable line output
+  save empty-runtimes, like list, like text
+    make list
+  save cf-environment, make native-env.cloudflare
+  save synthetic-ledger
+    capability-ledger-from-runtimes(empty-runtimes, cf-environment)
+  want hold, json-is-object(json-parse(format-capability-ledger-json(synthetic-ledger, false)))
+  want hold, text-contains(format-capability-ledger-line(synthetic-ledger, false), 'target    cloudflare (edge-worker)')
