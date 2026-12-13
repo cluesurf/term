@@ -1509,7 +1509,7 @@ task in-scope
 
   like boolean
 
-  back or(state.declared.has(name), state.bound.has(name))
+  back or(state.declared.has(name), or(state.bound.has(name), state.fixed.has(name)))
 
 task copy-names
   take names
@@ -1526,6 +1526,32 @@ task copy-names
   walk names.keys()
     take one
     save out.{one}, true
+  back out
+
+task copy-names-without
+  take names
+    like hash
+      like text
+      like boolean
+  take excluded, like list, like text
+
+  like hash
+    like text
+    like boolean
+
+  save out, make hash
+
+  walk names.keys()
+    take one
+    save skip, false
+    walk excluded
+      take item
+      fork test, is-equal(item, one)
+        hold
+          save skip, true
+    fork test, not(skip)
+      hold
+        save out.{one}, true
   back out
 
 # ---- reading through the grammar ----
@@ -1767,7 +1793,8 @@ task is-list-type
       back false
 
 # a type written as one phrase: `stack number` is `stack` applied to `number`,
-# `list number` is the native array, `hash text number` is the native map
+# `list maybe text` nests right-associatively as `list<maybe<text>>`,
+# and legacy `hash text number` stays accepted during Stage 0
 task phrase-type
   take state, like mint-state
   take phrase, like text
@@ -1806,16 +1833,174 @@ task phrase-type
         make map
           bind key, key-type
           bind value, phrase-type(state, join(rest, ' '))
-  save applied, make list
-  save index, 0
+  save rest-words, make list
+  save index, 1
 
-  walk words
-    take word
-    fork test, is-above(index, 0)
-      hold
-        push(applied, phrase-type(state, word))
-    save index, add(index, 1)
+  walk test
+    hook test, is-below(index, words.length)
+    hook hold
+      push(rest-words, get(words, index))
+      save index, add(index, 1)
+  save applied, make list
+  push(applied, phrase-type(state, join(rest-words, ' ')))
   back named-type(name, applied, make list)
+
+# build a type directly from a parsed CST node inside `like`:
+#
+# - space nests a single type argument right-associatively (`list maybe text`)
+# - comma separates sibling type arguments (`hash text, number`, `map the-key, list maybe text`)
+# - legacy flat `hash text number` stays accepted during Stage 0
+task type-from-type-node
+  take state, like mint-state
+  take type-node, like node
+
+  like type
+
+  mark private
+
+  sift type-node
+    case group
+      link nodes, name kids
+      fork test, is-equal(kids.length, 0)
+        hold
+          back unknown-type()
+      save head-name, text-or-empty(word-of(get(kids, 0)))
+      fork test, and(is-equal(head-name, 'like'), is-minimum(kids.length, 2))
+        hold
+          fork test, is-equal(kids.length, 2)
+            hold
+              back type-from-type-node(state, get(kids, 1))
+          save inner-head, text-or-empty(word-of(get(kids, 1)))
+          save inner-args, make list
+          save inner-index, 2
+          walk test
+            hook test, is-below(inner-index, kids.length)
+            hook hold
+              push(inner-args, type-from-type-node(state, get(kids, inner-index)))
+              save inner-index, add(inner-index, 1)
+          back build-applied-type(state, inner-head, inner-args)
+      fork test, is-equal(kids.length, 1)
+        hold
+          fork test, and(is-equal(head-name, 'list'), not(state.words.has(head-name)))
+            hold
+              back make array, bind element, free-unknown-type()
+          fork test, and(is-equal(head-name, 'hash'), not(state.words.has(head-name)))
+            hold
+              back
+                make map
+                  bind key, free-unknown-type()
+                  bind value, free-unknown-type()
+          back word-type(state, head-name)
+      fork test, and(is-equal(head-name, 'hash'), and(not(state.words.has(head-name)), is-equal(kids.length, 2)))
+        hold
+          save single-child, get(kids, 1)
+          sift single-child
+            case group
+              link nodes, name sub-kids
+              fork test, is-minimum(sub-kids.length, 2)
+                hold
+                  save flat-key, word-type(state, text-or-empty(word-of(get(sub-kids, 0))))
+                  save flat-value, type-from-type-node(state, get(sub-kids, 1))
+                  back
+                    make map
+                      bind key, flat-key
+                      bind value, flat-value
+            case text
+              sift text-node-body(single-child)
+                case some
+                  link flat-value-phrase
+                  back
+                    make map
+                      bind key, word-type(state, 'text')
+                      bind value, phrase-type(state, flat-value-phrase)
+                case none
+                  save nothing, 0
+            miss save nothing, 0
+      save built-args, make list
+      save arg-index, 1
+      walk test
+        hook test, is-below(arg-index, kids.length)
+        hook hold
+          push(built-args, type-from-type-node(state, get(kids, arg-index)))
+          save arg-index, add(arg-index, 1)
+      back build-applied-type(state, head-name, built-args)
+    case text
+      sift text-node-body(type-node)
+        case some
+          link body-phrase
+          back phrase-type(state, body-phrase)
+        case none
+          back unknown-type()
+    miss
+      save bare, text-or-empty(word-of(type-node))
+      fork test, is-equal(bare, '')
+        hold
+          back unknown-type()
+      fork test, and(is-equal(bare, 'list'), not(state.words.has(bare)))
+        hold
+          back make array, bind element, free-unknown-type()
+      fork test, and(is-equal(bare, 'hash'), not(state.words.has(bare)))
+        hold
+          back
+            make map
+              bind key, free-unknown-type()
+              bind value, free-unknown-type()
+      back word-type(state, bare)
+
+task text-node-body
+  take item, like node
+
+  like maybe, like text
+
+  mark private
+
+  sift item
+    case text
+      link parts, name text-parts
+      save joined, ''
+      walk text-parts
+        take part
+        sift part
+          case chunk
+            link text, name chunk-text
+            save joined, '{joined}{chunk-text}'
+          miss save nothing, 0
+      fork test, is-unequal(joined, '')
+        hold
+          back make some, joined
+      back make none
+    miss back make none
+
+task build-applied-type
+  take state, like mint-state
+  take head-name, like text
+  take built-args, like list, like type
+
+  like type
+
+  mark private
+
+  fork test, and(is-equal(head-name, 'list'), not(state.words.has(head-name)))
+    hold
+      fork test, is-above(built-args.length, 0)
+        hold
+          back make array, bind element, get(built-args, 0)
+      back make array, bind element, free-unknown-type()
+  fork test, and(is-equal(head-name, 'hash'), not(state.words.has(head-name)))
+    hold
+      save key-out, free-unknown-type()
+      save value-out, free-unknown-type()
+      fork test, is-above(built-args.length, 0)
+        hold
+          save key-out, get(built-args, 0)
+      fork test, is-above(built-args.length, 1)
+        hold
+          save value-out, get(built-args, 1)
+      back
+        make map
+          bind key, key-out
+          bind value, value-out
+  back named-type(head-name, built-args, make list)
 
 task named-type
   take name, like text
@@ -1939,6 +2124,7 @@ task type-of-heads
   refuse-like-values(state, value)
   save name, ''
   save applied, make list
+  save inline-type-args, make list
   save call-value-args, make list
   save call-form, first-at(value, 'call')
 
@@ -1986,25 +2172,89 @@ task type-of-heads
                       save k, add(k, 1)
                 miss save name, known
             case none
-              save words, split(known, ' ')
-              save name, get(words, 0)
-              save index, 0
-              walk words
-                take word
-                fork test, is-above(index, 0)
-                  hold
-                    push(applied, word)
-                save index, add(index, 1)
-              # `like sort u`: the level word rides as a value-arg so
-              # `kernel-type-at` reads `Sort u`
-              fork test, and(is-equal(name, 'sort'), is-above(applied.length, 0))
+              save parsed-from-node, false
+              sift name-val
+                case some
+                  link held-name
+                  sift node-of(held-name)
+                    case some
+                      link raw-type-node
+                      sift raw-type-node
+                        case group
+                          link nodes, name type-kids
+                          fork test, is-minimum(type-kids.length, 2)
+                            hold
+                              save parsed-from-node, true
+                              save name, text-or-empty(word-of(get(type-kids, 0)))
+                              # `like sort u`: the level word rides as a value-arg so
+                              # `kernel-type-at` reads `Sort u`
+                              fork test, is-equal(name, 'sort')
+                                hold
+                                  save level-var
+                                    make variable
+                                      bind name, text-or-empty(word-of(get(type-kids, 1)))
+                                      bind span, span-of(value)
+                                  push(call-value-args, level-var)
+                                miss
+                                  # legacy flat `like hash text number` when given a single space-chained child
+                                  save handled-flat-hash, false
+                                  fork test
+                                    and is-equal(name, 'hash')
+                                      and(not(state.words.has(name)), is-equal(type-kids.length, 2))
+                                    hold
+                                      save single-kid, get(type-kids, 1)
+                                      sift single-kid
+                                        case group
+                                          link nodes, name flat-kids
+                                          fork test, is-minimum(flat-kids.length, 2)
+                                            hold
+                                              save handled-flat-hash, true
+                                              push(inline-type-args, word-type(state, text-or-empty(word-of(get(flat-kids, 0)))))
+                                              push(inline-type-args, type-from-type-node(state, get(flat-kids, 1)))
+                                        case text
+                                          sift text-node-body(single-kid)
+                                            case some
+                                              link flat-value-phrase
+                                              save handled-flat-hash, true
+                                              push(inline-type-args, word-type(state, 'text'))
+                                              push(inline-type-args, phrase-type(state, flat-value-phrase))
+                                            case none
+                                              save nothing, 0
+                                        miss save nothing, 0
+                                  fork test, not(handled-flat-hash)
+                                    hold
+                                      save kid-index, 1
+                                      walk test
+                                        hook test, is-below(kid-index, type-kids.length)
+                                        hook hold
+                                          push(inline-type-args, type-from-type-node(state, get(type-kids, kid-index)))
+                                          save kid-index, add(kid-index, 1)
+                        miss save nothing, 0
+                    case none
+                      save nothing, 0
+                case none
+                  save nothing, 0
+              fork test, not(parsed-from-node)
                 hold
-                  save level-var
-                    make variable
-                      bind name, get(applied, 0)
-                      bind span, span-of(value)
-                  push(call-value-args, level-var)
-                  save applied, make list
+                  save words, split(known, ' ')
+                  save name, get(words, 0)
+                  save index, 0
+                  walk words
+                    take word
+                    fork test, is-above(index, 0)
+                      hold
+                        push(applied, word)
+                    save index, add(index, 1)
+                  # `like sort u`: the level word rides as a value-arg so
+                  # `kernel-type-at` reads `Sort u`
+                  fork test, and(is-equal(name, 'sort'), is-above(applied.length, 0))
+                    hold
+                      save level-var
+                        make variable
+                          bind name, get(applied, 0)
+                          bind span, span-of(value)
+                      push(call-value-args, level-var)
+                      save applied, make list
         case none
           # bare `like` or `like, rank u`: the type universe (`Type` / `Type u`)
           save name, 'type'
@@ -2045,16 +2295,21 @@ task type-of-heads
   fork test, and(is-equal(name, 'list'), not(state.words.has(name)))
     hold
       save element, type-or-free(type-at(children, 0))
-      fork test, and(is-equal(children.length, 0), is-above(applied.length, 0))
+      fork test, and(is-equal(children.length, 0), is-above(inline-type-args.length, 0))
         hold
-          save element, phrase-type(state, join(applied, ' '))
+          save element, get(inline-type-args, 0)
+        miss
+          fork test, and(is-equal(children.length, 0), is-above(applied.length, 0))
+            hold
+              save element, phrase-type(state, join(applied, ' '))
       save built, make array, bind element, element
       back make some, built
   fork test, and(is-equal(name, 'hash'), not(state.words.has(name)))
     hold
-      # `like hash` takes its key and value as bare type arguments (`like hash K V`)
-      # or indented sibling `like` children. Comma-chaining
-      # (`like hash, like K, like V`) nests `V` inside `K` and is refused
+      # `like hash` takes its key and value as comma-separated type arguments
+      # (`like hash K, V`), legacy flat arguments (`like hash K V`), or indented
+      # sibling `like` children. Comma-chaining (`like hash, like K, like V`) nests
+      # `V` inside `K` and is refused
       save child-values, at(value, 'child')
       fork test, is-equal(children.length, 1)
         hold
@@ -2063,24 +2318,31 @@ task type-of-heads
           fork test, is-above(at(first-child, 'child').length, 0)
             hold
               save hint
-                'indent sibling `like` lines under `like hash`: `like hash` over indented `like K` and `like V`'
+                'indent sibling `like` lines under `like hash` or write `like hash K, V`'
               push-problem state
                 span-of(value)
-                '`like hash` takes its key and value as indented sibling `like` lines, not comma-chained (`like hash, like K, like V` nests `V` inside `K`)'
+                '`like hash` takes its key and value as indented sibling `like` lines or `like hash K, V`, not comma-chained (`like hash, like K, like V` nests `V` inside `K`)'
                 make some, hint
       save key-type, type-or-free(type-at(children, 0))
       save value-type, type-or-free(type-at(children, 1))
-      fork test, and(is-equal(children.length, 0), is-minimum(applied.length, 2))
+      fork test, and(is-equal(children.length, 0), is-above(inline-type-args.length, 0))
         hold
-          save key-type, phrase-type(state, get(applied, 0))
-          save value-words, make list
-          save value-index, 1
-          walk test
-            hook test, is-below(value-index, applied.length)
-            hook hold
-              push(value-words, get(applied, value-index))
-              save value-index, add(value-index, 1)
-          save value-type, phrase-type(state, join(value-words, ' '))
+          save key-type, get(inline-type-args, 0)
+          fork test, is-above(inline-type-args.length, 1)
+            hold
+              save value-type, get(inline-type-args, 1)
+        miss
+          fork test, and(is-equal(children.length, 0), is-minimum(applied.length, 2))
+            hold
+              save key-type, phrase-type(state, get(applied, 0))
+              save value-words, make list
+              save value-index, 1
+              walk test
+                hook test, is-below(value-index, applied.length)
+                hook hold
+                  push(value-words, get(applied, value-index))
+                  save value-index, add(value-index, 1)
+              save value-type, phrase-type(state, join(value-words, ' '))
       save built
         make map
           bind key, key-type
@@ -2182,11 +2444,11 @@ task type-of-heads
       back make some, base
   fork test
     and is-type-name(name)
-      and(is-equal(applied.length, 0), and(is-equal(children.length, 0), is-equal(call-value-args.length, 0)))
+      and(is-equal(applied.length, 0), and(is-equal(inline-type-args.length, 0), and(is-equal(children.length, 0), is-equal(call-value-args.length, 0))))
     hold
       save base, word-type(state, name)
       back make some, base
-  # A `head` under a `like` is either a TYPE argument or a VALUE index: a type lands
+  # A `head` or `suit` under a `like` is either a TYPE argument or a VALUE index: a type lands
   # at a name or a nested `like`, a value
   # at `seed`. `like vec / head a / head / read count` is `vec a count`
   save heads, make list
@@ -2200,9 +2462,12 @@ task type-of-heads
         push(heads, head-form)
   save args, make list
 
-  walk applied
-    take word
-    push(args, phrase-type(state, word))
+  walk inline-type-args
+    take inline-arg
+    push(args, inline-arg)
+  fork test, is-above(applied.length, 0)
+    hold
+      push(args, phrase-type(state, join(applied, ' ')))
   walk children
     take child
     sift child
@@ -2883,16 +3148,24 @@ task scoped-flow
 
   save enclosing, state.declared
   save outer, state.bound
+  save enclosing-fixed, state.fixed
+  save enclosing-local, state.local-scope
   save state.declared, copy-names(enclosing)
   save widened, copy-names(outer)
+  save inner-local, make hash
 
   walk binds
     take one
     save widened.{one}, true
+    save inner-local.{one}, true
   save state.bound, widened
+  save state.fixed, copy-names-without(enclosing-fixed, binds)
+  save state.local-scope, inner-local
   save body, state.flow(values)
   save state.declared, enclosing
   save state.bound, outer
+  save state.fixed, enclosing-fixed
+  save state.local-scope, enclosing-local
   back body
 
 # ---- the lean surface ----
@@ -3602,11 +3875,17 @@ task open-call-of
   save has-dynamic, is-some-expression(dynamic-callee)
 
   # THE COMMA TRAP: a statement head whose own rule refused the line arrives here as
-  # a callee. `host` is the one
-  # statement word a task may also be named
+  # a callee. `host`, `flex`, and `firm` may also be user-defined task names
   fork test
     and not(has-dynamic)
-      and(is-flow-head(plain), not(and(is-equal(plain, 'host'), state.host-task)))
+      and
+        is-flow-head(plain)
+        not
+          or
+            and(is-equal(plain, 'host'), state.host-task)
+            or
+              and(is-equal(plain, 'flex'), state.named.has('flex'))
+              and(is-equal(plain, 'firm'), state.named.has('firm'))
     hold
       comma-trap(state, plain, where)
       back make none
@@ -4347,13 +4626,19 @@ task closure-of
   # stays the closure's
   save outer, state.bound
   save enclosing, state.declared
+  save enclosing-fixed, state.fixed
+  save enclosing-local, state.local-scope
   save widened, copy-names(outer)
+  save closure-local, make hash
 
   walk param-names
     take name
     save widened.{name}, true
+    save closure-local.{name}, true
   save state.bound, widened
-  save state.declared, copy-names(enclosing)
+  save state.declared, copy-names-without(enclosing, param-names)
+  save state.fixed, copy-names-without(enclosing-fixed, param-names)
+  save state.local-scope, closure-local
   # Strip any leading childless `halt <form>` raise-bound lines on a closure,
   # matching `function-built` in minting-flow.term so they are not compiled as
   # runtime `throw` statements at the start of the body.
@@ -4388,6 +4673,8 @@ task closure-of
   save body, state.flow(closure-steps)
   save state.bound, outer
   save state.declared, enclosing
+  save state.fixed, enclosing-fixed
+  save state.local-scope, enclosing-local
 
   back
     make closure

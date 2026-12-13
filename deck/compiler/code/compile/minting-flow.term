@@ -40,6 +40,7 @@ load ../parser/diagnostic
   find span
   find diagnose
   find diagnostic-input
+  find nearest
 
 load ../parser/member-path
   find has-member-separator
@@ -130,6 +131,7 @@ load ./minting-values
   find minted-form
   find node-of
   find copy-names
+  find copy-names-without
 
 load ./node-query
   find arm-binds
@@ -591,6 +593,18 @@ task form-statement
         hold
           save returned, expression-of(state, first-at(held, 'seed'))
       back one-statement(return-statement(returned, where))
+  fork test, is-equal(form, 'firm-match')
+    hold
+      back firm-match-of(state, value, where)
+  fork test, is-equal(form, 'firm')
+    hold
+      back firm-of(state, value, where)
+  fork test, is-equal(form, 'flex-match')
+    hold
+      back flex-match-of(state, value, where)
+  fork test, is-equal(form, 'flex')
+    hold
+      back flex-of(state, value, where)
   # `save x, sift <value>`: `x` declared, then the `sift` with every arm that gives
   # a value assigning it
   fork test, is-equal(form, 'save-match')
@@ -612,7 +626,26 @@ task form-statement
                   link cases, name match-cases
                   link otherwise, name match-otherwise
                   check-mixed-member-path(state, name, where)
-                  save existing, or(has-member-separator(name), state.declared.has(name))
+                  save is-place, has-member-separator(name)
+                  fork test, and(not(is-place), state.fixed.has(name))
+                    hold
+                      push-problem state
+                        where
+                        '"{name}" is a fixed binding (`firm`/`host`) and cannot be reassigned'
+                        make some, 'change the declaration of `{name}` to `flex` if it needs to change'
+                      back no-statements()
+                  save existing, or(is-place, state.declared.has(name))
+                  fork test, and(state.strict-bindings, not(existing))
+                    hold
+                      fork test, and(not(is-place), state.module-fixed.has(name))
+                        hold
+                          push-problem state
+                            where
+                            '"{name}" is a module-level fixed binding (`firm`/`host`) and cannot be reassigned'
+                            make some, 'declare a local mutable binding with `flex {name}, ...`'
+                          back no-statements()
+                      refuse-unbound-save(state, name, where)
+                      back no-statements()
                   save state.declared.{name}, true
                   save cases, make list
                   walk match-cases
@@ -635,9 +668,10 @@ task form-statement
                   fork test, existing
                     hold
                       back one-statement(rebuilt)
+                  save declared, type-of(state, first-at(held, 'like'))
                   save out, make list
                   push out
-                    let-statement(name, unit-value(where), true, no-type(), where)
+                    let-statement(name, unit-value(where), true, declared, where)
                   push(out, rebuilt)
                   back out
                 miss back one-statement(built)
@@ -998,10 +1032,512 @@ task ending-returned
       back out
     miss back body
 
-# `save x, <value>`: the first declares, a later one (or a slashed name) assigns. A
-# NEW local whose value reads its own
-# name reads something OUTSIDE this scope, so it takes a fresh name and `flow-of`
-# renames the uses after it
+# visible binding names in the current scope for typo suggestions
+task binding-candidates
+  take state, like mint-state
+
+  like list, like text
+
+  mark private
+
+  save out, make list
+  save seen, make hash
+
+  walk state.declared.keys()
+    take candidate
+    fork test, not(seen.has(candidate))
+      hold
+        save seen.{candidate}, true
+        push(out, candidate)
+  walk state.bound.keys()
+    take candidate
+    fork test, not(seen.has(candidate))
+      hold
+        save seen.{candidate}, true
+        push(out, candidate)
+  walk state.fixed.keys()
+    take candidate
+    fork test, not(seen.has(candidate))
+      hold
+        save seen.{candidate}, true
+        push(out, candidate)
+  walk state.module-fixed.keys()
+    take candidate
+    fork test, not(seen.has(candidate))
+      hold
+        save seen.{candidate}, true
+        push(out, candidate)
+  back out
+
+# refuse an undeclared `save` target in strict mode, offering a Levenshtein typo
+# suggestion first and a deliberate `flex` declaration second
+task refuse-unbound-save
+  take state, like mint-state
+  take name, like text
+  take where, like span
+
+  like void
+
+  mark private
+
+  save close, ''
+
+  fork
+    mark unsafe
+    save close, nearest(name, binding-candidates(state))
+  halt take
+    take ignored
+    save close, ''
+  save message, 'no writable binding named `{name}`'
+  save hint, 'declare a new mutable binding with `flex {name}, <value>`'
+
+  fork test, is-unequal(close, '')
+    hold
+      save message, 'no writable binding named `{name}`. Did you mean `{close}`?'
+      save hint
+        'check the spelling of `{close}`, or declare a new mutable binding with `flex {name}, <value>`'
+  push-problem state
+    where
+    message
+    make some, hint
+
+# whether a statement-position `firm(...)`, `flex(...)`, or `host(...)` is a
+# parenthesized call rather than a declaration
+task binding-call-if-paren
+  take state, like mint-state
+  take value, like minted
+  take keyword, like text
+  take where, like span
+
+  like maybe, like list, like statement
+
+  mark private
+
+  sift node-of(value)
+    case some
+      link one
+      sift one
+        case group
+          save first, make none
+          fork test, is-above(nodes.length, 0)
+            hold
+              save first-node, get(nodes, 0)
+              save first, make some, first-node
+          fork test, opens-paren(first)
+            hold
+              sift expression-from-node(state, one, where)
+                case some
+                  link call
+                  save built-call, one-statement(expression-statement(call, where))
+                  back make some, built-call
+                case none
+                  refuse state
+                    value
+                    '`{keyword}(...)` is a call to a task named `{keyword}`, and its arguments could not be read'
+                  save empty-call, no-statements()
+                  back make some, empty-call
+        miss save nothing, 0
+    case none
+      save nothing, 0
+  back make none
+
+# shared initializer lowering for `firm`, `flex`, and `host`:
+#
+# - one expression against a non-list type -> that expression
+# - one literal against `like list` -> singleton array
+# - one list-valued expression against `like list` -> that expression directly
+# - several sibling values (including multiline comma rows) -> array in source order
+task initializer-of
+  take state, like mint-state
+  take value, like minted
+  take declared, like maybe, like type
+  take where, like span
+
+  like maybe, like expression
+
+  mark private
+
+  save held, make some, value
+  save values, make list
+
+  walk at(held, 'seed')
+    take entry
+    sift expression-of(state, make some, entry)
+      case some
+        link built
+        push(values, built)
+      case none
+        save nothing, 0
+  fork test, is-equal(values.length, 0)
+    hold
+      back make none
+  save one-literal, false
+
+  fork test, is-equal(values.length, 1)
+    hold
+      save only, get(values, 0)
+      sift only
+        case string
+          save one-literal, true
+        case integer
+          save one-literal, true
+        case float
+          save one-literal, true
+        case boolean
+          save one-literal, true
+        case record
+          save one-literal, true
+        miss save nothing, 0
+  save listed, and(is-array-type(declared), one-literal)
+
+  fork test, or(listed, is-above(values.length, 1))
+    hold
+      save built-array
+        make array
+          bind items, values
+          bind span, where
+      back make some, built-array
+  save first-value, get(values, 0)
+  back make some, first-value
+
+# literal type fallback for unannotated module-level fixed bindings
+task literal-type-of
+  take init, like expression
+
+  like maybe, like type
+
+  mark private
+
+  sift init
+    case integer
+      back some-type(named-type-of('integer'))
+    case float
+      back some-type(named-type-of('float'))
+    case string
+      back some-type(named-type-of('text'))
+    case boolean
+      back some-type(named-type-of('boolean'))
+    miss back make none
+
+# `firm x, <value>`: fixed binding at module or local scope
+task firm-of
+  take state, like mint-state
+  take value, like minted
+  take where, like span
+
+  like list, like statement
+
+  mark private
+
+  sift binding-call-if-paren(state, value, 'firm', where)
+    case some
+      link call-statements
+      back call-statements
+    case none
+      save nothing, 0
+  save held, make some, value
+
+  sift word-at(held, 'name')
+    case none
+      refuse state
+        value
+        '`firm` requires a binding name (`firm <name>, <value>`)'
+      back no-statements()
+    case some
+      link name
+      fork test, or(has-member-separator(name), contains(name, '\{'))
+        hold
+          push-problem state
+            where
+            'a `firm` declaration needs a plain name, not `{name}`'
+            make some, 'use `save {name}, <value>` to update a writable field or index'
+          back no-statements()
+      fork test, and(state.in-body, state.local-scope.has(name))
+        hold
+          push-problem state
+            where
+            '`{name}` is already declared in this scope'
+            make some, 'give the second value its own name, or declare the first with `flex` and update it with `save {name}`'
+          back no-statements()
+      save declared, type-of(state, first-at(held, 'like'))
+      sift initializer-of(state, value, declared, where)
+        case none
+          push-problem state
+            where
+            '`firm {name}` requires an initial value'
+            make some, 'provide an initial value (or `make list` for a typed empty list)'
+          back no-statements()
+        case some
+          link init
+          save local, name
+          fork test, and(state.in-body, reads-variable(init, name))
+            hold
+              save state.shadows, add(state.shadows, 1)
+              save local, '{name}__{state.shadows}'
+              save fresh
+                make shadow
+                  bind from, name
+                  bind to, local
+              save state.shadowed, make some, fresh
+          fork test, state.in-body
+            hold
+              save state.bound.{name}, true
+              save state.fixed.{name}, true
+              save state.local-scope.{name}, true
+            miss
+              save state.module-fixed.{name}, true
+              sift declared
+                case none
+                  save declared, literal-type-of(init)
+                case some
+                  save nothing, 0
+          back one-statement(let-statement(local, init, false, declared, where))
+
+# `flex x, <value>`: mutable binding at local scope only
+task flex-of
+  take state, like mint-state
+  take value, like minted
+  take where, like span
+
+  like list, like statement
+
+  mark private
+
+  sift binding-call-if-paren(state, value, 'flex', where)
+    case some
+      link call-statements
+      back call-statements
+    case none
+      save nothing, 0
+  save held, make some, value
+
+  fork test, not(state.in-body)
+    hold
+      push-problem state
+        where
+        '`flex` is only allowed inside a task or closure body, not at module scope'
+        make some, 'use `firm` for a fixed module-level binding'
+      back no-statements()
+  sift word-at(held, 'name')
+    case none
+      refuse state
+        value
+        '`flex` requires a binding name (`flex <name>, <value>`)'
+      back no-statements()
+    case some
+      link name
+      fork test, or(has-member-separator(name), contains(name, '\{'))
+        hold
+          push-problem state
+            where
+            'a `flex` declaration needs a plain name, not `{name}`'
+            make some, 'use `save {name}, <value>` to update a writable field or index'
+          back no-statements()
+      fork test, state.local-scope.has(name)
+        hold
+          push-problem state
+            where
+            '`{name}` is already declared in this scope'
+            make some, 'use `save {name}, <value>` to change its value'
+          back no-statements()
+      save declared, type-of(state, first-at(held, 'like'))
+      sift initializer-of(state, value, declared, where)
+        case none
+          push-problem state
+            where
+            '`flex {name}` requires an initial value'
+            make some, 'provide an initial value (or `make list` for a typed empty list)'
+          back no-statements()
+        case some
+          link init
+          save local, name
+          fork test, reads-variable(init, name)
+            hold
+              save state.shadows, add(state.shadows, 1)
+              save local, '{name}__{state.shadows}'
+              save fresh
+                make shadow
+                  bind from, name
+                  bind to, local
+              save state.shadowed, make some, fresh
+          save state.declared.{name}, true
+          save state.local-scope.{name}, true
+          fork test, state.fixed.has(name)
+            hold
+              save remove-list, make list
+              push(remove-list, name)
+              save state.fixed, copy-names-without(state.fixed, remove-list)
+          back one-statement(let-statement(local, init, true, declared, where))
+
+# `firm x, sift <value>`: evaluate arms into a compiler-private temporary, then bind
+# one fixed `let` (`mutable: false`) so the final `firm` symbol is never written to
+task firm-match-of
+  take state, like mint-state
+  take value, like minted
+  take where, like span
+
+  like list, like statement
+
+  mark private
+
+  save held, make some, value
+
+  sift word-at(held, 'name')
+    case none
+      refuse state
+        value
+        '`firm` requires a binding name (`firm <name>, sift <value>`)'
+      back no-statements()
+    case some
+      link name
+      fork test, or(has-member-separator(name), contains(name, '\{'))
+        hold
+          push-problem state
+            where
+            'a `firm` declaration needs a plain name, not `{name}`'
+            make some, 'use `save {name}, sift ...` to update a writable field'
+          back no-statements()
+      fork test, and(state.in-body, state.local-scope.has(name))
+        hold
+          push-problem state
+            where
+            '`{name}` is already declared in this scope'
+            make some, 'give the second value its own name'
+          back no-statements()
+      save declared, type-of(state, first-at(held, 'like'))
+      sift match-of(state, value)
+        case none
+          back no-statements()
+        case some
+          link built
+          sift built
+            case match
+              link subject, name match-subject
+              link cases, name match-cases
+              link otherwise, name match-otherwise
+              save state.shadows, add(state.shadows, 1)
+              save temporary-name, '__firm_{name}_{state.shadows}'
+              save cases, make list
+              walk match-cases
+                take arm
+                push(cases, with-arm-body(arm, ending-assigned(arm.body, temporary-name)))
+              save otherwise, make none
+              sift match-otherwise
+                case some
+                  link arms
+                  save assigned, ending-assigned(arms, temporary-name)
+                  save otherwise, make some, assigned
+                case none
+                  save nothing, 0
+              save rebuilt
+                make match
+                  bind subject, match-subject
+                  bind cases, cases
+                  bind otherwise, otherwise
+                  bind span, statement-span(built)
+              fork test, state.in-body
+                hold
+                  save state.bound.{name}, true
+                  save state.fixed.{name}, true
+                  save state.local-scope.{name}, true
+                miss
+                  save state.module-fixed.{name}, true
+              save out, make list
+              push out
+                let-statement(temporary-name, unit-value(where), true, declared, where)
+              push(out, rebuilt)
+              push out
+                let-statement(name, variable-value(temporary-name, where), false, declared, where)
+              back out
+            miss back one-statement(built)
+
+# `flex x, sift <value>`: declare one mutable local and assign each value-producing arm
+task flex-match-of
+  take state, like mint-state
+  take value, like minted
+  take where, like span
+
+  like list, like statement
+
+  mark private
+
+  save held, make some, value
+
+  fork test, not(state.in-body)
+    hold
+      push-problem state
+        where
+        '`flex` is only allowed inside a task or closure body, not at module scope'
+        make some, 'use `firm` for a fixed module-level binding'
+      back no-statements()
+  sift word-at(held, 'name')
+    case none
+      refuse state
+        value
+        '`flex` requires a binding name (`flex <name>, sift <value>`)'
+      back no-statements()
+    case some
+      link name
+      fork test, or(has-member-separator(name), contains(name, '\{'))
+        hold
+          push-problem state
+            where
+            'a `flex` declaration needs a plain name, not `{name}`'
+            make some, 'use `save {name}, sift ...` to update a writable field'
+          back no-statements()
+      fork test, state.local-scope.has(name)
+        hold
+          push-problem state
+            where
+            '`{name}` is already declared in this scope'
+            make some, 'use `save {name}, sift ...` to change its value'
+          back no-statements()
+      save declared, type-of(state, first-at(held, 'like'))
+      sift match-of(state, value)
+        case none
+          back no-statements()
+        case some
+          link built
+          sift built
+            case match
+              link subject, name match-subject
+              link cases, name match-cases
+              link otherwise, name match-otherwise
+              save cases, make list
+              walk match-cases
+                take arm
+                push(cases, with-arm-body(arm, ending-assigned(arm.body, name)))
+              save otherwise, make none
+              sift match-otherwise
+                case some
+                  link arms
+                  save assigned, ending-assigned(arms, name)
+                  save otherwise, make some, assigned
+                case none
+                  save nothing, 0
+              save rebuilt
+                make match
+                  bind subject, match-subject
+                  bind cases, cases
+                  bind otherwise, otherwise
+                  bind span, statement-span(built)
+              save state.declared.{name}, true
+              save state.local-scope.{name}, true
+              fork test, state.fixed.has(name)
+                hold
+                  save remove-list, make list
+                  push(remove-list, name)
+                  save state.fixed, copy-names-without(state.fixed, remove-list)
+              save out, make list
+              push out
+                let-statement(name, unit-value(where), true, declared, where)
+              push(out, rebuilt)
+              back out
+            miss back one-statement(built)
+
+# `save x, <value>`: the first declares in Stage 0 legacy mode, and a later one
+# (or a member/indexed path) assigns. In strict mode, `save` only assigns an
+# existing writable binding or place and refuses missing or fixed targets.
 task save-of
   take state, like mint-state
   take value, like minted
@@ -1013,6 +1549,7 @@ task save-of
 
   save held, make some, value
   save init, expression-of(state, first-at(held, 'seed'))
+  save has-like, has-minted(first-at(held, 'like'))
 
   sift word-at(held, 'name')
     case none
@@ -1022,6 +1559,17 @@ task save-of
       link name
       sift init
         case none
+          fork test, state.strict-bindings
+            hold
+              fork test, state.declared.has(name)
+                hold
+                  push-problem state
+                    where
+                    'an assignment to `{name}` needs a value and cannot carry a `like` type annotation'
+                    make some, 'move the type annotation to `flex {name}, like ...` and write `save {name}, <value>`'
+                  back no-statements()
+              refuse-unbound-save(state, name, where)
+              back no-statements()
           # no value: the declared type is still the local's type, so a later save
           # is checked against it rather than
           # giving the local its own (item 1208), and type-of refuses a value
@@ -1030,6 +1578,7 @@ task save-of
           check-mixed-member-path(state, name, where)
           save declared, type-of(state, first-at(held, 'like'))
           save state.declared.{name}, true
+          save state.local-scope.{name}, true
           back
             one-statement
               let-statement(name, unit-value(where), true, declared, where)
@@ -1037,6 +1586,13 @@ task save-of
           link known
           fork test, contains(name, '\{')
             hold
+              fork test, and(state.strict-bindings, has-like)
+                hold
+                  push-problem state
+                    where
+                    'an assignment to `{name}` cannot carry a `like` type annotation'
+                    make some, 'remove `like` from `save {name}`'
+                  back no-statements()
               sift dynamic-path(state, value, where)
                 case some
                   link dynamic
@@ -1044,11 +1600,38 @@ task save-of
                 case none
                   save nothing, 0
           check-mixed-member-path(state, name, where)
-          fork test, or(has-member-separator(name), state.declared.has(name))
+          save is-place, has-member-separator(name)
+          fork test, and(not(is-place), state.fixed.has(name))
             hold
+              push-problem state
+                where
+                '"{name}" is a fixed binding (`firm`/`host`) and cannot be reassigned'
+                make some, 'change the declaration of `{name}` to `flex` if it needs to change'
+              back no-statements()
+          fork test, or(is-place, state.declared.has(name))
+            hold
+              fork test, and(state.strict-bindings, has-like)
+                hold
+                  push-problem state
+                    where
+                    'an assignment to `{name}` uses the type declared for `{name}` and cannot carry `like`'
+                    make some, 'move the `like` annotation to the declaration of `{name}`'
+                  back no-statements()
               save target, read-path(name, where)
               back one-statement(assign-statement(target, known, where))
+          fork test, state.strict-bindings
+            hold
+              fork test, state.module-fixed.has(name)
+                hold
+                  push-problem state
+                    where
+                    '"{name}" is a module-level fixed binding (`firm`/`host`) and cannot be reassigned'
+                    make some, 'declare a local mutable binding with `flex {name}, <value>`'
+                  back no-statements()
+              refuse-unbound-save(state, name, where)
+              back no-statements()
           save state.declared.{name}, true
+          save state.local-scope.{name}, true
           save declared, type-of(state, first-at(held, 'like'))
           save local, name
           fork test, reads-variable(known, name)
@@ -2476,28 +3059,10 @@ task constant-of
   save where, span-of(held)
   save name-word, word-at(held, 'name')
 
-  sift node-of(value)
+  sift binding-call-if-paren(state, value, 'host', where)
     case some
-      link one
-      sift one
-        case group
-          save first, make none
-          fork test, is-above(nodes.length, 0)
-            hold
-              save first-node, get(nodes, 0)
-              save first, make some, first-node
-          fork test, opens-paren(first)
-            hold
-              sift expression-from-node(state, one, where)
-                case some
-                  link call
-                  back one-statement(expression-statement(call, where))
-                case none
-                  refuse state
-                    value
-                    '`host(...)` is a call to a task named `host`, and its arguments could not be read'
-                  back no-statements()
-        miss save nothing, 0
+      link call-statements
+      back call-statements
     case none
       save nothing, 0
   sift name-word
@@ -2518,9 +3083,16 @@ task constant-of
     hold
       refuse state
         value
-        'this file has a task named `host`, so `host {name}` reads both as a constant and as a call. Write `host({name}, ...)` or `call host` for the call, or `save {name}` for a local'
+        'this file has a task named `host`, so `host {name}` reads both as a constant and as a call. Write `host({name}, ...)` or `call host` for the call, or `flex {name}` for a local'
       back no-statements()
-  save state.bound.{name}, true
+  fork test, state.in-body
+    hold
+      save state.bound.{name}, true
+      save state.fixed.{name}, true
+      save state.local-scope.{name}, true
+    miss
+      save state.bound.{name}, true
+      save state.module-fixed.{name}, true
   save seed, first-at(held, 'seed')
   save declared, type-of(state, first-at(held, 'like'))
 
@@ -2540,70 +3112,26 @@ task constant-of
           bind type, declared
           bind span, where
       back one-statement(ambient)
-  # A `host` whose children are more `host` lines is an anonymous record. A `host`
-  # carrying SEVERAL values is a list.
-  # THE DECLARED TYPE DECIDES, NOT THE COUNT: one LITERAL under a `like list` is a
-  # one-element list
+  # A `host` whose children are more `host` lines is an anonymous record. Otherwise
+  # delegate to shared `initializer-of` (handling scalars, singletons under `like list`,
+  # and multiline list rows identically to `firm` and `flex`).
   save nested, forms-at(held, 'host')
-  save values, make list
-
-  walk at(held, 'seed')
-    take entry
-    sift expression-of(state, make some, entry)
-      case some
-        link built
-        push(values, built)
-      case none
-        save nothing, 0
-  save one-literal, false
-
-  fork test, is-equal(values.length, 1)
-    hold
-      save only, get(values, 0)
-      sift only
-        case string
-          save one-literal, true
-        case integer
-          save one-literal, true
-        case float
-          save one-literal, true
-        case boolean
-          save one-literal, true
-        case record
-          save one-literal, true
-        miss save nothing, 0
-  save listed, and(is-array-type(declared), one-literal)
   save init, unit-value(where)
 
   fork test, is-above(nested.length, 0)
     hold
       save init, anonymous-record(state, nested, where)
     miss
-      fork test, or(listed, is-above(values.length, 1))
-        hold
-          save init
-            make array
-              bind items, values
-              bind span, where
-        miss
-          fork test, is-above(values.length, 0)
-            hold
-              save init, get(values, 0)
+      sift initializer-of(state, value, declared, where)
+        case some
+          link built-init
+          save init, built-init
+        case none
+          save nothing, 0
   # With no `like`, the constant's type is the one its LITERAL names
-  save literal-type, make none
-  sift init
-    case integer
-      save literal-type, some-type(named-type-of('integer'))
-    case float
-      save literal-type, some-type(named-type-of('float'))
-    case string
-      save literal-type, some-type(named-type-of('text'))
-    case boolean
-      save literal-type, some-type(named-type-of('boolean'))
-    miss save nothing, 0
   sift declared
     case none
-      save declared, literal-type
+      save declared, literal-type-of(init)
     case some
       save nothing, 0
   back one-statement(let-statement(name, init, false, declared, where))
@@ -2905,14 +3433,20 @@ task function-built
   # enclosing body has bound
   save enclosing, state.declared
   save outer, state.bound
+  save enclosing-fixed, state.fixed
+  save enclosing-local, state.local-scope
   save enclosing-body, state.in-body
   save own, make hash
+  save own-local, make hash
 
   walk params
     take param
     save own.{param.name}, true
+    save own-local.{param.name}, true
   save state.declared, own
   save state.bound, make hash
+  save state.fixed, make hash
+  save state.local-scope, own-local
   save state.in-body, true
 
   # `task read-synchronously, name <read-file>` annotates the task with its host
@@ -2984,6 +3518,8 @@ task function-built
   save contract, contract-of(state, value)
   save state.declared, enclosing
   save state.bound, outer
+  save state.fixed, enclosing-fixed
+  save state.local-scope, enclosing-local
   save state.in-body, enclosing-body
   save generics, make list
 
