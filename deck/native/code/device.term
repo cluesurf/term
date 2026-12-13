@@ -1,14 +1,15 @@
-# Direct native OS device bindings for iOS (Swift) and Android (Kotlin) with zero JS
-# runtime.
+# Thin facade over the single authoritative `@term/application/view/*` native
+# device providers.
 #
-# Wraps Apple's official iOS frameworks (`UIKit`, `LocalAuthentication`, `Security`,
-# `UserNotifications`) behind one unified typed Term API. Operations without a real
-# OS host implementation fail closed instead of faking success or falling back into
-# process memory.
+# Every real OS capability (Keychain, Android Keystore, LocalAuthentication,
+# BiometricPrompt, pasteboard, haptics, notifications, share sheet) executes
+# through one shared provider layer beneath `@term/application/view/*` with zero
+# duplicate bindings, zero blocking semaphore waits, and zero silent fallback
+# into process memory.
 #
-# On `node` (and non-mobile test hosts), unit tests must explicitly opt in via
-# `enable-test-device-host` (and tear down via `disable-test-device-host`) to run
-# against the deterministic in-memory test host.
+# On `node` (and non-mobile test hosts), operations fail closed by default.
+# Unit tests opt in explicitly via `enable-test-device-host` and tear down via
+# `disable-test-device-host`.
 load @term/base/list
   find list
 
@@ -18,13 +19,43 @@ load @term/base/hash
 load @term/base/maybe
   find maybe
 
+load @term/base/result
+  find result
+
 load @term/base/text
-  find starts-with
-  find substring
   find trim
 
 load @term/base/exception
   find failure
+
+load @term/base/device
+  find authentication
+  find describe-native-problem
+  find native-problem
+
+load @term/application/view/hosted
+  find has-device-host
+
+load @term/application/view/vibration
+  find vibrate
+
+load @term/application/view/biometric
+  find authenticate
+
+load @term/application/view/secret
+  find read-secret
+  find write-secret
+  find remove-secret
+
+load @term/application/view/clipboard
+  find read-clipboard
+  find write-clipboard
+
+load @term/application/view/notification
+  find show-notification
+
+load @term/application/view/open
+  find share-text, name view-share-text
 
 # ---------------------------------------------------------------------------
 # Public typed forms
@@ -140,233 +171,20 @@ task shared-entries
   back device-state.shares
 
 # ---------------------------------------------------------------------------
-# Platform native bindings (Swift iOS + fail-closed Kotlin + non-mobile fallback)
-# ---------------------------------------------------------------------------
-bind native-trigger-haptic, take style, like text
-  like text
-  case swift
-    load 'UIKit'
-    role swift
-      ({
-        switch {style} {
-          case "light": UIImpactFeedbackGenerator(style: .light).impactOccurred();
-          case "medium": UIImpactFeedbackGenerator(style: .medium).impactOccurred();
-          case "heavy": UIImpactFeedbackGenerator(style: .heavy).impactOccurred();
-          case "success": UINotificationFeedbackGenerator().notificationOccurred(.success);
-          case "warning": UINotificationFeedbackGenerator().notificationOccurred(.warning);
-          default: UINotificationFeedbackGenerator().notificationOccurred(.error)
-        };
-        return "ok"
-      })()
-  case kotlin
-    role kotlin
-      run { "err:haptics unavailable without Android host context" }
-  case node
-    text '"__TERM_FALLBACK__"'
-  case browser
-    text '"__TERM_FALLBACK__"'
-  case rust
-    text '"__TERM_FALLBACK__"'
-
-bind native-authenticate-biometric, take reason, like text
-  like text
-  case swift
-    load 'LocalAuthentication'
-    load 'Foundation'
-    role swift
-      ({
-        let context = LAContext();
-        var evaluationError: NSError?;
-        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &evaluationError) else { return "err:" + (evaluationError?.localizedDescription ?? "unavailable") };
-        let semaphore = DispatchSemaphore(value: 0);
-        var outcome = "err:cancelled";
-        context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: {reason}) { ok, evalErr in
-          outcome = ok ? (context.biometryType == .faceID ? "ok:face-id" : "ok:touch-id") : "err:" + (evalErr?.localizedDescription ?? "failed");
-          semaphore.signal()
-        };
-        semaphore.wait();
-        return outcome
-      })()
-  case kotlin
-    role kotlin
-      run { "err:unavailable" }
-  case node
-    text '"__TERM_FALLBACK__"'
-  case browser
-    text '"__TERM_FALLBACK__"'
-  case rust
-    text '"__TERM_FALLBACK__"'
-
-bind native-secure-read, take key, like text
-  like text
-  case swift
-    load 'Security'
-    load 'Foundation'
-    role swift
-      ({
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: {key}, kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne];
-        var item: CFTypeRef?;
-        let status = SecItemCopyMatching(query as CFDictionary, &item);
-        if status == errSecSuccess, let data = item as? Data, let decoded = String(data: data, encoding: .utf8) { return "val:" + decoded };
-        if status == errSecItemNotFound { return "__TERM_NONE__" };
-        return "__TERM_ERR__:keychain read failed (" + String(status) + ")"
-      })()
-  case kotlin
-    role kotlin
-      run { "__TERM_ERR__:unavailable" }
-  case node
-    text '"__TERM_FALLBACK__"'
-  case browser
-    text '"__TERM_FALLBACK__"'
-  case rust
-    text '"__TERM_FALLBACK__"'
-
-bind native-secure-write, take key, like text
-  take value, like text
-  like text
-  case swift
-    load 'Security'
-    load 'Foundation'
-    role swift
-      ({
-        let data = Data({value}.utf8);
-        let baseQuery: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: {key}];
-        let deleteStatus = SecItemDelete(baseQuery as CFDictionary);
-        guard deleteStatus == errSecSuccess || deleteStatus == errSecItemNotFound else { return "err:keychain delete before write failed (" + String(deleteStatus) + ")" };
-        var addQuery = baseQuery;
-        addQuery[kSecValueData as String] = data;
-        let addStatus = SecItemAdd(addQuery as CFDictionary, nil);
-        if addStatus == errSecSuccess { return "ok" };
-        return "err:keychain write failed (" + String(addStatus) + ")"
-      })()
-  case kotlin
-    role kotlin
-      run { "err:secure storage unavailable without Android host context" }
-  case node
-    text '"__TERM_FALLBACK__"'
-  case browser
-    text '"__TERM_FALLBACK__"'
-  case rust
-    text '"__TERM_FALLBACK__"'
-
-bind native-secure-delete, take key, like text
-  like text
-  case swift
-    load 'Security'
-    load 'Foundation'
-    role swift
-      ({
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: {key}];
-        let status = SecItemDelete(query as CFDictionary);
-        if status == errSecSuccess || status == errSecItemNotFound { return "ok" };
-        return "err:keychain delete failed (" + String(status) + ")"
-      })()
-  case kotlin
-    role kotlin
-      run { "err:secure storage unavailable without Android host context" }
-  case node
-    text '"__TERM_FALLBACK__"'
-  case browser
-    text '"__TERM_FALLBACK__"'
-  case rust
-    text '"__TERM_FALLBACK__"'
-
-bind native-clipboard-read, like text
-  case swift
-    load 'UIKit'
-    text '("val:" + (UIPasteboard.general.string ?? ""))'
-  case kotlin
-    role kotlin
-      run { "__TERM_ERR__:clipboard unavailable without Android host context" }
-  case node
-    text '"__TERM_FALLBACK__"'
-  case browser
-    text '"__TERM_FALLBACK__"'
-  case rust
-    text '"__TERM_FALLBACK__"'
-
-bind native-clipboard-write, take value, like text
-  like text
-  case swift
-    load 'UIKit'
-    role swift
-      ({ UIPasteboard.general.string = {value}; return "ok" })()
-  case kotlin
-    role kotlin
-      run { "err:clipboard unavailable without Android host context" }
-  case node
-    text '"__TERM_FALLBACK__"'
-  case browser
-    text '"__TERM_FALLBACK__"'
-  case rust
-    text '"__TERM_FALLBACK__"'
-
-bind native-schedule-notification, take title, like text
-  take body, like text
-  take badge, like number
-  like text
-  case swift
-    load 'UserNotifications'
-    load 'Foundation'
-    role swift
-      ({
-        let content = UNMutableNotificationContent();
-        content.title = {title};
-        content.body = {body};
-        content.badge = NSNumber(value: {badge});
-        let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil);
-        UNUserNotificationCenter.current().add(request, withCompletionHandler: nil);
-        return "ok"
-      })()
-  case kotlin
-    role kotlin
-      run { "err:notifications unavailable without Android host context" }
-  case node
-    text '"__TERM_FALLBACK__"'
-  case browser
-    text '"__TERM_FALLBACK__"'
-  case rust
-    text '"__TERM_FALLBACK__"'
-
-bind native-share-text, take value, like text
-  take title, like text
-  like text
-  case swift
-    role swift
-      ({
-        _ = {value};
-        _ = {title};
-        return "err:share sheet unavailable without a presenting view controller"
-      })()
-  case kotlin
-    role kotlin
-      run { "err:share sheet unavailable without Android host context" }
-  case node
-    text '"__TERM_FALLBACK__"'
-  case browser
-    text '"__TERM_FALLBACK__"'
-  case rust
-    text '"__TERM_FALLBACK__"'
-
-# ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
-task require-test-device-host
+task fail-unavailable
   mark private
   take operation, like text
   like void
 
-  fork test, not(device-state.test-host-enabled)
-    hold
-      halt failure
-        bind thing, 'device {operation} is unavailable on this host; call enable-test-device-host in tests'
+  halt failure
+    bind thing, 'device {operation} is unavailable on this host; call enable-test-device-host in tests'
 
 task haptic-style-name
-  take style, like haptic-style
-
-  like text
-
   mark private
+  take style, like haptic-style
+  like text
 
   sift style
     case light
@@ -383,32 +201,33 @@ task haptic-style-name
       back 'error'
 
 # ---------------------------------------------------------------------------
-# Public unified device API
+# Public unified device facade (delegates to @term/application/view/*)
 # ---------------------------------------------------------------------------
-# Trigger tactile feedback (UIImpactFeedbackGenerator /
-# UINotificationFeedbackGenerator on iOS, explicit opt-in test host on Node).
+# Trigger tactile feedback through `@term/application/view/vibration` or the
+# explicit opt-in test host.
 task trigger-haptic
   take style, like haptic-style
-
   like void
 
   save label, haptic-style-name(style)
-  save outcome, native-trigger-haptic(label)
 
-  fork test, is-equal(outcome, 'ok')
+  fork test, device-state.test-host-enabled
     hold
-      read label
-    miss
-      fork test, is-equal(outcome, '__TERM_FALLBACK__')
-        hold
-          require-test-device-host('trigger-haptic')
-          device-state.haptics.push label
-        miss
-          halt failure
-            bind thing, outcome
+      device-state.haptics.push label
+      back
+  fork test, not(has-device-host())
+    hold
+      fail-unavailable('trigger-haptic')
 
-# Authenticate the user with Face ID / Touch ID (iOS LAContext) or fail closed
-# when no real native biometric callback is wired.
+  save outcome, vibrate(label)
+
+  fork test, is-unequal(outcome, 'played')
+    hold
+      halt failure
+        bind thing, 'haptics failed: {outcome}'
+
+# Authenticate the user through `@term/application/view/biometric` or fail
+# closed when no real native biometric host is active.
 task authenticate-biometric
   take reason, like text
   like biometric-result
@@ -422,52 +241,56 @@ task authenticate-biometric
           bind method, ''
           bind error, 'biometric reason must not be empty'
 
-  save raw, native-authenticate-biometric(reason)
-
-  fork test, is-equal(raw, '__TERM_FALLBACK__')
+  fork test, device-state.test-host-enabled
     hold
-      fork test, not(device-state.test-host-enabled)
-        hold
-          back
-            make biometric-result
-              bind ok, false
-              bind method, ''
-              bind error, 'unavailable'
       back
         make biometric-result
           bind ok, device-state.biometric-ok
           bind method, device-state.biometric-method
           bind error, device-state.biometric-error
-  fork test, is-equal(raw, 'ok:face-id')
+  fork test, not(has-device-host())
     hold
       back
         make biometric-result
-          bind ok, true
-          bind method, 'face-id'
-          bind error, ''
-  fork test, is-equal(raw, 'ok:touch-id')
-    hold
-      back
-        make biometric-result
-          bind ok, true
-          bind method, 'touch-id'
-          bind error, ''
-  fork test, is-equal(raw, 'ok:biometric')
-    hold
-      back
-        make biometric-result
-          bind ok, true
-          bind method, 'biometric'
-          bind error, ''
+          bind ok, false
+          bind method, ''
+          bind error, 'unavailable'
 
-  back
-    make biometric-result
-      bind ok, false
-      bind method, ''
-      bind error, raw
+  save answer, authenticate(reason)
 
-# Read a secret from iOS Keychain (SecItemCopyMatching) or fail closed when no
-# native secure storage is available.
+  sift answer
+    case okay
+      link outcome
+      sift outcome
+        case confirmed
+          link method
+          back
+            make biometric-result
+              bind ok, true
+              bind method, method
+              bind error, ''
+        case cancelled
+          back
+            make biometric-result
+              bind ok, false
+              bind method, ''
+              bind error, 'cancelled'
+        case not-enrolled
+          back
+            make biometric-result
+              bind ok, false
+              bind method, ''
+              bind error, 'not-enrolled'
+    case error
+      link problem
+      back
+        make biometric-result
+          bind ok, false
+          bind method, ''
+          bind error, describe-native-problem(problem)
+
+# Read a secret through `@term/application/view/secret` or fail closed when no
+# native vault is available.
 task secure-read
   take key, like text
   like maybe, like text
@@ -478,32 +301,30 @@ task secure-read
       halt failure
         bind thing, 'secure storage key must not be empty'
 
-  save raw, native-secure-read(key)
-
-  fork test, is-equal(raw, '__TERM_FALLBACK__')
+  fork test, device-state.test-host-enabled
     hold
-      require-test-device-host('secure-read')
       fork test, device-state.secure.has(key)
         hold
           back make some, bind value, device-state.secure.get(key)
 
       back make none
-  fork test, is-equal(raw, '__TERM_NONE__')
+  fork test, not(has-device-host())
     hold
-      back make none
-  fork test, starts-with(raw, '__TERM_ERR__:')
-    hold
+      fail-unavailable('secure-read')
+
+  save answer, read-secret(key)
+
+  sift answer
+    case okay
+      link found
+      back found
+    case error
+      link problem
       halt failure
-        bind thing, substring(raw, 13)
-  fork test, starts-with(raw, 'val:')
-    hold
-      back make some, bind value, substring(raw, 4)
+        bind thing, describe-native-problem(problem)
 
-  halt failure
-    bind thing, 'unexpected secure storage response: {raw}'
-
-# Write a secret to iOS Keychain (SecItemAdd) or fail closed; failed mobile
-# persistence never falls back into process memory.
+# Write a secret through `@term/application/view/secret` or fail closed; failed
+# mobile persistence never falls back into process memory.
 task secure-write
   take key, like text
   take value, like text
@@ -515,21 +336,25 @@ task secure-write
       halt failure
         bind thing, 'secure storage key must not be empty'
 
-  save outcome, native-secure-write(key, value)
-
-  fork test, is-equal(outcome, 'ok')
+  fork test, device-state.test-host-enabled
     hold
-      read key
-    miss
-      fork test, is-equal(outcome, '__TERM_FALLBACK__')
-        hold
-          require-test-device-host('secure-write')
-          device-state.secure.set key, value
-        miss
-          halt failure
-            bind thing, outcome
+      device-state.secure.set key, value
+      back
+  fork test, not(has-device-host())
+    hold
+      fail-unavailable('secure-write')
 
-# Delete a secret from iOS Keychain (SecItemDelete) or fail closed.
+  save answer, write-secret(key, value)
+
+  sift answer
+    case okay
+      read key
+    case error
+      link problem
+      halt failure
+        bind thing, describe-native-problem(problem)
+
+# Delete a secret through `@term/application/view/secret` or fail closed.
 task secure-delete
   take key, like text
   like void
@@ -540,60 +365,61 @@ task secure-delete
       halt failure
         bind thing, 'secure storage key must not be empty'
 
-  save outcome, native-secure-delete(key)
-
-  fork test, is-equal(outcome, 'ok')
+  fork test, device-state.test-host-enabled
     hold
-      read key
-    miss
-      fork test, is-equal(outcome, '__TERM_FALLBACK__')
-        hold
-          require-test-device-host('secure-delete')
-          device-state.secure.delete key
-        miss
-          halt failure
-            bind thing, outcome
+      device-state.secure.delete key
+      back
+  fork test, not(has-device-host())
+    hold
+      fail-unavailable('secure-delete')
 
-# Read plain text from the OS pasteboard (UIPasteboard) or fail closed.
+  save answer, remove-secret(key)
+
+  sift answer
+    case okay
+      read key
+    case error
+      link problem
+      halt failure
+        bind thing, describe-native-problem(problem)
+
+# Read plain text from the OS pasteboard through `@term/application/view/clipboard`
+# or fail closed.
 task clipboard-read
   like text
 
-  save raw, native-clipboard-read()
-
-  fork test, is-equal(raw, '__TERM_FALLBACK__')
+  fork test, device-state.test-host-enabled
     hold
-      require-test-device-host('clipboard-read')
       back device-state.clipboard
-  fork test, starts-with(raw, '__TERM_ERR__:')
+  fork test, not(has-device-host())
     hold
-      halt failure
-        bind thing, substring(raw, 13)
-  fork test, starts-with(raw, 'val:')
-    hold
-      back substring(raw, 4)
+      fail-unavailable('clipboard-read')
 
-  back raw
+  back read-clipboard()
 
-# Write plain text to the OS pasteboard (UIPasteboard) or fail closed.
+# Write plain text to the OS pasteboard through `@term/application/view/clipboard`
+# or fail closed.
 task clipboard-write
   take value, like text
   like void
 
-  save outcome, native-clipboard-write(value)
-
-  fork test, is-equal(outcome, 'ok')
+  fork test, device-state.test-host-enabled
     hold
-      read value
-    miss
-      fork test, is-equal(outcome, '__TERM_FALLBACK__')
-        hold
-          require-test-device-host('clipboard-write')
-          save device-state.clipboard, value
-        miss
-          halt failure
-            bind thing, outcome
+      save device-state.clipboard, value
+      back
+  fork test, not(has-device-host())
+    hold
+      fail-unavailable('clipboard-write')
 
-# Schedule a local notification (UNUserNotificationCenter) or fail closed.
+  save outcome, write-clipboard(value)
+
+  fork test, is-unequal(outcome, 'written')
+    hold
+      halt failure
+        bind thing, 'clipboard write failed: {outcome}'
+
+# Schedule a local notification through `@term/application/view/notification` or
+# fail closed.
 task schedule-notification
   take note, like device-notification
   like void
@@ -604,21 +430,23 @@ task schedule-notification
       halt failure
         bind thing, 'notification title must not be empty'
 
-  save outcome, native-schedule-notification(note.title, note.body, note.badge)
-
-  fork test, is-equal(outcome, 'ok')
+  fork test, device-state.test-host-enabled
     hold
-      read note.title
-    miss
-      fork test, is-equal(outcome, '__TERM_FALLBACK__')
-        hold
-          require-test-device-host('schedule-notification')
-          device-state.notifications.push note
-        miss
-          halt failure
-            bind thing, outcome
+      device-state.notifications.push note
+      back
+  fork test, not(has-device-host())
+    hold
+      fail-unavailable('schedule-notification')
 
-# Present the native OS share sheet or fail closed when no host presenter exists.
+  save outcome, show-notification(note.title, note.body)
+
+  fork test, is-unequal(outcome, 'shown')
+    hold
+      halt failure
+        bind thing, 'notification failed: {outcome}'
+
+# Present the native OS share sheet through `@term/application/view/open` or
+# fail closed.
 task share-text
   take value, like text
   take title, like text, fall ''
@@ -630,20 +458,21 @@ task share-text
       halt failure
         bind thing, 'shared text must not be empty'
 
-  save outcome, native-share-text(value, title)
-
-  fork test, is-equal(outcome, 'ok')
+  fork test, device-state.test-host-enabled
     hold
-      read value
-    miss
-      fork test, is-equal(outcome, '__TERM_FALLBACK__')
-        hold
-          require-test-device-host('share-text')
-          save entry
-            make share-entry
-              bind text, value
-              bind title, title
-          device-state.shares.push entry
-        miss
-          halt failure
-            bind thing, outcome
+      save entry
+        make share-entry
+          bind text, value
+          bind title, title
+      device-state.shares.push entry
+      back
+  fork test, not(has-device-host())
+    hold
+      fail-unavailable('share-text')
+
+  save outcome, view-share-text(value)
+
+  fork test, is-unequal(outcome, 'shown')
+    hold
+      halt failure
+        bind thing, 'share failed: {outcome}'

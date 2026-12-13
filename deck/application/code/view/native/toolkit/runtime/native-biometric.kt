@@ -25,7 +25,7 @@ object nativeBiometric {
         }
     }
 
-    // passed, failed, not-enrolled or unavailable
+    // passed:<method>, cancelled, not-enrolled, unavailable, locked, or failed:<reason>
     suspend fun authenticate(reason: String): String {
         val activity = hostActivity() ?: return "unavailable"
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return "unavailable"
@@ -34,6 +34,10 @@ object nativeBiometric {
             BiometricManager.BIOMETRIC_SUCCESS -> Unit
             BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED -> return "not-enrolled"
             else -> return "unavailable"
+        }
+        val detectedMethod = when (val hardware = kind()) {
+            "face", "fingerprint" -> hardware
+            else -> "biometric"
         }
         return suspendCoroutine { continuation ->
             var answered = false
@@ -46,13 +50,25 @@ object nativeBiometric {
             val prompt = BiometricPrompt.Builder(activity)
                 .setTitle(reason)
                 .setAllowedAuthenticators(ALLOWED)
-                .setNegativeButton("Cancel", activity.mainExecutor) { _, _ -> answer("failed") }
+                .setNegativeButton("Cancel", activity.mainExecutor) { _, _ -> answer("cancelled") }
                 .build()
             prompt.authenticate(CancellationSignal(), activity.mainExecutor, object : BiometricPrompt.AuthenticationCallback() {
-                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) = answer("passed")
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) = answer("passed:$detectedMethod")
 
-                // a single failed match leaves the sheet up for another try; an error ends it
-                override fun onAuthenticationError(code: Int, message: CharSequence) = answer("failed")
+                // a single failed match leaves the sheet up for another try; a terminal error ends it
+                override fun onAuthenticationError(code: Int, message: CharSequence) {
+                    when (code) {
+                        BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED,
+                        BiometricPrompt.BIOMETRIC_ERROR_CANCELED,
+                        BiometricPrompt.BIOMETRIC_ERROR_NEGATIVE_BUTTON -> answer("cancelled")
+                        BiometricPrompt.BIOMETRIC_ERROR_NO_BIOMETRICS -> answer("not-enrolled")
+                        BiometricPrompt.BIOMETRIC_ERROR_HW_UNAVAILABLE,
+                        BiometricPrompt.BIOMETRIC_ERROR_HW_NOT_PRESENT -> answer("unavailable")
+                        BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT,
+                        BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT_PERMANENT -> answer("locked")
+                        else -> answer("failed:$code:$message")
+                    }
+                }
             })
         }
     }

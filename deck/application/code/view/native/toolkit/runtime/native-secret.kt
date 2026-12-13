@@ -5,7 +5,9 @@
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
+import android.security.keystore.UserNotAuthenticatedException
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -35,30 +37,43 @@ object nativeSecret {
 
     private fun decode(text: String): ByteArray = android.util.Base64.decode(text, android.util.Base64.NO_WRAP)
 
-    // saved, unavailable (no app to keep it for), or failed
+    private fun classifyFailure(error: Throwable, stage: String): String = when (error) {
+        is UserNotAuthenticatedException, is KeyPermanentlyInvalidatedException -> "locked"
+        else -> "failed:${error.message ?: stage}"
+    }
+
+    // saved, unavailable (no app to keep it for), locked, or failed:<reason>
     fun save(name: String, value: String): String {
         val preferences = preferences() ?: return "unavailable"
-        return kotlin.runCatching {
+        return try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key()) }
             val sealed = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
-            preferences.edit().putString(name, "${encode(cipher.iv)}.${encode(sealed)}").commit()
-        }.getOrDefault(false).let { if (it) "saved" else "failed" }
+            if (preferences.edit().putString(name, "${encode(cipher.iv)}.${encode(sealed)}").commit()) "saved" else "failed:commit"
+        } catch (error: Throwable) {
+            classifyFailure(error, "encrypt")
+        }
     }
 
-    // the value, or empty text when there is none
+    // Tagged wire envelope: `value:<payload>`, `absent`, `unavailable`, `locked`, or `failed:<reason>`
     fun read(name: String): String {
-        val stored = preferences()?.getString(name, null) ?: return ""
-        return kotlin.runCatching {
-            val (iv, sealed) = stored.split('.', limit = 2)
+        val preferences = preferences() ?: return "unavailable"
+        if (!preferences.contains(name)) return "absent"
+        val stored = preferences.getString(name, null) ?: return "absent"
+        return try {
+            val parts = stored.split('.', limit = 2)
+            if (parts.size != 2) return "failed:malformed-ciphertext"
+            val (iv, sealed) = parts
             val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, decode(iv))) }
-            String(cipher.doFinal(decode(sealed)), Charsets.UTF_8)
-        }.getOrDefault("")
+            "value:" + String(cipher.doFinal(decode(sealed)), Charsets.UTF_8)
+        } catch (error: Throwable) {
+            classifyFailure(error, "decrypt")
+        }
     }
 
-    // removed, absent, unavailable, or failed
+    // removed, absent, unavailable, locked, or failed:<reason>
     fun remove(name: String): String {
         val preferences = preferences() ?: return "unavailable"
         if (!preferences.contains(name)) return "absent"
-        return if (preferences.edit().remove(name).commit()) "removed" else "failed"
+        return if (preferences.edit().remove(name).commit()) "removed" else "failed:commit"
     }
 }
