@@ -133,11 +133,15 @@ load @term/compiler/lint/lint-lines
   find lint-finding
   find text-edit
 
+load @term/cli/context-slice
+  find written-name
+
 load @term/compiler/compile/node
   find statement
   find expression
   find type
   find function-param
+  find bind-param
   find form-field
   find form-variant
   find statement-span
@@ -177,6 +181,12 @@ form lsp-symbol-record
   link name-line, like number
   link name-column, like number
   link name-length, like number
+  link parameter-count, like number
+    fall -1
+  link required-parameter-count, like number
+    fall -1
+  link parameter-names, like list, like text
+    fall make list
 
 # One open text document tracked by the native language server.
 form lsp-document
@@ -885,8 +895,11 @@ task leading-documentation
   save collected, make list
   save current, subtract(declaration-line, 1)
 
+  fork test, is-minimum(current, lines.length)
+    hold
+      back ''
   walk test
-    hook test, is-minimum(current, 0)
+    hook test, and(is-minimum(current, 0), is-below(current, lines.length))
     hook hold
       save trimmed, trim(get(lines, current))
       fork test, starts-with(trimmed, '#')
@@ -1175,16 +1188,40 @@ task extract-document-symbols
         fork test, is-rule
           hold
             save kind-label, 'rule'
-        save detail-text, format-task-signature(name, params, result, is-rule)
+        save display-name, written-name(name)
+        save symbol-owner, ''
+        sift method
+          case some
+            link method-owner
+            save display-name, method-owner.name
+            save symbol-owner, written-name(method-owner.form)
+            save kind-label, 'method'
+          case none
+            skip-empty()
+        save declared-names, make list
+        save required-count, 0
+        walk params
+          take parameter, like function-param
+          declared-names.push(parameter.name)
+          save has-fallback, false
+          sift parameter.fallback
+            case some
+              save has-fallback, true
+            case none
+              skip-empty()
+          fork test, and(not(parameter.optional), not(has-fallback))
+            hold
+              save required-count, add(required-count, 1)
+        save detail-text, format-task-signature(display-name, params, result, is-rule)
         save documentation, leading-documentation(lines, span.start.line)
-        save name-column, find-name-column(lines, span.start.line, name, span.start.column)
+        save name-column, find-name-column(lines, span.start.line, display-name, span.start.column)
         collector.items.push
           make lsp-symbol-record
-            bind name, name
+            bind name, display-name
             bind kind, kind-label
             bind detail, detail-text
             bind documentation, documentation
-            bind owner, ''
+            bind owner, symbol-owner
             bind type-name, type-label-from-maybe(result)
             bind start-line, span.start.line
             bind start-column, span.start.column
@@ -1192,7 +1229,10 @@ task extract-document-symbols
             bind end-column, span.end.column
             bind name-line, span.start.line
             bind name-column, name-column
-            bind name-length, to-runes(name).length
+            bind name-length, to-runes(display-name).length
+            bind parameter-count, params.length
+            bind required-parameter-count, required-count
+            bind parameter-names, declared-names
         walk params
           take parameter, like function-param
           save parameter-type, type-label-from-maybe(parameter.type)
@@ -1221,7 +1261,7 @@ task extract-document-symbols
               bind kind, 'parameter'
               bind detail, parameter-detail
               bind documentation, ''
-              bind owner, name
+              bind owner, display-name
               bind type-name, parameter-type
               bind start-line, parameter-line
               bind start-column, parameter-column
@@ -1230,7 +1270,7 @@ task extract-document-symbols
               bind name-line, parameter-line
               bind name-column, parameter-name-column
               bind name-length, to-runes(parameter.name).length
-        extract-symbols-from-body(body, name, lines, collector)
+        extract-symbols-from-body(body, display-name, lines, collector)
       case record-type
         save documentation, leading-documentation(lines, span.start.line)
         save field-descriptions, make list
@@ -1365,6 +1405,54 @@ task extract-document-symbols
             bind name-line, span.start.line
             bind name-column, name-column
             bind name-length, to-runes(name).length
+      case native
+        save documentation, leading-documentation(lines, span.start.line)
+        save name-column, find-name-column(lines, span.start.line, alias, span.start.column)
+        collector.items.push
+          make lsp-symbol-record
+            bind name, alias
+            bind kind, 'native'
+            bind detail, 'dock load {module}, name {alias}'
+            bind documentation, documentation
+            bind owner, ''
+            bind type-name, ''
+            bind start-line, span.start.line
+            bind start-column, span.start.column
+            bind end-line, span.end.line
+            bind end-column, span.end.column
+            bind name-line, span.start.line
+            bind name-column, name-column
+            bind name-length, to-runes(alias).length
+      case
+        bind
+        save declared-names, make list
+        save required-count, 0
+        walk params
+          take parameter, like bind-param
+          declared-names.push(parameter.name)
+          fork test, not(parameter.optional)
+            hold
+              save required-count, add(required-count, 1)
+        save documentation, leading-documentation(lines, span.start.line)
+        save name-column, find-name-column(lines, span.start.line, name, span.start.column)
+        collector.items.push
+          make lsp-symbol-record
+            bind name, name
+            bind kind, 'task'
+            bind detail, 'bind {name}({join(declared-names, ', ')})'
+            bind documentation, documentation
+            bind owner, ''
+            bind type-name, type-label-from-maybe(result)
+            bind start-line, span.start.line
+            bind start-column, span.start.column
+            bind end-line, span.end.line
+            bind end-column, span.end.column
+            bind name-line, span.start.line
+            bind name-column, name-column
+            bind name-length, to-runes(name).length
+            bind parameter-count, params.length
+            bind required-parameter-count, required-count
+            bind parameter-names, declared-names
       miss
         skip-empty()
   back collector.items
@@ -1589,6 +1677,109 @@ task enclosing-task-name
         back record.name
   back ''
 
+task count-call-arguments-at
+  take content, like text
+  take line-number, like number
+  take end-column, like number
+
+  like number
+
+  mark private
+
+  save line-text, line-at-index(content, line-number)
+  save runes, to-runes(line-text)
+
+  fork test, or(is-minimum(end-column, runes.length), is-unequal(get(runes, end-column), 40))
+    hold
+      back -1
+  save index, add(end-column, 1)
+  save depth, 0
+  save count, 0
+  save has-token, false
+  save in-quote, false
+
+  walk test
+    hook test, is-below(index, runes.length)
+    hook hold
+      save code, get(runes, index)
+      fork test, in-quote
+        hold
+          fork test, and(is-equal(code, 92), is-below(add(index, 1), runes.length))
+            hold
+              save index, add(index, 2)
+              turn next
+          fork test, is-equal(code, 39)
+            hold
+              save in-quote, false
+          save index, add(index, 1)
+          turn next
+      fork test, is-equal(code, 39)
+        hold
+          save in-quote, true
+          save has-token, true
+          save index, add(index, 1)
+          turn next
+      fork test, or(is-equal(code, 40), or(is-equal(code, 91), is-equal(code, 123)))
+        hold
+          save depth, add(depth, 1)
+          save has-token, true
+          save index, add(index, 1)
+          turn next
+      fork test, or(is-equal(code, 41), or(is-equal(code, 93), is-equal(code, 125)))
+        hold
+          fork test, and(is-equal(depth, 0), is-equal(code, 41))
+            hold
+              fork test, has-token
+                hold
+                  back add(count, 1)
+              back 0
+          fork test, is-above(depth, 0)
+            hold
+              save depth, subtract(depth, 1)
+          save index, add(index, 1)
+          turn next
+      fork test, and(is-equal(depth, 0), is-equal(code, 44))
+        hold
+          save count, add(count, 1)
+          save has-token, false
+          save index, add(index, 1)
+          turn next
+      fork test, not(is-ascii-space(code))
+        hold
+          save has-token, true
+      save index, add(index, 1)
+  back -1
+
+task pick-matching-overload
+  take candidates, like list, like lsp-symbol-record
+  take call-arity, like number
+
+  like maybe, like lsp-symbol-record
+
+  mark private
+
+  fork test, is-equal(candidates.length, 0)
+    hold
+      back make none
+  fork test, is-below(call-arity, 0)
+    hold
+      save first, get(candidates, 0)
+      back make some, first
+  walk candidates
+    take candidate, like lsp-symbol-record
+    fork test, is-equal(candidate.parameter-count, call-arity)
+      hold
+        back make some, candidate
+  walk candidates
+    take candidate, like lsp-symbol-record
+    fork test
+      and is-minimum(candidate.required-parameter-count, 0)
+        and(is-minimum(call-arity, candidate.required-parameter-count), is-maximum(call-arity, candidate.parameter-count))
+      hold
+        back make some, candidate
+  save fallback, get(candidates, 0)
+  back make some, fallback
+
 task find-symbol-for-cursor
   take document, like lsp-document
   take word, like cursor-word
@@ -1602,11 +1793,13 @@ task find-symbol-for-cursor
     hold
       back make none
   save owner-name, enclosing-task-name(document, line-number)
+  save call-arity, count-call-arguments-at(document.content, line-number, word.end-column)
 
-  # Member lookup (`receiver.field`) resolves against the receiver's form fields first.
+  # Member lookup (`receiver.field`, `receiver.method`, `dock-alias.member`) resolves first.
   fork test, is-unequal(word.receiver, '')
     hold
       save receiver-type, ''
+      save receiver-native, make none
       walk document.symbols
         take record, like lsp-symbol-record
         fork test, and(is-equal(record.name, word.receiver), is-equal(record.owner, owner-name))
@@ -1618,16 +1811,40 @@ task find-symbol-for-cursor
             take record, like lsp-symbol-record
             fork test, and(is-equal(record.name, word.receiver), is-equal(record.owner, ''))
               hold
-                save receiver-type, record.type-name
+                fork test, is-equal(record.kind, 'native')
+                  hold
+                    save receiver-native, make some, record
+                  miss
+                    save receiver-type, record.type-name
       fork test, is-unequal(receiver-type, '')
         hold
+          save method-candidates, make list
           walk document.symbols
             take record, like lsp-symbol-record
             fork test
-              and is-equal(record.kind, 'field')
+              and or(is-equal(record.kind, 'field'), is-equal(record.kind, 'method'))
                 and(is-equal(record.owner, receiver-type), is-equal(record.name, word.text))
               hold
-                back make some, record
+                fork test, is-equal(record.kind, 'field')
+                  hold
+                    back make some, record
+                method-candidates.push(record)
+          save method-arity, call-arity
+          fork test, is-minimum(call-arity, 0)
+            hold
+              save method-arity, add(call-arity, 1)
+          sift pick-matching-overload(method-candidates, method-arity)
+            case some
+              link matched-method
+              back make some, matched-method
+            case none
+              skip-empty()
+      sift receiver-native
+        case some
+          link native-record
+          back make some, native-record
+        case none
+          skip-empty()
 
   # Local or parameter inside the enclosing task wins over top-level declarations.
   fork test, is-unequal(owner-name, '')
@@ -1638,14 +1855,21 @@ task find-symbol-for-cursor
           hold
             back make some, record
 
-  # Top-level declaration (`task`, `rule`, `form`, `mask`, `host`, `view`).
+  # Top-level declaration (`task`, `rule`, `form`, `mask`, `host`, `view`, `native`), overload-aware.
+  save top-candidates, make list
   walk document.symbols
     take record, like lsp-symbol-record
     fork test, and(is-equal(record.owner, ''), is-equal(record.name, word.text))
       hold
-        back make some, record
+        top-candidates.push(record)
+  sift pick-matching-overload(top-candidates, call-arity)
+    case some
+      link matched-top
+      back make some, matched-top
+    case none
+      skip-empty()
 
-  # Fallback: variant or field name anywhere in the document.
+  # Fallback: variant, field, or method name anywhere in the document.
   walk document.symbols
     take record, like lsp-symbol-record
     fork test, is-equal(record.name, word.text)

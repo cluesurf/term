@@ -44,6 +44,8 @@ load @term/base/text
   find trim
   find starts-with
   find ends-with
+  find index-of
+  find contains
 
 load @term/base/json
   find get-field
@@ -110,6 +112,8 @@ load ./symbol-index
   find symbol-at
   find occurrences-of
   find scope-local
+  find call-context-at
+  find resolve-overload
 
 load ./mentions
   find path-mention
@@ -178,6 +182,22 @@ form definer-place
 form decl-pos
   link line, like number
   link column, like number
+
+form decl-candidate
+  link line, like number
+  link column, like number
+  link arity, like number
+  link required-arity, like number
+  link parameter-names, like list, like text
+
+form qualified-word
+  link receiver, like text
+  link member, like text
+  link end-column, like number
+
+form textual-call
+  link argument-count, like number
+  link argument-names, like list, like text
 
 form import-target
   link path, like text
@@ -635,14 +655,15 @@ task definition-of
         bind kind, 'function'
         bind detail, '({joined}) -> {sig.result}'
 
-# Where a name is defined: a local in its task, a top-level definition in this file,
-# or the module a `load` brought
-# it from (its file, at the name)
-task locate
+# Where a name is defined: a local in its task, an overload-matched or top-level
+# definition in this file, or the module a `load` brought it from (its file, at
+# the matching overload's name).
+task locate-at
   take server, like language-server
   take doc, like document
   take view, like document-view
   take named, like named-symbol
+  take at, like maybe, like lsp-position
 
   like maybe, like location
 
@@ -665,6 +686,58 @@ task locate
           back make none
     case none
       save skipped, true
+  save call-arity, -1
+  save call-names, make list
+  save call-types, make list
+
+  sift at
+    case some
+      link inner-at
+      sift call-context-at(view.program, inner-at)
+        case some
+          link context
+          fork test, is-equal(written-name(context.callee), written-name(named.name))
+            hold
+              save call-arity, context.argument-count
+              save call-names, context.argument-names
+              save call-types, context.argument-types
+        case none
+          save skipped, true
+      fork test, is-below(call-arity, 0)
+        hold
+          save inner-range
+            make lsp-range
+              bind start, inner-at
+              bind end, inner-at
+          save outer-at, outer-range(view.map, inner-range).start
+          save parsed-call, textual-call-at(doc.text, outer-at.line, outer-at.character)
+          fork test, is-minimum(parsed-call.argument-count, 0)
+            hold
+              save call-arity, parsed-call.argument-count
+              save call-names, parsed-call.argument-names
+    case none
+      save skipped, true
+  save mangled-arity, mangled-arity-of(named.name)
+  fork test, and(is-below(call-arity, 0), is-minimum(mangled-arity, 0))
+    hold
+      save call-arity, mangled-arity
+  sift resolve-overload(view.index, named.name, call-arity, call-names, call-types)
+    case some
+      link matched
+      save where, matched.span
+      sift matched.at
+        case some
+          link written
+          save where, written
+        case none
+          save skipped, true
+      back
+        make some
+          make location
+            bind uri, doc.uri
+            bind range, outer-range(view.map, to-range(where))
+    case none
+      save skipped, true
   fork test, view.index.definitions.has named.name
     hold
       save own, view.index.definitions.get named.name
@@ -680,10 +753,17 @@ task locate
           make location
             bind uri, doc.uri
             bind range, outer-range(view.map, to-range(where))
-  sift definer(server, doc, named.name)
+  sift definer-for-call(server, doc, named.name, call-arity, call-names)
     case some
       link place
-      save width, units-of(written-name(named.name)).length
+      save display-name, written-name(named.name)
+      save underscore-at, index-of(display-name, '_')
+      fork test
+        and is-above(underscore-at, 0)
+          is-below(add(underscore-at, 1), display-name.length)
+        hold
+          save display-name, substring(display-name, add(underscore-at, 1))
+      save width, units-of(display-name).length
       save start
         make lsp-position
           bind line, place.line
@@ -702,6 +782,18 @@ task locate
                 bind end, end
     case none
       back make none
+
+task locate
+  take server, like language-server
+  take doc, like document
+  take view, like document-view
+  take named, like named-symbol
+
+  like maybe, like location
+
+  save absent, like maybe, like lsp-position
+    make none
+  back locate-at(server, doc, view, named, absent)
 
 # ---- O(1) declaration and import lookup (never scans workspace, never parses
 # target files) ----
@@ -775,21 +867,297 @@ task skip-ws-at
       save at, add(at, 1)
   back at
 
-# Fast single-pass declaration lookup in a single file's text (no AST parse): checks
-# top-level declarations first,
-# then nested `case` / `task` / `link` members.
-task find-decl-in-text
-  take body, like text
+task parse-ascii-digits
+  take digits, like text
+
+  like number
+
+  mark private
+
+  save units, units-of(digits)
+
+  fork test, is-equal(units.length, 0)
+    hold
+      back -1
+  save total, 0
+
+  walk units
+    take code
+    fork test, or(is-below(code, 48), is-above(code, 57))
+      hold
+        back -1
+    save total, add(multiply(total, 10), subtract(code, 48))
+  back total
+
+# Extract the arity number from a mangled overload name (`compile-text__2` -> 2,
+# `compile-text__2__0` -> 2, `compile-text__any0_2` -> 2, `compile-text__in0_1__2` -> 2),
+# or -1 when `name` carries no overload arity suffix.
+task mangled-arity-of
+  take name, like text
+
+  like number
+
+  mark private
+
+  save base, written-name(name)
+
+  fork test, is-equal(base, name)
+    hold
+      back -1
+  save suffix, substring(name, base.length)
+  save parts, split(suffix, '__')
+
+  walk parts
+    take segment
+    fork test, is-equal(segment, '')
+      hold
+        turn next
+    fork test, starts-with(segment, 'in')
+      hold
+        turn next
+    fork test, starts-with(segment, 'any')
+      hold
+        save under, index-of(segment, '_')
+        fork test, is-above(under, 0)
+          hold
+            save parsed, parse-ascii-digits(substring(segment, add(under, 1)))
+            fork test, is-minimum(parsed, 0)
+              hold
+                back parsed
+        turn next
+    save parsed, parse-ascii-digits(segment)
+    fork test, is-minimum(parsed, 0)
+      hold
+        back parsed
+  back -1
+
+# Extract the same-arity overload index from `name__<arity>__<index>`, or -1.
+task mangled-index-of
+  take name, like text
+
+  like number
+
+  mark private
+
+  save base, written-name(name)
+
+  fork test, is-equal(base, name)
+    hold
+      back -1
+  save suffix, substring(name, base.length)
+  save parts, split(suffix, '__')
+  save seen-arity, false
+
+  walk parts
+    take segment
+    fork test, is-equal(segment, '')
+      hold
+        turn next
+    fork test, or(starts-with(segment, 'in'), starts-with(segment, 'any'))
+      hold
+        turn next
+    save parsed, parse-ascii-digits(segment)
+    fork test, is-minimum(parsed, 0)
+      hold
+        fork test, seen-arity
+          hold
+            back parsed
+        save seen-arity, true
+  back -1
+
+task decl-list-has-text
+  take items, like list, like text
+  take needle, like text
+
+  like boolean
+
+  mark private
+
+  walk items
+    take item
+    fork test, is-equal(item, needle)
+      hold
+        back true
+  back false
+
+task decl-has-all-names
+  take parameter-names, like list, like text
+  take wanted-names, like list, like text
+
+  like boolean
+
+  mark private
+
+  walk wanted-names
+    take wanted
+    fork test, not(decl-list-has-text(parameter-names, wanted))
+      hold
+        back false
+  back true
+
+task take-parameter-name
+  take trimmed, like text
+
+  like text
+
+  mark private
+
+  save rest, trimmed
+
+  fork test, starts-with(rest, 'take ')
+    hold
+      save rest, trim(substring(rest, 5))
+    miss
+      fork test, starts-with(rest, 'slot ')
+        hold
+          save rest, trim(substring(rest, 5))
+        miss
+          back ''
+  save units, units-of(rest)
+  save end, word-end-at(units, 0)
+  back units-text(units, 0, end)
+
+task inspect-decl-signature
+  take lines, like list, like text
+  take declaration-line, like number
+  take declaration-column, like number
+
+  like decl-candidate
+
+  mark private
+
+  save header-row, get(lines, declaration-line)
+  save header-indent, line-indent(header-row)
+  save parameter-names, make list
+  save required-count, 0
+  save header-units, units-of(header-row)
+  save header-head-end, word-end-at(header-units, skip-ws-at(header-units, 0))
+  save header-name-start, skip-ws-at(header-units, header-head-end)
+  save header-name-end, word-end-at(header-units, header-name-start)
+  save after-name, skip-ws-at(header-units, header-name-end)
+
+  fork test, and(is-below(after-name, header-units.length), is-equal(get(header-units, after-name), 44))
+    hold
+      save tail, trim(substring(header-row, add(after-name, 1)))
+      fork test, or(starts-with(tail, 'take '), starts-with(tail, 'slot '))
+        hold
+          save inline-name, take-parameter-name(tail)
+          fork test, is-unequal(inline-name, '')
+            hold
+              push(parameter-names, inline-name)
+              fork test, and(not(contains(tail, ', fall ')), not(contains(tail, ', need false')))
+                hold
+                  save required-count, add(required-count, 1)
+  save direct-indent, -1
+  save scan-line, add(declaration-line, 1)
+
+  walk test
+    hook test, is-below(scan-line, lines.length)
+    hook hold
+      save row, get(lines, scan-line)
+      save trimmed, trim(row)
+      fork test, or(is-equal(trimmed, ''), starts-with(trimmed, '#'))
+        miss
+          save row-indent, line-indent(row)
+          fork test, is-maximum(row-indent, header-indent)
+            hold
+              halt
+          fork test, is-below(direct-indent, 0)
+            hold
+              save direct-indent, row-indent
+          fork test, is-equal(row-indent, direct-indent)
+            hold
+              fork test, or(starts-with(trimmed, 'take '), starts-with(trimmed, 'slot '))
+                hold
+                  save parameter-name, take-parameter-name(trimmed)
+                  fork test, is-unequal(parameter-name, '')
+                    hold
+                      push(parameter-names, parameter-name)
+                      save optional, or(contains(trimmed, ', fall '), contains(trimmed, ', need false'))
+                      save peek, add(scan-line, 1)
+                      walk test
+                        hook test, is-below(peek, lines.length)
+                        hook hold
+                          save peek-row, get(lines, peek)
+                          save peek-trimmed, trim(peek-row)
+                          fork test, or(is-equal(peek-trimmed, ''), starts-with(peek-trimmed, '#'))
+                            miss
+                              fork test, is-maximum(line-indent(peek-row), direct-indent)
+                                hold
+                                  halt
+                              fork test, or(starts-with(peek-trimmed, 'fall '), is-equal(peek-trimmed, 'need false'))
+                                hold
+                                  save optional, true
+                          save peek, add(peek, 1)
+                      fork test, not(optional)
+                        hold
+                          save required-count, add(required-count, 1)
+                miss
+                  fork test
+                    or or(starts-with(trimmed, 'like '), starts-with(trimmed, 'mark '))
+                      or or(starts-with(trimmed, 'head '), starts-with(trimmed, 'have '))
+                        or(starts-with(trimmed, 'must '), or(starts-with(trimmed, 'note '), starts-with(trimmed, 'need ')))
+                    miss
+                      halt
+      save scan-line, add(scan-line, 1)
+  back
+    make decl-candidate
+      bind line, declaration-line
+      bind column, declaration-column
+      bind arity, parameter-names.length
+      bind required-arity, required-count
+      bind parameter-names, parameter-names
+
+# Extract the alias column if `row` is a `load '...', name <wanted>` line inside
+# a `dock load` or `dock type` block, or -1 otherwise.
+task dock-alias-column
+  take row, like text
   take wanted, like text
+
+  like number
+
+  mark private
+
+  save units, units-of(row)
+  save start, skip-ws-at(units, 0)
+
+  fork test, or(is-equal(start, 0), is-minimum(start, units.length))
+    hold
+      back -1
+  save head-end, word-end-at(units, start)
+  save head, units-text(units, start, head-end)
+
+  fork test, is-unequal(head, 'load')
+    hold
+      back -1
+  save marker, ', name '
+  save marker-at, index-of(row, marker)
+
+  fork test, is-below(marker-at, 0)
+    hold
+      back -1
+  save alias-start, skip-ws-at(units, add(marker-at, 7))
+  save alias-end, word-end-at(units, alias-start)
+
+  fork test, is-equal(units-text(units, alias-start, alias-end), wanted)
+    hold
+      back alias-start
+  back -1
+
+# Find a `dock load` / `dock type` binding (`load '...', name <alias-name>`) in `body`.
+# When `member-name` is non-empty and an indented `find <member-name>` child appears
+# under that `load` line, returns that child's position; otherwise returns `<alias-name>`.
+task find-dock-binding-in-text
+  take body, like text
+  take alias-name, like text
+  take member-name, like text
 
   like maybe, like decl-pos
 
   mark private
 
   save lines, split(body, '\n')
-
-  save nested, like maybe, like decl-pos
-    make none
+  save in-dock, false
   save line-at, 0
 
   walk lines
@@ -802,6 +1170,192 @@ task find-decl-in-text
           miss
             save head-end, word-end-at(units, start)
             save head, units-text(units, start, head-end)
+            fork test, is-equal(start, 0)
+              hold
+                save in-dock, is-equal(head, 'dock')
+              miss
+                fork test, in-dock
+                  hold
+                    save alias-column, dock-alias-column(row, alias-name)
+                    fork test, is-minimum(alias-column, 0)
+                      hold
+                        fork test, is-unequal(member-name, '')
+                          hold
+                            save load-indent, start
+                            save child-line, add(line-at, 1)
+                            walk test
+                              hook test, is-below(child-line, lines.length)
+                              hook hold
+                                save child-row, get(lines, child-line)
+                                save child-units, units-of(child-row)
+                                save child-start, skip-ws-at(child-units, 0)
+                                fork test, is-below(child-start, child-units.length)
+                                  hold
+                                    fork test, is-equal(get(child-units, child-start), 35)
+                                      miss
+                                        fork test, is-maximum(child-start, load-indent)
+                                          hold
+                                            halt
+                                        save child-head-end, word-end-at(child-units, child-start)
+                                        fork test, is-equal(units-text(child-units, child-start, child-head-end), 'find')
+                                          hold
+                                            save find-start, skip-ws-at(child-units, child-head-end)
+                                            save find-end, word-end-at(child-units, find-start)
+                                            fork test, is-equal(units-text(child-units, find-start, find-end), member-name)
+                                              hold
+                                                save found-child
+                                                  make decl-pos
+                                                    bind line, child-line
+                                                    bind column, find-start
+                                                back make some, found-child
+                                save child-line, add(child-line, 1)
+                        save found-alias
+                          make decl-pos
+                            bind line, line-at
+                            bind column, alias-column
+                        back make some, found-alias
+    save line-at, add(line-at, 1)
+  back make none
+
+task select-decl-candidate
+  take candidates, like list, like decl-candidate
+  take wanted-arity, like number
+  take wanted-index, like number
+  take wanted-names, like list, like text
+
+  like maybe, like decl-pos
+
+  mark private
+
+  fork test, is-equal(candidates.length, 0)
+    hold
+      back make none
+  fork test, is-minimum(wanted-arity, 0)
+    hold
+      save exact-matches, make list
+      walk candidates
+        take candidate
+        fork test, is-equal(candidate.arity, wanted-arity)
+          hold
+            push(exact-matches, candidate)
+      fork test, is-above(exact-matches.length, 0)
+        hold
+          fork test, and(is-minimum(wanted-index, 0), is-below(wanted-index, exact-matches.length))
+            hold
+              save indexed, get(exact-matches, wanted-index)
+              save chosen
+                make decl-pos
+                  bind line, indexed.line
+                  bind column, indexed.column
+              back make some, chosen
+          fork test, is-above(wanted-names.length, 0)
+            hold
+              walk exact-matches
+                take candidate
+                fork test, decl-has-all-names(candidate.parameter-names, wanted-names)
+                  hold
+                    save chosen
+                      make decl-pos
+                        bind line, candidate.line
+                        bind column, candidate.column
+                    back make some, chosen
+          save first-exact, get(exact-matches, 0)
+          save chosen
+            make decl-pos
+              bind line, first-exact.line
+              bind column, first-exact.column
+          back make some, chosen
+      save range-matches, make list
+      walk candidates
+        take candidate
+        fork test
+          and(is-minimum(wanted-arity, candidate.required-arity), is-maximum(wanted-arity, candidate.arity))
+          hold
+            push(range-matches, candidate)
+      fork test, is-above(range-matches.length, 0)
+        hold
+          fork test, is-above(wanted-names.length, 0)
+            hold
+              walk range-matches
+                take candidate
+                fork test, decl-has-all-names(candidate.parameter-names, wanted-names)
+                  hold
+                    save chosen
+                      make decl-pos
+                        bind line, candidate.line
+                        bind column, candidate.column
+                    back make some, chosen
+          save first-range, get(range-matches, 0)
+          save chosen
+            make decl-pos
+              bind line, first-range.line
+              bind column, first-range.column
+          back make some, chosen
+  fork test, is-above(wanted-names.length, 0)
+    hold
+      walk candidates
+        take candidate
+        fork test, decl-has-all-names(candidate.parameter-names, wanted-names)
+          hold
+            save chosen
+              make decl-pos
+                bind line, candidate.line
+                bind column, candidate.column
+            back make some, chosen
+  save fallback, get(candidates, 0)
+  save chosen
+    make decl-pos
+      bind line, fallback.line
+      bind column, fallback.column
+  back make some, chosen
+
+# Fast overload-aware declaration lookup in a single file's text (no AST parse):
+# collects all top-level declarations (and `dock load` / `dock type` aliases)
+# matching `wanted`, selects the best overload by arity/index/named arguments,
+# and falls back to nested `case` / `task` / `link` members.
+task find-decl-in-text-matching
+  take body, like text
+  take wanted, like text
+  take wanted-arity, like number
+  take wanted-index, like number
+  take wanted-names, like list, like text
+
+  like maybe, like decl-pos
+
+  mark private
+
+  save lines, split(body, '\n')
+  save top-candidates, make list
+  save nested, like maybe, like decl-pos
+    make none
+  save in-dock, false
+  save line-at, 0
+
+  walk lines
+    take row
+    save units, units-of(row)
+    save start, skip-ws-at(units, 0)
+    fork test, is-below(start, units.length)
+      hold
+        fork test, is-equal(get(units, start), 35)
+          miss
+            save head-end, word-end-at(units, start)
+            save head, units-text(units, start, head-end)
+            fork test, is-equal(start, 0)
+              hold
+                save in-dock, is-equal(head, 'dock')
+            fork test, and(in-dock, is-above(start, 0))
+              hold
+                save alias-column, dock-alias-column(row, wanted)
+                fork test, is-minimum(alias-column, 0)
+                  hold
+                    push top-candidates
+                      make decl-candidate
+                        bind line, line-at
+                        bind column, alias-column
+                        bind arity, -1
+                        bind required-arity, -1
+                        bind parameter-names, make list
             save name-start, skip-ws-at(units, head-end)
             fork test
               and is-above(name-start, head-end), is-below(name-start, units.length)
@@ -812,11 +1366,20 @@ task find-decl-in-text
                   hold
                     fork test, and(is-equal(start, 0), is-decl-head(head))
                       hold
-                        back
-                          make some
-                            make decl-pos
-                              bind line, line-at
-                              bind column, name-start
+                        fork test
+                          or or(is-equal(head, 'task'), is-equal(head, 'bind'))
+                            or(is-equal(head, 'rule'), is-equal(head, 'view'))
+                          hold
+                            push top-candidates
+                              inspect-decl-signature(lines, line-at, name-start)
+                          miss
+                            push top-candidates
+                              make decl-candidate
+                                bind line, line-at
+                                bind column, name-start
+                                bind arity, -1
+                                bind required-arity, -1
+                                bind parameter-names, make list
                     fork test
                       and is-above(start, 0)
                         or(or(is-equal(head, 'case'), is-equal(head, 'task')), is-equal(head, 'link'))
@@ -831,10 +1394,27 @@ task find-decl-in-text
                                   bind line, line-at
                                   bind column, name-start
     save line-at, add(line-at, 1)
+  fork test, is-above(top-candidates.length, 0)
+    hold
+      back select-decl-candidate(top-candidates, wanted-arity, wanted-index, wanted-names)
   back nested
 
-# Find a `link`, `case`, or `task` member directly inside a specific `form`/`mask`
-# block in a single file's text.
+# Fast single-pass declaration lookup in a single file's text (no AST parse): checks
+# top-level declarations first,
+# then nested `case` / `task` / `link` members.
+task find-decl-in-text
+  take body, like text
+  take wanted, like text
+
+  like maybe, like decl-pos
+
+  mark private
+
+  save empty-names, make list
+  back find-decl-in-text-matching(body, wanted, -1, -1, empty-names)
+
+# Find a `link`, `case`, or `task` member inside a specific `form`/`mask` block
+# (or a `suit <mask>, like <owner>` block) in a single file's text.
 task find-member-in-block
   take body, like text
   take owner-name, like text
@@ -861,9 +1441,7 @@ task find-member-in-block
             save name-start, skip-ws-at(units, head-end)
             fork test, is-equal(start, 0)
               hold
-                fork test, in-owner
-                  hold
-                    back make none
+                save in-owner, false
                 fork test
                   and or(is-equal(head, 'form'), is-equal(head, 'mask'))
                     and(is-above(name-start, head-end), is-below(name-start, units.length))
@@ -873,6 +1451,17 @@ task find-member-in-block
                       is-equal(units-text(units, name-start, name-end), owner-name)
                       hold
                         save in-owner, true
+                fork test, is-equal(head, 'suit')
+                  hold
+                    save like-marker, ', like '
+                    save like-at, index-of(row, like-marker)
+                    fork test, is-minimum(like-at, 0)
+                      hold
+                        save target-start, skip-ws-at(units, add(like-at, 7))
+                        save target-end, word-end-at(units, target-start)
+                        fork test, is-equal(units-text(units, target-start, target-end), owner-name)
+                          hold
+                            save in-owner, true
               miss
                 fork test
                   and in-owner
@@ -985,15 +1574,26 @@ task import-targets-for
 
 # the module a document loads that defines a name, touching ONLY the matching `load`
 # (O(1) via cached graphResolver,
-# zero workspace scans and zero AST parsing of unrelated imports)
-task definer
+# zero workspace scans and zero AST parsing of unrelated imports), selecting the
+# matching overload when `call-arity` or a mangled overload suffix is known and
+# resolving imported form methods (`{owner}_{bare}`).
+task definer-for-call
   take server, like language-server
   take doc, like document
   take name, like text
+  take call-arity, like number
+  take call-names, like list, like text
 
   like maybe, like definer-place
 
   save written, written-name(name)
+  save wanted-arity, call-arity
+  save mangled-arity, mangled-arity-of(name)
+
+  fork test, and(is-below(wanted-arity, 0), is-minimum(mangled-arity, 0))
+    hold
+      save wanted-arity, mangled-arity
+  save wanted-index, mangled-index-of(name)
 
   walk import-targets-for(doc.text, written)
     take target
@@ -1001,7 +1601,7 @@ task definer
       case some
         link source
         save file, source-file-of(source)
-        sift find-decl-in-text(source-text-of(source), target.orig)
+        sift find-decl-in-text-matching(source-text-of(source), target.orig, wanted-arity, wanted-index, call-names)
           case some
             link pos
             back
@@ -1014,7 +1614,44 @@ task definer
             save skipped, true
       case none
         save skipped, true
+  # Imported form instance method (`{owner}_{bare}`): resolve `form <owner>` and
+  # jump directly to `task <bare>` inside it.
+  save split-at, index-of(written, '_')
+
+  fork test, and(is-above(split-at, 0), is-below(add(split-at, 1), written.length))
+    hold
+      save owner-name, substring(written, 0, split-at)
+      save bare-method, substring(written, add(split-at, 1))
+      walk import-targets-for(doc.text, owner-name)
+        take target
+        sift resolve-module(server, doc, target.path)
+          case some
+            link source
+            save file, source-file-of(source)
+            sift find-member-in-block(source-text-of(source), target.orig, bare-method)
+              case some
+                link pos
+                back
+                  make some
+                    make definer-place
+                      bind file, file
+                      bind line, pos.line
+                      bind column, pos.column
+              case none
+                save skipped, true
+          case none
+            save skipped, true
   back make none
+
+task definer
+  take server, like language-server
+  take doc, like document
+  take name, like text
+
+  like maybe, like definer-place
+
+  save empty-names, make list
+  back definer-for-call(server, doc, name, -1, empty-names)
 
 # a `#` and one white space unit off the front of a comment, then the host's trim
 task comment-prose
@@ -1408,6 +2045,437 @@ task textual-definition
     case none
       back make none
 
+task is-nav-word-unit
+  take unit, like number
+
+  like boolean
+
+  mark private
+
+  fork test
+    or and(is-minimum(unit, 65), is-maximum(unit, 90))
+      and(is-minimum(unit, 97), is-maximum(unit, 122))
+    hold
+      back true
+  back or(and(is-minimum(unit, 48), is-maximum(unit, 57)), or(is-equal(unit, 45), is-equal(unit, 95)))
+
+# Extract call argument count and named `bind` argument labels from source text at
+# `(line, character)` when the word under cursor is immediately followed by `(...)`
+# or indented `bind <name>, ...` children.
+task textual-call-at
+  take body, like text
+  take line, like number
+  take character, like number
+
+  like textual-call
+
+  mark private
+
+  save empty-names, make list
+  save lines, split(body, '\n')
+
+  fork test, or(is-below(line, 0), is-minimum(line, lines.length))
+    hold
+      back
+        make textual-call
+          bind argument-count, -1
+          bind argument-names, empty-names
+  save row, get(lines, line)
+  save units, units-of(row)
+  save position, character
+
+  fork test, is-above(position, units.length)
+    hold
+      save position, units.length
+  fork test
+    and is-above(position, 0)
+      or is-equal(position, units.length)
+        not(is-nav-word-unit(get(units, position)))
+    hold
+      fork test, is-nav-word-unit(get(units, subtract(position, 1)))
+        hold
+          save position, subtract(position, 1)
+  save end-column, position
+
+  walk test
+    hook test, and(is-below(end-column, units.length), is-nav-word-unit(get(units, end-column)))
+    hook hold
+      save end-column, add(end-column, 1)
+  # Case 1: parenthesized call `foo(a, b)` or `foo(bind a, 1, bind b, 2)`
+  fork test, and(is-below(end-column, units.length), is-equal(get(units, end-column), 40))
+    hold
+      save index, add(end-column, 1)
+      save depth, 0
+      save count, 0
+      save has-token, false
+      save in-quote, false
+      save segment-start, index
+      save named-arguments, make list
+      walk test
+        hook test, is-below(index, units.length)
+        hook hold
+          save code, get(units, index)
+          fork test, in-quote
+            hold
+              fork test, and(is-equal(code, 92), is-below(add(index, 1), units.length))
+                hold
+                  save index, add(index, 2)
+                  turn next
+              fork test, is-equal(code, 39)
+                hold
+                  save in-quote, false
+              save index, add(index, 1)
+              turn next
+          fork test, is-equal(code, 39)
+            hold
+              save in-quote, true
+              save has-token, true
+              save index, add(index, 1)
+              turn next
+          fork test, or(is-equal(code, 40), or(is-equal(code, 91), is-equal(code, 123)))
+            hold
+              save depth, add(depth, 1)
+              save has-token, true
+              save index, add(index, 1)
+              turn next
+          fork test, or(is-equal(code, 41), or(is-equal(code, 93), is-equal(code, 125)))
+            hold
+              fork test, and(is-equal(depth, 0), is-equal(code, 41))
+                hold
+                  save final-count, count
+                  fork test, has-token
+                    hold
+                      save final-count, add(count, 1)
+                      save segment, trim(units-text(units, segment-start, index))
+                      fork test, starts-with(segment, 'bind ')
+                        hold
+                          save label-units, units-of(trim(substring(segment, 5)))
+                          save label-end, word-end-at(label-units, 0)
+                          save label, units-text(label-units, 0, label-end)
+                          fork test, is-unequal(label, '')
+                            hold
+                              push(named-arguments, label)
+                  back
+                    make textual-call
+                      bind argument-count, final-count
+                      bind argument-names, named-arguments
+              fork test, is-above(depth, 0)
+                hold
+                  save depth, subtract(depth, 1)
+              save index, add(index, 1)
+              turn next
+          fork test, and(is-equal(depth, 0), is-equal(code, 44))
+            hold
+              save segment, trim(units-text(units, segment-start, index))
+              fork test, starts-with(segment, 'bind ')
+                hold
+                  save label-units, units-of(trim(substring(segment, 5)))
+                  save label-end, word-end-at(label-units, 0)
+                  save label, units-text(label-units, 0, label-end)
+                  fork test, is-unequal(label, '')
+                    hold
+                      push(named-arguments, label)
+                miss
+                  save count, add(count, 1)
+              save has-token, false
+              save segment-start, add(index, 1)
+              save index, add(index, 1)
+              turn next
+          fork test, not(whitespace-code(code))
+            hold
+              save has-token, true
+          save index, add(index, 1)
+  # Case 2: indented call children (including `bind <name>, <value>` lines)
+  save word-start, position
+  walk test
+    hook test, and(is-above(word-start, 0), is-nav-word-unit(get(units, subtract(word-start, 1))))
+    hook hold
+      save word-start, subtract(word-start, 1)
+  save line-first, skip-ws-at(units, 0)
+  fork test, is-equal(word-start, line-first)
+    hold
+      save header-indent, line-first
+      save child-indent, -1
+      save total-args, 0
+      save named-arguments, make list
+      # Inline argument after space on the same line (e.g. `compile-text source`)
+      save inline-start, skip-ws-at(units, end-column)
+      fork test, and(is-below(inline-start, units.length), is-unequal(get(units, inline-start), 35))
+        hold
+          save total-args, add(total-args, 1)
+      save next-line, add(line, 1)
+      walk test
+        hook test, is-below(next-line, lines.length)
+        hook hold
+          save child-row, get(lines, next-line)
+          save child-trimmed, trim(child-row)
+          fork test, or(is-equal(child-trimmed, ''), starts-with(child-trimmed, '#'))
+            miss
+              save row-indent, line-indent(child-row)
+              fork test, is-maximum(row-indent, header-indent)
+                hold
+                  halt
+              fork test, is-below(child-indent, 0)
+                hold
+                  save child-indent, row-indent
+              fork test, is-equal(row-indent, child-indent)
+                hold
+                  save total-args, add(total-args, 1)
+                  fork test, starts-with(child-trimmed, 'bind ')
+                    hold
+                      save label-units, units-of(trim(substring(child-trimmed, 5)))
+                      save label-end, word-end-at(label-units, 0)
+                      save label, units-text(label-units, 0, label-end)
+                      fork test, is-unequal(label, '')
+                        hold
+                          push(named-arguments, label)
+          save next-line, add(next-line, 1)
+      fork test, is-above(total-args, 0)
+        hold
+          back
+            make textual-call
+              bind argument-count, total-args
+              bind argument-names, named-arguments
+  back
+    make textual-call
+      bind argument-count, -1
+      bind argument-names, empty-names
+
+# Detect a qualified member access (`receiver.member` or `receiver/member`) when
+# cursor `(line, character)` is on `member` after the separator.
+task qualified-word-at
+  take body, like text
+  take line, like number
+  take character, like number
+
+  like maybe, like qualified-word
+
+  mark private
+
+  save lines, split(body, '\n')
+
+  fork test, or(is-below(line, 0), is-minimum(line, lines.length))
+    hold
+      back make none
+  save row, get(lines, line)
+  save units, units-of(row)
+
+  fork test, is-equal(units.length, 0)
+    hold
+      back make none
+  save cursor, character
+
+  fork test, is-above(cursor, units.length)
+    hold
+      save cursor, units.length
+  fork test
+    and is-above(cursor, 0)
+      or is-equal(cursor, units.length)
+        not(is-nav-word-unit(get(units, cursor)))
+    hold
+      fork test, is-nav-word-unit(get(units, subtract(cursor, 1)))
+        hold
+          save cursor, subtract(cursor, 1)
+  fork test, or(is-minimum(cursor, units.length), not(is-nav-word-unit(get(units, cursor))))
+    hold
+      back make none
+  save member-start, cursor
+
+  walk test
+    hook test, and(is-above(member-start, 0), is-nav-word-unit(get(units, subtract(member-start, 1))))
+    hook hold
+      save member-start, subtract(member-start, 1)
+  save member-end, add(cursor, 1)
+
+  walk test
+    hook test, and(is-below(member-end, units.length), is-nav-word-unit(get(units, member-end)))
+    hook hold
+      save member-end, add(member-end, 1)
+  fork test, is-below(member-start, 2)
+    hold
+      back make none
+  save separator, get(units, subtract(member-start, 1))
+
+  fork test, not(or(is-equal(separator, 46), is-equal(separator, 47)))
+    hold
+      back make none
+  save receiver-end, subtract(member-start, 1)
+  save receiver-start, receiver-end
+
+  walk test
+    hook test, and(is-above(receiver-start, 0), is-nav-word-unit(get(units, subtract(receiver-start, 1))))
+    hook hold
+      save receiver-start, subtract(receiver-start, 1)
+  fork test, is-equal(receiver-start, receiver-end)
+    hold
+      back make none
+  save receiver-text, units-text(units, receiver-start, receiver-end)
+  save member-text, units-text(units, member-start, member-end)
+  save found
+    make qualified-word
+      bind receiver, receiver-text
+      bind member, member-text
+      bind end-column, member-end
+  back make some, found
+
+# Infer a receiver's `form` type from declarations in `body` (`take x, like <Form>`,
+# `save x, make <Form>`, `host x, make <Form>`, `host x, like <Form>`) when no
+# typed AST expression is available.
+task infer-textual-receiver-type
+  take body, like text
+  take receiver-name, like text
+  take cursor-line, like number
+
+  like text
+
+  mark private
+
+  save lines, split(body, '\n')
+  save scan-line, cursor-line
+
+  fork test, is-minimum(scan-line, lines.length)
+    hold
+      save scan-line, subtract(lines.length, 1)
+  walk test
+    hook test, is-minimum(scan-line, 0)
+    hook hold
+      save row, get(lines, scan-line)
+      save trimmed, trim(row)
+      fork test
+        or starts-with(trimmed, 'take {receiver-name}, like ')
+          or starts-with(trimmed, 'slot {receiver-name}, like ')
+            or starts-with(trimmed, 'save {receiver-name}, like ')
+              starts-with(trimmed, 'host {receiver-name}, like ')
+        hold
+          save like-at, index-of(trimmed, ', like ')
+          fork test, is-minimum(like-at, 0)
+            hold
+              save rest, trim(substring(trimmed, add(like-at, 7)))
+              save rest-units, units-of(rest)
+              save end, word-end-at(rest-units, 0)
+              back units-text(rest-units, 0, end)
+      fork test
+        or starts-with(trimmed, 'save {receiver-name}, make ')
+          starts-with(trimmed, 'host {receiver-name}, make ')
+        hold
+          save make-at, index-of(trimmed, ', make ')
+          fork test, is-minimum(make-at, 0)
+            hold
+              save rest, trim(substring(trimmed, add(make-at, 7)))
+              fork test, starts-with(rest, '(')
+                hold
+                  save rest, trim(substring(rest, 1))
+              save rest-units, units-of(rest)
+              save end, word-end-at(rest-units, 0)
+              back units-text(rest-units, 0, end)
+      save scan-line, subtract(scan-line, 1)
+  back ''
+
+task location-for-pos
+  take uri, like text
+  take pos, like decl-pos
+  take label, like text
+
+  like location
+
+  mark private
+
+  save width, units-of(label).length
+  save start
+    make lsp-position
+      bind line, pos.line
+      bind character, pos.column
+  save end
+    make lsp-position
+      bind line, pos.line
+      bind character, add(pos.column, width)
+  back
+    make location
+      bind uri, uri
+      bind range
+        make lsp-range
+          bind start, start
+          bind end, end
+
+# Textual dotted/qualified member Go-to-Definition (`root-file.mkdir-sync`,
+# `root-path.dirname`, `x.method-name`, `x.field`) working both when typed AST is
+# present and during mid-edit / untyped states.
+task qualified-member-definition
+  take server, like language-server
+  take doc, like document
+  take position, like lsp-position
+
+  like maybe, like location
+
+  mark private
+
+  sift qualified-word-at(doc.text, position.line, position.character)
+    case none
+      back make none
+    case some
+      link qualified
+      # 1. `dock load` / `dock type` alias (`root-file.mkdir-sync`, `root-path.dirname`)
+      sift find-dock-binding-in-text(doc.text, qualified.receiver, qualified.member)
+        case some
+          link pos
+          save found, location-for-pos(doc.uri, pos, qualified.receiver)
+          back make some, found
+        case none
+          save skipped, true
+      # 2. Form/mask instance method or field when receiver's form type is known
+      save receiver-type, infer-textual-receiver-type(doc.text, qualified.receiver, position.line)
+      fork test, is-equal(receiver-type, '')
+        hold
+          save receiver-type, qualified.receiver
+      fork test, and(is-unequal(receiver-type, ''), not(is-primitive-type-name(receiver-type)))
+        hold
+          sift find-member-in-block(doc.text, receiver-type, qualified.member)
+            case some
+              link pos
+              save found, location-for-pos(doc.uri, pos, qualified.member)
+              back make some, found
+            case none
+              save skipped, true
+          sift definer(server, doc, receiver-type)
+            case some
+              link place
+              fork test, is-file-path(place.file)
+                hold
+                  save target-body, read-file-for-hover(server, place.file)
+                  fork test, is-unequal(target-body, '')
+                    hold
+                      sift find-member-in-block(target-body, receiver-type, qualified.member)
+                        case some
+                          link pos
+                          save found, location-for-pos(uri-for(place.file), pos, qualified.member)
+                          back make some, found
+                        case none
+                          save skipped, true
+            case none
+              save skipped, true
+      # 3. Module/binding alias receiver declared in this file or imported via `load`
+      sift find-decl-in-text(doc.text, qualified.receiver)
+        case some
+          link pos
+          save found, location-for-pos(doc.uri, pos, qualified.receiver)
+          back make some, found
+        case none
+          save skipped, true
+      sift definer(server, doc, qualified.receiver)
+        case some
+          link place
+          fork test, is-file-path(place.file)
+            hold
+              save found
+                location-for-pos
+                  uri-for(place.file)
+                  make decl-pos, bind(line, place.line), bind(column, place.column)
+                  qualified.receiver
+              back make some, found
+        case none
+          save skipped, true
+  back make none
+
 # the word under the cursor, declared in this file or in a module it loads
 task word-definition
   take server, like language-server
@@ -1422,7 +2490,8 @@ task word-definition
       fork test, or(is-equal(word, ''), is-keyword(word))
         hold
           back make none
-      sift find-decl-in-text(doc.text, word)
+      save parsed-call, textual-call-at(doc.text, at.line, at.character)
+      sift find-decl-in-text-matching(doc.text, word, parsed-call.argument-count, -1, parsed-call.argument-names)
         case some
           link pos
           save width, units-of(word).length
@@ -1444,7 +2513,7 @@ task word-definition
                     bind end, end
         case none
           save skipped, true
-      sift definer(server, doc, word)
+      sift definer-for-call(server, doc, word, parsed-call.argument-count, parsed-call.argument-names)
         case some
           link place
           fork test, is-file-path(place.file)
@@ -2570,6 +3639,7 @@ task member-definition
   save found, false
   save best-size, 0
   save best-field, ''
+  save best-target-name, ''
 
   save best-type, like maybe, like type
     make none
@@ -2579,7 +3649,7 @@ task member-definition
       case member
         fork test, and(is-unequal(name, ''), within(span, at))
           hold
-            # only match when cursor is on the member segment after `target/`, never
+            # only match when cursor is on the member segment after `target/` or `target.`, never
             # on `target` itself
             fork test, within(expression-span(target), at)
               miss
@@ -2590,6 +3660,12 @@ task member-definition
                     save best-size, size
                     save best-field, name
                     save best-type, expression-type(target)
+                    save best-target-name, ''
+                    sift target
+                      case variable
+                        link name, name target-var-name
+                        save best-target-name, target-var-name
+                      miss save skipped, true
       miss save skipped, true
   fork test, found
     miss
@@ -2601,7 +3677,7 @@ task member-definition
       link given
       collect-type-names(given, candidates)
     case none
-      back make none
+      save skipped, true
   save wanted-member, written-name(best-field)
   save width, units-of(wanted-member).length
 
@@ -2680,6 +3756,27 @@ task member-definition
                     save skipped, true
       case none
         save skipped, true
+  # Native `dock load` / `dock type` or module alias member call (`root-file.mkdir-sync`)
+  fork test, is-unequal(best-target-name, '')
+    hold
+      save receiver-written, written-name(best-target-name)
+      sift find-dock-binding-in-text(doc.text, receiver-written, wanted-member)
+        case some
+          link pos
+          save docked, location-for-pos(doc.uri, pos, receiver-written)
+          back make some, docked
+        case none
+          save skipped, true
+      save target-symbol
+        make named-symbol
+          bind name, best-target-name
+          bind scope, make none
+      sift locate(server, doc, view, target-symbol)
+        case some
+          link receiver-loc
+          back make some, receiver-loc
+        case none
+          save skipped, true
   back make none
 
 task definition
@@ -2710,7 +3807,7 @@ task definition
     case some
       link doc
       # a name the compiled program refers to, through its scope and its imports;
-      # member access (`p/field`);
+      # member access (`p.field`, `x.method`, `root-file.mkdir-sync`);
       # else the word itself (a type after `like`, a component, a rule in a mill
       # definition, a name in a file
       # that did not compile); last, the reference whose expression holds the cursor
@@ -2728,12 +3825,19 @@ task definition
           sift symbol-at(view.index, at, true)
             case some
               link named
-              sift locate(server, doc, view, named)
+              save at-some, make some, at
+              sift locate-at(server, doc, view, named, at-some)
                 case some
                   link located
                   back respond(message, located)
                 case none
                   save skipped, true
+            case none
+              save skipped, true
+          sift qualified-member-definition(server, doc, position)
+            case some
+              link qualified-loc
+              back respond(message, qualified-loc)
             case none
               save skipped, true
           save loose, symbol-at(view.index, at)
@@ -2746,7 +3850,8 @@ task definition
           sift loose
             case some
               link named
-              sift locate(server, doc, view, named)
+              save at-some, make some, at
+              sift locate-at(server, doc, view, named, at-some)
                 case some
                   link located
                   back respond(message, located)
@@ -2755,6 +3860,12 @@ task definition
             case none
               back respond(message, null-value())
         case none
+          sift qualified-member-definition(server, doc, position)
+            case some
+              link qualified-loc
+              back respond(message, qualified-loc)
+            case none
+              save skipped, true
           sift word-definition(server, doc, position)
             case some
               link worded
