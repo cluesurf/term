@@ -125,7 +125,7 @@ function bakedOf(text: string, task: string, header: [string, string]): string {
     `task ${task}`,
     '  like text',
     '',
-    '  save lines, make list',
+    '  flex lines, make list',
   ]
 
   for (const line of lines) {

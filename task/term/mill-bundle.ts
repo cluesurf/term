@@ -44,7 +44,7 @@ export function escaped(text: string): string {
 
 // a task answering `text`, one literal a line, joined by line breaks: a grammar edit reads as the lines it changed
 function linesTask(name: string, note: string, text: string): string[] {
-  const out = [`# ${note}`, `task ${name}`, '  like text', '', '  save lines, make list']
+  const out = [`# ${note}`, `task ${name}`, '  like text', '', '  flex lines, make list']
 
   for (const line of text.split('\n')) {
     out.push(`  push(lines, '${escaped(line)}')`)
@@ -57,7 +57,7 @@ function linesTask(name: string, note: string, text: string): string[] {
 
 // a task answering `text` in pieces of PIECE characters, joined with nothing between
 function piecesTask(name: string, note: string, text: string): string[] {
-  const out = [`# ${note}`, `task ${name}`, '  like text', '', '  save pieces, make list']
+  const out = [`# ${note}`, `task ${name}`, '  like text', '', '  flex pieces, make list']
 
   for (let at = 0; at < text.length; at += PIECE) {
     out.push(`  push(pieces, '${escaped(text.slice(at, at + PIECE))}')`)

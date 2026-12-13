@@ -981,14 +981,14 @@ class Compiler {
       '  like number',
       '  mark private',
       '',
-      '  save st, 0',
-      '  save pos, at',
-      '  save best, -1',
+      '  flex st, 0',
+      '  flex pos, at',
+      '  flex best, -1',
       '  walk test',
       '    hook test, is-minimum(st, 0)',
       '    hook hold',
-      `      save ch, ${p}-rune-at(run, pos)`,
-      '      save next, -1',
+      `      firm ch, ${p}-rune-at(run, pos)`,
+      '      flex next, -1',
     ]
 
     for (const node of trie.nodes) {
@@ -1034,8 +1034,8 @@ class Compiler {
         '  like number',
         '  mark private',
         '',
-        '  save mark, run/stack/length',
-        `  save here, ${p}-rule-${atomIdx}(run, at, ${textExpression(chain.atomRule, p)})`,
+        '  firm mark, run/stack/length',
+        `  flex here, ${p}-rule-${atomIdx}(run, at, ${textExpression(chain.atomRule, p)})`,
         '  fork test, is-below(here, 0)',
         '    hold',
         `      ${p}-cut(run, mark)`,
@@ -1043,10 +1043,10 @@ class Compiler {
         '  walk test',
         '    hook test, true',
         '    hook hold',
-        '      save matched-bp, -1',
-        '      save next-min, 0',
-        '      save after-op, -1',
-        '      save step-mark, run/stack/length',
+        '      flex matched-bp, -1',
+        '      flex next-min, 0',
+        '      flex after-op, -1',
+        '      firm step-mark, run/stack/length',
       ]
 
       for (const lvl of chain.levels) {
@@ -1060,7 +1060,7 @@ class Compiler {
         lines.push(
           `      fork test, and(is-below(matched-bp, 0), is-minimum(${lvl.bindingPower}, min-bp))`,
           '        hold',
-          `          save op-end, ${p}-rule-${opIdx}(run, here, ${textExpression(lvl.operatorRule, p)})`,
+          `          firm op-end, ${p}-rule-${opIdx}(run, here, ${textExpression(lvl.operatorRule, p)})`,
           '          fork test, is-minimum(op-end, 0)',
           '            hold',
           `              save matched-bp, ${lvl.bindingPower}`,
@@ -1074,7 +1074,7 @@ class Compiler {
         '        hold',
         `          ${p}-cut(run, step-mark)`,
         '          halt',
-        `      save rhs-end, ${p}-pratt-${cid}(run, after-op, next-min)`,
+        `      firm rhs-end, ${p}-pratt-${cid}(run, after-op, next-min)`,
         '      fork test, is-below(rhs-end, 0)',
         '        hold',
         `          ${p}-cut(run, step-mark)`,
@@ -1126,8 +1126,8 @@ class Compiler {
       '  like number',
       '  mark private',
       '',
-      '  save here, at',
-      ...(body.some(line => line.includes(`${p}-cut(run, mark)`)) ? ['  save mark, run/stack/length'] : []),
+      '  flex here, at',
+      ...(body.some(line => line.includes(`${p}-cut(run, mark)`)) ? ['  firm mark, run/stack/length'] : []),
       ...indent(body, '  '),
       '  back here',
       '',
@@ -1162,7 +1162,7 @@ class Compiler {
         }
 
         return [
-          `save e${k}, ${p}-rule-${this.index.get(name)}(run, here, ${textExpression(label, p)})`,
+          `firm e${k}, ${p}-rule-${this.index.get(name)}(run, here, ${textExpression(label, p)})`,
           `fork test, is-below(e${k}, 0)`,
           '  hold',
           ...indent(fail, '    '),
@@ -1217,7 +1217,7 @@ class Compiler {
         const head = rule.head as string
 
         return [
-          `save c${k}, ${p}-rune-at(run, here)`,
+          `firm c${k}, ${p}-rune-at(run, here)`,
           `fork test, not(and(is-minimum(c${k}, ${firstCode(base)}), is-maximum(c${k}, ${firstCode(head)})))`,
           '  hold',
           `    ${p}-expect(run, here, ${textExpression('`' + base + '` to `' + head + '`', p)})`,
@@ -1234,7 +1234,7 @@ class Compiler {
         }
 
         return [
-          `save c${k}, ${p}-rune-at(run, here)`,
+          `firm c${k}, ${p}-rune-at(run, here)`,
           `fork test, ${anyOf(p, `c${k}`, codes)}`,
           '  hold',
           ...indent(fail, '    '),
@@ -1244,7 +1244,7 @@ class Compiler {
       case 'until': {
         const send = rule.send as string | undefined
         const out = [
-          `save u${k}, here`,
+          `flex u${k}, here`,
           'walk test',
           `  hook test, and(is-below(u${k}, run/size), is-unequal(${p}-rune-at(run, u${k}), ${rule.terminator}))`,
           '  hook hold',
@@ -1273,8 +1273,8 @@ class Compiler {
           'walk test',
           '  hook test, true',
           '  hook hold',
-          `    save turn${k}, run/stack/length`,
-          `    save next${k}, ${body}(run, here)`,
+          `    firm turn${k}, run/stack/length`,
+          `    firm next${k}, ${body}(run, here)`,
           `    fork test, or(is-below(next${k}, 0), is-equal(next${k}, here))`,
           '      hold',
           `        ${p}-cut(run, turn${k})`,
@@ -1291,9 +1291,9 @@ class Compiler {
         this.sequence(body, rule.children as Rule[], 'a `maybe`\'s body')
 
         return [
-          ...(send !== undefined ? [`save base${k}, run/stack/length`] : []),
+          ...(send !== undefined ? [`firm base${k}, run/stack/length`] : []),
           'save run/quiet, add(run/quiet, 1)',
-          `save e${k}, ${body}(run, here)`,
+          `firm e${k}, ${body}(run, here)`,
           'save run/quiet, subtract(run/quiet, 1)',
           `fork test, is-minimum(e${k}, 0)`,
           '  hold',
@@ -1309,13 +1309,13 @@ class Compiler {
         this.sequence(body, rule.children as Rule[], 'a `mark`\'s body')
 
         return [
-          ...(send !== undefined ? [`save base${k}, run/stack/length`] : []),
-          `save times${k}, 0`,
-          `save reached${k}, here`,
+          ...(send !== undefined ? [`firm base${k}, run/stack/length`] : []),
+          `flex times${k}, 0`,
+          `flex reached${k}, here`,
           'walk test',
           `  hook test, is-below(times${k}, ${Math.trunc(rule.width as number)})`,
           '  hook hold',
-          `    save e${k}, ${body}(run, reached${k})`,
+          `    firm e${k}, ${body}(run, reached${k})`,
           `    fork test, is-below(e${k}, 0)`,
           '      hold',
           ...indent(fail, '        '),
@@ -1332,8 +1332,8 @@ class Compiler {
         this.sequence(body, rule.children as Rule[], 'a span\'s body')
 
         return [
-          `save base${k}, run/stack/length`,
-          `save e${k}, ${body}(run, here)`,
+          `firm base${k}, run/stack/length`,
+          `firm e${k}, ${body}(run, here)`,
           `fork test, is-below(e${k}, 0)`,
           '  hold',
           ...indent(fail, '    '),
@@ -1353,8 +1353,8 @@ class Compiler {
 
           return [
             `# prefix-trie dispatch (${trieLits.length} literals)`,
-            ...(send !== undefined ? [`save base${k}, run/stack/length`] : []),
-            `save e${k}, ${trieFn}(run, here)`,
+            ...(send !== undefined ? [`firm base${k}, run/stack/length`] : []),
+            `firm e${k}, ${trieFn}(run, here)`,
             `fork test, is-below(e${k}, 0)`,
             '  hold',
             ...indent(fail, '    '),
@@ -1401,9 +1401,9 @@ class Compiler {
         return [
           ...(isDisjoint ? ['# direct O(1) disjoint-FIRST dispatch (zero speculative rollback)'] : []),
           ...(pgroups.length > 0 ? [`# left-factored prefix group: \`${pgroups[0]!.prefix}\` (${pgroups[0]!.branchIndices.length} branches)`] : []),
-          ...(peeks ? [`save code${k}, ${p}-rune-at(run, here)`] : []),
-          ...(send !== undefined ? [`save base${k}, run/stack/length`] : []),
-          `save e${k}, -1`,
+          ...(peeks ? [`firm code${k}, ${p}-rune-at(run, here)`] : []),
+          ...(send !== undefined ? [`firm base${k}, run/stack/length`] : []),
+          `flex e${k}, -1`,
           ...tries,
           `fork test, is-below(e${k}, 0)`,
           '  hold',
@@ -1441,7 +1441,7 @@ class Compiler {
 
     if (first && !first.open) {
       lines.push(
-        `  save first, ${p}-rune-at(run, at)`,
+        `  firm first, ${p}-rune-at(run, at)`,
         `  fork test, not(${withinBitset(p, 'first', merged(first))})`,
         '    hold',
         `      ${p}-expect(run, at, ${textExpression(name, p)})`,
@@ -1452,16 +1452,16 @@ class Compiler {
     if (needsMemo) {
       lines.push(
         '  # selective SCC packrat memoization',
-        `  save key, add(multiply(at, ${this.index.size}), ${k})`,
-        '  save end, -1',
-        '  save nodes, make list',
+        `  firm key, add(multiply(at, ${this.index.size}), ${k})`,
+        '  flex end, -1',
+        '  flex nodes, make list',
         '  fork test, run/memo/has(key)',
         '    hold',
-        '      save known, run/memo/get(key)',
+        '      firm known, run/memo/get(key)',
         '      save end, known/end',
         '      save nodes, known/nodes',
         '    miss',
-        '      save base, run/stack/length',
+        '      firm base, run/stack/length',
         `      save end, ${body}(run, at)`,
         '      fork test, is-minimum(end, 0)',
         '        hold',
@@ -1478,11 +1478,11 @@ class Compiler {
       lines.push('  # direct unmemoized rule (proven memo-free by grammar-analyze)')
 
       if (this.elide.has(name)) {
-        lines.push(`  save end, ${body}(run, at)`, '  fork test, is-below(end, 0)', '    hold', '      back -1')
+        lines.push(`  firm end, ${body}(run, at)`, '  fork test, is-below(end, 0)', '    hold', '      back -1')
       } else {
         lines.push(
-          '  save base, run/stack/length',
-          `  save end, ${body}(run, at)`,
+          '  firm base, run/stack/length',
+          `  firm end, ${body}(run, at)`,
           '  fork test, is-below(end, 0)',
           '    hold',
           '      back -1',
@@ -1585,8 +1585,8 @@ class Compiler {
       '  take input, like text',
       `  like ${p}-outcome`,
       '',
-      '  save runes, to-runes(input)',
-      '  save run',
+      '  firm runes, to-runes(input)',
+      '  firm run',
       `    make ${p}-run`,
       '      bind runes, runes',
       '      bind size, runes/length',
@@ -1604,7 +1604,7 @@ class Compiler {
       `task ${p}-grammar-elided`,
       '  like list, like text',
       '',
-      '  save out, make list',
+      '  firm out, make list',
       ...[...this.elide].map(name => `  push(out, ${textExpression(name, p)})`),
       '  back out',
       '',
@@ -1614,7 +1614,7 @@ class Compiler {
       '  take source, like text',
       '  like text',
       '',
-      '  save runes, to-runes(source)',
+      '  firm runes, to-runes(source)',
       '  back from-runes(runes/slice(match/start, match/end))',
       '',
       '# the matches directly under `match` named `rule`, in order',
@@ -1623,7 +1623,7 @@ class Compiler {
       '  take rule, like text',
       `  like list, like ${p}-match`,
       '',
-      '  save out, make list',
+      '  firm out, make list',
       '  walk match/children',
       '    take one',
       '    fork test, is-equal(one/rule, rule)',
@@ -1652,7 +1652,7 @@ class Compiler {
       '',
       '  fork test, and(is-minimum(end, 0), is-equal(end, run/size))',
       '    hold',
-      '      save root, get(run/stack, 0)',
+      '      firm root, get(run/stack, 0)',
       '      back',
       `        make ${p}-outcome`,
       '          bind ok, true',
@@ -1665,7 +1665,7 @@ class Compiler {
       '      save run/furthest, end',
       '      save run/expected, make list',
       '      save run/hoped, make list',
-      '  save wanted, run/expected',
+      '  flex wanted, run/expected',
       '  fork test, is-equal(wanted/length, 0)',
       '    hold',
       '      save wanted, run/hoped',
@@ -1732,8 +1732,8 @@ class Compiler {
       `  like list, like ${p}-match`,
       '  mark private',
       '',
-      '  save stack, run/stack',
-      '  save nodes, stack/slice(base, stack/length)',
+      '  firm stack, run/stack',
+      '  firm nodes, stack/slice(base, stack/length)',
       `  ${p}-cut(run, base)`,
       '  back nodes',
       '',
@@ -1777,7 +1777,7 @@ class Compiler {
       '  take code, like number',
       '  mark private',
       '',
-      '  save codes, make list',
+      '  firm codes, make list',
       '  push(codes, code)',
       `  ${p}-expect(run, at, '\`{from-runes(codes)}\`')`,
       '',

@@ -86,13 +86,13 @@ function rebuilt(ty: Ty, read: string, indent: string): string {
   const k = ++counter
   if (ty.k === 'form') {
     const made = `made-${k}`
-    put(`${indent}save ${made}, ${single(ty.name, read)}`)
+    put(`${indent}firm ${made}, ${single(ty.name, read)}`)
     return made
   }
   if (ty.k === 'list') {
     const made = `made-${k}`
     const one = `one-${k}`
-    put(`${indent}save ${made}, make list`)
+    put(`${indent}firm ${made}, make list`)
     put(`${indent}walk ${read}`)
     put(`${indent}  take ${one}`)
     if (ty.of.k === 'form') {
@@ -116,14 +116,14 @@ function writeChild(field: Field, read: string, indent: string): void {
     const k = ++counter
     put(`${indent}fork test, ${enter}`)
     put(`${indent}  hold`)
-    put(`${indent}    save held-${k}, ${read}`)
+    put(`${indent}    firm held-${k}, ${read}`)
     put(`${indent}    sift held-${k}`)
     put(`${indent}      case some`)
     put(`${indent}        link inner-${k}`)
     const made = rebuilt(ty.of, `inner-${k}`, `${indent}        `)
     put(`${indent}        save copy/${field.name}, make(some, ${made})`)
     put(`${indent}      case none`)
-    put(`${indent}        save ignored-${k}, 0`)
+    put(`${indent}        firm ignored-${k}, 0`)
     return
   }
 
@@ -149,7 +149,7 @@ function writeRecord(name: string): void {
   put(`  like ${name}`)
   put('  mark private')
   put('')
-  put(`  save copy, node-rebuild-copy-${name}(given)`)
+  put(`  firm copy, node-rebuild-copy-${name}(given)`)
   if (record.variants.length === 0) {
     for (const field of record.fields) if (isChild(name, field)) writeChild(field, `given/${field.name}`, '  ')
   } else {
@@ -166,7 +166,7 @@ function writeRecord(name: string): void {
       }
       if (arms.length < record.variants.length) {
         put('    miss')
-        put('      save nothing, 0')
+        put('      firm nothing, 0')
       }
     }
   }
@@ -200,7 +200,7 @@ function nextTask([name, handle, word]: [string, string, string]): void {
   put('  fork test, is-minimum(cursor/at, cursor/items/length)')
   put('    hold')
   put(`      halt <node-rebuild: a ${word} child was wanted at {cursor/at}, past the {cursor/items/length} children given>`)
-  put('  save handle, get(cursor/items, cursor/at)')
+  put('  firm handle, get(cursor/items, cursor/at)')
   put('  save cursor/at, add(cursor/at, 1)')
   put('  sift handle')
   put(`    case ${handle}`)
@@ -228,7 +228,7 @@ function placeTask(name: string): void {
   put('  take row, like number')
   put(`  like ${name}`)
   put('')
-  put(`  save copy, node-rebuild-copy-${name}(given)`)
+  put(`  firm copy, node-rebuild-copy-${name}(given)`)
   if (arms.length > 0) {
     put('  sift copy')
     for (const variant of arms) {
@@ -238,7 +238,7 @@ function placeTask(name: string): void {
     }
     if (arms.length < record.variants.length) {
       put('    miss')
-      put('      save nothing, 0')
+      put('      firm nothing, 0')
     }
   }
   put('  back copy')
@@ -311,11 +311,11 @@ function header(): void {
   put('  take skip, like list, like text')
   put('  like node-handle')
   put('')
-  put('  save cursor')
+  put('  firm cursor')
   put('    make rebuild-cursor')
   put('      bind items, children')
   put('      bind at, 0')
-  put('  save made, rebuild-handle(cursor, skip, handle)')
+  put('  firm made, rebuild-handle(cursor, skip, handle)')
   put('  finish-rebuild(cursor)')
   put('  back made')
   put('')
@@ -327,11 +327,11 @@ function header(): void {
     put('  take skip, like list, like text')
     put(`  like ${name}`)
     put('')
-    put('  save cursor')
+    put('  firm cursor')
     put('    make rebuild-cursor')
     put('      bind items, children')
     put('      bind at, 0')
-    put(`  save made, rebuild-step-${name}(cursor, skip, node)`)
+    put(`  firm made, rebuild-step-${name}(cursor, skip, node)`)
     put('  finish-rebuild(cursor)')
     put('  back made')
     put('')
@@ -350,7 +350,7 @@ function header(): void {
   for (const [name, handle] of NODES) {
     put(`    case ${handle}`)
     put('      link inner')
-    put(`      save made, rebuild-step-${name}(cursor, skip, inner)`)
+    put(`      firm made, rebuild-step-${name}(cursor, skip, inner)`)
     put('      back')
     put(`        make node-handle/${handle}`)
     put('          bind node, made')
