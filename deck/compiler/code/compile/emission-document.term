@@ -1,0 +1,853 @@
+# Structured Wadler-Lindig document layout engine for emitted target code.
+#
+# Emitters own target syntax, punctuation, operator grouping, and legal break
+# points. This module owns width-aware layout with:
+# - Cached saturated flat-width measurement (`maximum-width + 1`)
+# - Explicit non-recursive work stack (constant call-stack depth on deep trees)
+# - `if-broken` layout choices and `verbatim` raw spans preserved byte-for-byte
+# - Delayed indentation and non-verbatim trailing-whitespace trimming
+# - Dual Unicode scalar column, UTF-16 code-unit column, and UTF-8 byte offset
+#   anchor tracking for writer-owned source maps
+
+load @term/base/list
+  find list
+  find get
+  find join
+
+load @term/base/text
+  find contains
+  find rune-code-at
+  find rune-count
+  find substring
+
+load @term/base/text/unicode
+  find to-runes
+
+host flat-width-limit
+  1000000000
+
+form document
+  mark tag, name kind
+  case empty
+    link flat-width, like number
+  case text
+    link content, like text
+    link flat-width, like number
+  case verbatim
+    link content, like text
+    link flat-width, like number
+  case line-break
+    link flat-width, like number
+  case soft-break
+    link flat-width, like number
+  case hard-break
+    link flat-width, like number
+  case if-broken
+    link broken, like document
+    link flat, like document
+    link flat-width, like number
+  case sequence
+    link children, like list, like document
+    link flat-width, like number
+  case group
+    link body, like document
+    link flat-width, like number
+  case indent
+    link body, like document
+    link flat-width, like number
+  case anchor
+    link identifier, like text
+    link source-file, like text
+    link source-line, like number
+    link source-column, like number
+    link symbol-name, like text
+    link flat-width, like number
+
+form rendered-anchor
+  link identifier, like text
+  link source-file, like text
+  link source-line, like number
+  link source-column, like number
+  link symbol-name, like text
+  link generated-line, like number
+  link generated-column, like number
+  link generated-column-utf16, like number
+  link byte-offset, like number
+
+form rendered-document
+  link text, like text
+  link anchors, like list, like rendered-anchor
+
+form render-frame
+  mark hide
+  link node, like document
+  link indent-depth, like number
+  link is-flat, like boolean
+
+form output-chunk
+  mark hide
+  link content, like text
+  link is-verbatim, like boolean
+
+form render-state
+  mark shared
+  mark hide
+  link chunks, like list, like output-chunk
+  link anchors, like list, like rendered-anchor
+  link line-index, like number
+  link column, like number
+  link utf16-column, like number
+  link byte-offset, like number
+  link pending-indent, like number
+  link at-line-start, like boolean
+
+# Read the cached flat width of a document node (`-1` means cannot flatten).
+task document-flat-width
+  take node, like document
+
+  like number
+
+  sift node
+    case empty
+      link flat-width
+      back flat-width
+    case text
+      link flat-width
+      back flat-width
+    case verbatim
+      link flat-width
+      back flat-width
+    case line-break
+      link flat-width
+      back flat-width
+    case soft-break
+      link flat-width
+      back flat-width
+    case hard-break
+      link flat-width
+      back flat-width
+    case if-broken
+      link flat-width
+      back flat-width
+    case sequence
+      link flat-width
+      back flat-width
+    case group
+      link flat-width
+      back flat-width
+    case indent
+      link flat-width
+      back flat-width
+    case anchor
+      link flat-width
+      back flat-width
+
+# Return the node's flat width saturated at `maximum-width + 1`.
+# Un-flattenable nodes (`-1`) saturate to `maximum-width + 1`.
+task saturated-flat-width
+  take node, like document
+  take maximum-width, like number
+
+  like number
+
+  save width, document-flat-width(node)
+  save ceiling, add(maximum-width, 1)
+
+  fork test, or(is-below(width, 0), is-above(width, maximum-width))
+    hold
+      back ceiling
+  back width
+
+# Return true when a document node is `empty`.
+task is-empty-document
+  take node, like document
+
+  like boolean
+
+  sift node
+    case empty
+      back true
+    miss back false
+
+task add-saturated-width
+  take left, like number
+  take right, like number
+
+  like number
+
+  mark private
+
+  fork test, or(is-below(left, 0), is-below(right, 0))
+    hold
+      back -1
+  save total, add(left, right)
+
+  fork test, is-above(total, flat-width-limit)
+    hold
+      back flat-width-limit
+  back total
+
+# Construct an empty document of width zero.
+task empty-document
+  like document
+
+  back
+    make empty
+      bind flat-width, 0
+
+# Construct a single-line text document. Multiline text falls back to `verbatim`.
+task text-document
+  take content, like text
+
+  like document
+
+  fork test, is-equal(content, '')
+    hold
+      back empty-document()
+  fork test, or(contains(content, '\n'), contains(content, '\r'))
+    hold
+      back verbatim-document(content)
+  back
+    make text
+      bind content, content
+      bind flat-width, rune-count(content)
+
+# Construct a raw verbatim span that never flattens and keeps whitespace intact.
+task verbatim-document
+  take content, like text
+
+  like document
+
+  back
+    make verbatim
+      bind content, content
+      bind flat-width, -1
+
+# Construct a break that renders as a single space when flat or newline + indent when broken.
+task line-document
+  like document
+
+  back
+    make line-break
+      bind flat-width, 1
+
+# Construct a break that renders as empty when flat or newline + indent when broken.
+task soft-line-document
+  like document
+
+  back
+    make soft-break
+      bind flat-width, 0
+
+# Construct a mandatory break that always emits newline + indent and prevents flattening.
+task hard-line-document
+  like document
+
+  back
+    make hard-break
+      bind flat-width, -1
+
+# Choose `flat` when the enclosing group fits on one line, otherwise `broken`.
+task if-broken-document
+  take broken, like document
+  take flat, like document
+
+  like document
+
+  back
+    make if-broken
+      bind broken, broken
+      bind flat, flat
+      bind flat-width, document-flat-width(flat)
+
+# Concatenate an ordered list of documents into a sequence, skipping empty nodes.
+task join-documents
+  take items, like list, like document
+
+  like document
+
+  save children, like list, like document
+    make list
+  save total-width, 0
+
+  walk items
+    take item
+    fork test, is-empty-document(item)
+      hold
+        turn next
+    push(children, item)
+    save total-width, add-saturated-width(total-width, document-flat-width(item))
+  fork test, is-equal(children.length, 0)
+    hold
+      back empty-document()
+  fork test, is-equal(children.length, 1)
+    hold
+      back get(children, 0)
+  back
+    make sequence
+      bind children, children
+      bind flat-width, total-width
+
+# Concatenate two documents cleanly.
+task pair-documents
+  take first, like document
+  take second, like document
+
+  like document
+
+  fork test, is-empty-document(first)
+    hold
+      back second
+  fork test, is-empty-document(second)
+    hold
+      back first
+  save items, like list, like document
+    make list
+  push(items, first)
+  push(items, second)
+  back join-documents(items)
+
+# Mark a group that attempts to render flat if it fits within remaining width.
+task group-document
+  take body, like document
+
+  like document
+
+  fork test, is-empty-document(body)
+    hold
+      back body
+  back
+    make group
+      bind body, body
+      bind flat-width, document-flat-width(body)
+
+# Increase indentation by one `indent-step` for broken lines inside `body`.
+task indent-document
+  take body, like document
+
+  like document
+
+  fork test, is-empty-document(body)
+    hold
+      back body
+  back
+    make indent
+      bind body, body
+      bind flat-width, document-flat-width(body)
+
+# Record a zero-width source-map anchor at the exact rendered cursor position.
+task anchor-document
+  take identifier, like text
+  take source-file, like text, fall ''
+  take source-line, like number, fall 0
+  take source-column, like number, fall 0
+  take symbol-name, like text, fall ''
+
+  like document
+
+  back
+    make anchor
+      bind identifier, identifier
+      bind source-file, source-file
+      bind source-line, source-line
+      bind source-column, source-column
+      bind symbol-name, symbol-name
+      bind flat-width, 0
+
+# Interleave `separator` between each element of `items`.
+task separate-documents
+  take items, like list, like document
+  take separator, like document
+
+  like document
+
+  fork test, is-equal(items.length, 0)
+    hold
+      back empty-document()
+  save parts, like list, like document
+    make list
+  save index, 0
+
+  walk items
+    take item
+    fork test, is-above(index, 0)
+      hold
+        push(parts, separator)
+    push(parts, item)
+    save index, add(index, 1)
+  back join-documents(parts)
+
+# Build a grouped call expression `callee(argument1, argument2)suffix`.
+task call-document
+  take callee, like text
+  take arguments, like list, like document
+  take suffix, like text, fall ''
+
+  like document
+
+  fork test, is-equal(arguments.length, 0)
+    hold
+      save empty-parts, like list, like document
+        make list
+      push(empty-parts, text-document(callee))
+      push(empty-parts, text-document('()'))
+      push(empty-parts, text-document(suffix))
+      back join-documents(empty-parts)
+  save comma-separator
+    pair-documents(text-document(','), line-document())
+  save inner-parts, like list, like document
+    make list
+  push(inner-parts, soft-line-document())
+  push(inner-parts, separate-documents(arguments, comma-separator))
+  save call-parts, like list, like document
+    make list
+  push(call-parts, text-document(callee))
+  push(call-parts, text-document('('))
+  push(call-parts, indent-document(join-documents(inner-parts)))
+  push(call-parts, soft-line-document())
+  push(call-parts, text-document(')'))
+  push(call-parts, text-document(suffix))
+  back group-document(join-documents(call-parts))
+
+# Build a grouped delimited list with optional trailing separator when broken.
+task delimited-document
+  take open-text, like text
+  take close-text, like text
+  take items, like list, like document
+  take separator, like document
+  take pad-when-flat, like boolean, fall false
+  take trailing-separator, like document, fall empty-document()
+
+  like document
+
+  fork test, is-equal(items.length, 0)
+    hold
+      back pair-documents(text-document(open-text), text-document(close-text))
+  save edge-break, soft-line-document()
+
+  fork test, pad-when-flat
+    hold
+      save edge-break, line-document()
+  save inner-parts, like list, like document
+    make list
+  push(inner-parts, edge-break)
+  push(inner-parts, separate-documents(items, separator))
+  fork test, not(is-empty-document(trailing-separator))
+    hold
+      push(inner-parts, if-broken-document(trailing-separator, empty-document()))
+  save parts, like list, like document
+    make list
+  push(parts, text-document(open-text))
+  push(parts, indent-document(join-documents(inner-parts)))
+  push(parts, edge-break)
+  push(parts, text-document(close-text))
+  back group-document(join-documents(parts))
+
+# Join non-empty top-level sections with one blank line between them.
+task section-documents
+  take sections, like list, like document
+
+  like document
+
+  save non-empty, like list, like document
+    make list
+
+  walk sections
+    take section
+    fork test, not(is-empty-document(section))
+      hold
+        push(non-empty, section)
+  save gap, pair-documents(hard-line-document(), hard-line-document())
+  back separate-documents(non-empty, gap)
+
+task spaces-of-count
+  take count, like number
+
+  like text
+
+  mark private
+
+  fork test, is-maximum(count, 0)
+    hold
+      back ''
+  save pieces, like list, like text
+    make list
+  save remaining, count
+
+  walk test
+    hook test, is-minimum(remaining, 8)
+    hook hold
+      push(pieces, '        ')
+      save remaining, subtract(remaining, 8)
+  walk test
+    hook test, is-minimum(remaining, 2)
+    hook hold
+      push(pieces, '  ')
+      save remaining, subtract(remaining, 2)
+  fork test, is-equal(remaining, 1)
+    hold
+      push(pieces, ' ')
+  back join(pieces, '')
+
+task rune-utf8-bytes
+  take code, like number
+
+  like number
+
+  mark private
+
+  fork test, is-maximum(code, 127)
+    hold
+      back 1
+  fork test, is-maximum(code, 2047)
+    hold
+      back 2
+  fork test, is-maximum(code, 65535)
+    hold
+      back 3
+  back 4
+
+task rune-utf16-units
+  take code, like number
+
+  like number
+
+  mark private
+
+  fork test, is-above(code, 65535)
+    hold
+      back 2
+  back 1
+
+task flush-pending-indent
+  take state, like render-state
+
+  mark private
+
+  fork test, not(state.at-line-start)
+    hold
+      back
+  save spaces, spaces-of-count(state.pending-indent)
+
+  fork test, is-above(state.pending-indent, 0)
+    hold
+      push state.chunks
+        make output-chunk
+          bind content, spaces
+          bind is-verbatim, false
+      save state.column, add(state.column, state.pending-indent)
+      save state.utf16-column, add(state.utf16-column, state.pending-indent)
+      save state.byte-offset, add(state.byte-offset, state.pending-indent)
+  save state.pending-indent, 0
+  save state.at-line-start, false
+
+task write-single-line-text
+  take state, like render-state
+  take content, like text
+
+  mark private
+
+  fork test, is-equal(content, '')
+    hold
+      back
+  flush-pending-indent(state)
+  push state.chunks
+    make output-chunk
+      bind content, content
+      bind is-verbatim, false
+  save runes, to-runes(content)
+  save scalar-delta, runes.length
+  save utf16-delta, 0
+  save byte-delta, 0
+
+  walk runes
+    take code
+    save utf16-delta, add(utf16-delta, rune-utf16-units(code))
+    save byte-delta, add(byte-delta, rune-utf8-bytes(code))
+  save state.column, add(state.column, scalar-delta)
+  save state.utf16-column, add(state.utf16-column, utf16-delta)
+  save state.byte-offset, add(state.byte-offset, byte-delta)
+
+task write-verbatim-text
+  take state, like render-state
+  take content, like text
+
+  mark private
+
+  fork test, is-equal(content, '')
+    hold
+      back
+  flush-pending-indent(state)
+  push state.chunks
+    make output-chunk
+      bind content, content
+      bind is-verbatim, true
+  save runes, to-runes(content)
+
+  walk runes
+    take code
+    save state.byte-offset, add(state.byte-offset, rune-utf8-bytes(code))
+    fork test, is-equal(code, 10)
+      hold
+        save state.line-index, add(state.line-index, 1)
+        save state.column, 0
+        save state.utf16-column, 0
+      miss
+        save state.column, add(state.column, 1)
+        save state.utf16-column, add(state.utf16-column, rune-utf16-units(code))
+
+task count-trailing-spaces
+  take content, like text
+
+  like number
+
+  mark private
+
+  save length, rune-count(content)
+  save trailing, 0
+  save index, 0
+  save stopped, false
+
+  walk test
+    hook test, and(not(stopped), is-below(index, length))
+    hook hold
+      save code, rune-code-at(content, subtract(subtract(length, 1), index))
+      fork test, or(is-equal(code, 32), is-equal(code, 9))
+        hold
+          save trailing, add(trailing, 1)
+        miss
+          save stopped, true
+      save index, add(index, 1)
+  back trailing
+
+task trim-trailing-spaces-on-line
+  take state, like render-state
+
+  mark private
+
+  save limit, state.chunks.length
+  save step-index, 0
+  save stopped, false
+
+  walk test
+    hook test, and(not(stopped), is-below(step-index, limit))
+    hook hold
+      fork test, is-above(state.chunks.length, 0)
+        hold
+          save last-index, subtract(state.chunks.length, 1)
+          save last-chunk, get(state.chunks, last-index)
+          fork test, or(last-chunk.is-verbatim, is-equal(last-chunk.content, '\n'))
+            hold
+              save stopped, true
+            miss
+              save removed, count-trailing-spaces(last-chunk.content)
+              fork test, is-equal(removed, 0)
+                hold
+                  save stopped, true
+                miss
+                  save length, rune-count(last-chunk.content)
+                  save keep, subtract(length, removed)
+                  save state.column, subtract(state.column, removed)
+                  save state.utf16-column, subtract(state.utf16-column, removed)
+                  save state.byte-offset, subtract(state.byte-offset, removed)
+                  pop(state.chunks)
+                  fork test, is-above(keep, 0)
+                    hold
+                      push state.chunks
+                        make output-chunk
+                          bind content, substring(last-chunk.content, 0, keep)
+                          bind is-verbatim, false
+                      save stopped, true
+        miss
+          save stopped, true
+      save step-index, add(step-index, 1)
+
+task emit-newline
+  take state, like render-state
+  take indent-depth, like number
+
+  mark private
+
+  trim-trailing-spaces-on-line(state)
+  push state.chunks
+    make output-chunk
+      bind content, '\n'
+      bind is-verbatim, false
+  save state.line-index, add(state.line-index, 1)
+  save state.column, 0
+  save state.utf16-column, 0
+  save state.byte-offset, add(state.byte-offset, 1)
+  save state.pending-indent, indent-depth
+  save state.at-line-start, true
+
+task effective-column
+  take state, like render-state
+
+  like number
+
+  mark private
+
+  fork test, state.at-line-start
+    hold
+      back add(state.column, state.pending-indent)
+  back state.column
+
+task record-anchor
+  take state, like render-state
+  take identifier, like text
+  take source-file, like text
+  take source-line, like number
+  take source-column, like number
+  take symbol-name, like text
+
+  mark private
+
+  save current-column, state.column
+  save current-utf16, state.utf16-column
+  save current-byte, state.byte-offset
+
+  fork test, state.at-line-start
+    hold
+      save current-column, add(current-column, state.pending-indent)
+      save current-utf16, add(current-utf16, state.pending-indent)
+      save current-byte, add(current-byte, state.pending-indent)
+  push state.anchors
+    make rendered-anchor
+      bind identifier, identifier
+      bind source-file, source-file
+      bind source-line, source-line
+      bind source-column, source-column
+      bind symbol-name, symbol-name
+      bind generated-line, state.line-index
+      bind generated-column, current-column
+      bind generated-column-utf16, current-utf16
+      bind byte-offset, current-byte
+
+# Render `node` to text and writer-owned source-map anchors using an explicit work stack.
+task render-document
+  take node, like document
+  take maximum-width, like number, fall 96
+  take indent-step, like number, fall 2
+
+  like rendered-document
+
+  mark roam
+
+  save chunks, like list, like output-chunk
+    make list
+  save anchors, like list, like rendered-anchor
+    make list
+  save state
+    make render-state
+      bind chunks, chunks
+      bind anchors, anchors
+      bind line-index, 0
+      bind column, 0
+      bind utf16-column, 0
+      bind byte-offset, 0
+      bind pending-indent, 0
+      bind at-line-start, true
+  save stack, like list, like render-frame
+    make list
+  push stack
+    make render-frame
+      bind node, node
+      bind indent-depth, 0
+      bind is-flat, false
+
+  walk test
+    hook test, is-above(stack.length, 0)
+    hook hold
+      save frame, pop(stack)
+      sift frame.node
+        case empty
+          turn next
+        case text
+          link content
+          write-single-line-text(state, content)
+        case verbatim
+          link content
+          write-verbatim-text(state, content)
+        case line-break
+          fork test, frame.is-flat
+            hold
+              write-single-line-text(state, ' ')
+            miss
+              emit-newline(state, frame.indent-depth)
+        case soft-break
+          fork test, not(frame.is-flat)
+            hold
+              emit-newline(state, frame.indent-depth)
+        case hard-break
+          emit-newline(state, frame.indent-depth)
+        case if-broken
+          link broken
+          link flat
+          fork test, frame.is-flat
+            hold
+              push stack
+                make render-frame
+                  bind node, flat
+                  bind indent-depth, frame.indent-depth
+                  bind is-flat, true
+            miss
+              push stack
+                make render-frame
+                  bind node, broken
+                  bind indent-depth, frame.indent-depth
+                  bind is-flat, false
+        case sequence
+          link children
+          save child-index, subtract(children.length, 1)
+          walk test
+            hook test, is-minimum(child-index, 0)
+            hook hold
+              push stack
+                make render-frame
+                  bind node, get(children, child-index)
+                  bind indent-depth, frame.indent-depth
+                  bind is-flat, frame.is-flat
+              save child-index, subtract(child-index, 1)
+        case group
+          link body
+          save flat-fits, frame.is-flat
+          fork test, not(flat-fits)
+            hold
+              save required, saturated-flat-width(body, maximum-width)
+              save flat-fits
+                is-maximum(add(effective-column(state), required), maximum-width)
+          push stack
+            make render-frame
+              bind node, body
+              bind indent-depth, frame.indent-depth
+              bind is-flat, flat-fits
+        case indent
+          link body
+          push stack
+            make render-frame
+              bind node, body
+              bind indent-depth, add(frame.indent-depth, indent-step)
+              bind is-flat, frame.is-flat
+        case anchor
+          link identifier
+          link source-file
+          link source-line
+          link source-column
+          link symbol-name
+          record-anchor state
+            bind identifier, identifier
+            bind source-file, source-file
+            bind source-line, source-line
+            bind source-column, source-column
+            bind symbol-name, symbol-name
+  trim-trailing-spaces-on-line(state)
+  save text-pieces, like list, like text
+    make list
+
+  walk state.chunks
+    take chunk
+    push(text-pieces, chunk.content)
+  back
+    make rendered-document
+      bind text, join(text-pieces, '')
+      bind anchors, state.anchors
