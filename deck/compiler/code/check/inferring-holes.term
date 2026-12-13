@@ -93,8 +93,17 @@ load ./type-transform
 load ./type-relations
   find is-poisoned-error
 
+load ./alias
+  find unfold-alias
+
+load ./scheme
+  find scheme
+
 load ./zonk
   find zonk-generic
+  find zonk-memo
+  find make-zonk-memo
+  find zonk-generic-with-memo
 
 load ./checker-switches
   find refuses-ambiguous
@@ -114,7 +123,24 @@ load ./inferring-state
 
 # ---- the wrappers ----
 # a type deeply resolved, the variables of `generic-names` written as those names
-# (check/zonk.tree)
+# using a shared settled `zonk-memo`
+task zonk-generic-memo-held
+  take st, like infer-state
+  take given, like type
+  take generic-names
+    like hash
+      like number
+      like text
+  take memo, like zonk-memo
+
+  like type
+
+  mark private
+
+  back zonk-generic-with-memo(given, generic-names, st.sub, memo)
+
+# a type deeply resolved, the variables of `generic-names` written as those names
+# (check/zonk.term)
 task zonk-generic-held
   take st, like infer-state
   take given, like type
@@ -210,6 +236,22 @@ task unshare-value-args
       back rebuild-named-with-values(given, named-name, args-out, values-out)
     miss back given
 
+# what the final pass writes as a result or parameter type using a shared `zonk-memo`
+task zonk-written-memo
+  take st, like infer-state
+  take given, like type
+  take generic-names
+    like hash
+      like number
+      like text
+  take memo, like zonk-memo
+
+  like type
+
+  mark private
+
+  back unshare-value-args(zonk-generic-memo-held(st, given, generic-names, memo))
+
 # what the final pass writes as a result or parameter type: resolved, generics
 # named, value arguments its own
 task zonk-written
@@ -225,6 +267,215 @@ task zonk-written
   back unshare-value-args(zonk-generic-held(st, given, generic-names))
 
 # ---- the trial ----
+# Candidate bucket index built once per hole-reporting pass: groups non-made program
+# tasks by resolved result constructor and arity, keeping wildcard (unknown, dynamic,
+# polymorphic, poisoned error) and transparent-alias buckets separate so queries can
+# union exact, numeric-conversion, alias, and wildcard buckets conservatively before
+# running instantiation or unification trials.
+form task-hole-index
+  link buckets
+    like hash
+      like text
+      like list, like text
+
+task type-candidate-bucket
+  take state, like infer-state
+  take given, like type
+
+  like text
+
+  save resolved, resolve-held(state, given)
+
+  fork test, is-poisoned-error(resolved)
+    hold
+      back '__wild__'
+  sift resolved
+    case variable
+      back '__wild__'
+    case unknown
+      back '__wild__'
+    case dynamic
+      back '__wild__'
+    case error
+      back '__wild__'
+    case number
+      back 'number'
+    case float
+      back 'float'
+    case boolean
+      back 'boolean'
+    case string
+      back 'string'
+    case unit
+      back 'unit'
+    case bytes
+      back 'bytes'
+    case array
+      back 'array/1'
+    case map
+      back 'map/2'
+    case function
+      back 'function/{params.length}'
+    case named
+      fork test, state.transparent-alias.has(name)
+        hold
+          back '__alias__'
+      back 'named:{name}/{args.length}'
+
+task is-bare-generic-result
+  take signature, like task-signature
+
+  like boolean
+
+  mark private
+
+  sift signature.result
+    case variable
+      link id, name raw-identifier
+      back signature.generics.contains(raw-identifier)
+    miss back false
+
+task signature-result-bucket
+  take state, like infer-state
+  take signature, like task-signature
+
+  like text
+
+  sift signature.result
+    case variable
+      link id, name raw-identifier
+      fork test
+        or(signature.generics.contains(raw-identifier), signature.holes.contains(raw-identifier))
+        hold
+          back '__wild__'
+    miss back type-candidate-bucket(state, signature.result)
+  back type-candidate-bucket(state, signature.result)
+
+task scheme-candidate-bucket
+  take state, like infer-state
+  take given-scheme, like scheme
+
+  like text
+
+  sift given-scheme.type
+    case variable
+      link id, name raw-identifier
+      fork test, given-scheme.vars.contains(raw-identifier)
+        hold
+          back '__wild__'
+    miss back type-candidate-bucket(state, given-scheme.type)
+  back type-candidate-bucket(state, given-scheme.type)
+
+task add-wanted-bucket-with-conversions
+  take buckets
+    like hash
+      like text
+      like boolean
+  take bucket-key, like text
+
+  like hash
+    like text
+    like boolean
+
+  mark private
+
+  buckets.set(bucket-key, true)
+
+  fork test, is-equal(bucket-key, 'number')
+    hold
+      buckets.set('float', true)
+  fork test, is-equal(bucket-key, 'float')
+    hold
+      buckets.set('number', true)
+  back buckets
+
+# Build the conservative set of candidate buckets that may unify with `wanted`:
+# exact constructor/arity, top-level numeric conversion (`number` <-> `float`),
+# unfolded transparent aliases, and wildcard/polymorphic/unknown buckets.
+task wanted-bucket-set
+  take state, like infer-state
+  take wanted, like type
+
+  like hash
+    like text
+    like boolean
+
+  save buckets
+    like hash
+      like text
+      like boolean
+    make hash
+  buckets.set('__wild__', true)
+  buckets.set('__alias__', true)
+  save primary, type-candidate-bucket(state, wanted)
+  save buckets, add-wanted-bucket-with-conversions(buckets, primary)
+
+  fork test, is-equal(primary, '__alias__')
+    hold
+      save unfolded, unfold-alias(resolve-held(state, wanted), state.transparent-alias)
+      save unfolded-key, type-candidate-bucket(state, unfolded)
+      save buckets, add-wanted-bucket-with-conversions(buckets, unfolded-key)
+  back buckets
+
+# Index every user-written top-level task signature once by its resolved result
+# constructor and arity for hole suggestion filtering.
+task build-task-hole-index
+  take state, like infer-state
+
+  like task-hole-index
+
+  save buckets
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  walk state.functions.keys()
+    take task-name
+    fork test, not(is-made-name(task-name))
+      hold
+        save signature, state.functions.get(task-name)
+        save bucket-key, signature-result-bucket(state, signature)
+        fork test, not(buckets.has(bucket-key))
+          hold
+            save empty-bucket, like list, like text
+              make list
+            save buckets.{bucket-key}, empty-bucket
+        save bucket-items, buckets.get(bucket-key)
+        push(bucket-items, task-name)
+        save buckets.{bucket-key}, bucket-items
+  back make task-hole-index, bind buckets, buckets
+
+# Collect deduplicated candidate task names whose result bucket matches `wanted`
+# (unioning exact, conversion, alias, and wildcard buckets).
+task candidate-tasks-for-type
+  take state, like infer-state
+  take task-index, like task-hole-index
+  take wanted, like type
+
+  like list, like text
+
+  save wanted-buckets, wanted-bucket-set(state, wanted)
+  save seen
+    like hash
+      like text
+      like boolean
+    make hash
+  save candidates, like list, like text
+    make list
+
+  walk wanted-buckets.keys()
+    take bucket-key
+    fork test, task-index.buckets.has(bucket-key)
+      hold
+        walk task-index.buckets.get(bucket-key)
+          take task-name
+          fork test, not(seen.has(task-name))
+            hold
+              save seen.{task-name}, true
+              push(candidates, task-name)
+  back candidates
+
 # WHETHER A CANDIDATE'S TYPE UNIFIES WITH A HOLE'S, answered without keeping
 # anything the trial bound: transactional rollback restores bindings, origin,
 # met-dynamic, levels, rigid, and next in O(changed) time (A4)
@@ -238,6 +489,53 @@ task fits-trial
   save snap, snapshot-substitution(st.sub)
   save fits, unify-types(st.sub, candidate, wanted)
   rollback-substitution(st.sub, snap)
+  back fits
+
+# Speculative trial over a polymorphic environment scheme: takes the transactional
+# snapshot BEFORE instantiating quantified variables so zero fresh variable IDs or
+# level entries leak into `state.sub` regardless of whether the trial fits or fails.
+task fits-trial-scheme
+  take state, like infer-state
+  take given-scheme, like scheme
+  take wanted, like type
+
+  like boolean
+
+  save trial-snapshot, snapshot-substitution(state.sub)
+  save value-type, instantiate-held(state, given-scheme)
+  save fits, false
+
+  fork test, not(is-loose(state, value-type))
+    hold
+      save fits, fits-trial(state, value-type, wanted)
+  rollback-substitution(state.sub, trial-snapshot)
+  back fits
+
+# Speculative trial over a task signature's result type: skips guaranteed-loose bare
+# generic results without allocating fresh IDs, and snapshots BEFORE instantiation
+# so failed or succeeding hole trials never advance `state.sub.next` or grow
+# `state.sub.levels`.
+task fits-trial-signature
+  take state, like infer-state
+  take signature, like task-signature
+  take wanted, like type
+
+  like boolean
+
+  fork test, is-bare-generic-result(signature)
+    hold
+      back false
+  fork test, and(is-equal(signature.generics.length, 0), is-loose(state, signature.result))
+    hold
+      back false
+  save trial-snapshot, snapshot-substitution(state.sub)
+  save instance, instantiate(signature, state.sub)
+  save fits, false
+
+  fork test, not(is-loose(state, instance.result))
+    hold
+      save fits, fits-trial(state, instance.result, wanted)
+  rollback-substitution(state.sub, trial-snapshot)
   back fits
 
 # a type a value may be read at says nothing about whether it fits: a variable, the
@@ -380,6 +678,7 @@ task report-hole
     like hash
       like text
       like maybe, like text
+  take task-index, like task-hole-index
 
   mark private
 
@@ -393,6 +692,7 @@ task report-hole
 
   fork test, not(loose)
     hold
+      save wanted-buckets, wanted-bucket-set(st, wanted)
       # innermost first: a local before a parameter before a module binding, the
       # order the reader looks in
       save names-in-order, make list
@@ -408,34 +708,36 @@ task report-hole
           fork test
             and(is-unequal(value-name, hole-name()), not(is-made-name(value-name)))
             hold
-              save value-type, instantiate-held(st, one-hole.env.get(value-name))
-              fork test, not(is-loose(st, value-type))
+              save value-scheme, one-hole.env.get(value-name)
+              fork test, wanted-buckets.has(scheme-candidate-bucket(st, value-scheme))
                 hold
-                  fork test, fits-trial(st, value-type, one-hole.type)
+                  save trial-snapshot, snapshot-substitution(st.sub)
+                  save value-type, instantiate-held(st, value-scheme)
+                  fork test, not(is-loose(st, value-type))
                     hold
-                      save value-shown
-                        show-type(zonk-generic-held(st, value-type, one-hole.names))
-                      save fitting
-                        make offered-value
-                          bind name, value-name
-                          bind shown, value-shown
-                      push(values, fitting)
-      walk st.functions.keys()
+                      fork test, fits-trial(st, value-type, one-hole.type)
+                        hold
+                          save value-shown
+                            show-type(zonk-generic-held(st, value-type, one-hole.names))
+                          save fitting
+                            make offered-value
+                              bind name, value-name
+                              bind shown, value-shown
+                          push(values, fitting)
+                  rollback-substitution(st.sub, trial-snapshot)
+      save candidate-tasks, candidate-tasks-for-type(st, task-index, wanted)
+      walk candidate-tasks
         take task-name
-        fork test
-          and(not(is-made-name(task-name)), not(one-hole.env.has(task-name)))
+        fork test, not(one-hole.env.has(task-name))
           hold
             save signature, st.functions.get(task-name)
-            save instance, instantiate(signature, st.sub)
-            fork test, not(is-loose(st, instance.result))
+            fork test, fits-trial-signature(st, signature, one-hole.type)
               hold
-                fork test, fits-trial(st, instance.result, one-hole.type)
-                  hold
-                    save returning
-                      make offered-task
-                        bind name, task-name
-                        bind near, is-near(files, task-name, one-hole.file)
-                    push(tasks, returning)
+                save returning
+                  make offered-task
+                    bind name, task-name
+                    bind near, is-near(files, task-name, one-hole.file)
+                push(tasks, returning)
       save tasks, sort(tasks, offered-order)
   save offered, make list
 
@@ -508,21 +810,26 @@ task report-hole
 task report-holes
   take st, like infer-state
 
+  fork test, is-equal(st.holes.length, 0)
+    hold
+      back
   save files, task-files(st)
+  save task-index, build-task-hole-index(st)
 
   walk st.holes
     take one-hole
-    report-hole(st, one-hole, files)
+    report-hole(st, one-hole, files, task-index)
 
 # ---- the final zonk ----
 # expressions resolved, each written back where it stood
-task zonk-expressions
+task zonk-expressions-memo
   take st, like infer-state
   take items, like list, like expression
   take generic-names
     like hash
       like number
       like text
+  take memo, like zonk-memo
 
   like list, like expression
 
@@ -532,7 +839,7 @@ task zonk-expressions
 
   walk items
     take item
-    save items.{at}, zonk-expression(st, item, generic-names)
+    save items.{at}, zonk-expression-memo(st, item, generic-names, memo)
     save at, add(at, 1)
   back items
 
@@ -619,26 +926,42 @@ task zonk-expression
 
   like expression
 
+  save memo, make-zonk-memo(st.sub)
+  back zonk-expression-memo(st, node, generic-names, memo)
+
+task zonk-expression-memo
+  take st, like infer-state
+  take node, like expression
+  take generic-names
+    like hash
+      like number
+      like text
+  take memo, like zonk-memo
+
+  like expression
+
+  mark private
+
   save typed, node
   save had-type, expression-type(node)
 
   sift had-type
     case some
       link known
-      save typed, with-type(node, zonk-generic-held(st, known, generic-names))
+      save typed, with-type(node, zonk-generic-memo-held(st, known, generic-names, memo))
     case none
       save nothing, 0
   sift typed
     case binary
-      save typed.left, zonk-expression(st, left, generic-names)
-      save typed.right, zonk-expression(st, right, generic-names)
+      save typed.left, zonk-expression-memo(st, left, generic-names, memo)
+      save typed.right, zonk-expression-memo(st, right, generic-names, memo)
     case unary
-      save typed.operand, zonk-expression(st, operand, generic-names)
+      save typed.operand, zonk-expression-memo(st, operand, generic-names, memo)
     case call
-      save typed.callee, zonk-expression(st, callee, generic-names)
-      save typed.args, zonk-expressions(st, args, generic-names)
+      save typed.callee, zonk-expression-memo(st, callee, generic-names, memo)
+      save typed.args, zonk-expressions-memo(st, args, generic-names, memo)
     case member
-      save typed.target, zonk-expression(st, target, generic-names)
+      save typed.target, zonk-expression-memo(st, target, generic-names, memo)
       # the key inside `{..}` is resolved too: left raw, `as-import/{one-unit/0}`
       # reached every emitter with
       # `one-unit` an inference variable, so its literal slot was written as a field
@@ -647,20 +970,20 @@ task zonk-expression
       sift index
         case some
           link index-key
-          save zonked-key, zonk-expression(st, index-key, generic-names)
+          save zonked-key, zonk-expression-memo(st, index-key, generic-names, memo)
           save typed.index, make some, zonked-key
         case none
           save nothing, 0
     case await
-      save typed.expr, zonk-expression(st, expr, generic-names)
+      save typed.expr, zonk-expression-memo(st, expr, generic-names, memo)
     case array
-      save typed.items, zonk-expressions(st, items, generic-names)
+      save typed.items, zonk-expressions-memo(st, items, generic-names, memo)
     case map
       save entries-out, make list
       walk entries
         take entry
-        save entry.key, zonk-expression(st, entry.key, generic-names)
-        save entry.value, zonk-expression(st, entry.value, generic-names)
+        save entry.key, zonk-expression-memo(st, entry.key, generic-names, memo)
+        save entry.value, zonk-expression-memo(st, entry.value, generic-names, memo)
         push(entries-out, entry)
       save typed.entries, entries-out
     case record
@@ -668,7 +991,7 @@ task zonk-expression
       save fields-out, make list
       walk fields
         take field
-        save field.value, zonk-expression(st, field.value, generic-names)
+        save field.value, zonk-expression-memo(st, field.value, generic-names, memo)
         push(fields-out, field)
       save typed.fields, fields-out
     case closure
@@ -679,7 +1002,7 @@ task zonk-expression
           case some
             link known-param-type
             save kept-param-type
-              zonk-generic-held(st, known-param-type, generic-names)
+              zonk-generic-memo-held(st, known-param-type, generic-names, memo)
             save param.type, make some, kept-param-type
           case none
             save nothing, 0
@@ -688,23 +1011,23 @@ task zonk-expression
       sift result
         case some
           link known-result
-          save kept-result, zonk-generic-held(st, known-result, generic-names)
+          save kept-result, zonk-generic-memo-held(st, known-result, generic-names, memo)
           save typed.result, make some, kept-result
         case none
           save nothing, 0
-      save typed.body, zonk-body(st, body, generic-names)
+      save typed.body, zonk-body-memo(st, body, generic-names, memo)
     case conditional
       save branches-out, make list
       walk branches
         take branch
-        save branch.cond, zonk-expression(st, branch.cond, generic-names)
-        save branch.value, zonk-expression(st, branch.value, generic-names)
+        save branch.cond, zonk-expression-memo(st, branch.cond, generic-names, memo)
+        save branch.value, zonk-expression-memo(st, branch.value, generic-names, memo)
         push(branches-out, branch)
       save typed.branches, branches-out
       sift otherwise
         case some
           link known-otherwise
-          save kept-otherwise, zonk-expression(st, known-otherwise, generic-names)
+          save kept-otherwise, zonk-expression-memo(st, known-otherwise, generic-names, memo)
           save typed.otherwise, make some, kept-otherwise
         case none
           save nothing, 0
@@ -716,20 +1039,21 @@ task zonk-expression
           case value
             link part-value
             push parts-out
-              value-part(zonk-expression(st, part-value, generic-names))
+              value-part(zonk-expression-memo(st, part-value, generic-names, memo))
           miss push(parts-out, part)
       save typed.parts, parts-out
     miss save nothing, 0
   back typed
 
 # a view body walked, every expression inside its nodes resolved
-task zonk-view-nodes
+task zonk-view-nodes-memo
   take st, like infer-state
   take nodes, like list, like view-node
   take generic-names
     like hash
       like number
       like text
+  take memo, like zonk-memo
 
   like list, like view-node
 
@@ -739,17 +1063,20 @@ task zonk-view-nodes
 
   walk nodes
     take one
-    push(out, zonk-view-node(st, one, generic-names))
+    push(out, zonk-view-node-memo(st, one, generic-names, memo))
   back out
 
-task zonk-view-node
+task zonk-view-node-memo
   take st, like infer-state
   take one, like view-node
   take generic-names
     like hash
       like number
       like text
+  take memo, like zonk-memo
+
   like view-node
+
   mark private
 
   sift one
@@ -758,7 +1085,7 @@ task zonk-view-node
 
       walk attributes
         take attr
-        save attr.value, zonk-expression(st, attr.value, generic-names)
+        save attr.value, zonk-expression-memo(st, attr.value, generic-names, memo)
         push(attrs-out, attr)
 
       save one.attributes, attrs-out
@@ -766,20 +1093,20 @@ task zonk-view-node
 
       walk props
         take prop
-        save prop.value, zonk-expression(st, prop.value, generic-names)
+        save prop.value, zonk-expression-memo(st, prop.value, generic-names, memo)
         push(props-out, prop)
 
       save one.props, props-out
-      save one.children, zonk-view-nodes(st, children, generic-names)
+      save one.children, zonk-view-nodes-memo(st, children, generic-names, memo)
     case read
-      save one.value, zonk-expression(st, value, generic-names)
+      save one.value, zonk-expression-memo(st, value, generic-names, memo)
     case fork
       save branches-out, make list
 
       walk branches
         take branch
-        save branch.cond, zonk-expression(st, branch.cond, generic-names)
-        save branch.body, zonk-view-nodes(st, branch.body, generic-names)
+        save branch.cond, zonk-expression-memo(st, branch.cond, generic-names, memo)
+        save branch.body, zonk-view-nodes-memo(st, branch.body, generic-names, memo)
         push(branches-out, branch)
 
       save one.branches, branches-out
@@ -790,16 +1117,16 @@ task zonk-view-node
 
           walk otherwise
             take inner
-            push(otherwise-out, zonk-view-node(st, inner, generic-names))
+            push(otherwise-out, zonk-view-node-memo(st, inner, generic-names, memo))
 
           save one.otherwise, otherwise-out
     case walk
-      save one.iterable, zonk-expression(st, iterable, generic-names)
-      save one.body, zonk-view-nodes(st, body, generic-names)
+      save one.iterable, zonk-expression-memo(st, iterable, generic-names, memo)
+      save one.body, zonk-view-nodes-memo(st, body, generic-names, memo)
     case save
-      save one.value, zonk-expression(st, value, generic-names)
+      save one.value, zonk-expression-memo(st, value, generic-names, memo)
     case call
-      save one.value, zonk-expression(st, value, generic-names)
+      save one.value, zonk-expression-memo(st, value, generic-names, memo)
     miss
       save nothing, 0
 
@@ -817,22 +1144,39 @@ task zonk-body
 
   like list, like statement
 
+  save memo, make-zonk-memo(st.sub)
+  back zonk-body-memo(st, body, generic-names, memo)
+
+task zonk-body-memo
+  take st, like infer-state
+  take body, like list, like statement
+  take generic-names
+    like hash
+      like number
+      like text
+  take memo, like zonk-memo
+
+  like list, like statement
+
+  mark private
+
   save at, 0
 
   walk body
     take item
-    save body.{at}, zonk-statement(st, item, generic-names)
+    save body.{at}, zonk-statement-memo(st, item, generic-names, memo)
     save at, add(at, 1)
   back body
 
 # one statement of a body, resolved
-task zonk-statement
+task zonk-statement-memo
   take st, like infer-state
   take node, like statement
   take generic-names
     like hash
       like number
       like text
+  take memo, like zonk-memo
 
   like statement
 
@@ -847,70 +1191,70 @@ task zonk-statement
       sift type
         case some
           link known-type
-          save kept-type, zonk-generic-held(st, known-type, generic-names)
+          save kept-type, zonk-generic-memo-held(st, known-type, generic-names, memo)
           save node.type, make some, kept-type
         case none
           save nothing, 0
-      save node.init, zonk-expression(st, init, generic-names)
+      save node.init, zonk-expression-memo(st, init, generic-names, memo)
     case assign
-      save node.target, zonk-expression(st, target, generic-names)
-      save node.value, zonk-expression(st, value, generic-names)
+      save node.target, zonk-expression-memo(st, target, generic-names, memo)
+      save node.value, zonk-expression-memo(st, value, generic-names, memo)
     case expression
-      save node.expr, zonk-expression(st, expr, generic-names)
+      save node.expr, zonk-expression-memo(st, expr, generic-names, memo)
     case hold
-      save node.expr, zonk-expression(st, expr, generic-names)
+      save node.expr, zonk-expression-memo(st, expr, generic-names, memo)
     case return
       sift value
         case some
           link known-value
-          save kept-value, zonk-expression(st, known-value, generic-names)
+          save kept-value, zonk-expression-memo(st, known-value, generic-names, memo)
           save node.value, make some, kept-value
         case none
           save nothing, 0
     case throw
-      save node.value, zonk-expression(st, value, generic-names)
+      save node.value, zonk-expression-memo(st, value, generic-names, memo)
     case while
-      save node.cond, zonk-expression(st, cond, generic-names)
-      save node.body, zonk-body(st, body, generic-names)
+      save node.cond, zonk-expression-memo(st, cond, generic-names, memo)
+      save node.body, zonk-body-memo(st, body, generic-names, memo)
     case guard
-      save node.body, zonk-body(st, body, generic-names)
+      save node.body, zonk-body-memo(st, body, generic-names, memo)
       sift catch
         case some
           link handler
-          save handler.body, zonk-body(st, handler.body, generic-names)
+          save handler.body, zonk-body-memo(st, handler.body, generic-names, memo)
           save node.catch, make some, handler
         case none
           save nothing, 0
     case for-each
-      save node.iterable, zonk-expression(st, iterable, generic-names)
-      save node.body, zonk-body(st, body, generic-names)
+      save node.iterable, zonk-expression-memo(st, iterable, generic-names, memo)
+      save node.body, zonk-body-memo(st, body, generic-names, memo)
     case if
       save branches-out, make list
       walk branches
         take branch
-        save branch.cond, zonk-expression(st, branch.cond, generic-names)
-        save branch.body, zonk-body(st, branch.body, generic-names)
+        save branch.cond, zonk-expression-memo(st, branch.cond, generic-names, memo)
+        save branch.body, zonk-body-memo(st, branch.body, generic-names, memo)
         push(branches-out, branch)
       save node.branches, branches-out
       sift otherwise
         case some
           link known-otherwise
-          save kept-otherwise, zonk-body(st, known-otherwise, generic-names)
+          save kept-otherwise, zonk-body-memo(st, known-otherwise, generic-names, memo)
           save node.otherwise, make some, kept-otherwise
         case none
           save nothing, 0
     case match
-      save node.subject, zonk-expression(st, subject, generic-names)
+      save node.subject, zonk-expression-memo(st, subject, generic-names, memo)
       save cases-out, make list
       walk cases
         take arm
-        save arm.body, zonk-body(st, arm.body, generic-names)
+        save arm.body, zonk-body-memo(st, arm.body, generic-names, memo)
         push(cases-out, arm)
       save node.cases, cases-out
       sift otherwise
         case some
           link known-otherwise
-          save kept-otherwise, zonk-body(st, known-otherwise, generic-names)
+          save kept-otherwise, zonk-body-memo(st, known-otherwise, generic-names, memo)
           save node.otherwise, make some, kept-otherwise
         case none
           save nothing, 0
@@ -927,21 +1271,22 @@ task zonk-statement
         sift param.type
           case some
             link known-type
-            save kept-type, zonk-generic-held(st, known-type, generic-names)
+            save kept-type, zonk-generic-memo-held(st, known-type, generic-names, memo)
             save param.type, make some, kept-type
           case none
             save nothing, 0
         push(params-out, param)
       save node.params, params-out
-      save node.body, zonk-view-nodes(st, body, generic-names)
+      save node.body, zonk-view-nodes-memo(st, body, generic-names, memo)
     miss save nothing, 0
   back node
 
 # a task's result and parameter types written from its signature, then its body
 # resolved
-task zonk-task
+task zonk-task-memo
   take st, like infer-state
   take node, like statement
+  take memo, like zonk-memo
 
   like statement
 
@@ -954,7 +1299,7 @@ task zonk-task
       link body, name task-body
       save signature, st.functions.get(task-name)
       save written-result
-        zonk-written(st, signature.result, signature.generic-names)
+        zonk-written-memo(st, signature.result, signature.generic-names, memo)
       save node.result, make some, written-result
       # when a merged program holds two top-level tasks of one name (common across
       # the generated binding modules),
@@ -967,7 +1312,7 @@ task zonk-task
         fork test, is-below(at, signature.params.length)
           hold
             save written-param
-              zonk-written(st, get(signature.params, at), signature.generic-names)
+              zonk-written-memo(st, get(signature.params, at), signature.generic-names, memo)
             save param.type, make some, written-param
           miss
             save milled, param.type
@@ -980,7 +1325,7 @@ task zonk-task
         save task-params.{at}, param
         save at, add(at, 1)
       save node.params, task-params
-      save node.body, zonk-body(st, task-body, signature.generic-names)
+      save node.body, zonk-body-memo(st, task-body, signature.generic-names, memo)
     miss save nothing, 0
   back node
 
@@ -1011,6 +1356,12 @@ task is-zonked-task
 task write-zonked-types
   take st, like infer-state
 
+  save memo, make-zonk-memo(st.sub)
+  save empty-generic-names
+    like hash
+      like number
+      like text
+    make hash
   save at, 0
 
   walk st.program
@@ -1022,26 +1373,26 @@ task write-zonked-types
         link name, name task-name
         fork test, is-zonked-task(st, task-name)
           hold
-            save kept, zonk-task(st, one)
+            save kept, zonk-task-memo(st, one, memo)
       case let
         sift st.only
           case none
             save single, make list
             push(single, one)
-            save zonked, zonk-body(st, single, make hash)
+            save zonked, zonk-body-memo(st, single, empty-generic-names, memo)
             save kept, get(zonked, 0)
           case some
             save nothing, 0
       case view
         sift st.only
           case none
-            save kept, zonk-statement(st, one, make hash)
+            save kept, zonk-statement-memo(st, one, empty-generic-names, memo)
           case some
             save nothing, 0
       case expression
         sift st.only
           case none
-            save kept, zonk-statement(st, one, make hash)
+            save kept, zonk-statement-memo(st, one, empty-generic-names, memo)
           case some
             save nothing, 0
       case debug

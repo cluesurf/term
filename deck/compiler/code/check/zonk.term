@@ -16,6 +16,11 @@
 load @term/base/list
   find list
   find get
+  find sort
+
+load @term/base/ordering
+  find ordering
+  find from-numbers
 
 load ../compile/node
   find expression
@@ -25,6 +30,356 @@ load ./substitution
   find substitution
   find resolve-type
 
+# Per-phase DAG memoization table for settled `zonk` and `zonk-generic` passes.
+# Keyed by canonical generic-name scope first and then inference variable id so
+# shadowed generic names stay isolated, speculative snapshots never pollute the
+# settled table, and any change in binding count or variable counter invalidates
+# cached entries automatically.
+form zonk-memo
+  mark shared
+  link scopes
+    like hash
+      like text
+      like hash
+        like number
+        like type
+  link binding-count, like number
+  link next-variable, like number
+  link visits, like number
+  link hits, like number
+
+form zonk-step
+  link result, like type
+  link cacheable, like boolean
+
+task make-zonk-memo
+  take substitution-state, like substitution
+
+  like zonk-memo
+
+  back
+    make zonk-memo
+      bind scopes, make hash
+      bind binding-count, substitution-state.bindings.length
+      bind next-variable, substitution-state.next
+      bind visits, 0
+      bind hits, 0
+
+task clear-zonk-memo
+  take memo, like zonk-memo
+  take substitution-state, like substitution
+
+  save memo.scopes, make hash
+  save memo.binding-count, substitution-state.bindings.length
+  save memo.next-variable, substitution-state.next
+
+task is-plain-type-leaf
+  take given, like type
+
+  like boolean
+
+  mark private
+
+  sift given
+    case variable
+      back false
+    case array
+      back false
+    case map
+      back false
+    case function
+      back false
+    case named
+      back and(is-equal(args.length, 0), is-equal(value-args.length, 0))
+    miss back true
+
+task generic-scope-key
+  take generic-names
+    like hash
+      like number
+      like text
+
+  like text
+
+  mark private
+  mark roam
+
+  fork test, is-equal(generic-names.length, 0)
+    hold
+      back ''
+  save identifiers, like list, like number
+    make list
+
+  walk generic-names.keys()
+    take identifier
+    push(identifiers, identifier)
+  save ordered, sort(identifiers, from-numbers)
+  save parts, like list, like text
+    make list
+
+  walk ordered
+    take identifier
+    save label, generic-names.get(identifier)
+    push(parts, '{identifier}:{label.length}:{label}')
+  back parts.join('|')
+
+task scope-table-for
+  take memo, like zonk-memo
+  take generic-names
+    like hash
+      like number
+      like text
+  take substitution-state, like substitution
+
+  like hash
+    like number
+    like type
+
+  mark private
+  mark roam
+
+  fork test
+    or
+      is-unequal(substitution-state.bindings.length, memo.binding-count)
+      is-unequal(substitution-state.next, memo.next-variable)
+    hold
+      clear-zonk-memo(memo, substitution-state)
+  save scope-key, generic-scope-key(generic-names)
+
+  fork test, memo.scopes.has(scope-key)
+    hold
+      back memo.scopes.get(scope-key)
+  save created
+    like hash
+      like number
+      like type
+    make hash
+  save memo.scopes.{scope-key}, created
+  back created
+
+task zonk-step-resolved
+  take resolved, like type
+  take generic-names
+    like hash
+      like number
+      like text
+  take substitution-state, like substitution
+  take table
+    like hash
+      like number
+      like type
+  take active
+    like hash
+      like number
+      like boolean
+  take memo, like zonk-memo
+
+  like zonk-step
+
+  mark private
+  mark roam
+
+  sift resolved
+    case variable
+      fork test, generic-names.has(id)
+        hold
+          save generic-label, generic-names.get(id)
+          back
+            make zonk-step
+              bind result, make type.named, bind name, generic-label
+              bind cacheable, true
+      back
+        make zonk-step
+          bind result, resolved
+          bind cacheable, true
+    case array
+      save element-step, zonk-step-type(element, generic-names, substitution-state, table, active, memo)
+      back
+        make zonk-step
+          bind result, make type.array, bind element, element-step.result
+          bind cacheable, element-step.cacheable
+    case map
+      save key-step, zonk-step-type(key, generic-names, substitution-state, table, active, memo)
+      save value-step, zonk-step-type(value, generic-names, substitution-state, table, active, memo)
+      back
+        make zonk-step
+          bind result
+            make type.map
+              bind key, key-step.result
+              bind value, value-step.result
+          bind cacheable, and(key-step.cacheable, value-step.cacheable)
+    case function
+      save parameters-out, make list
+      save all-cacheable, true
+      walk params
+        take parameter
+        save parameter-step, zonk-step-type(parameter, generic-names, substitution-state, table, active, memo)
+        push(parameters-out, parameter-step.result)
+        fork test, not(parameter-step.cacheable)
+          hold
+            save all-cacheable, false
+      save result-step, zonk-step-type(result, generic-names, substitution-state, table, active, memo)
+      fork test, not(result-step.cacheable)
+        hold
+          save all-cacheable, false
+      back
+        make zonk-step
+          bind result, function-like(resolved, parameters-out, result-step.result)
+          bind cacheable, all-cacheable
+    case named
+      fork test, and(is-equal(args.length, 0), is-equal(value-args.length, 0))
+        hold
+          back
+            make zonk-step
+              bind result, resolved
+              bind cacheable, true
+      save arguments-out, make list
+      save all-cacheable, is-equal(value-args.length, 0)
+      walk args
+        take argument
+        save argument-step, zonk-step-type(argument, generic-names, substitution-state, table, active, memo)
+        push(arguments-out, argument-step.result)
+        fork test, not(argument-step.cacheable)
+          hold
+            save all-cacheable, false
+      # value-index arguments (an indexed family `vec a n`) are kept verbatim: they
+      # are expressions, not types, so the type substitution does not touch them
+      back
+        make zonk-step
+          bind result, named-like(resolved, arguments-out, true)
+          bind cacheable, all-cacheable
+    miss
+      back
+        make zonk-step
+          bind result, resolved
+          bind cacheable, true
+
+task zonk-step-type
+  take given, like type
+  take generic-names
+    like hash
+      like number
+      like text
+  take substitution-state, like substitution
+  take table
+    like hash
+      like number
+      like type
+  take active
+    like hash
+      like number
+      like boolean
+  take memo, like zonk-memo
+
+  like zonk-step
+
+  mark private
+  mark roam
+
+  sift given
+    case variable
+      link id, name variable-identifier
+      fork test, table.has(variable-identifier)
+        hold
+          save memo.hits, add(memo.hits, 1)
+          back
+            make zonk-step
+              bind result, table.get(variable-identifier)
+              bind cacheable, true
+      fork test, active.has(variable-identifier)
+        hold
+          back
+            make zonk-step
+              bind result, resolve-type(substitution-state, given)
+              bind cacheable, false
+      save memo.visits, add(memo.visits, 1)
+      save active.{variable-identifier}, true
+      save resolved, resolve-type(substitution-state, given)
+      sift resolved
+        case variable
+          link id, name settled-identifier
+          fork test, table.has(settled-identifier)
+            hold
+              save memo.hits, add(memo.hits, 1)
+              save cached-type, table.get(settled-identifier)
+              save table.{variable-identifier}, cached-type
+              active.remove(variable-identifier)
+              back
+                make zonk-step
+                  bind result, cached-type
+                  bind cacheable, true
+          save leaf-step, zonk-step-resolved(resolved, generic-names, substitution-state, table, active, memo)
+          fork test, leaf-step.cacheable
+            hold
+              save table.{variable-identifier}, leaf-step.result
+              save table.{settled-identifier}, leaf-step.result
+          active.remove(variable-identifier)
+          back leaf-step
+        miss
+          save resolved-step, zonk-step-resolved(resolved, generic-names, substitution-state, table, active, memo)
+          fork test, resolved-step.cacheable
+            hold
+              save table.{variable-identifier}, resolved-step.result
+          active.remove(variable-identifier)
+          back resolved-step
+    miss
+      save memo.visits, add(memo.visits, 1)
+      back zonk-step-resolved(given, generic-names, substitution-state, table, active, memo)
+
+# deeply resolve a type using a caller-owned `zonk-memo` during a settled phase
+task zonk-with-memo
+  take given, like type
+  take substitution-state, like substitution
+  take memo, like zonk-memo
+
+  like type
+
+  mark roam
+
+  save empty-names
+    like hash
+      like number
+      like text
+    make hash
+  back zonk-generic-with-memo(given, empty-names, substitution-state, memo)
+
+# deeply resolve, mapping still-unsolved generic variables to their declared names
+# while reusing settled DAG entries across calls via `memo`
+task zonk-generic-with-memo
+  take given, like type
+  take generic-names
+    like hash
+      like number
+      like text
+  take substitution-state, like substitution
+  take memo, like zonk-memo
+
+  like type
+
+  mark roam
+
+  fork test, is-plain-type-leaf(given)
+    hold
+      back given
+  save active
+    like hash
+      like number
+      like boolean
+    make hash
+
+  # speculative snapshots must never pollute a settled cross-call memo: use an
+  # ephemeral per-call table while `snapshot-depth > 0`
+  fork test, is-above(substitution-state.snapshot-depth, 0)
+    hold
+      save scratch
+        like hash
+          like number
+          like type
+        make hash
+      back zonk-step-type(given, generic-names, substitution-state, scratch, active, memo).result
+  save table, scope-table-for(memo, generic-names, substitution-state)
+  back zonk-step-type(given, generic-names, substitution-state, table, active, memo).result
+
 # deeply resolve a type (so array<var> becomes array<concrete> for nice output)
 task zonk
   take given, like type
@@ -32,39 +387,13 @@ task zonk
 
   like type
 
-  save t, resolve-type(sub, given)
+  mark roam
 
-  sift t
-    case array
-      save element-out, zonk(element, sub)
-      back make type.array, bind element, element-out
-    case map
-      save key-out, zonk(key, sub)
-      save value-out, zonk(value, sub)
-      back
-        make type.map
-          bind key, key-out
-          bind value, value-out
-    case function
-      save params-out, make list
-      walk params
-        take param
-        push(params-out, zonk(param, sub))
-      save result-out, zonk(result, sub)
-      back function-like(t, params-out, result-out)
-    case named
-      fork test, and(is-equal(args.length, 0), is-equal(value-args.length, 0))
-        hold
-          back t
-      save args-out, make list
-      walk args
-        take arg
-        push(args-out, zonk(arg, sub))
-      # value-index arguments (an indexed family `vec a n`) are kept verbatim: they
-      # are expressions, not types, so the
-      # type substitution does not touch them
-      back named-like(t, args-out, true)
-    miss back t
+  fork test, is-plain-type-leaf(given)
+    hold
+      back given
+  save memo, make-zonk-memo(sub)
+  back zonk-with-memo(given, sub, memo)
 
 # deeply resolve, mapping a function's still-unsolved generic variables back to
 # their declared names
@@ -78,42 +407,13 @@ task zonk-generic
 
   like type
 
-  save r, resolve-type(sub, given)
+  mark roam
 
-  sift r
-    case variable
-      fork test, names.has(id)
-        hold
-          save generic, names.get(id)
-          back make type.named, bind name, generic
-      back r
-    case array
-      save element-out, zonk-generic(element, names, sub)
-      back make type.array, bind element, element-out
-    case map
-      save key-out, zonk-generic(key, names, sub)
-      save value-out, zonk-generic(value, names, sub)
-      back
-        make type.map
-          bind key, key-out
-          bind value, value-out
-    case function
-      save params-out, make list
-      walk params
-        take param
-        push(params-out, zonk-generic(param, names, sub))
-      save result-out, zonk-generic(result, names, sub)
-      back function-like(r, params-out, result-out)
-    case named
-      fork test, and(is-equal(args.length, 0), is-equal(value-args.length, 0))
-        hold
-          back r
-      save args-out, make list
-      walk args
-        take arg
-        push(args-out, zonk-generic(arg, names, sub))
-      back named-like(r, args-out, true)
-    miss back r
+  fork test, is-plain-type-leaf(given)
+    hold
+      back given
+  save memo, make-zonk-memo(sub)
+  back zonk-generic-with-memo(given, names, sub, memo)
 
 # substitute a form's generic names with concrete types (e.g. maybe's `t` -> the
 # subject's element type). Pure.

@@ -22,8 +22,12 @@ load @term/base/text
   find char-code-at
   find char-at
   find char-count
+  find rune-code-at
+  find rune-at
+  find rune-count
   find substring
   find starts-with
+  find ends-with
   find trim-start
   find trim-end
   find index-of
@@ -46,6 +50,7 @@ load ./node
   find bind-target
   find expression
   find statement
+  find statement-span
 
 load ./native-env
   find native-env
@@ -84,6 +89,10 @@ form bind-uses
       like text
       like statement
   link used, like list, like text
+  link used-set
+    like hash
+      like text
+      like boolean
 
 task referenced-binds
   take program, like list, like statement
@@ -100,6 +109,7 @@ task referenced-binds
     make bind-uses
       bind binds, binds
       bind used, make list
+      bind used-set, make hash
   uses-in-block(uses, program)
   save out, make hash
 
@@ -131,17 +141,10 @@ task uses-in-expression
     case call
       sift callee
         case variable
-          fork test, uses.binds.has(name)
+          fork test, and(uses.binds.has(name), not(uses.used-set.has(name)))
             hold
-              save seen, false
-              walk uses.used
-                take one
-                fork test, is-equal(one, name)
-                  hold
-                    save seen, true
-              fork test, not(seen)
-                hold
-                  push(uses.used, name)
+              save uses.used-set.{name}, true
+              push(uses.used, name)
         miss save nothing, 0
       uses-in-expression(uses, callee)
       walk args
@@ -333,49 +336,11 @@ task legacy-dollar-holes
 
   like list, like text
 
-  save found, make list
   fork test, is-equal(names.length, 0)
     hold
-      back found
-  save at, 0
-  save size, char-count(template)
-
-  walk test
-    hook test, is-below(at, size)
-    hook hold
-      save one, char-at(template, at)
-      fork test
-        and is-equal(one, '\\')
-          and(is-below(add(at, 1), size), is-equal(char-at(template, add(at, 1)), '{'))
-        hold
-          save at, add(at, 2)
-          turn next
-      fork test, is-equal(one, '{')
-        hold
-          save braced-hole, braced-hole-at(template, at, names)
-          fork test, is-minimum(braced-hole, 0)
-            hold
-              save at, add(at, add(2, char-count(get(names, braced-hole))))
-              turn next
-      fork test, is-equal(one, '$')
-        hold
-          save hole, hole-at(template, at, names)
-          fork test, is-minimum(hole, 0)
-            hold
-              save matched, get(names, hole)
-              save seen, false
-              walk found
-                take prior
-                fork test, is-equal(prior, matched)
-                  hold
-                    save seen, true
-              fork test, not(seen)
-                hold
-                  push(found, matched)
-              save at, add(at, add(1, char-count(matched)))
-              turn next
-      save at, add(at, 1)
-  back found
+      back make list
+  save parsed, parse-bind-template(template, names)
+  back parsed.legacy-dollar-names
 
 task dollar-bind-diagnostic
   take file, like text
@@ -493,10 +458,11 @@ task render-bind
               hold
                 save given, get(args, at)
             push(givens, given)
-          fork test, and(forbid-dollar-bind(), is-above(legacy-dollar-holes(out, names).length, 0))
+          save parsed, parse-bind-template(out, names)
+          fork test, and(forbid-dollar-bind(), is-above(parsed.legacy-dollar-names.length, 0))
             hold
               back make none
-          save out, splice-holes(out, names, givens, env)
+          save out, splice-parsed-holes(parsed, names, givens, env)
         miss save nothing, 0
       save grouped, maybe-group-bind(out, env)
       back make some, grouped
@@ -959,6 +925,238 @@ task is-atomic-bind-expression
           halt
   back is-equal(position, size)
 
+# Pre-parsed `{hole}` template representation cached across call-site instantiations.
+form parsed-bind-template
+  link template, like text
+  link parameter-names, like list, like text
+  link pieces, like list, like text
+  link holes, like list, like number
+  link hole-delimited, like list, like boolean
+  link parameter-uses, like list, like number
+  link parameter-order, like list, like number
+  link declared-identifiers, like list, like text
+  link declared-set
+    like hash
+      like text
+      like boolean
+  link legacy-dollar-names, like list, like text
+  link mutated-parameters, like list, like boolean
+  link self-aliased-parameters, like list, like text
+
+form bind-template-cache
+  mark shared
+  link entries
+    like hash
+      like text
+      like parsed-bind-template
+  link count, like number
+
+host bind-template-cache-limit, 4096
+
+task create-bind-template-cache
+  like bind-template-cache
+
+  mark private
+
+  back
+    make bind-template-cache
+      bind entries, make hash
+      bind count, 0
+
+host bind-template-cache-store, create-bind-template-cache()
+
+task create-mutating-method-set
+  like hash
+    like text
+    like boolean
+
+  mark private
+
+  save table, make hash
+  walk split('borrow_mut push pop shift unshift splice set delete clear sort sort_by sort_unstable reverse fill copyWithin insert remove removeAll removeFirst removeLast append put putAll add addAll truncate extend retain drain swap swap_remove swapAt dedup resize write push_str replaceSubrange as_mut as_mut_slice get_mut iter_mut entry', ' ')
+    take method-name
+    save table.{method-name}, true
+  back table
+
+host mutating-method-set, create-mutating-method-set()
+
+task bind-template-cache-key
+  take template, like text
+  take names, like list, like text
+
+  like text
+
+  mark private
+
+  back '{names.length}\n{join(names, ',')}\n{template}'
+
+# Number of pre-parsed bind templates currently held in the module cache.
+task bind-template-cache-size
+  like number
+
+  back bind-template-cache-store.count
+
+# Clear the pre-parsed bind template cache (used by tests and daemon resets).
+task reset-bind-template-cache
+  save bind-template-cache-store.entries, make hash
+  save bind-template-cache-store.count, 0
+
+# Return the cached pre-parsed `{hole}` segments and metadata for `(template, names)`.
+task parse-bind-template
+  take template, like text
+  take names, like list, like text
+
+  like parsed-bind-template
+
+  save key, bind-template-cache-key(template, names)
+  fork test, bind-template-cache-store.entries.has(key)
+    hold
+      back bind-template-cache-store.entries.get(key)
+  save parsed, build-parsed-bind-template(template, names)
+  fork test, is-minimum(bind-template-cache-store.count, bind-template-cache-limit)
+    hold
+      save bind-template-cache-store.entries, make hash
+      save bind-template-cache-store.count, 0
+  save bind-template-cache-store.entries.{key}, parsed
+  save bind-template-cache-store.count, add(bind-template-cache-store.count, 1)
+  back parsed
+
+task build-parsed-bind-template
+  take template, like text
+  take names, like list, like text
+
+  like parsed-bind-template
+
+  mark private
+
+  save pieces, make list
+  save holes, make list
+  save legacy-dollar-names, make list
+  save legacy-seen, make hash
+  save parameter-uses, make list
+  save parameter-order, make list
+  save parameter-seen, make list
+  save mutated-parameters, make list
+  save exclusive-borrow-holes, make list
+
+  walk names
+    take unused-name
+    push(parameter-uses, 0)
+    push(parameter-seen, false)
+    push(mutated-parameters, false)
+
+  save piece-parts, make list
+  save chunk-start, 0
+  save position, 0
+  save size, rune-count(template)
+
+  walk test
+    hook test, is-below(position, size)
+    hook hold
+      save current, rune-at(template, position)
+      fork test
+        and is-equal(current, '\\')
+          and(is-below(add(position, 1), size), is-equal(rune-at(template, add(position, 1)), '{'))
+        hold
+          fork test, is-above(position, chunk-start)
+            hold
+              push(piece-parts, substring(template, chunk-start, position))
+          push(piece-parts, '\{')
+          save position, add(position, 2)
+          save chunk-start, position
+          turn next
+      fork test, is-equal(current, '{')
+        hold
+          save braced-hole, braced-hole-at(template, position, names)
+          fork test, is-minimum(braced-hole, 0)
+            hold
+              fork test, is-above(position, chunk-start)
+                hold
+                  push(piece-parts, substring(template, chunk-start, position))
+              push(pieces, join(piece-parts, ''))
+              save piece-parts, make list
+              push(holes, braced-hole)
+              save previous-uses, get(parameter-uses, braced-hole)
+              save parameter-uses.{braced-hole}, add(previous-uses, 1)
+              fork test, not(get(parameter-seen, braced-hole))
+                hold
+                  save parameter-seen.{braced-hole}, true
+                  push(parameter-order, braced-hole)
+              save position, add(position, add(2, rune-count(get(names, braced-hole))))
+              save chunk-start, position
+              turn next
+      fork test, is-equal(current, '$')
+        hold
+          save hole, hole-at(template, position, names)
+          fork test, is-minimum(hole, 0)
+            hold
+              fork test, is-above(position, chunk-start)
+                hold
+                  push(piece-parts, substring(template, chunk-start, position))
+              push(pieces, join(piece-parts, ''))
+              save piece-parts, make list
+              push(holes, hole)
+              save previous-uses, get(parameter-uses, hole)
+              save parameter-uses.{hole}, add(previous-uses, 1)
+              fork test, not(get(parameter-seen, hole))
+                hold
+                  save parameter-seen.{hole}, true
+                  push(parameter-order, hole)
+              save matched, get(names, hole)
+              fork test, not(legacy-seen.has(matched))
+                hold
+                  save legacy-seen.{matched}, true
+                  push(legacy-dollar-names, matched)
+              save position, add(position, add(1, rune-count(matched)))
+              save chunk-start, position
+              turn next
+      save position, add(position, 1)
+
+  fork test, is-above(size, chunk-start)
+    hold
+      push(piece-parts, substring(template, chunk-start, size))
+  push(pieces, join(piece-parts, ''))
+
+  save hole-delimited, make list
+  walk holes
+    take hole
+    take hole-index
+    save before, get(pieces, hole-index)
+    save after, get(pieces, add(hole-index, 1))
+    push(hole-delimited, is-delimited(before, after, is-equal(hole-index, 0)))
+    save exclusive, is-exclusive-borrow-hole(before, after)
+    push(exclusive-borrow-holes, exclusive)
+    fork test, or(exclusive, is-mutating-hole(before, after))
+      hold
+        save mutated-parameters.{hole}, true
+
+  save self-aliased-parameters
+    find-self-aliased-parameters(names, pieces, holes, exclusive-borrow-holes)
+
+  save declared-identifiers, declared-names(template)
+  walk parameter-names(template)
+    take bound
+    push(declared-identifiers, bound)
+  save declared-set, make hash
+  walk declared-identifiers
+    take identifier
+    save declared-set.{identifier}, true
+
+  back
+    make parsed-bind-template
+      bind template, template
+      bind parameter-names, names
+      bind pieces, pieces
+      bind holes, holes
+      bind hole-delimited, hole-delimited
+      bind parameter-uses, parameter-uses
+      bind parameter-order, parameter-order
+      bind declared-identifiers, declared-identifiers
+      bind declared-set, declared-set
+      bind legacy-dollar-names, legacy-dollar-names
+      bind mutated-parameters, mutated-parameters
+      bind self-aliased-parameters, self-aliased-parameters
+
 # a bind's text with every hole filled: see render-bind
 task splice-holes
   take text, like text
@@ -970,61 +1168,19 @@ task splice-holes
 
   mark private
 
-  # the text cut at its holes: `pieces` one longer than `holes`, each hole a
-  # parameter's index
-  save pieces, make list
-  save holes, make list
-  save piece, ''
-  save at, 0
-  save size, char-count(text)
+  save parsed, parse-bind-template(text, names)
+  back splice-parsed-holes(parsed, names, givens, env)
 
-  walk test
-    hook test, is-below(at, size)
-    hook hold
-      save one, char-at(text, at)
-      fork test
-        and is-equal(one, '\\')
-          and(is-below(add(at, 1), size), is-equal(char-at(text, add(at, 1)), '{'))
-        hold
-          save piece, '{piece}\{'
-          save at, add(at, 2)
-          turn next
-      fork test, is-equal(one, '{')
-        hold
-          save braced-hole, braced-hole-at(text, at, names)
-          fork test, is-minimum(braced-hole, 0)
-            hold
-              push(pieces, piece)
-              push(holes, braced-hole)
-              save piece, ''
-              save at, add(at, add(2, char-count(get(names, braced-hole))))
-              turn next
-      fork test, is-equal(one, '$')
-        hold
-          save hole, hole-at(text, at, names)
-          fork test, is-minimum(hole, 0)
-            hold
-              push(pieces, piece)
-              push(holes, hole)
-              save piece, ''
-              save at, add(at, add(1, char-count(get(names, hole))))
-              turn next
-      save piece, '{piece}{one}'
-      save at, add(at, 1)
-  push(pieces, piece)
+task splice-parsed-holes
+  take parsed, like parsed-bind-template
+  take names, like list, like text
+  take givens, like list, like text
+  take env, like text
 
-  # what each parameter's holes take: its argument, or a temporary bound once around
-  # the whole text. An argument that
-  # names a local the text declares is bound outside it too, or the text's own
-  # `const manifest` reads for the caller's
-  # `manifest` (term-compiler-0054)
-  save declared, declared-names(text)
-  # and so is one that names a callback parameter the text introduces: `one =>
-  # one.name === $x` given `one/name`
-  # read one.name === one.name, always true (term-compiler-0060)
-  walk parameter-names(text)
-    take bound
-    push(declared, bound)
+  like text
+
+  mark private
+
   save fills, make list
   save temps, make list
   save temp-values, make list
@@ -1034,8 +1190,8 @@ task splice-holes
     take index
     save given, get(givens, index)
     save repeated
-      and(is-above(uses-of(holes, index), 1), not(is-plain-value(given)))
-    fork test, and(is-unequal(given, ''), or(repeated, names-any(given, declared)))
+      and(is-above(get(parsed.parameter-uses, index), 1), not(is-plain-value(given)))
+    fork test, and(is-unequal(given, ''), or(repeated, names-any-in-set(given, parsed.declared-set)))
       hold
         save snake, join(split(name, '-'), '_')
         save temp, '__bind_{snake}'
@@ -1044,20 +1200,24 @@ task splice-holes
         push(fills, temp)
       miss
         push(fills, given)
-  save out, get(pieces, 0)
 
-  walk holes
+  save output-parts, make list
+  push(output-parts, get(parsed.pieces, 0))
+
+  walk parsed.holes
     take hole
-    take k
+    take hole-index
     save fill, get(fills, hole)
-    save before, get(pieces, k)
-    save after, get(pieces, add(k, 1))
+    save after, get(parsed.pieces, add(hole-index, 1))
     fork test, and(is-unequal(fill, ''), not(is-primary(fill)))
       hold
-        fork test, not(is-delimited(before, after, is-equal(k, 0)))
+        fork test, not(get(parsed.hole-delimited, hole-index))
           hold
             save fill, '({fill})'
-    save out, '{out}{fill}{after}'
+    push(output-parts, fill)
+    push(output-parts, after)
+
+  save out, join(output-parts, '')
   save at, subtract(temps.length, 1)
 
   walk test
@@ -1066,6 +1226,30 @@ task splice-holes
       save out, bound-once(env, get(temps, at), get(temp-values, at), out)
       save at, subtract(at, 1)
   back out
+
+task text-matches-at
+  take source, like text
+  take offset, like number
+  take source-size, like number
+  take target, like text
+  take target-size, like number
+
+  like boolean
+
+  mark private
+
+  fork test, is-above(add(offset, target-size), source-size)
+    hold
+      back false
+  save index, 0
+  walk test
+    hook test, is-below(index, target-size)
+    hook hold
+      fork test, is-unequal(rune-code-at(source, add(offset, index)), rune-code-at(target, index))
+        hold
+          back false
+      save index, add(index, 1)
+  back true
 
 # the parameter whose braced hole `{name}` starts at `{` at `at`, or -1
 task braced-hole-at
@@ -1077,19 +1261,20 @@ task braced-hole-at
 
   mark private
 
-  save rest, substring(text, add(at, 1))
-  save rest-size, char-count(rest)
+  save text-size, rune-count(text)
+  save start, add(at, 1)
 
   walk names
     take name
     take index
-    save size, char-count(name)
+    save size, rune-count(name)
+    save close-position, add(start, size)
     fork test
-      and(is-below(size, rest-size), starts-with(rest, name))
+      and is-below(close-position, text-size)
+        and is-equal(rune-code-at(text, close-position), 125)
+          text-matches-at(text, start, text-size, name, size)
       hold
-        fork test, is-equal(char-at(rest, size), '}')
-          hold
-            back index
+        back index
   back -1
 
 # the parameter whose hole starts at the `$` at `at`: the longest name that follows
@@ -1104,21 +1289,24 @@ task hole-at
 
   mark private
 
-  save rest, substring(text, add(at, 1))
-  save rest-size, char-count(rest)
+  save text-size, rune-count(text)
+  save start, add(at, 1)
   save best, -1
   save best-size, 0
 
   walk names
     take name
     take index
-    save size, char-count(name)
-    fork test, and(is-above(size, best-size), starts-with(rest, name))
+    save size, rune-count(name)
+    fork test
+      and is-above(size, best-size)
+        text-matches-at(text, start, text-size, name, size)
       hold
+        save after-position, add(start, size)
         save whole, true
-        fork test, is-below(size, rest-size)
+        fork test, is-below(after-position, text-size)
           hold
-            save whole, not(is-name-code(char-code-at(rest, size)))
+            save whole, not(is-name-code(rune-code-at(text, after-position)))
         fork test, whole
           hold
             save best, index
@@ -1146,26 +1334,28 @@ task words-of
   mark private
 
   save out, make list
-  save word, ''
+  save word-start, -1
   save at, 0
-  save size, char-count(text)
+  save size, rune-count(text)
 
   walk test
     hook test, is-below(at, size)
     hook hold
-      save code, char-code-at(text, at)
+      save code, rune-code-at(text, at)
       fork test, or(is-name-code(code), is-equal(code, 36))
         hold
-          save word, '{word}{char-at(text, at)}'
-        miss
-          fork test, is-unequal(word, '')
+          fork test, is-below(word-start, 0)
             hold
-              push(out, word)
-              save word, ''
+              save word-start, at
+        miss
+          fork test, is-minimum(word-start, 0)
+            hold
+              push(out, substring(text, word-start, at))
+              save word-start, -1
       save at, add(at, 1)
-  fork test, is-unequal(word, '')
+  fork test, is-minimum(word-start, 0)
     hold
-      push(out, word)
+      push(out, substring(text, word-start, size))
   back out
 
 # the locals a host text declares: the word after `const`, `let`, `var` or `val`
@@ -1358,44 +1548,45 @@ task one-of-words
     or is-equal(word, 'const')
       or(is-equal(word, 'let'), or(is-equal(word, 'var'), is-equal(word, 'val')))
 
-# whether an argument names any of `names` as a whole word
-task names-any
+# Whether an argument names any identifier in `declared-set` as a whole word.
+task names-any-in-set
   take given, like text
-  take names, like list, like text
+  take declared-set
+    like hash
+      like text
+      like boolean
 
   like boolean
 
   mark private
 
-  fork test, is-equal(names.length, 0)
+  fork test, is-equal(declared-set.size, 0)
     hold
       back false
-  walk words-of(given)
-    take word
-    walk names
-      take name
-      fork test, is-equal(word, name)
+  save size, rune-count(given)
+  save position, 0
+  save word-start, -1
+  walk test
+    hook test, is-below(position, size)
+    hook hold
+      save code, rune-code-at(given, position)
+      fork test, or(is-name-code(code), is-equal(code, 36))
         hold
-          back true
+          fork test, is-below(word-start, 0)
+            hold
+              save word-start, position
+        miss
+          fork test, is-minimum(word-start, 0)
+            hold
+              fork test, declared-set.has(substring(given, word-start, position))
+                hold
+                  back true
+              save word-start, -1
+      save position, add(position, 1)
+  fork test, is-minimum(word-start, 0)
+    hold
+      back declared-set.has(substring(given, word-start, size))
   back false
-
-# how many holes are the parameter at `index`
-task uses-of
-  take holes, like list, like number
-  take index, like number
-
-  like number
-
-  mark private
-
-  save count, 0
-
-  walk holes
-    take hole
-    fork test, is-equal(hole, index)
-      hold
-        save count, add(count, 1)
-  back count
 
 # a name, a member chain or a number: read the same however often the text reads it
 task is-plain-value
@@ -1405,7 +1596,7 @@ task is-plain-value
 
   mark private
 
-  save size, char-count(text)
+  save size, rune-count(text)
 
   fork test, is-equal(size, 0)
     hold
@@ -1415,7 +1606,7 @@ task is-plain-value
   walk test
     hook test, is-below(at, size)
     hook hold
-      save code, char-code-at(text, at)
+      save code, rune-code-at(text, at)
       fork test
         not(or(is-name-code(code), or(is-equal(code, 46), is-equal(code, 36))))
         hold
@@ -1445,7 +1636,7 @@ task is-delimited
     hold
       save opens, first
     miss
-      save last, char-at(left, subtract(char-count(left), 1))
+      save last, rune-at(left, subtract(rune-count(left), 1))
       save opens
         or is-equal(last, '(')
           or(is-equal(last, '['), or(is-equal(last, '\{'), or(is-equal(last, ','), is-equal(last, ';'))))
@@ -1453,7 +1644,7 @@ task is-delimited
 
   fork test, is-unequal(right, '')
     hold
-      save next, char-at(right, 0)
+      save next, rune-at(right, 0)
       save closes
         or is-equal(next, ')')
           or(is-equal(next, ']'), or(is-equal(next, '\}'), or(is-equal(next, ','), is-equal(next, ';'))))
@@ -1480,7 +1671,7 @@ task bound-once
   fork test, is-equal(env, 'kotlin')
     hold
       back '(({value}).let \{ {temp} -> {body} \})'
-  fork test, is-above(split(body, 'await ').length, 1)
+  fork test, is-minimum(index-of(body, 'await '), 0)
     hold
       back '(await (async ({temp}) => {body})({value}))'
   back '(({temp}) => {body})({value})'
@@ -1498,7 +1689,7 @@ task bind-imports
 
   like list, like bind-import
 
-  save seen, make list
+  save seen, make hash
   save out, make list
 
   walk binds.keys()
@@ -1509,16 +1700,10 @@ task bind-imports
         walk target.imports
           take need
           save key, '{need.module}|{read need.alias}'
-          save known, false
-          walk seen
-            take one
-            fork test, is-equal(one, key)
-              hold
-                save known, true
-          fork test, known
+          fork test, seen.has(key)
             hold
               turn next
-          push(seen, key)
+          save seen.{key}, true
           push(out, need)
       case none
         save nothing, 0
@@ -1550,23 +1735,839 @@ task bind-gap
         push(kept, char)
       miss
         push(kept, '_')
-        fork test, is-above(char-code-at(char, 0), 65535)
+        fork test, is-above(rune-code-at(char, 0), 65535)
           hold
             push(kept, '_')
   back 'SEED_UNSUPPORTED_BIND_{join(kept, '')}'
 
 task is-word-char
-  take char, like text
+  take character, like text
 
   like boolean
 
   mark private
 
-  save allowed
-    split('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789', '')
-  walk allowed
-    take one
-    fork test, is-equal(one, char)
-      hold
-        back true
+  fork test, is-unequal(rune-count(character), 1)
+    hold
+      back false
+  save code, rune-code-at(character, 0)
+  back
+    or and(is-minimum(code, 48), is-maximum(code, 57))
+      or(and(is-minimum(code, 65), is-maximum(code, 90)), and(is-minimum(code, 97), is-maximum(code, 122)))
+
+# ---- Copy-on-mutation and borrow-aliasing guards for native binds ----
+
+task ends-with-prefix-keyword
+  take before, like text
+  take keyword, like text
+
+  like boolean
+
+  mark private
+
+  save left, trim-end(before)
+  fork test, is-equal(rune-count(left), rune-count(before))
+    hold
+      back false
+  fork test, not(ends-with(left, keyword))
+    hold
+      back false
+  save left-size, rune-count(left)
+  save keyword-size, rune-count(keyword)
+  fork test, is-equal(left-size, keyword-size)
+    hold
+      back true
+  save previous-code, rune-code-at(left, subtract(left-size, add(keyword-size, 1)))
+  back not(is-name-code(previous-code))
+
+task method-call-after-hole
+  take after, like text
+
+  like text
+
+  mark private
+
+  save right, trim-start(after)
+  save size, rune-count(right)
+  fork test, is-below(size, 2)
+    hold
+      back ''
+  save cursor, 0
+  save first, rune-at(right, 0)
+  fork test, is-equal(first, '.')
+    hold
+      save cursor, 1
+    miss
+      fork test
+        and or(is-equal(first, '?'), is-equal(first, '!'))
+          and(is-below(1, size), is-equal(rune-at(right, 1), '.'))
+        hold
+          save cursor, 2
+        miss
+          back ''
+  save method-end, scan-bind-identifier(right, cursor, size)
+  fork test, is-below(method-end, 0)
+    hold
+      back ''
+  save skip, method-end
+  walk test
+    hook test, and(is-below(skip, size), is-ascii-space-character(rune-at(right, skip)))
+    hook hold
+      save skip, add(skip, 1)
+  fork test, and(is-below(skip, size), is-equal(rune-at(right, skip), '('))
+    hold
+      back substring(right, cursor, method-end)
+  back ''
+
+task is-assignment-after-hole
+  take after, like text
+
+  like boolean
+
+  mark private
+
+  save right, trim-start(after)
+  save size, rune-count(right)
+  save cursor, 0
+  walk test
+    hook test, is-below(cursor, size)
+    hook hold
+      save current, rune-at(right, cursor)
+      fork test, is-equal(current, '.')
+        hold
+          save next-end, scan-bind-identifier(right, add(cursor, 1), size)
+          fork test, is-above(next-end, 0)
+            hold
+              save cursor, next-end
+              turn next
+          halt
+      fork test, is-equal(current, '[')
+        hold
+          save closed, balanced-close-at(right, cursor, size, '[', ']', 'node')
+          fork test, is-minimum(closed, 0)
+            hold
+              save cursor, add(closed, 1)
+              turn next
+          halt
+      halt
+  walk test
+    hook test, and(is-below(cursor, size), is-ascii-space-character(rune-at(right, cursor)))
+    hook hold
+      save cursor, add(cursor, 1)
+  fork test, is-minimum(cursor, size)
+    hold
+      back false
+  save operator, rune-at(right, cursor)
+  fork test, is-equal(operator, '=')
+    hold
+      fork test, is-minimum(add(cursor, 1), size)
+        hold
+          back true
+      save follow, rune-at(right, add(cursor, 1))
+      back and(is-unequal(follow, '='), is-unequal(follow, '>'))
+  fork test
+    and is-below(add(cursor, 1), size)
+      and is-equal(rune-at(right, add(cursor, 1)), '=')
+        or is-equal(operator, '+')
+          or is-equal(operator, '-')
+            or is-equal(operator, '*')
+              or is-equal(operator, '/')
+                or(is-equal(operator, '|'), or(is-equal(operator, '&'), is-equal(operator, '^')))
+    hold
+      back true
   back false
+
+task is-exclusive-borrow-hole
+  take before, like text
+  take after, like text
+
+  like boolean
+
+  mark private
+
+  fork test, or(ends-with-prefix-keyword(before, '&mut'), ends-with-prefix-keyword(before, 'inout'))
+    hold
+      back true
+  save method-name, method-call-after-hole(after)
+  back is-equal(method-name, 'borrow_mut')
+
+task is-mutating-hole
+  take before, like text
+  take after, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-exclusive-borrow-hole(before, after)
+    hold
+      back true
+  save method-name, method-call-after-hole(after)
+  fork test, and(is-unequal(method-name, ''), mutating-method-set.has(method-name))
+    hold
+      back true
+  back is-assignment-after-hole(after)
+
+# Detect parameters that are both exclusively borrowed (`&mut` / `.borrow_mut(`)
+# and referenced again within the same semicolon-delimited expression.
+task find-self-aliased-parameters
+  take names, like list, like text
+  take pieces, like list, like text
+  take holes, like list, like number
+  take exclusive-borrow-holes, like list, like boolean
+
+  like list, like text
+
+  mark private
+
+  save out, make list
+  save seen, make hash
+  save hole-count, holes.length
+  save left-index, 0
+
+  walk test
+    hook test, is-below(left-index, hole-count)
+    hook hold
+      save parameter-index, get(holes, left-index)
+      save parameter-name, get(names, parameter-index)
+      fork test, not(seen.has(parameter-name))
+        hold
+          save left-exclusive, get(exclusive-borrow-holes, left-index)
+          save separated, false
+          save right-index, add(left-index, 1)
+          walk test
+            hook test, is-below(right-index, hole-count)
+            hook hold
+              save separator-piece, get(pieces, right-index)
+              fork test, is-minimum(index-of(separator-piece, ';'), 0)
+                hold
+                  save separated, true
+              fork test, separated
+                hold
+                  halt
+              fork test, is-equal(get(holes, right-index), parameter-index)
+                hold
+                  save right-exclusive, get(exclusive-borrow-holes, right-index)
+                  fork test, or(left-exclusive, right-exclusive)
+                    hold
+                      save seen.{parameter-name}, true
+                      push(out, parameter-name)
+                      halt
+              save right-index, add(right-index, 1)
+      save left-index, add(left-index, 1)
+  back out
+
+# Return one boolean per parameter indicating whether `template` mutates or
+# exclusively borrows that parameter in place.
+task bind-mutated-parameters
+  take template, like text
+  take names, like list, like text
+
+  like list, like boolean
+
+  back parse-bind-template(template, names).mutated-parameters
+
+# Return declared parameter names whose occurrences inside `template` create a
+# simultaneous exclusive-borrow self-alias.
+task bind-template-self-alias-parameters
+  take template, like text
+  take names, like list, like text
+
+  like list, like text
+
+  back parse-bind-template(template, names).self-aliased-parameters
+
+task base-variable-of
+  take node, like expression
+
+  like maybe, like text
+
+  mark private
+
+  sift node
+    case variable
+      back make some, name
+    case member
+      back base-variable-of(target)
+    miss back make none
+
+task expression-references-variable
+  take node, like expression
+  take target-name, like text
+  take shadowed
+    like hash
+      like text
+      like boolean
+
+  like boolean
+
+  mark private
+
+  sift node
+    case variable
+      back and(is-equal(name, target-name), not(shadowed.has(target-name)))
+    case call
+      fork test, expression-references-variable(callee, target-name, shadowed)
+        hold
+          back true
+      walk args
+        take argument
+        fork test, expression-references-variable(argument, target-name, shadowed)
+          hold
+            back true
+      back false
+    case binary
+      back
+        or expression-references-variable(left, target-name, shadowed)
+          expression-references-variable(right, target-name, shadowed)
+    case unary
+      back expression-references-variable(operand, target-name, shadowed)
+    case array
+      walk items
+        take item
+        fork test, expression-references-variable(item, target-name, shadowed)
+          hold
+            back true
+      back false
+    case map
+      walk entries
+        take entry
+        fork test
+          or expression-references-variable(entry.key, target-name, shadowed)
+            expression-references-variable(entry.value, target-name, shadowed)
+          hold
+            back true
+      back false
+    case record
+      walk fields
+        take field
+        fork test, expression-references-variable(field.value, target-name, shadowed)
+          hold
+            back true
+      back false
+    case member
+      fork test, expression-references-variable(target, target-name, shadowed)
+        hold
+          back true
+      sift index
+        case some
+          link dynamic-index
+          back expression-references-variable(dynamic-index, target-name, shadowed)
+        case none
+          back false
+    case await
+      back expression-references-variable(expr, target-name, shadowed)
+    case template
+      walk parts
+        take part
+        sift part
+          case value
+            link inner
+            fork test, expression-references-variable(inner, target-name, shadowed)
+              hold
+                back true
+          miss save nothing, 0
+      back false
+    case closure
+      save inner-shadowed, make hash
+      walk shadowed.keys()
+        take key
+        save inner-shadowed.{key}, true
+      walk params
+        take parameter
+        save inner-shadowed.{parameter.name}, true
+      back block-references-variable(body, target-name, inner-shadowed)
+    case conditional
+      walk branches
+        take branch
+        fork test
+          or expression-references-variable(branch.cond, target-name, shadowed)
+            expression-references-variable(branch.value, target-name, shadowed)
+          hold
+            back true
+      sift otherwise
+        case some
+          link other
+          back expression-references-variable(other, target-name, shadowed)
+        case none
+          back false
+    miss back false
+
+task block-references-variable
+  take body, like list, like statement
+  take target-name, like text
+  take shadowed
+    like hash
+      like text
+      like boolean
+
+  like boolean
+
+  mark private
+
+  save current-shadowed, make hash
+  walk shadowed.keys()
+    take key
+    save current-shadowed.{key}, true
+  walk body
+    take one
+    sift one
+      case let
+        fork test, expression-references-variable(init, target-name, current-shadowed)
+          hold
+            back true
+        save current-shadowed.{name}, true
+      case assign
+        fork test
+          or expression-references-variable(target, target-name, current-shadowed)
+            expression-references-variable(value, target-name, current-shadowed)
+          hold
+            back true
+      case expression
+        fork test, expression-references-variable(expr, target-name, current-shadowed)
+          hold
+            back true
+      case if
+        walk branches
+          take branch
+          fork test
+            or expression-references-variable(branch.cond, target-name, current-shadowed)
+              block-references-variable(branch.body, target-name, current-shadowed)
+            hold
+              back true
+        sift otherwise
+          case some
+            link other
+            fork test, block-references-variable(other, target-name, current-shadowed)
+              hold
+                back true
+          case none
+            save nothing, 0
+      case while
+        fork test
+          or expression-references-variable(cond, target-name, current-shadowed)
+            block-references-variable(body, target-name, current-shadowed)
+          hold
+            back true
+      case match
+        fork test, expression-references-variable(subject, target-name, current-shadowed)
+          hold
+            back true
+        walk cases
+          take arm
+          fork test, block-references-variable(arm.body, target-name, current-shadowed)
+            hold
+              back true
+        sift otherwise
+          case some
+            link other
+            fork test, block-references-variable(other, target-name, current-shadowed)
+              hold
+                back true
+          case none
+            save nothing, 0
+      case for-each
+        fork test, expression-references-variable(iterable, target-name, current-shadowed)
+          hold
+            back true
+        save loop-shadowed, make hash
+        walk current-shadowed.keys()
+          take key
+          save loop-shadowed.{key}, true
+        save loop-shadowed.{item}, true
+        fork test, is-unequal(index, '')
+          hold
+            save loop-shadowed.{index}, true
+        fork test, block-references-variable(body, target-name, loop-shadowed)
+          hold
+            back true
+      case return
+        sift value
+          case some
+            link inner
+            fork test, expression-references-variable(inner, target-name, current-shadowed)
+              hold
+                back true
+          case none
+            save nothing, 0
+      case throw
+        fork test, expression-references-variable(value, target-name, current-shadowed)
+          hold
+            back true
+      case hold
+        fork test, expression-references-variable(expr, target-name, current-shadowed)
+          hold
+            back true
+      case function
+        fork test, block-references-variable(body, target-name, current-shadowed)
+          hold
+            back true
+      miss save nothing, 0
+  back false
+
+task expression-has-closure-capturing
+  take node, like expression
+  take target-name, like text
+
+  like boolean
+
+  mark private
+
+  sift node
+    case closure
+      save shadowed, make hash
+      walk params
+        take parameter
+        save shadowed.{parameter.name}, true
+      back block-references-variable(body, target-name, shadowed)
+    case call
+      fork test, expression-has-closure-capturing(callee, target-name)
+        hold
+          back true
+      walk args
+        take argument
+        fork test, expression-has-closure-capturing(argument, target-name)
+          hold
+            back true
+      back false
+    case array
+      walk items
+        take item
+        fork test, expression-has-closure-capturing(item, target-name)
+          hold
+            back true
+      back false
+    case record
+      walk fields
+        take field
+        fork test, expression-has-closure-capturing(field.value, target-name)
+          hold
+            back true
+      back false
+    miss back false
+
+form borrow-alias-context
+  mark shared
+  link binds
+    like hash
+      like text
+      like statement
+  link environment, like text
+  link file, like text
+  link errors, like list, like diagnostic
+
+task borrow-alias-diagnostic
+  take file, like text
+  take where, like span
+  take message, like text
+  take hint, like text
+
+  like diagnostic
+
+  mark private
+
+  save input
+    make diagnostic-input
+      bind file, file
+      bind span, where
+      bind message, make some, message
+      bind hint, make some, hint
+  save kind, make effect-error
+  back diagnose(kind, input)
+
+task check-bind-call-aliasing
+  take context, like borrow-alias-context
+  take bind-name, like text
+  take arguments, like list, like expression
+  take where, like span
+
+  mark private
+
+  fork test, not(context.binds.has(bind-name))
+    hold
+      back
+  save declaration, context.binds.get(bind-name)
+  sift bind-target-of(declaration, context.environment)
+    case some
+      link target
+      sift declaration
+        case
+          bind
+          save names, make list
+          walk params
+            take parameter
+            push(names, parameter.name)
+          save parsed, parse-bind-template(target.expression, names)
+          save any-mutated, false
+          walk parsed.mutated-parameters
+            take mutated-flag
+            fork test, mutated-flag
+              hold
+                save any-mutated, true
+                halt
+          fork test, not(any-mutated)
+            hold
+              back
+          save base-names, make list
+          walk arguments
+            take argument
+            sift base-variable-of(argument)
+              case some
+                link base-name
+                push(base-names, base-name)
+              case none
+                push(base-names, '')
+          save owner, context.file
+          sift where.file
+            case some
+              link written
+              save owner, written
+            case none
+              save nothing, 0
+          save count, arguments.length
+          save left-index, 0
+          walk test
+            hook test, is-below(left-index, count)
+            hook hold
+              save left-base, get(base-names, left-index)
+              save left-mutated
+                and(is-below(left-index, parsed.mutated-parameters.length), get(parsed.mutated-parameters, left-index))
+              save right-index, add(left-index, 1)
+              walk test
+                hook test, is-below(right-index, count)
+                hook hold
+                  save right-base, get(base-names, right-index)
+                  save right-mutated
+                    and(is-below(right-index, parsed.mutated-parameters.length), get(parsed.mutated-parameters, right-index))
+                  fork test
+                    and is-unequal(left-base, '')
+                      and is-equal(left-base, right-base)
+                        or(left-mutated, right-mutated)
+                    hold
+                      save first-parameter, get(names, left-index)
+                      save second-parameter, get(names, right-index)
+                      save message
+                        'aliased mutable borrow of `{left-base}` in call to bind `{bind-name}`: parameter `{first-parameter}` and parameter `{second-parameter}` share the same base binding'
+                      save hint
+                        'copy or separate `{left-base}` before passing it alongside a mutated bind parameter'
+                      push(context.errors, borrow-alias-diagnostic(owner, where, message, hint))
+                  save right-index, add(right-index, 1)
+              fork test, and(left-mutated, is-unequal(left-base, ''))
+                hold
+                  save other-index, 0
+                  walk test
+                    hook test, is-below(other-index, count)
+                    hook hold
+                      fork test, is-unequal(other-index, left-index)
+                        hold
+                          fork test, expression-has-closure-capturing(get(arguments, other-index), left-base)
+                            hold
+                              save mutated-parameter, get(names, left-index)
+                              save closure-parameter, ''
+                              fork test, is-below(other-index, names.length)
+                                hold
+                                  save closure-parameter, get(names, other-index)
+                              save message
+                                'aliased mutable borrow of `{left-base}` in call to bind `{bind-name}`: mutated parameter `{mutated-parameter}` is also captured by closure argument `{closure-parameter}`'
+                              save hint
+                                'snapshot the needed value from `{left-base}` before calling `{bind-name}`'
+                              push(context.errors, borrow-alias-diagnostic(owner, where, message, hint))
+                      save other-index, add(other-index, 1)
+              save left-index, add(left-index, 1)
+        miss save nothing, 0
+    case none
+      save nothing, 0
+
+task check-aliasing-in-expression
+  take context, like borrow-alias-context
+  take node, like expression
+
+  mark private
+
+  sift node
+    case call
+      sift callee
+        case variable
+          check-bind-call-aliasing(context, name, args, span)
+        miss save nothing, 0
+      check-aliasing-in-expression(context, callee)
+      walk args
+        take argument
+        check-aliasing-in-expression(context, argument)
+    case binary
+      check-aliasing-in-expression(context, left)
+      check-aliasing-in-expression(context, right)
+    case unary
+      check-aliasing-in-expression(context, operand)
+    case array
+      walk items
+        take item
+        check-aliasing-in-expression(context, item)
+    case map
+      walk entries
+        take entry
+        check-aliasing-in-expression(context, entry.key)
+        check-aliasing-in-expression(context, entry.value)
+    case record
+      walk fields
+        take field
+        check-aliasing-in-expression(context, field.value)
+    case member
+      check-aliasing-in-expression(context, target)
+      sift index
+        case some
+          link dynamic-index
+          check-aliasing-in-expression(context, dynamic-index)
+        case none
+          save nothing, 0
+    case await
+      check-aliasing-in-expression(context, expr)
+    case template
+      walk parts
+        take part
+        sift part
+          case value
+            link inner
+            check-aliasing-in-expression(context, inner)
+          miss save nothing, 0
+    case closure
+      check-aliasing-in-block(context, body)
+    case conditional
+      walk branches
+        take branch
+        check-aliasing-in-expression(context, branch.cond)
+        check-aliasing-in-expression(context, branch.value)
+      sift otherwise
+        case some
+          link other
+          check-aliasing-in-expression(context, other)
+        case none
+          save nothing, 0
+    miss save nothing, 0
+
+task check-aliasing-in-block
+  take context, like borrow-alias-context
+  take body, like list, like statement
+
+  mark private
+
+  walk body
+    take one
+    check-aliasing-in-statement(context, one)
+
+task check-aliasing-in-statement
+  take context, like borrow-alias-context
+  take node, like statement
+
+  mark private
+
+  sift node
+    case let
+      check-aliasing-in-expression(context, init)
+    case assign
+      check-aliasing-in-expression(context, target)
+      check-aliasing-in-expression(context, value)
+    case expression
+      check-aliasing-in-expression(context, expr)
+    case if
+      walk branches
+        take branch
+        check-aliasing-in-expression(context, branch.cond)
+        check-aliasing-in-block(context, branch.body)
+      sift otherwise
+        case some
+          link other
+          check-aliasing-in-block(context, other)
+        case none
+          save nothing, 0
+    case while
+      check-aliasing-in-expression(context, cond)
+      check-aliasing-in-block(context, body)
+    case match
+      check-aliasing-in-expression(context, subject)
+      walk cases
+        take arm
+        check-aliasing-in-block(context, arm.body)
+      sift otherwise
+        case some
+          link other
+          check-aliasing-in-block(context, other)
+        case none
+          save nothing, 0
+    case for-each
+      check-aliasing-in-expression(context, iterable)
+      check-aliasing-in-block(context, body)
+    case return
+      sift value
+        case some
+          link inner
+          check-aliasing-in-expression(context, inner)
+        case none
+          save nothing, 0
+    case throw
+      check-aliasing-in-expression(context, value)
+    case hold
+      check-aliasing-in-expression(context, expr)
+    case function
+      check-aliasing-in-block(context, body)
+    miss save nothing, 0
+
+# Check `program` for unsafe copy-on-mutation and exclusive-borrow aliasing across
+# native `bind` templates and call sites owned by `file` for `environment`.
+task check-bind-borrow-aliasing
+  take program, like list, like statement
+  take file, like text
+  take environment, like text
+
+  like list, like diagnostic
+
+  save binds, collect-binds(program)
+  save errors, make list
+  save context
+    make borrow-alias-context
+      bind binds, binds
+      bind environment, environment
+      bind file, file
+      bind errors, errors
+
+  walk program
+    take one
+    save where, statement-span(one)
+    save owner, file
+    save mine, true
+    sift where.file
+      case some
+        link written
+        save owner, written
+        fork test, and(is-unequal(file, ''), is-unequal(written, file))
+          hold
+            save mine, false
+      case none
+        save nothing, 0
+    fork test, not(mine)
+      hold
+        turn next
+    sift one
+      case
+        bind
+        sift bind-target-of(one, environment)
+          case some
+            link target
+            save names, make list
+            walk params
+              take parameter
+              push(names, parameter.name)
+            save parsed, parse-bind-template(target.expression, names)
+            fork test, is-above(parsed.self-aliased-parameters.length, 0)
+              hold
+                save listed, join(parsed.self-aliased-parameters, ', ')
+                save message
+                  'self-aliased exclusive borrow of parameter `{listed}` in `bind {name}` (`case {environment}`)'
+                save hint
+                  'evaluate read accesses into a temporary before acquiring an exclusive mutable borrow'
+                push(context.errors, borrow-alias-diagnostic(owner, where, message, hint))
+          case none
+            save nothing, 0
+      miss
+        check-aliasing-in-statement(context, one)
+  back context.errors

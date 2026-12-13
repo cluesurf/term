@@ -340,6 +340,293 @@ task flag-value
 
   back member(words, add(at, 1))
 
+bind strip-prefix, take value, like text
+  take prefix, like text
+  like text
+  case node
+    role typescript
+      {value}.slice({prefix}.length)
+
+# the value for `--flag value` or `--flag=value`, ignoring a following flag
+task flag-option-value
+  take name, like text
+  like dynamic
+
+  save words, arguments-of()
+  save prefix, '{name}='
+
+  walk words
+    take site, name word
+    fork test
+      hook test, starts-with(word, prefix)
+      hold
+        back strip-prefix(word, prefix)
+
+  save after, flag-value(read name)
+
+  fork test
+    hook test, or(is-nothing(after), starts-with(after, '--'))
+    hold
+      back build-nothing()
+
+  back after
+
+# whether `--units` separate compilation is active (default true; opt out with
+# `--no-units`, `--whole`, `TERM_PORT_BUILD_UNITS=0`, or `TERM_PORT_BUILD_HOLD`
+# used by single-process race tests)
+task use-units-mode
+  like boolean
+
+  fork test
+    hook test, flag('--verify')
+    hold
+      back false
+  fork test
+    hook test, or(flag('--no-units'), flag('--whole'))
+    hold
+      back false
+  fork test
+    hook test, flag('--units')
+    hold
+      back true
+  fork test
+    hook test, has-variable('TERM_PORT_BUILD_HOLD')
+    hold
+      back false
+  fork test
+    hook test, is-equal(variable('TERM_PORT_BUILD_UNITS'), '0')
+    hold
+      back false
+
+  back true
+
+# whether V8 CPU profiling is requested (`--cpu-prof` or `TERM_PORT_CPU_PROF=1`)
+task cpu-profile-enabled
+  like boolean
+
+  fork test
+    hook test, flag('--cpu-prof')
+    hold
+      back true
+  fork test
+    hook test, has-variable('TERM_PORT_CPU_PROF')
+    hold
+      save raw, variable('TERM_PORT_CPU_PROF')
+      back and(is-unequal(raw, ''), and(is-unequal(raw, '0'), is-unequal(raw, 'false')))
+
+  back false
+
+# destination directory for `.cpuprofile` output
+task cpu-profile-directory
+  take workspace, like text
+  like text
+
+  save given, flag-option-value('--cpu-prof-dir')
+
+  fork test
+    hook test, is-something(given)
+    hold
+      back node-path.resolve(given)
+
+  back node-path.join(workspace, '.base', '@term', 'code', 'profile')
+
+# optional JSONL output file for phase timing telemetry
+task timings-file-path
+  like dynamic
+
+  save given, flag-option-value('--timings-file')
+
+  fork test
+    hook test, is-something(given)
+    hold
+      back node-path.resolve(given)
+
+  fork test
+    hook test, has-variable('TERM_PORT_TIMINGS_FILE')
+    hold
+      save from-variable, variable('TERM_PORT_TIMINGS_FILE')
+
+      fork test
+        hook test, is-unequal(from-variable, '')
+        hold
+          back node-path.resolve(from-variable)
+
+  back build-nothing()
+
+bind high-resolution-milliseconds, like number
+  case node
+    role typescript
+      Number(process.hrtime.bigint() / 1000000n)
+
+bind peak-rss-megabytes, like number
+  case node
+    role typescript
+      (() => {
+        try {
+          const usage = process.resourceUsage()
+          const kilobytes = Number(usage.maxRSS ?? 0)
+          if (kilobytes > 0) {
+            return Math.round(kilobytes / 1024)
+          }
+        } catch {}
+        return Math.round(process.memoryUsage().rss / (1024 * 1024))
+      })()
+
+bind round-milliseconds, take value, like number
+  like number
+  case node
+    role typescript
+      Math.round({value})
+
+bind start-cpu-profile, take directory, like text
+  take label, like text
+  like dynamic
+  case node
+    role typescript
+      (() => {
+        try {
+          const inspector = process.getBuiltinModule("node:inspector")
+          if (!inspector) return undefined
+          const session = new inspector.Session()
+          session.connect()
+          session.post("Profiler.enable")
+          session.post("Profiler.start")
+          return {
+            session,
+            directory: {directory},
+            label: {label},
+            started: Date.now(),
+          }
+        } catch {
+          return undefined
+        }
+      })()
+
+bind stop-cpu-profile, take handle, like dynamic
+  take filesystem, like dynamic
+  like dynamic
+  case node
+    role typescript
+      (() => {
+        const current = {handle}
+        if (!current) return undefined
+        const fsApi = {filesystem}
+        const pathMod = process.getBuiltinModule("node:path")
+        let written = undefined
+        try {
+          current.session.post("Profiler.stop", (err, result) => {
+            if (err || !result || !result.profile) return
+            try {
+              fsApi.mkdirSync(current.directory, { recursive: true })
+              const filename = `port-build-${current.label}-${process.pid}-${current.started}.cpuprofile`
+              const target = pathMod.join(current.directory, filename)
+              const temporary = `${target}.${process.pid}.tmp`
+              fsApi.writeFileSync(temporary, JSON.stringify(result.profile))
+              fsApi.renameSync(temporary, target)
+              written = target
+            } catch {}
+          })
+        } catch {}
+        try {
+          current.session.disconnect()
+        } catch {}
+        return written
+      })()
+
+bind on-disconnect-with-profile, take handle, like dynamic
+  take filesystem, like dynamic
+  like void
+  case node
+    role typescript
+      void process.on("disconnect", () => {
+        const current = {handle}
+        if (!current) {
+          process.exit(0)
+          return
+        }
+        const fsApi = {filesystem}
+        const pathMod = process.getBuiltinModule("node:path")
+        try {
+          current.session.post("Profiler.stop", (err, result) => {
+            try {
+              current.session.disconnect()
+            } catch {}
+            if (!err && result && result.profile) {
+              try {
+                fsApi.mkdirSync(current.directory, { recursive: true })
+                const filename = `port-build-${current.label}-${process.pid}-${current.started}.cpuprofile`
+                const target = pathMod.join(current.directory, filename)
+                const temporary = `${target}.${process.pid}.tmp`
+                fsApi.writeFileSync(temporary, JSON.stringify(result.profile))
+                fsApi.renameSync(temporary, target)
+              } catch {}
+            }
+            process.exit(0)
+          })
+        } catch {
+          process.exit(0)
+        }
+      })
+
+bind make-phase-record, take mode, like text
+  take stage0-id, like text
+  take jobs, like number
+  like dynamic
+  case node
+    role typescript
+      ({
+        kind: "port_build_phases",
+        schema: 1,
+        timestamp: new Date().toISOString(),
+        mode: {mode},
+        stage0_id: {stage0-id},
+        jobs: {jobs},
+        plan_ms: 0,
+        fingerprint_ms: 0,
+        fast_path_ms: 0,
+        dirty_select_ms: 0,
+        stage0_load_ms: 0,
+        collect_ms: 0,
+        compile_ms: 0,
+        sweep_ms: 0,
+        manifest_ms: 0,
+        total_ms: 0,
+        peak_rss_mb: 0,
+        entries_total: 0,
+        entries_dirty: 0,
+        entries_skipped: 0,
+        units_total: 0,
+        units_written: 0,
+        units_removed: 0,
+        shims_removed: 0,
+        engine_built: 0,
+        engine_reused: 0,
+        sweep_mode: "none",
+      })
+
+bind format-phase-summary, take record, like dynamic
+  like text
+  case node
+    role typescript
+      (() => {
+        const r = {record}
+        return `  phases (${r.mode}, sweep=${r.sweep_mode}): plan ${r.plan_ms}ms, print ${r.fingerprint_ms}ms, fast ${r.fast_path_ms}ms, select ${r.dirty_select_ms}ms, stage0 ${r.stage0_load_ms}ms, collect ${r.collect_ms}ms, compile ${r.compile_ms}ms, sweep ${r.sweep_ms}ms, manifest ${r.manifest_ms}ms, total ${r.total_ms}ms, rss ${r.peak_rss_mb}MB`
+      })()
+
+bind append-phase-record, take target, like text
+  take record, like dynamic
+  take filesystem, like dynamic
+  like void
+  case node
+    role typescript
+      (() => {
+        try {
+          const pathMod = process.getBuiltinModule("node:path")
+          {filesystem}.mkdirSync(pathMod.dirname({target}), { recursive: true })
+          {filesystem}.appendFileSync({target}, `${JSON.stringify({record})}\n`, "utf8")
+        } catch {}
+      })()
+
 # `--verify [<path text>]` takes its own filter, the way `--only` does
 task verify-text
   like dynamic
@@ -1207,7 +1494,7 @@ task fingerprint
   # value names the tree as `<root>`, a
   # file is said by its path in the tree, and the lockfile, which can sit above the
   # tree, is left out
-  save units-print, and(flag('--units'), not(flag('--verify')))
+  save units-print, use-units-mode()
 
   # the launch-only variables are left out: each says how this process was started,
   # never what a compile writes. So
@@ -1299,9 +1586,25 @@ bind unread-by-a-compile, take name, like text
         "TERM_NO_TEST_CACHE",
         "TERM_LAUNCH_CACHE",
         "TERM_LAUNCH_TRACE",
+        "TERM_LAUNCH_ENGINE",
+        "TERM_LAUNCH_NATIVE",
+        "TERM_LAUNCH_CPU_PROF",
+        "TERM_LAUNCH_TIMINGS_FILE",
         "TERM_VERIFY_STRICT",
         "TERM_REQUIRE_NATIVE",
         "TERM_JOBS_BUDGET",
+        "TERM_PORT_METRICS",
+        "TERM_PORT_TIMINGS_FILE",
+        "TERM_PORT_CPU_PROF",
+        "TERM_PORT_BUILD_UNITS",
+        "TERM_REMOTE_CACHE",
+        "TERM_REMOTE_CACHE_TOKEN",
+        "TERM_REMOTE_CACHE_READ_ONLY",
+        "TERM_BINARY_UNIT_CACHE",
+        "TERM_TEST_UNIT_LINK",
+        "TERM_TEST_FORCE_BUNDLE",
+        "TERM_TEST_TELEMETRY",
+        "TERM_HOST_UNIT_DIR",
       ].includes({name})
 
 # a build variable's value as the print says it, or nothing: NODE_OPTIONS without
@@ -1570,7 +1873,7 @@ task compute-kind-fingerprints
   environment-lines.push('stage0 {stage0-id}')
   environment-lines.push(node-line())
 
-  save units-print, and(flag('--units'), not(flag('--verify')))
+  save units-print, use-units-mode()
 
   walk environment-names()
     take site, name variable-name
@@ -3300,10 +3603,19 @@ bind process-id, like number
     role typescript
       process.pid
 
+bind make-phase-seed, take started, like number
+  take plan-milliseconds, like number
+  take fingerprint-milliseconds, like number
+  like dynamic
+  case node
+    role typescript
+      ({ started: {started}, planMs: {plan-milliseconds}, fingerprintMs: {fingerprint-milliseconds} })
+
 task main
   mark async
   like void
 
+  save run-started, high-resolution-milliseconds()
   start-trace()
   # pause recording during async stage0 import so tsx's setImmediate cache expiry
   # never marks main untrackable;
@@ -3311,10 +3623,37 @@ task main
   set-recording(false)
 
   save term, term-root()
+  save profile-handle, build-nothing()
+
+  fork test
+    hook test, cpu-profile-enabled()
+    hold
+      save profile-handle
+        start-cpu-profile(cpu-profile-directory(read(term)), 'coordinator')
+
+  run-main(read(term), run-started)
+
+  fork test
+    hook test, is-something(profile-handle)
+    hold
+      set-recording(false)
+      save written-profile, stop-cpu-profile(profile-handle, quiet())
+
+      fork test
+        hook test, is-something(written-profile)
+        hold
+          log('term port-build: cpu profile written to {written-profile}')
+
+task run-main
+  mark async
+  take term, like text
+  take run-started, like number
+  like void
+
   save verify, flag('--verify')
-  # THE UNITS: stage0 is loaded only once the run knows it compiles (units-main),
-  # and its pin names it
-  save units, and(flag('--units'), not(verify))
+  # THE UNITS: default mode; stage0 is loaded only once the run knows it compiles
+  # (units-main), and its pin names it
+  save units, use-units-mode()
   save compiler, build-nothing()
   save stage0-id, ''
 
@@ -3352,11 +3691,15 @@ task main
 
   save manifest-path, manifest-path(read term)
   save print, build-nothing()
+  save fingerprint-started, high-resolution-milliseconds()
 
   fork test
     hook test, not(verify)
     hold
       save print, fingerprint(read(term), stage0-id)
+
+  save fingerprint-milliseconds
+    round-milliseconds(minus(high-resolution-milliseconds(), fingerprint-started))
 
   # the last manifest, whose entries this run keeps where it writes none of its own;
   # under `--full` none is skipped
@@ -3376,7 +3719,10 @@ task main
 
   set-recording(true)
 
+  save plan-started, high-resolution-milliseconds()
   save planned, make-plan(read(term), only)
+  save plan-milliseconds
+    round-milliseconds(minus(high-resolution-milliseconds(), plan-started))
 
   fork test
     hook test, verify
@@ -3405,7 +3751,9 @@ task main
   fork test
     hook test, units
     hold
-      units-main(read(term), planned, print, stage0-id, only, lock, jobs)
+      save phase-seed
+        make-phase-seed(run-started, plan-milliseconds, fingerprint-milliseconds)
+      units-main(read(term), planned, print, stage0-id, only, lock, jobs, phase-seed)
       back
 
   build
@@ -6330,12 +6678,13 @@ bind dedupe-unified-closure, take items, like dynamic
         return { prewarmNodes, depsByNode, uniqueFiles: allFiles.length, sccCount: sccs.length, totalReach }
       })()
 
-# whether DAG W/L/M telemetry should be printed (`--timings` or `TERM_PORT_METRICS=1`)
+# whether DAG W/L/M and phase timing telemetry should be printed (`--timings`,
+# `--phase-timings`, or `TERM_PORT_METRICS=1`)
 task port-metrics-enabled
   like boolean
 
   fork test
-    hook test, flag('--timings')
+    hook test, or(flag('--timings'), flag('--phase-timings'))
     hold
       back true
   fork test
@@ -7327,6 +7676,7 @@ task units-main
   take only, like dynamic
   take lock, like dynamic
   take jobs, like number
+  take phase-seed, like dynamic
   like void
 
   fork test
@@ -7340,6 +7690,9 @@ task units-main
   forget-outside()
 
   save started, clock-now()
+  save phases, make-phase-record('units', stage0-id, jobs)
+  put-member(phases, 'plan_ms', number-or-zero(member(phase-seed, 'planMs')))
+  put-member(phases, 'fingerprint_ms', number-or-zero(member(phase-seed, 'fingerprintMs')))
   save fs, quiet()
   save check, flag('--check')
   save explain, flag('--explain')
@@ -7363,10 +7716,18 @@ task units-main
   save strict-hash, strict-content-hash-mode()
   save stat-hash, make-stat-hasher(member(previous, 'stats'), fs, sha, strict-hash)
   save stat-obs, make-stat-observer(member(previous, 'stats'), fs, observe, strict-hash)
+  save kind-started, high-resolution-milliseconds()
   save kind-prints, compute-kind-fingerprints(read(term), stage0-id, stat-hash)
+  put-member phases
+    'fingerprint_ms'
+    round-milliseconds(add(number-or-zero(member(phases, 'fingerprint_ms')), minus(high-resolution-milliseconds(), kind-started)))
   save entries, entry-count(planned.decks)
+  save fast-started, high-resolution-milliseconds()
   save why
     units-why read(term), planned, only, previous, stage0-id, print, kind-prints, stat-hash, stat-obs
+  put-member phases
+    'fast_path_ms'
+    round-milliseconds(minus(high-resolution-milliseconds(), fast-started))
 
   fork test
     hook test, is-nothing(why)
@@ -7376,6 +7737,25 @@ task units-main
       save seconds, seconds-since(started)
       log 'term port-build --units: fast path, {entries} entries and {unit-count} units current, {observations} observations hold, the engine not loaded, {seconds} s'
       log('term port-build: 0 built, {entries} unchanged, 0 failed')
+
+      put-member(phases, 'mode', 'units-fast-path')
+      put-member(phases, 'entries_total', entries)
+      put-member(phases, 'entries_skipped', entries)
+      put-member(phases, 'units_total', unit-count)
+      put-member(phases, 'total_ms', round-milliseconds(minus(high-resolution-milliseconds(), number-or-zero(member(phase-seed, 'started')))))
+      put-member(phases, 'peak_rss_mb', peak-rss-megabytes())
+
+      fork test
+        hook test, port-metrics-enabled()
+        hold
+          log(format-phase-summary(phases))
+
+      save timings-output, timings-file-path()
+
+      fork test
+        hook test, is-something(timings-output)
+        hold
+          append-phase-record(timings-output, phases, fs)
 
       fork test
         hook test, and(flag('--stage-check'), not(check))
@@ -7418,6 +7798,7 @@ task units-main
     hold
       save effective-print, previous.fingerprint
 
+  save select-started, high-resolution-milliseconds()
   save selection
     select-dirty-entries
       read term
@@ -7429,6 +7810,9 @@ task units-main
       only
       stat-obs
       stat-hash
+  put-member phases
+    'dirty_select_ms'
+    round-milliseconds(minus(high-resolution-milliseconds(), select-started))
   save dirty-indices, selection.dirty
   save skipped-indices, selection.skipped
   save counts, new-counts()
@@ -7498,7 +7882,11 @@ task units-main
   fork test
     hook test, is-above(dirty-indices.length, 0)
     hold
+      save stage0-started, high-resolution-milliseconds()
       save loaded, load-stage0(read term)
+      put-member phases
+        'stage0_load_ms'
+        round-milliseconds(minus(high-resolution-milliseconds(), stage0-started))
       save compiler, loaded.compiler
       save id, loaded.id
       save lacking, units-lacking(compiler)
@@ -7553,10 +7941,14 @@ task units-main
           save dag-deps, new-array()
           dag-deps.push(new-array())
           save dag-telemetry, create-dag-telemetry(1, dag-node-names, single-meta.bytes)
+          save single-compile-started, high-resolution-milliseconds()
           dag-telemetry.mark-ready(0)
           dag-telemetry.mark-start(0)
           put-member ready, only-at, units-turn(run, only-item.root, only-item.file)
           dag-telemetry.mark-finish(0)
+          put-member phases
+            'compile_ms'
+            round-milliseconds(minus(high-resolution-milliseconds(), single-compile-started))
         miss
           save dirty-items, make list
 
@@ -7570,6 +7962,7 @@ task units-main
 
           # unified single-graph collection ONCE across all dirty entries (sharing
           # per-root `walked` and `work/cache` scan cache), traced into run-table
+          save collect-started, high-resolution-milliseconds()
           begin-module()
           set-recording(true)
           save affected-set, build-nothing()
@@ -7595,6 +7988,9 @@ task units-main
                 back unit-slug(work, read(term), file)
           set-recording(false)
           save unified-keys, end-module()
+          put-member phases
+            'collect_ms'
+            round-milliseconds(minus(high-resolution-milliseconds(), collect-started))
 
           fork test
             hook test, unified-keys.includes(untrackable())
@@ -7638,6 +8034,8 @@ task units-main
           walk prewarm-nodes
             take site, name pnode
             prewarm-names.push(node-path.relative(read(term), pnode.file))
+
+          save multi-compile-started, high-resolution-milliseconds()
 
           fork test
             hook test, is-above(jobs, 1)
@@ -7704,6 +8102,10 @@ task units-main
                       ditem.at
                       units-turn(run, ditem.root, ditem.file)
                 dag-telemetry.mark-finish(node-at)
+
+          put-member phases
+            'compile_ms'
+            round-milliseconds(minus(high-resolution-milliseconds(), multi-compile-started))
 
   # fold pre-warm foundation observations and engine build stats deterministically
   save pat, 0
@@ -7902,27 +8304,53 @@ task units-main
 
   # the unit files no unit of this run wrote or made: a shelved, moved or deleted
   # module (T-0425). Only after a whole
-  # run that left nothing failed or moved, and never under --only or --check
+  # run that left nothing failed or moved, and never under --only or --check.
+  # On selective incremental runs with a verified previous manifest, sweep in
+  # O(retired) time by diffing against previous.units and previous.shims rather
+  # than walking every directory on disk; full or `--sweep` runs scan all files.
   save whole
     and is-nothing(only), and(is-equal(counts.failed, 0), is-equal(counts.moved, 0))
   save removed, 0
+  save removed-shims, make list
+  save sweep-mode, 'none'
+  save sweep-started, high-resolution-milliseconds()
+  save incremental-sweep
+    and is-something(previous)
+      and not(flag('--full'))
+        and not(flag('--sweep'))
+          is-equal(selection.mode, 'selective')
 
   fork test
     hook test, and(whole, and(not(check), fs.exists-sync(unit-folder)))
     hold
-      walk fs.readdir-sync(unit-folder)
-        take site, name entry
-        fork test
-          hook test, is-equal(entry, 'deck')
-          hold
-            turn next
-        fork test
-          hook test
-            or not(has-own-or-carried(seen, carried-units, without-ts(entry)))
-              not(ends-with(entry, '.ts'))
-          hold
-            node-fs.rm-sync(node-path.join(unit-folder, entry), force-option())
-            save removed, add(removed, 1)
+      fork test
+        hook test, incremental-sweep
+        hold
+          save sweep-mode, 'incremental'
+
+          walk object-keys-list(member(previous, 'units'))
+            take site, name previous-slug
+            fork test
+              hook test, not(has-own-or-carried(seen, carried-units, previous-slug))
+              hold
+                node-fs.rm-sync(node-path.join(unit-folder, '{previous-slug}.ts'), force-option())
+                save removed, add(removed, 1)
+        miss
+          save sweep-mode, 'full'
+
+          walk fs.readdir-sync(unit-folder)
+            take site, name entry
+            fork test
+              hook test, is-equal(entry, 'deck')
+              hold
+                turn next
+            fork test
+              hook test
+                or not(has-own-or-carried(seen, carried-units, without-ts(entry)))
+                  not(ends-with(entry, '.ts'))
+              hold
+                node-fs.rm-sync(node-path.join(unit-folder, entry), force-option())
+                save removed, add(removed, 1)
   fork test
     hook test, not(check)
     hold
@@ -7938,39 +8366,53 @@ task units-main
   # shim's `-run.ts`, has no source. Also a `<file>.<pid>` temp file left by a
   # process killed between its write and its
   # rename (write-changed), whose process is gone
-  save removed-shims, make list
-
   fork test
     hook test, and(whole, not(check))
     hold
       save keep, wrote-keys(fresh)
 
-      walk decks()
-        take site, name deck
-        walk
-          port-files
-            node-path.join(read(term), 'deck', read(deck.deck), 'host', 'port')
+      fork test
+        hook test, incremental-sweep
+        hold
+          walk items-of(wrote-keys(member(previous, 'shims')))
+            take site, name previous-key
+            fork test
+              hook test, not(keep.has(previous-key))
+              hold
+                node-fs.rm-sync(node-path.join(read(term), previous-key), force-option())
+                removed-shims.push(previous-key)
+        miss
+          walk decks()
+            take site, name deck
+            walk
+              port-files
+                node-path.join(read(term), 'deck', read(deck.deck), 'host', 'port')
 
-          take site, name path
-          save key, node-path.relative(read(term), path)
-          save pid, temp-pid(path)
-          save gone, false
+              take site, name path
+              save key, node-path.relative(read(term), path)
+              save pid, temp-pid(path)
+              save gone, false
 
-          fork test
-            hook test, is-something(pid)
-            hold
-              save gone, not(is-alive(pid))
-            miss
-              save gone, and(ends-with(path, '.ts'), not(keep.has(key)))
-          fork test
-            hook test, gone
-            hold
-              node-fs.rm-sync(path, force-option())
-              removed-shims.push(key)
+              fork test
+                hook test, is-something(pid)
+                hold
+                  save gone, not(is-alive(pid))
+                miss
+                  save gone, and(ends-with(path, '.ts'), not(keep.has(key)))
+              fork test
+                hook test, gone
+                hold
+                  node-fs.rm-sync(path, force-option())
+                  removed-shims.push(key)
 
       walk removed-shims
         take site, name key
         log('  removed {key}  (no entry of this run wrote it)')
+
+  put-member phases
+    'sweep_ms'
+    round-milliseconds(minus(high-resolution-milliseconds(), sweep-started))
+  put-member(phases, 'sweep_mode', sweep-mode)
 
   # the interface of a unit as its importers saw it, and its imports as its written
   # file has them
@@ -8090,6 +8532,7 @@ task units-main
           hold
             table.push(pair)
 
+  save manifest-started, high-resolution-milliseconds()
   save manifest-deps
     build-manifest-deps unit-rows
       shim-rows
@@ -8108,6 +8551,10 @@ task units-main
     hold
       write-units-manifest manifest-path
         make-units-manifest(id, print, table, unit-rows, shim-rows, manifest-deps, kind-prints, manifest-stats, manifest-timings)
+
+  put-member phases
+    'manifest_ms'
+    round-milliseconds(minus(high-resolution-milliseconds(), manifest-started))
 
   save written, 0
 
@@ -8130,6 +8577,40 @@ task units-main
   save total-units, key-count(unit-rows)
   log 'term port-build --units: {order.length} entries in {seconds} s, {total-units} units ({written} written, {removed} removed, {removed-shims.length} port files removed, largest host/unit/{largest-slug}.ts {largest-bytes} bytes), engine {engine-built.length} unit builds ({distinct} distinct units) and {reused} replays, {keeper-only} port units whose own text differs from another entry\'s emit, {disagree} disagree, {unmatched} emits with no interface found, {foreign} loads naming no unit, table {table-text}'
   log(summary-line(counts, check))
+
+  save run-mode, 'units-full'
+
+  fork test
+    hook test, is-equal(selection.mode, 'selective')
+    hold
+      save run-mode, 'units-selective'
+
+  put-member(phases, 'mode', run-mode)
+  put-member(phases, 'entries_total', order.length)
+  put-member(phases, 'entries_dirty', dirty-indices.length)
+  put-member(phases, 'entries_skipped', skipped-indices.length)
+  put-member(phases, 'units_total', total-units)
+  put-member(phases, 'units_written', written)
+  put-member(phases, 'units_removed', removed)
+  put-member(phases, 'shims_removed', removed-shims.length)
+  put-member(phases, 'engine_built', engine-built.length)
+  put-member(phases, 'engine_reused', reused)
+  put-member phases
+    'total_ms'
+    round-milliseconds(minus(high-resolution-milliseconds(), number-or-zero(member(phase-seed, 'started'))))
+  put-member(phases, 'peak_rss_mb', peak-rss-megabytes())
+
+  fork test
+    hook test, port-metrics-enabled()
+    hold
+      log(format-phase-summary(phases))
+
+  save timings-output, timings-file-path()
+
+  fork test
+    hook test, is-something(timings-output)
+    hold
+      append-phase-record(timings-output, phases, fs)
 
   fork test
     hook test, and(port-metrics-enabled(), is-something(dag-telemetry))
@@ -8569,6 +9050,14 @@ task port-worker
   set-recording(false)
 
   save term, term-root()
+  save profile-handle, build-nothing()
+
+  fork test
+    hook test, cpu-profile-enabled()
+    hold
+      save profile-handle
+        start-cpu-profile(cpu-profile-directory(read(term)), 'worker')
+
   save two, flag('--stage-two')
   save compiler, build-nothing()
 
@@ -8580,7 +9069,7 @@ task port-worker
 
   forget-outside()
 
-  save units, flag('--units')
+  save units, use-units-mode()
 
   fork test
     hook test, units
@@ -8606,7 +9095,7 @@ task port-worker
       bind lock, build-nothing()
       bind manifest-path, ''
       bind check, flag('--check')
-  on-disconnect()
+  on-disconnect-with-profile(profile-handle, quiet())
 
   node-process-on 'message'
     task

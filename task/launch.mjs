@@ -25,20 +25,40 @@ import { dirname, extname, join, relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const ROOT = process.cwd()
+const launchStartMs = performance.now()
 const rawArguments = process.argv.slice(2)
 let bypassCache = false
+let preferNative = process.env.TERM_LAUNCH_NATIVE === '1'
+let forceNode = process.env.TERM_LAUNCH_ENGINE === 'node'
+let enableCpuProf = process.env.TERM_LAUNCH_CPU_PROF === '1'
 let startIndex = 0
 
-if (rawArguments[0] === '--no-cache') {
-  bypassCache = true
-  startIndex = 1
+while (startIndex < rawArguments.length) {
+  const token = rawArguments[startIndex]
+  if (token === '--no-cache') {
+    bypassCache = true
+    startIndex += 1
+  } else if (token === '--native') {
+    preferNative = true
+    startIndex += 1
+  } else if (token === '--node') {
+    forceNode = true
+    startIndex += 1
+  } else if (token === '--cpu-prof') {
+    enableCpuProf = true
+    startIndex += 1
+  } else {
+    break
+  }
 }
 
 const name = rawArguments[startIndex]
 const rest = rawArguments.slice(startIndex + 1)
 
 if (!name) {
-  console.error('usage: node task/launch.mjs [--no-cache] <task name under task/> [argument ...]')
+  console.error(
+    'usage: node task/launch.mjs [--no-cache] [--native|--node] [--cpu-prof] <task name under task/> [argument ...]',
+  )
   process.exit(2)
 }
 
@@ -51,7 +71,7 @@ function isCacheDisabledValue(value) {
 }
 
 let bypassReason = ''
-if (rawArguments[0] === '--no-cache' || rest.includes('--no-cache')) {
+if (bypassCache || rest.includes('--no-cache')) {
   bypassCache = true
   bypassReason = '--no-cache flag'
 } else if (isCacheDisabledValue(process.env.TERM_MEMO)) {
@@ -66,12 +86,24 @@ const traceCache =
   process.env.TERM_LAUNCH_TRACE === '1' ||
   process.env.TERM_LAUNCH_TIMINGS === '1' ||
   rest.includes('--timings')
+const timingsOutputPath = String(process.env.TERM_LAUNCH_TIMINGS_FILE ?? '').trim()
 const sha = data => createHash('sha256').update(data).digest('hex')
 
 const NON_BUILD_TERM_ENV_VARS = new Set([
   'TERM_LAUNCH_TRACE',
   'TERM_LAUNCH_TIMINGS',
+  'TERM_LAUNCH_TIMINGS_FILE',
   'TERM_LAUNCH_CACHE',
+  'TERM_LAUNCH_ENGINE',
+  'TERM_LAUNCH_NATIVE',
+  'TERM_LAUNCH_CPU_PROF',
+  'TERM_PORT_METRICS',
+  'TERM_PORT_TIMINGS_FILE',
+  'TERM_REMOTE_CACHE',
+  'TERM_REMOTE_CACHE_TOKEN',
+  'TERM_REMOTE_CACHE_READ_ONLY',
+  'TERM_BINARY_UNIT_CACHE',
+  'TERM_UNIT_CACHE_COMPRESS',
   'TERM_MEMO',
   'TERM_TASK_PROGRAM',
   'TERM_STAGE0',
@@ -316,13 +348,117 @@ function checkBootstrapCache(manifestPath, expected) {
   return { hit: true, manifest }
 }
 
-function runCompiledTask(programPath) {
-  const run = spawnSync(process.execPath, ['--import', 'tsx', programPath, ...rest], {
+function recordLaunchTelemetry(summary) {
+  if (traceCache) {
+    console.error(
+      `launch: ${summary.task} engine=${summary.engine} cache=${summary.cacheStatus} stage0_check=${summary.stage0CheckMs}ms cache_check=${summary.cacheCheckMs}ms compile=${summary.compileMs}ms exec=${summary.execMs}ms total=${summary.totalMs}ms`,
+    )
+  }
+  if (timingsOutputPath) {
+    try {
+      mkdirSync(dirname(timingsOutputPath), { recursive: true })
+      const line = `${JSON.stringify({ schema: 1, kind: 'launch_timing', ...summary })}\n`
+      const existing = existsSync(timingsOutputPath) ? readFileSync(timingsOutputPath, 'utf8') : ''
+      writeAtomic(timingsOutputPath, `${existing}${line}`)
+    } catch {
+      // Telemetry write errors must never break task execution
+    }
+  }
+}
+
+function resolveCpuProfileDirectory() {
+  const flagIndex = rest.indexOf('--cpu-prof-dir')
+  if (flagIndex >= 0 && typeof rest[flagIndex + 1] === 'string' && rest[flagIndex + 1]) {
+    return resolve(ROOT, rest[flagIndex + 1])
+  }
+  return join(ROOT, '.base', '@term', 'code', 'profile')
+}
+
+function runCompiledTask(programPath, timingState) {
+  const nodeArguments = []
+  if (enableCpuProf) {
+    const profileDirectory = resolveCpuProfileDirectory()
+    mkdirSync(profileDirectory, { recursive: true })
+    nodeArguments.push('--cpu-prof', `--cpu-prof-dir=${profileDirectory}`)
+  }
+  nodeArguments.push('--import', 'tsx', programPath, ...rest)
+  const execStartMs = performance.now()
+  const run = spawnSync(process.execPath, nodeArguments, {
     cwd: ROOT,
     stdio: 'inherit',
     env: { ...process.env, TERM_TASK_PROGRAM: programPath },
   })
+  const execMs = Math.round((performance.now() - execStartMs) * 10) / 10
+  const totalMs = Math.round((performance.now() - launchStartMs) * 10) / 10
+  recordLaunchTelemetry({
+    task: name,
+    engine: 'node',
+    cacheStatus: timingState.cacheStatus,
+    stage0CheckMs: timingState.stage0CheckMs,
+    cacheCheckMs: timingState.cacheCheckMs,
+    compileMs: timingState.compileMs,
+    execMs,
+    totalMs,
+    exitCode: run.status ?? 1,
+  })
   process.exit(run.status ?? 1)
+}
+
+function resolveWorkspaceNativeBinary() {
+  const binaryName = process.platform === 'win32' ? 'term.exe' : 'term'
+  const candidate = join(ROOT, 'host', 'native', binaryName)
+  const manifestPath = join(ROOT, 'host', 'native', 'artifact-manifest.json')
+  if (!existsSync(candidate) || !existsSync(manifestPath)) {
+    return undefined
+  }
+  try {
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+    if (manifest?.schema !== 1) {
+      return undefined
+    }
+    const expectedHash =
+      manifest?.outputHashes?.[`host/native/${binaryName}`] ||
+      manifest?.outputHashes?.['host/native/term'] ||
+      ''
+    const actualHash = sha(readFileSync(candidate))
+    if (!expectedHash || expectedHash !== actualHash) {
+      return undefined
+    }
+    const portManifestPath = join(ROOT, '.base', '@term', 'code', 'port-build.json')
+    if (existsSync(portManifestPath) && manifest.portManifestHash) {
+      const currentPortHash = sha(readFileSync(portManifestPath))
+      if (currentPortHash !== manifest.portManifestHash) {
+        return undefined
+      }
+    }
+    return { binary: candidate, digest: actualHash }
+  } catch {
+    return undefined
+  }
+}
+
+function resolveVerifiedNativeStage0(pin) {
+  const platformKey = `${process.platform}-${process.arch}`
+  const defaultBinaryName = process.platform === 'win32' ? 'term.exe' : 'term'
+  const nativeEntry =
+    pin.kind === 'native'
+      ? (pin.platforms && pin.platforms[platformKey]) || pin
+      : (pin.native_platforms && pin.native_platforms[platformKey]) ||
+        (typeof pin.native_id === 'string' && pin.native_id
+          ? { id: pin.native_id, binary: pin.native_binary || defaultBinaryName }
+          : undefined)
+  if (!nativeEntry || typeof nativeEntry.id !== 'string' || !nativeEntry.id) {
+    return undefined
+  }
+  const binaryName = nativeEntry.binary || defaultBinaryName
+  const nativeBin = join(homedir(), '.base', '@term', 'code', 'stage0', nativeEntry.id, binaryName)
+  if (existsSync(nativeBin) && sha(readFileSync(nativeBin)) === nativeEntry.id) {
+    return { binary: nativeBin, digest: nativeEntry.id, required: pin.kind === 'native', platformKey }
+  }
+  if (pin.kind === 'native') {
+    return { missing: true, binary: nativeBin, digest: nativeEntry.id, required: true, platformKey }
+  }
+  return undefined
 }
 
 const resolveTaskFile = taskName => {
@@ -334,37 +470,77 @@ const resolveTaskFile = taskName => {
 // up from its own file finds none (the same folder that walk finds from deck/compiler)
 process.env.TERM_STDLIB ??= join(ROOT, 'deck', 'base')
 
-// 1. stage0 (native binary when kind === 'native', else legacy JS compile bundle)
+// 1. stage0 (verified native binary fast path when pinned or explicitly requested, else JS stage0 bundle)
+const stage0CheckStartMs = performance.now()
 const pin = JSON.parse(readFileSync(join(ROOT, 'task', 'stage0.json'), 'utf8'))
 let jsId = pin.id
 
-if (pin.kind === 'native') {
-  const platformKey = `${process.platform}-${process.arch}`
-  const nativeEntry = (pin.platforms && pin.platforms[platformKey]) || pin
-  const nativeId = nativeEntry.id
-  const binaryName = nativeEntry.binary || (process.platform === 'win32' ? 'term.exe' : 'term')
-  const nativeBin = join(homedir(), '.base', '@term', 'code', 'stage0', nativeId, binaryName)
+const nativeStage0 = forceNode ? undefined : resolveVerifiedNativeStage0(pin)
+if (nativeStage0 && !nativeStage0.missing) {
+  const stage0CheckMs = Math.round((performance.now() - stage0CheckStartMs) * 10) / 10
+  const file = resolveTaskFile(name)
+  const execStartMs = performance.now()
+  const run = spawnSync(nativeStage0.binary, ['run', file, '--', ...rest], {
+    cwd: ROOT,
+    stdio: 'inherit',
+    env: { ...process.env, TERM_STAGE0: nativeStage0.binary },
+  })
+  const execMs = Math.round((performance.now() - execStartMs) * 10) / 10
+  const totalMs = Math.round((performance.now() - launchStartMs) * 10) / 10
+  recordLaunchTelemetry({
+    task: name,
+    engine: 'native-stage0',
+    cacheStatus: 'native',
+    stage0CheckMs,
+    cacheCheckMs: 0,
+    compileMs: 0,
+    execMs,
+    totalMs,
+    exitCode: run.status ?? 1,
+  })
+  process.exit(run.status ?? 1)
+}
 
-  if (existsSync(nativeBin) && sha(readFileSync(nativeBin)) === nativeId) {
-    const file = resolveTaskFile(name)
-    const run = spawnSync(nativeBin, ['run', file, '--', ...rest], {
-      cwd: ROOT,
-      stdio: 'inherit',
-      env: { ...process.env, TERM_STAGE0: nativeBin },
-    })
-
-    process.exit(run.status ?? 1)
-  }
-
+if (nativeStage0 && nativeStage0.missing) {
   if (typeof pin.js_id === 'string' && pin.js_id) {
     jsId = pin.js_id
   } else {
     console.error(
-      `launch: native stage0 ${nativeId} (${platformKey}) is not installed at ${nativeBin}. Pin it: pnpm --dir ${ROOT} stage0:pin -- --native`,
+      `launch: native stage0 ${nativeStage0.digest} (${nativeStage0.platformKey}) is not installed at ${nativeStage0.binary}. Pin it: pnpm --dir ${ROOT} stage0:pin -- --native`,
     )
     process.exit(1)
   }
 }
+
+// Optional verified workspace native binary fast path (never used for port-build to preserve stage0 isolation)
+if (!forceNode && preferNative && name !== 'port-build') {
+  const workspaceNative = resolveWorkspaceNativeBinary()
+  if (workspaceNative) {
+    const stage0CheckMs = Math.round((performance.now() - stage0CheckStartMs) * 10) / 10
+    const file = resolveTaskFile(name)
+    const execStartMs = performance.now()
+    const run = spawnSync(workspaceNative.binary, ['run', file, '--', ...rest], {
+      cwd: ROOT,
+      stdio: 'inherit',
+      env: { ...process.env, TERM_STAGE0: workspaceNative.binary },
+    })
+    const execMs = Math.round((performance.now() - execStartMs) * 10) / 10
+    const totalMs = Math.round((performance.now() - launchStartMs) * 10) / 10
+    recordLaunchTelemetry({
+      task: name,
+      engine: 'native-workspace',
+      cacheStatus: 'native',
+      stage0CheckMs,
+      cacheCheckMs: 0,
+      compileMs: 0,
+      execMs,
+      totalMs,
+      exitCode: run.status ?? 1,
+    })
+    process.exit(run.status ?? 1)
+  }
+}
+const stage0CheckMs = Math.round((performance.now() - stage0CheckStartMs) * 10) / 10
 
 const bundle = join(homedir(), '.base', '@term', 'code', 'stage0', jsId, 'compile.mjs')
 const file = resolveTaskFile(name)
@@ -376,6 +552,7 @@ const envSnapshot = captureBuildEnv(process.env)
 
 // Fast path: reuse previously compiled task program when every input, env var, absent probe, and stage0 pin still holds
 let missReason = bypassCache ? `cache bypassed (${bypassReason})` : ''
+const cacheCheckStartMs = performance.now()
 if (!bypassCache) {
   const checked = checkBootstrapCache(manifestPath, {
     stage0Id: jsId,
@@ -385,14 +562,21 @@ if (!bypassCache) {
     bundlePath: bundle,
     envSnapshot,
   })
+  const cacheCheckMs = Math.round((performance.now() - cacheCheckStartMs) * 10) / 10
   if (checked.hit) {
     if (traceCache) {
       console.error(`launch: cache hit for ${name} (${checked.manifest.programHash.slice(0, 12)})`)
     }
-    runCompiledTask(checked.manifest.programPath)
+    runCompiledTask(checked.manifest.programPath, {
+      cacheStatus: 'hit',
+      stage0CheckMs,
+      cacheCheckMs,
+      compileMs: 0,
+    })
   }
   missReason = checked.reason
 }
+const cacheCheckMs = Math.round((performance.now() - cacheCheckStartMs) * 10) / 10
 
 if (!existsSync(bundle) || sha(readFileSync(bundle)) !== jsId) {
   console.error(`launch: stage0 ${jsId} is not installed at ${bundle}. Install it: pnpm --dir ${ROOT} term:boot --install`)
@@ -523,4 +707,9 @@ if (traceCache) {
   console.error(`launch: cache miss for ${name} (${programHash.slice(0, 12)}) reason=${missReason} stage0.compile=${compileMs}ms`)
 }
 
-runCompiledTask(program)
+runCompiledTask(program, {
+  cacheStatus: bypassCache ? 'bypass' : 'miss',
+  stage0CheckMs,
+  cacheCheckMs,
+  compileMs,
+})
