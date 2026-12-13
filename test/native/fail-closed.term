@@ -1,0 +1,677 @@
+# Fail-closed security and silent-fallback regression contracts across device,
+# desktop, database, and Cloudflare Worker capability boundaries.
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains
+
+load @term/base/file
+  find read, name read-file
+
+load @term/base/environment
+  find directory, name working-directory
+
+load @term/native/device
+  find authenticate-biometric
+  find clipboard-read
+  find clipboard-write
+  find device-notification
+  find disable-test-device-host
+  find enable-test-device-host
+  find haptic-style
+  find reset-device-host
+  find schedule-notification
+  find secure-delete
+  find secure-read
+  find secure-write
+  find set-biometric-policy
+  find share-text
+  find trigger-haptic
+
+load @term/native/desktop
+  find active-tray-count
+  find clear-test-desktop-driver
+  find create-tray
+  find desktop-driver
+  find destroy-tray
+  find file-filter
+  find get-app-menu
+  find has-hotkey
+  find install-desktop-driver
+  find install-test-desktop-driver
+  find is-valid-accelerator
+  find make-file-filter
+  find make-menu-action
+  find make-menu-bar
+  find make-menu-separator
+  find make-notification-options
+  find make-open-dialog-options
+  find make-save-dialog-options
+  find make-submenu
+  find make-tray-options
+  find menu-bar
+  find menu-item
+  find normalize-accelerator
+  find notification-options
+  find open-dialog-options
+  find register-hotkey
+  find registered-hotkeys
+  find reset-desktop-host
+  find save-dialog-options
+  find send-notification
+  find sent-notifications
+  find set-app-menu
+  find set-mock-open-dialog-result
+  find set-mock-save-dialog-result
+  find show-open-dialog
+  find show-save-dialog
+  find tray-handle
+  find trigger-hotkey
+  find unregister-hotkey
+  find update-tray-menu
+
+load @term/compiler/compile/native-env
+  find cloudflare-unsupported-reason
+  find env-chain-for
+  find is-cloudflare-blocked-browser-path
+  find is-cloudflare-blocked-browser-runtime
+  find native-env-of
+
+# ---------------------------------------------------------------------------
+# 1. @term/native/device fails closed by default
+# ---------------------------------------------------------------------------
+test 'device APIs fail closed without enable-test-device-host and never fake biometric success'
+  reset-device-host()
+
+  # Biometrics default to unavailable, never ok
+  save authentication, authenticate-biometric('Unlock private vault')
+  want hold, not(authentication.ok)
+  want hold, is-equal(authentication.method, '')
+  want hold, is-equal(authentication.error, 'unavailable')
+
+  # Policy mutation is rejected outside explicit test host
+  save policy-rejected, false
+  fork
+    mark unsafe
+    set-biometric-policy
+      bind(allow, true)
+      bind(method, 'biometric')
+      bind(error-message, '')
+  halt take
+    take problem
+    read problem
+    save policy-rejected, true
+  want hold, policy-rejected
+
+  # Haptics fail closed
+  save haptic-rejected, false
+  fork
+    mark unsafe
+    trigger-haptic(make haptic-style.light)
+  halt take
+    take problem
+    read problem
+    save haptic-rejected, true
+  want hold, haptic-rejected
+
+  # Secure storage never falls back silently to process memory
+  save write-rejected, false
+  fork
+    mark unsafe
+    secure-write('session-token', 'top-secret')
+  halt take
+    take problem
+    read problem
+    save write-rejected, true
+  want hold, write-rejected
+
+  save read-rejected, false
+  fork
+    mark unsafe
+    secure-read('session-token')
+  halt take
+    take problem
+    read problem
+    save read-rejected, true
+  want hold, read-rejected
+
+  save delete-rejected, false
+  fork
+    mark unsafe
+    secure-delete('session-token')
+  halt take
+    take problem
+    read problem
+    save delete-rejected, true
+  want hold, delete-rejected
+
+  # Clipboard fails closed
+  save clipboard-read-rejected, false
+  fork
+    mark unsafe
+    clipboard-read()
+  halt take
+    take problem
+    read problem
+    save clipboard-read-rejected, true
+  want hold, clipboard-read-rejected
+
+  save clipboard-write-rejected, false
+  fork
+    mark unsafe
+    clipboard-write('plain')
+  halt take
+    take problem
+    read problem
+    save clipboard-write-rejected, true
+  want hold, clipboard-write-rejected
+
+  # Notifications fail closed
+  save notification-rejected, false
+  fork
+    mark unsafe
+    save notice
+      make device-notification
+        bind title, 'Alert'
+        bind body, 'Done'
+        bind badge, 1
+    schedule-notification(notice)
+  halt take
+    take problem
+    read problem
+    save notification-rejected, true
+  want hold, notification-rejected
+
+  # Share sheet fails closed
+  save share-rejected, false
+  fork
+    mark unsafe
+    share-text
+      bind(value, 'https://term.surf')
+      bind(title, 'Term')
+  halt take
+    take problem
+    read problem
+    save share-rejected, true
+  want hold, share-rejected
+
+  # Enabling test host still defaults biometrics to unavailable until explicitly configured
+  enable-test-device-host()
+  save enabled-default-authentication, authenticate-biometric('Unlock private vault')
+  want hold, not(enabled-default-authentication.ok)
+  want hold, is-equal(enabled-default-authentication.error, 'unavailable')
+
+  # Disabling test host restores fail-closed behavior
+  disable-test-device-host()
+  save write-after-disable, false
+  fork
+    mark unsafe
+    secure-write('session-token', 'top-secret')
+  halt take
+    take problem
+    read problem
+    save write-after-disable, true
+  want hold, write-after-disable
+
+test 'device.term source removes dead TermDeviceHost calls and checks Keychain status'
+  save workspace, working-directory()
+  save source, read-file('{workspace}/deck/native/code/device.term')
+  want hold, not(contains(source, 'TermDeviceHost'))
+  want hold, not(contains(source, 'if (info.title.isNotEmpty()) "ok:biometric"'))
+  want hold, not(contains(source, '?.apply(); true'))
+  want hold, contains(source, 'addStatus == errSecSuccess')
+  want hold, contains(source, 'status == errSecSuccess || status == errSecItemNotFound')
+
+# ---------------------------------------------------------------------------
+# 2. @term/native/desktop fails closed without an installed driver
+# ---------------------------------------------------------------------------
+test 'desktop shell tasks fail closed without driver while pure validators remain callable'
+  reset-desktop-host()
+
+  # Pure validators and value builders work without a desktop driver
+  want hold, is-valid-accelerator('CmdOrCtrl+Shift+K')
+  want hold, not(is-valid-accelerator('NotAMod+K'))
+  want hold, is-equal(normalize-accelerator(' CmdOrCtrl+K '), 'cmdorctrl+k')
+
+  save empty-menus, like list, like menu-item
+    make list
+  save empty-filters, like list, like file-filter
+    make list
+  save noop
+    task
+      like void
+
+      save skip, 0
+      read skip
+
+  save menu-rejected, false
+  fork
+    mark unsafe
+    set-app-menu(make-menu-bar(empty-menus))
+  halt take
+    take problem
+    read problem
+    save menu-rejected, true
+  want hold, menu-rejected
+
+  save tray-rejected, false
+  fork
+    mark unsafe
+    create-tray(make-tray-options('App', 'icon.png', 'Tip', empty-menus))
+  halt take
+    take problem
+    read problem
+    save tray-rejected, true
+  want hold, tray-rejected
+
+  save open-rejected, false
+  fork
+    mark unsafe
+    show-open-dialog(make-open-dialog-options('Open', '/tmp', empty-filters, false, false))
+  halt take
+    take problem
+    read problem
+    save open-rejected, true
+  want hold, open-rejected
+
+  save save-rejected, false
+  fork
+    mark unsafe
+    show-save-dialog(make-save-dialog-options('Save', '/tmp', 'out.term', empty-filters))
+  halt take
+    take problem
+    read problem
+    save save-rejected, true
+  want hold, save-rejected
+
+  save notify-rejected, false
+  fork
+    mark unsafe
+    send-notification(make-notification-options('Done', 'Body', '', false))
+  halt take
+    take problem
+    read problem
+    save notify-rejected, true
+  want hold, notify-rejected
+
+  save hotkey-rejected, false
+  fork
+    mark unsafe
+    register-hotkey('CmdOrCtrl+Shift+K', noop)
+  halt take
+    take problem
+    read problem
+    save hotkey-rejected, true
+  want hold, hotkey-rejected
+
+  save unregister-rejected, false
+  fork
+    mark unsafe
+    unregister-hotkey('CmdOrCtrl+Shift+K')
+  halt take
+    take problem
+    read problem
+    save unregister-rejected, true
+  want hold, unregister-rejected
+
+  save mock-open-rejected, false
+  fork
+    mark unsafe
+    set-mock-open-dialog-result(make none)
+  halt take
+    take problem
+    read problem
+    save mock-open-rejected, true
+  want hold, mock-open-rejected
+
+  save mock-save-rejected, false
+  fork
+    mark unsafe
+    set-mock-save-dialog-result(make none)
+  halt take
+    take problem
+    read problem
+    save mock-save-rejected, true
+  want hold, mock-save-rejected
+
+  save trigger-rejected, false
+  fork
+    mark unsafe
+    trigger-hotkey('CmdOrCtrl+Shift+K')
+  halt take
+    take problem
+    read problem
+    save trigger-rejected, true
+  want hold, trigger-rejected
+
+  # Installed native driver permits shell calls while test-only helpers remain gated
+  save observed-notifications, 0
+  save custom-driver
+    make desktop-driver
+      bind on-set-app-menu
+        task
+          take bar, like menu-bar
+          like void
+          read bar
+      bind on-create-tray
+        task
+          take tray, like tray-handle
+          like void
+          read tray
+      bind on-update-tray-menu
+        task
+          take tray, like tray-handle
+          take menu, like list, like menu-item
+          like void
+          read tray
+          read menu
+      bind on-destroy-tray
+        task
+          take tray, like tray-handle
+          like void
+          read tray
+      bind on-show-open-dialog
+        task
+          take options, like open-dialog-options
+          like maybe, like list, like text
+          read options
+          back make none
+      bind on-show-save-dialog
+        task
+          take options, like save-dialog-options
+          like maybe, like text
+          read options
+          back make none
+      bind on-send-notification
+        task
+          take options, like notification-options
+          like void
+          read options
+          save observed-notifications, add(observed-notifications, 1)
+      bind on-register-hotkey
+        task
+          take accelerator, like text
+          take handler, like task, like void
+          like void
+          read accelerator
+          read handler
+      bind on-unregister-hotkey
+        task
+          take accelerator, like text
+          like void
+          read accelerator
+  install-desktop-driver(custom-driver)
+  send-notification(make-notification-options('Ready', 'Driver active', '', false))
+  want hold, is-equal(observed-notifications, 1)
+
+  save trigger-still-gated, false
+  fork
+    mark unsafe
+    trigger-hotkey('CmdOrCtrl+Shift+K')
+  halt take
+    take problem
+    read problem
+    save trigger-still-gated, true
+  want hold, trigger-still-gated
+
+  # Explicit test driver enables mock helpers and full desktop lifecycle, then clears cleanly
+  install-test-desktop-driver()
+  save menu-actions, like list, like menu-item
+    make list
+  menu-actions.push(make-menu-action('file.new', 'New', 'CmdOrCtrl+N', true, noop))
+  menu-actions.push(make-menu-separator())
+  save top-menus, like list, like menu-item
+    make list
+  top-menus.push(make-submenu('File', menu-actions))
+  set-app-menu(make-menu-bar(top-menus))
+  save stored-menu-count, 0
+  sift get-app-menu()
+    case some
+      link current
+      save stored-menu-count, current.menus.length
+    case none
+      save stored-menu-count, -1
+  want hold, is-equal(stored-menu-count, 1)
+
+  save tray, create-tray(make-tray-options('App', 'icon.png', 'Tip', menu-actions))
+  want hold, tray.active
+  want hold, is-equal(active-tray-count(), 1)
+  update-tray-menu(tray, top-menus)
+  want hold, is-equal(tray.menu.length, 1)
+  destroy-tray(tray)
+  want hold, not(tray.active)
+  want hold, is-equal(active-tray-count(), 0)
+
+  save extensions, like list, like text
+    make list
+  extensions.push('term')
+  save dialog-filters, like list, like file-filter
+    make list
+  dialog-filters.push(make-file-filter('Term Sources', extensions))
+  save picked, like list, like text
+    make list
+  picked.push('/tmp/alpha.term')
+  set-mock-open-dialog-result(make some, picked)
+  set-mock-save-dialog-result(make some, '/tmp/example.term')
+  save opened-count, 0
+  sift show-open-dialog(make-open-dialog-options('Open', '/tmp', dialog-filters, true, false))
+    case some
+      link paths
+      save opened-count, paths.length
+    case none
+      save opened-count, -1
+  want hold, is-equal(opened-count, 1)
+  save saved-path, ''
+  sift show-save-dialog(make-save-dialog-options('Save', '/tmp', 'example.term', dialog-filters))
+    case some
+      link chosen
+      save saved-path, chosen
+    case none
+      save saved-path, ''
+  want hold, is-equal(saved-path, '/tmp/example.term')
+
+  send-notification(make-notification-options('Build Complete', 'Passed', 'Term', true))
+  want hold, is-equal(sent-notifications().length, 1)
+  want hold, is-equal(get(sent-notifications(), 0).title, 'Build Complete')
+
+  save hotkey-count, 0
+  save hotkey-handler
+    task
+      like void
+      save hotkey-count, add(hotkey-count, 1)
+  register-hotkey('CmdOrCtrl+Shift+K', hotkey-handler)
+  want hold, has-hotkey('CmdOrCtrl+Shift+K')
+  want hold, is-equal(registered-hotkeys().length, 1)
+  want hold, trigger-hotkey('CmdOrCtrl+Shift+K')
+  want hold, is-equal(hotkey-count, 1)
+  unregister-hotkey('CmdOrCtrl+Shift+K')
+  want hold, not(has-hotkey('CmdOrCtrl+Shift+K'))
+
+  clear-test-desktop-driver()
+
+  save after-clear-rejected, false
+  fork
+    mark unsafe
+    send-notification(make-notification-options('After clear', 'Should fail', '', false))
+  halt take
+    take problem
+    read problem
+    save after-clear-rejected, true
+  want hold, after-clear-rejected
+
+# ---------------------------------------------------------------------------
+# 3. Swift, Kotlin, and Rust application postgres contracts
+# ---------------------------------------------------------------------------
+test 'swift and kotlin postgres refuse silently substituting sqlite and rust propagates errors'
+  save workspace, working-directory()
+
+  save swift-source
+    read-file('{workspace}/deck/application/code/base/native/swift/postgres.term')
+  want hold, not(contains(swift-source, 'global:sqlite'))
+  want hold, contains(swift-source, 'halt failure')
+  want hold, contains(swift-source, '@term/base/database/sqlite')
+  want hold, contains(swift-source, 'form row')
+  want hold, contains(swift-source, 'task connect')
+  want hold, contains(swift-source, 'task query')
+  want hold, contains(swift-source, 'task run')
+  want hold, contains(swift-source, 'task field')
+  want hold, contains(swift-source, 'task release')
+
+  save kotlin-source
+    read-file('{workspace}/deck/application/code/base/native/kotlin/postgres.term')
+  want hold, not(contains(kotlin-source, 'global:sqlite'))
+  want hold, contains(kotlin-source, 'halt failure')
+  want hold, contains(kotlin-source, '@term/base/database/sqlite')
+  want hold, contains(kotlin-source, 'form row')
+  want hold, contains(kotlin-source, 'task connect')
+  want hold, contains(kotlin-source, 'task query')
+  want hold, contains(kotlin-source, 'task run')
+  want hold, contains(kotlin-source, 'task field')
+  want hold, contains(kotlin-source, 'task release')
+
+  save rust-source
+    read-file('{workspace}/deck/application/code/base/native/rust/postgres.term')
+  want hold, not(contains(rust-source, 'eprintln!'))
+  want hold, not(contains(rust-source, 'Err(_) => None'))
+  want hold, not(contains(rust-source, '.or(fallback)'))
+  want hold, contains(rust-source, 'rust-pg-take-error')
+  want hold, contains(rust-source, 'check-rust-pg-error')
+  want hold, contains(rust-source, 'halt failure')
+  want hold, contains(rust-source, 'tokio_postgres::connect')
+  want hold, contains(rust-source, 'tokio_postgres::NoTls')
+  want hold, contains(rust-source, 'tokio::task_local!')
+  want hold, contains(rust-source, 'BEGIN')
+  want hold, contains(rust-source, 'COMMIT')
+  want hold, contains(rust-source, 'ROLLBACK')
+
+# ---------------------------------------------------------------------------
+# 4. Cloudflare Worker browser-fallback boundary
+# ---------------------------------------------------------------------------
+test 'cloudflare blocks graphics and browser page/device modules while allowing network/http and network/websocket'
+  save blocked-suffixes, like list, like text
+    make list
+  blocked-suffixes.push('graphics')
+  blocked-suffixes.push('graphics/surface')
+  blocked-suffixes.push('permission')
+  blocked-suffixes.push('microphone')
+  blocked-suffixes.push('torch')
+  blocked-suffixes.push('location')
+  blocked-suffixes.push('vibration')
+  blocked-suffixes.push('notification')
+  blocked-suffixes.push('open')
+  blocked-suffixes.push('battery')
+  blocked-suffixes.push('device')
+  blocked-suffixes.push('audio')
+  blocked-suffixes.push('files')
+  blocked-suffixes.push('contacts')
+  blocked-suffixes.push('calendar')
+  blocked-suffixes.push('photos')
+  blocked-suffixes.push('secret')
+  blocked-suffixes.push('biometric')
+  blocked-suffixes.push('media')
+  blocked-suffixes.push('watch')
+  blocked-suffixes.push('page-host')
+  blocked-suffixes.push('viewport')
+  blocked-suffixes.push('text-format')
+  blocked-suffixes.push('page')
+  blocked-suffixes.push('view')
+  blocked-suffixes.push('network')
+
+  save all-paths-blocked, true
+  save all-paths-have-reason, true
+  walk blocked-suffixes
+    take suffix
+    save path, '@term/application/view/native/\{platform\}/{suffix}'
+    fork test, not(is-cloudflare-blocked-browser-path(path))
+      hold
+        save all-paths-blocked, false
+    save has-reason, false
+    sift cloudflare-unsupported-reason(path)
+      case some
+        link reason
+        save has-reason, is-above(reason.length, 0)
+      case none
+        save has-reason, false
+    fork test, not(has-reason)
+      hold
+        save all-paths-have-reason, false
+  want hold, all-paths-blocked
+  want hold, all-paths-have-reason
+
+  # Portable Web APIs stay allowed on Cloudflare Workers
+  want hold, not(is-cloudflare-blocked-browser-path('@term/base/native/\{platform\}/network/http'))
+  want hold, not(is-cloudflare-blocked-browser-path('@term/base/native/\{platform\}/network/websocket'))
+  want hold, not(is-cloudflare-blocked-browser-path('@term/base/native/\{platform\}/cryptography/digest'))
+  want hold, not(is-cloudflare-blocked-browser-path('@term/base/native/\{platform\}/time'))
+
+  # Verify env-chain-for blocks graphics/network-sensor and preserves network/http and network/websocket
+  save chains-ok, false
+  sift native-env-of('cloudflare')
+    case some
+      link cloudflare-environment
+      save graphics-chain
+        env-chain-for(cloudflare-environment, '@term/application/graphics/native/\{platform\}/graphics')
+      save sensor-chain
+        env-chain-for(cloudflare-environment, '@term/application/view/native/\{platform\}/network')
+      save http-chain
+        env-chain-for(cloudflare-environment, '@term/base/native/\{platform\}/network/http')
+      save websocket-chain
+        env-chain-for(cloudflare-environment, '@term/base/native/\{platform\}/network/websocket')
+      save chains-ok
+        and and(is-equal(graphics-chain.length, 1), is-equal(sensor-chain.length, 1))
+          and(is-equal(http-chain.length, 2), is-equal(websocket-chain.length, 2))
+    case none
+      save chains-ok, false
+  want hold, chains-ok
+
+  # Graphics diagnostic explains why Workers cannot run WebGL2/WebGPU
+  save graphics-reason-ok, false
+  sift cloudflare-unsupported-reason('@term/application/graphics/native/\{platform\}/graphics')
+    case some
+      link reason
+      save graphics-reason-ok, and(contains(reason, 'graphics'), contains(reason, 'browser'))
+    case none
+      save graphics-reason-ok, false
+  want hold, graphics-reason-ok
+
+  # Browser-only runtime shims are blocked on Cloudflare Workers
+  save blocked-runtimes, like list, like text
+    make list
+  blocked-runtimes.push('graphics')
+  blocked-runtimes.push('native-battery')
+  blocked-runtimes.push('native-camera')
+  blocked-runtimes.push('native-clipboard')
+  blocked-runtimes.push('native-device')
+  blocked-runtimes.push('native-location')
+  blocked-runtimes.push('native-microphone')
+  blocked-runtimes.push('native-motion')
+  blocked-runtimes.push('native-network')
+  blocked-runtimes.push('native-notification')
+  blocked-runtimes.push('native-open')
+  blocked-runtimes.push('native-permission')
+  blocked-runtimes.push('native-torch')
+  blocked-runtimes.push('native-vibration')
+  blocked-runtimes.push('native-watch')
+  blocked-runtimes.push('font-ready')
+  blocked-runtimes.push('fontset')
+  blocked-runtimes.push('position')
+  blocked-runtimes.push('resize')
+  blocked-runtimes.push('title')
+  blocked-runtimes.push('folder')
+  blocked-runtimes.push('work-directory')
+  blocked-runtimes.push('env-variable')
+
+  save all-runtimes-blocked, true
+  walk blocked-runtimes
+    take runtime-name
+    fork test, not(is-cloudflare-blocked-browser-runtime(runtime-name))
+      hold
+        save all-runtimes-blocked, false
+  want hold, all-runtimes-blocked
+  want hold, not(is-cloudflare-blocked-browser-runtime('crypto'))
