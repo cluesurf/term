@@ -23,23 +23,49 @@ enum nativeBiometric {
         }
     }
 
-    // passed, failed, not-enrolled or unavailable
+    // passed:<method>, cancelled, not-enrolled, unavailable, locked, or failed:<reason>
     static func authenticate(_ reason: String) async -> String {
         let context = LAContext()
         var error: NSError?
 
         guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) else {
             switch error?.code {
-            case LAError.biometryNotEnrolled.rawValue: return "not-enrolled"
-            case LAError.biometryLockout.rawValue: return "failed"
-            default: return "unavailable"
+            case LAError.biometryNotEnrolled.rawValue, LAError.passcodeNotSet.rawValue:
+                return "not-enrolled"
+            case LAError.biometryLockout.rawValue:
+                return "locked"
+            case LAError.biometryNotAvailable.rawValue:
+                return "unavailable"
+            default:
+                return "unavailable"
             }
         }
 
+        let detectedMethod: String
+        switch context.biometryType {
+        case .faceID: detectedMethod = "face"
+        case .touchID: detectedMethod = "fingerprint"
+        default: detectedMethod = "biometric"
+        }
+
         do {
-            return try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) ? "passed" : "failed"
+            let matched = try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason)
+            return matched ? "passed:\(detectedMethod)" : "failed:authentication-rejected"
+        } catch let authError as LAError {
+            switch authError.code {
+            case .userCancel, .systemCancel, .appCancel, .userFallback:
+                return "cancelled"
+            case .biometryNotEnrolled, .passcodeNotSet:
+                return "not-enrolled"
+            case .biometryLockout:
+                return "locked"
+            case .biometryNotAvailable:
+                return "unavailable"
+            default:
+                return "failed:\(authError.localizedDescription)"
+            }
         } catch {
-            return "failed"
+            return "failed:\(error.localizedDescription)"
         }
     }
 }

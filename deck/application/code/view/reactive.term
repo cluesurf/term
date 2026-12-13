@@ -64,6 +64,23 @@ form signal
   link value, like t
   link observers, like observer-list
 
+  # Read the signal's current value and subscribe the running effect or computed.
+  task read
+    take self
+    like t
+
+    call track, bind signal, self
+    back self.value
+
+  # Update the signal's value and notify subscribers in one update pass.
+  task write
+    take self
+    take value, like t
+    like void
+
+    save self.value, value
+    call dispatch-signal-write, bind obs, self.observers
+
 # `queued` says the effect waits in a batch's queue and has not run since, so a
 # second write in the batch does not
 # queue it again. A flag rather than a search of the queue, which would compare
@@ -98,6 +115,34 @@ form owner
   mark shared
   link effects, like list, like effect
   link cleanups, like list, like task, halt exception
+
+  # Close the ownership scope idempotently: stop every effect, unlink all signal
+  # and computed subscriptions in O(deps), and run each registered cleanup once.
+  task close
+    take self
+    like void
+
+    save active-effects, self.effects
+    save active-cleanups, self.cleanups
+    save self.effects, make list
+    save self.cleanups, make list
+
+    walk active-effects
+      take site, name member
+      save member.live, false
+      call unlink-all-deps, bind eff, member
+      call detach-effect-computeds, bind target, member
+      call clear-effect-dirty, bind effect-id, member.id
+
+    walk active-cleanups
+      take site, name run
+      fork
+        mark unsafe
+        run()
+
+      halt take
+        take problem
+        report-raise('cleanup', problem)
 
 # the effect currently running, so a signal read can subscribe it (a stack, to
 # support nested effects). The element
@@ -155,6 +200,25 @@ form computed
   link node, like computed-node
   link cached, like maybe t
 
+  # Lazily pull the latest value, subscribing the active effect or outer
+  # computed to this node's version.
+  task read
+    take self
+    like t
+
+    call ensure-computed, bind node, self.node
+    call track-computed, bind node, self.node
+
+    save held, self.cached
+
+    sift held
+      case some
+        link value
+        back value
+      case none
+        halt failure
+          bind thing, 'computed value not initialized'
+
 # typed async lifecycle state for `resource t`
 form resource-state
   head t
@@ -174,8 +238,130 @@ form resource
     like task
       mark async
       like t
+      halt exception
   link token, like number
   link pending, like maybe, like handle boolean
+
+  # Read the current `resource-state t` reactively, subscribing the active
+  # effect or computed.
+  task read
+    take self
+    like resource-state t
+
+    back self.state.read()
+
+  # Trigger a fresh fetch, cancelling any previous in-flight handle and bumping
+  # the request token so stale completions never overwrite newer results.
+  task reload
+    take self
+    like void
+
+    save request-id, add(self.token, 1)
+    save self.token, request-id
+    save prior, self.pending
+
+    sift prior
+      case some
+        link job
+        job.cancel()
+      case none
+        read request-id
+
+    save loading-state, like resource-state t
+      make loading
+
+    self.state.write(loading-state)
+
+    save fetcher, self.fetcher
+    save is-current
+      task check-resource-current
+        like boolean
+
+        back is-equal(self.token, request-id)
+    save commit-state
+      task commit-resource-state
+        take next-state, like resource-state t
+        like void
+
+        self.state.write(next-state)
+    save report-update-error
+      task report-resource-error
+        take problem, like exception
+        like void
+
+        report-raise('resource', problem)
+    save job
+      spawn
+        task run-resource-fetch
+          mark async
+          like boolean
+
+          save did-fail, false
+          save fail-note, ''
+          save fetched-box, like maybe t
+            make none
+
+          fork
+            mark unsafe
+            save fetched, call fetcher, wait true
+            save fetched-box, make some, bind value, fetched
+
+          halt take
+            take problem
+            save did-fail, true
+            save fail-note, call exception-message, bind problem, problem
+
+          fork test
+            hook test, is-current()
+            hold
+              fork
+                mark unsafe
+                fork test
+                  hook test, did-fail
+                  hold
+                    save failed-state, like resource-state t
+                      make failed, bind error, fail-note
+                    call commit-state, bind next-state, failed-state
+                  miss
+                    sift fetched-box
+                      case some
+                        link val
+                        save ready-state, like resource-state t
+                          make ready, bind value, val
+                        call commit-state, bind next-state, ready-state
+                      case none
+                        save empty-err, like resource-state t
+                          make failed
+                            bind error, 'resource fetcher returned no value'
+                        call commit-state, bind next-state, empty-err
+
+              halt take
+                take update-problem
+                call report-update-error, bind problem, update-problem
+
+          back true
+    save self.pending, make some, bind value, job
+
+  # Await the currently active fetch, ignoring cancellation from a superseding
+  # reload.
+  task wait
+    take self
+    mark async
+
+    save active, self.pending
+
+    sift active
+      case some
+        link job
+        fork
+          mark unsafe
+          call job.wait, wait true
+
+        halt take
+          take problem
+          read problem
+      case none
+        read self.token
 
 # batching defers effect runs until a batch completes (one update pass for many
 # writes); pausing suppresses tracking
@@ -486,41 +672,35 @@ task make-signal
       bind value, value
       bind observers, make-observer-list()
 
-# Generic over the signal's element. These were `like any` until 2026-10-02, on the
-# note that the checker did not
-# instantiate an imported generic fresh per call. Probed that day (tmp/sig in this
-# repo, native-dom-0002): an imported
-# `signal t` read and written at a number and at a text in one program checks clean
-# and emits `Signal<Int>` and
-# `Signal<String>` on Swift. `any` is what reached Swift as `Any`, so the native
-# renderer needs the real type.
+# Compiler/view-lowering hook forwarding to `signal.read()`.
 task read-signal
   head t
   take self, like signal t
   like t
 
-  call track, bind signal, self
-  back self.value
+  back self.read()
 
+# Compiler/view-lowering hook forwarding to `signal.write()`.
 task write-signal
   head t
   take self, like signal t
   take value, like t
 
-  save self.value, value
+  self.write(value)
 
-  # a write is always one update pass. Walk the intrusive doubly-linked subscriber
-  # list directly with zero array allocation: notification only marks computeds
-  # dirty and queues user effects (never running them mid-walk), so edges stay
-  # stable until flush re-runs and reuses them in place.
+# notify subscribers for a signal write in one batched update pass
+task dispatch-signal-write
+  take obs, like observer-list
+  mark private
+
   fork test
     hook test, flags.batching
     hold
-      call notify-observer-list, bind obs, self.observers
+      call notify-observer-list, bind obs, obs
     miss
       save flags.batching, true
       save flags.batch-depth, add(flags.batch-depth, 1)
-      call notify-observer-list, bind obs, self.observers
+      call notify-observer-list, bind obs, obs
       flush-effects()
       save flags.batch-depth, subtract(flags.batch-depth, 1)
 
@@ -528,6 +708,13 @@ task write-signal
         hook test, is-equal(flags.batch-depth, 0)
         hold
           save flags.batching, false
+
+# drop a closed effect from the direct-dirty set
+task clear-effect-dirty
+  take effect-id, like number
+  mark private
+
+  flags.direct-dirty.delete(effect-id)
 
 # queue one effect for the batch's flush, deduplicated via `queued`
 task queue-effect
@@ -710,16 +897,19 @@ task exception-message
   like text
   mark private
 
+  save fallback, '{problem.note}'
+
   sift problem
     case failure
+      link thing
       fork test
-        hook test, is-above(problem.link.thing.length, 0)
+        hook test, is-unequal(thing, '')
         hold
-          back problem.link.thing
+          back thing
 
-      back problem.note
+      back fallback
     miss
-      back problem.note
+      back fallback
 
 # pull phase for a computed node: verify upstream versions if `check`, recompute
 # only if actually dirty,
@@ -1041,34 +1231,11 @@ task close-scope
     hold
       call pop, bind list, owners
 
-# dispose a scope idempotently: stop every effect in it and unlink all of its
-# signal and computed subscriptions immediately in O(deps) (zero lingering
-# observer leaks), then run every cleanup it registered once.
+# Compiler HMR teardown hook forwarding to `owner.close()`.
 task dispose-scope
   take scope, like owner
 
-  save active-effects, scope.effects
-  save active-cleanups, scope.cleanups
-  save scope.effects, make list
-  save scope.cleanups, make list
-
-  walk active-effects
-    take site, name member
-    save member.live, false
-    call unlink-all-deps, bind eff, member
-    call detach-effect-computeds, bind target, member
-    flags.direct-dirty.delete(member.id)
-
-  # a cleanup that raises is reported, and the cleanups after it still run
-  walk active-cleanups
-    take site, name run
-    fork
-      mark unsafe
-      run()
-
-    halt take
-      take problem
-      report-raise('cleanup', problem)
+  scope.close()
 
 # a derived, cached reactive value (Solid createMemo): an effect recomputes
 # `compute` whenever a signal it reads
@@ -1107,16 +1274,13 @@ task make-memo
           take problem
           report-raise('make-memo/compute', problem)
 
-        call write-signal
-          bind self, held
-          bind value, read next
+        held.write(read next)
 
   back held
 
 # run `body` inside a fresh ownership scope and return the scope handle, so the
-# caller can later dispose it (Solid
-# createRoot). Everything reactive built inside `body` registers to the scope and
-# tears down together on dispose.
+# caller can later close it via `scope.close()`. Everything reactive built inside
+# `body` registers to the scope and tears down together on close.
 task make-root
   take body, like task, halt exception
   like owner
@@ -1130,7 +1294,7 @@ task make-root
   halt take
     take problem
     close-scope()
-    dispose-scope(own)
+    own.close()
     report-raise('make-root', problem)
     back own
 
@@ -1327,7 +1491,7 @@ task on-mount
 
 # create a lazy memoized derived signal (`computed t`) with push-pull dirty
 # propagation and equality cutoff.
-# Does not evaluate `compute` until `read-computed` is first called, only recomputes
+# Does not evaluate `compute` until `.read()` is first called, only recomputes
 # when an upstream dependency
 # actually changes, and only propagates downstream when the newly computed value
 # differs from the cached value.
@@ -1398,36 +1562,16 @@ task make-computed
 
   back comp
 
-# lazily pull the latest value of a `computed t`, subscribing the active effect or
-# outer computed to its version
-task read-computed
-  head t
-  take self, like computed t
-  like t
-
-  call ensure-computed, bind node, self.node
-  call track-computed, bind node, self.node
-
-  save held, self.cached
-
-  sift held
-    case some
-      link value
-      back value
-    case none
-      halt failure
-        bind thing, 'computed value not initialized'
-
 # create an async reactive resource (`resource t`) and kick off its initial fetch.
-# Its state signal transitions
-# between `loading`, `ready`, and `failed`, with monotonic token guards against
-# stale in-flight completions.
+# Its state signal transitions between `loading`, `ready`, and `failed`, with
+# monotonic token guards against stale in-flight completions.
 task make-resource
   head t
   take fetcher
     like task
       mark async
       like t
+      halt exception
   like resource t
 
   save initial, like resource-state t
@@ -1439,7 +1583,7 @@ task make-resource
       bind fetcher, fetcher
       bind token, 0
       bind pending, make none
-  call reload-resource, bind self, res
+  res.reload()
 
   on-cleanup
     task cancel-resource
@@ -1455,131 +1599,3 @@ task make-resource
           read res.token
 
   back res
-
-# trigger a fresh fetch for `resource t`, cancelling any previous in-flight handle
-# and bumping the request token
-# so an older resolution can never overwrite a newer result
-task reload-resource
-  head t
-  take self, like resource t
-
-  save request-id, add(self.token, 1)
-  save self.token, request-id
-  save prior, self.pending
-
-  sift prior
-    case some
-      link job
-      job.cancel()
-    case none
-      read request-id
-
-  save loading-state, like resource-state t
-    make loading
-
-  call write-signal
-    bind self, self.state
-    bind value, loading-state
-
-  save fetcher, self.fetcher
-  save is-current
-    task check-resource-current
-      like boolean
-
-      back is-equal(self.token, request-id)
-  save commit-state
-    task commit-resource-state
-      take next-state, like resource-state t
-      like void
-
-      call write-signal
-        bind self, self.state
-        bind value, next-state
-  save report-update-error
-    task report-resource-error
-      take problem, like exception
-      like void
-
-      report-raise('resource', problem)
-  save job
-    spawn
-      task run-resource-fetch
-        mark async
-        like boolean
-
-        save did-fail, false
-        save fail-note, ''
-        save fetched-box, like maybe t
-          make none
-
-        fork
-          mark unsafe
-          save fetched, call fetcher, wait true
-          save fetched-box, make some, bind value, fetched
-
-        halt take
-          take problem
-          save did-fail, true
-          save fail-note, call exception-message, bind problem, problem
-
-        fork test
-          hook test, is-current()
-          hold
-            fork
-              mark unsafe
-              fork test
-                hook test, did-fail
-                hold
-                  save failed-state, like resource-state t
-                    make failed, bind error, fail-note
-                  call commit-state, bind next-state, failed-state
-                miss
-                  sift fetched-box
-                    case some
-                      link val
-                      save ready-state, like resource-state t
-                        make ready, bind value, val
-                      call commit-state, bind next-state, ready-state
-                    case none
-                      save empty-err, like resource-state t
-                        make failed
-                          bind error, 'resource fetcher returned no value'
-                      call commit-state, bind next-state, empty-err
-
-            halt take
-              take update-problem
-              call report-update-error, bind problem, update-problem
-
-        back true
-  save self.pending, make some, bind value, job
-
-# read the current `resource-state t` reactively, subscribing the active effect or
-# computed
-task read-resource
-  head t
-  take self, like resource t
-  like resource-state t
-
-  back call read-signal, bind self, self.state
-
-# await the currently active fetch of a `resource t`, ignoring cancellation from a
-# superseding reload
-task wait-resource
-  head t
-  take self, like resource t
-  mark async
-
-  save active, self.pending
-
-  sift active
-    case some
-      link job
-      fork
-        mark unsafe
-        call job.wait, wait true
-
-      halt take
-        take problem
-        read problem
-    case none
-      read self.token
