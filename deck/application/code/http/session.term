@@ -6,13 +6,15 @@
 # verified in constant time.
 #
 # Production defaults delegate to platform standard libraries via
-# `@term/base/cryptography/hmac` and `./native/security`:
+# `@term/base/cryptography/hmac`, `@term/base/cryptography/digest`, and
+# `./native/security`:
+#
 # - Node: `Buffer.from(..., 'base64url')` + `node:crypto` (`createHmac`,
-# `timingSafeEqual`)
+#   `timingSafeEqual`)
 # - Cloudflare Workers / Browser: Worker-safe `TextEncoder`/`btoa`/`atob` URL-safe
-# Base64 + Web Crypto `SubtleCrypto`
+#   Base64 + Web Crypto `SubtleCrypto`
 # - Rust: `base64::engine::general_purpose::URL_SAFE_NO_PAD` + `hmac`/`sha2` +
-# `subtle::ConstantTimeEq`
+#   `subtle::ConstantTimeEq`
 #
 # Pure-Term base64url reference implementations live in
 # `@term/application/http/draft` (`mark unstable`) for differential oracle
@@ -30,6 +32,9 @@ load @term/base/list
 load @term/base/bytes
   find from-text
   find to-hex
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
 
 load @term/base/cryptography/hmac
   find sha256
@@ -257,3 +262,130 @@ task read-session-cookie-with-keys
       link raw-cookie
       back
         verify-session-with-keys(raw-cookie, secrets, now-seconds, wait true)
+
+# Hash a raw bearer or session token with SHA-256 (64 lowercase hex characters)
+# so raw credentials never need to be stored at rest.
+task hash-session-token
+  take raw-token, like text
+  like text
+
+  back digest-sha256-text(raw-token)
+
+# Constant-time equality comparison for digests, tokens, and secrets, delegating
+# to the platform's timing-safe comparator (`node:crypto.timingSafeEqual`,
+# `subtle::ConstantTimeEq`, `MessageDigest.isEqual`).
+task constant-time-match
+  take left, like text
+  take right, like text
+  like boolean
+
+  back host-constant-time-equal(left, right)
+
+# Encode UTF-8 text into unpadded URL-safe Base64 (RFC 4648 section 5) using the
+# platform encoder.
+task encode-base64url-text
+  take value, like text
+  like text
+
+  back host-to-base64url(value)
+
+# Decode unpadded URL-safe Base64 back to UTF-8 text, returning `none` on
+# malformed length, alphabet, or UTF-8 bytes.
+task decode-base64url-text
+  take encoded, like text
+  like maybe, like text
+
+  flex raw, host-from-base64url(encoded)
+
+  fork test
+    hook test, not(starts-with(raw, '1:'))
+    hold
+      back make none
+
+  back make some, bind value, substring(raw, 2)
+
+# Platform CSPRNG hex generator delegating to `node:crypto.randomBytes`, Web
+# Crypto `crypto.getRandomValues`, Rust `getrandom::getrandom`, Swift
+# `SystemRandomNumberGenerator`, and Kotlin `java.security.SecureRandom`.
+bind host-random-hex
+  mark private
+  take byte-count, like number
+  like text
+  case node
+    role typescript
+      ((count: number): string => {
+        const size = Math.max(0, Math.trunc(count));
+        const nc = process.getBuiltinModule("node:crypto") as { randomBytes: (n: number) => Buffer };
+        return nc.randomBytes(size).toString("hex");
+      })({byte-count})
+  case browser
+    role typescript
+      ((count: number): string => {
+        const size = Math.max(0, Math.trunc(count));
+        const buf = new Uint8Array(size);
+        if (size > 0) {
+          globalThis.crypto.getRandomValues(buf);
+        }
+        let hex = "";
+        for (let i = 0; i < buf.length; i++) {
+          hex += buf[i]!.toString(16).padStart(2, "0");
+        }
+        return hex;
+      })({byte-count})
+  case rust
+    role rust
+      {
+        let size = if ({byte-count}) < 0 { 0_usize } else { ({byte-count}) as usize };
+        let mut buf = vec![0_u8; size];
+        let _ = getrandom::getrandom(&mut buf);
+        hex::encode(buf)
+      }
+  case swift
+    role swift
+      ({ (count: Int) -> String in
+        let size = max(0, count)
+        var rng = SystemRandomNumberGenerator()
+        var out = ""
+        let digits = Array("0123456789abcdef")
+        for _ in 0..<size {
+          let b = UInt8.random(in: 0...255, using: &rng)
+          out.append(digits[Int(b >> 4)])
+          out.append(digits[Int(b & 0x0f)])
+        }
+        return out
+      })({byte-count})
+  case kotlin
+    role kotlin
+      kotlin.run {
+        val size = if (({byte-count}) < 0L) 0 else ({byte-count}).toInt()
+        val buf = ByteArray(size)
+        java.security.SecureRandom().nextBytes(buf)
+        val sb = StringBuilder(size * 2)
+        for (b in buf) {
+          sb.append(String.format("%02x", b.toInt() and 0xff))
+        }
+        sb.toString()
+      }
+
+# Generate `byte-count` cryptographically secure random bytes formatted as
+# lowercase hex.
+task random-secret-hex
+  take byte-count, like number
+  like text
+
+  fork test
+    hook test, is-maximum(byte-count, 0)
+    hold
+      halt defect
+        bind thing, 'byte-count'
+        bind expected, 'positive byte count'
+
+  back host-random-hex(byte-count)
+
+# Generate `byte-count` cryptographically secure random bytes formatted as
+# unpadded URL-safe Base64 (suitable for PKCE verifiers and opaque tokens).
+task random-secret-base64url
+  take byte-count, like number
+  like text
+
+  back encode-base64url-text(random-secret-hex(byte-count))

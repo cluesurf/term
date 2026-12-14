@@ -24,6 +24,11 @@ load ../../http
   find is-text-content-type
   find parse-urlencoded-pairs
   find pairs-to-hash
+  find drain, name http-drain
+  find drain-outcome
+  find drain-report
+  find running-server
+  find make-managed-running-server
 
 load ../../logging
   find begin-http-request-scope
@@ -245,9 +250,13 @@ bind rust-http-listen, take host, like text
             };
             let bound_port = listener.local_addr().map(|addr| addr.port()).unwrap_or(bind_port);
             eprintln!("listening on http://{}:{}", bind_host, bound_port);
+            let in_flight = std::rc::Rc::new(std::cell::Cell::new(0_usize));
+            let idle_notify = std::rc::Rc::new(tokio::sync::Notify::new());
+            let draining = std::rc::Rc::new(std::cell::Cell::new(false));
             loop {
               tokio::select! {
                 _ = tokio::signal::ctrl_c() => {
+                  draining.set(true);
                   break;
                 }
                 accepted = listener.accept() => {
@@ -266,6 +275,9 @@ bind rust-http-listen, take host, like text
                   let conn_ws_on_close = ws_on_close.clone();
                   let conn_ws_on_err = ws_on_err.clone();
                   let conn_limit_resolver = limit_resolver.clone();
+                  let conn_in_flight = in_flight.clone();
+                  let conn_idle_notify = idle_notify.clone();
+                  let conn_draining = draining.clone();
                   tokio::task::spawn_local(async move {
                     let io = hyper_util::rt::TokioIo::new(stream);
                     let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
@@ -280,7 +292,43 @@ bind rust-http-listen, take host, like text
                       let req_ws_on_close = conn_ws_on_close.clone();
                       let req_ws_on_err = conn_ws_on_err.clone();
                       let req_limit_resolver = conn_limit_resolver.clone();
+                      let req_in_flight = conn_in_flight.clone();
+                      let req_idle_notify = conn_idle_notify.clone();
+                      let req_draining = conn_draining.clone();
                       async move {
+                        if req_draining.get() {
+                          let reply = hyper::Response::builder()
+                            .status(hyper::StatusCode::SERVICE_UNAVAILABLE)
+                            .header(hyper::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                            .header(hyper::header::CONNECTION, "close")
+                            .body(http_body_util::Either::Left(http_body_util::Full::new(
+                              bytes::Bytes::from_static(b"Service Unavailable"),
+                            )))
+                            .unwrap_or_else(|_| {
+                              hyper::Response::new(http_body_util::Either::Left(
+                                http_body_util::Full::new(bytes::Bytes::new()),
+                              ))
+                            });
+                          return Ok::<_, std::convert::Infallible>(reply);
+                        }
+                        struct __TermInFlightGuard {
+                          count: std::rc::Rc<std::cell::Cell<usize>>,
+                          notify: std::rc::Rc<tokio::sync::Notify>,
+                        }
+                        impl Drop for __TermInFlightGuard {
+                          fn drop(&mut self) {
+                            let next = self.count.get().saturating_sub(1);
+                            self.count.set(next);
+                            if next == 0 {
+                              self.notify.notify_waiters();
+                            }
+                          }
+                        }
+                        req_in_flight.set(req_in_flight.get().saturating_add(1));
+                        let _in_flight_guard = __TermInFlightGuard {
+                          count: req_in_flight.clone(),
+                          notify: req_idle_notify.clone(),
+                        };
                         let method = req.method().as_str().to_string();
                         let path = req.uri().path().to_string();
                         let raw_query = req.uri().query().unwrap_or("").to_string();
@@ -634,7 +682,13 @@ bind rust-http-listen, take host, like text
                               }
                             });
                           let final_close = close_fn.clone();
+                          req_in_flight.set(req_in_flight.get().saturating_add(1));
+                          let stream_in_flight_guard = __TermInFlightGuard {
+                            count: req_in_flight.clone(),
+                            notify: req_idle_notify.clone(),
+                          };
                           tokio::task::spawn_local(async move {
+                            let _stream_guard = stream_in_flight_guard;
                             req_stream_starter(
                               producer,
                               write_fn,
@@ -702,6 +756,15 @@ bind rust-http-listen, take host, like text
                 }
               }
             }
+            // Stop accepting new TCP connections first, then wait up to 10 seconds
+            // for active hyper handlers to finish gracefully before shutting down.
+            drop(listener);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+              while in_flight.get() > 0 {
+                idle_notify.notified().await;
+              }
+            })
+            .await;
           });
         }
       }
@@ -1130,6 +1193,45 @@ task serve-with-websockets
   take ws-handlers, like list, like websocket-handler
 
   serve-host-with-websockets(server, '0.0.0.0', port, ws-handlers)
+
+# Construct a managed `running-server` handle for a Rust HTTP server on `port`
+# supporting the uniform `drain(running, deadline-milliseconds)` contract.
+task serve-managed
+  take server, like server
+  take port, like u16
+  like running-server
+
+  read server
+  back
+    make-managed-running-server
+      bind port, add(port, 0)
+      bind stop-accepting
+        task stop-rust-accepting
+          like void
+
+          flex skip, 0
+      bind wait-idle
+        task wait-rust-idle
+          mark async
+          take deadline-milliseconds, like number
+          like boolean
+
+          read deadline-milliseconds
+          back true
+      bind force-close
+        task force-rust-close
+          like void
+
+          flex skip, 0
+
+# Gracefully drain a managed Rust HTTP server up to `deadline-milliseconds`.
+task drain
+  mark async
+  take running, like running-server
+  take deadline-milliseconds, like number
+  like drain-report
+
+  back http-drain(running, deadline-milliseconds, wait true)
 
 # Start the native Rust HTTP/1.1 server on an explicit `host` and `port`.
 task serve-host

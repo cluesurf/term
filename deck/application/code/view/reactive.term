@@ -23,6 +23,15 @@ load @term/base/task
   find handle
   find spawn
 
+load ../scope/cancellation
+  find cancellation-reason
+  find cancellation-token
+  find commit-guard
+  find external-write-record
+  find reconciliation-status
+  find make-cancellation-token
+  find is-commit-current
+
 load ../report
   find report-raise
 
@@ -228,8 +237,8 @@ form resource-state
   case failed
     link error, like text
 
-# an async reactive data source with monotonic request-token stale-response
-# protection
+# an async reactive data source with monotonic request-token and unified
+# `commit-guard` stale-response protection
 form resource
   mark shared
   suit t
@@ -240,6 +249,7 @@ form resource
       like t
       halt exception
   link token, like number
+  link scope-token, like cancellation-token
   link pending, like maybe, like handle boolean
 
   # Read the current `resource-state t` reactively, subscribing the active
@@ -250,14 +260,54 @@ form resource
 
     back self.state.read()
 
+  # Issue a snapshot `commit-guard` tied to this resource's cancellation token
+  # and current monotonic reload generation.
+  task current-guard
+    take self
+    like commit-guard
+
+    back self.scope-token.issue-commit-guard()
+
+  # Cancel any in-flight fetch on this resource and advance its commit guard so
+  # late responses cannot commit state.
+  task cancel
+    take self
+    take detail, like text
+      fall text 'resource cancelled'
+    like void
+
+    save self.token, add(self.token, 1)
+    firm reason
+      make caller-cancelled
+        bind detail, detail
+    self.scope-token.cancel(reason)
+    flex prior, self.pending
+    save self.pending, make none
+
+    sift prior
+      case some
+        link job
+        job.cancel()
+      case none
+        read self.token
+
   # Trigger a fresh fetch, cancelling any previous in-flight handle and bumping
-  # the request token so stale completions never overwrite newer results.
+  # both the monotonic token and unified `commit-guard` generation so stale
+  # completions never overwrite newer results.
   task reload
     take self
     like void
 
+    fork test
+      hook test, self.scope-token.is-cancelled()
+      hold
+        back
+
     flex request-id, add(self.token, 1)
     save self.token, request-id
+    firm next-generation, self.scope-token.supersede()
+    read next-generation
+    firm active-guard, self.scope-token.issue-commit-guard()
     flex prior, self.pending
 
     sift prior
@@ -277,7 +327,7 @@ form resource
       task check-resource-current
         like boolean
 
-        back is-equal(self.token, request-id)
+        back and(is-equal(self.token, request-id), is-commit-current(active-guard))
     flex commit-state
       task commit-resource-state
         take next-state, like resource-state t
@@ -1535,17 +1585,27 @@ task make-computed
 
   back comp
 
-# create an async reactive resource (`resource t`) and kick off its initial fetch.
-# Its state signal transitions between `loading`, `ready`, and `failed`, with
-# monotonic token guards against stale in-flight completions.
-task make-resource
+# create an async reactive resource (`resource t`) linked to an optional parent
+# `cancellation-token` and kick off its initial fetch. Cancelling the parent
+# token or disposing the enclosing reactive owner invalidates its `commit-guard`.
+task make-scoped-resource
   suit t
   take fetcher
     like task
       mark async
       like t
       halt exception
+  take parent-token, like maybe, like cancellation-token
   like resource t
+
+  flex scope-token, make-cancellation-token()
+
+  sift parent-token
+    case some
+      link parent
+      save scope-token, parent.child()
+    case none
+      read scope-token
 
   flex initial, like resource-state t
     make loading
@@ -1555,20 +1615,198 @@ task make-resource
       bind state, state-sig
       bind fetcher, fetcher
       bind token, 0
+      bind scope-token, scope-token
       bind pending, make none
   res.reload()
 
   on-cleanup
     task cancel-resource
-      save res.token, add(res.token, 1)
-      flex current-pending, res.pending
-      save res.pending, make none
-
-      sift current-pending
-        case some
-          link pending-job
-          pending-job.cancel()
-        case none
-          read res.token
+      res.cancel('reactive owner disposed')
 
   back res
+
+# create an async reactive resource (`resource t`) and kick off its initial fetch.
+# Its state signal transitions between `loading`, `ready`, and `failed`, with
+# monotonic token and unified `commit-guard` protection against stale completions.
+task make-resource
+  suit t
+  take fetcher
+    like task
+      mark async
+      like t
+      halt exception
+  like resource t
+
+  back
+    call make-scoped-resource
+      bind fetcher, fetcher
+      bind parent-token, make none
+
+# Unified generation-token controller protecting route ownership, search-A vs
+# search-B races, disposed editors receiving late remote responses, and
+# revisioned autosave reconciliation behind one `cancellation-token` and
+# `commit-guard` contract.
+form guarded-controller
+  mark shared
+  link scope-token, like cancellation-token
+  link revision, like number
+  link active-operation-identifier, like text
+  link disposed, like boolean
+
+  # Advance the generation token to start a new exclusive operation (superseding
+  # any earlier in-flight search, route load, or autosave attempt). When `target`
+  # is non-empty, registers an external write record keyed by `operation-identifier`.
+  task begin-operation
+    take self
+    take operation-identifier, like text
+      fall text ''
+    take target, like text
+      fall text ''
+    like commit-guard
+
+    fork test
+      hook test, self.disposed
+      hold
+        back self.scope-token.issue-commit-guard()
+
+    firm next-generation, self.scope-token.supersede()
+    read next-generation
+    save self.active-operation-identifier, operation-identifier
+
+    fork test
+      hook test, and(is-unequal(operation-identifier, ''), is-unequal(target, ''))
+      hold
+        firm entry, self.scope-token.register-external-write(operation-identifier, target)
+        read entry
+
+    back self.scope-token.issue-commit-guard()
+
+  # Execute `commit-action` only if `guard` is still current and this controller
+  # has not been disposed. Returns `true` when committed and `false` when blocked.
+  task try-commit
+    take self
+    take guard, like commit-guard
+    take commit-action
+      like task
+        like void
+    like boolean
+
+    fork test
+      hook test, or(self.disposed, not(is-commit-current(guard)))
+      hold
+        back false
+
+    back guard.try-commit(commit-action)
+
+  # Execute `commit-action` only if `guard` is current, this controller is live,
+  # and `expected-revision` matches the controller's current revision, advancing
+  # `self.revision` to `next-revision` atomically on success.
+  task try-commit-revision
+    take self
+    take guard, like commit-guard
+    take expected-revision, like number
+    take next-revision, like number
+    take commit-action
+      like task
+        like void
+    like boolean
+
+    fork test
+      hook test
+        or self.disposed
+          or(not(is-commit-current(guard)), is-unequal(self.revision, expected-revision))
+      hold
+        back false
+
+    firm ran, guard.try-commit(commit-action)
+
+    fork test
+      hook test, ran
+      hold
+        save self.revision, next-revision
+
+    back ran
+
+  # Update the external-write reconciliation record for a revisioned autosave or
+  # remote mutation operation.
+  task reconcile-write
+    take self
+    take operation-identifier, like text
+    take status, like reconciliation-status
+    like boolean
+
+    back self.scope-token.reconcile-external-write(operation-identifier, status)
+
+  # Look up a tracked external write by `operation-identifier`.
+  task find-write
+    take self
+    take operation-identifier, like text
+    like maybe, like external-write-record
+
+    back self.scope-token.find-external-write(operation-identifier)
+
+  # Dispose this controller (for example when an editor unmounts or a route swaps),
+  # cancelling its `cancellation-token` and blocking all late remote commits.
+  task dispose
+    take self
+    take detail, like text
+      fall text 'controller disposed'
+    like void
+
+    fork test
+      hook test, self.disposed
+      hold
+        back
+
+    save self.disposed, true
+    firm reason
+      make caller-cancelled
+        bind detail, detail
+    self.scope-token.cancel(reason)
+    self.scope-token.mark-work-stopped()
+    self.scope-token.mark-resources-released()
+
+# Construct a standalone `guarded-controller`, optionally linked to a parent
+# `cancellation-token` and starting at `initial-revision`.
+task make-guarded-controller
+  take parent-token, like maybe, like cancellation-token
+    fall make none
+  take initial-revision, like number
+    fall 0
+  like guarded-controller
+
+  flex token, make-cancellation-token()
+
+  sift parent-token
+    case some
+      link parent
+      save token, parent.child()
+    case none
+      read token
+
+  back
+    make guarded-controller
+      bind scope-token, token
+      bind revision, initial-revision
+      bind active-operation-identifier, ''
+      bind disposed, false
+
+# Construct a `guarded-controller` registered with the active reactive owner so
+# closing the owner automatically disposes the controller and blocks late commits.
+task make-owned-controller
+  take parent-token, like maybe, like cancellation-token
+    fall make none
+  take initial-revision, like number
+    fall 0
+  like guarded-controller
+
+  firm controller
+    call make-guarded-controller
+      bind parent-token, parent-token
+      bind initial-revision, initial-revision
+
+  on-cleanup
+    task dispose-owned-controller
+      controller.dispose('reactive owner disposed')
+
+  back controller

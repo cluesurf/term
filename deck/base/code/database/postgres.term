@@ -4,21 +4,29 @@
 # Target availability:
 #
 # - Node: standard `pg` (`Pool`, loaded dynamically via `import("pg")` with a
-#   clear install hint if absent).
-# - Rust: `tokio_postgres` client with explicit column decoding (never collapsing
-#   unsupported types into NULL) and typed Term failure propagation (no panics).
+#   clear install hint if absent) managed by an explicit
+#   `unopened | opening | ready | closing | closed` lifecycle state machine that
+#   deduplicates concurrent initialization, drains active queries and checked-out
+#   clients on close, invalidates stale opens on close-during-import, and retries
+#   cleanly after transient init failures.
+# - Rust: bounded `tokio_postgres` connection pool honoring `maximum-connections`
+#   via `tokio::sync::Semaphore`, bridging safely via
+#   `tokio::runtime::Handle::try_current()` and `oneshot` channels onto a shared
+#   multi-thread background runtime (preventing nested `block_on` panics inside
+#   async HTTP handlers), streaming single-row `query-first` via `query_raw`, and
+#   propagating explicit column decode errors without panicking.
 # - Browser, Cloudflare Workers, Swift, Kotlin: not yet implemented; calls fail
 #   loudly with an explicit unsupported-target refusal.
 #
 # Every query uses positional `$1`, `$2`, ... placeholders with typed `sql-param`
-# values.
+# values. For typed queries with automatic `LIMIT 1` / `LIMIT 2` and projection
+# pushdown, use `@term/application/data/query`.
 mark unstable
 
 bear ./value
 
 load @term/base/list
   find list
-  find get
 
 load @term/base/maybe
   find maybe
@@ -33,7 +41,9 @@ load ./value
   find sql-change
   find transaction-decision
   find transaction-outcome
+  find host-is-present
   find encode-postgres-params
+  find decode-host-sql-row
   find decode-host-sql-rows
   find sql-error-text
 
@@ -47,6 +57,14 @@ form postgres-configuration
 form postgres-pool
   link dock, like dynamic
   link url, like text
+
+  # Report the current lifecycle state of this pool:
+  # `unopened`, `opening`, `ready`, `closing`, or `closed`.
+  task pool-state
+    take self
+    like text
+
+    back pg-pool-state-host(self.dock)
 
   # Run a parameterized PostgreSQL statement (`$1`, `$2`, ...) and return affected
   # row count.
@@ -63,6 +81,7 @@ form postgres-pool
         bind dock, self.dock
         bind sql, sql
         bind params, bound
+        wait true
     check-postgres-error(self.dock)
 
     back
@@ -85,13 +104,16 @@ form postgres-pool
         bind dock, self.dock
         bind sql, sql
         bind params, bound
+        wait true
     check-postgres-error(self.dock)
 
     back decode-host-sql-rows(raw-rows)
 
   # Run a parameterized PostgreSQL query (`$1`, `$2`, ...) and return the first row,
-  # or `none`. Note: this buffers the query's result set in memory before taking row
-  # 0; include `LIMIT 1` in SQL queries over large tables.
+  # or `none`. On Rust this pulls strictly one row from `query_raw` and drops the
+  # stream; on Node it never mutates opaque SQL text and decodes at most one row.
+  # For automatic `LIMIT 1` / `LIMIT 2` SQL pushdown, use
+  # `@term/application/data/query`.
   task query-first
     mark async
     take self
@@ -99,17 +121,24 @@ form postgres-pool
     take parameters, like list, like sql-param
     like maybe, like sql-row
 
-    flex rows, self.query-all(sql, parameters, wait true)
+    flex bound, encode-postgres-params(parameters)
+    flex raw
+      call pg-query-first-host
+        bind dock, self.dock
+        bind sql, sql
+        bind params, bound
+        wait true
+    check-postgres-error(self.dock)
 
-    fork test, is-above(rows.length, 0)
+    fork test, host-is-present(raw)
       hold
-        back make some, bind value, get(rows, 0)
+        back make some, bind value, decode-host-sql-row(raw)
       miss
         back make none
 
-  # Run async `work(tx)` inside a dedicated PostgreSQL client transaction (`BEGIN` /
-  # `COMMIT` / `ROLLBACK`), always releasing the checked-out client on both success
-  # and failure. If `ROLLBACK` itself fails, both errors are surfaced.
+  # Run async `work(transaction)` inside a dedicated PostgreSQL client transaction
+  # (`BEGIN` / `COMMIT` / `ROLLBACK`), always releasing the checked-out client on
+  # both success and failure. If `ROLLBACK` itself fails, both errors are surfaced.
   task with-transaction
     mark async
     suit t
@@ -117,25 +146,25 @@ form postgres-pool
     take work
       like task
         mark async
-        take tx, like postgres-pool
+        take transaction, like postgres-pool
         like t
     like t
 
     flex empty, like list, like sql-param
       make list
-    flex tx-dock, pg-checkout-client-host(self.dock)
-    check-postgres-error(tx-dock)
-    flex tx
+    flex transaction-dock, pg-checkout-client-host(self.dock, wait true)
+    check-postgres-error(transaction-dock)
+    flex transaction
       make postgres-pool
-        bind dock, tx-dock
+        bind dock, transaction-dock
         bind url, self.url
 
     fork
       mark unsafe
-      tx.run('BEGIN', empty, wait true)
-      flex answer, work(tx, wait true)
-      tx.run('COMMIT', empty, wait true)
-      pg-release-client-host(tx-dock)
+      transaction.run('BEGIN', empty, wait true)
+      flex answer, work(transaction, wait true)
+      transaction.run('COMMIT', empty, wait true)
+      pg-release-client-host(transaction-dock)
       back answer
 
     halt take
@@ -145,21 +174,21 @@ form postgres-pool
 
       fork
         mark unsafe
-        tx.run('ROLLBACK', empty, wait true)
+        transaction.run('ROLLBACK', empty, wait true)
 
       halt take
         take rollback-error
         save rollback-failed, true
         save rollback-note, sql-error-text(rollback-error)
 
-      pg-release-client-host(tx-dock)
-
       fork test, rollback-failed
         hold
+          pg-discard-client-host(transaction-dock)
           flex primary-note, sql-error-text(problem)
           halt failure
             bind thing, 'transaction failed ({primary-note}); rollback also failed ({rollback-note})'
 
+      pg-release-client-host(transaction-dock)
       halt kink
         read problem
 
@@ -193,7 +222,7 @@ form postgres-pool
 
     flex empty, like list, like sql-param
       make list
-    flex transaction-dock, pg-checkout-client-host(self.dock)
+    flex transaction-dock, pg-checkout-client-host(self.dock, wait true)
     check-postgres-error(transaction-dock)
     flex transaction
       make postgres-pool
@@ -308,13 +337,14 @@ form postgres-pool
       halt kink
         read problem
 
-  # Close all idle and active connections in this PostgreSQL pool.
+  # Drain active work and close all idle and active connections in this
+  # PostgreSQL pool. Idempotent across repeated calls.
   task close
     mark async
     take self
     like void
 
-    pg-close-host(self.dock)
+    pg-close-host(self.dock, wait true)
 
 # Build a `postgres-configuration` with sensible pool defaults (10 connections,
 # 30s idle timeout).
@@ -333,7 +363,9 @@ task make-postgres-configuration
       bind idle-timeout-milliseconds, idle-timeout-milliseconds
 
 # ---- platform bindings ----
-bind pg-take-error-host, take dock, like dynamic
+bind pg-take-error-host
+  mark private
+  take dock, like dynamic
   like text
   case node
     role typescript
@@ -347,8 +379,19 @@ bind pg-take-error-host, take dock, like dynamic
   case rust
     role rust
       {
-        match ({dock}).downcast_ref::<(String, i64, i64, std::cell::RefCell<Option<(tokio::runtime::Runtime, tokio_postgres::Client)>>, std::cell::RefCell<String>)>() {
-          Some(state) => std::mem::take(&mut *state.4.borrow_mut()),
+        type PgPoolState = (
+          String,
+          i64,
+          i64,
+          std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<tokio::runtime::Runtime>>>>,
+          std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<tokio_postgres::Client>>>>,
+          std::sync::Arc<tokio::sync::Semaphore>,
+          std::sync::Arc<std::sync::atomic::AtomicBool>,
+          std::cell::RefCell<Option<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>>,
+          std::cell::RefCell<String>,
+        );
+        match ({dock}).downcast_ref::<PgPoolState>() {
+          Some(state) => std::mem::take(&mut *state.8.borrow_mut()),
           None => "invalid postgres handle".to_string(),
         }
       }
@@ -365,7 +408,67 @@ bind pg-take-error-host, take dock, like dynamic
         ""
       }
 
-bind pg-make-pool-host, take url, like text
+bind pg-pool-state-host
+  mark private
+  take dock, like dynamic
+  like text
+  case node
+    role typescript
+      (typeof ({dock})?.state === "string" ? ({dock}).state : "closed")
+  case browser
+    role typescript
+      "closed"
+  case cloudflare
+    role typescript
+      "closed"
+  case rust
+    role rust
+      {
+        type PgPoolState = (
+          String,
+          i64,
+          i64,
+          std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<tokio::runtime::Runtime>>>>,
+          std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<tokio_postgres::Client>>>>,
+          std::sync::Arc<tokio::sync::Semaphore>,
+          std::sync::Arc<std::sync::atomic::AtomicBool>,
+          std::cell::RefCell<Option<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>>,
+          std::cell::RefCell<String>,
+        );
+        match ({dock}).downcast_ref::<PgPoolState>() {
+          Some(state) => {
+            if state.6.load(std::sync::atomic::Ordering::SeqCst) {
+              "closed".to_string()
+            } else if state.7.borrow().is_some() {
+              "ready".to_string()
+            } else {
+              let has_runtime = state.3.lock().map(|guard| guard.is_some()).unwrap_or(false);
+              if has_runtime {
+                "ready".to_string()
+              } else {
+                "unopened".to_string()
+              }
+            }
+          }
+          None => "closed".to_string(),
+        }
+      }
+  case swift
+    role swift
+      ({ () -> String in
+        _ = {dock}
+        return "closed"
+      })()
+  case kotlin
+    role kotlin
+      kotlin.run {
+        {dock}
+        "closed"
+      }
+
+bind pg-make-pool-host
+  mark private
+  take url, like text
   take limit, like number
   take idle, like number
   like dynamic
@@ -375,28 +478,159 @@ bind pg-make-pool-host, take url, like text
         connectionString: {url},
         max: {limit},
         idleTimeoutMillis: {idle},
+        state: "unopened",
+        generation: 0,
         pool: null,
+        openingPromise: null,
+        closingPromise: null,
+        activeQueries: 0,
+        checkedOutClients: 0,
+        drainWaiters: [],
         client: null,
+        loader: null,
+        notifyDrain() {
+          if (this.activeQueries === 0 && this.checkedOutClients === 0 && this.drainWaiters.length > 0) {
+            const waiters = this.drainWaiters.splice(0, this.drainWaiters.length);
+            for (const wake of waiters) {
+              wake();
+            }
+          }
+        },
+        waitForDrain() {
+          if (this.activeQueries === 0 && this.checkedOutClients === 0) {
+            return Promise.resolve();
+          }
+          return new Promise((resolve) => {
+            this.drainWaiters.push(resolve);
+          });
+        },
+        async disposePoolOnce(target) {
+          if (target && typeof target.end === "function" && !target.__termDisposed) {
+            target.__termDisposed = true;
+            await target.end();
+          }
+        },
         async ensure() {
-          if (this.client) return this.client;
-          if (!this.pool) {
+          if (this.client) {
+            if (this.state === "closed" || this.state === "closing") {
+              throw new Error("PostgreSQL client is closed");
+            }
+            return this.client;
+          }
+          if (this.state === "closing" || this.state === "closed") {
+            throw new Error("PostgreSQL pool is closed");
+          }
+          if (this.state === "ready" && this.pool) {
+            return this.pool;
+          }
+          if (this.state === "opening" && this.openingPromise) {
+            return this.openingPromise;
+          }
+          const myGeneration = this.generation;
+          this.state = "opening";
+          const opening = (async () => {
             let pgMod;
             try {
-              pgMod = await import("pg");
-            } catch {
+              pgMod = typeof this.loader === "function" ? await this.loader() : await import("pg");
+            } catch (loadError) {
+              if (this.generation === myGeneration && this.state === "opening") {
+                this.state = "unopened";
+                this.openingPromise = null;
+              }
+              if (typeof this.loader === "function") {
+                throw loadError;
+              }
               throw new Error("PostgreSQL on Node requires the 'pg' package (install with: pnpm add pg)");
             }
-            const PoolCtor = pgMod.Pool ?? pgMod.default?.Pool;
+            if (this.generation !== myGeneration || this.state === "closing" || this.state === "closed") {
+              if (this.openingPromise === opening) {
+                this.openingPromise = null;
+              }
+              throw new Error("PostgreSQL pool closed while opening");
+            }
+            const PoolCtor = pgMod?.Pool ?? pgMod?.default?.Pool;
             if (typeof PoolCtor !== "function") {
+              if (this.generation === myGeneration && this.state === "opening") {
+                this.state = "unopened";
+                this.openingPromise = null;
+              }
               throw new Error("The 'pg' package did not expose Pool");
             }
-            this.pool = new PoolCtor({
-              connectionString: this.connectionString,
-              max: this.max,
-              idleTimeoutMillis: this.idleTimeoutMillis,
-            });
+            let created;
+            try {
+              created = new PoolCtor({
+                connectionString: this.connectionString,
+                max: this.max,
+                idleTimeoutMillis: this.idleTimeoutMillis,
+              });
+            } catch (ctorError) {
+              if (this.generation === myGeneration && this.state === "opening") {
+                this.state = "unopened";
+                this.openingPromise = null;
+              }
+              throw ctorError;
+            }
+            if (this.generation !== myGeneration || this.state !== "opening") {
+              await this.disposePoolOnce(created);
+              if (this.openingPromise === opening) {
+                this.openingPromise = null;
+              }
+              throw new Error("PostgreSQL pool closed while opening");
+            }
+            this.pool = created;
+            this.state = "ready";
+            this.openingPromise = null;
+            return created;
+          })();
+          this.openingPromise = opening;
+          return opening;
+        },
+        async runQuery(sql, params) {
+          const runner = await this.ensure();
+          if (!this.client && (this.state === "closing" || this.state === "closed")) {
+            throw new Error("PostgreSQL pool is closed");
           }
-          return this.pool;
+          this.activeQueries += 1;
+          try {
+            return await runner.query(sql, params);
+          } finally {
+            this.activeQueries -= 1;
+            this.notifyDrain();
+          }
+        },
+        async closePool() {
+          if (this.state === "closed") {
+            return;
+          }
+          if (this.state === "closing" && this.closingPromise) {
+            return this.closingPromise;
+          }
+          this.generation += 1;
+          this.state = "closing";
+          const closing = (async () => {
+            const pendingOpen = this.openingPromise;
+            this.openingPromise = null;
+            if (pendingOpen) {
+              try {
+                const latePool = await pendingOpen;
+                if (latePool && latePool !== this.pool) {
+                  await this.disposePoolOnce(latePool);
+                }
+              } catch {
+                // Expected when close invalidated an in-flight opening generation.
+              }
+            }
+            await this.waitForDrain();
+            const currentPool = this.pool;
+            this.pool = null;
+            if (currentPool) {
+              await this.disposePoolOnce(currentPool);
+            }
+            this.state = "closed";
+            this.closingPromise = null;
+          })();
+          this.closingPromise = closing;
+          return closing;
         },
       })
   case browser
@@ -411,13 +645,20 @@ bind pg-make-pool-host, take url, like text
       })()
   case rust
     role rust
-      std::rc::Rc::new((
-        ({url}).clone(),
-        {limit},
-        {idle},
-        std::cell::RefCell::new(None::<(tokio::runtime::Runtime, tokio_postgres::Client)>),
-        std::cell::RefCell::new(String::new()),
-      )) as std::rc::Rc<dyn std::any::Any>
+      {
+        let bounded_limit = if ({limit}) < 1 { 1_usize } else { ({limit}) as usize };
+        std::rc::Rc::new((
+          ({url}).clone(),
+          if ({limit}) < 1 { 1_i64 } else { {limit} },
+          {idle},
+          std::sync::Arc::new(std::sync::Mutex::new(None::<std::sync::Arc<tokio::runtime::Runtime>>)),
+          std::sync::Arc::new(std::sync::Mutex::new(Vec::<std::sync::Arc<tokio_postgres::Client>>::new())),
+          std::sync::Arc::new(tokio::sync::Semaphore::new(bounded_limit)),
+          std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+          std::cell::RefCell::new(None::<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>),
+          std::cell::RefCell::new(String::new()),
+        )) as std::rc::Rc<dyn std::any::Any>
+      }
   case swift
     role swift
       ({ () -> Any in
@@ -433,223 +674,325 @@ bind pg-make-pool-host, take url, like text
         throw UnsupportedOperationException("PostgreSQL native driver is not yet implemented on Kotlin")
       }
 
-bind pg-query-all-host, take dock, like dynamic
+bind pg-query-all-host, mark async
+  mark private
+  take dock, like dynamic
   take sql, like text
   take params, like list, like dynamic
   like list, like dynamic
   case node
     role typescript
-      (await (async () => {
-        const runner = await ({dock}).ensure();
-        const res = await runner.query({sql}, {params});
+      (async () => {
+        const res = await ({dock}).runQuery({sql}, {params});
         return Array.isArray(res?.rows) ? res.rows : [];
-      })())
+      })()
   case browser
     role typescript
-      (() => {
+      (async () => {
         throw new Error("PostgreSQL connections are not available in a browser runtime");
       })()
   case cloudflare
     role typescript
-      (() => {
+      (async () => {
         throw new Error("Direct PostgreSQL connections are not available in Cloudflare Workers (use Hyperdrive or D1)");
       })()
   case rust
     role rust
       {
-        struct PgUuidText(String);
-        impl<'a> tokio_postgres::types::FromSql<'a> for PgUuidText {
-          fn from_sql(
-            _ty: &tokio_postgres::types::Type,
-            raw: &'a [u8],
-          ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
-            if raw.len() != 16 {
-              return Err(format!("invalid uuid wire length: {}", raw.len()).into());
-            }
-            let hex: String = raw.iter().map(|b| format!("{:02x}", b)).collect();
-            Ok(PgUuidText(format!(
-              "{}-{}-{}-{}-{}",
-              &hex[0..8],
-              &hex[8..12],
-              &hex[12..16],
-              &hex[16..20],
-              &hex[20..32]
-            )))
-          }
-          fn accepts(ty: &tokio_postgres::types::Type) -> bool {
-            *ty == tokio_postgres::types::Type::UUID
-          }
-        }
-
-        struct PgJsonText(String);
-        impl<'a> tokio_postgres::types::FromSql<'a> for PgJsonText {
-          fn from_sql(
-            ty: &tokio_postgres::types::Type,
-            raw: &'a [u8],
-          ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
-            let slice = if *ty == tokio_postgres::types::Type::JSONB {
-              if raw.first() != Some(&1) {
-                return Err("unsupported jsonb binary version".into());
+        let __pg_dock = ({dock}).clone();
+        let __pg_sql = ({sql}).clone();
+        let __pg_params = ({params}).clone();
+        async move {
+          type PgPoolState = (
+            String,
+            i64,
+            i64,
+            std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<tokio::runtime::Runtime>>>>,
+            std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<tokio_postgres::Client>>>>,
+            std::sync::Arc<tokio::sync::Semaphore>,
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+            std::cell::RefCell<Option<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>>,
+            std::cell::RefCell<String>,
+          );
+          struct PgUuidText(String);
+          impl<'a> tokio_postgres::types::FromSql<'a> for PgUuidText {
+            fn from_sql(
+              _ty: &tokio_postgres::types::Type,
+              raw: &'a [u8],
+            ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+              if raw.len() != 16 {
+                return Err(format!("invalid uuid wire length: {}", raw.len()).into());
               }
-              &raw[1..]
+              let hex: String = raw.iter().map(|b| format!("{:02x}", b)).collect();
+              Ok(PgUuidText(format!(
+                "{}-{}-{}-{}-{}",
+                &hex[0..8],
+                &hex[8..12],
+                &hex[12..16],
+                &hex[16..20],
+                &hex[20..32]
+              )))
+            }
+            fn accepts(ty: &tokio_postgres::types::Type) -> bool {
+              *ty == tokio_postgres::types::Type::UUID
+            }
+          }
+
+          struct PgJsonText(String);
+          impl<'a> tokio_postgres::types::FromSql<'a> for PgJsonText {
+            fn from_sql(
+              ty: &tokio_postgres::types::Type,
+              raw: &'a [u8],
+            ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+              let slice = if *ty == tokio_postgres::types::Type::JSONB {
+                if raw.first() != Some(&1) {
+                  return Err("unsupported jsonb binary version".into());
+                }
+                &raw[1..]
+              } else {
+                raw
+              };
+              let text = std::str::from_utf8(slice)?;
+              Ok(PgJsonText(text.to_string()))
+            }
+            fn accepts(ty: &tokio_postgres::types::Type) -> bool {
+              *ty == tokio_postgres::types::Type::JSON || *ty == tokio_postgres::types::Type::JSONB
+            }
+          }
+
+          enum PgDecodedCell {
+            Null,
+            Bool(bool),
+            Int(i64),
+            Float(f64),
+            Bytes(Vec<u8>),
+            Text(String),
+          }
+
+          let mut out: Vec<std::rc::Rc<dyn std::any::Any>> = Vec::new();
+          if let Some(state) = __pg_dock.downcast_ref::<PgPoolState>() {
+            state.8.borrow_mut().clear();
+            if state.6.load(std::sync::atomic::Ordering::SeqCst) {
+              *state.8.borrow_mut() = "postgres pool is closed".to_string();
             } else {
-              raw
-            };
-            let text = std::str::from_utf8(slice)?;
-            Ok(PgJsonText(text.to_string()))
-          }
-          fn accepts(ty: &tokio_postgres::types::Type) -> bool {
-            *ty == tokio_postgres::types::Type::JSON || *ty == tokio_postgres::types::Type::JSONB
-          }
-        }
-
-        let mut out: Vec<std::rc::Rc<dyn std::any::Any>> = Vec::new();
-        if let Some(state) = ({dock}).downcast_ref::<(String, i64, i64, std::cell::RefCell<Option<(tokio::runtime::Runtime, tokio_postgres::Client)>>, std::cell::RefCell<String>)>() {
-          state.4.borrow_mut().clear();
-          let mut slot = state.3.borrow_mut();
-          let mut connected = slot.is_some();
-          if !connected {
-            match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-              Ok(rt) => match rt.block_on(tokio_postgres::connect(state.0.as_str(), tokio_postgres::NoTls)) {
-                Ok((client, connection)) => {
-                  rt.spawn(async move {
-                    let _ = connection.await;
-                  });
-                  *slot = Some((rt, client));
-                  connected = true;
-                }
-                Err(err) => {
-                  *state.4.borrow_mut() = format!("postgres connect failed: {}", err);
-                }
-              },
-              Err(err) => {
-                *state.4.borrow_mut() = format!("tokio runtime build failed: {}", err);
-              }
-            }
-          }
-          if connected {
-            if let Some((rt, client)) = slot.as_ref() {
-              let boxed_params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync>> = ({params})
-                .borrow()
-                .iter()
-                .map(|item| -> Box<dyn tokio_postgres::types::ToSql + Sync> {
-                  if let Some(s) = item.downcast_ref::<String>() {
-                    Box::new(s.clone())
-                  } else if let Some(n) = item.downcast_ref::<i64>() {
-                    Box::new(*n)
-                  } else if let Some(f) = item.downcast_ref::<f64>() {
-                    Box::new(*f)
-                  } else if let Some(b) = item.downcast_ref::<bool>() {
-                    Box::new(*b)
-                  } else if let Some(raw) = item.downcast_ref::<Vec<u8>>() {
-                    Box::new(raw.clone())
+              let rt_result: Result<std::sync::Arc<tokio::runtime::Runtime>, String> = match state.3.lock() {
+                Ok(mut guard) => {
+                  if let Some(existing) = guard.as_ref() {
+                    Ok(existing.clone())
                   } else {
-                    Box::new(Option::<String>::None)
+                    match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
+                      Ok(built) => {
+                        let shared = std::sync::Arc::new(built);
+                        *guard = Some(shared.clone());
+                        Ok(shared)
+                      }
+                      Err(err) => Err(format!("tokio runtime build failed: {}", err)),
+                    }
                   }
-                })
-                .collect();
-              let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = boxed_params.iter().map(|p| p.as_ref()).collect();
-              match rt.block_on(client.query(({sql}).as_str(), &param_refs)) {
-                Ok(rows) => {
-                  out.reserve(rows.len());
-                  let mut decode_error: Option<String> = None;
-                  'row_loop: for row in rows {
-                    let mut entries: Vec<(String, std::rc::Rc<dyn std::any::Any>)> = Vec::with_capacity(row.columns().len());
-                    for (idx, col) in row.columns().iter().enumerate() {
-                      let decoded: Result<std::rc::Rc<dyn std::any::Any>, String> = match *col.type_() {
-                        tokio_postgres::types::Type::BOOL => match row.try_get::<_, Option<bool>>(idx) {
-                          Ok(Some(v)) => Ok(std::rc::Rc::new(v)),
-                          Ok(None) => Ok(std::rc::Rc::new(())),
-                          Err(err) => Err(err.to_string()),
-                        },
-                        tokio_postgres::types::Type::INT2 => match row.try_get::<_, Option<i16>>(idx) {
-                          Ok(Some(v)) => Ok(std::rc::Rc::new(v as i64)),
-                          Ok(None) => Ok(std::rc::Rc::new(())),
-                          Err(err) => Err(err.to_string()),
-                        },
-                        tokio_postgres::types::Type::INT4 => match row.try_get::<_, Option<i32>>(idx) {
-                          Ok(Some(v)) => Ok(std::rc::Rc::new(v as i64)),
-                          Ok(None) => Ok(std::rc::Rc::new(())),
-                          Err(err) => Err(err.to_string()),
-                        },
-                        tokio_postgres::types::Type::INT8 => match row.try_get::<_, Option<i64>>(idx) {
-                          Ok(Some(v)) => Ok(std::rc::Rc::new(v)),
-                          Ok(None) => Ok(std::rc::Rc::new(())),
-                          Err(err) => Err(err.to_string()),
-                        },
-                        tokio_postgres::types::Type::OID => match row.try_get::<_, Option<u32>>(idx) {
-                          Ok(Some(v)) => Ok(std::rc::Rc::new(v as i64)),
-                          Ok(None) => Ok(std::rc::Rc::new(())),
-                          Err(err) => Err(err.to_string()),
-                        },
-                        tokio_postgres::types::Type::FLOAT4 => match row.try_get::<_, Option<f32>>(idx) {
-                          Ok(Some(v)) => Ok(std::rc::Rc::new(v as f64)),
-                          Ok(None) => Ok(std::rc::Rc::new(())),
-                          Err(err) => Err(err.to_string()),
-                        },
-                        tokio_postgres::types::Type::FLOAT8 => match row.try_get::<_, Option<f64>>(idx) {
-                          Ok(Some(v)) => Ok(std::rc::Rc::new(v)),
-                          Ok(None) => Ok(std::rc::Rc::new(())),
-                          Err(err) => Err(err.to_string()),
-                        },
-                        tokio_postgres::types::Type::BYTEA => match row.try_get::<_, Option<Vec<u8>>>(idx) {
-                          Ok(Some(v)) => Ok(std::rc::Rc::new(v)),
-                          Ok(None) => Ok(std::rc::Rc::new(())),
-                          Err(err) => Err(err.to_string()),
-                        },
-                        tokio_postgres::types::Type::UUID => match row.try_get::<_, Option<PgUuidText>>(idx) {
-                          Ok(Some(v)) => Ok(std::rc::Rc::new(v.0)),
-                          Ok(None) => Ok(std::rc::Rc::new(())),
-                          Err(err) => Err(err.to_string()),
-                        },
-                        tokio_postgres::types::Type::JSON | tokio_postgres::types::Type::JSONB => match row.try_get::<_, Option<PgJsonText>>(idx) {
-                          Ok(Some(v)) => Ok(std::rc::Rc::new(v.0)),
-                          Ok(None) => Ok(std::rc::Rc::new(())),
-                          Err(err) => Err(err.to_string()),
-                        },
-                        tokio_postgres::types::Type::TEXT
-                        | tokio_postgres::types::Type::VARCHAR
-                        | tokio_postgres::types::Type::BPCHAR
-                        | tokio_postgres::types::Type::NAME
-                        | tokio_postgres::types::Type::UNKNOWN => match row.try_get::<_, Option<String>>(idx) {
-                          Ok(Some(v)) => Ok(std::rc::Rc::new(v)),
-                          Ok(None) => Ok(std::rc::Rc::new(())),
-                          Err(err) => Err(err.to_string()),
-                        },
-                        _ => match row.try_get::<_, Option<String>>(idx) {
-                          Ok(Some(v)) => Ok(std::rc::Rc::new(v)),
-                          Ok(None) => Ok(std::rc::Rc::new(())),
-                          Err(err) => Err(err.to_string()),
-                        },
-                      };
-                      match decoded {
-                        Ok(val) => entries.push((col.name().to_string(), val)),
-                        Err(err) => {
-                          decode_error = Some(format!(
-                            "postgres column '{}' ({}) decode failed: {}",
-                            col.name(),
-                            col.type_().name(),
-                            err
-                          ));
-                          break 'row_loop;
+                }
+                Err(_) => Err("postgres runtime lock poisoned".to_string()),
+              };
+              match rt_result {
+                Err(err) => {
+                  *state.8.borrow_mut() = err;
+                }
+                Ok(rt) => {
+                  let pinned_client = state.7.borrow().as_ref().map(|(c, _)| c.clone());
+                  let url_owned = state.0.clone();
+                  let max_idle = if state.1 < 1 { 1_usize } else { state.1 as usize };
+                  let idle_pool = state.4.clone();
+                  let semaphore = state.5.clone();
+                  let closed_flag = state.6.clone();
+                  let driver_rt = rt.clone();
+                  let boxed_params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> = __pg_params
+                    .borrow()
+                    .iter()
+                    .map(|item| -> Box<dyn tokio_postgres::types::ToSql + Sync + Send> {
+                      if let Some(s) = item.downcast_ref::<String>() {
+                        Box::new(s.clone())
+                      } else if let Some(n) = item.downcast_ref::<i64>() {
+                        Box::new(*n)
+                      } else if let Some(f) = item.downcast_ref::<f64>() {
+                        Box::new(*f)
+                      } else if let Some(b) = item.downcast_ref::<bool>() {
+                        Box::new(*b)
+                      } else if let Some(raw) = item.downcast_ref::<Vec<u8>>() {
+                        Box::new(raw.clone())
+                      } else {
+                        Box::new(Option::<String>::None)
+                      }
+                    })
+                    .collect();
+                  let sql_owned = __pg_sql;
+                  let run_fut = async move {
+                    let mut permit_guard: Option<tokio::sync::OwnedSemaphorePermit> = None;
+                    let (client, should_return) = if let Some(pinned) = pinned_client {
+                      (pinned, false)
+                    } else {
+                      let permit = semaphore
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| "postgres pool is closed".to_string())?;
+                      permit_guard = Some(permit);
+                      let mut reused: Option<std::sync::Arc<tokio_postgres::Client>> = None;
+                      if let Ok(mut idle_vec) = idle_pool.lock() {
+                        while let Some(candidate) = idle_vec.pop() {
+                          if !candidate.is_closed() {
+                            reused = Some(candidate);
+                            break;
+                          }
+                        }
+                      }
+                      if let Some(found) = reused {
+                        (found, true)
+                      } else {
+                        let (fresh_client, connection) = tokio_postgres::connect(url_owned.as_str(), tokio_postgres::NoTls)
+                          .await
+                          .map_err(|err| format!("postgres connect failed: {}", err))?;
+                        driver_rt.spawn(async move {
+                          let _ = connection.await;
+                        });
+                        (std::sync::Arc::new(fresh_client), true)
+                      }
+                    };
+                    let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = boxed_params
+                      .iter()
+                      .map(|p| p.as_ref() as &(dyn tokio_postgres::types::ToSql + Sync))
+                      .collect();
+                    let query_res = client.query(sql_owned.as_str(), &param_refs).await;
+                    if should_return && !client.is_closed() && !closed_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                      if let Ok(mut idle_vec) = idle_pool.lock() {
+                        if idle_vec.len() < max_idle {
+                          idle_vec.push(client);
                         }
                       }
                     }
-                    out.push(std::rc::Rc::new(entries) as std::rc::Rc<dyn std::any::Any>);
+                    drop(permit_guard);
+                    let rows = query_res.map_err(|err| format!("postgres query failed: {}", err))?;
+                    let mut decoded_rows: Vec<Vec<(String, PgDecodedCell)>> = Vec::with_capacity(rows.len());
+                    for row in rows {
+                      let mut entries: Vec<(String, PgDecodedCell)> = Vec::with_capacity(row.columns().len());
+                      for (idx, col) in row.columns().iter().enumerate() {
+                        let decoded: Result<PgDecodedCell, String> = match *col.type_() {
+                          tokio_postgres::types::Type::BOOL => match row.try_get::<_, Option<bool>>(idx) {
+                            Ok(Some(v)) => Ok(PgDecodedCell::Bool(v)),
+                            Ok(None) => Ok(PgDecodedCell::Null),
+                            Err(err) => Err(err.to_string()),
+                          },
+                          tokio_postgres::types::Type::INT2 => match row.try_get::<_, Option<i16>>(idx) {
+                            Ok(Some(v)) => Ok(PgDecodedCell::Int(v as i64)),
+                            Ok(None) => Ok(PgDecodedCell::Null),
+                            Err(err) => Err(err.to_string()),
+                          },
+                          tokio_postgres::types::Type::INT4 => match row.try_get::<_, Option<i32>>(idx) {
+                            Ok(Some(v)) => Ok(PgDecodedCell::Int(v as i64)),
+                            Ok(None) => Ok(PgDecodedCell::Null),
+                            Err(err) => Err(err.to_string()),
+                          },
+                          tokio_postgres::types::Type::INT8 => match row.try_get::<_, Option<i64>>(idx) {
+                            Ok(Some(v)) => Ok(PgDecodedCell::Int(v)),
+                            Ok(None) => Ok(PgDecodedCell::Null),
+                            Err(err) => Err(err.to_string()),
+                          },
+                          tokio_postgres::types::Type::OID => match row.try_get::<_, Option<u32>>(idx) {
+                            Ok(Some(v)) => Ok(PgDecodedCell::Int(v as i64)),
+                            Ok(None) => Ok(PgDecodedCell::Null),
+                            Err(err) => Err(err.to_string()),
+                          },
+                          tokio_postgres::types::Type::FLOAT4 => match row.try_get::<_, Option<f32>>(idx) {
+                            Ok(Some(v)) => Ok(PgDecodedCell::Float(v as f64)),
+                            Ok(None) => Ok(PgDecodedCell::Null),
+                            Err(err) => Err(err.to_string()),
+                          },
+                          tokio_postgres::types::Type::FLOAT8 => match row.try_get::<_, Option<f64>>(idx) {
+                            Ok(Some(v)) => Ok(PgDecodedCell::Float(v)),
+                            Ok(None) => Ok(PgDecodedCell::Null),
+                            Err(err) => Err(err.to_string()),
+                          },
+                          tokio_postgres::types::Type::BYTEA => match row.try_get::<_, Option<Vec<u8>>>(idx) {
+                            Ok(Some(v)) => Ok(PgDecodedCell::Bytes(v)),
+                            Ok(None) => Ok(PgDecodedCell::Null),
+                            Err(err) => Err(err.to_string()),
+                          },
+                          tokio_postgres::types::Type::UUID => match row.try_get::<_, Option<PgUuidText>>(idx) {
+                            Ok(Some(v)) => Ok(PgDecodedCell::Text(v.0)),
+                            Ok(None) => Ok(PgDecodedCell::Null),
+                            Err(err) => Err(err.to_string()),
+                          },
+                          tokio_postgres::types::Type::JSON | tokio_postgres::types::Type::JSONB => match row.try_get::<_, Option<PgJsonText>>(idx) {
+                            Ok(Some(v)) => Ok(PgDecodedCell::Text(v.0)),
+                            Ok(None) => Ok(PgDecodedCell::Null),
+                            Err(err) => Err(err.to_string()),
+                          },
+                          tokio_postgres::types::Type::TEXT
+                          | tokio_postgres::types::Type::VARCHAR
+                          | tokio_postgres::types::Type::BPCHAR
+                          | tokio_postgres::types::Type::NAME
+                          | tokio_postgres::types::Type::UNKNOWN => match row.try_get::<_, Option<String>>(idx) {
+                            Ok(Some(v)) => Ok(PgDecodedCell::Text(v)),
+                            Ok(None) => Ok(PgDecodedCell::Null),
+                            Err(err) => Err(err.to_string()),
+                          },
+                          _ => match row.try_get::<_, Option<String>>(idx) {
+                            Ok(Some(v)) => Ok(PgDecodedCell::Text(v)),
+                            Ok(None) => Ok(PgDecodedCell::Null),
+                            Err(err) => Err(err.to_string()),
+                          },
+                        };
+                        match decoded {
+                          Ok(val) => entries.push((col.name().to_string(), val)),
+                          Err(err) => {
+                            return Err(format!(
+                              "postgres column '{}' ({}) decode failed: {}",
+                              col.name(),
+                              col.type_().name(),
+                              err
+                            ));
+                          }
+                        }
+                      }
+                      decoded_rows.push(entries);
+                    }
+                    Ok::<_, String>(decoded_rows)
+                  };
+                  let fetched = if tokio::runtime::Handle::try_current().is_ok() {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    rt.spawn(async move {
+                      let _ = tx.send(run_fut.await);
+                    });
+                    rx.await.unwrap_or_else(|_| Err("postgres query channel closed".to_string()))
+                  } else {
+                    rt.block_on(run_fut)
+                  };
+                  match fetched {
+                    Ok(decoded_rows) => {
+                      out.reserve(decoded_rows.len());
+                      for row_entries in decoded_rows {
+                        let mut boxed_entries: Vec<(String, std::rc::Rc<dyn std::any::Any>)> = Vec::with_capacity(row_entries.len());
+                        for (name, cell) in row_entries {
+                          let val: std::rc::Rc<dyn std::any::Any> = match cell {
+                            PgDecodedCell::Null => std::rc::Rc::new(()),
+                            PgDecodedCell::Bool(v) => std::rc::Rc::new(v),
+                            PgDecodedCell::Int(v) => std::rc::Rc::new(v),
+                            PgDecodedCell::Float(v) => std::rc::Rc::new(v),
+                            PgDecodedCell::Bytes(v) => std::rc::Rc::new(v),
+                            PgDecodedCell::Text(v) => std::rc::Rc::new(v),
+                          };
+                          boxed_entries.push((name, val));
+                        }
+                        out.push(std::rc::Rc::new(boxed_entries) as std::rc::Rc<dyn std::any::Any>);
+                      }
+                    }
+                    Err(err) => {
+                      *state.8.borrow_mut() = err;
+                    }
                   }
-                  if let Some(err) = decode_error {
-                    out.clear();
-                    *state.4.borrow_mut() = err;
-                  }
-                }
-                Err(err) => {
-                  *state.4.borrow_mut() = format!("postgres query failed: {}", err);
                 }
               }
             }
           }
+          std::rc::Rc::new(std::cell::RefCell::new(out))
         }
-        std::rc::Rc::new(std::cell::RefCell::new(out))
       }
   case swift
     role swift
@@ -666,86 +1009,513 @@ bind pg-query-all-host, take dock, like dynamic
         throw UnsupportedOperationException("PostgreSQL native driver is not yet implemented on Kotlin")
       }
 
-bind pg-execute-host, take dock, like dynamic
+bind pg-query-first-host, mark async
+  mark private
+  take dock, like dynamic
   take sql, like text
   take params, like list, like dynamic
-  like number
+  like dynamic
   case node
     role typescript
-      (await (async () => {
-        const runner = await ({dock}).ensure();
-        const res = await runner.query({sql}, {params});
-        return Number(res?.rowCount ?? 0);
-      })())
+      (async () => {
+        const res = await ({dock}).runQuery({sql}, {params});
+        return Array.isArray(res?.rows) && res.rows.length > 0 ? res.rows[0] : null;
+      })()
   case browser
     role typescript
-      (() => {
+      (async () => {
         throw new Error("PostgreSQL connections are not available in a browser runtime");
       })()
   case cloudflare
     role typescript
-      (() => {
+      (async () => {
         throw new Error("Direct PostgreSQL connections are not available in Cloudflare Workers (use Hyperdrive or D1)");
       })()
   case rust
     role rust
       {
-        let mut count = 0_i64;
-        if let Some(state) = ({dock}).downcast_ref::<(String, i64, i64, std::cell::RefCell<Option<(tokio::runtime::Runtime, tokio_postgres::Client)>>, std::cell::RefCell<String>)>() {
-          state.4.borrow_mut().clear();
-          let mut slot = state.3.borrow_mut();
-          let mut connected = slot.is_some();
-          if !connected {
-            match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-              Ok(rt) => match rt.block_on(tokio_postgres::connect(state.0.as_str(), tokio_postgres::NoTls)) {
-                Ok((client, connection)) => {
-                  rt.spawn(async move {
-                    let _ = connection.await;
-                  });
-                  *slot = Some((rt, client));
-                  connected = true;
-                }
-                Err(err) => {
-                  *state.4.borrow_mut() = format!("postgres connect failed: {}", err);
-                }
-              },
-              Err(err) => {
-                *state.4.borrow_mut() = format!("tokio runtime build failed: {}", err);
+        let __pg_dock = ({dock}).clone();
+        let __pg_sql = ({sql}).clone();
+        let __pg_params = ({params}).clone();
+        async move {
+          type PgPoolState = (
+            String,
+            i64,
+            i64,
+            std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<tokio::runtime::Runtime>>>>,
+            std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<tokio_postgres::Client>>>>,
+            std::sync::Arc<tokio::sync::Semaphore>,
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+            std::cell::RefCell<Option<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>>,
+            std::cell::RefCell<String>,
+          );
+          struct PgUuidText(String);
+          impl<'a> tokio_postgres::types::FromSql<'a> for PgUuidText {
+            fn from_sql(
+              _ty: &tokio_postgres::types::Type,
+              raw: &'a [u8],
+            ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+              if raw.len() != 16 {
+                return Err(format!("invalid uuid wire length: {}", raw.len()).into());
               }
+              let hex: String = raw.iter().map(|b| format!("{:02x}", b)).collect();
+              Ok(PgUuidText(format!(
+                "{}-{}-{}-{}-{}",
+                &hex[0..8],
+                &hex[8..12],
+                &hex[12..16],
+                &hex[16..20],
+                &hex[20..32]
+              )))
+            }
+            fn accepts(ty: &tokio_postgres::types::Type) -> bool {
+              *ty == tokio_postgres::types::Type::UUID
             }
           }
-          if connected {
-            if let Some((rt, client)) = slot.as_ref() {
-              let boxed_params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync>> = ({params})
-                .borrow()
-                .iter()
-                .map(|item| -> Box<dyn tokio_postgres::types::ToSql + Sync> {
-                  if let Some(s) = item.downcast_ref::<String>() {
-                    Box::new(s.clone())
-                  } else if let Some(n) = item.downcast_ref::<i64>() {
-                    Box::new(*n)
-                  } else if let Some(f) = item.downcast_ref::<f64>() {
-                    Box::new(*f)
-                  } else if let Some(b) = item.downcast_ref::<bool>() {
-                    Box::new(*b)
-                  } else if let Some(raw) = item.downcast_ref::<Vec<u8>>() {
-                    Box::new(raw.clone())
+
+          struct PgJsonText(String);
+          impl<'a> tokio_postgres::types::FromSql<'a> for PgJsonText {
+            fn from_sql(
+              ty: &tokio_postgres::types::Type,
+              raw: &'a [u8],
+            ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+              let slice = if *ty == tokio_postgres::types::Type::JSONB {
+                if raw.first() != Some(&1) {
+                  return Err("unsupported jsonb binary version".into());
+                }
+                &raw[1..]
+              } else {
+                raw
+              };
+              let text = std::str::from_utf8(slice)?;
+              Ok(PgJsonText(text.to_string()))
+            }
+            fn accepts(ty: &tokio_postgres::types::Type) -> bool {
+              *ty == tokio_postgres::types::Type::JSON || *ty == tokio_postgres::types::Type::JSONB
+            }
+          }
+
+          enum PgDecodedCell {
+            Null,
+            Bool(bool),
+            Int(i64),
+            Float(f64),
+            Bytes(Vec<u8>),
+            Text(String),
+          }
+
+          let mut answer: std::rc::Rc<dyn std::any::Any> = std::rc::Rc::new(());
+          if let Some(state) = __pg_dock.downcast_ref::<PgPoolState>() {
+            state.8.borrow_mut().clear();
+            if state.6.load(std::sync::atomic::Ordering::SeqCst) {
+              *state.8.borrow_mut() = "postgres pool is closed".to_string();
+            } else {
+              let rt_result: Result<std::sync::Arc<tokio::runtime::Runtime>, String> = match state.3.lock() {
+                Ok(mut guard) => {
+                  if let Some(existing) = guard.as_ref() {
+                    Ok(existing.clone())
                   } else {
-                    Box::new(Option::<String>::None)
+                    match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
+                      Ok(built) => {
+                        let shared = std::sync::Arc::new(built);
+                        *guard = Some(shared.clone());
+                        Ok(shared)
+                      }
+                      Err(err) => Err(format!("tokio runtime build failed: {}", err)),
+                    }
                   }
-                })
-                .collect();
-              let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = boxed_params.iter().map(|p| p.as_ref()).collect();
-              match rt.block_on(client.execute(({sql}).as_str(), &param_refs)) {
-                Ok(n) => count = n as i64,
+                }
+                Err(_) => Err("postgres runtime lock poisoned".to_string()),
+              };
+              match rt_result {
                 Err(err) => {
-                  *state.4.borrow_mut() = format!("postgres execute failed: {}", err);
+                  *state.8.borrow_mut() = err;
+                }
+                Ok(rt) => {
+                  let pinned_client = state.7.borrow().as_ref().map(|(c, _)| c.clone());
+                  let url_owned = state.0.clone();
+                  let max_idle = if state.1 < 1 { 1_usize } else { state.1 as usize };
+                  let idle_pool = state.4.clone();
+                  let semaphore = state.5.clone();
+                  let closed_flag = state.6.clone();
+                  let driver_rt = rt.clone();
+                  let boxed_params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> = __pg_params
+                    .borrow()
+                    .iter()
+                    .map(|item| -> Box<dyn tokio_postgres::types::ToSql + Sync + Send> {
+                      if let Some(s) = item.downcast_ref::<String>() {
+                        Box::new(s.clone())
+                      } else if let Some(n) = item.downcast_ref::<i64>() {
+                        Box::new(*n)
+                      } else if let Some(f) = item.downcast_ref::<f64>() {
+                        Box::new(*f)
+                      } else if let Some(b) = item.downcast_ref::<bool>() {
+                        Box::new(*b)
+                      } else if let Some(raw) = item.downcast_ref::<Vec<u8>>() {
+                        Box::new(raw.clone())
+                      } else {
+                        Box::new(Option::<String>::None)
+                      }
+                    })
+                    .collect();
+                  let sql_owned = __pg_sql;
+                  let run_fut = async move {
+                    let mut permit_guard: Option<tokio::sync::OwnedSemaphorePermit> = None;
+                    let (client, should_return) = if let Some(pinned) = pinned_client {
+                      (pinned, false)
+                    } else {
+                      let permit = semaphore
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| "postgres pool is closed".to_string())?;
+                      permit_guard = Some(permit);
+                      let mut reused: Option<std::sync::Arc<tokio_postgres::Client>> = None;
+                      if let Ok(mut idle_vec) = idle_pool.lock() {
+                        while let Some(candidate) = idle_vec.pop() {
+                          if !candidate.is_closed() {
+                            reused = Some(candidate);
+                            break;
+                          }
+                        }
+                      }
+                      if let Some(found) = reused {
+                        (found, true)
+                      } else {
+                        let (fresh_client, connection) = tokio_postgres::connect(url_owned.as_str(), tokio_postgres::NoTls)
+                          .await
+                          .map_err(|err| format!("postgres connect failed: {}", err))?;
+                        driver_rt.spawn(async move {
+                          let _ = connection.await;
+                        });
+                        (std::sync::Arc::new(fresh_client), true)
+                      }
+                    };
+                    let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = boxed_params
+                      .iter()
+                      .map(|p| p.as_ref() as &(dyn tokio_postgres::types::ToSql + Sync))
+                      .collect();
+                    let first_row_res = match client.query_raw(sql_owned.as_str(), param_refs).await {
+                      Ok(row_stream) => {
+                        let mut pinned_stream = std::pin::pin!(row_stream);
+                        match futures_util::StreamExt::next(&mut pinned_stream).await {
+                          Some(Ok(row)) => Ok(Some(row)),
+                          Some(Err(err)) => Err(format!("postgres query failed: {}", err)),
+                          None => Ok(None),
+                        }
+                      }
+                      Err(err) => Err(format!("postgres query failed: {}", err)),
+                    };
+                    if should_return && !client.is_closed() && !closed_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                      if let Ok(mut idle_vec) = idle_pool.lock() {
+                        if idle_vec.len() < max_idle {
+                          idle_vec.push(client);
+                        }
+                      }
+                    }
+                    drop(permit_guard);
+                    match first_row_res? {
+                      None => Ok::<_, String>(None),
+                      Some(row) => {
+                        let mut entries: Vec<(String, PgDecodedCell)> = Vec::with_capacity(row.columns().len());
+                        for (idx, col) in row.columns().iter().enumerate() {
+                          let decoded: Result<PgDecodedCell, String> = match *col.type_() {
+                            tokio_postgres::types::Type::BOOL => match row.try_get::<_, Option<bool>>(idx) {
+                              Ok(Some(v)) => Ok(PgDecodedCell::Bool(v)),
+                              Ok(None) => Ok(PgDecodedCell::Null),
+                              Err(err) => Err(err.to_string()),
+                            },
+                            tokio_postgres::types::Type::INT2 => match row.try_get::<_, Option<i16>>(idx) {
+                              Ok(Some(v)) => Ok(PgDecodedCell::Int(v as i64)),
+                              Ok(None) => Ok(PgDecodedCell::Null),
+                              Err(err) => Err(err.to_string()),
+                            },
+                            tokio_postgres::types::Type::INT4 => match row.try_get::<_, Option<i32>>(idx) {
+                              Ok(Some(v)) => Ok(PgDecodedCell::Int(v as i64)),
+                              Ok(None) => Ok(PgDecodedCell::Null),
+                              Err(err) => Err(err.to_string()),
+                            },
+                            tokio_postgres::types::Type::INT8 => match row.try_get::<_, Option<i64>>(idx) {
+                              Ok(Some(v)) => Ok(PgDecodedCell::Int(v)),
+                              Ok(None) => Ok(PgDecodedCell::Null),
+                              Err(err) => Err(err.to_string()),
+                            },
+                            tokio_postgres::types::Type::OID => match row.try_get::<_, Option<u32>>(idx) {
+                              Ok(Some(v)) => Ok(PgDecodedCell::Int(v as i64)),
+                              Ok(None) => Ok(PgDecodedCell::Null),
+                              Err(err) => Err(err.to_string()),
+                            },
+                            tokio_postgres::types::Type::FLOAT4 => match row.try_get::<_, Option<f32>>(idx) {
+                              Ok(Some(v)) => Ok(PgDecodedCell::Float(v as f64)),
+                              Ok(None) => Ok(PgDecodedCell::Null),
+                              Err(err) => Err(err.to_string()),
+                            },
+                            tokio_postgres::types::Type::FLOAT8 => match row.try_get::<_, Option<f64>>(idx) {
+                              Ok(Some(v)) => Ok(PgDecodedCell::Float(v)),
+                              Ok(None) => Ok(PgDecodedCell::Null),
+                              Err(err) => Err(err.to_string()),
+                            },
+                            tokio_postgres::types::Type::BYTEA => match row.try_get::<_, Option<Vec<u8>>>(idx) {
+                              Ok(Some(v)) => Ok(PgDecodedCell::Bytes(v)),
+                              Ok(None) => Ok(PgDecodedCell::Null),
+                              Err(err) => Err(err.to_string()),
+                            },
+                            tokio_postgres::types::Type::UUID => match row.try_get::<_, Option<PgUuidText>>(idx) {
+                              Ok(Some(v)) => Ok(PgDecodedCell::Text(v.0)),
+                              Ok(None) => Ok(PgDecodedCell::Null),
+                              Err(err) => Err(err.to_string()),
+                            },
+                            tokio_postgres::types::Type::JSON | tokio_postgres::types::Type::JSONB => match row.try_get::<_, Option<PgJsonText>>(idx) {
+                              Ok(Some(v)) => Ok(PgDecodedCell::Text(v.0)),
+                              Ok(None) => Ok(PgDecodedCell::Null),
+                              Err(err) => Err(err.to_string()),
+                            },
+                            tokio_postgres::types::Type::TEXT
+                            | tokio_postgres::types::Type::VARCHAR
+                            | tokio_postgres::types::Type::BPCHAR
+                            | tokio_postgres::types::Type::NAME
+                            | tokio_postgres::types::Type::UNKNOWN => match row.try_get::<_, Option<String>>(idx) {
+                              Ok(Some(v)) => Ok(PgDecodedCell::Text(v)),
+                              Ok(None) => Ok(PgDecodedCell::Null),
+                              Err(err) => Err(err.to_string()),
+                            },
+                            _ => match row.try_get::<_, Option<String>>(idx) {
+                              Ok(Some(v)) => Ok(PgDecodedCell::Text(v)),
+                              Ok(None) => Ok(PgDecodedCell::Null),
+                              Err(err) => Err(err.to_string()),
+                            },
+                          };
+                          match decoded {
+                            Ok(val) => entries.push((col.name().to_string(), val)),
+                            Err(err) => {
+                              return Err(format!(
+                                "postgres column '{}' ({}) decode failed: {}",
+                                col.name(),
+                                col.type_().name(),
+                                err
+                              ));
+                            }
+                          }
+                        }
+                        Ok(Some(entries))
+                      }
+                    }
+                  };
+                  let fetched = if tokio::runtime::Handle::try_current().is_ok() {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    rt.spawn(async move {
+                      let _ = tx.send(run_fut.await);
+                    });
+                    rx.await.unwrap_or_else(|_| Err("postgres query channel closed".to_string()))
+                  } else {
+                    rt.block_on(run_fut)
+                  };
+                  match fetched {
+                    Ok(Some(row_entries)) => {
+                      let mut boxed_entries: Vec<(String, std::rc::Rc<dyn std::any::Any>)> = Vec::with_capacity(row_entries.len());
+                      for (name, cell) in row_entries {
+                        let val: std::rc::Rc<dyn std::any::Any> = match cell {
+                          PgDecodedCell::Null => std::rc::Rc::new(()),
+                          PgDecodedCell::Bool(v) => std::rc::Rc::new(v),
+                          PgDecodedCell::Int(v) => std::rc::Rc::new(v),
+                          PgDecodedCell::Float(v) => std::rc::Rc::new(v),
+                          PgDecodedCell::Bytes(v) => std::rc::Rc::new(v),
+                          PgDecodedCell::Text(v) => std::rc::Rc::new(v),
+                        };
+                        boxed_entries.push((name, val));
+                      }
+                      answer = std::rc::Rc::new(boxed_entries) as std::rc::Rc<dyn std::any::Any>;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                      *state.8.borrow_mut() = err;
+                    }
+                  }
                 }
               }
             }
           }
+          answer
         }
-        count
+      }
+  case swift
+    role swift
+      ({ () -> Any in
+        _ = ({dock}, {sql}, {params})
+        fatalError("PostgreSQL native driver is not yet implemented on Swift")
+      })()
+  case kotlin
+    role kotlin
+      kotlin.run {
+        {dock}
+        {sql}
+        {params}
+        throw UnsupportedOperationException("PostgreSQL native driver is not yet implemented on Kotlin")
+      }
+
+bind pg-execute-host, mark async
+  mark private
+  take dock, like dynamic
+  take sql, like text
+  take params, like list, like dynamic
+  like number
+  case node
+    role typescript
+      (async () => {
+        const res = await ({dock}).runQuery({sql}, {params});
+        return Number(res?.rowCount ?? 0);
+      })()
+  case browser
+    role typescript
+      (async () => {
+        throw new Error("PostgreSQL connections are not available in a browser runtime");
+      })()
+  case cloudflare
+    role typescript
+      (async () => {
+        throw new Error("Direct PostgreSQL connections are not available in Cloudflare Workers (use Hyperdrive or D1)");
+      })()
+  case rust
+    role rust
+      {
+        let __pg_dock = ({dock}).clone();
+        let __pg_sql = ({sql}).clone();
+        let __pg_params = ({params}).clone();
+        async move {
+          type PgPoolState = (
+            String,
+            i64,
+            i64,
+            std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<tokio::runtime::Runtime>>>>,
+            std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<tokio_postgres::Client>>>>,
+            std::sync::Arc<tokio::sync::Semaphore>,
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+            std::cell::RefCell<Option<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>>,
+            std::cell::RefCell<String>,
+          );
+          let mut count = 0_i64;
+          if let Some(state) = __pg_dock.downcast_ref::<PgPoolState>() {
+            state.8.borrow_mut().clear();
+            if state.6.load(std::sync::atomic::Ordering::SeqCst) {
+              *state.8.borrow_mut() = "postgres pool is closed".to_string();
+            } else {
+              let rt_result: Result<std::sync::Arc<tokio::runtime::Runtime>, String> = match state.3.lock() {
+                Ok(mut guard) => {
+                  if let Some(existing) = guard.as_ref() {
+                    Ok(existing.clone())
+                  } else {
+                    match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
+                      Ok(built) => {
+                        let shared = std::sync::Arc::new(built);
+                        *guard = Some(shared.clone());
+                        Ok(shared)
+                      }
+                      Err(err) => Err(format!("tokio runtime build failed: {}", err)),
+                    }
+                  }
+                }
+                Err(_) => Err("postgres runtime lock poisoned".to_string()),
+              };
+              match rt_result {
+                Err(err) => {
+                  *state.8.borrow_mut() = err;
+                }
+                Ok(rt) => {
+                  let pinned_client = state.7.borrow().as_ref().map(|(c, _)| c.clone());
+                  let url_owned = state.0.clone();
+                  let max_idle = if state.1 < 1 { 1_usize } else { state.1 as usize };
+                  let idle_pool = state.4.clone();
+                  let semaphore = state.5.clone();
+                  let closed_flag = state.6.clone();
+                  let driver_rt = rt.clone();
+                  let boxed_params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> = __pg_params
+                    .borrow()
+                    .iter()
+                    .map(|item| -> Box<dyn tokio_postgres::types::ToSql + Sync + Send> {
+                      if let Some(s) = item.downcast_ref::<String>() {
+                        Box::new(s.clone())
+                      } else if let Some(n) = item.downcast_ref::<i64>() {
+                        Box::new(*n)
+                      } else if let Some(f) = item.downcast_ref::<f64>() {
+                        Box::new(*f)
+                      } else if let Some(b) = item.downcast_ref::<bool>() {
+                        Box::new(*b)
+                      } else if let Some(raw) = item.downcast_ref::<Vec<u8>>() {
+                        Box::new(raw.clone())
+                      } else {
+                        Box::new(Option::<String>::None)
+                      }
+                    })
+                    .collect();
+                  let sql_owned = __pg_sql;
+                  let run_fut = async move {
+                    let mut permit_guard: Option<tokio::sync::OwnedSemaphorePermit> = None;
+                    let (client, should_return) = if let Some(pinned) = pinned_client {
+                      (pinned, false)
+                    } else {
+                      let permit = semaphore
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| "postgres pool is closed".to_string())?;
+                      permit_guard = Some(permit);
+                      let mut reused: Option<std::sync::Arc<tokio_postgres::Client>> = None;
+                      if let Ok(mut idle_vec) = idle_pool.lock() {
+                        while let Some(candidate) = idle_vec.pop() {
+                          if !candidate.is_closed() {
+                            reused = Some(candidate);
+                            break;
+                          }
+                        }
+                      }
+                      if let Some(found) = reused {
+                        (found, true)
+                      } else {
+                        let (fresh_client, connection) = tokio_postgres::connect(url_owned.as_str(), tokio_postgres::NoTls)
+                          .await
+                          .map_err(|err| format!("postgres connect failed: {}", err))?;
+                        driver_rt.spawn(async move {
+                          let _ = connection.await;
+                        });
+                        (std::sync::Arc::new(fresh_client), true)
+                      }
+                    };
+                    let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = boxed_params
+                      .iter()
+                      .map(|p| p.as_ref() as &(dyn tokio_postgres::types::ToSql + Sync))
+                      .collect();
+                    let exec_res = client.execute(sql_owned.as_str(), &param_refs).await;
+                    if should_return && !client.is_closed() && !closed_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                      if let Ok(mut idle_vec) = idle_pool.lock() {
+                        if idle_vec.len() < max_idle {
+                          idle_vec.push(client);
+                        }
+                      }
+                    }
+                    drop(permit_guard);
+                    exec_res
+                      .map(|n| n as i64)
+                      .map_err(|err| format!("postgres execute failed: {}", err))
+                  };
+                  let executed = if tokio::runtime::Handle::try_current().is_ok() {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    rt.spawn(async move {
+                      let _ = tx.send(run_fut.await);
+                    });
+                    rx.await.unwrap_or_else(|_| Err("postgres execute channel closed".to_string()))
+                  } else {
+                    rt.block_on(run_fut)
+                  };
+                  match executed {
+                    Ok(n) => count = n,
+                    Err(err) => {
+                      *state.8.borrow_mut() = err;
+                    }
+                  }
+                }
+              }
+            }
+          }
+          count
+        }
       }
   case swift
     role swift
@@ -762,57 +1532,219 @@ bind pg-execute-host, take dock, like dynamic
         throw UnsupportedOperationException("PostgreSQL native driver is not yet implemented on Kotlin")
       }
 
-bind pg-checkout-client-host, take dock, like dynamic
+bind pg-checkout-client-host, mark async
+  mark private
+  take dock, like dynamic
   like dynamic
   case node
     role typescript
-      (await (async () => {
-        const pool = await ({dock}).ensure();
-        const client = typeof pool.connect === "function" ? await pool.connect() : pool;
+      (async () => {
+        const parentDock = {dock};
+        const pool = await parentDock.ensure();
+        if (parentDock.state === "closing" || parentDock.state === "closed") {
+          throw new Error("PostgreSQL pool is closed");
+        }
+        parentDock.checkedOutClients += 1;
+        let client;
+        try {
+          client = typeof pool.connect === "function" ? await pool.connect() : pool;
+        } catch (err) {
+          parentDock.checkedOutClients -= 1;
+          parentDock.notifyDrain();
+          throw err;
+        }
         return {
-          connectionString: ({dock}).connectionString,
+          connectionString: parentDock.connectionString,
           max: 1,
           idleTimeoutMillis: 0,
+          state: "ready",
+          generation: parentDock.generation,
           pool: null,
+          openingPromise: null,
+          closingPromise: null,
+          activeQueries: 0,
+          checkedOutClients: 0,
+          drainWaiters: [],
           client,
+          released: false,
           async ensure() {
+            if (this.released || this.state === "closed") {
+              throw new Error("PostgreSQL transaction client is already released");
+            }
             return client;
           },
+          async runQuery(sql, params) {
+            const runner = await this.ensure();
+            return await runner.query(sql, params);
+          },
           release(destroy) {
-            if (typeof client.release === "function") {
-              client.release(destroy);
+            if (this.released) {
+              return;
+            }
+            this.released = true;
+            this.state = "closed";
+            try {
+              if (typeof client.release === "function") {
+                client.release(destroy);
+              }
+            } finally {
+              parentDock.checkedOutClients -= 1;
+              parentDock.notifyDrain();
             }
           },
+          async closePool() {
+            this.release(false);
+          },
         };
-      })())
+      })()
   case browser
     role typescript
-      (() => {
+      (async () => {
         throw new Error("PostgreSQL connections are not available in a browser runtime");
       })()
   case cloudflare
     role typescript
-      (() => {
+      (async () => {
         throw new Error("Direct PostgreSQL connections are not available in Cloudflare Workers (use Hyperdrive or D1)");
       })()
   case rust
     role rust
       {
-        match ({dock}).downcast_ref::<(String, i64, i64, std::cell::RefCell<Option<(tokio::runtime::Runtime, tokio_postgres::Client)>>, std::cell::RefCell<String>)>() {
-          Some(state) => std::rc::Rc::new((
-            state.0.clone(),
-            1_i64,
-            0_i64,
-            std::cell::RefCell::new(None::<(tokio::runtime::Runtime, tokio_postgres::Client)>),
-            std::cell::RefCell::new(String::new()),
-          )) as std::rc::Rc<dyn std::any::Any>,
-          None => std::rc::Rc::new((
-            String::new(),
-            1_i64,
-            0_i64,
-            std::cell::RefCell::new(None::<(tokio::runtime::Runtime, tokio_postgres::Client)>),
-            std::cell::RefCell::new("invalid postgres handle".to_string()),
-          )) as std::rc::Rc<dyn std::any::Any>,
+        let __pg_dock = ({dock}).clone();
+        async move {
+          type PgPoolState = (
+            String,
+            i64,
+            i64,
+            std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<tokio::runtime::Runtime>>>>,
+            std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<tokio_postgres::Client>>>>,
+            std::sync::Arc<tokio::sync::Semaphore>,
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+            std::cell::RefCell<Option<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>>,
+            std::cell::RefCell<String>,
+          );
+          if let Some(state) = __pg_dock.downcast_ref::<PgPoolState>() {
+            if state.6.load(std::sync::atomic::Ordering::SeqCst) {
+              return std::rc::Rc::new((
+                state.0.clone(),
+                1_i64,
+                0_i64,
+                state.3.clone(),
+                state.4.clone(),
+                state.5.clone(),
+                state.6.clone(),
+                std::cell::RefCell::new(None::<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>),
+                std::cell::RefCell::new("postgres pool is closed".to_string()),
+              )) as std::rc::Rc<dyn std::any::Any>;
+            }
+            let rt_result: Result<std::sync::Arc<tokio::runtime::Runtime>, String> = match state.3.lock() {
+              Ok(mut guard) => {
+                if let Some(existing) = guard.as_ref() {
+                  Ok(existing.clone())
+                } else {
+                  match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
+                    Ok(built) => {
+                      let shared = std::sync::Arc::new(built);
+                      *guard = Some(shared.clone());
+                      Ok(shared)
+                    }
+                    Err(err) => Err(format!("tokio runtime build failed: {}", err)),
+                  }
+                }
+              }
+              Err(_) => Err("postgres runtime lock poisoned".to_string()),
+            };
+            match rt_result {
+              Err(err) => std::rc::Rc::new((
+                state.0.clone(),
+                1_i64,
+                0_i64,
+                state.3.clone(),
+                state.4.clone(),
+                state.5.clone(),
+                state.6.clone(),
+                std::cell::RefCell::new(None::<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>),
+                std::cell::RefCell::new(err),
+              )) as std::rc::Rc<dyn std::any::Any>,
+              Ok(rt) => {
+                let url_owned = state.0.clone();
+                let idle_pool = state.4.clone();
+                let semaphore = state.5.clone();
+                let driver_rt = rt.clone();
+                let checkout_fut = async move {
+                  let permit = semaphore
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| "postgres pool is closed".to_string())?;
+                  let mut reused: Option<std::sync::Arc<tokio_postgres::Client>> = None;
+                  if let Ok(mut idle_vec) = idle_pool.lock() {
+                    while let Some(candidate) = idle_vec.pop() {
+                      if !candidate.is_closed() {
+                        reused = Some(candidate);
+                        break;
+                      }
+                    }
+                  }
+                  if let Some(found) = reused {
+                    Ok::<_, String>((found, permit))
+                  } else {
+                    let (fresh_client, connection) = tokio_postgres::connect(url_owned.as_str(), tokio_postgres::NoTls)
+                      .await
+                      .map_err(|err| format!("postgres connect failed: {}", err))?;
+                    driver_rt.spawn(async move {
+                      let _ = connection.await;
+                    });
+                    Ok((std::sync::Arc::new(fresh_client), permit))
+                  }
+                };
+                let acquired = if tokio::runtime::Handle::try_current().is_ok() {
+                  let (tx, rx) = tokio::sync::oneshot::channel();
+                  rt.spawn(async move {
+                    let _ = tx.send(checkout_fut.await);
+                  });
+                  rx.await.unwrap_or_else(|_| Err("postgres checkout channel closed".to_string()))
+                } else {
+                  rt.block_on(checkout_fut)
+                };
+                match acquired {
+                  Ok((client, permit)) => std::rc::Rc::new((
+                    state.0.clone(),
+                    state.1,
+                    0_i64,
+                    state.3.clone(),
+                    state.4.clone(),
+                    state.5.clone(),
+                    state.6.clone(),
+                    std::cell::RefCell::new(Some((client, Some(permit)))),
+                    std::cell::RefCell::new(String::new()),
+                  )) as std::rc::Rc<dyn std::any::Any>,
+                  Err(err) => std::rc::Rc::new((
+                    state.0.clone(),
+                    1_i64,
+                    0_i64,
+                    state.3.clone(),
+                    state.4.clone(),
+                    state.5.clone(),
+                    state.6.clone(),
+                    std::cell::RefCell::new(None::<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>),
+                    std::cell::RefCell::new(err),
+                  )) as std::rc::Rc<dyn std::any::Any>,
+                }
+              }
+            }
+          } else {
+            std::rc::Rc::new((
+              String::new(),
+              1_i64,
+              0_i64,
+              std::sync::Arc::new(std::sync::Mutex::new(None::<std::sync::Arc<tokio::runtime::Runtime>>)),
+              std::sync::Arc::new(std::sync::Mutex::new(Vec::<std::sync::Arc<tokio_postgres::Client>>::new())),
+              std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+              std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+              std::cell::RefCell::new(None::<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>),
+              std::cell::RefCell::new("invalid postgres handle".to_string()),
+            )) as std::rc::Rc<dyn std::any::Any>
+          }
         }
       }
   case swift
@@ -828,7 +1760,9 @@ bind pg-checkout-client-host, take dock, like dynamic
         throw UnsupportedOperationException("PostgreSQL native driver is not yet implemented on Kotlin")
       }
 
-bind pg-release-client-host, take dock, like dynamic
+bind pg-release-client-host
+  mark private
+  take dock, like dynamic
   like void
   case node
     role typescript
@@ -850,8 +1784,29 @@ bind pg-release-client-host, take dock, like dynamic
   case rust
     role rust
       {
-        if let Some(state) = ({dock}).downcast_ref::<(String, i64, i64, std::cell::RefCell<Option<(tokio::runtime::Runtime, tokio_postgres::Client)>>, std::cell::RefCell<String>)>() {
-          *state.3.borrow_mut() = None;
+        type PgPoolState = (
+          String,
+          i64,
+          i64,
+          std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<tokio::runtime::Runtime>>>>,
+          std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<tokio_postgres::Client>>>>,
+          std::sync::Arc<tokio::sync::Semaphore>,
+          std::sync::Arc<std::sync::atomic::AtomicBool>,
+          std::cell::RefCell<Option<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>>,
+          std::cell::RefCell<String>,
+        );
+        if let Some(state) = ({dock}).downcast_ref::<PgPoolState>() {
+          if let Some((client, permit)) = state.7.borrow_mut().take() {
+            let max_idle = if state.1 < 1 { 1_usize } else { state.1 as usize };
+            if !client.is_closed() && !state.6.load(std::sync::atomic::Ordering::SeqCst) {
+              if let Ok(mut idle_vec) = state.4.lock() {
+                if idle_vec.len() < max_idle {
+                  idle_vec.push(client);
+                }
+              }
+            }
+            drop(permit);
+          }
         }
       }
   case swift
@@ -891,8 +1846,19 @@ bind pg-discard-client-host
   case rust
     role rust
       {
-        if let Some(state) = ({dock}).downcast_ref::<(String, i64, i64, std::cell::RefCell<Option<(tokio::runtime::Runtime, tokio_postgres::Client)>>, std::cell::RefCell<String>)>() {
-          *state.3.borrow_mut() = None;
+        type PgPoolState = (
+          String,
+          i64,
+          i64,
+          std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<tokio::runtime::Runtime>>>>,
+          std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<tokio_postgres::Client>>>>,
+          std::sync::Arc<tokio::sync::Semaphore>,
+          std::sync::Arc<std::sync::atomic::AtomicBool>,
+          std::cell::RefCell<Option<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>>,
+          std::cell::RefCell<String>,
+        );
+        if let Some(state) = ({dock}).downcast_ref::<PgPoolState>() {
+          let _ = state.7.borrow_mut().take();
         }
       }
   case swift
@@ -908,31 +1874,64 @@ bind pg-discard-client-host
         throw UnsupportedOperationException("PostgreSQL native driver is not yet implemented on Kotlin")
       }
 
-bind pg-close-host, take dock, like dynamic
+bind pg-close-host, mark async
+  mark private
+  take dock, like dynamic
   like void
   case node
     role typescript
-      (await (async () => {
-        if (({dock})?.pool && typeof ({dock}).pool.end === "function") {
-          await ({dock}).pool.end();
-          ({dock}).pool = null;
+      (async () => {
+        if ({dock} && typeof ({dock}).closePool === "function") {
+          await ({dock}).closePool();
         }
-      })())
+      })()
   case browser
     role typescript
-      (() => {
+      (async () => {
         throw new Error("PostgreSQL connections are not available in a browser runtime");
       })()
   case cloudflare
     role typescript
-      (() => {
+      (async () => {
         throw new Error("Direct PostgreSQL connections are not available in Cloudflare Workers (use Hyperdrive or D1)");
       })()
   case rust
     role rust
       {
-        if let Some(state) = ({dock}).downcast_ref::<(String, i64, i64, std::cell::RefCell<Option<(tokio::runtime::Runtime, tokio_postgres::Client)>>, std::cell::RefCell<String>)>() {
-          *state.3.borrow_mut() = None;
+        let __pg_dock = ({dock}).clone();
+        async move {
+          type PgPoolState = (
+            String,
+            i64,
+            i64,
+            std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<tokio::runtime::Runtime>>>>,
+            std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<tokio_postgres::Client>>>>,
+            std::sync::Arc<tokio::sync::Semaphore>,
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+            std::cell::RefCell<Option<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>>,
+            std::cell::RefCell<String>,
+          );
+          if let Some(state) = __pg_dock.downcast_ref::<PgPoolState>() {
+            state.6.store(true, std::sync::atomic::Ordering::SeqCst);
+            state.5.close();
+            let _ = state.7.borrow_mut().take();
+            if let Ok(mut idle_vec) = state.4.lock() {
+              idle_vec.clear();
+            }
+            let taken_rt = match state.3.lock() {
+              Ok(mut guard) => guard.take(),
+              Err(_) => None,
+            };
+            if let Some(arc_rt) = taken_rt {
+              if tokio::runtime::Handle::try_current().is_ok() {
+                std::thread::spawn(move || {
+                  drop(arc_rt);
+                });
+              } else {
+                drop(arc_rt);
+              }
+            }
+          }
         }
       }
   case swift

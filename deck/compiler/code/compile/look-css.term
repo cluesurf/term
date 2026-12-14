@@ -1998,14 +1998,57 @@ task record-face-classes
               bind scope, scope
               bind state, state
 
+# Wrap a block of CSS lines inside `@scope ([data-term-scope="<scope>"]) { ... }`,
+# indenting each non-empty line by two spaces.
+task indent-css-block
+  take raw, like text
+
+  like text
+
+  mark private
+
+  flex indented, make list
+  walk split(raw, '\n')
+    take line
+    fork test, is-equal(trim(line), '')
+      hold
+        push(indented, '')
+      miss
+        push(indented, '  {line}')
+  back join(indented, '\n')
+
+task is-unscoped-base-group
+  take group, like node
+
+  like boolean
+
+  mark private
+
+  flex which, arg-name(group, 0)
+  fork test
+    or is-equal(which, 'font-face')
+      or(is-equal(which, 'keyframes'), is-equal(which, 'layers'))
+    hold
+      back true
+  fork test, and(is-equal(which, 'style'), face-has-mark(group, 'global'))
+    hold
+      back true
+  back false
+
 # Emit CSS directly from a pre-lowered typed `look-sheet` IR so callers sharing
 # `lower-look-ir` between CSS, native tables, and diagnostics parse and lower once.
+# `scope-mode` controls scoping when `scope` is non-empty:
+#
+# - `'where'` (default): `:where([data-term-scope="<scope>"]) .name-<scope>`
+# - `'at-scope'`: native CSS `@scope ([data-term-scope="<scope>"]) { .name { ... } }`
+# - `'dual'`: native `@scope` plus `@supports not (selector(:scope))` `:where(...)` fallback
 task compile-look-css-from-sheet
   take sheet, like look-sheet
   take only, like list, like text
     fall make list
   take restricted, like boolean, fall false
   take scope, like text, fall ''
+  take scope-mode, like text, fall 'where'
 
   like text
 
@@ -2026,13 +2069,23 @@ task compile-look-css-from-sheet
             push(dark-lines, '  --{entry.name}: {entry.rendered};')
           miss
             push(root-lines, '  --{entry.name}: {entry.rendered};')
-  flex blocks, make list
+  flex global-blocks, make list
+  flex scoped-blocks, make list
+  flex fallback-blocks, make list
+
   fork test, is-above(root-lines.length, 0)
     hold
-      push(blocks, ':root \{\n{join(root-lines, '\n')}\n\}')
+      push(global-blocks, ':root \{\n{join(root-lines, '\n')}\n\}')
   fork test, is-above(dark-lines.length, 0)
     hold
-      push(blocks, '.dark \{\n{join(dark-lines, '\n')}\n\}')
+      push(global-blocks, '.dark \{\n{join(dark-lines, '\n')}\n\}')
+
+  flex use-at-scope
+    and is-unequal(scope, '')
+      or(is-equal(scope-mode, 'at-scope'), is-equal(scope-mode, 'dual'))
+  flex use-dual
+    and is-unequal(scope, '')
+      is-equal(scope-mode, 'dual')
 
   walk groups
     take group
@@ -2045,51 +2098,102 @@ task compile-look-css-from-sheet
             and(not(is-safelisted-face(group)), not(has-text(only, face-name)))
           hold
             turn next
-        flex written, emit-face(group, host-tokens, scope)
-        fork test, is-unequal(written, '')
+        fork test, and(use-at-scope, not(face-has-mark(group, 'global')))
           hold
-            push(blocks, written)
+            flex inner-written, emit-face(group, host-tokens, '')
+            fork test, is-unequal(inner-written, '')
+              hold
+                push(scoped-blocks, inner-written)
+            fork test, use-dual
+              hold
+                flex fallback-written, emit-face(group, host-tokens, scope)
+                fork test, is-unequal(fallback-written, '')
+                  hold
+                    push(fallback-blocks, fallback-written)
+          miss
+            flex written, emit-face(group, host-tokens, scope)
+            fork test, is-unequal(written, '')
+              hold
+                push(global-blocks, written)
         turn next
     fork test, is-equal(name, 'tone')
       hold
         flex written, emit-tone(group, host-tokens)
         fork test, is-unequal(written, '')
           hold
-            push(blocks, written)
+            push(global-blocks, written)
         turn next
     fork test, is-equal(name, 'base')
       hold
-        flex written
-          emit-base
-            bind group, group
-            bind tokens, host-tokens
-            bind only, only
-            bind restricted, restricted
-            bind scope, scope
-        fork test, is-unequal(written, '')
+        fork test, and(use-at-scope, not(is-unscoped-base-group(group)))
           hold
-            push(blocks, written)
+            flex inner-base
+              emit-base
+                bind group, group
+                bind tokens, host-tokens
+                bind only, only
+                bind restricted, restricted
+                bind scope, ''
+            fork test, is-unequal(inner-base, '')
+              hold
+                push(scoped-blocks, inner-base)
+            fork test, use-dual
+              hold
+                flex fallback-base
+                  emit-base
+                    bind group, group
+                    bind tokens, host-tokens
+                    bind only, only
+                    bind restricted, restricted
+                    bind scope, scope
+                fork test, is-unequal(fallback-base, '')
+                  hold
+                    push(fallback-blocks, fallback-base)
+          miss
+            flex written
+              emit-base
+                bind group, group
+                bind tokens, host-tokens
+                bind only, only
+                bind restricted, restricted
+                bind scope, scope
+            fork test, is-unequal(written, '')
+              hold
+                push(global-blocks, written)
+
+  flex blocks, make list
+  walk global-blocks
+    take b
+    push(blocks, b)
+  fork test, is-above(scoped-blocks.length, 0)
+    hold
+      flex scoped-inner, indent-css-block(join(scoped-blocks, '\n\n'))
+      push(blocks, '@scope ([data-term-scope="{scope}"]) \{\n{scoped-inner}\n\}')
+  fork test, is-above(fallback-blocks.length, 0)
+    hold
+      flex fallback-inner, indent-css-block(join(fallback-blocks, '\n\n'))
+      push(blocks, '@supports not (selector(:scope)) \{\n{fallback-inner}\n\}')
   back '{join(blocks, '\n\n')}\n'
 
 # compile a `.term` look sheet into a CSS stylesheet via the shared typed `look-ir`.
 # With `restricted`, this is the JIT purge: emit only the `face` rules whose class
 # name is in `only` (matched by FULL name) or marked `global`/`keep`/`safe`. Every
 # non-`face` block (`host`, `base ...`, `tone`) is always emitted (design tokens,
-# resets, fonts, keyframes, and at-rules). When `scope` is non-empty, `face` and
-# `base style` selectors are deterministically scoped under
-# `[data-term-scope="<scope>"]` and `.name-<scope>` while `:root` / `.dark` design
-# tokens and `mark global` rules stay unscoped.
+# resets, fonts, keyframes, and at-rules). When `scope` is non-empty, `scope-mode`
+# chooses `:where([data-term-scope="<scope>"])` (`'where'`, default), native CSS
+# `@scope ([data-term-scope="<scope>"])` (`'at-scope'`), or both (`'dual'`).
 task compile-look-css
   take source, like token-source
   take only, like list, like text
     fall make list
   take restricted, like boolean, fall false
   take scope, like text, fall ''
+  take scope-mode, like text, fall 'where'
 
   like text
 
   flex sheet, lower-look-ir(source)
-  back compile-look-css-from-sheet(sheet, only, restricted, scope)
+  back compile-look-css-from-sheet(sheet, only, restricted, scope, scope-mode)
 
 # Compile a `.term` look sheet for a component module, returning its deterministic
 # scope identifier, scoped CSS, and logical-to-scoped class name map.
@@ -2099,6 +2203,7 @@ task compile-look-css-scoped
   take only, like list, like text
     fall make list
   take restricted, like boolean, fall false
+  take scope-mode, like text, fall 'where'
 
   like scoped-look
 
@@ -2119,18 +2224,41 @@ task compile-look-css-scoped
           bind class-map, class-map
   flex groups, sheet.groups
   flex map-state, make class-map-state, bind entries, class-map
+  flex map-scope, scope
+  fork test, is-equal(scope-mode, 'at-scope')
+    hold
+      save map-scope, ''
   record-face-classes
     bind groups, groups
     bind only, only
     bind restricted, restricted
-    bind scope, scope
+    bind scope, map-scope
     bind state, map-state
-  flex css, compile-look-css-from-sheet(sheet, only, restricted, scope)
+  flex css, compile-look-css-from-sheet(sheet, only, restricted, scope, scope-mode)
   back
     make scoped-look
       bind scope, scope
       bind css, css
       bind class-map, map-state.entries
+
+# Compile a `.term` look sheet using native CSS `@scope ([data-term-scope=...])`,
+# optionally including a `:where([data-term-scope=...])` `@supports` fallback when
+# `fallback-where` is true, while preserving JIT purging.
+task compile-look-css-at-scope
+  take source, like token-source
+  take scope-key, like text, fall ''
+  take only, like list, like text
+    fall make list
+  take restricted, like boolean, fall false
+  take fallback-where, like boolean, fall false
+
+  like scoped-look
+
+  flex mode, 'at-scope'
+  fork test, fallback-where
+    hold
+      save mode, 'dual'
+  back compile-look-css-scoped(source, scope-key, only, restricted, mode)
 
 # ── refusals ──
 # the color spaces a `tint` may name, and how many components each takes, `none`

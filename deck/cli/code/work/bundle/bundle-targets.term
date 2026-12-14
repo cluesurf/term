@@ -1,0 +1,1008 @@
+# Multi-target production bundle planners and static-export safety auditor for
+# `term bundle --target <cloudflare|node|rust|static|vercel>`.
+#
+# Pure planning and build-time route verification live here so both
+# `worker-casting.term` and pure-Term test suites share the exact same target
+# matrix, static private-loader refusal rules, and emitted artifact layouts.
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find join, name list-join
+  find contains, name list-contains
+
+load @term/base/hash
+  find hash
+  find set, name hash-set
+  find has, name hash-has
+  find get-or, name hash-get-or
+  find entries, name hash-entries
+
+load @term/base/pair
+  find pair
+
+load @term/base/text
+  find split
+  find trim
+  find starts-with
+  find ends-with
+  find index-of
+  find substring
+  find rune-count
+  find contains, name text-contains
+  find to-lower-case
+  find replace-all
+
+load @term/base/json
+  find parse, name json-parse
+  find format, name json-stringify
+  find make-object, name json-object
+  find make-array, name json-array
+  find set-field, name json-set
+  find push-item, name json-push
+  find from-text, name json-text
+  find from-number, name json-number
+  find from-boolean, name json-boolean
+  find is-object, name json-is-object
+  find is-text, name json-is-text
+  find as-text, name json-as-text
+  find get-field, name json-field
+  find object-keys, name json-keys
+
+load @term/base/json/indent
+  find stringify-indented
+
+load @term/base/float
+  find to-decimal
+
+load @term/compiler/dev/unified-server
+  find mime-type-for-path
+  find normalize-request-path
+
+# One build-time violation refusing static HTML export for a route.
+form static-route-violation
+  link route, like text
+  link reason, like text
+  link detail, like text
+
+# Result of auditing an app source for static-export eligibility.
+form static-audit-result
+  link ok, like boolean
+  link static-routes, like list, like text
+  link violations, like list, like static-route-violation
+
+# One file artifact produced by a target bundle planner.
+form bundle-artifact
+  link relative-path, like text
+  link content, like text
+
+# Complete deployable target artifact plan.
+form bundle-plan
+  link target, like text
+  link output-directory, like text
+  link next-command, like text
+  link verdict, like text
+  link artifacts, like list, like bundle-artifact
+
+# Outcome of dispatching `term bundle --target <target>`.
+form bundle-dispatch-result
+  mark tag, name kind
+  case dispatch-ok
+    link plan, like bundle-plan
+  case dispatch-refused
+    link reason, like text
+    link violations, like list, like static-route-violation
+
+# All five supported production deployment targets for `term bundle --target`.
+task supported-bundle-targets
+  like list, like text
+
+  flex targets, like list, like text
+    make list
+  targets.push('cloudflare')
+  targets.push('node')
+  targets.push('rust')
+  targets.push('static')
+  targets.push('vercel')
+  back targets
+
+task is-supported-bundle-target
+  take target, like text
+
+  like boolean
+
+  firm normalized, to-lower-case(trim(target))
+  back list-contains(supported-bundle-targets(), normalized)
+
+task normalize-bundle-target
+  take target, like text
+
+  like text
+
+  firm lowered, to-lower-case(trim(target))
+
+  fork test, is-equal(lowered, '')
+    hold
+      back 'cloudflare'
+  back lowered
+
+# Inspect a body snippet for private/session markers that cannot be safely
+# pre-rendered into shared public static HTML.
+task detect-private-marker
+  take lowered-text, like text
+
+  like text
+
+  mark private
+
+  fork test, text-contains(lowered-text, 'mark private')
+    hold
+      back 'route or loader declares `mark private`'
+  fork test
+    or text-contains(lowered-text, 'cache private')
+      or(text-contains(lowered-text, 'cache \'private\''), text-contains(lowered-text, 'cache: private'))
+    hold
+      back 'route declares private cache scope'
+  fork test, text-contains(lowered-text, 'private-loader')
+    hold
+      back 'route invokes a private loader'
+  fork test
+    or text-contains(lowered-text, 'read-session')
+      or(text-contains(lowered-text, 'current-session'), text-contains(lowered-text, 'auth-session'))
+    hold
+      back 'route depends on user session state'
+  fork test
+    or text-contains(lowered-text, 'session-user')
+      or(text-contains(lowered-text, 'require-session'), text-contains(lowered-text, 'authenticated-user'))
+    hold
+      back 'route depends on authenticated session identity'
+  fork test
+    or text-contains(lowered-text, 'load-session')
+      text-contains(lowered-text, 'get-session')
+    hold
+      back 'route loads per-user session state'
+  back ''
+
+# Inspect a body snippet for per-request cookies, headers, or live-only markers.
+task detect-request-scoped-marker
+  take lowered-text, like text
+
+  like text
+
+  mark private
+
+  fork test
+    or text-contains(lowered-text, 'read-cookie')
+      or(text-contains(lowered-text, 'set-cookie'), text-contains(lowered-text, 'request-cookie'))
+    hold
+      back 'route depends on request cookies'
+  fork test
+    or text-contains(lowered-text, 'request-header')
+      or(text-contains(lowered-text, 'request.headers'), text-contains(lowered-text, 'authorization'))
+    hold
+      back 'route inspects per-request HTTP headers'
+  fork test
+    or text-contains(lowered-text, 'request-scoped')
+      or(text-contains(lowered-text, 'per-request'), text-contains(lowered-text, 'dynamic-only'))
+    hold
+      back 'route or loader is marked request-scoped'
+  fork test
+    or text-contains(lowered-text, 'cache live')
+      or(text-contains(lowered-text, 'cache \'live\''), text-contains(lowered-text, 'cache: live'))
+    hold
+      back 'route declares live non-static cache scope'
+  fork test, text-contains(lowered-text, 'csrf')
+    hold
+      back 'route depends on per-request CSRF token state'
+  back ''
+
+# Inspect a route block for mutating HTTP verbs unsupported by static export.
+task detect-mutating-verb
+  take lowered-body, like text
+
+  like text
+
+  mark private
+
+  walk split(lowered-body, '\n')
+    take raw-line, like text
+    firm trimmed, trim(raw-line)
+    fork test, or(is-equal(trimmed, 'task post'), starts-with(trimmed, 'task post '))
+      hold
+        back 'POST'
+    fork test, or(is-equal(trimmed, 'task put'), starts-with(trimmed, 'task put '))
+      hold
+        back 'PUT'
+    fork test, or(is-equal(trimmed, 'task patch'), starts-with(trimmed, 'task patch '))
+      hold
+        back 'PATCH'
+    fork test, or(is-equal(trimmed, 'task delete'), starts-with(trimmed, 'task delete '))
+      hold
+        back 'DELETE'
+  back ''
+
+# Collect top-level `task <name>` bodies so a route calling a private or
+# request-scoped helper loader is caught at build time.
+task collect-helper-bodies
+  take source-text, like text
+
+  like hash
+    like text
+    like text
+
+  mark private
+
+  flex bodies
+    like hash
+      like text
+      like text
+    make hash
+  flex current-name, ''
+  flex current-lines, like list, like text
+    make list
+
+  walk split(source-text, '\n')
+    take raw-line, like text
+    firm trimmed, trim(raw-line)
+    firm is-top-level
+      and not(starts-with(raw-line, ' '))
+        and(is-unequal(trimmed, ''), not(starts-with(trimmed, '#')))
+
+    fork test, is-top-level
+      hold
+        fork test, is-unequal(current-name, '')
+          hold
+            hash-set(bodies, current-name, to-lower-case(list-join(current-lines, '\n')))
+            save current-name, ''
+            save current-lines, make list
+        fork test, starts-with(trimmed, 'task ')
+          hold
+            firm after-task, trim(substring(trimmed, 5))
+            firm space-at, index-of(after-task, ' ', 0)
+            flex task-name, after-task
+            fork test, is-minimum(space-at, 0)
+              hold
+                save task-name, substring(after-task, 0, space-at)
+            save current-name, to-lower-case(task-name)
+            save current-lines, make list
+            current-lines.push(raw-line)
+      miss
+        fork test, is-unequal(current-name, '')
+          hold
+            current-lines.push(raw-line)
+
+  fork test, is-unequal(current-name, '')
+    hold
+      hash-set(bodies, current-name, to-lower-case(list-join(current-lines, '\n')))
+  back bodies
+
+task audit-one-static-route
+  take route-path, like text
+  take route-body, like text
+  take helper-bodies
+    like hash
+      like text
+      like text
+  take has-path-enumerator, like boolean
+  take violations, like list, like static-route-violation
+
+  like void
+
+  mark private
+
+  firm lowered, to-lower-case(route-body)
+  firm private-hit, detect-private-marker(lowered)
+
+  fork test, is-unequal(private-hit, '')
+    hold
+      violations.push
+        make static-route-violation
+          bind route, route-path
+          bind reason, 'private-loader'
+          bind detail, private-hit
+
+  firm request-hit, detect-request-scoped-marker(lowered)
+
+  fork test, is-unequal(request-hit, '')
+    hold
+      violations.push
+        make static-route-violation
+          bind route, route-path
+          bind reason, 'request-scoped-loader'
+          bind detail, request-hit
+
+  firm mutating-verb, detect-mutating-verb(lowered)
+
+  fork test, is-unequal(mutating-verb, '')
+    hold
+      violations.push
+        make static-route-violation
+          bind route, route-path
+          bind reason, 'mutating-handler'
+          bind detail, 'static export cannot host HTTP {mutating-verb} handler'
+
+  fork test
+    and or(text-contains(route-path, '/:'), text-contains(route-path, '/*'))
+      not(has-path-enumerator)
+    hold
+      violations.push
+        make static-route-violation
+          bind route, route-path
+          bind reason, 'unenumerated-dynamic-route'
+          bind detail, 'dynamic route {route-path} requires a static-paths enumerator for static export'
+
+  # Check 1-hop helper loaders invoked by this route so hidden session or
+  # private loaders cannot bypass static-export refusal.
+  walk hash-entries(helper-bodies)
+    take entry, like pair, like text, like text
+    firm helper-name, entry.first
+    firm helper-body, entry.second
+    fork test
+      and is-unequal(helper-name, '')
+        text-contains(lowered, helper-name)
+      hold
+        firm helper-private, detect-private-marker(helper-body)
+        fork test, is-unequal(helper-private, '')
+          hold
+            violations.push
+              make static-route-violation
+                bind route, route-path
+                bind reason, 'private-loader'
+                bind detail, 'calls loader `{helper-name}` ({helper-private})'
+        firm helper-request, detect-request-scoped-marker(helper-body)
+        fork test, is-unequal(helper-request, '')
+          hold
+            violations.push
+              make static-route-violation
+                bind route, route-path
+                bind reason, 'request-scoped-loader'
+                bind detail, 'calls loader `{helper-name}` ({helper-request})'
+
+# Build-time fail-closed audit for `term bundle --target static`: refuses any
+# route whose handler or loader depends on private, session, cookie, header,
+# request-scoped, mutating, or unenumerated dynamic runtime state.
+task audit-static-routes-source
+  take source-text, like text
+
+  like static-audit-result
+
+  firm lowered-all, to-lower-case(source-text)
+  firm has-path-enumerator
+    or text-contains(lowered-all, 'static-paths')
+      or(text-contains(lowered-all, 'prerender-paths'), text-contains(lowered-all, 'enumerate-paths'))
+  firm helper-bodies, collect-helper-bodies(source-text)
+  flex static-routes, like list, like text
+    make list
+  flex violations, like list, like static-route-violation
+    make list
+  flex current-route, ''
+  flex current-lines, like list, like text
+    make list
+
+  walk split(source-text, '\n')
+    take raw-line, like text
+    firm trimmed, trim(raw-line)
+
+    fork test, starts-with(trimmed, 'hook /')
+      hold
+        fork test, is-unequal(current-route, '')
+          hold
+            audit-one-static-route current-route
+              list-join(current-lines, '\n')
+              helper-bodies
+              has-path-enumerator
+              violations
+        firm after-hook, trim(substring(trimmed, 5))
+        firm space-at, index-of(after-hook, ' ', 0)
+        flex route-path, after-hook
+        fork test, is-minimum(space-at, 0)
+          hold
+            save route-path, substring(after-hook, 0, space-at)
+        save current-route, normalize-request-path(route-path)
+        fork test, not(list-contains(static-routes, current-route))
+          hold
+            static-routes.push(current-route)
+        save current-lines, make list
+        current-lines.push(raw-line)
+        turn next
+
+    fork test, is-unequal(current-route, '')
+      hold
+        fork test
+          and not(starts-with(raw-line, ' '))
+            and(is-unequal(trimmed, ''), not(starts-with(trimmed, '#')))
+          hold
+            audit-one-static-route current-route
+              list-join(current-lines, '\n')
+              helper-bodies
+              has-path-enumerator
+              violations
+            save current-route, ''
+            save current-lines, make list
+          miss
+            current-lines.push(raw-line)
+
+  fork test, is-unequal(current-route, '')
+    hold
+      audit-one-static-route current-route
+        list-join(current-lines, '\n')
+        helper-bodies
+        has-path-enumerator
+        violations
+
+  # If the file has no explicit `hook /...` declarations, still audit the whole
+  # file for private/session/request-scoped markers before allowing static export.
+  fork test, is-equal(static-routes.length, 0)
+    hold
+      audit-one-static-route '/'
+        source-text
+        helper-bodies
+        has-path-enumerator
+        violations
+      static-routes.push('/')
+
+  back
+    make static-audit-result
+      bind ok, is-equal(violations.length, 0)
+      bind static-routes, static-routes
+      bind violations, violations
+
+task sanitize-rust-crate-name
+  take app-name, like text
+
+  like text
+
+  mark private
+
+  flex cleaned, to-lower-case(trim(app-name))
+  save cleaned, replace-all(cleaned, ' ', '_')
+  save cleaned, replace-all(cleaned, '-', '_')
+  save cleaned, replace-all(cleaned, '/', '_')
+
+  fork test, is-equal(cleaned, '')
+    hold
+      back 'term_site'
+  back cleaned
+
+task static-html-relative-path
+  take route-path, like text
+
+  like text
+
+  firm normalized, normalize-request-path(route-path)
+
+  fork test, is-equal(normalized, '/')
+    hold
+      back 'index.html'
+  firm without-slash, substring(normalized, 1)
+  back '{without-slash}/index.html'
+
+# Resolve a logical asset path against `asset-manifest.json` so emitted HTML
+# references content-hashed `/base/<hashed>` URLs whenever present.
+task manifest-asset-url
+  take asset-manifest-json, like text
+  take logical-path, like text
+
+  like text
+
+  fork test, is-unequal(trim(asset-manifest-json), '')
+    hold
+      fork
+        mark unsafe
+        firm parsed, json-parse(asset-manifest-json)
+        fork test, json-is-object(parsed)
+          hold
+            firm value, json-field(parsed, logical-path)
+            fork test, json-is-text(value)
+              hold
+                firm hashed, json-as-text(value)
+                fork test, starts-with(hashed, '/')
+                  hold
+                    back hashed
+                back '/base/{hashed}'
+      halt take
+        take problem
+        flex ignored, problem
+  back '/base/{logical-path}'
+
+# Plan standalone Node ESM production server artifacts (`dist/node/`).
+task plan-node-bundle
+  take app-name, like text
+  take asset-manifest-json, like text
+  take import-map-json, like text
+  take has-source-map, like boolean
+
+  like bundle-plan
+
+  flex artifacts, like list, like bundle-artifact
+    make list
+
+  flex pkg, json-object()
+  json-set(pkg, 'name', json-text(app-name))
+  json-set(pkg, 'private', json-boolean(true))
+  json-set(pkg, 'type', json-text('module'))
+  json-set(pkg, 'main', json-text('./server.mjs'))
+  flex scripts, json-object()
+  flex start-command, 'node ./server.mjs'
+  fork test, has-source-map
+    hold
+      save start-command, 'node --enable-source-maps ./server.mjs'
+  json-set(scripts, 'start', json-text(start-command))
+  json-set(pkg, 'scripts', scripts)
+
+  artifacts.push
+    make bundle-artifact
+      bind relative-path, 'package.json'
+      bind content, '{stringify-indented(pkg, 2)}\n'
+
+  flex server-lines, like list, like text
+    make list
+  server-lines.push('// GENERATED by `term bundle --target node`. Standalone ESM production server.')
+  server-lines.push('import \{ createServer \} from "node:http"')
+  server-lines.push('import \{ existsSync, readFileSync \} from "node:fs"')
+  server-lines.push('import \{ extname, join, resolve \} from "node:path"')
+  server-lines.push('import \{ fileURLToPath \} from "node:url"')
+  server-lines.push('import * as app from "./app.mjs"')
+  server-lines.push('')
+  server-lines.push('const rootDirectory = fileURLToPath(new URL(".", import.meta.url))')
+  server-lines.push('const publicBaseDirectory = join(rootDirectory, "public", "base")')
+  server-lines.push('const port = Number(process.env.PORT ?? "3000")')
+  server-lines.push('const host = process.env.HOST ?? "0.0.0.0"')
+  server-lines.push('')
+  server-lines.push('const mimeTypes = \{')
+  server-lines.push('  ".js": "text/javascript; charset=UTF-8",')
+  server-lines.push('  ".mjs": "text/javascript; charset=UTF-8",')
+  server-lines.push('  ".css": "text/css; charset=UTF-8",')
+  server-lines.push('  ".map": "application/json; charset=UTF-8",')
+  server-lines.push('  ".json": "application/json; charset=UTF-8",')
+  server-lines.push('  ".svg": "image/svg+xml",')
+  server-lines.push('  ".png": "image/png",')
+  server-lines.push('  ".webp": "image/webp",')
+  server-lines.push('  ".woff2": "font/woff2",')
+  server-lines.push('  ".html": "text/html; charset=UTF-8",')
+  server-lines.push('\}')
+  server-lines.push('')
+  server-lines.push('const worker = await app.boot("", 0)')
+  server-lines.push('')
+  server-lines.push('const server = createServer(async (incoming, outgoing) => \{')
+  server-lines.push('  const rawUrl = incoming.url ?? "/"')
+  server-lines.push('  const url = new URL(rawUrl, `http://$\{incoming.headers.host ?? "localhost"\}`)')
+  server-lines.push('  if ((incoming.method === "GET" || incoming.method === "HEAD") && url.pathname.startsWith("/base/")) \{')
+  server-lines.push('    const relativeAsset = url.pathname.slice(6)')
+  server-lines.push('    if (!relativeAsset.includes("..") && !relativeAsset.includes("\\\\")) \{')
+  server-lines.push('      const filePath = resolve(publicBaseDirectory, relativeAsset)')
+  server-lines.push('      if (filePath.startsWith(publicBaseDirectory) && existsSync(filePath)) \{')
+  server-lines.push('        const contentType = mimeTypes[extname(filePath).toLowerCase()] ?? "application/octet-stream"')
+  server-lines.push('        const body = readFileSync(filePath)')
+  server-lines.push('        outgoing.writeHead(200, \{')
+  server-lines.push('          "content-type": contentType,')
+  server-lines.push('          "cache-control": "public, max-age=31536000, immutable",')
+  server-lines.push('        \})')
+  server-lines.push('        outgoing.end(incoming.method === "HEAD" ? undefined : body)')
+  server-lines.push('        return')
+  server-lines.push('      \}')
+  server-lines.push('    \}')
+  server-lines.push('  \}')
+  server-lines.push('  const chunks = []')
+  server-lines.push('  if (incoming.method !== "GET" && incoming.method !== "HEAD") \{')
+  server-lines.push('    for await (const chunk of incoming) chunks.push(chunk)')
+  server-lines.push('  \}')
+  server-lines.push('  const requestInit = \{ method: incoming.method ?? "GET", headers: incoming.headers \}')
+  server-lines.push('  if (chunks.length > 0) requestInit.body = Buffer.concat(chunks)')
+  server-lines.push('  const response = await worker.fetch(new Request(url, requestInit))')
+  server-lines.push('  const headers = \{\}')
+  server-lines.push('  response.headers.forEach((value, key) => \{ headers[key] = value \})')
+  server-lines.push('  outgoing.writeHead(response.status, headers)')
+  server-lines.push('  const buffer = Buffer.from(await response.arrayBuffer())')
+  server-lines.push('  outgoing.end(incoming.method === "HEAD" ? undefined : buffer)')
+  server-lines.push('\})')
+  server-lines.push('')
+  server-lines.push('server.listen(port, host)')
+  server-lines.push('')
+
+  artifacts.push
+    make bundle-artifact
+      bind relative-path, 'server.mjs'
+      bind content, list-join(server-lines, '\n')
+
+  back
+    make bundle-plan
+      bind target, 'node'
+      bind output-directory, 'dist/node'
+      bind next-command, 'node --enable-source-maps dist/node/server.mjs'
+      bind verdict, 'Bundled standalone Node ESM server'
+      bind artifacts, artifacts
+
+# Plan self-contained Rust crate with embedded `/base/` static assets and zero
+# Node runtime dependency (`dist/rust/`).
+task plan-rust-bundle
+  take app-name, like text
+  take asset-entries, like list, like text
+
+  like bundle-plan
+
+  firm crate-name, sanitize-rust-crate-name(app-name)
+  flex artifacts, like list, like bundle-artifact
+    make list
+
+  flex cargo-lines, like list, like text
+    make list
+  cargo-lines.push('# GENERATED by `term bundle --target rust`. Self-contained crate with zero Node dependency.')
+  cargo-lines.push('[package]')
+  cargo-lines.push('name = "{crate-name}"')
+  cargo-lines.push('version = "0.1.0"')
+  cargo-lines.push('edition = "2021"')
+  cargo-lines.push('')
+  cargo-lines.push('[profile.release]')
+  cargo-lines.push('lto = true')
+  cargo-lines.push('codegen-units = 1')
+  cargo-lines.push('strip = true')
+  cargo-lines.push('')
+
+  artifacts.push
+    make bundle-artifact
+      bind relative-path, 'Cargo.toml'
+      bind content, list-join(cargo-lines, '\n')
+
+  flex asset-lines, like list, like text
+    make list
+  asset-lines.push('// GENERATED by `term bundle --target rust`. Embedded `/base/` static asset table.')
+  asset-lines.push('pub struct EmbeddedAsset \{')
+  asset-lines.push('    pub route_path: &\'static str,')
+  asset-lines.push('    pub content_type: &\'static str,')
+  asset-lines.push('    pub bytes: &\'static [u8],')
+  asset-lines.push('\}')
+  asset-lines.push('')
+  asset-lines.push('pub const EMBEDDED_ASSETS: &[EmbeddedAsset] = &[')
+
+  walk asset-entries
+    take relative-asset, like text
+    fork test, is-unequal(trim(relative-asset), '')
+      hold
+        firm mime, mime-type-for-path(relative-asset)
+        asset-lines.push('    EmbeddedAsset \{')
+        asset-lines.push('        route_path: "/base/{relative-asset}",')
+        asset-lines.push('        content_type: "{mime}",')
+        asset-lines.push('        bytes: include_bytes!("../assets/{relative-asset}"),')
+        asset-lines.push('    \},')
+
+  asset-lines.push('];')
+  asset-lines.push('')
+  asset-lines.push('pub fn lookup_asset(path: &str) -> Option<&\'static EmbeddedAsset> \{')
+  asset-lines.push('    EMBEDDED_ASSETS.iter().find(|entry| entry.route_path == path)')
+  asset-lines.push('\}')
+  asset-lines.push('')
+
+  artifacts.push
+    make bundle-artifact
+      bind relative-path, 'src/assets.rs'
+      bind content, list-join(asset-lines, '\n')
+
+  flex main-lines, like list, like text
+    make list
+  main-lines.push('// GENERATED by `term bundle --target rust`. Zero-Node HTTP server serving embedded `/base/` assets.')
+  main-lines.push('mod assets;')
+  main-lines.push('')
+  main-lines.push('use std::env;')
+  main-lines.push('use std::io::\{Read, Write\};')
+  main-lines.push('use std::net::\{TcpListener, TcpStream\};')
+  main-lines.push('')
+  main-lines.push('fn handle_connection(mut stream: TcpStream) \{')
+  main-lines.push('    let mut buffer = [0_u8; 8192];')
+  main-lines.push('    let read_count = match stream.read(&mut buffer) \{')
+  main-lines.push('        Ok(count) if count > 0 => count,')
+  main-lines.push('        _ => return,')
+  main-lines.push('    \};')
+  main-lines.push('    let request_text = String::from_utf8_lossy(&buffer[..read_count]);')
+  main-lines.push('    let first_line = request_text.lines().next().unwrap_or("");')
+  main-lines.push('    let mut parts = first_line.split_whitespace();')
+  main-lines.push('    let _method = parts.next().unwrap_or("GET");')
+  main-lines.push('    let raw_path = parts.next().unwrap_or("/");')
+  main-lines.push('    let path = raw_path.split(\'?\').next().unwrap_or("/");')
+  main-lines.push('')
+  main-lines.push('    if let Some(asset) = assets::lookup_asset(path) \{')
+  main-lines.push('        let header = format!(')
+  main-lines.push('            "HTTP/1.1 200 OK\\r\\nContent-Type: \{\}\\r\\nCache-Control: public, max-age=31536000, immutable\\r\\nContent-Length: \{\}\\r\\nConnection: close\\r\\n\\r\\n",')
+  main-lines.push('            asset.content_type,')
+  main-lines.push('            asset.bytes.len()')
+  main-lines.push('        );')
+  main-lines.push('        let _ = stream.write_all(header.as_bytes());')
+  main-lines.push('        let _ = stream.write_all(asset.bytes);')
+  main-lines.push('        return;')
+  main-lines.push('    \}')
+  main-lines.push('')
+  main-lines.push('    if path == "/health" \{')
+  main-lines.push('        let body = b"ok";')
+  main-lines.push('        let header = format!("HTTP/1.1 200 OK\\r\\nContent-Type: text/plain; charset=UTF-8\\r\\nContent-Length: \{\}\\r\\nConnection: close\\r\\n\\r\\n", body.len());')
+  main-lines.push('        let _ = stream.write_all(header.as_bytes());')
+  main-lines.push('        let _ = stream.write_all(body);')
+  main-lines.push('        return;')
+  main-lines.push('    \}')
+  main-lines.push('')
+  main-lines.push('    let html = "<!doctype html><html><head><meta charset=\\"utf-8\\" /><title>term rust</title></head><body><div id=\\"app\\"></div><script type=\\"module\\" src=\\"/base/boot.js\\"></script></body></html>";')
+  main-lines.push('    let header = format!(')
+  main-lines.push('        "HTTP/1.1 200 OK\\r\\nContent-Type: text/html; charset=UTF-8\\r\\nContent-Length: \{\}\\r\\nConnection: close\\r\\n\\r\\n",')
+  main-lines.push('        html.len()')
+  main-lines.push('    );')
+  main-lines.push('    let _ = stream.write_all(header.as_bytes());')
+  main-lines.push('    let _ = stream.write_all(html.as_bytes());')
+  main-lines.push('\}')
+  main-lines.push('')
+  main-lines.push('fn main() \{')
+  main-lines.push('    let port = env::var("PORT").unwrap_or_else(|_| "3000".to_string());')
+  main-lines.push('    let address = format!("0.0.0.0:\{\}", port);')
+  main-lines.push('    let listener = TcpListener::bind(&address).expect("failed to bind TCP listener");')
+  main-lines.push('    for incoming in listener.incoming().flatten() \{')
+  main-lines.push('        handle_connection(incoming);')
+  main-lines.push('    \}')
+  main-lines.push('\}')
+  main-lines.push('')
+
+  artifacts.push
+    make bundle-artifact
+      bind relative-path, 'src/main.rs'
+      bind content, list-join(main-lines, '\n')
+
+  back
+    make bundle-plan
+      bind target, 'rust'
+      bind output-directory, 'dist/rust'
+      bind next-command, 'cargo build --release --manifest-path dist/rust/Cargo.toml'
+      bind verdict, 'Bundled self-contained Rust server crate'
+      bind artifacts, artifacts
+
+# Plan pre-rendered static HTML export (`dist/static/`). Caller must run
+# `audit-static-routes-source` first and refuse any private/request-scoped routes.
+task plan-static-bundle
+  take app-name, like text
+  take static-routes, like list, like text
+  take asset-manifest-json, like text
+  take stylesheets, like list, like text
+
+  like bundle-plan
+
+  flex artifacts, like list, like bundle-artifact
+    make list
+  firm boot-url, manifest-asset-url(asset-manifest-json, 'boot.js')
+  flex routes-json, json-array()
+
+  walk static-routes
+    take route-path, like text
+    firm html-rel, static-html-relative-path(route-path)
+    flex route-entry, json-object()
+    json-set(route-entry, 'route', json-text(route-path))
+    json-set(route-entry, 'file', json-text(html-rel))
+    json-push(routes-json, route-entry)
+
+    flex html-lines, like list, like text
+      make list
+    html-lines.push('\<!doctype html>')
+    html-lines.push('\<html>')
+    html-lines.push('  <head>')
+    html-lines.push('    <meta charset="utf-8" />')
+    html-lines.push('    <title>{app-name}</title>')
+    walk stylesheets
+      take sheet-logical, like text
+      firm sheet-href, manifest-asset-url(asset-manifest-json, sheet-logical)
+      html-lines.push('    <link rel="stylesheet" href="{sheet-href}" />')
+    html-lines.push('  </head>')
+    html-lines.push('  <body>')
+    html-lines.push('    <div id="app" data-term-static="true" data-term-route="{route-path}"></div>')
+    html-lines.push('    <script type="module" src="{boot-url}"></script>')
+    html-lines.push('  </body>')
+    html-lines.push('\</html>')
+    html-lines.push('')
+
+    artifacts.push
+      make bundle-artifact
+        bind relative-path, html-rel
+        bind content, list-join(html-lines, '\n')
+
+  flex manifest-doc, json-object()
+  json-set(manifest-doc, 'target', json-text('static'))
+  json-set(manifest-doc, 'routes', routes-json)
+
+  artifacts.push
+    make bundle-artifact
+      bind relative-path, 'routes.json'
+      bind content, '{stringify-indented(manifest-doc, 2)}\n'
+
+  back
+    make bundle-plan
+      bind target, 'static'
+      bind output-directory, 'dist/static'
+      bind next-command, 'deploy dist/static to any static host'
+      bind verdict, 'Bundled pre-rendered static site'
+      bind artifacts, artifacts
+
+# Plan Vercel Build Output API v3 artifacts (`.vercel/output/`).
+task plan-vercel-bundle
+  take app-name, like text
+  take asset-manifest-json, like text
+  take has-source-map, like boolean
+
+  like bundle-plan
+
+  flex artifacts, like list, like bundle-artifact
+    make list
+
+  flex routes-array, json-array()
+  flex asset-headers, json-object()
+  json-set(asset-headers, 'cache-control', json-text('public, max-age=31536000, immutable'))
+  flex asset-rule, json-object()
+  json-set(asset-rule, 'src', json-text('^/base/(.*)$'))
+  json-set(asset-rule, 'headers', asset-headers)
+  json-set(asset-rule, 'continue', json-boolean(true))
+  json-push(routes-array, asset-rule)
+
+  flex fs-rule, json-object()
+  json-set(fs-rule, 'handle', json-text('filesystem'))
+  json-push(routes-array, fs-rule)
+
+  flex fallback-rule, json-object()
+  json-set(fallback-rule, 'src', json-text('/(.*)'))
+  json-set(fallback-rule, 'dest', json-text('/index'))
+  json-push(routes-array, fallback-rule)
+
+  flex config-doc, json-object()
+  json-set(config-doc, 'version', json-number(to-decimal(3)))
+  json-set(config-doc, 'routes', routes-array)
+
+  artifacts.push
+    make bundle-artifact
+      bind relative-path, 'config.json'
+      bind content, '{stringify-indented(config-doc, 2)}\n'
+
+  flex vc-config, json-object()
+  json-set(vc-config, 'runtime', json-text('nodejs22.x'))
+  json-set(vc-config, 'handler', json-text('index.mjs'))
+  json-set(vc-config, 'launcherType', json-text('Nodejs'))
+  json-set(vc-config, 'supportsResponseStreaming', json-boolean(true))
+
+  artifacts.push
+    make bundle-artifact
+      bind relative-path, 'functions/index.func/.vc-config.json'
+      bind content, '{stringify-indented(vc-config, 2)}\n'
+
+  flex fn-pkg, json-object()
+  json-set(fn-pkg, 'name', json-text('{app-name}-vercel-fn'))
+  json-set(fn-pkg, 'type', json-text('module'))
+
+  artifacts.push
+    make bundle-artifact
+      bind relative-path, 'functions/index.func/package.json'
+      bind content, '{stringify-indented(fn-pkg, 2)}\n'
+
+  flex fn-lines, like list, like text
+    make list
+  fn-lines.push('// GENERATED by `term bundle --target vercel`. Vercel Build Output API v3 entry.')
+  fn-lines.push('import * as app from "./app.mjs"')
+  fn-lines.push('')
+  fn-lines.push('const workerPromise = app.boot("", 0)')
+  fn-lines.push('')
+  fn-lines.push('export default async function handler(incoming, outgoing) \{')
+  fn-lines.push('  const worker = await workerPromise')
+  fn-lines.push('  const host = incoming.headers["x-forwarded-host"] ?? incoming.headers.host ?? "localhost"')
+  fn-lines.push('  const protocol = incoming.headers["x-forwarded-proto"] ?? "https"')
+  fn-lines.push('  const url = new URL(incoming.url ?? "/", `$\{protocol\}://$\{host\}`)')
+  fn-lines.push('  const chunks = []')
+  fn-lines.push('  if (incoming.method !== "GET" && incoming.method !== "HEAD") \{')
+  fn-lines.push('    for await (const chunk of incoming) chunks.push(chunk)')
+  fn-lines.push('  \}')
+  fn-lines.push('  const requestInit = \{ method: incoming.method ?? "GET", headers: incoming.headers \}')
+  fn-lines.push('  if (chunks.length > 0) requestInit.body = Buffer.concat(chunks)')
+  fn-lines.push('  const response = await worker.fetch(new Request(url, requestInit))')
+  fn-lines.push('  const headers = \{\}')
+  fn-lines.push('  response.headers.forEach((value, key) => \{ headers[key] = value \})')
+  fn-lines.push('  outgoing.writeHead(response.status, headers)')
+  fn-lines.push('  const body = Buffer.from(await response.arrayBuffer())')
+  fn-lines.push('  outgoing.end(incoming.method === "HEAD" ? undefined : body)')
+  fn-lines.push('\}')
+  fn-lines.push('')
+
+  artifacts.push
+    make bundle-artifact
+      bind relative-path, 'functions/index.func/index.mjs'
+      bind content, list-join(fn-lines, '\n')
+
+  back
+    make bundle-plan
+      bind target, 'vercel'
+      bind output-directory, '.vercel/output'
+      bind next-command, 'vercel deploy --prebuilt'
+      bind verdict, 'Bundled for Vercel Build Output API v3'
+      bind artifacts, artifacts
+
+# Plan Cloudflare Worker entry artifact (`work/index.ts`).
+task plan-cloudflare-bundle
+  take app-name, like text
+
+  like bundle-plan
+
+  flex artifacts, like list, like bundle-artifact
+    make list
+  flex lines, like list, like text
+    make list
+  lines.push '// GENERATED by `term bundle --target cloudflare`. The Cloudflare Worker entry: it runs the'
+  lines.push '// compiled Term SSR app (./app.mjs) and re-exports the Web fetch handler its `boot` returns'
+  lines.push '// as the Worker\'s default export. Static assets are served from build/ via the ASSETS'
+  lines.push '// binding (see wrangler.toml). Do not edit by hand -- re-run `term bundle` to regenerate.'
+  lines.push('import * as app from \'./app.mjs\'')
+  lines.push('')
+  lines.push('const worker = await app.boot(\'\', 0)')
+  lines.push('')
+  lines.push('export default worker')
+  lines.push('')
+
+  artifacts.push
+    make bundle-artifact
+      bind relative-path, 'index.ts'
+      bind content, list-join(lines, '\n')
+
+  back
+    make bundle-plan
+      bind target, 'cloudflare'
+      bind output-directory, 'work'
+      bind next-command, 'wrangler deploy'
+      bind verdict, 'Bundled for a Cloudflare Worker'
+      bind artifacts, artifacts
+
+# Dispatch one `term bundle --target <target>` request into a verified plan or
+# fail-closed refusal (including static-target private/request-scoped checks).
+task dispatch-bundle-plan
+  take target, like text
+  take app-name, like text
+  take source-text, like text
+  take asset-manifest-json, like text
+  take import-map-json, like text
+  take asset-entries, like list, like text
+  take stylesheets, like list, like text
+  take has-source-map, like boolean, fall true
+
+  like bundle-dispatch-result
+
+  firm normalized, normalize-bundle-target(target)
+  flex empty-violations, like list, like static-route-violation
+    make list
+
+  fork test, not(is-supported-bundle-target(normalized))
+    hold
+      back
+        make dispatch-refused
+          bind reason, 'unsupported bundle target `{normalized}` (expected one of: cloudflare, node, rust, static, vercel)'
+          bind violations, empty-violations
+
+  fork test, is-equal(normalized, 'cloudflare')
+    hold
+      back make dispatch-ok, bind plan, plan-cloudflare-bundle(app-name)
+
+  fork test, is-equal(normalized, 'node')
+    hold
+      back
+        make dispatch-ok
+          bind plan, plan-node-bundle(app-name, asset-manifest-json, import-map-json, has-source-map)
+
+  fork test, is-equal(normalized, 'rust')
+    hold
+      back make dispatch-ok, bind plan, plan-rust-bundle(app-name, asset-entries)
+
+  fork test, is-equal(normalized, 'vercel')
+    hold
+      back
+        make dispatch-ok
+          bind plan, plan-vercel-bundle(app-name, asset-manifest-json, has-source-map)
+
+  # `static`: fail closed if any route depends on private/session/request-scoped
+  # loaders, mutating handlers, or unenumerated dynamic route patterns.
+  firm audit, audit-static-routes-source(source-text)
+
+  fork test, not(audit.ok)
+    hold
+      back
+        make dispatch-refused
+          bind reason, 'static export refused: one or more routes depend on private, session, request-scoped, or dynamic server loaders'
+          bind violations, audit.violations
+
+  back
+    make dispatch-ok
+      bind plan, plan-static-bundle(app-name, audit.static-routes, asset-manifest-json, stylesheets)

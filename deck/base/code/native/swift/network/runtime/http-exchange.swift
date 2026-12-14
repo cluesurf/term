@@ -83,9 +83,14 @@ final class HttpAnswered<Value>: @unchecked Sendable {
   init(_ value: Value) { self.value = value }
 }
 
-// per-exchange chunk queue fed by URLSessionDataDelegate: received Data chunks stay strictly ahead of any terminal
-// completion or error so mid-stream drops always answer buffered bytes first
+// per-exchange chunk ring fed by URLSessionDataDelegate: received Data chunks stay strictly ahead of any terminal
+// completion or error so mid-stream drops always answer buffered bytes first. Uses a head index, slice offset,
+// geometric compaction above 64 KiB, and unread-byte high/low watermarks for backpressure.
 final class HttpExchangeHeld: @unchecked Sendable {
+  private static let compactThreshold = 65_536
+  private static let highWatermark = 262_144
+  private static let lowWatermark = 65_536
+
   private let lock = NSLock()
   let follow: Bool
   let deadline: HttpDeadline
@@ -94,7 +99,12 @@ final class HttpExchangeHeld: @unchecked Sendable {
   private var openResponse: HTTPURLResponse?
   private var openError: Error?
   private var chunks: [Data] = []
+  private var chunkHead = 0
   private var rest = Data()
+  private var restOffset = 0
+  private var unreadBytes = 0
+  private var suspended = false
+  private var cancelled = false
   private var streamEnded = false
   private var streamError: Error?
   private var dataWaiter: CheckedContinuation<Void, Never>?
@@ -104,6 +114,10 @@ final class HttpExchangeHeld: @unchecked Sendable {
   init(_ follow: Bool, _ deadline: HttpDeadline) {
     self.follow = follow
     self.deadline = deadline
+  }
+
+  private var hasBufferedLocked: Bool {
+    restOffset < rest.count || chunkHead < chunks.count
   }
 
   func awaitResponse() async throws -> HTTPURLResponse {
@@ -146,10 +160,21 @@ final class HttpExchangeHeld: @unchecked Sendable {
   func deliverData(_ data: Data) {
     if data.isEmpty { return }
     lock.lock()
+    if cancelled {
+      lock.unlock()
+      return
+    }
     chunks.append(data)
+    unreadBytes += data.count
+    var taskToSuspend: URLSessionDataTask? = nil
+    if !suspended && unreadBytes >= Self.highWatermark {
+      suspended = true
+      taskToSuspend = task
+    }
     let waiter = dataWaiter
     dataWaiter = nil
     lock.unlock()
+    taskToSuspend?.suspend()
     waiter?.resume()
   }
 
@@ -165,6 +190,7 @@ final class HttpExchangeHeld: @unchecked Sendable {
       openWaiter = nil
     }
     streamEnded = true
+    suspended = false
     if let error = error {
       streamError = error
     }
@@ -183,32 +209,90 @@ final class HttpExchangeHeld: @unchecked Sendable {
     dw?.resume()
   }
 
+  func cancelBuffer() {
+    lock.lock()
+    cancelled = true
+    chunks.removeAll(keepingCapacity: false)
+    chunkHead = 0
+    rest = Data()
+    restOffset = 0
+    unreadBytes = 0
+    let wasSuspended = suspended
+    suspended = false
+    let currentTask = task
+    let dw = dataWaiter
+    dataWaiter = nil
+    lock.unlock()
+    if wasSuspended {
+      currentTask?.resume()
+    }
+    currentTask?.cancel()
+    dw?.resume()
+  }
+
   func takeBuffered(upTo room: Int) -> Data? {
     if room <= 0 { return nil }
     lock.lock()
-    defer { lock.unlock() }
-    if !rest.isEmpty {
-      let n = min(room, rest.count)
-      let out = Data(rest.prefix(n))
-      rest = Data(rest.dropFirst(n))
-      return out
-    }
-    if !chunks.isEmpty {
-      let chunk = chunks.removeFirst()
-      if chunk.count <= room {
-        return chunk
+    var out: Data? = nil
+    if restOffset < rest.count {
+      let remaining = rest.count - restOffset
+      let n = min(room, remaining)
+      let base = rest.startIndex
+      out = rest.subdata(in: (base + restOffset)..<(base + restOffset + n))
+      unreadBytes = max(0, unreadBytes - n)
+      let nextOffset = restOffset + n
+      let tailLen = rest.count - nextOffset
+      if tailLen <= 0 {
+        rest = Data()
+        restOffset = 0
+      } else if rest.count > Self.compactThreshold && tailLen * 8 <= rest.count {
+        rest = rest.subdata(in: (base + nextOffset)..<(base + rest.count))
+        restOffset = 0
+      } else {
+        restOffset = nextOffset
       }
-      let out = Data(chunk.prefix(room))
-      rest = Data(chunk.dropFirst(room))
-      return out
+    } else if chunkHead < chunks.count {
+      let chunk = chunks[chunkHead]
+      chunks[chunkHead] = Data()
+      chunkHead += 1
+      if chunkHead == chunks.count {
+        chunks.removeAll(keepingCapacity: false)
+        chunkHead = 0
+      } else if chunkHead >= 32 && chunkHead * 2 >= chunks.count {
+        chunks.removeFirst(chunkHead)
+        chunkHead = 0
+      }
+      if chunk.count <= room {
+        unreadBytes = max(0, unreadBytes - chunk.count)
+        out = chunk
+      } else {
+        let base = chunk.startIndex
+        out = chunk.subdata(in: base..<(base + room))
+        unreadBytes = max(0, unreadBytes - room)
+        let tailLen = chunk.count - room
+        if chunk.count > Self.compactThreshold && tailLen * 8 <= chunk.count {
+          rest = chunk.subdata(in: (base + room)..<(base + chunk.count))
+          restOffset = 0
+        } else {
+          rest = chunk
+          restOffset = room
+        }
+      }
     }
-    return nil
+    var taskToResume: URLSessionDataTask? = nil
+    if suspended && !streamEnded && !cancelled && unreadBytes <= Self.lowWatermark {
+      suspended = false
+      taskToResume = task
+    }
+    lock.unlock()
+    taskToResume?.resume()
+    return out
   }
 
   func nextTerminal() -> (ended: Bool, error: Error?) {
     lock.lock()
     defer { lock.unlock() }
-    if !rest.isEmpty || !chunks.isEmpty {
+    if hasBufferedLocked {
       return (false, nil)
     }
     return (streamEnded, streamError)
@@ -217,7 +301,7 @@ final class HttpExchangeHeld: @unchecked Sendable {
   func waitForEvent(_ pieceDeadline: HttpDeadline?) async {
     await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
       lock.lock()
-      if !rest.isEmpty || !chunks.isEmpty || streamEnded || deadline.passed || (pieceDeadline?.passed ?? false) {
+      if hasBufferedLocked || streamEnded || deadline.passed || (pieceDeadline?.passed ?? false) {
         lock.unlock()
         cont.resume()
         return
@@ -535,7 +619,6 @@ enum httpExchange {
   static func cancel(_ ticket: Int) {
     guard let one = letGo(ticket) else { return }
     one.deadline.stop()
-    one.task?.cancel()
-    one.wakeWaiter()
+    one.cancelBuffer()
   }
 }
