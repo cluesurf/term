@@ -48,7 +48,56 @@ Code is read far more often than it is written. Group statements into short logi
 - Separate distinct phases inside a task (loading state, mutating, persisting, returning).
 - Never write 30 or more unbroken dense lines without whitespace grouping.
 
-`term format` reinforces this rhythm automatically. Inside a `task`, `form`, `mask`, or `rule`, `term format` keeps signature items (`head`, `suit`, `take`, `free`, `like`, `mark`, `seat`) tight with zero blank lines between them, inlines a single plain unannotated first-child `mark` on the declaration head when it fits within `88` columns, and separates the signature from contracts (`have`, `must`, `down`) and executable body work with one blank line. Inside bodies, it wraps code at `88` columns and prose comments as joined paragraphs at `64` columns (with a `32`-column floor), caps consecutive blank lines at `1`, stacks `make` records with `2` or more named `bind` fields while keeping single-field `make` inline, inlines single-terminal `hold`/`miss` arms up to `64` columns, separates `sift` arms at `6` or more code lines, groups consecutive pure terminating guards while letting mutating `fork` blocks breathe, and keeps a blank line between top-level declarations and `test` blocks. Keeping tasks and tests short ensures the formatted file stays airy and scannable.
+`term format` reinforces this rhythm automatically. Inside a `task`, `form`, `mask`, or `rule`, `term format` keeps signature items (`head`, `suit`, `take`, `free`, `like`, `mark`, `seat`) tight with zero blank lines between them, inlines a single plain unannotated first-child `mark` on the declaration head when it fits within `88` columns, and separates the signature from contracts (`have`, `must`, `down`) and executable body work with one blank line. Inside bodies, it wraps code at `88` columns and prose comments as joined paragraphs at `64` columns (with a `32`-column floor), inserts a blank `#` line before bulleted or numbered lists inside comment blocks, caps consecutive blank lines at `1`, stacks `make` records with `2` or more named `bind` fields while keeping single-field `make` inline, never emits parenthesized `make(...)`, formats flat variadic `or` and `and` blocks with every operand aligned vertically beneath the operator, inlines single-terminal `hold`/`miss` arms up to `64` columns, separates `sift` arms at `6` or more code lines, groups consecutive pure terminating guards while letting mutating `fork` blocks breathe, and keeps a blank line between top-level declarations and `test` blocks. Keeping tasks and tests short ensures the formatted file stays airy and scannable.
+
+## Bindings, types, and modern syntax
+
+Use modern Term bindings and declarative structures everywhere:
+
+- `firm` declares an immutable local binding and `flex` declares a mutable binding updated later with `save`.
+- `suit` declares a type parameter inside `task`, `form`, `mask`, or `rule` signatures.
+- `mark hide` marks a private `form` whose constructor is restricted to its declaring file, and `mark private` marks a private `task`. Place every declaration `mark` before `take` and `like`.
+- Write open constructor calls `make <name>, ...` or stacked `make <name>` over `bind` fields, never parenthesized `make(...)` or `make <name>(...)`.
+- Write `#` comments for documentation instead of `note '...'` statements (leaving `load @term/grammar/text/note` grammar scopes untouched). Always put a blank `#` line between preceding prose and any bulleted or numbered list inside a comment block.
+- Write flat variadic `or` and `and` blocks instead of right-nested staircases:
+
+```term
+# Clean: flat variadic `or` block
+fork test
+  or
+    is-equal(status, 200)
+    is-equal(status, 201)
+    is-equal(status, 204)
+  hold back true
+```
+
+- Write multi-line strings as indented `text` blocks (or `role term` blocks for embedded Term code), never as single-line `'...\n...'` strings.
+- Write multi-statement host blocks inside `role typescript`, `role rust`, `role swift`, or `role kotlin` as clean 2-space indented multi-line code rather than cramming multiple statements onto one line:
+
+```term
+bind probe-url, take url, like text
+  like number
+  case node
+    role typescript
+      (await new Promise((done) => {
+        const request = http.get({url});
+        request.on("error", () => done(0))
+      }))
+```
+
+## Style and structural lint rules
+
+`term lint --fix` automates safe structural hygiene before `term format`:
+
+| Code | Rule | `--fix` | Purpose |
+| --- | --- | --- | --- |
+| `L056` | `no-escaped-code-blob` | Yes | Converts clean non-interpolated `\n`-escaped multi-line strings into indented `text` or `role term` blocks (skipping `{expr}` interpolations, trailing-whitespace-sensitive lines, and binary escapes) |
+| `L057` | `mark-order` | Yes | Hoists late declaration `mark` children to child `0` while verifying `program-of` milled equivalence and comment attachment |
+| `L058` | `no-parenthesized-make` | Yes | Unwraps `make(...)` and fixes `make <name>(...)` to open `make <name>, ...` or stacked `make` |
+| `L059` | `no-note-comment` | Yes | Converts non-grammar `note '...'` doc statements into `#` comments while leaving `load @term/grammar/text/note` untouched |
+| `L060` | `dense-statement-run` | No | Warns on `30` or more consecutive non-blank code lines in a `task` or `test` body without inventing arbitrary blank lines |
+| `L061` | `no-crammed-role-block` | Yes | Expands crammed single-line multi-statement `role <lang>` blocks into readable multi-line indented code while preserving exact `{slot}` placeholders |
+| `L062` | `flat-boolean-chain` | Yes | Flattens nested `or` and `and` staircases into flat variadic `or` and `and` blocks while preserving exact left-to-right short-circuit order |
 
 ## Focused tasks and focused tests
 
@@ -84,7 +133,7 @@ Avoid opaque stacks of positional flags and defaults:
 
 ```term
 # Avoid: positional booleans, magic numbers, and empty-string defaults
-save miss-outcome
+firm miss-outcome
   execute-seek 'NO_SUCH_NEEDLE_XYZ'
     single-path(root)
     true
@@ -97,14 +146,14 @@ save miss-outcome
     0
     true
 
-host bounded, with-wrap(toroidal, false)
+firm bounded, with-wrap(toroidal, false)
 ```
 
 Spell out each parameter with `bind` so a reader understands the call without jumping to the definition:
 
 ```term
 # Clean: every option and flag is self-documenting at the call site
-save miss-outcome
+firm miss-outcome
   execute-seek
     bind pattern, 'NO_SUCH_NEEDLE_XYZ'
     bind paths, single-path(root)
@@ -118,7 +167,7 @@ save miss-outcome
     bind max-count, 0
     bind line-numbers, true
 
-host bounded
+firm bounded
   with-wrap
     bind rules, toroidal
     bind wrap, false
@@ -140,19 +189,19 @@ Avoid stacking cryptic names and unrelated checks into one dense block:
 ```term
 # Dense: cryptic names, no grouping, multiple scenarios crammed together
 test 'api works'
-  host db, sample-store-file()
-  host st, load-store(db)
-  host srv, start-test-server(bridge-handler(st, build-web-server(st)))
-  host base, 'http://127.0.0.1:{srv.port}'
-  host r1, http-send('GET', '{base}/health', '')
+  firm db, sample-store-file()
+  firm st, load-store(db)
+  firm srv, start-test-server(bridge-handler(st, build-web-server(st)))
+  firm base, 'http://127.0.0.1:{srv.port}'
+  firm r1, http-send('GET', '{base}/health', '')
   want hold, is-equal(r1.status, 200)
-  host j1, json-read-doc(r1.body)
+  firm j1, json-read-doc(r1.body)
   want hold, json-bool(j1, 'ok')
-  host r2, http-send('POST', '{base}/api/todos', 'not-json')
+  firm r2, http-send('POST', '{base}/api/todos', 'not-json')
   want hold, is-equal(r2.status, 400)
-  host r3, http-send('POST', '{base}/api/todos', '{"title":"Ship"}')
+  firm r3, http-send('POST', '{base}/api/todos', '{"title":"Ship"}')
   want hold, is-equal(r3.status, 201)
-  host r4, http-send('DELETE', '{base}/health', '')
+  firm r4, http-send('DELETE', '{base}/health', '')
   want hold, is-equal(r4.status, 405)
   stop-test-server(srv)
 ```
@@ -162,19 +211,19 @@ Split scenarios into focused tests backed by a small fixture helper, use plain h
 ```term
 # Clean: shared fixture, focused tests, readable names, named arguments, logical spacing
 test 'health check returns ok and rejects malformed create payloads'
-  host live, open-live-server()
+  firm live, open-live-server()
 
-  host health-response
+  firm health-response
     http-send
       bind method, 'GET'
       bind url, '{live.base-url}/health'
       bind body, ''
-  host health-body, json-read-doc(health-response.body)
+  firm health-body, json-read-doc(health-response.body)
 
   want hold, is-equal(health-response.status, 200)
   want hold, json-bool(health-body, 'ok')
 
-  host bad-json-response
+  firm bad-json-response
     http-send
       bind method, 'POST'
       bind url, '{live.base-url}/api/todos'
@@ -184,9 +233,9 @@ test 'health check returns ok and rejects malformed create payloads'
   want hold, is-equal(close-live-server(live), '')
 
 test 'unsupported HTTP methods return 405'
-  host live, open-live-server()
+  firm live, open-live-server()
 
-  host method-response
+  firm method-response
     http-send
       bind method, 'DELETE'
       bind url, '{live.base-url}/health'

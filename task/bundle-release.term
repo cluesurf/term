@@ -1,0 +1,858 @@
+# Pure Term release driver bundler with input-keyed SHA-256 manifest caching.
+#
+# Replaces `task/term/bundle-release.mjs` with zero Node.js and zero esbuild:
+#   - Collects the transitive `.term`/`.tree` load closure starting from `--entry`
+#     (default `task/release.term`) plus nearest deck manifests and `task/stage0.json`.
+#   - Skips in milliseconds when the compiler digest, bundler hash, output hash,
+#     and every input file hash still match `host/release-manifest.json`.
+#   - On cache miss, compiles natively via `host/native/term build --emit rust`
+#     (mode `rust`) or verifies and emits a zero-Node native driver launcher
+#     (mode `native-run`, default when `--emit rust` is not explicitly requested).
+#
+# Run via:
+#   sh task/run.sh task/bundle-release.term -- bundle-release [--force] [--mode rust|native-run]
+
+load @term/base/console
+  find log
+  find error
+
+load @term/base/process
+  find exit
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/base/process/tool
+  find find-tool
+
+load @term/base/environment
+  find variable
+  find has-variable
+
+load @term/base/path
+  find join, name path-join
+  find directory, name path-directory
+  find file-name
+  find resolve-path
+  find relative-path
+
+load @term/base/file/blocking
+  find read, name read-file
+  find read-bytes
+  find exists, name path-exists
+  find write-path
+  find rename-path
+  find path-kind
+
+load @term/base/file/copy
+  find copy-path
+
+load @term/base/file/create
+  find make-folder
+
+load @term/base/bytes
+  find to-text, name bytes-to-text
+
+load @term/base/cryptography/digest
+  find digest-sha256-bytes-text
+
+load @term/base/time
+  find now-instant
+
+load @term/base/date
+  find now-text
+
+load @term/base/text
+  find split
+  find starts-with
+  find ends-with
+  find contains, name text-contains
+  find index-of
+  find substring
+  find rune-count
+  find trim
+  find trim-start
+  find replace-all
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find join, name list-join
+  find sort, name list-sort
+
+load @term/base/ordering
+  find from-texts
+
+load @term/base/hash
+  find hash
+  find has, name hash-has
+  find keys, name hash-keys
+
+load @term/base/json
+  find parse, name json-parse
+  find get-field
+  find is-null
+  find is-object
+  find object-keys
+  find field-text
+  find field-number
+  find make-object
+  find set-field
+  find from-text
+  find from-number
+
+load @term/base/json/indent
+  find stringify-indented
+
+load ./lib/root
+  find term-root
+
+# ---- records ----
+
+form compiler-choice
+  link found, like boolean
+  link kind, like text
+  link binary-path, like text
+  link digest, like text
+  link message, like text
+
+form bundle-outcome
+  link ok, like boolean
+  link skipped, like boolean
+  link changed, like boolean
+  link outfile, like text
+  link manifest, like text
+  link output-hash, like text
+  link input-count, like number
+  link elapsed-ms, like number
+  link message, like text
+
+# ---- helpers ----
+
+task noop
+  like void
+  mark private
+
+  back
+
+task read-environment-text
+  take name, like text
+  like text
+  mark private
+
+  fork test, has-variable(name)
+    hold
+      back trim(variable(name))
+  back ''
+
+task hash-file-sha256
+  take file-path, like text
+  like text
+
+  fork test, not(path-exists(file-path))
+    hold
+      back ''
+  fork
+    mark unsafe
+    back digest-sha256-bytes-text(read-bytes(file-path))
+  halt take
+    take _problem
+    back ''
+
+task is-absolute-path
+  take given-path, like text
+  like boolean
+  mark private
+
+  fork test, starts-with(given-path, '/')
+    hold
+      back true
+  fork test, and(is-minimum(rune-count(given-path), 3), is-equal(substring(given-path, 1, 2), ':'))
+    hold
+      back true
+  back false
+
+task resolve-under-root
+  take repository-root, like text
+  take given-path, like text
+  like text
+  mark private
+
+  fork test, is-absolute-path(given-path)
+    hold
+      back given-path
+  back resolve-path(repository-root, given-path)
+
+task normalize-slashes
+  take raw-path, like text
+  like text
+  mark private
+
+  back replace-all(raw-path, '\\', '/')
+
+task to-manifest-key
+  take repository-root, like text
+  take file-path, like text
+  like text
+  mark private
+
+  flex relative, normalize-slashes(relative-path(repository-root, file-path))
+  fork test, and(not(starts-with(relative, '..')), not(is-absolute-path(relative)))
+    hold
+      back relative
+  back normalize-slashes(file-path)
+
+task write-atomic-text
+  take target-path, like text
+  take content, like text
+  like boolean
+  mark private
+
+  flex parent-directory, path-directory(target-path)
+  fork test, and(is-unequal(parent-directory, ''), not(path-exists(parent-directory)))
+    hold
+      make-folder parent-directory
+  flex temporary-path, '{target-path}.part'
+  fork test, not(write-path(temporary-path, content))
+    hold
+      back false
+  rename-path temporary-path, target-path
+  back true
+
+task resolve-candidate-term-file
+  take base-path, like text
+  like text
+  mark private
+
+  flex candidates, make list
+  candidates.push '{base-path}.term'
+  candidates.push '{base-path}.tree'
+  candidates.push path-join(base-path, 'base.term')
+  candidates.push path-join(base-path, 'base.tree')
+  candidates.push base-path
+
+  walk candidates
+    take candidate
+    fork test, path-exists(candidate)
+      hold
+        sift path-kind(candidate)
+          case file
+            back candidate
+          case link
+            back candidate
+          case directory
+            noop()
+          case other
+            noop()
+  back ''
+
+task resolve-load-specifier
+  take repository-root, like text
+  take specifier, like text
+  take from-file, like text
+  like text
+  mark private
+
+  fork test, or(starts-with(specifier, './'), starts-with(specifier, '../'))
+    hold
+      flex resolved, resolve-path(path-directory(from-file), specifier)
+      back resolve-candidate-term-file(resolved)
+  fork test, starts-with(specifier, '@term/')
+    hold
+      flex remainder, substring(specifier, 6)
+      flex slash-index, index-of(remainder, '/', 0)
+      flex package-name, remainder
+      flex subpath, 'base'
+      fork test, is-minimum(slash-index, 0)
+        hold
+          save package-name, substring(remainder, 0, slash-index)
+          save subpath, substring(remainder, add(slash-index, 1))
+      flex package-root, path-join(path-join(repository-root, 'deck'), package-name)
+      flex under-code, resolve-candidate-term-file(path-join(path-join(package-root, 'code'), subpath))
+      fork test, is-unequal(under-code, '')
+        hold
+          back under-code
+      back resolve-candidate-term-file(path-join(package-root, subpath))
+  back ''
+
+task strip-surrounding-quotes
+  take raw-token, like text
+  like text
+  mark private
+
+  flex cleaned, trim(raw-token)
+  flex length, rune-count(cleaned)
+  fork test, is-below(length, 2)
+    hold
+      back cleaned
+  flex first, substring(cleaned, 0, 1)
+  flex last, substring(cleaned, subtract(length, 1), length)
+  fork test
+    or and(is-equal(first, '\''), is-equal(last, '\''))
+      and(is-equal(first, '"'), is-equal(last, '"'))
+    hold
+      back substring(cleaned, 1, subtract(length, 1))
+  back cleaned
+
+task extract-load-specifier
+  take line, like text
+  like text
+  mark private
+
+  flex trimmed, trim-start(line)
+  fork test, not(starts-with(trimmed, 'load '))
+    hold
+      back ''
+  flex rest, trim-start(substring(trimmed, 5))
+  fork test, is-equal(rest, '')
+    hold
+      back ''
+  flex stop, rune-count(rest)
+  flex space-at, index-of(rest, ' ', 0)
+  fork test, and(is-minimum(space-at, 0), is-below(space-at, stop))
+    hold
+      save stop, space-at
+  flex comma-at, index-of(rest, ',', 0)
+  fork test, and(is-minimum(comma-at, 0), is-below(comma-at, stop))
+    hold
+      save stop, comma-at
+  flex hash-at, index-of(rest, '#', 0)
+  fork test, and(is-minimum(hash-at, 0), is-below(hash-at, stop))
+    hold
+      save stop, hash-at
+  flex token, strip-surrounding-quotes(substring(rest, 0, stop))
+  fork test, or(is-equal(token, ''), starts-with(token, 'node:'))
+    hold
+      back ''
+  back token
+
+task collect-term-closure
+  take repository-root, like text
+  take entry-file, like text
+  like list, like text
+
+  flex visited, make hash
+  flex queue, make list
+  flex extras, make hash
+  queue.push entry-file
+  flex budget, 0
+
+  walk test
+    hook test, and(is-above(queue.length, 0), is-below(budget, 50000))
+    hook hold
+      flex current, queue.pop()
+      save budget, add(budget, 1)
+      fork test, or(is-equal(current, ''), hash-has(visited, current))
+        hold
+          turn next
+      fork test, not(path-exists(current))
+        hold
+          turn next
+      visited.set current, true
+
+      flex relative, normalize-slashes(relative-path(repository-root, current))
+      fork test, starts-with(relative, 'deck/')
+        hold
+          flex after-deck, substring(relative, 5)
+          flex slash, index-of(after-deck, '/', 0)
+          fork test, is-above(slash, 0)
+            hold
+              flex deck-name, substring(after-deck, 0, slash)
+              flex deck-directory, path-join(path-join(repository-root, 'deck'), deck-name)
+              flex meta-names, make list
+              meta-names.push 'deck.term'
+              meta-names.push 'deck.tree'
+              meta-names.push 'role.term'
+              meta-names.push 'role.tree'
+              walk meta-names
+                take meta-name
+                flex meta-path, path-join(deck-directory, meta-name)
+                fork test, path-exists(meta-path)
+                  hold
+                    extras.set meta-path, true
+
+      flex source, ''
+      fork
+        mark unsafe
+        save source, read-file(current)
+      halt take
+        take _problem
+        turn next
+
+      walk split(source, '\n')
+        take line
+        flex specifier, extract-load-specifier(line)
+        fork test, is-unequal(specifier, '')
+          hold
+            flex target, resolve-load-specifier(repository-root, specifier, current)
+            fork test, and(is-unequal(target, ''), not(hash-has(visited, target)))
+              hold
+                queue.push target
+
+  walk hash-keys(extras)
+    take extra-file
+    visited.set extra-file, true
+
+  flex root-metadata, make list
+  root-metadata.push 'deck.term'
+  root-metadata.push 'deck.tree'
+  root-metadata.push 'task/stage0.json'
+  walk root-metadata
+    take relative-meta
+    flex full-meta, path-join(repository-root, relative-meta)
+    fork test, path-exists(full-meta)
+      hold
+        visited.set full-meta, true
+
+  back list-sort(hash-keys(visited), from-texts)
+
+task resolve-native-compiler
+  take repository-root, like text
+  like compiler-choice
+
+  flex explicit-native, read-environment-text('TERM_NATIVE_BIN')
+  fork test, is-unequal(explicit-native, '')
+    hold
+      flex resolved, resolve-under-root(repository-root, explicit-native)
+      fork test, not(path-exists(resolved))
+        hold
+          back
+            make compiler-choice
+              bind found, false
+              bind kind, 'native'
+              bind binary-path, resolved
+              bind digest, ''
+              bind message, 'bundle-release: TERM_NATIVE_BIN does not exist: {resolved}'
+      back
+        make compiler-choice
+          bind found, true
+          bind kind, 'native'
+          bind binary-path, resolved
+          bind digest, hash-file-sha256(resolved)
+          bind message, ''
+
+  flex unix-native, path-join(path-join(path-join(repository-root, 'host'), 'native'), 'term')
+  fork test, path-exists(unix-native)
+    hold
+      back
+        make compiler-choice
+          bind found, true
+          bind kind, 'native'
+          bind binary-path, unix-native
+          bind digest, hash-file-sha256(unix-native)
+          bind message, ''
+
+  flex windows-native, path-join(path-join(path-join(repository-root, 'host'), 'native'), 'term.exe')
+  fork test, path-exists(windows-native)
+    hold
+      back
+        make compiler-choice
+          bind found, true
+          bind kind, 'native'
+          bind binary-path, windows-native
+          bind digest, hash-file-sha256(windows-native)
+          bind message, ''
+
+  flex path-binary, find-tool('term')
+  fork test, is-unequal(path-binary, '')
+    hold
+      back
+        make compiler-choice
+          bind found, true
+          bind kind, 'path-native'
+          bind binary-path, path-binary
+          bind digest, hash-file-sha256(path-binary)
+          bind message, ''
+
+  back
+    make compiler-choice
+      bind found, false
+      bind kind, 'missing'
+      bind binary-path, ''
+      bind digest, ''
+      bind message, 'bundle-release: no native Term compiler found at host/native/term or on PATH (set TERM_NATIVE_BIN or run pnpm run make:native)'
+
+task can-skip-release-bundle
+  take repository-root, like text
+  take manifest-path, like text
+  take expected-entry, like text
+  take expected-outfile, like text
+  take expected-mode, like text
+  take expected-compiler-digest, like text
+  take expected-bundler-hash, like text
+  take force-rebuild, like boolean
+  like text
+
+  fork test, or(force-rebuild, not(path-exists(manifest-path)))
+    hold
+      back ''
+
+  flex document, make-object()
+  fork
+    mark unsafe
+    save document, json-parse(read-file(manifest-path))
+  halt take
+    take _problem
+    back ''
+
+  fork test, is-unequal(field-number(document, 'schema'), 1)
+    hold
+      back ''
+  fork test, is-unequal(field-text(document, 'target'), 'native-release-driver')
+    hold
+      back ''
+  fork test, is-unequal(field-text(document, 'mode'), expected-mode)
+    hold
+      back ''
+  fork test, is-unequal(field-text(document, 'entry'), expected-entry)
+    hold
+      back ''
+  fork test, is-unequal(field-text(document, 'outfile'), expected-outfile)
+    hold
+      back ''
+  fork test, is-unequal(field-text(document, 'compilerDigest'), expected-compiler-digest)
+    hold
+      back ''
+  fork test, is-unequal(field-text(document, 'bundlerHash'), expected-bundler-hash)
+    hold
+      back ''
+
+  flex output-hash, field-text(document, 'outputHash')
+  fork test, is-equal(output-hash, '')
+    hold
+      back ''
+  flex target-outfile, resolve-under-root(repository-root, expected-outfile)
+  fork test, is-unequal(hash-file-sha256(target-outfile), output-hash)
+    hold
+      back ''
+
+  flex input-hashes, get-field(document, 'inputHashes')
+  fork test, not(is-object(input-hashes))
+    hold
+      back ''
+  walk object-keys(input-hashes)
+    take input-key
+    flex expected-hash, field-text(input-hashes, input-key)
+    flex full-path, resolve-under-root(repository-root, input-key)
+    fork test, is-unequal(hash-file-sha256(full-path), expected-hash)
+      hold
+        back ''
+
+  back output-hash
+
+task build-native-launcher-script
+  take entry-relative, like text
+  like text
+  mark private
+
+  flex lines, make list
+  lines.push '#!/bin/sh'
+  lines.push '# Generated by task/bundle-release.term (zero Node, zero esbuild).'
+  lines.push 'set -eu'
+  lines.push 'SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)'
+  lines.push 'ROOT="$\{TERM_ROOT:-$(dirname -- "$SCRIPT_DIR")\}"'
+  lines.push 'if [ ! -f "$ROOT/{entry-relative}" ] && [ -f "$(dirname -- "$ROOT")/{entry-relative}" ]; then'
+  lines.push '  ROOT="$(dirname -- "$ROOT")"'
+  lines.push 'fi'
+  lines.push 'if [ -n "$\{TERM_NATIVE_BIN:-\}" ] && [ -x "$TERM_NATIVE_BIN" ]; then'
+  lines.push '  exec "$TERM_NATIVE_BIN" run "$ROOT/{entry-relative}" -- "$@"'
+  lines.push 'elif [ -x "$ROOT/host/native/term" ]; then'
+  lines.push '  exec "$ROOT/host/native/term" run "$ROOT/{entry-relative}" -- "$@"'
+  lines.push 'elif [ -x "$ROOT/host/native/term.exe" ]; then'
+  lines.push '  exec "$ROOT/host/native/term.exe" run "$ROOT/{entry-relative}" -- "$@"'
+  lines.push 'elif command -v term >/dev/null 2>&1; then'
+  lines.push '  exec term run "$ROOT/{entry-relative}" -- "$@"'
+  lines.push 'fi'
+  lines.push 'echo "release-driver: no native term binary found (checked TERM_NATIVE_BIN, host/native/term, term on PATH)" >&2'
+  lines.push 'exit 1'
+  lines.push ''
+  back list-join(lines, '\n')
+
+task make-executable
+  take file-path, like text
+  like void
+  mark private
+
+  flex chmod-tool, find-tool('chmod')
+  fork test, is-unequal(chmod-tool, '')
+    hold
+      flex arguments, make list
+      arguments.push '+x'
+      arguments.push file-path
+      fork
+        mark unsafe
+        flex ignored, run-wait(chmod-tool, arguments, '', path-directory(file-path))
+      halt take
+        take _problem
+        noop()
+
+task read-git-head
+  take repository-root, like text
+  like text
+  mark private
+
+  flex arguments, make list
+  arguments.push 'rev-parse'
+  arguments.push 'HEAD'
+  fork
+    mark unsafe
+    flex ran, run-wait('git', arguments, '', repository-root)
+    fork test, is-equal(ran.code, 0)
+      hold
+        back trim(bytes-to-text(ran.output))
+  halt take
+    take _problem
+    noop()
+  back ''
+
+task read-stage0-identifier
+  take repository-root, like text
+  like text
+  mark private
+
+  flex stage0-path, path-join(path-join(repository-root, 'task'), 'stage0.json')
+  fork test, not(path-exists(stage0-path))
+    hold
+      back ''
+  fork
+    mark unsafe
+    flex document, json-parse(read-file(stage0-path))
+    back field-text(document, 'id')
+  halt take
+    take _problem
+    back ''
+
+task bundle-release-driver
+  take repository-root, like text
+  take entry-relative, like text
+  take outfile-relative, like text
+  take manifest-relative, like text
+  take stage-relative, like text
+  take mode-input, like text
+  take force-rebuild, like boolean
+  like bundle-outcome
+
+  flex started-ms, now-instant().to-epoch-milliseconds()
+  flex mode, trim(mode-input)
+  fork test, is-equal(mode, '')
+    hold
+      save mode, 'native-run'
+
+  flex entry-file, resolve-under-root(repository-root, entry-relative)
+  flex outfile-path, resolve-under-root(repository-root, outfile-relative)
+  flex manifest-path, resolve-under-root(repository-root, manifest-relative)
+  flex stage-directory, resolve-under-root(repository-root, stage-relative)
+
+  fork test, not(path-exists(entry-file))
+    hold
+      back
+        make bundle-outcome
+          bind ok, false
+          bind skipped, false
+          bind changed, false
+          bind outfile, outfile-path
+          bind manifest, manifest-path
+          bind output-hash, ''
+          bind input-count, 0
+          bind elapsed-ms, subtract(now-instant().to-epoch-milliseconds(), started-ms)
+          bind message, 'bundle-release: entry file not found: {entry-file}'
+
+  flex compiler, resolve-native-compiler(repository-root)
+  fork test, not(compiler.found)
+    hold
+      back
+        make bundle-outcome
+          bind ok, false
+          bind skipped, false
+          bind changed, false
+          bind outfile, outfile-path
+          bind manifest, manifest-path
+          bind output-hash, ''
+          bind input-count, 0
+          bind elapsed-ms, subtract(now-instant().to-epoch-milliseconds(), started-ms)
+          bind message, compiler.message
+
+  flex bundler-path, path-join(path-join(repository-root, 'task'), 'bundle-release.term')
+  flex bundler-hash, hash-file-sha256(bundler-path)
+  flex env-force, is-equal(read-environment-text('TERM_BUNDLE_FORCE'), '1')
+  flex effective-force, or(force-rebuild, env-force)
+
+  flex cached-hash
+    can-skip-release-bundle
+      repository-root
+      manifest-path
+      entry-relative
+      outfile-relative
+      mode
+      compiler.digest
+      bundler-hash
+      effective-force
+
+  fork test, is-unequal(cached-hash, '')
+    hold
+      flex elapsed, subtract(now-instant().to-epoch-milliseconds(), started-ms)
+      back
+        make bundle-outcome
+          bind ok, true
+          bind skipped, true
+          bind changed, false
+          bind outfile, outfile-path
+          bind manifest, manifest-path
+          bind output-hash, cached-hash
+          bind input-count, 0
+          bind elapsed-ms, elapsed
+          bind message, 'bundled release driver unchanged in {elapsed}ms (artifact {substring(cached-hash, 0, 12)})'
+
+  make-folder stage-directory
+
+  flex previous-hash, hash-file-sha256(outfile-path)
+  flex new-hash, ''
+
+  fork test, is-equal(mode, 'rust')
+    hold
+      flex build-arguments, make list
+      build-arguments.push 'build'
+      build-arguments.push '--emit'
+      build-arguments.push 'rust'
+      build-arguments.push entry-file
+      build-arguments.push '--output'
+      build-arguments.push stage-directory
+      build-arguments.push '--color'
+      build-arguments.push 'never'
+      build-arguments.push '--no-progress'
+
+      flex ran, run-wait(compiler.binary-path, build-arguments, '', repository-root)
+      fork test, is-unequal(ran.code, 0)
+        hold
+          flex combined, trim('{bytes-to-text(ran.output)}\n{bytes-to-text(ran.error)}')
+          back
+            make bundle-outcome
+              bind ok, false
+              bind skipped, false
+              bind changed, false
+              bind outfile, outfile-path
+              bind manifest, manifest-path
+              bind output-hash, ''
+              bind input-count, 0
+              bind elapsed-ms, subtract(now-instant().to-epoch-milliseconds(), started-ms)
+              bind message, 'bundle-release: native rust emit for {entry-relative} failed (exit {ran.code}):\n{combined}'
+
+      flex emitted-binary, path-join(stage-directory, 'term')
+      fork test, not(path-exists(emitted-binary))
+        hold
+          save emitted-binary, path-join(path-join(path-join(stage-directory, 'target'), 'release'), 'term')
+      fork test, path-exists(emitted-binary)
+        hold
+          flex parent-directory, path-directory(outfile-path)
+          fork test, not(path-exists(parent-directory))
+            hold
+              make-folder parent-directory
+          copy-path emitted-binary, outfile-path
+          make-executable outfile-path
+          save new-hash, hash-file-sha256(outfile-path)
+        miss
+          flex launcher-text, build-native-launcher-script(entry-relative)
+          write-atomic-text outfile-path, launcher-text
+          make-executable outfile-path
+          save new-hash, hash-file-sha256(outfile-path)
+    miss
+      flex launcher-text, build-native-launcher-script(entry-relative)
+      write-atomic-text outfile-path, launcher-text
+      make-executable outfile-path
+      save new-hash, hash-file-sha256(outfile-path)
+
+  flex closure-files, collect-term-closure(repository-root, entry-file)
+  flex input-hashes, make-object()
+  flex input-count, 0
+  walk closure-files
+    take file-path
+    flex digest, hash-file-sha256(file-path)
+    fork test, is-unequal(digest, '')
+      hold
+        flex manifest-key, to-manifest-key(repository-root, file-path)
+        save input-hashes, set-field(input-hashes, manifest-key, from-text(digest))
+        save input-count, add(input-count, 1)
+
+  flex manifest-document, make-object()
+  save manifest-document, set-field(manifest-document, 'schema', from-number(1))
+  save manifest-document, set-field(manifest-document, 'target', from-text('native-release-driver'))
+  save manifest-document, set-field(manifest-document, 'mode', from-text(mode))
+  save manifest-document, set-field(manifest-document, 'entry', from-text(entry-relative))
+  save manifest-document, set-field(manifest-document, 'outfile', from-text(outfile-relative))
+  save manifest-document, set-field(manifest-document, 'compilerKind', from-text(compiler.kind))
+  save manifest-document, set-field(manifest-document, 'compilerDigest', from-text(compiler.digest))
+  save manifest-document, set-field(manifest-document, 'stage0Id', from-text(read-stage0-identifier(repository-root)))
+  save manifest-document, set-field(manifest-document, 'bundlerHash', from-text(bundler-hash))
+  save manifest-document, set-field(manifest-document, 'outputHash', from-text(new-hash))
+  save manifest-document, set-field(manifest-document, 'inputCount', from-number(input-count))
+  save manifest-document, set-field(manifest-document, 'inputHashes', input-hashes)
+  save manifest-document, set-field(manifest-document, 'builtAt', from-text(now-text()))
+  save manifest-document, set-field(manifest-document, 'gitHead', from-text(read-git-head(repository-root)))
+
+  write-atomic-text manifest-path, '{stringify-indented(manifest-document, 2)}\n'
+
+  flex changed, is-unequal(previous-hash, new-hash)
+  flex state-word, 'identical'
+  fork test, changed
+    hold
+      save state-word, 'written'
+  flex elapsed, subtract(now-instant().to-epoch-milliseconds(), started-ms)
+
+  back
+    make bundle-outcome
+      bind ok, true
+      bind skipped, false
+      bind changed, changed
+      bind outfile, outfile-path
+      bind manifest, manifest-path
+      bind output-hash, new-hash
+      bind input-count, input-count
+      bind elapsed-ms, elapsed
+      bind message, 'bundled release driver {outfile-relative} ({state-word}, {input-count} inputs) in {elapsed}ms (artifact {substring(new-hash, 0, 12)})'
+
+task bundle-release-command
+  take entry, like text
+  take outfile, like text
+  take manifest, like text
+  take stage-directory, like text
+  take mode, like text
+  take force, like boolean
+  like void
+
+  flex repository-root, term-root()
+  flex outcome
+    bundle-release-driver
+      repository-root
+      entry
+      outfile
+      manifest
+      stage-directory
+      mode
+      force
+  fork test, not(outcome.ok)
+    hold
+      error outcome.message
+      exit 1
+  log outcome.message
+
+# Compile or materialize the zero-Node native release driver with SHA-256 manifest caching
+hook bundle-release
+  # Release entry .term file relative to repository root
+  take entry, like text
+    bind 'task/release.term'
+  # Destination path for the native release driver
+  take outfile, like text
+    bind 'host/native/release'
+  # Destination path for the SHA-256 input manifest
+  take manifest, like text
+    bind 'host/release-manifest.json'
+  # Intermediate staging directory for native emit artifacts
+  take stage-directory, like text
+    bind '.base/@term/code/release-driver-stage'
+  # Build mode: native-run (zero-Node native launcher) or rust (term build --emit rust)
+  take mode, like text
+    bind 'native-run'
+  # Force rebuild even when all manifest hashes still match
+  take force, like boolean
+    bind code false
+  task bundle-release-command

@@ -1,5 +1,9 @@
 #!/bin/sh
-# Native-first Term task runner: prefers host/native/term, falls back to host/line.js, then term on PATH.
+# Pure POSIX native-first Term task runner (zero Node on the native path).
+# Priority:
+#   1. Verified fresh host/native/term(.exe)
+#   2. Native `term` on PATH (when TERM_VERIFY_STRICT != 1 and TERM_REQUIRE_NATIVE != 1)
+#   3. Optional last-resort bootstrap fallback to host/line.js ONLY when no native binary is available
 # Usage: sh task/run.sh <task.term> [-- <verb> [args...]]
 set -eu
 
@@ -35,108 +39,265 @@ esac
 STRICT="${TERM_VERIFY_STRICT:-0}"
 REQUIRE_NATIVE="${TERM_REQUIRE_NATIVE:-0}"
 
-NATIVE_BIN=""
-if [ -x "$ROOT/host/native/term" ]; then
-  NATIVE_BIN="$ROOT/host/native/term"
-elif [ -x "$ROOT/host/native/term.exe" ]; then
-  NATIVE_BIN="$ROOT/host/native/term.exe"
-fi
-
-check_native_freshness() {
-  node -e '
-    const crypto = require("node:crypto");
-    const fs = require("node:fs");
-    const path = require("node:path");
-    const root = process.argv[1];
-    const strict = process.argv[2] === "1";
-    const nativeBin = process.argv[3];
-    const hashFile = (p) => fs.existsSync(p) ? crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex") : "";
-    const nativeManifestPath = path.join(root, "host", "native", "artifact-manifest.json");
-    const portManifestPath = path.join(root, ".base", "@term", "code", "port-build.json");
-    const nodeManifestPath = path.join(root, "host", "artifact-manifest.json");
-    const currentPortHash = hashFile(portManifestPath);
-    if (!fs.existsSync(nativeManifestPath)) {
-      if (strict && fs.existsSync(path.join(root, "host", "line.js")) && fs.existsSync(nodeManifestPath)) {
-        console.error("task/run.sh: host/native/term has no artifact-manifest.json under TERM_VERIFY_STRICT=1; checking host/line.js instead");
-        process.exit(10);
-      }
-      if (strict) {
-        console.error("task/run.sh: host/native/term is missing host/native/artifact-manifest.json under TERM_VERIFY_STRICT=1. Run: pnpm run make:native or pnpm run make:cli");
-        process.exit(3);
-      }
-      process.exit(0);
-    }
-    let manifest;
-    try {
-      manifest = JSON.parse(fs.readFileSync(nativeManifestPath, "utf8"));
-    } catch {
-      console.error("task/run.sh: host/native/artifact-manifest.json is unreadable");
-      process.exit(10);
-    }
-    const relBin = path.relative(root, nativeBin).replace(/\\/g, "/");
-    const expectedBinHash = manifest?.outputHashes?.[relBin] || manifest?.outputHashes?.["host/native/term"] || "";
-    const actualBinHash = hashFile(nativeBin);
-    if (manifest?.schema !== 1 || (expectedBinHash && expectedBinHash !== actualBinHash)) {
-      console.error("task/run.sh: host/native/term hash does not match host/native/artifact-manifest.json; falling back to fresh host/line.js");
-      process.exit(10);
-    }
-    if (currentPortHash && manifest?.portManifestHash && manifest.portManifestHash !== currentPortHash) {
-      console.error("task/run.sh: host/native/term is stale relative to .base/@term/code/port-build.json; using fresh host/line.js");
-      process.exit(10);
-    }
-    process.exit(0);
-  ' "$ROOT" "$STRICT" "$NATIVE_BIN"
+sha256_file() {
+  if [ ! -f "$1" ]; then
+    printf ''
+    return 0
+  fi
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 -- "$1" 2>/dev/null | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -- "$1" 2>/dev/null | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$1" 2>/dev/null | awk '{print $NF}'
+  else
+    printf ''
+  fi
 }
 
-check_node_freshness() {
-  node -e '
-    const crypto = require("node:crypto");
-    const fs = require("node:fs");
-    const path = require("node:path");
-    const root = process.argv[1];
-    const hashFile = (p) => fs.existsSync(p) ? crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex") : "";
-    const manifestPath = path.join(root, "host", "artifact-manifest.json");
-    const linePath = path.join(root, "host", "line.js");
-    const portManifestPath = path.join(root, ".base", "@term", "code", "port-build.json");
-    if (!fs.existsSync(manifestPath)) {
-      console.error("task/run.sh: host/artifact-manifest.json is missing under TERM_VERIFY_STRICT=1. Run: pnpm run make:cli");
-      process.exit(3);
+# Read flat JSON fields with pure POSIX awk (handles compact and multi-line JSON).
+json_is_valid_object() {
+  awk '
+    BEGIN { buf = "" }
+    { buf = buf $0 "\n" }
+    END {
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", buf)
+      if (substr(buf, 1, 1) == "{" && substr(buf, length(buf), 1) == "}") exit 0
+      exit 1
     }
-    let manifest;
-    try {
-      manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-    } catch {
-      console.error("task/run.sh: host/artifact-manifest.json is unreadable. Run: pnpm run make:cli");
-      process.exit(3);
+  ' "$1" 2>/dev/null
+}
+
+json_schema_value() {
+  awk '
+    BEGIN { buf = "" }
+    { buf = buf $0 " " }
+    END {
+      if (match(buf, /"schema"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+        s = substr(buf, RSTART, RLENGTH)
+        sub(/^"schema"[[:space:]]*:[[:space:]]*/, "", s)
+        print s
+      }
     }
-    if (manifest?.schema !== 1) {
-      console.error("task/run.sh: host/artifact-manifest.json has unsupported schema. Run: pnpm run make:cli");
-      process.exit(3);
+  ' "$1" 2>/dev/null
+}
+
+json_string_field() {
+  awk -v key="$2" '
+    BEGIN { buf = "" }
+    { buf = buf $0 " " }
+    END {
+      pat = "\"" key "\"[[:space:]]*:[[:space:]]*\"[^\"]*\""
+      if (match(buf, pat)) {
+        s = substr(buf, RSTART, RLENGTH)
+        sub("^\\\"" key "\\\"[[:space:]]*:[[:space:]]*\\\"", "", s)
+        sub("\\\"$", "", s)
+        print s
+      }
     }
-    const expectedLineHash = manifest?.outputHashes?.["host/line.js"] || "";
-    const actualLineHash = hashFile(linePath);
-    if (!expectedLineHash || expectedLineHash !== actualLineHash) {
-      console.error("task/run.sh: host/line.js does not match host/artifact-manifest.json (stale CLI bundle). Run: pnpm run make:cli");
-      process.exit(3);
+  ' "$1" 2>/dev/null
+}
+
+json_section_body() {
+  awk -v sec="$2" '
+    BEGIN { buf = "" }
+    { buf = buf $0 " " }
+    END {
+      pat = "\"" sec "\"[[:space:]]*:[[:space:]]*\\{"
+      if (!match(buf, pat)) exit 0
+      rest = substr(buf, RSTART + RLENGTH)
+      depth = 1
+      out = ""
+      in_str = 0
+      esc = 0
+      n = length(rest)
+      for (i = 1; i <= n; i++) {
+        ch = substr(rest, i, 1)
+        if (in_str) {
+          out = out ch
+          if (esc) { esc = 0 }
+          else if (ch == "\\") { esc = 1 }
+          else if (ch == "\"") { in_str = 0 }
+        } else {
+          if (ch == "\"") { in_str = 1; out = out ch }
+          else if (ch == "{") { depth++; out = out ch }
+          else if (ch == "}") {
+            depth--
+            if (depth == 0) break
+            out = out ch
+          } else {
+            out = out ch
+          }
+        }
+      }
+      print out
     }
-    const currentPortHash = hashFile(portManifestPath);
-    if (currentPortHash && manifest.portManifestHash !== currentPortHash) {
-      console.error("task/run.sh: host/line.js is stale relative to .base/@term/code/port-build.json. Run: pnpm run make:cli");
-      process.exit(3);
-    }
-    if (manifest.entryHashes && typeof manifest.entryHashes === "object") {
-      for (const [entryRel, expectedEntryHash] of Object.entries(manifest.entryHashes)) {
-        const entryFull = path.join(root, entryRel);
-        if (expectedEntryHash && fs.existsSync(entryFull) && hashFile(entryFull) !== expectedEntryHash) {
-          console.error("task/run.sh: host/line.js is stale relative to " + entryRel + ". Run: pnpm run make:cli");
-          process.exit(3);
+  ' "$1" 2>/dev/null
+}
+
+json_section_string() {
+  body=$(json_section_body "$1" "$2")
+  if [ -z "$body" ]; then
+    printf ''
+    return 0
+  fi
+  printf '%s\n' "$body" | awk -v key="$3" '
+    {
+      s = $0
+      while (match(s, /"[^"]+"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+        pair = substr(s, RSTART, RLENGTH)
+        s = substr(s, RSTART + RLENGTH)
+        k = pair
+        sub(/^"/, "", k)
+        sub(/".*$/, "", k)
+        if (k == key) {
+          v = pair
+          sub(/^"[^"]+"[[:space:]]*:[[:space:]]*"/, "", v)
+          sub(/"$/, "", v)
+          print v
+          exit 0
         }
       }
     }
-    process.exit(0);
-  ' "$ROOT"
+  '
 }
 
+json_section_pairs() {
+  body=$(json_section_body "$1" "$2")
+  if [ -z "$body" ]; then
+    return 0
+  fi
+  printf '%s\n' "$body" | awk '
+    {
+      s = $0
+      while (match(s, /"[^"]+"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+        pair = substr(s, RSTART, RLENGTH)
+        s = substr(s, RSTART + RLENGTH)
+        k = pair
+        sub(/^"/, "", k)
+        sub(/".*$/, "", k)
+        v = pair
+        sub(/^"[^"]+"[[:space:]]*:[[:space:]]*"/, "", v)
+        sub(/"$/, "", v)
+        printf "%s\t%s\n", k, v
+      }
+    }
+  '
+}
+
+NATIVE_BIN=""
+NATIVE_REL=""
+if [ -x "$ROOT/host/native/term" ]; then
+  NATIVE_BIN="$ROOT/host/native/term"
+  NATIVE_REL="host/native/term"
+elif [ -x "$ROOT/host/native/term.exe" ]; then
+  NATIVE_BIN="$ROOT/host/native/term.exe"
+  NATIVE_REL="host/native/term.exe"
+fi
+
+check_native_freshness() {
+  native_manifest="$ROOT/host/native/artifact-manifest.json"
+  port_manifest="$ROOT/.base/@term/code/port-build.json"
+  node_manifest="$ROOT/host/artifact-manifest.json"
+  current_port_hash=$(sha256_file "$port_manifest")
+
+  if [ ! -f "$native_manifest" ]; then
+    if [ "$STRICT" = "1" ] && [ -f "$ROOT/host/line.js" ] && [ -f "$node_manifest" ]; then
+      echo "task/run.sh: host/native/term has no artifact-manifest.json under TERM_VERIFY_STRICT=1; checking host/line.js instead" >&2
+      return 10
+    fi
+    if [ "$STRICT" = "1" ]; then
+      echo "task/run.sh: host/native/term is missing host/native/artifact-manifest.json under TERM_VERIFY_STRICT=1. Run: pnpm run make:native or pnpm run make:cli" >&2
+      return 3
+    fi
+    return 0
+  fi
+
+  if ! json_is_valid_object "$native_manifest"; then
+    echo "task/run.sh: host/native/artifact-manifest.json is unreadable" >&2
+    return 10
+  fi
+
+  schema_val=$(json_schema_value "$native_manifest")
+  expected_bin_hash=$(json_section_string "$native_manifest" "outputHashes" "$NATIVE_REL")
+  if [ -z "$expected_bin_hash" ]; then
+    expected_bin_hash=$(json_section_string "$native_manifest" "outputHashes" "host/native/term")
+  fi
+  actual_bin_hash=$(sha256_file "$NATIVE_BIN")
+
+  if [ "$schema_val" != "1" ] || { [ -n "$expected_bin_hash" ] && [ "$expected_bin_hash" != "$actual_bin_hash" ]; }; then
+    echo "task/run.sh: host/native/term hash does not match host/native/artifact-manifest.json; falling back to fresh host/line.js" >&2
+    return 10
+  fi
+
+  manifest_port_hash=$(json_string_field "$native_manifest" "portManifestHash")
+  if [ -n "$current_port_hash" ] && [ -n "$manifest_port_hash" ] && [ "$manifest_port_hash" != "$current_port_hash" ]; then
+    echo "task/run.sh: host/native/term is stale relative to .base/@term/code/port-build.json; using fresh host/line.js" >&2
+    return 10
+  fi
+
+  return 0
+}
+
+check_node_freshness() {
+  manifest_path="$ROOT/host/artifact-manifest.json"
+  line_path="$ROOT/host/line.js"
+  port_manifest="$ROOT/.base/@term/code/port-build.json"
+
+  if [ ! -f "$manifest_path" ]; then
+    echo "task/run.sh: host/artifact-manifest.json is missing under TERM_VERIFY_STRICT=1. Run: pnpm run make:cli" >&2
+    return 3
+  fi
+
+  if ! json_is_valid_object "$manifest_path"; then
+    echo "task/run.sh: host/artifact-manifest.json is unreadable. Run: pnpm run make:cli" >&2
+    return 3
+  fi
+
+  schema_val=$(json_schema_value "$manifest_path")
+  if [ "$schema_val" != "1" ]; then
+    echo "task/run.sh: host/artifact-manifest.json has unsupported schema. Run: pnpm run make:cli" >&2
+    return 3
+  fi
+
+  expected_line_hash=$(json_section_string "$manifest_path" "outputHashes" "host/line.js")
+  actual_line_hash=$(sha256_file "$line_path")
+  if [ -z "$expected_line_hash" ] || [ "$expected_line_hash" != "$actual_line_hash" ]; then
+    echo "task/run.sh: host/line.js does not match host/artifact-manifest.json (stale CLI bundle). Run: pnpm run make:cli" >&2
+    return 3
+  fi
+
+  current_port_hash=$(sha256_file "$port_manifest")
+  manifest_port_hash=$(json_string_field "$manifest_path" "portManifestHash")
+  if [ -n "$current_port_hash" ] && [ "$manifest_port_hash" != "$current_port_hash" ]; then
+    echo "task/run.sh: host/line.js is stale relative to .base/@term/code/port-build.json. Run: pnpm run make:cli" >&2
+    return 3
+  fi
+
+  entry_pairs=$(json_section_pairs "$manifest_path" "entryHashes")
+  if [ -n "$entry_pairs" ]; then
+    OLD_IFS=$IFS
+    IFS='
+'
+    for pair_line in $entry_pairs; do
+      entry_rel=$(printf '%s' "$pair_line" | awk -F '\t' '{print $1}')
+      expected_entry_hash=$(printf '%s' "$pair_line" | awk -F '\t' '{print $2}')
+      if [ -n "$entry_rel" ] && [ -n "$expected_entry_hash" ] && [ -f "$ROOT/$entry_rel" ]; then
+        actual_entry_hash=$(sha256_file "$ROOT/$entry_rel")
+        if [ "$actual_entry_hash" != "$expected_entry_hash" ]; then
+          IFS=$OLD_IFS
+          echo "task/run.sh: host/line.js is stale relative to $entry_rel. Run: pnpm run make:cli" >&2
+          return 3
+        fi
+      fi
+    done
+    IFS=$OLD_IFS
+  fi
+
+  return 0
+}
+
+# 1. Preferred path: verified native binary (zero Node)
 if [ -n "$NATIVE_BIN" ]; then
   NATIVE_STATUS=0
   check_native_freshness || NATIVE_STATUS=$?
@@ -155,17 +316,25 @@ if [ "$REQUIRE_NATIVE" = "1" ]; then
   exit 3
 fi
 
+# 2. Native `term` on PATH when non-strict (zero Node)
+if [ "$STRICT" != "1" ] && command -v term >/dev/null 2>&1; then
+  exec term run "$TARGET" "$@"
+fi
+
+# 3. Optional last-resort bootstrap fallback: host/line.js (only when no native binary is available or strict fallback)
 if [ -f "$ROOT/host/line.js" ]; then
   if [ "$STRICT" = "1" ]; then
-    check_node_freshness
+    check_node_freshness || exit $?
   fi
-  exec node "$ROOT/host/line.js" run "$TARGET" "$@"
+  if command -v node >/dev/null 2>&1; then
+    exec node "$ROOT/host/line.js" run "$TARGET" "$@"
+  fi
+  echo "task/run.sh: no native term binary found and optional fallback node binary is unavailable. Run: pnpm run make:native" >&2
+  exit 1
 elif [ "$STRICT" = "1" ]; then
-  echo "task/run.sh: TERM_VERIFY_STRICT=1 refuses PATH fallback and no workspace Term executable was found (checked host/native/term and host/line.js). Run: pnpm run make:cli" >&2
+  echo "task/run.sh: TERM_VERIFY_STRICT=1 refuses PATH fallback and no workspace Term executable was found (checked host/native/term and host/line.js). Run: pnpm run make:native or pnpm run make:cli" >&2
   exit 3
-elif command -v term >/dev/null 2>&1; then
-  exec term run "$TARGET" "$@"
 else
-  echo "task/run.sh: no Term executable found (checked host/native/term, host/line.js, and term on PATH). Run: pnpm make:native or pnpm make:cli" >&2
+  echo "task/run.sh: no Term executable found (checked host/native/term, term on PATH, and host/line.js). Run: pnpm make:native" >&2
   exit 1
 fi

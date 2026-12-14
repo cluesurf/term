@@ -8,7 +8,7 @@
 #           (mesh/site/term.surf/home/site/tool/release-redirect.ts)
 #
 # The package is the payload as released, unpacked at /usr/lib/term, with /usr/bin/term linked to its native binary
-# at /usr/lib/term/bin/term. Zero runtime Node.js dependency.
+# at /usr/lib/term/call/term (falling back to /usr/lib/term/bin/term for <4.0.0 tarballs). Zero runtime Node.js dependency.
 set -eu
 
 mode="$1"
@@ -22,7 +22,14 @@ if [ "$mode" = build ]; then
     rm -rf "$root"
     mkdir -p "$root/DEBIAN" "$root/usr/lib" "$root/usr/bin"
     tar -xzf "/in/term-linux-$from.tar.gz" -C "$root/usr/lib"
-    ln -s ../lib/term/bin/term "$root/usr/bin/term"
+    if [ -x "$root/usr/lib/term/call/term" ]; then
+      ln -s ../lib/term/call/term "$root/usr/bin/term"
+    elif [ -x "$root/usr/lib/term/bin/term" ]; then
+      ln -s ../lib/term/bin/term "$root/usr/bin/term"
+    else
+      echo "debian.sh: missing native binary at usr/lib/term/call/term or usr/lib/term/bin/term" >&2
+      exit 1
+    fi
 
     size="$(du -sk "$root/usr" | cut -f1)"
 

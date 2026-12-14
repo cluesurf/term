@@ -69,6 +69,10 @@ load ../parser/token
 load ../format/milled-meaning
   find program-of
 
+load ../format/layout
+  find layout-options
+  find format-group-lines
+
 load ../parser/member-path
   find first-member-separator
 
@@ -2409,6 +2413,10 @@ form ported-rule
     text 'no-note-comment'
   case dense-statement-run
     text 'dense-statement-run'
+  case no-crammed-role-block
+    text 'no-crammed-role-block'
+  case flat-boolean-chain
+    text 'flat-boolean-chain'
   case unhandled-raise
     text 'unhandled-raise'
   case tell-missing
@@ -2464,6 +2472,8 @@ task ported-rules
       make no-parenthesized-make
       make no-note-comment
       make dense-statement-run
+      make no-crammed-role-block
+      make flat-boolean-chain
       make tell-missing
       make tell-of-failure
       make tell-reveals
@@ -2691,7 +2701,7 @@ task meta-of
         meta 'no-escaped-code-blob'
           'L056'
           'a single-line string literal with escaped newlines should be an indented `text` or `role <lang>` block'
-          false
+          true
     case mark-order
       back
         meta 'mark-order'
@@ -2716,6 +2726,18 @@ task meta-of
           'L060'
           'avoid 30 or more consecutive non-blank code lines in a task or test body'
           false
+    case no-crammed-role-block
+      back
+        meta 'no-crammed-role-block'
+          'L061'
+          'expand crammed single-line multi-statement `role <lang>` blocks into readable multi-line indented code'
+          true
+    case flat-boolean-chain
+      back
+        meta 'flat-boolean-chain'
+          'L062'
+          'flatten nested `or` and `and` staircases into flat variadic `or` and `and` blocks'
+          true
     case tell-missing
       back
         meta 'tell-missing'
@@ -2972,7 +2994,7 @@ task check-source
     case redundant-wait
       back redundant-wait(tree, source, program)
     case no-escaped-code-blob
-      back no-escaped-code-blob(source)
+      back no-escaped-code-blob-with-lean(source, lean)
     case mark-order
       back mark-order(tree, source, lean)
     case no-parenthesized-make
@@ -2981,6 +3003,10 @@ task check-source
       back no-note-comment(tree, source)
     case dense-statement-run
       back dense-statement-run(tree, source)
+    case no-crammed-role-block
+      back no-crammed-role-block(tree, source)
+    case flat-boolean-chain
+      back flat-boolean-chain(tree, source, lean)
     miss back none-reported()
 
 # whether a rule reads the concrete tree and the source (`check-source`), so a
@@ -3014,6 +3040,10 @@ task reads-source
     case no-note-comment
       back true
     case dense-statement-run
+      back true
+    case no-crammed-role-block
+      back true
+    case flat-boolean-chain
       back true
     miss back false
 
@@ -3379,27 +3409,33 @@ task prefer-single-brace
       miss turn next
   back out
 
-# L056: single-line `'...'` code blobs that encode multi-line code with escaped
-# `\n` sequences (`>= 3` `\n` and `>= 160` characters) should be written as an
-# indented `text` block, `role <lang>` block, or structured line builder.
-# Indented `text`/`role` blocks and short newline separators are ignored.
+# L056: single-line `'...'` strings that encode multi-line text or code with
+# escaped `\n` sequences should be written as an indented `text` block or
+# `role term` block. Safe `--fix` converts clean non-interpolated literals when
+# `program-of` confirms exact milled equivalence, skipping interpolated,
+# trailing-whitespace-sensitive, or binary-escape fixtures.
 form blob-quote-frame
+  mark hide
   mark shared
   link quoted, like boolean
   link start, like position
   link newlines, like number
   link length, like number
   link content, like number
+  link interpolated, like boolean
+  link unsafe-escape, like boolean
+  link decoded, like text
 
 task scan-blob-chunk
+  mark private
   take chunk, like text
   take frame, like blob-quote-frame
 
   like void
 
-  mark private
-
   flex escaped, false
+  flex decoded-runes, like list, like number
+    make list
 
   walk to-runes(chunk)
     take code-point
@@ -3409,34 +3445,296 @@ task scan-blob-chunk
         fork test, is-equal(code-point, 110)
           hold
             save frame.newlines, add(frame.newlines, 1)
+            push(decoded-runes, 10)
           miss
             save frame.content, add(frame.content, 1)
+            fork test
+              or is-equal(code-point, 39)
+                or is-equal(code-point, 34)
+                  or is-equal(code-point, 92)
+                    or(is-equal(code-point, 123), is-equal(code-point, 125))
+              hold
+                push(decoded-runes, code-point)
+              miss
+                save frame.unsafe-escape, true
         save escaped, false
       miss
         fork test, is-equal(code-point, 92)
           hold
             save escaped, true
           miss
+            fork test, is-below(code-point, 32)
+              hold
+                save frame.unsafe-escape, true
             fork test, and(is-unequal(code-point, 32), is-unequal(code-point, 9))
               hold
                 save frame.content, add(frame.content, 1)
+            push(decoded-runes, code-point)
+  fork test, escaped
+    hold
+      save frame.unsafe-escape, true
+  fork test, and(not(frame.interpolated), not(frame.unsafe-escape))
+    hold
+      save frame.decoded, '{frame.decoded}{from-runes(decoded-runes)}'
 
-task no-escaped-code-blob
+task has-unclosed-paren
+  mark private
+  take line-prefix, like text
+
+  like boolean
+
+  flex depth, 0
+  flex in-single, false
+  flex escaped, false
+
+  walk to-runes(line-prefix)
+    take code-point
+    fork test, escaped
+      hold
+        save escaped, false
+        turn next
+    fork test, and(in-single, is-equal(code-point, 92))
+      hold
+        save escaped, true
+        turn next
+    fork test, is-equal(code-point, 39)
+      hold
+        save in-single, not(in-single)
+        turn next
+    fork test, not(in-single)
+      hold
+        fork test, is-equal(code-point, 40)
+          hold
+            save depth, add(depth, 1)
+        fork test, is-equal(code-point, 41)
+          hold
+            fork test, is-above(depth, 0)
+              hold
+                save depth, subtract(depth, 1)
+  back is-above(depth, 0)
+
+task is-term-code-blob
+  mark private
+  take body-lines, like list, like text
+
+  like boolean
+
+  flex first-solid, ''
+  flex has-indented, false
+
+  walk body-lines
+    take line
+    fork test, and(is-equal(first-solid, ''), is-unequal(trim(line), ''))
+      hold
+        save first-solid, line
+      miss
+        fork test, starts-with(line, '  ')
+          hold
+            save has-indented, true
+  fork test, or(is-equal(first-solid, ''), not(has-indented))
+    hold
+      back false
+  firm prefixes
+    split 'task form load mask rule test view dock bind firm flex host tree fuse mine mint'
+      ' '
+
+  walk prefixes
+    take prefix
+    fork test, starts-with(first-solid, '{prefix} ')
+      hold
+        back true
+  back false
+
+task escape-text-block-line
+  mark private
+  take line, like text
+
+  like text
+
+  flex escaped-runes, like list, like number
+    make list
+
+  walk to-runes(line)
+    take code-point
+    fork test
+      or is-equal(code-point, 92)
+        or(is-equal(code-point, 123), is-equal(code-point, 125))
+      hold
+        push(escaped-runes, 92)
+        push(escaped-runes, code-point)
+      miss
+        push(escaped-runes, code-point)
+  back from-runes(escaped-runes)
+
+task replace-source-line
+  mark private
+  take lines, like list, like text
+  take target-row, like number
+  take replacement, like text
+
+  like text
+
+  flex updated, like list, like text
+    make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, lines.length)
+    hook hold
+      fork test, is-equal(index, target-row)
+        hold
+          push(updated, replacement)
+        miss
+          push(updated, get(lines, index))
+      save index, add(index, 1)
+  back join-texts(updated, '\n')
+
+task build-escaped-blob-fix
+  mark private
+  take lines, like list, like text
   take source, like text
+  take row, like number
+  take start-column, like number
+  take end-column, like number
+  take frame, like blob-quote-frame
+  take lean, like boolean
+
+  like maybe, like rule-fix
+
+  fork test, or(frame.interpolated, frame.unsafe-escape)
+    hold
+      back make none
+  fork test, is-minimum(row, lines.length)
+    hold
+      back make none
+  firm decoded, frame.decoded
+
+  fork test, or(starts-with(decoded, '\n'), ends-with(decoded, '\n'))
+    hold
+      back make none
+  firm body-lines, split(decoded, '\n')
+
+  fork test, is-below(body-lines.length, 2)
+    hold
+      back make none
+  flex has-column-zero, false
+
+  walk body-lines
+    take body-line
+    fork test, is-unequal(body-line, trim-end(body-line))
+      hold
+        back make none
+    fork test, is-unequal(trim(body-line), '')
+      hold
+        fork test
+          and(not(starts-with(body-line, ' ')), not(starts-with(body-line, '\t')))
+          hold
+            save has-column-zero, true
+  fork test, not(has-column-zero)
+    hold
+      back make none
+  firm line-text, get(lines, row)
+  firm before-part, slice-utf16(line-text, 0, start-column)
+  firm after-part, slice-utf16-from(line-text, end-column)
+
+  fork test, is-unequal(trim(after-part), '')
+    hold
+      back make none
+  firm indent, style-leading-indent(line-text)
+  firm trimmed-before, trim(before-part)
+  flex prefix-line, ''
+  flex has-prefix, false
+  flex block-indent, indent
+  flex body-indent, '{indent}  '
+
+  fork test, is-equal(trimmed-before, '')
+    hold
+      save has-prefix, false
+    miss
+      fork test, is-equal(trimmed-before, 'back')
+        hold
+          save has-prefix, true
+          save prefix-line, '{indent}back'
+          save block-indent, '{indent}  '
+          save body-indent, '{indent}    '
+        miss
+          fork test
+            and(ends-with(trimmed-before, ','), not(has-unclosed-paren(before-part)))
+            hold
+              firm before-end, trim-end(before-part)
+              firm stripped
+                trim-end(substring(before-end, 0, subtract(rune-count(before-end), 1)))
+              fork test, is-equal(trim(stripped), '')
+                hold
+                  back make none
+              save has-prefix, true
+              save prefix-line, stripped
+              save block-indent, '{indent}  '
+              save body-indent, '{indent}    '
+            miss
+              back make none
+  firm use-role-term, is-term-code-blob(body-lines)
+  flex opener, 'text'
+
+  fork test, use-role-term
+    hold
+      save opener, 'role term'
+  flex rendered, like list, like text
+    make list
+
+  fork test, has-prefix
+    hold
+      push(rendered, prefix-line)
+  push(rendered, '{block-indent}{opener}')
+
+  walk body-lines
+    take body-line
+    fork test, is-equal(body-line, '')
+      hold
+        push(rendered, '')
+      miss
+        push(rendered, '{body-indent}{escape-text-block-line(body-line)}')
+  firm replacement, join-texts(rendered, '\n')
+  firm fixed-source, replace-source-line(lines, row, replacement)
+
+  fork test, not(style-same-program(source, fixed-source, lean))
+    hold
+      back make none
+  firm replace-span
+    make span
+      bind start
+        make position
+          bind line, row
+          bind column, 0
+      bind end
+        make position
+          bind line, row
+          bind column, utf16-units(line-text).length
+  firm fix-value
+    make put
+      bind span, replace-span
+      bind text, replacement
+  back make some, fix-value
+
+task no-escaped-code-blob-with-lean
+  mark private
+  take source, like text
+  take lean, like boolean
 
   like list, like rule-report
 
   flex out, like list, like rule-report
     make list
-  flex input
+  firm input
     make token-source
       bind file, 'lint.term'
       bind text, source
-  flex tokens, tokenize(input)
+  firm tokens, tokenize(input)
 
   fork test, is-above(tokens.diagnostics.length, 0)
     hold
       back out
+  firm lines, split(source, '\n')
   flex stack, like list, like blob-quote-frame
     make list
 
@@ -3444,47 +3742,79 @@ task no-escaped-code-blob
     take token
     sift token.kind
       case open-angle
-        flex frame
+        firm frame
           make blob-quote-frame
             bind quoted, is-equal(token.text, '\'')
             bind start, token.span.start
             bind newlines, 0
             bind length, 0
             bind content, 0
+            bind interpolated, false
+            bind unsafe-escape, false
+            bind decoded, ''
         push(stack, frame)
+      case open-brace
+        fork test, is-above(stack.length, 0)
+          hold
+            firm top, get(stack, subtract(stack.length, 1))
+            save top.interpolated, true
       case text-chunk
         fork test, is-above(stack.length, 0)
           hold
-            flex top, get(stack, subtract(stack.length, 1))
+            firm top, get(stack, subtract(stack.length, 1))
             fork test, top.quoted
               hold
                 scan-blob-chunk(token.text, top)
       case close-angle
         fork test, is-above(stack.length, 0)
           hold
-            flex top, get(stack, subtract(stack.length, 1))
+            firm top, get(stack, subtract(stack.length, 1))
             stack.pop()
             fork test
               and(top.quoted, is-equal(top.start.line, token.span.end.line))
               hold
-                flex span-width, subtract(token.span.end.column, top.start.column)
+                firm span-width, subtract(token.span.end.column, top.start.column)
                 flex effective-length, top.length
                 fork test, is-above(span-width, effective-length)
                   hold
                     save effective-length, span-width
-                fork test
-                  and
-                    is-minimum(top.newlines, 3)
+                firm is-long-blob
+                  and is-minimum(top.newlines, 3)
                     and(is-minimum(effective-length, 160), is-above(top.content, 0))
+                firm is-plain-multiline
+                  and not(top.interpolated)
+                    and(is-minimum(top.newlines, 2), is-above(top.content, 0))
+                fork test, or(is-long-blob, is-plain-multiline)
                   hold
-                    flex at
+                    firm at
                       make span
                         bind start, top.start
                         bind end, token.span.end
-                    push out
-                      report('single-line string literal contains escaped newlines, use an indented `text` block or `role <lang>` block instead', at)
+                    firm message
+                      'single-line string literal contains escaped newlines, use an indented `text` block or `role <lang>` block instead'
+                    firm offered
+                      build-escaped-blob-fix lines
+                        source
+                        top.start.line
+                        top.start.column
+                        token.span.end.column
+                        top
+                        lean
+                    sift offered
+                      case some
+                        link fix-value
+                        push(out, fixed-report(message, at, fix-value))
+                      case none
+                        push(out, report(message, at))
       miss turn next
   back out
+
+task no-escaped-code-blob
+  take source, like text
+
+  like list, like rule-report
+
+  back no-escaped-code-blob-with-lean(source, true)
 
 # ---- L041 ----
 # the exceptions each task of the lint call's program can raise, through its
@@ -4290,12 +4620,38 @@ task style-matching-close-paren
 # L057: declaration `mark` children belong before `take` and `like` at the top of
 # the declaration, with a `program-of`-verified autofix hoisting them cleanly.
 form late-mark-item
+  mark hide
   link span, like span
   link block-start, like number
   link block-end, like number
   link own-line, like boolean
 
+task is-single-word-node
+  mark private
+  take value, like node
+
+  like boolean
+
+  sift plain-word(value)
+    case some
+      link found
+      back true
+    case none
+      sift value
+        case group
+          fork test, is-equal(nodes.length, 1)
+            hold
+              sift plain-word(get(nodes, 0))
+                case some
+                  link inner
+                  back true
+                case none
+                  back false
+          back false
+        miss back false
+
 task check-mark-order-node
+  mark private
   take current, like node
   take lines, like list, like text
   take source, like text
@@ -4303,8 +4659,6 @@ task check-mark-order-node
   take out, like list, like rule-report
 
   like void
-
-  mark private
 
   sift current
     case group
@@ -4316,17 +4670,9 @@ task check-mark-order-node
           flex decl-bounds, style-bounds-of(get(nodes, 0))
           flex decl-line, decl-bounds.start-line
           flex start-index, 1
-          sift style-head-word(get(nodes, 1))
-            case some
-              link name-chunk
+          fork test, is-single-word-node(get(nodes, 1))
+            hold
               save start-index, 2
-            case none
-              sift plain-word(get(nodes, 1))
-                case some
-                  link bare-name
-                  save start-index, 2
-                case none
-                  save start-index, 1
           flex seen-non-mark, false
           flex first-non-mark-line, -1
           flex previous-end-line, decl-line
@@ -4578,13 +4924,49 @@ task check-make-node
                                       push(fixed-lines, get(lines, li))
                                   save li, add(li, 1)
                               flex fixed-source, join-texts(fixed-lines, '\n')
-                              fork test, style-same-program(source, fixed-source, lean)
+                              # sole argument of a call on its own line: stack cleanly first when milled equivalence holds
+                              firm before-trimmed, trim-end(before-part)
+                              fork test
+                                and ends-with(before-trimmed, '(')
+                                  is-equal(trim(after-part), ')')
                                 hold
-                                  flex fix-value
-                                    make put
-                                      bind span, full-span
-                                      bind text, replacement
-                                  save offered-fix, make some, fix-value
+                                  firm call-head
+                                    substring(before-trimmed, 0, subtract(rune-count(before-trimmed), 1))
+                                  fork test, is-unequal(trim(call-head), '')
+                                    hold
+                                      firm line-indent, style-leading-indent(line-text)
+                                      firm stacked-replacement, '{call-head}\n{line-indent}  {replacement}'
+                                      firm stacked-source
+                                        replace-source-line(lines, row, stacked-replacement)
+                                      fork test, style-same-program(source, stacked-source, lean)
+                                        hold
+                                          firm whole-line-span
+                                            make span
+                                              bind start
+                                                make position
+                                                  bind line, row
+                                                  bind column, 0
+                                              bind end
+                                                make position
+                                                  bind line, row
+                                                  bind column, utf16-units(line-text).length
+                                          firm stacked-fix
+                                            make put
+                                              bind span, whole-line-span
+                                              bind text, stacked-replacement
+                                          save offered-fix, make some, stacked-fix
+                              sift offered-fix
+                                case some
+                                  link already-fixed
+                                  flex keep-stacked, 0
+                                case none
+                                  fork test, style-same-program(source, fixed-source, lean)
+                                    hold
+                                      flex fix-value
+                                        make put
+                                          bind span, full-span
+                                          bind text, replacement
+                                      save offered-fix, make some, fix-value
                       sift offered-fix
                         case some
                           link fix-value
@@ -4655,11 +5037,32 @@ task check-make-node
                                                         bind text, fixed-source
                                                   fork test, reparsed.ok
                                                     hold
-                                                      flex fix-value
-                                                        make put
-                                                          bind span, full-span
-                                                          bind text, replacement
-                                                      save offered-fix, make some, fix-value
+                                                      flex mills-cleanly, true
+                                                      sift program-of(reparsed.tree, 'lint-check.term', lean)
+                                                        case some
+                                                          link milled-after
+                                                          save mills-cleanly, true
+                                                        case none
+                                                          firm original-parsed
+                                                            parse
+                                                              make token-source
+                                                                bind file, 'lint-check.term'
+                                                                bind text, source
+                                                          fork test, original-parsed.ok
+                                                            hold
+                                                              sift program-of(original-parsed.tree, 'lint-check.term', lean)
+                                                                case some
+                                                                  link milled-before
+                                                                  save mills-cleanly, false
+                                                                case none
+                                                                  save mills-cleanly, true
+                                                      fork test, mills-cleanly
+                                                        hold
+                                                          flex fix-value
+                                                            make put
+                                                              bind span, full-span
+                                                              bind text, replacement
+                                                          save offered-fix, make some, fix-value
                                       sift offered-fix
                                         case some
                                           link fix-value
@@ -4697,13 +5100,68 @@ task no-parenthesized-make
   back out
 
 # L059: flag non-grammar `note '...'` documentation statements (Rule 88) with a safe
-# autofix converting single-line plain doc notes into `#` comments.
+# autofix converting plain doc notes (inline, stacked, or `text` block) into `#` comments.
+task has-note-grammar-load
+  mark private
+  take lines, like list, like text
+
+  like boolean
+
+  walk lines
+    take line-text
+    firm cleaned, trim(line-text)
+    fork test
+      or is-equal(cleaned, 'load @term/grammar/text/note')
+        starts-with(cleaned, 'load @term/grammar/text/note ')
+      hold
+        back true
+  back false
+
+task unescape-note-text
+  mark private
+  take raw-text, like text
+
+  like text
+
+  flex output-runes, like list, like number
+    make list
+  flex escaped, false
+
+  walk to-runes(raw-text)
+    take code-point
+    fork test, escaped
+      hold
+        fork test, is-equal(code-point, 110)
+          hold
+            push(output-runes, 10)
+          miss
+            fork test
+              or is-equal(code-point, 39)
+                or is-equal(code-point, 34)
+                  or is-equal(code-point, 92)
+                    or(is-equal(code-point, 123), is-equal(code-point, 125))
+              hold
+                push(output-runes, code-point)
+              miss
+                push(output-runes, 92)
+                push(output-runes, code-point)
+        save escaped, false
+      miss
+        fork test, is-equal(code-point, 92)
+          hold
+            save escaped, true
+          miss
+            push(output-runes, code-point)
+  fork test, escaped
+    hold
+      push(output-runes, 92)
+  back from-runes(output-runes)
+
 task style-plain-text-literal
+  mark private
   take value, like node
 
   like maybe, like text
-
-  mark private
 
   sift value
     case text
@@ -4715,15 +5173,45 @@ task style-plain-text-literal
             link text, name chunk-text
             save out, '{out}{chunk-text}'
           miss back make none
-      back make some, out
+      firm unescaped, unescape-note-text(out)
+      back make some, unescaped
+    case group
+      fork test, and(is-equal(style-head-text(value), 'text'), is-equal(nodes.length, 2))
+        hold
+          back style-plain-text-literal(get(nodes, 1))
+      back make none
     miss back make none
 
+task style-replace-line-range
+  mark private
+  take lines, like list, like text
+  take start-row, like number
+  take end-row, like number
+  take replacement, like text
+
+  like text
+
+  flex updated, like list, like text
+    make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, lines.length)
+    hook hold
+      fork test, is-equal(index, start-row)
+        hold
+          push(updated, replacement)
+          save index, add(end-row, 1)
+          turn next
+      push(updated, get(lines, index))
+      save index, add(index, 1)
+  back join-texts(updated, '\n')
+
 task is-note-comment-parent
+  mark private
   take parent-head, like text
 
   like boolean
-
-  mark private
 
   fork test, is-equal(parent-head, '')
     hold
@@ -4734,14 +5222,13 @@ task is-note-comment-parent
       parent-head
 
 task check-note-comment-node
+  mark private
   take current, like node
   take parent-head, like text
   take lines, like list, like text
   take out, like list, like rule-report
 
   like void
-
-  mark private
 
   sift current
     case group
@@ -4751,11 +5238,19 @@ task check-note-comment-node
           and is-note-comment-parent(parent-head)
             is-equal(nodes.length, 2)
         hold
-          flex literal-node, get(nodes, 1)
+          firm literal-node, get(nodes, 1)
           flex is-text-node, false
           sift literal-node
             case text
               save is-text-node, true
+            case group
+              link nodes, name text-group-nodes
+              fork test, and(is-equal(style-head-text(literal-node), 'text'), is-equal(text-group-nodes.length, 2))
+                hold
+                  sift get(text-group-nodes, 1)
+                    case text
+                      save is-text-node, true
+                    miss save is-text-node, false
             miss save is-text-node, false
           fork test, is-text-node
             hold
@@ -4780,14 +5275,32 @@ task check-note-comment-node
                   flex message
                     'use `#` comments instead of `note` statements for documentation'
                   flex offered-fix, make none
+                  firm start-trimmed, trim(start-line-text)
                   fork test
-                    and is-equal(start-row, end-row)
-                      starts-with(trim(start-line-text), 'note ')
+                    or is-equal(start-trimmed, 'note')
+                      starts-with(start-trimmed, 'note ')
                     hold
                       sift style-plain-text-literal(literal-node)
                         case some
                           link plain-value
-                          fork test, not(contains(plain-value, '\n'))
+                          flex comment-lines, like list, like text
+                            make list
+                          walk split(plain-value, '\n')
+                            take comment-part
+                            fork test, is-equal(trim(comment-part), '')
+                              hold
+                                push(comment-lines, '{indent}#')
+                              miss
+                                push(comment-lines, '{indent}# {comment-part}')
+                          firm replacement, join-texts(comment-lines, '\n')
+                          firm fixed-source
+                            style-replace-line-range(lines, start-row, end-row, replacement)
+                          firm reparsed
+                            parse
+                              make token-source
+                                bind file, 'lint-check.term'
+                                bind text, fixed-source
+                          fork test, reparsed.ok
                             hold
                               flex full-span
                                 make span
@@ -4802,7 +5315,7 @@ task check-note-comment-node
                               flex fix-value
                                 make put
                                   bind span, full-span
-                                  bind text, '{indent}# {plain-value}'
+                                  bind text, replacement
                               save offered-fix, make some, fix-value
                         case none
                           flex nothing, 0
@@ -4829,7 +5342,7 @@ task no-note-comment
   flex out, make list
   flex lines, split(source, '\n')
 
-  fork test, has-text(grammar-names-of(lines), 'note')
+  fork test, or(has-text(grammar-names-of(lines), 'note'), has-note-grammar-load(lines))
     hold
       back out
   sift tree
@@ -4840,13 +5353,28 @@ task no-note-comment
   back out
 
 # L060: warn on 30 or more consecutive non-blank code lines in a task or test body.
+task style-is-block-text
+  mark private
+  take value, like node
+
+  like boolean
+
+  sift value
+    case text
+      sift scope
+        case some
+          link spelling
+          back is-equal(spelling, 'block')
+        case none
+          back false
+    miss back false
+
 task collect-role-line-ranges
+  mark private
   take current, like node
   take ranges, like list, like style-line-bounds
 
   like void
-
-  mark private
 
   sift current
     case group
@@ -4858,21 +5386,36 @@ task collect-role-line-ranges
             hold
               push(ranges, bounds)
           back
+      fork test, and(is-equal(head, 'text'), is-above(nodes.length, 1))
+        hold
+          fork test, style-is-block-text(get(nodes, 1))
+            hold
+              flex bounds, style-bounds-of(current)
+              fork test, bounds.found
+                hold
+                  push(ranges, bounds)
+              back
       flex child-index, 1
       walk test
         hook test, is-below(child-index, nodes.length)
         hook hold
           collect-role-line-ranges(get(nodes, child-index), ranges)
           save child-index, add(child-index, 1)
+    case text
+      fork test, style-is-block-text(current)
+        hold
+          flex bounds, style-bounds-of(current)
+          fork test, bounds.found
+            hold
+              push(ranges, bounds)
     miss flex nothing, 0
 
 task is-in-line-ranges
+  mark private
   take row, like number
   take ranges, like list, like style-line-bounds
 
   like boolean
-
-  mark private
 
   walk ranges
     take range
@@ -4881,14 +5424,27 @@ task is-in-line-ranges
         back true
   back false
 
+task is-header-name-or-text
+  mark private
+  take value, like node
+
+  like boolean
+
+  fork test, is-single-word-node(value)
+    hold
+      back true
+  sift value
+    case text
+      back true
+    miss back false
+
 task check-dense-run-node
+  mark private
   take current, like node
   take lines, like list, like text
   take out, like list, like rule-report
 
   like void
-
-  mark private
 
   sift current
     case group
@@ -4899,7 +5455,10 @@ task check-dense-run-node
             split('head suit take free like mark seat hold have must down', ' ')
           flex body-start, -1
           flex body-end, -1
-          flex child-index, 2
+          flex child-index, 1
+          fork test, and(is-above(nodes.length, 1), is-header-name-or-text(get(nodes, 1)))
+            hold
+              save child-index, 2
           walk test
             hook test, is-below(child-index, nodes.length)
             hook hold
@@ -4986,4 +5545,1298 @@ task dense-statement-run
       walk nodes
         take top-node
         check-dense-run-node(top-node, lines, out)
+  back out
+
+# ---- L061: crammed single-line multi-statement `role <lang>` blocks ----
+task is-expandable-role-language
+  mark private
+  take language, like text
+
+  like boolean
+
+  back has-text(split('typescript javascript rust swift kotlin', ' '), language)
+
+task is-rust-char-literal
+  mark private
+  take runes, like list, like number
+  take index, like number
+
+  like boolean
+
+  fork test, is-minimum(add(index, 1), runes.length)
+    hold
+      back false
+  fork test, is-equal(get(runes, add(index, 1)), 92)
+    hold
+      back true
+  fork test
+    and is-below(add(index, 2), runes.length)
+      is-equal(get(runes, add(index, 2)), 39)
+    hold
+      back true
+  back false
+
+task scan-role-string-end
+  mark private
+  take runes, like list, like number
+  take start-index, like number
+  take delimiter, like number
+
+  like number
+
+  flex index, add(start-index, 1)
+  flex escaped, false
+
+  walk test
+    hook test, is-below(index, runes.length)
+    hook hold
+      firm code-point, get(runes, index)
+      fork test, escaped
+        hold
+          save escaped, false
+          save index, add(index, 1)
+          turn next
+      fork test, is-equal(code-point, 92)
+        hold
+          save escaped, true
+          save index, add(index, 1)
+          turn next
+      fork test, is-equal(code-point, delimiter)
+        hold
+          back add(index, 1)
+      save index, add(index, 1)
+  back runes.length
+
+task scan-role-comment-end
+  mark private
+  take runes, like list, like number
+  take start-index, like number
+
+  like number
+
+  flex index, add(start-index, 2)
+
+  walk test
+    hook test, is-below(add(index, 1), runes.length)
+    hook hold
+      fork test
+        and is-equal(get(runes, index), 42)
+          is-equal(get(runes, add(index, 1)), 47)
+        hold
+          back add(index, 2)
+      save index, add(index, 1)
+  back runes.length
+
+task next-role-non-space
+  mark private
+  take runes, like list, like number
+  take start-index, like number
+
+  like number
+
+  flex index, start-index
+
+  walk test
+    hook test, is-below(index, runes.length)
+    hook hold
+      firm code-point, get(runes, index)
+      fork test, and(is-unequal(code-point, 32), is-unequal(code-point, 9))
+        hold
+          back index
+      save index, add(index, 1)
+  back -1
+
+task previous-role-solid-rune
+  mark private
+  take runes, like list, like number
+  take before-index, like number
+
+  like number
+
+  flex index, subtract(before-index, 1)
+
+  walk test
+    hook test, is-minimum(index, 0)
+    hook hold
+      firm code-point, get(runes, index)
+      fork test, and(is-unequal(code-point, 32), is-unequal(code-point, 9))
+        hold
+          back code-point
+      save index, subtract(index, 1)
+  back 0
+
+task scan-role-close-brace
+  mark private
+  take runes, like list, like number
+  take open-index, like number
+  take language, like text
+
+  like number
+
+  fork test
+    or is-below(open-index, 0)
+      or is-minimum(open-index, runes.length)
+        is-unequal(get(runes, open-index), 123)
+    hold
+      back -1
+  flex depth, 0
+  flex index, open-index
+
+  walk test
+    hook test, is-below(index, runes.length)
+    hook hold
+      firm code-point, get(runes, index)
+      fork test, is-equal(code-point, 34)
+        hold
+          save index, scan-role-string-end(runes, index, 34)
+          turn next
+      fork test, is-equal(code-point, 39)
+        hold
+          fork test, is-equal(language, 'rust')
+            hold
+              fork test, is-rust-char-literal(runes, index)
+                hold
+                  save index, scan-role-string-end(runes, index, 39)
+                  turn next
+            miss
+              save index, scan-role-string-end(runes, index, 39)
+              turn next
+      fork test
+        and is-equal(code-point, 96)
+          or(is-equal(language, 'typescript'), is-equal(language, 'javascript'))
+        hold
+          save index, scan-role-string-end(runes, index, 96)
+          turn next
+      fork test
+        and is-equal(code-point, 47)
+          and is-below(add(index, 1), runes.length)
+            is-equal(get(runes, add(index, 1)), 42)
+        hold
+          save index, scan-role-comment-end(runes, index)
+          turn next
+      fork test, is-equal(code-point, 123)
+        hold
+          save depth, add(depth, 1)
+      fork test, is-equal(code-point, 125)
+        hold
+          save depth, subtract(depth, 1)
+          fork test, is-equal(depth, 0)
+            hold
+              back index
+      save index, add(index, 1)
+  back -1
+
+form role-block-inspection
+  mark hide
+  link has-semicolon, like boolean
+  link has-multiple, like boolean
+
+task inspect-role-brace-block
+  mark private
+  take runes, like list, like number
+  take open-index, like number
+  take close-index, like number
+  take language, like text
+
+  like role-block-inspection
+
+  fork test, is-maximum(close-index, add(open-index, 1))
+    hold
+      back
+        make role-block-inspection
+          bind has-semicolon, false
+          bind has-multiple, false
+  fork test, is-equal(language, 'typescript')
+    hold
+      firm previous-rune, previous-role-solid-rune(runes, open-index)
+      fork test
+        or is-equal(previous-rune, 58)
+          or is-equal(previous-rune, 60)
+            or(is-equal(previous-rune, 124), is-equal(previous-rune, 38))
+        hold
+          back
+            make role-block-inspection
+              bind has-semicolon, false
+              bind has-multiple, false
+  flex found-semicolon, false
+  flex found-multiple, false
+  flex paren-depth, 0
+  flex bracket-depth, 0
+  flex index, add(open-index, 1)
+
+  walk test
+    hook test, is-below(index, close-index)
+    hook hold
+      firm code-point, get(runes, index)
+      fork test, is-equal(code-point, 34)
+        hold
+          save index, scan-role-string-end(runes, index, 34)
+          turn next
+      fork test, is-equal(code-point, 39)
+        hold
+          fork test, is-equal(language, 'rust')
+            hold
+              fork test, is-rust-char-literal(runes, index)
+                hold
+                  save index, scan-role-string-end(runes, index, 39)
+                  turn next
+            miss
+              save index, scan-role-string-end(runes, index, 39)
+              turn next
+      fork test
+        and is-equal(code-point, 96)
+          or(is-equal(language, 'typescript'), is-equal(language, 'javascript'))
+        hold
+          save index, scan-role-string-end(runes, index, 96)
+          turn next
+      fork test
+        and is-equal(code-point, 47)
+          and is-below(add(index, 1), close-index)
+            is-equal(get(runes, add(index, 1)), 42)
+        hold
+          save index, scan-role-comment-end(runes, index)
+          turn next
+      fork test, is-equal(code-point, 40)
+        hold
+          save paren-depth, add(paren-depth, 1)
+          save index, add(index, 1)
+          turn next
+      fork test, is-equal(code-point, 41)
+        hold
+          fork test, is-above(paren-depth, 0)
+            hold
+              save paren-depth, subtract(paren-depth, 1)
+          save index, add(index, 1)
+          turn next
+      fork test, is-equal(code-point, 91)
+        hold
+          save bracket-depth, add(bracket-depth, 1)
+          save index, add(index, 1)
+          turn next
+      fork test, is-equal(code-point, 93)
+        hold
+          fork test, is-above(bracket-depth, 0)
+            hold
+              save bracket-depth, subtract(bracket-depth, 1)
+          save index, add(index, 1)
+          turn next
+      fork test, is-equal(code-point, 123)
+        hold
+          firm inner-close, scan-role-close-brace(runes, index, language)
+          fork test, and(is-above(inner-close, index), is-below(inner-close, close-index))
+            hold
+              firm inner-result
+                inspect-role-brace-block(runes, index, inner-close, language)
+              fork test, inner-result.has-semicolon
+                hold
+                  save found-semicolon, true
+              fork test, inner-result.has-multiple
+                hold
+                  save found-multiple, true
+              save index, add(inner-close, 1)
+              turn next
+          save index, add(index, 1)
+          turn next
+      fork test
+        and is-equal(code-point, 59)
+          and(is-equal(paren-depth, 0), is-equal(bracket-depth, 0))
+        hold
+          save found-semicolon, true
+          firm after-index, next-role-non-space(runes, add(index, 1))
+          fork test, and(is-minimum(after-index, 0), is-below(after-index, close-index))
+            hold
+              save found-multiple, true
+      save index, add(index, 1)
+  back
+    make role-block-inspection
+      bind has-semicolon, found-semicolon
+      bind has-multiple, found-multiple
+
+task is-crammed-role-line
+  mark private
+  take raw-code, like text
+  take language, like text
+
+  like boolean
+
+  fork test, not(is-expandable-role-language(language))
+    hold
+      back false
+  fork test
+    or is-equal(trim(raw-code), '')
+      or(contains(raw-code, '\n'), contains(raw-code, '//'))
+    hold
+      back false
+  firm runes, to-runes(raw-code)
+  flex paren-depth, 0
+  flex bracket-depth, 0
+  flex statement-blocks, 0
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, runes.length)
+    hook hold
+      firm code-point, get(runes, index)
+      fork test, is-equal(code-point, 34)
+        hold
+          save index, scan-role-string-end(runes, index, 34)
+          turn next
+      fork test, is-equal(code-point, 39)
+        hold
+          fork test, is-equal(language, 'rust')
+            hold
+              fork test, is-rust-char-literal(runes, index)
+                hold
+                  save index, scan-role-string-end(runes, index, 39)
+                  turn next
+            miss
+              save index, scan-role-string-end(runes, index, 39)
+              turn next
+      fork test
+        and is-equal(code-point, 96)
+          or(is-equal(language, 'typescript'), is-equal(language, 'javascript'))
+        hold
+          save index, scan-role-string-end(runes, index, 96)
+          turn next
+      fork test
+        and is-equal(code-point, 47)
+          and is-below(add(index, 1), runes.length)
+            is-equal(get(runes, add(index, 1)), 42)
+        hold
+          save index, scan-role-comment-end(runes, index)
+          turn next
+      fork test, is-equal(code-point, 40)
+        hold
+          save paren-depth, add(paren-depth, 1)
+          save index, add(index, 1)
+          turn next
+      fork test, is-equal(code-point, 41)
+        hold
+          fork test, is-above(paren-depth, 0)
+            hold
+              save paren-depth, subtract(paren-depth, 1)
+          save index, add(index, 1)
+          turn next
+      fork test, is-equal(code-point, 91)
+        hold
+          save bracket-depth, add(bracket-depth, 1)
+          save index, add(index, 1)
+          turn next
+      fork test, is-equal(code-point, 93)
+        hold
+          fork test, is-above(bracket-depth, 0)
+            hold
+              save bracket-depth, subtract(bracket-depth, 1)
+          save index, add(index, 1)
+          turn next
+      fork test, is-equal(code-point, 123)
+        hold
+          firm close-index, scan-role-close-brace(runes, index, language)
+          fork test, is-above(close-index, index)
+            hold
+              firm inspection
+                inspect-role-brace-block(runes, index, close-index, language)
+              fork test, inspection.has-multiple
+                hold
+                  back true
+              fork test, inspection.has-semicolon
+                hold
+                  save statement-blocks, add(statement-blocks, 1)
+              save index, add(close-index, 1)
+              turn next
+          save index, add(index, 1)
+          turn next
+      fork test
+        and is-equal(code-point, 59)
+          and(is-equal(paren-depth, 0), is-equal(bracket-depth, 0))
+        hold
+          firm after-index, next-role-non-space(runes, add(index, 1))
+          fork test, is-minimum(after-index, 0)
+            hold
+              back true
+      save index, add(index, 1)
+  back and(is-minimum(statement-blocks, 2), is-above(rune-count(raw-code), 88))
+
+task strip-role-whitespace
+  mark private
+  take value, like text
+
+  like text
+
+  flex kept, like list, like number
+    make list
+
+  walk to-runes(value)
+    take code-point
+    fork test
+      and is-unequal(code-point, 32)
+        and is-unequal(code-point, 9)
+          and(is-unequal(code-point, 10), is-unequal(code-point, 13))
+      hold
+        push(kept, code-point)
+  back from-runes(kept)
+
+task is-role-word-rune
+  mark private
+  take code-point, like number
+
+  like boolean
+
+  back
+    or and(is-minimum(code-point, 97), is-maximum(code-point, 122))
+      or and(is-minimum(code-point, 65), is-maximum(code-point, 90))
+        or and(is-minimum(code-point, 48), is-maximum(code-point, 57))
+          or(is-equal(code-point, 95), is-equal(code-point, 36))
+
+task starts-with-role-keyword
+  mark private
+  take runes, like list, like number
+  take start-index, like number
+  take keyword, like text
+
+  like boolean
+
+  firm key-runes, to-runes(keyword)
+
+  fork test, is-above(add(start-index, key-runes.length), runes.length)
+    hold
+      back false
+  flex offset, 0
+
+  walk test
+    hook test, is-below(offset, key-runes.length)
+    hook hold
+      fork test
+        is-unequal(get(runes, add(start-index, offset)), get(key-runes, offset))
+        hold
+          back false
+      save offset, add(offset, 1)
+  firm after-index, add(start-index, key-runes.length)
+
+  fork test, is-below(after-index, runes.length)
+    hold
+      fork test, is-role-word-rune(get(runes, after-index))
+        hold
+          back false
+  back true
+
+task continues-after-close-brace
+  mark private
+  take runes, like list, like number
+  take next-index, like number
+
+  like boolean
+
+  fork test, or(is-below(next-index, 0), is-minimum(next-index, runes.length))
+    hold
+      back true
+  firm next-rune, get(runes, next-index)
+
+  fork test
+    or is-equal(next-rune, 41)
+      or is-equal(next-rune, 93)
+        or is-equal(next-rune, 44)
+          or is-equal(next-rune, 59)
+            or is-equal(next-rune, 46)
+              or is-equal(next-rune, 58)
+                or(is-equal(next-rune, 63), is-equal(next-rune, 125))
+    hold
+      back true
+  fork test
+    or starts-with-role-keyword(runes, next-index, 'else')
+      or starts-with-role-keyword(runes, next-index, 'catch')
+        or starts-with-role-keyword(runes, next-index, 'finally')
+          starts-with-role-keyword(runes, next-index, 'while')
+    hold
+      back true
+  back false
+
+task append-rune-slice
+  mark private
+  take target, like list, like number
+  take source-runes, like list, like number
+  take start-index, like number
+  take end-index, like number
+
+  like void
+
+  flex index, start-index
+
+  walk test
+    hook test, and(is-below(index, end-index), is-below(index, source-runes.length))
+    hook hold
+      push(target, get(source-runes, index))
+      save index, add(index, 1)
+
+# Deterministically expand a crammed single-line multi-statement host block
+# inside `role typescript|javascript|rust|swift|kotlin` into readable multi-line
+# 2-space indented code while preserving exact `{slot}` placeholders and syntax.
+task expand-crammed-role-code
+  take raw-code, like text
+  take language, like text
+
+  like text
+
+  fork test, not(is-crammed-role-line(raw-code, language))
+    hold
+      back raw-code
+  firm runes, to-runes(raw-code)
+  flex output-lines, like list, like text
+    make list
+  flex current-runes, like list, like number
+    make list
+  flex block-stack, like list, like boolean
+    make list
+  flex paren-stack, like list, like number
+    make list
+  flex bracket-stack, like list, like number
+    make list
+  flex indent-level, 0
+  flex paren-depth, 0
+  flex bracket-depth, 0
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, runes.length)
+    hook hold
+      firm code-point, get(runes, index)
+      fork test, is-equal(code-point, 34)
+        hold
+          firm stop-index, scan-role-string-end(runes, index, 34)
+          append-rune-slice(current-runes, runes, index, stop-index)
+          save index, stop-index
+          turn next
+      fork test, is-equal(code-point, 39)
+        hold
+          fork test, is-equal(language, 'rust')
+            hold
+              fork test, is-rust-char-literal(runes, index)
+                hold
+                  firm stop-index, scan-role-string-end(runes, index, 39)
+                  append-rune-slice(current-runes, runes, index, stop-index)
+                  save index, stop-index
+                  turn next
+            miss
+              firm stop-index, scan-role-string-end(runes, index, 39)
+              append-rune-slice(current-runes, runes, index, stop-index)
+              save index, stop-index
+              turn next
+      fork test
+        and is-equal(code-point, 96)
+          or(is-equal(language, 'typescript'), is-equal(language, 'javascript'))
+        hold
+          firm stop-index, scan-role-string-end(runes, index, 96)
+          append-rune-slice(current-runes, runes, index, stop-index)
+          save index, stop-index
+          turn next
+      fork test
+        and is-equal(code-point, 47)
+          and is-below(add(index, 1), runes.length)
+            is-equal(get(runes, add(index, 1)), 42)
+        hold
+          firm stop-index, scan-role-comment-end(runes, index)
+          append-rune-slice(current-runes, runes, index, stop-index)
+          save index, stop-index
+          turn next
+      fork test, is-equal(code-point, 40)
+        hold
+          save paren-depth, add(paren-depth, 1)
+          push(current-runes, code-point)
+          save index, add(index, 1)
+          turn next
+      fork test, is-equal(code-point, 41)
+        hold
+          fork test, is-above(paren-depth, 0)
+            hold
+              save paren-depth, subtract(paren-depth, 1)
+          push(current-runes, code-point)
+          save index, add(index, 1)
+          turn next
+      fork test, is-equal(code-point, 91)
+        hold
+          save bracket-depth, add(bracket-depth, 1)
+          push(current-runes, code-point)
+          save index, add(index, 1)
+          turn next
+      fork test, is-equal(code-point, 93)
+        hold
+          fork test, is-above(bracket-depth, 0)
+            hold
+              save bracket-depth, subtract(bracket-depth, 1)
+          push(current-runes, code-point)
+          save index, add(index, 1)
+          turn next
+      fork test, is-equal(code-point, 123)
+        hold
+          firm close-index, scan-role-close-brace(runes, index, language)
+          flex should-expand, false
+          fork test, is-above(close-index, index)
+            hold
+              firm inspection
+                inspect-role-brace-block(runes, index, close-index, language)
+              save should-expand, inspection.has-semicolon
+          push(block-stack, should-expand)
+          push(paren-stack, paren-depth)
+          push(bracket-stack, bracket-depth)
+          save paren-depth, 0
+          save bracket-depth, 0
+          push(current-runes, code-point)
+          fork test, should-expand
+            hold
+              push(output-lines, trim-end(from-runes(current-runes)))
+              save indent-level, add(indent-level, 1)
+              save current-runes, to-runes(spaces(multiply(indent-level, 2)))
+              firm next-solid, next-role-non-space(runes, add(index, 1))
+              fork test, is-minimum(next-solid, 0)
+                hold
+                  save index, next-solid
+                  turn next
+          save index, add(index, 1)
+          turn next
+      fork test, is-equal(code-point, 125)
+        hold
+          flex was-expanded, false
+          fork test, is-above(block-stack.length, 0)
+            hold
+              save was-expanded, get(block-stack, subtract(block-stack.length, 1))
+              block-stack.pop()
+          fork test, is-above(paren-stack.length, 0)
+            hold
+              save paren-depth, get(paren-stack, subtract(paren-stack.length, 1))
+              paren-stack.pop()
+          fork test, is-above(bracket-stack.length, 0)
+            hold
+              save bracket-depth, get(bracket-stack, subtract(bracket-stack.length, 1))
+              bracket-stack.pop()
+          fork test, was-expanded
+            hold
+              firm flushed, trim-end(from-runes(current-runes))
+              fork test, is-unequal(trim(flushed), '')
+                hold
+                  push(output-lines, flushed)
+              fork test, is-above(indent-level, 0)
+                hold
+                  save indent-level, subtract(indent-level, 1)
+              save current-runes, to-runes('{spaces(multiply(indent-level, 2))}\}')
+              firm next-solid, next-role-non-space(runes, add(index, 1))
+              fork test
+                and is-minimum(next-solid, 0)
+                  not(continues-after-close-brace(runes, next-solid))
+                hold
+                  push(output-lines, trim-end(from-runes(current-runes)))
+                  save current-runes, to-runes(spaces(multiply(indent-level, 2)))
+                  save index, next-solid
+                  turn next
+            miss
+              push(current-runes, code-point)
+          save index, add(index, 1)
+          turn next
+      fork test
+        and is-equal(code-point, 59)
+          and(is-equal(paren-depth, 0), is-equal(bracket-depth, 0))
+        hold
+          flex allow-break, true
+          fork test, is-above(block-stack.length, 0)
+            hold
+              save allow-break, get(block-stack, subtract(block-stack.length, 1))
+          push(current-runes, code-point)
+          fork test, allow-break
+            hold
+              firm next-solid, next-role-non-space(runes, add(index, 1))
+              fork test
+                and is-minimum(next-solid, 0)
+                  is-unequal(get(runes, next-solid), 125)
+                hold
+                  push(output-lines, trim-end(from-runes(current-runes)))
+                  save current-runes, to-runes(spaces(multiply(indent-level, 2)))
+                  save index, next-solid
+                  turn next
+          save index, add(index, 1)
+          turn next
+      push(current-runes, code-point)
+      save index, add(index, 1)
+  firm final-line, trim-end(from-runes(current-runes))
+  fork test, is-unequal(trim(final-line), '')
+    hold
+      push(output-lines, final-line)
+  fork test, is-below(output-lines.length, 2)
+    hold
+      back raw-code
+  firm expanded, join-texts(output-lines, '\n')
+  fork test, is-unequal(strip-role-whitespace(expanded), strip-role-whitespace(raw-code))
+    hold
+      back raw-code
+  back expanded
+
+task find-role-block-text
+  mark private
+  take role-group, like node
+
+  like maybe, like node
+
+  sift role-group
+    case group
+      walk nodes
+        take child
+        fork test, style-is-block-text(child)
+          hold
+            back make some, child
+      fork test, is-above(nodes.length, 1)
+        hold
+          sift get(nodes, 1)
+            case group
+              link nodes, name inner-nodes
+              walk inner-nodes
+                take inner
+                fork test, style-is-block-text(inner)
+                  hold
+                    back make some, inner
+            miss flex nothing, 0
+      back make none
+    miss back make none
+
+task role-block-language
+  mark private
+  take role-group, like node
+
+  like text
+
+  sift role-group
+    case group
+      fork test, is-above(nodes.length, 1)
+        hold
+          firm target-node, get(nodes, 1)
+          sift plain-word(target-node)
+            case some
+              link bare-language
+              back bare-language.text
+            case none
+              back style-head-text(target-node)
+      back ''
+    miss back ''
+
+task check-crammed-role-node
+  mark private
+  take current, like node
+  take lines, like list, like text
+  take out, like list, like rule-report
+
+  like void
+
+  sift current
+    case group
+      firm head, style-head-text(current)
+      fork test, is-equal(head, 'role')
+        hold
+          firm language, role-block-language(current)
+          fork test, is-expandable-role-language(language)
+            hold
+              sift find-role-block-text(current)
+                case some
+                  link block-node
+                  firm role-bounds, style-bounds-of(get(nodes, 0))
+                  firm block-bounds, style-bounds-of(block-node)
+                  fork test
+                    and block-bounds.found
+                      and is-equal(block-bounds.start-line, block-bounds.end-line)
+                        and is-above(block-bounds.start-line, role-bounds.start-line)
+                          is-below(block-bounds.start-line, lines.length)
+                    hold
+                      firm body-row, block-bounds.start-line
+                      firm body-line, get(lines, body-row)
+                      firm body-indent, style-leading-indent(body-line)
+                      firm raw-code, trim(body-line)
+                      fork test, is-crammed-role-line(raw-code, language)
+                        hold
+                          firm report-span
+                            make span
+                              bind start
+                                make position
+                                  bind line, body-row
+                                  bind column, utf16-units(body-indent).length
+                              bind end
+                                make position
+                                  bind line, body-row
+                                  bind column, utf16-units(body-line).length
+                          firm message
+                            'crammed single-line multi-statement `role {language}` block; expand into readable multi-line indented code'
+                          firm expanded, expand-crammed-role-code(raw-code, language)
+                          flex offered-fix, like maybe, like rule-fix
+                            make none
+                          fork test, is-unequal(expanded, raw-code)
+                            hold
+                              flex indented-lines, like list, like text
+                                make list
+                              walk split(expanded, '\n')
+                                take expanded-line
+                                fork test, is-equal(expanded-line, '')
+                                  hold
+                                    push(indented-lines, '')
+                                  miss
+                                    push(indented-lines, '{body-indent}{expanded-line}')
+                              firm replacement, join-texts(indented-lines, '\n')
+                              firm fixed-source, replace-source-line(lines, body-row, replacement)
+                              firm reparsed
+                                parse
+                                  make token-source
+                                    bind file, 'lint-check.term'
+                                    bind text, fixed-source
+                              fork test, reparsed.ok
+                                hold
+                                  firm replace-span
+                                    make span
+                                      bind start
+                                        make position
+                                          bind line, body-row
+                                          bind column, 0
+                                      bind end
+                                        make position
+                                          bind line, body-row
+                                          bind column, utf16-units(body-line).length
+                                  firm fix-value
+                                    make put
+                                      bind span, replace-span
+                                      bind text, replacement
+                                  save offered-fix, make some, fix-value
+                          sift offered-fix
+                            case some
+                              link fix-value
+                              push(out, fixed-report(message, report-span, fix-value))
+                            case none
+                              push(out, report(message, report-span))
+                case none
+                  flex nothing, 0
+          back
+      flex child-index, 1
+      walk test
+        hook test, is-below(child-index, nodes.length)
+        hook hold
+          check-crammed-role-node(get(nodes, child-index), lines, out)
+          save child-index, add(child-index, 1)
+    miss flex nothing, 0
+
+task no-crammed-role-block
+  take tree, like root-node
+  take source, like text
+
+  like list, like rule-report
+
+  flex out, like list, like rule-report
+    make list
+  firm lines, split(source, '\n')
+
+  sift tree
+    case root
+      walk nodes
+        take top-node
+        check-crammed-role-node(top-node, lines, out)
+  back out
+
+# ---- L062: nested `or` / `and` staircase flattening ----
+form boolean-chain-collection
+  mark hide
+  mark shared
+  link operands, like list, like node
+  link nested, like boolean
+
+task style-node-has-comments
+  mark private
+  take value, like node
+
+  like boolean
+
+  sift value
+    case group
+      sift comments
+        case some
+          link written
+          back is-above(written.length, 0)
+        case none
+          back false
+    case text
+      sift comments
+        case some
+          link written
+          back is-above(written.length, 0)
+        case none
+          back false
+    case integer
+      sift comments
+        case some
+          link written
+          back is-above(written.length, 0)
+        case none
+          back false
+    case decimal
+      sift comments
+        case some
+          link written
+          back is-above(written.length, 0)
+        case none
+          back false
+    case radix
+      sift comments
+        case some
+          link written
+          back is-above(written.length, 0)
+        case none
+          back false
+    miss back false
+
+task collect-boolean-chain
+  mark private
+  take current, like node
+  take operator, like text
+  take collected, like boolean-chain-collection
+
+  like void
+
+  sift current
+    case group
+      flex child-index, 1
+      walk test
+        hook test, is-below(child-index, nodes.length)
+        hook hold
+          firm child, get(nodes, child-index)
+          flex flattened-child, false
+          sift child
+            case group
+              link nodes, name inner-nodes
+              fork test
+                and is-equal(style-head-text(child), operator)
+                  and is-minimum(inner-nodes.length, 3)
+                    not(style-node-has-comments(child))
+                hold
+                  save collected.nested, true
+                  save flattened-child, true
+                  collect-boolean-chain(child, operator, collected)
+            miss flex nothing, 0
+          fork test, not(flattened-child)
+            hold
+              push(collected.operands, child)
+          save child-index, add(child-index, 1)
+    miss flex nothing, 0
+
+task render-boolean-operand
+  mark private
+  take operand, like node
+  take depth, like number
+  take lean, like boolean
+
+  like list, like text
+
+  firm options
+    make layout-options
+      bind wrap, make some, false
+      bind stack, make list
+      bind calls, make none
+      bind lean, make some, lean
+      bind role, make none
+      bind dialect, make none
+  firm no-parent, like maybe, like node
+    make none
+
+  sift operand
+    case group
+      back format-group-lines(operand, depth, options, true, no-parent)
+    miss
+      flex wrapped-nodes, like list, like node
+        make list
+      push(wrapped-nodes, operand)
+      firm wrapped, make group, bind nodes, wrapped-nodes
+      back format-group-lines(wrapped, depth, options, true, no-parent)
+
+task divide-indent-by-two
+  mark private
+  take width, like number
+
+  like number
+
+  flex depth, 0
+
+  walk test
+    hook test, is-maximum(multiply(add(depth, 1), 2), width)
+    hook hold
+      save depth, add(depth, 1)
+  back depth
+
+task is-grammar-or-shadowed-boolean
+  mark private
+  take tree, like root-node
+  take operator, like text
+
+  like boolean
+
+  sift tree
+    case root
+      walk nodes
+        take top-node
+        firm top-head, style-head-text(top-node)
+        fork test, or(is-equal(top-head, 'mine'), is-equal(top-head, 'mint'))
+          hold
+            back true
+        fork test, is-equal(top-head, 'task')
+          hold
+            sift top-node
+              case group
+                fork test, is-above(nodes.length, 1)
+                  hold
+                    fork test, is-equal(style-head-text(get(nodes, 1)), operator)
+                      hold
+                        back true
+                    sift plain-word(get(nodes, 1))
+                      case some
+                        link task-name
+                        fork test, is-equal(task-name.text, operator)
+                          hold
+                            back true
+                      case none
+                        flex nothing, 0
+              miss flex nothing, 0
+  back false
+
+task check-boolean-chain-node
+  mark private
+  take current, like node
+  take tree, like root-node
+  take lines, like list, like text
+  take lean, like boolean
+  take out, like list, like rule-report
+
+  like void
+
+  sift current
+    case group
+      firm head, style-head-text(current)
+      fork test
+        has-text(split('like role load mine mint form', ' '), head)
+        hold
+          back
+      fork test
+        and or(is-equal(head, 'or'), is-equal(head, 'and'))
+          and is-minimum(nodes.length, 3)
+            not(is-grammar-or-shadowed-boolean(tree, head))
+        hold
+          firm collected
+            make boolean-chain-collection
+              bind operands, make list
+              bind nested, false
+          collect-boolean-chain(current, head, collected)
+          fork test, and(collected.nested, is-minimum(collected.operands.length, 3))
+            hold
+              sift plain-word(get(nodes, 0))
+                case some
+                  link head-chunk
+                  firm bounds, style-bounds-of(current)
+                  fork test
+                    and bounds.found
+                      and is-below(head-chunk.span.start.line, lines.length)
+                        is-below(bounds.end-line, lines.length)
+                    hold
+                      firm start-row, head-chunk.span.start.line
+                      firm start-column, head-chunk.span.start.column
+                      firm end-row, bounds.end-line
+                      firm start-line-text, get(lines, start-row)
+                      firm end-line-text, get(lines, end-row)
+                      flex end-column, utf16-units(end-line-text).length
+                      firm opened-paren, style-opens-paren(get(nodes, 0))
+                      flex valid-end, true
+                      fork test, and(opened-paren, is-equal(start-row, end-row))
+                        hold
+                          firm close-column
+                            style-matching-close-paren(start-line-text, head-chunk.span.end.column)
+                          fork test, is-above(close-column, head-chunk.span.end.column)
+                            hold
+                              save end-column, add(close-column, 1)
+                            miss
+                              save valid-end, false
+                      firm report-span
+                        make span
+                          bind start, head-chunk.span.start
+                          bind end
+                            make position
+                              bind line, end-row
+                              bind column, end-column
+                      firm message
+                        'flatten nested `{head}` staircase into a flat variadic `{head}` block'
+                      flex offered-fix, like maybe, like rule-fix
+                        make none
+                      fork test, valid-end
+                        hold
+                          firm before-part, slice-utf16(start-line-text, 0, start-column)
+                          firm after-part, slice-utf16-from(end-line-text, end-column)
+                          firm trimmed-before, trim(before-part)
+                          firm line-indent, style-leading-indent(start-line-text)
+                          flex has-operand-comments, false
+                          walk collected.operands
+                            take operand
+                            fork test, style-node-has-comments(operand)
+                              hold
+                                save has-operand-comments, true
+                          fork test, not(has-operand-comments)
+                            hold
+                              # Mode 1: standalone `or`/`and` starting its own line
+                              fork test
+                                and is-equal(trimmed-before, '')
+                                  is-equal(trim(after-part), '')
+                                hold
+                                  firm operator-depth
+                                    divide-indent-by-two(utf16-units(line-indent).length)
+                                  firm operand-depth, add(operator-depth, 1)
+                                  flex block-lines, like list, like text
+                                    make list
+                                  push(block-lines, '{line-indent}{head}')
+                                  walk collected.operands
+                                    take operand
+                                    walk render-boolean-operand(operand, operand-depth, lean)
+                                      take operand-line
+                                      push(block-lines, operand-line)
+                                  firm replacement, join-texts(block-lines, '\n')
+                                  firm fixed-source
+                                    style-replace-line-range(lines, start-row, end-row, replacement)
+                                  firm reparsed
+                                    parse
+                                      make token-source
+                                        bind file, 'lint-check.term'
+                                        bind text, fixed-source
+                                  fork test, reparsed.ok
+                                    hold
+                                      firm full-span
+                                        make span
+                                          bind start
+                                            make position
+                                              bind line, start-row
+                                              bind column, 0
+                                          bind end
+                                            make position
+                                              bind line, end-row
+                                              bind column, utf16-units(end-line-text).length
+                                      firm fix-value
+                                        make put
+                                          bind span, full-span
+                                          bind text, replacement
+                                      save offered-fix, make some, fix-value
+                                miss
+                                  # Mode 2: trailing expression on `fork test, ...`, `back ...`, `firm x, ...`
+                                  fork test
+                                    and is-equal(trim(after-part), '')
+                                      and not(has-unclosed-paren(before-part))
+                                        or(ends-with(trimmed-before, ','), is-equal(trimmed-before, 'back'))
+                                    hold
+                                      flex prefix-line, trim-end(before-part)
+                                      fork test, ends-with(trimmed-before, ',')
+                                        hold
+                                          save prefix-line
+                                            trim-end(substring(prefix-line, 0, subtract(rune-count(prefix-line), 1)))
+                                      fork test, is-unequal(trim(prefix-line), '')
+                                        hold
+                                          firm base-depth
+                                            divide-indent-by-two(utf16-units(line-indent).length)
+                                          firm operator-depth, add(base-depth, 1)
+                                          firm operand-depth, add(operator-depth, 1)
+                                          flex block-lines, like list, like text
+                                            make list
+                                          push(block-lines, prefix-line)
+                                          push(block-lines, '{spaces(multiply(operator-depth, 2))}{head}')
+                                          walk collected.operands
+                                            take operand
+                                            walk render-boolean-operand(operand, operand-depth, lean)
+                                              take operand-line
+                                              push(block-lines, operand-line)
+                                          firm replacement, join-texts(block-lines, '\n')
+                                          firm fixed-source
+                                            style-replace-line-range(lines, start-row, end-row, replacement)
+                                          firm reparsed
+                                            parse
+                                              make token-source
+                                                bind file, 'lint-check.term'
+                                                bind text, fixed-source
+                                          fork test, reparsed.ok
+                                            hold
+                                              firm full-span
+                                                make span
+                                                  bind start
+                                                    make position
+                                                      bind line, start-row
+                                                      bind column, 0
+                                                  bind end
+                                                    make position
+                                                      bind line, end-row
+                                                      bind column, utf16-units(end-line-text).length
+                                              firm fix-value
+                                                make put
+                                                  bind span, full-span
+                                                  bind text, replacement
+                                              save offered-fix, make some, fix-value
+                                    miss
+                                      # Mode 3: single-line parenthesized call nested inside another call
+                                      fork test, and(opened-paren, is-equal(start-row, end-row))
+                                        hold
+                                          flex inline-parts, like list, like text
+                                            make list
+                                          flex all-single-line, true
+                                          walk collected.operands
+                                            take operand
+                                            firm rendered-lines
+                                              render-boolean-operand(operand, 0, lean)
+                                            fork test, is-equal(rendered-lines.length, 1)
+                                              hold
+                                                push(inline-parts, trim(get(rendered-lines, 0)))
+                                              miss
+                                                save all-single-line, false
+                                          fork test, all-single-line
+                                            hold
+                                              firm replacement, '{head}({join-texts(inline-parts, ', ')})'
+                                              firm fixed-line, '{before-part}{replacement}{after-part}'
+                                              firm fixed-source
+                                                replace-source-line(lines, start-row, fixed-line)
+                                              firm reparsed
+                                                parse
+                                                  make token-source
+                                                    bind file, 'lint-check.term'
+                                                    bind text, fixed-source
+                                              fork test, reparsed.ok
+                                                hold
+                                                  firm fix-value
+                                                    make put
+                                                      bind span, report-span
+                                                      bind text, replacement
+                                                  save offered-fix, make some, fix-value
+                      sift offered-fix
+                        case some
+                          link fix-value
+                          push(out, fixed-report(message, report-span, fix-value))
+                        case none
+                          push(out, report(message, report-span))
+                case none
+                  flex nothing, 0
+              # Recurse into flattened leaf operands (never re-flagging collapsed rungs)
+              walk collected.operands
+                take operand
+                check-boolean-chain-node(operand, tree, lines, lean, out)
+              back
+      flex child-index, 1
+      walk test
+        hook test, is-below(child-index, nodes.length)
+        hook hold
+          check-boolean-chain-node(get(nodes, child-index), tree, lines, lean, out)
+          save child-index, add(child-index, 1)
+    miss flex nothing, 0
+
+task flat-boolean-chain
+  take tree, like root-node
+  take source, like text
+  take lean, like boolean
+
+  like list, like rule-report
+
+  flex out, like list, like rule-report
+    make list
+  firm lines, split(source, '\n')
+
+  sift tree
+    case root
+      walk nodes
+        take top-node
+        check-boolean-chain-node(top-node, tree, lines, lean, out)
   back out
