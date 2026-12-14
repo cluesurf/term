@@ -187,6 +187,7 @@ load @term/base/text
   find ends-with
   find starts-with
   find contains, name text-contains
+  find trim
 
 load @term/base/list
   find get, name list-get
@@ -401,6 +402,19 @@ load ../sandbox/os-sandbox
   find run-os-sandboxed
   find run-os-sandboxed-attached
   find run-sandboxed-wasm
+
+load ../native/default-backend
+  find default-execution-backend
+  find is-native-execution-backend
+  find is-native-required
+
+load ../native/building
+  find build-native-typed
+  find native-build-ask
+
+load ../context/emission
+  find emit-program
+  find program-emit
 
 # ---- the module's state ----
 # what the last build through units built and read, for the step's test
@@ -2871,6 +2885,237 @@ task boot-entry
           close-typed-run
             make run-closing, bind(verdict, 'Nothing was run'), bind(failure, 'usage'), bind(next, 'term run <file.term>, or a `boot <path>` line in deck.term'), bind counts, no-tallies()
 
+task is-node-only-native-message
+  take message, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or text-contains(message, 'has no `case ')
+      or text-contains(message, 'dock load')
+        or text-contains(message, 'node:')
+          or text-contains(message, 'not installed')
+            or text-contains(message, 'has no `run`, `boot` or `main` task')
+              text-contains(message, 'is not a program')
+
+task is-node-only-native-refusal
+  take messages, like list, like text
+  take reason, like text
+
+  like boolean
+
+  mark private
+
+  fork test, and(is-unequal(reason, ''), is-node-only-native-message(reason))
+    hold
+      back true
+  walk messages
+    take message, like text
+    fork test, is-node-only-native-message(message)
+      hold
+        back true
+  back false
+
+task run-native-command-line
+  take boot-session, like boot-run
+  take command, like list, like text
+  take artifact, like text
+
+  like void
+
+  mark async
+  mark private
+
+  finish-silent(boot-session, '{boot-session.bin-name} built')
+
+  flex native-executable, list-get(command, 0)
+  flex command-arguments, like list, like text
+    make list
+  flex command-index, 1
+
+  walk test
+    hook test, is-below(command-index, command.length)
+    hook hold
+      command-arguments.push(list-get(command, command-index))
+      save command-index, add(command-index, 1)
+  walk boot-session.input.args
+    take word, like text
+    command-arguments.push(word)
+  flex recording, is-unequal(boot-session.input.record, '')
+  flex record-directory, ''
+
+  fork test, recording
+    hold
+      save record-directory, resolve-path(boot-session.cwd, boot-session.input.record)
+      make-folder(record-directory)
+      set-env-variable('TERM_RECORD_DIR', record-directory)
+  fork test, is-above(boot-session.input.allow.length, 0)
+    hold
+      set-env-variable('TERM_ALLOWED_CAPABILITIES', list-join(boot-session.input.allow, ','))
+  fork test, is-boot-sandboxed(boot-session.input)
+    hold
+      fork test, is-equal(parse-sandbox-mode(boot-session.input.sandbox), 'wasm')
+        hold
+          print-raw-error '--sandbox=wasm requires a .wasm module (compile with `term build --emit wasm <file.term>` or use `--sandbox=os` for OS-level confinement)\n'
+          end-boot(2)
+          back
+      flex sandbox-policy
+        boot-sandbox-policy(boot-session.input, artifact, boot-session.input.root, native-executable)
+      fork test, recording
+        hold
+          flex recorded-result
+            run-os-sandboxed(native-executable, command-arguments, sandbox-policy)
+          fork test, is-unequal(recorded-result.stdout, '')
+            hold
+              print-data-out(recorded-result.stdout)
+          fork test, is-unequal(recorded-result.stderr, '')
+            hold
+              print-raw-error(recorded-result.stderr)
+          fork test
+            and not(recorded-result.ok)
+              and(is-unequal(recorded-result.error, ''), is-equal(recorded-result.stderr, ''))
+            hold
+              print-raw-error('{recorded-result.error}\n')
+          write-recorded-cassette
+            boot-session
+            record-directory
+            recorded-result.exit-code
+            recorded-result.stdout
+            recorded-result.stderr
+          end-boot(recorded-result.exit-code)
+          back
+      flex sandbox-result
+        run-os-sandboxed-attached(native-executable, command-arguments, sandbox-policy)
+      fork test, and(not(sandbox-result.ok), is-unequal(sandbox-result.error, ''))
+        hold
+          print-raw-error('{sandbox-result.error}\n')
+      end-boot(sandbox-result.exit-code)
+      back
+  fork test, recording
+    hold
+      flex captured
+        call run-captured
+          bind command, native-executable
+          bind argument-list, command-arguments
+          bind directory, boot-session.input.root
+          wait true
+      fork test, is-unequal(captured.output, '')
+        hold
+          print-data-out(captured.output)
+      fork test, is-unequal(captured.error, '')
+        hold
+          print-raw-error(captured.error)
+      write-recorded-cassette
+        boot-session
+        record-directory
+        captured.code
+        captured.output
+        captured.error
+      end-boot(captured.code)
+      back
+  flex code, run-on-terminal(native-executable, command-arguments, boot-session.input.root)
+  end-boot(code)
+
+# Compile and execute natively when `run.env` is rust/swift/kotlin. Returns true
+# when handled (either executed or failed closed); returns false only when native
+# was implicit (not explicitly requested and TERM_REQUIRE_NATIVE is not set) and
+# the entry requires a Node-only binding, server, or CLI hook wrapper.
+task try-run-native-boot
+  take run, like boot-run
+  take explicit-environment, like text
+
+  like boolean
+
+  mark async
+  mark private
+
+  flex explicit-native
+    or is-unequal(explicit-environment, '')
+      or(is-unequal(trim(env-variable('TERM_DEFAULT_BACKEND')), ''), is-native-required())
+  flex emitted
+    emit-program
+      make program-emit
+        bind root, run.base-dir
+        bind file, run.entry
+        bind target, run.env
+  fork test, not(emitted.ok)
+    hold
+      fork test
+        and not(explicit-native)
+          is-node-only-native-refusal(emitted.errors, '')
+        hold
+          back false
+      fork test, and(is-truthy(emitted.problems), is-above(emitted.problems.length, 0))
+        hold
+          report-problems(emitted.problems, run.cwd)
+        miss
+          walk emitted.errors
+            take message, like text
+            report-typed
+              make-typed-item
+                make item-input
+                  bind glyph, 'failed'
+                  bind kind, 'problem'
+                  bind verb, 'check'
+                  bind subject, message
+                  bind fields, no-item-fields()
+      fork test, not(run.owned)
+        hold
+          halt '{shown-entry(run)} did not build'
+      finish(run, 'Build failed')
+      back true
+  flex source-hash
+    substring(digest-sha256-text('{compiler-version()}:{run.env}:{emitted.source}'), 0, 16)
+  flex native-directory, path-join(run.cache-dir, 'native-{run.env}-{source-hash}')
+  flex native-profile, 'dev'
+
+  fork test, not(run.dev)
+    hold
+      save native-profile, 'release'
+  flex built
+    build-native-typed
+      make native-build-ask
+        bind source, emitted.source
+        bind target, run.env
+        bind folder, native-directory
+        bind name, 'app'
+        bind profile, native-profile
+        bind target-dir, path-join(run.cache-dir, 'native-target')
+  fork test, not(built.ok)
+    hold
+      flex build-reason, ''
+      fork test, is-truthy(built.reason)
+        hold
+          save build-reason, built.reason
+      flex empty-messages, like list, like text
+        make list
+      fork test
+        and not(explicit-native)
+          is-node-only-native-refusal(empty-messages, build-reason)
+        hold
+          back false
+      report-typed
+        make-typed-item
+          make item-input
+            bind glyph, 'failed'
+            bind kind, 'problem'
+            bind verb, 'build'
+            bind subject, build-reason
+            bind fields, no-item-fields()
+      fork test, not(run.owned)
+        hold
+          halt '{shown-entry(run)} did not build'
+      finish(run, 'Build failed')
+      back true
+  fork test, run.input.dry-run
+    hold
+      report-boot-dry-run(run, built.artifact)
+      back true
+  run-native-command-line(run, built.command, built.artifact)
+  back true
+
 task boot-found
   take input, like boot-ask
   take owned, like boolean
@@ -2883,13 +3128,16 @@ task boot-found
   mark async
   mark private
 
-  # `env ?? 'node'`, the some arm first (trap T-1085)
-  flex env, 'node'
+  flex explicit-environment, ''
   sift input.env
     case some
-      save env, value
+      save explicit-environment, value
     case none
       flex nothing, 0
+  flex env, default-execution-backend(explicit-environment)
+  fork test, and(is-equal(explicit-environment, ''), is-unequal(input.out, ''))
+    hold
+      save env, 'node'
   # the app's host env config (`bind/host/base.tree`), so a bare `term boot` needs
   # no inline env vars
   flex app-dir, find-app-dir(entry)
@@ -3037,6 +3285,16 @@ task boot-found
       bind hmr, make none
       bind stops, make list
       bind address, address
+  fork test, is-native-execution-backend(env)
+    hold
+      flex handled, try-run-native-boot(run, explicit-environment)
+      fork test, handled
+        hold
+          back
+      save run.env, 'node'
+      flex fallback-resolver, make-project-resolver(base-dir, 'node', install-root)
+      save run.resolver, fallback-resolver
+      save run.resolve, boot-resolver-face(fallback-resolver)
   boot-built(run)
 
 # the manifest file in `dir`, checking `deck.term` before `deck.tree`
@@ -3234,8 +3492,11 @@ task report-boot-dry-run
   mark private
 
   flex input, run.input
-  flex node-bin, resolve-node-executable()
-  flex policy, boot-sandbox-policy(input, run-path, run.cwd, node-bin)
+  flex runtime-executable, run-path
+  fork test, not(is-native-execution-backend(run.env))
+    hold
+      save runtime-executable, resolve-node-executable()
+  flex policy, boot-sandbox-policy(input, run-path, run.cwd, runtime-executable)
   flex required, audit-entry-capabilities(run.entry)
   flex sandbox-mode, parse-sandbox-mode(input.sandbox)
 

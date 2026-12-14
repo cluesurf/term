@@ -100,10 +100,24 @@ load @term/compiler/compile/program-entry
   find default-lean
   find no-mark
 
+load @term/compiler/check/binds
+  find check-bind-targets
+
 load ../bundle/bundling
   find transform-options
   find transform-code
   find notes-said
+
+load ../native/default-backend
+  find default-execution-backend
+  find is-native-execution-backend
+
+load ../native/building
+  find build-native-typed
+  find native-build-ask
+
+load ../context/emission
+  find emit-compiled-native
 
 load @term/cli/repl-read
   find read-block
@@ -153,6 +167,7 @@ form repl-session
   link definitions, like list, like text
   link resolver, like maybe, like project-resolver
   link file, like text
+  link backend, like text, fall 'node'
 
 # what a block answered: empty, a definition (its name), a value (its line), or an
 # error (its text and any compiler
@@ -189,6 +204,7 @@ form line-reader
 
 form walk-ask
   link root, like text
+  link environment, like text, fall ''
 
 # `name: message` per diagnostic, one a line
 task diagnostic-lines
@@ -223,6 +239,8 @@ task make-repl
     fall make none
   take file, like text
     fall 'repl.term'
+  take environment, like text
+    fall ''
 
   like repl-session
 
@@ -231,6 +249,7 @@ task make-repl
       bind definitions, make list
       bind resolver, resolver
       bind file, file
+      bind backend, default-execution-backend(environment)
 
 # the accepted definitions and one more, as one program separated by blank lines
 task program-with
@@ -460,7 +479,12 @@ task feed-block
       fork test, not(result.ok)
         hold
           back refused(result.diagnostics)
-      flex outcome, run-program(emit-typescript(result))
+      flex outcome, make eval-outcome, bind(ok, false), bind text, ''
+      fork test, is-native-execution-backend(session.backend)
+        hold
+          save outcome, run-native-repl(result, session.file, session.backend)
+        miss
+          save outcome, run-program(emit-typescript(result))
       fork test, outcome.ok
         hold
           back make fed-value, bind text, outcome.text
@@ -599,6 +623,111 @@ task run-program
     take problem
     flex ignored, 0
   back outcome
+
+# Emit and compile a REPL evaluation wrapper natively (rust/swift/kotlin) and
+# execute the resulting binary directly with zero Node.js invocation.
+task run-native-repl
+  take result, like compile-result
+  take file, like text
+  take backend, like text
+
+  like eval-outcome
+
+  mark async
+  mark private
+
+  flex checked, check-bind-targets(result.program, file, backend)
+
+  fork test, is-above(checked.errors.length, 0)
+    hold
+      back
+        make eval-outcome
+          bind ok, false
+          bind text, diagnostic-lines(checked.errors)
+  flex native-source, ''
+  flex emit-error, ''
+
+  fork
+    mark unsafe
+    save native-source, emit-compiled-native(result.program, backend)
+  halt take
+    take problem
+    save emit-error, '{problem}'
+  fork test, is-unequal(emit-error, '')
+    hold
+      back
+        make eval-outcome
+          bind ok, false
+          bind text, emit-error
+  flex temporary-directory, make-temporary('directory', 'term-repl-native-')
+  flex built
+    build-native-typed
+      make native-build-ask
+        bind source, native-source
+        bind target, backend
+        bind folder, temporary-directory
+        bind name, 'repl'
+        bind entry, 'seed-repl-eval'
+        bind profile, 'dev'
+  fork test, not(built.ok)
+    hold
+      flex build-error, 'native build failed'
+      fork test, is-unequal(built.reason, '')
+        hold
+          save build-error, built.reason
+      fork
+        mark unsafe
+        remove-all(temporary-directory)
+      halt take
+        take problem
+        flex ignored, 0
+      back
+        make eval-outcome
+          bind ok, false
+          bind text, build-error
+  flex executable, list-get(built.command, 0)
+  flex command-arguments, like list, like text
+    make list
+  flex argument-index, 1
+
+  walk test
+    hook test, is-below(argument-index, built.command.length)
+    hook hold
+      command-arguments.push(list-get(built.command, argument-index))
+      save argument-index, add(argument-index, 1)
+  flex done
+    make run-result
+      bind code, -1
+      bind output, ''
+      bind error, 'native REPL executable could not start'
+      bind signal, 0
+  fork
+    mark unsafe
+    save done, run-process(executable, command-arguments, temporary-directory)
+  halt take
+    take problem
+    flex ignored, 0
+  fork
+    mark unsafe
+    remove-all(temporary-directory)
+  halt take
+    take problem
+    flex ignored, 0
+  fork test, is-equal(done.code, 0)
+    hold
+      back
+        make eval-outcome
+          bind ok, true
+          bind text, trim-text(done.output)
+  flex message, trim-text(done.error)
+
+  fork test, is-equal(message, '')
+    hold
+      save message, 'exit code {done.code}'
+  back
+    make eval-outcome
+      bind ok, false
+      bind text, message
 
 # ---- the session on a terminal or a pipe ----
 # index of the first line feed (0x0a) in `raw`, or -1 when there is none
@@ -841,11 +970,14 @@ task call-walk
   # the project the session was started in, as `term make` resolves it: its own
   # files by a relative path and its
   # linked decks as well as the standard library
-  flex resolver, make-project-resolver(input.root, 'node', input.root)
+  flex backend, default-execution-backend(input.environment)
+  flex resolver, make-project-resolver(input.root, backend, input.root)
+  flex wrapped-resolver, make some, resolver
   flex repl
     make-repl
-      make some, resolver
+      wrapped-resolver
       path-join(input.root, 'repl.term')
+      backend
   flex reader
     make line-reader
       bind rest, bytes-from-text('')

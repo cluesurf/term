@@ -120,10 +120,25 @@ load @term/cli/work/testing/test-running
 
 load @term/cli/work/sandbox/os-sandbox
   find os-sandbox-policy
+  find os-sandbox-result
   find default-os-sandbox-policy
   find os-sandbox-policy-with-roots
   find os-sandbox-policy-with-network
   find run-os-sandboxed
+
+load @term/cli/work/native/default-backend
+  find default-execution-backend
+  find is-native-execution-backend
+
+load @term/cli/work/native/building
+  find build-native-typed
+  find native-build-ask
+
+load @term/cli/work/context/emission
+  find emit-compiled-native
+
+load @term/compiler/check/binds
+  find check-bind-targets
 
 load @term/cli/work/debug/execution-trace
   find timeline-summary
@@ -2157,6 +2172,106 @@ task resolve-node-binary
       back found
   back 'node'
 
+task finalize-mcp-run-outcome
+  take display-file, like text
+  take program-arguments, like list, like text
+  take capabilities, like list, like text
+  take trace-enabled, like boolean
+  take trace-file-path, like text
+  take run-outcome, like os-sandbox-result
+
+  like mcp-handler-outcome
+
+  mark private
+
+  flex payload, json-object()
+  save payload, json-set(payload, 'ok', json-boolean(run-outcome.ok))
+  save payload, json-set(payload, 'exit_code', json-number(to-decimal(run-outcome.exit-code)))
+  save payload, json-set(payload, 'timed_out', json-boolean(run-outcome.timed-out))
+  save payload, json-set(payload, 'sandbox_backend', json-text(run-outcome.backend))
+  save payload, json-set(payload, 'stdout', json-text(run-outcome.stdout))
+  save payload, json-set(payload, 'stderr', json-text(run-outcome.stderr))
+  save payload, json-set(payload, 'capabilities', text-list-to-json(capabilities))
+
+  fork test, trace-enabled
+    hold
+      flex trace-store, make-execution-trace(10000)
+      fork test, and(is-unequal(trace-file-path, ''), path-exists(trace-file-path))
+        hold
+          save trace-store, decode-trace-jsonl(read-file-text(trace-file-path), 10000)
+      fork test, is-equal(trace-store.events.length, 0)
+        hold
+          flex empty-causes, like list, like number
+            make list
+          flex entered
+            record-trace-event
+              bind trace, trace-store
+              bind kind, 'enter'
+              bind file, display-file
+              bind line, 1
+              bind column, 1
+              bind frame-id, 1
+              bind task-name, 'main'
+              bind variable, 'arguments'
+              bind old-value, ''
+              bind new-value, json-stringify(text-list-to-json(program-arguments))
+              bind caused-by, empty-causes
+          flex causes, like list, like number
+            make list
+          causes.push(entered.event-id)
+          flex trimmed-output, trim(run-outcome.stdout)
+          fork test, and(run-outcome.ok, is-unequal(trimmed-output, ''))
+            hold
+              flex written
+                record-trace-event
+                  bind trace, trace-store
+                  bind kind, 'write'
+                  bind file, display-file
+                  bind line, 1
+                  bind column, 1
+                  bind frame-id, 1
+                  bind task-name, 'main'
+                  bind variable, 'result'
+                  bind old-value, ''
+                  bind new-value, trimmed-output
+                  bind caused-by, causes
+              save causes, make list
+              causes.push(written.event-id)
+          fork test, not(run-outcome.ok)
+            hold
+              flex halted
+                record-trace-event
+                  bind trace, trace-store
+                  bind kind, 'halt'
+                  bind file, display-file
+                  bind line, 1
+                  bind column, 1
+                  bind frame-id, 1
+                  bind task-name, 'main'
+                  bind variable, 'error'
+                  bind old-value, ''
+                  bind new-value, run-outcome.error
+                  bind caused-by, causes
+              save causes, make list
+              causes.push(halted.event-id)
+          record-trace-event
+            bind trace, trace-store
+            bind kind, 'exit'
+            bind file, display-file
+            bind line, 1
+            bind column, 1
+            bind frame-id, 1
+            bind task-name, 'main'
+            bind variable, ''
+            bind old-value, ''
+            bind new-value, '{run-outcome.exit-code}'
+            bind caused-by, causes
+      flex summary, build-timeline-summary(trace-store)
+      save payload, json-set(payload, 'trace_jsonl', json-text(encode-trace-jsonl(trace-store)))
+      save payload, json-set(payload, 'timeline', timeline-summary-to-json(summary))
+
+  back make ok, bind(payload, payload), bind is-error, false
+
 task run-tool-run
   mark async
   take root, like text
@@ -2175,6 +2290,11 @@ task run-tool-run
   flex allow-network, optional-boolean-field(arguments, 'allow_net', false)
   flex timeout-milliseconds, optional-number-field(arguments, 'timeout_ms', 10000)
   flex trace-enabled, optional-boolean-field(arguments, 'trace', false)
+  flex requested-environment, optional-text-field(arguments, 'environment')
+  fork test, is-equal(requested-environment, '')
+    hold
+      save requested-environment, optional-text-field(arguments, 'emit')
+  flex execution-backend, default-execution-backend(requested-environment)
 
   fork test, and(is-equal(given-path, ''), not(has-source))
     hold
@@ -2250,14 +2370,14 @@ task run-tool-run
       save refused, json-set(refused, 'diagnostics', diagnostics-to-json(root, finding-diagnostics))
       back make ok, bind(payload, refused), bind is-error, false
 
-  # 2. Compile to TypeScript for Node
+  # 2. Compile for the resolved execution backend (rust by default on native binary)
   flex reader, make-role-reader(root)
-  flex resolver, make-project-resolver(root, 'node', root)
+  flex resolver, make-project-resolver(root, execution-backend, root)
   flex finder, make-deck-finder()
   flex built, buildable-unit(target-file, source-text, reader)
   flex compiled-text, unit-compiled-text(built, source-text)
   flex compiled
-    compile-in-project-for(target-file, compiled-text, resolver, reader, 'node', finder)
+    compile-in-project-for(target-file, compiled-text, resolver, reader, execution-backend, finder)
 
   fork test, not(compiled.ok)
     hold
@@ -2275,8 +2395,120 @@ task run-tool-run
           diagnostics-to-json(root, place-diagnostics-for(built, target-file, compiled.diagnostics))
       back make ok, bind(payload, compile-failed), bind is-error, false
 
-  # 3. Emit and bundle into an isolated temporary folder
+  # 3. Emit and build into an isolated temporary folder
   flex temporary-directory, make-temporary('directory', 'term-mcp-run-', '')
+
+  fork test, is-native-execution-backend(execution-backend)
+    hold
+      flex checked-binds, check-bind-targets(compiled.program, target-file, execution-backend)
+      fork test, is-above(checked-binds.errors.length, 0)
+        hold
+          flex bind-failed, json-object()
+          save bind-failed, json-set(bind-failed, 'ok', json-boolean(false))
+          save bind-failed, json-set(bind-failed, 'exit_code', json-number(1))
+          save bind-failed, json-set(bind-failed, 'timed_out', json-boolean(false))
+          save bind-failed, json-set(bind-failed, 'sandbox_backend', json-text('compile'))
+          save bind-failed, json-set(bind-failed, 'stdout', json-text(''))
+          save bind-failed, json-set(bind-failed, 'stderr', json-text('Compilation failed'))
+          save bind-failed, json-set(bind-failed, 'capabilities', text-list-to-json(capabilities))
+          save bind-failed
+            json-set bind-failed
+              'diagnostics'
+              diagnostics-to-json(root, place-diagnostics-for(built, target-file, checked-binds.errors))
+          back make ok, bind(payload, bind-failed), bind is-error, false
+      flex native-source, ''
+      flex emit-failure, ''
+      fork
+        mark unsafe
+        save native-source, emit-compiled-native(compiled.program, execution-backend)
+      halt take
+        take problem
+        save emit-failure, '{problem}'
+      fork test, is-unequal(emit-failure, '')
+        hold
+          flex emit-failed, json-object()
+          save emit-failed, json-set(emit-failed, 'ok', json-boolean(false))
+          save emit-failed, json-set(emit-failed, 'exit_code', json-number(1))
+          save emit-failed, json-set(emit-failed, 'timed_out', json-boolean(false))
+          save emit-failed, json-set(emit-failed, 'sandbox_backend', json-text('compile'))
+          save emit-failed, json-set(emit-failed, 'stdout', json-text(''))
+          save emit-failed, json-set(emit-failed, 'stderr', json-text(emit-failure))
+          save emit-failed, json-set(emit-failed, 'capabilities', text-list-to-json(capabilities))
+          back make ok, bind(payload, emit-failed), bind is-error, false
+      flex native-built
+        build-native-typed
+          make native-build-ask
+            bind source, native-source
+            bind target, execution-backend
+            bind folder, temporary-directory
+            bind name, 'app'
+            bind profile, 'dev'
+      fork test, not(native-built.ok)
+        hold
+          flex build-failure, 'Native build failed'
+          fork test, is-unequal(native-built.reason, '')
+            hold
+              save build-failure, native-built.reason
+          flex build-failed, json-object()
+          save build-failed, json-set(build-failed, 'ok', json-boolean(false))
+          save build-failed, json-set(build-failed, 'exit_code', json-number(1))
+          save build-failed, json-set(build-failed, 'timed_out', json-boolean(false))
+          save build-failed, json-set(build-failed, 'sandbox_backend', json-text('build'))
+          save build-failed, json-set(build-failed, 'stdout', json-text(''))
+          save build-failed, json-set(build-failed, 'stderr', json-text(build-failure))
+          save build-failed, json-set(build-failed, 'capabilities', text-list-to-json(capabilities))
+          back make ok, bind(payload, build-failed), bind is-error, false
+      flex native-executable, get(native-built.command, 0)
+      flex native-arguments, make list
+      flex command-index, 1
+      walk test
+        hook test, is-below(command-index, native-built.command.length)
+        hook hold
+          native-arguments.push(get(native-built.command, command-index))
+          save command-index, add(command-index, 1)
+      walk program-arguments
+        take argument-text
+        native-arguments.push(argument-text)
+      flex native-read-roots, make list
+      native-read-roots.push(temporary-directory)
+      walk allow-read
+        take entry-path
+        native-read-roots.push(resolve-path(root, entry-path))
+      flex executable-prefix, path-directory(path-directory(native-executable))
+      fork test, is-unequal(executable-prefix, '')
+        hold
+          native-read-roots.push(executable-prefix)
+      flex native-write-roots, make list
+      walk allow-write
+        take entry-path
+        native-write-roots.push(resolve-path(root, entry-path))
+      flex native-base-policy, default-os-sandbox-policy('auto')
+      save native-base-policy
+        os-sandbox-policy-with-roots(native-base-policy, native-read-roots, native-write-roots)
+      save native-base-policy
+        os-sandbox-policy-with-network(native-base-policy, allow-network)
+      flex native-os-policy
+        make os-sandbox-policy
+          bind mode, native-base-policy.mode
+          bind read-roots, native-base-policy.read-roots
+          bind write-roots, native-base-policy.write-roots
+          bind allow-net, native-base-policy.allow-net
+          bind allow-env, native-base-policy.allow-env
+          bind timeout-ms, timeout-milliseconds
+          bind max-memory-mb, native-base-policy.max-memory-mb
+          bind work-dir, temporary-directory
+          bind max-output-bytes, native-base-policy.max-output-bytes
+      flex native-outcome
+        run-os-sandboxed(native-executable, native-arguments, native-os-policy)
+      back
+        finalize-mcp-run-outcome
+          display-file
+          program-arguments
+          capabilities
+          trace-enabled
+          ''
+          native-outcome
+
   flex prelude, boot-native-prelude(compiled.program, 'node', make none)
   flex emitted-typescript, emit-typescript(compiled)
   flex entry-typescript, path-join(temporary-directory, 'entry.ts')
@@ -2370,73 +2602,11 @@ task run-tool-run
     node-arguments.push(argument-text)
 
   flex run-outcome, run-os-sandboxed(node-binary, node-arguments, os-policy)
-
-  flex payload, json-object()
-  save payload, json-set(payload, 'ok', json-boolean(run-outcome.ok))
-  save payload, json-set(payload, 'exit_code', json-number(to-decimal(run-outcome.exit-code)))
-  save payload, json-set(payload, 'timed_out', json-boolean(run-outcome.timed-out))
-  save payload, json-set(payload, 'sandbox_backend', json-text(run-outcome.backend))
-  save payload, json-set(payload, 'stdout', json-text(run-outcome.stdout))
-  save payload, json-set(payload, 'stderr', json-text(run-outcome.stderr))
-  save payload, json-set(payload, 'capabilities', text-list-to-json(capabilities))
-
-  fork test, trace-enabled
-    hold
-      flex trace-store, make-execution-trace(10000)
-      fork test, path-exists(trace-file-path)
-        hold
-          save trace-store, decode-trace-jsonl(read-file-text(trace-file-path), 10000)
-      fork test, is-equal(trace-store.events.length, 0)
-        hold
-          flex empty-causes, like list, like number
-            make list
-          flex entered
-            record-trace-event
-              bind trace, trace-store
-              bind kind, 'enter'
-              bind file, display-file
-              bind line, 1
-              bind column, 1
-              bind frame-id, 1
-              bind task-name, 'main'
-              bind variable, 'arguments'
-              bind old-value, ''
-              bind new-value, json-stringify(text-list-to-json(program-arguments))
-              bind caused-by, empty-causes
-          flex causes, like list, like number
-            make list
-          causes.push(entered.event-id)
-          fork test, not(run-outcome.ok)
-            hold
-              flex halted
-                record-trace-event
-                  bind trace, trace-store
-                  bind kind, 'halt'
-                  bind file, display-file
-                  bind line, 1
-                  bind column, 1
-                  bind frame-id, 1
-                  bind task-name, 'main'
-                  bind variable, 'error'
-                  bind old-value, ''
-                  bind new-value, run-outcome.error
-                  bind caused-by, causes
-              save causes, make list
-              causes.push(halted.event-id)
-          record-trace-event
-            bind trace, trace-store
-            bind kind, 'exit'
-            bind file, display-file
-            bind line, 1
-            bind column, 1
-            bind frame-id, 1
-            bind task-name, 'main'
-            bind variable, ''
-            bind old-value, ''
-            bind new-value, '{run-outcome.exit-code}'
-            bind caused-by, causes
-      flex summary, build-timeline-summary(trace-store)
-      save payload, json-set(payload, 'trace_jsonl', json-text(encode-trace-jsonl(trace-store)))
-      save payload, json-set(payload, 'timeline', timeline-summary-to-json(summary))
-
-  back make ok, bind(payload, payload), bind is-error, false
+  back
+    finalize-mcp-run-outcome
+      display-file
+      program-arguments
+      capabilities
+      trace-enabled
+      trace-file-path
+      run-outcome
