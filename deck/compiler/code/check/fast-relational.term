@@ -19,6 +19,11 @@
 load @term/base/list
   find list
   find get
+  find sort
+
+load @term/base/ordering
+  find ordering
+  find from-texts
 
 load @term/base/maybe
   find maybe
@@ -2581,9 +2586,532 @@ task classify-difference-goal
       bind right, ''
       bind bound, big-zero()
 
+# ---- 6. Exact arbitrary-precision Convex Polyhedra domain (Ax <= b) ----
+# Supports general multi-variable linear inequalities (`sum(a_i * x_i) + c <= 0`)
+# with exact `big-integer` Fourier-Motzkin elimination, Euclidean GCD integer
+# cut tightening (`g * L + c <= 0  =>  L + ceil(c / g) <= 0`), sound join,
+# Cousot-Halbwachs widening, emptiness check, and entailment checking.
+form polyhedron
+  link constraints, like list, like exact-linear-row
+  link empty, like boolean
+  link witness-steps, like list, like text
+
+form polyhedron-check-outcome
+  link unsatisfiable, like boolean
+  link reason, like text
+  link witness-steps, like list, like text
+
+task big-greatest-common-divisor
+  take first, like big-integer
+  take second, like big-integer
+
+  like big-integer
+
+  mark private
+
+  flex left, big-absolute(first)
+  flex right, big-absolute(second)
+
+  walk test
+    hook test, not(big-is-zero(right))
+    hook hold
+      flex next-remainder, big-remainder(left, right)
+      save left, right
+      save right, next-remainder
+  back left
+
+task compare-polyhedron-names
+  take first, like text
+  take second, like text
+
+  like ordering
+
+  mark private
+
+  back from-texts(first, second)
+
+task polyhedron-row-signature
+  take row, like exact-linear-row
+
+  like text
+
+  mark private
+
+  flex keys, sort(row.terms.keys(), compare-polyhedron-names)
+  flex rendered, ''
+
+  walk keys
+    take key
+    flex coefficient, row.terms.get(key)
+    save rendered, '{rendered}{key}:{coefficient.text()};'
+  back '{rendered}={row.constant.text()}'
+
+# Normalize a polyhedron row by dividing all coefficients by their GCD and
+# applying exact integer Chvatal-Gomory ceiling cut tightening on the constant.
+task normalize-polyhedron-row
+  take row, like exact-linear-row
+
+  like exact-linear-row
+
+  flex cleaned, make hash
+  flex divisor, big-zero()
+
+  walk row.terms.keys()
+    take variable
+    flex coefficient, row.terms.get(variable)
+    fork test, not(big-is-zero(coefficient))
+      hold
+        cleaned.set(variable, coefficient)
+        fork test, big-is-zero(divisor)
+          hold
+            save divisor, big-absolute(coefficient)
+          miss
+            save divisor, big-greatest-common-divisor(divisor, coefficient)
+  fork test, or(big-is-zero(divisor), big-is-equal(divisor, big-one()))
+    hold
+      back
+        make exact-linear-row
+          bind terms, cleaned
+          bind constant, row.constant
+          bind label, row.label
+  flex reduced, make hash
+
+  walk cleaned.keys()
+    take variable
+    reduced.set(variable, big-divide(cleaned.get(variable), divisor))
+  # g * L + c <= 0  =>  L + ceil(c / g) <= 0 for exact integers
+  flex tightened-constant, big-ceil-divide(row.constant, divisor)
+  back
+    make exact-linear-row
+      bind terms, reduced
+      bind constant, tightened-constant
+      bind label, row.label
+
+task polyhedron-row-is-contradiction
+  take row, like exact-linear-row
+
+  like boolean
+
+  mark private
+
+  back and(is-equal(row.terms.keys().length, 0), big-is-above(row.constant, big-zero()))
+
+task polyhedron-row-is-tautology
+  take row, like exact-linear-row
+
+  like boolean
+
+  mark private
+
+  back and(is-equal(row.terms.keys().length, 0), big-is-at-most(row.constant, big-zero()))
+
+task combine-polyhedron-rows
+  take positive-row, like exact-linear-row
+  take negative-row, like exact-linear-row
+  take variable, like text
+
+  like exact-linear-row
+
+  mark private
+
+  flex positive-weight, positive-row.terms.get(variable)
+  flex negative-weight, big-negate(negative-row.terms.get(variable))
+  flex factor, big-greatest-common-divisor(positive-weight, negative-weight)
+  flex scale-positive, big-divide(negative-weight, factor)
+  flex scale-negative, big-divide(positive-weight, factor)
+  flex combined, make hash
+
+  walk positive-row.terms.keys()
+    take key
+    fork test, is-unequal(key, variable)
+      hold
+        flex contribution, big-multiply(scale-positive, positive-row.terms.get(key))
+        fork test, not(big-is-zero(contribution))
+          hold
+            combined.set(key, contribution)
+  walk negative-row.terms.keys()
+    take key
+    fork test, is-unequal(key, variable)
+      hold
+        flex contribution, big-multiply(scale-negative, negative-row.terms.get(key))
+        flex existing, big-zero()
+        fork test, combined.has(key)
+          hold
+            save existing, combined.get(key)
+        flex updated, big-add(existing, contribution)
+        fork test, big-is-zero(updated)
+          hold
+            combined.remove(key)
+          miss
+            combined.set(key, updated)
+  flex constant
+    big-add
+      big-multiply(scale-positive, positive-row.constant)
+      big-multiply(scale-negative, negative-row.constant)
+  flex raw
+    make exact-linear-row
+      bind terms, combined
+      bind constant, constant
+      bind label, 'fm({positive-row.label},{negative-row.label}->{variable})'
+  back normalize-polyhedron-row(raw)
+
+task make-polyhedron-from-rows
+  take rows, like list, like exact-linear-row
+
+  like polyhedron
+
+  flex kept, like list, like exact-linear-row
+    make list
+  flex seen, make hash
+  flex steps, empty-steps()
+
+  walk rows
+    take raw
+    flex normalized, normalize-polyhedron-row(raw)
+    fork test, polyhedron-row-is-contradiction(normalized)
+      hold
+        steps.push('polyhedron contradiction: {normalized.constant.text()} <= 0 from {normalized.label}')
+        back
+          make polyhedron
+            bind constraints, kept
+            bind empty, true
+            bind witness-steps, steps
+    fork test, not(polyhedron-row-is-tautology(normalized))
+      hold
+        flex signature, polyhedron-row-signature(normalized)
+        fork test, not(seen.has(signature))
+          hold
+            seen.set(signature, true)
+            kept.push(normalized)
+  back
+    make polyhedron
+      bind constraints, kept
+      bind empty, false
+      bind witness-steps, steps
+
+task make-polyhedron
+  take inequalities, like list, like inequality
+
+  like polyhedron
+
+  flex rows, like list, like exact-linear-row
+    make list
+  flex index, 0
+
+  walk inequalities
+    take constraint
+    fork test, not(is-exact-integer-inequality(constraint))
+      hold
+        back
+          make polyhedron
+            bind constraints, make list
+            bind empty, false
+            bind witness-steps, single-step('polyhedron-non-integer-skipped')
+    rows.push(normalize-inequality-to-row(constraint, 'poly#{index}'))
+    save index, add(index, 1)
+  back make-polyhedron-from-rows(rows)
+
+task polyhedron-add-constraint
+  take target, like polyhedron
+  take constraint, like inequality
+  take label, like text, fall 'added'
+
+  like polyhedron
+
+  fork test, target.empty
+    hold
+      back target
+  fork test, not(is-exact-integer-inequality(constraint))
+    hold
+      back target
+  flex next-rows, like list, like exact-linear-row
+    make list
+
+  walk target.constraints
+    take row
+    next-rows.push(row)
+  next-rows.push(normalize-inequality-to-row(constraint, label))
+  back make-polyhedron-from-rows(next-rows)
+
+# Project (eliminate) one variable from a convex polyhedron via exact
+# Fourier-Motzkin elimination with GCD integer cut tightening.
+task polyhedron-project-variable
+  take target, like polyhedron
+  take variable, like text
+  take row-limit, like number, fall 256
+
+  like polyhedron
+
+  fork test, target.empty
+    hold
+      back target
+  flex positives, like list, like exact-linear-row
+    make list
+  flex negatives, like list, like exact-linear-row
+    make list
+  flex independent, like list, like exact-linear-row
+    make list
+
+  walk target.constraints
+    take row
+    fork test, row.terms.has(variable)
+      hold
+        flex coefficient, row.terms.get(variable)
+        fork test, big-is-above(coefficient, big-zero())
+          hold
+            positives.push(row)
+          miss
+            negatives.push(row)
+      miss
+        independent.push(row)
+  flex next-rows, like list, like exact-linear-row
+    make list
+  flex seen, make hash
+  flex steps, empty-steps()
+
+  walk target.witness-steps
+    take step
+    steps.push(step)
+  walk independent
+    take row
+    flex signature, polyhedron-row-signature(row)
+    fork test, not(seen.has(signature))
+      hold
+        seen.set(signature, true)
+        next-rows.push(row)
+  walk positives
+    take positive-row
+    walk negatives
+      take negative-row
+      fork test, is-minimum(next-rows.length, row-limit)
+        hold
+          halt
+      flex combined, combine-polyhedron-rows(positive-row, negative-row, variable)
+      fork test, polyhedron-row-is-contradiction(combined)
+        hold
+          steps.push('polyhedron-fm({variable}): {combined.label} derives {combined.constant.text()} <= 0')
+          back
+            make polyhedron
+              bind constraints, next-rows
+              bind empty, true
+              bind witness-steps, steps
+      fork test, not(polyhedron-row-is-tautology(combined))
+        hold
+          flex signature, polyhedron-row-signature(combined)
+          fork test, not(seen.has(signature))
+            hold
+              seen.set(signature, true)
+              next-rows.push(combined)
+  steps.push('polyhedron-project: eliminated {variable} ({next-rows.length} rows)')
+  back
+    make polyhedron
+      bind constraints, next-rows
+      bind empty, false
+      bind witness-steps, steps
+
+task pick-elimination-variable
+  take rows, like list, like exact-linear-row
+
+  like maybe, like text
+
+  mark private
+
+  flex positive-counts, make hash
+  flex negative-counts, make hash
+  flex all-variables, like list, like text
+    make list
+  flex seen-variables, make hash
+
+  walk rows
+    take row
+    walk row.terms.keys()
+      take variable
+      fork test, not(seen-variables.has(variable))
+        hold
+          seen-variables.set(variable, true)
+          all-variables.push(variable)
+      flex coefficient, row.terms.get(variable)
+      fork test, big-is-above(coefficient, big-zero())
+        hold
+          flex current, 0
+          fork test, positive-counts.has(variable)
+            hold
+              save current, positive-counts.get(variable)
+          positive-counts.set(variable, add(current, 1))
+        miss
+          flex current, 0
+          fork test, negative-counts.has(variable)
+            hold
+              save current, negative-counts.get(variable)
+          negative-counts.set(variable, add(current, 1))
+  fork test, is-equal(all-variables.length, 0)
+    hold
+      back make none
+  flex best-variable, get(all-variables, 0)
+  flex best-cost, 1000000000
+
+  walk all-variables
+    take variable
+    flex positives, 0
+    fork test, positive-counts.has(variable)
+      hold
+        save positives, positive-counts.get(variable)
+    flex negatives, 0
+    fork test, negative-counts.has(variable)
+      hold
+        save negatives, negative-counts.get(variable)
+    flex cost, multiply(positives, negatives)
+    fork test, is-below(cost, best-cost)
+      hold
+        save best-cost, cost
+        save best-variable, variable
+  back make some, bind value, best-variable
+
+# Decide whether a convex polyhedron is empty via minimum-degree exact
+# Fourier-Motzkin elimination with Chvatal-Gomory GCD integer cut tightening.
+task polyhedron-is-empty
+  take target, like polyhedron
+  take maximum-steps, like number, fall 24
+
+  like polyhedron-check-outcome
+
+  fork test, target.empty
+    hold
+      back
+        make polyhedron-check-outcome
+          bind unsatisfiable, true
+          bind reason, 'polyhedron-empty'
+          bind witness-steps, target.witness-steps
+  flex current, target
+  flex step-count, 0
+
+  walk test
+    hook test, is-below(step-count, maximum-steps)
+    hook hold
+      sift pick-elimination-variable(current.constraints)
+        case none
+          back
+            make polyhedron-check-outcome
+              bind unsatisfiable, false
+              bind reason, 'polyhedron-feasible'
+              bind witness-steps, empty-steps()
+        case some
+          link variable
+          save current, polyhedron-project-variable(current, variable, 256)
+          fork test, current.empty
+            hold
+              back
+                make polyhedron-check-outcome
+                  bind unsatisfiable, true
+                  bind reason, 'polyhedron-fourier-motzkin'
+                  bind witness-steps, current.witness-steps
+      save step-count, add(step-count, 1)
+  back
+    make polyhedron-check-outcome
+      bind unsatisfiable, false
+      bind reason, 'polyhedron-budget-reached'
+      bind witness-steps, empty-steps()
+
+task polyhedron-entails-row
+  take target, like polyhedron
+  take goal-row, like exact-linear-row
+
+  like polyhedron-check-outcome
+
+  fork test, target.empty
+    hold
+      back
+        make polyhedron-check-outcome
+          bind unsatisfiable, true
+          bind reason, 'polyhedron-assumptions-contradiction'
+          bind witness-steps, target.witness-steps
+  flex with-negated, like list, like exact-linear-row
+    make list
+
+  walk target.constraints
+    take row
+    with-negated.push(row)
+  with-negated.push(negate-exact-row(goal-row))
+  flex augmented, make-polyhedron-from-rows(with-negated)
+  back polyhedron-is-empty(augmented, 24)
+
+task polyhedron-entails
+  take target, like polyhedron
+  take goal, like inequality
+
+  like polyhedron-check-outcome
+
+  fork test, not(is-exact-integer-inequality(goal))
+    hold
+      back
+        make polyhedron-check-outcome
+          bind unsatisfiable, false
+          bind reason, 'non-integer-rejected'
+          bind witness-steps, empty-steps()
+  flex goal-row, normalize-inequality-to-row(goal, 'goal')
+  back polyhedron-entails-row(target, goal-row)
+
+# Sound convex-hull over-approximation (`left |_| right`): keeps every linear
+# constraint of `left` entailed by `right` and vice versa.
+task polyhedron-join
+  take left, like polyhedron
+  take right, like polyhedron
+
+  like polyhedron
+
+  fork test, left.empty
+    hold
+      back right
+  fork test, right.empty
+    hold
+      back left
+  flex shared, like list, like exact-linear-row
+    make list
+
+  walk left.constraints
+    take row
+    flex check-right, polyhedron-entails-row(right, row)
+    fork test, check-right.unsatisfiable
+      hold
+        shared.push(row)
+  walk right.constraints
+    take row
+    flex check-left, polyhedron-entails-row(left, row)
+    fork test, check-left.unsatisfiable
+      hold
+        shared.push(row)
+  back make-polyhedron-from-rows(shared)
+
+# Standard Cousot-Halbwachs widening (`previous \/ next`): retains exactly the
+# constraints of `previous` that remain satisfied by `next`, guaranteeing finite
+# descending chain termination across arbitrary loops.
+task polyhedron-widen
+  take previous, like polyhedron
+  take next-state, like polyhedron
+
+  like polyhedron
+
+  fork test, previous.empty
+    hold
+      back next-state
+  fork test, next-state.empty
+    hold
+      back previous
+  flex kept, like list, like exact-linear-row
+    make list
+
+  walk previous.constraints
+    take row
+    flex check-next, polyhedron-entails-row(next-state, row)
+    fork test, check-next.unsatisfiable
+      hold
+        kept.push(row)
+  back make-polyhedron-from-rows(kept)
+
 # ---- Fast-path entry point ----
-# Decides `facts |= goal` over exact integers using 5 progressive sub-millisecond
-# domains: Intervals -> LUF -> DiffGraph -> 2-SAT UTVPI -> Kahn AcyclicLinear.
+# Decides `facts |= goal` over exact integers using 6 progressive sub-millisecond
+# domains: Intervals -> LUF -> DiffGraph -> 2-SAT UTVPI -> Kahn AcyclicLinear ->
+# Exact Polyhedra (Fourier-Motzkin + GCD integer cuts).
 # Strictly integer-guarded: rejects any constraint or goal with non-integer or
 # non-finite float coefficients/constants.
 task fast-relational-proves
@@ -3047,6 +3575,43 @@ task fast-relational-proves
           save has-refuted, true
           save refuted-reason, 'acyclic-linear-refuted'
           save refuted-steps, single-step('acyclic-substituted-goal in {interval-text(acyclic-evaluation)} > 0')
+  # 6. Exact Convex Polyhedra (Fourier-Motzkin + GCD integer cuts) for bounded
+  # general linear systems (`sum(a_i * x_i) + c <= 0`) beyond UTVPI/Kahn.
+  fork test, is-maximum(rows.length, 32)
+    hold
+      flex poly, make-polyhedron-from-rows(rows)
+      flex poly-assumptions, polyhedron-is-empty(poly, 16)
+      fork test, poly-assumptions.unsatisfiable
+        hold
+          back
+            make-fast-result
+              bind(proved, true)
+              bind(refuted, false)
+              bind(reason, 'polyhedra-assumptions-contradiction')
+              bind(witness-steps, poly-assumptions.witness-steps)
+      flex poly-proved, polyhedron-entails-row(poly, goal-row)
+      fork test, poly-proved.unsatisfiable
+        hold
+          back
+            make-fast-result
+              bind(proved, true)
+              bind(refuted, false)
+              bind(reason, 'polyhedra-fourier-motzkin')
+              bind(witness-steps, poly-proved.witness-steps)
+      fork test, not(has-refuted)
+        hold
+          flex with-goal, like list, like exact-linear-row
+            make list
+          walk rows
+            take row
+            with-goal.push(row)
+          with-goal.push(goal-row)
+          flex poly-refuted, polyhedron-is-empty(make-polyhedron-from-rows(with-goal), 16)
+          fork test, poly-refuted.unsatisfiable
+            hold
+              save has-refuted, true
+              save refuted-reason, 'polyhedra-refuted'
+              save refuted-steps, poly-refuted.witness-steps
   fork test, has-refuted
     hold
       back

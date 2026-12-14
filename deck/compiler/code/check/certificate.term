@@ -74,6 +74,9 @@ load ./cert-tcb
   find integer-domain-value
   find make-sparse-row-from-terms
   find verify-cutting-plane-exact
+  find big-gcd-exact
+  find floor-divide-big
+  find big-absolute
 
 # a linear expression: each variable's coefficient, and the constant
 form linear
@@ -910,160 +913,1570 @@ task has-unit-bound
         back true
   back false
 
-task omega-refutation
-  take tightened, like list, like row
-  take depth, like number
-  take budget, like split-budget
+# ---- Complete Certified Exact-BigInt Omega LIA Solver (A-10) ----
+#
+# Decides linear integer arithmetic over exact arbitrary-precision `big-integer`
+# rows with zero float64 rounding:
+#
+# - Exact `big-gcd-exact` GCD normalization (`gomory-cut`)
+# - Unit-variable exact elimination with witness back-substitution
+# - Real shadow (Fourier-Motzkin with GCD cuts) for direct cutting-plane UNSAT
+# - Dark shadow for guaranteed exact integer SAT witness reconstruction
+# - Grey shadow exact finite-splinter case analysis on bounded variables, narrow
+#   derived linear forms (including unbounded multi-variable grey-shadow systems),
+#   and dark-shadow gap linear forms via certified `cutting-plane-step.integer-split`
+# - Configurable `omega-budget` returning structured `omega-status.unknown` when
+#   exhausted (never unsound `unsat`)
+# - Mandatory independent verification through `cert-tcb.term:verify-cutting-plane-exact`
+form omega-budget
+  link maximum-depth, like number
+  link maximum-nodes, like number
+  link maximum-rows, like number
+  link maximum-variables, like number
+  link maximum-splinter-width, like number
 
-  like found
+form omega-status
+  mark tag, name kind
+  case unsat
+    link certificate, like cutting-plane-step
+    link nodes-explored, like number
+  case sat
+    link witness
+      like hash
+        like text
+        like big-integer
+    link verified, like boolean
+    link nodes-explored, like number
+  case unknown
+    link reason, like text
+    link nodes-explored, like number
+
+form omega-counter
+  mark shared
+  link nodes, like number
+  link exhausted, like boolean
+  link reason, like text
+
+form omega-tracked
+  link terms
+    like hash
+      like text
+      like big-integer
+  link constant, like big-integer
+  link derivation, like cutting-plane-step
+
+form omega-real-closure
+  link refuted, like boolean
+  link certificate, like cutting-plane-step
+  link derived, like list, like omega-tracked
+
+form omega-split-choice
+  link found, like boolean
+  link terms
+    like hash
+      like text
+      like big-integer
+  link bound, like big-integer
+
+form omega-equality-elimination
+  link kind, like text
+  link variable, like text
+  link projected, like list, like omega-tracked
+  link contradiction, like cutting-plane-step
+
+task default-omega-budget
+  like omega-budget
+
+  back
+    make omega-budget
+      bind maximum-depth, 64
+      bind maximum-nodes, 4096
+      bind maximum-rows, 512
+      bind maximum-variables, 64
+      bind maximum-splinter-width, 256
+
+task make-omega-budget
+  take maximum-depth, like number
+  take maximum-nodes, like number
+  take maximum-rows, like number
+  take maximum-variables, like number
+  take maximum-splinter-width, like number
+
+  like omega-budget
+
+  back
+    make omega-budget
+      bind maximum-depth, maximum-depth
+      bind maximum-nodes, maximum-nodes
+      bind maximum-rows, maximum-rows
+      bind maximum-variables, maximum-variables
+      bind maximum-splinter-width, maximum-splinter-width
+
+task omega-zero
+  like big-integer
 
   mark private
 
-  flex missing, make step.input, bind at, -1
+  back big-from-number(0)
 
-  flex none-found
-    make found
-      bind found, false
-      bind step, missing
-  flex direct, fm-refutation(tightened)
+task omega-one
+  like big-integer
 
-  fork test, direct.found
-    hold
-      back direct
-  fork test, or(is-minimum(depth, 4), or(is-minimum(budget.nodes, 24), is-above(tightened.length, 64)))
-    hold
-      back none-found
-  flex vars, make list
-  flex known, make hash
+  mark private
 
-  walk tightened
-    take one
-    walk one.terms.keys()
-      take v
-      fork test, not(known.has(v))
-        hold
-          save known.{v}, true
-          push(vars, v)
-  fork test, or(is-equal(vars.length, 0), is-above(vars.length, 8))
-    hold
-      back none-found
-  # pick the variable with the tightest finite projected integer range that admits
-  # a fresh split bound
-  flex best-var, ''
-  flex best-width, 999999.0
-  flex best-bound, 0.0
+  back big-from-number(1)
 
-  walk vars
-    take v
-    flex b, project-var-bounds(tightened, v)
-    fork test, and(b.has-low, b.has-high)
+task omega-is-zero
+  take value, like big-integer
+
+  like boolean
+
+  mark private
+
+  back is-equal(big-compare(value, omega-zero()), 0)
+
+task omega-ceil-divide
+  take numerator, like big-integer
+  take denominator, like big-integer
+
+  like big-integer
+
+  mark private
+
+  back big-negate(floor-divide-big(big-negate(numerator), denominator))
+
+task omega-clean-terms
+  take source
+    like hash
+      like text
+      like big-integer
+
+  like hash
+    like text
+    like big-integer
+
+  mark private
+
+  flex cleaned, make hash
+
+  walk source.keys()
+    take variable
+    flex value, source.get(variable)
+    fork test, not(omega-is-zero(value))
       hold
-        flex width, subtract(b.high, b.low)
-        fork test, is-maximum(width, 8.0)
-          hold
-            flex cand-ok, false
-            flex cand-bound, 0.0
-            fork test, is-below(b.high, b.low)
-              hold
-                # projected bounds already contradict (lo > hi): splitting at hi separates them
-                save cand-bound, b.high
-                save cand-ok, true
-              miss
-                fork test, is-below(b.low, b.high)
-                  hold
-                    save cand-bound, round-down(divide(add(b.low, b.high), 2.0))
-                    save cand-ok, true
-                  miss
-                    # exact point lo == hi: split to assert unit upper then unit lower bound
-                    fork test, not(has-unit-bound(tightened, v, 1.0, subtract(0.0, b.low)))
-                      hold
-                        save cand-bound, b.low
-                        save cand-ok, true
-                      miss
-                        fork test, not(has-unit-bound(tightened, v, -1.0, b.low))
-                          hold
-                            save cand-bound, subtract(b.low, 1.0)
-                            save cand-ok, true
-            fork test
-              and cand-ok
-                and(is-safe(cand-bound), and(is-safe(add(cand-bound, 1.0)), is-safe(subtract(0.0, cand-bound))))
-              hold
-                fork test, or(is-equal(best-var, ''), is-below(width, best-width))
-                  hold
-                    save best-var, v
-                    save best-width, width
-                    save best-bound, cand-bound
-  fork test, is-equal(best-var, '')
-    hold
-      back none-found
-  save budget.nodes, add(budget.nodes, 1)
-  flex split-terms, make hash
-  save split-terms.{best-var}, 1.0
-  flex low-terms, make hash
-  save low-terms.{best-var}, 1.0
-  flex high-terms, make hash
-  save high-terms.{best-var}, -1.0
-  flex low-row
-    make row
-      bind terms, low-terms
-      bind constant, subtract(0.0, best-bound)
-  flex high-row
-    make row
-      bind terms, high-terms
-      bind constant, add(best-bound, 1.0)
-  flex low-rows, make list
-  flex high-rows, make list
+        cleaned.set(variable, value)
+  back cleaned
 
-  walk tightened
-    take one
-    push(low-rows, one)
-    push(high-rows, one)
-  push(low-rows, low-row)
-  push(high-rows, high-row)
-  flex low-res, omega-refutation(low-rows, add(depth, 1), budget)
+task omega-terms-key
+  take terms
+    like hash
+      like text
+      like big-integer
 
-  fork test, not(low-res.found)
-    hold
-      back none-found
-  flex high-res, omega-refutation(high-rows, add(depth, 1), budget)
+  like text
 
-  fork test, not(high-res.found)
+  mark private
+
+  flex names, sort(terms.keys(), compare-names)
+  flex parts, make list
+
+  walk names
+    take variable
+    flex coefficient, terms.get(variable)
+    push(parts, '{variable}={coefficient.text()}')
+  back join(parts, ',')
+
+task omega-negated-terms
+  take terms
+    like hash
+      like text
+      like big-integer
+
+  like hash
+    like text
+    like big-integer
+
+  mark private
+
+  flex negated, make hash
+
+  walk terms.keys()
+    take variable
+    negated.set(variable, big-negate(terms.get(variable)))
+  back negated
+
+# exact BigInt GCD normalization of a tracked row, emitting `gomory-cut` when gcd > 1
+task omega-normalize-tracked
+  take row-item, like omega-tracked
+
+  like omega-tracked
+
+  mark private
+
+  flex cleaned, omega-clean-terms(row-item.terms)
+  flex divisor, omega-zero()
+
+  walk cleaned.keys()
+    take variable
+    save divisor, big-gcd-exact(divisor, cleaned.get(variable))
+  fork test, is-maximum(big-compare(divisor, omega-one()), 0)
     hold
-      back none-found
-  flex split-step
-    make step.split
-      bind terms, split-terms
-      bind bound, best-bound
-      bind low, low-res.step
-      bind high, high-res.step
+      back
+        make omega-tracked
+          bind terms, cleaned
+          bind constant, row-item.constant
+          bind derivation, row-item.derivation
+  flex next-terms, make hash
+
+  walk cleaned.keys()
+    take variable
+    next-terms.set(variable, big-divide(cleaned.get(variable), divisor))
+  flex tightened-constant, big-negate(floor-divide-big(big-negate(row-item.constant), divisor))
+  firm cut-step
+    make cutting-plane-step.gomory-cut
+      bind inner, row-item.derivation
+      bind divisor, divisor
   back
-    make found
-      bind found, true
-      bind step, split-step
+    make omega-tracked
+      bind terms, next-terms
+      bind constant, tightened-constant
+      bind derivation, cut-step
 
-# find a refutation of the inputs and return its derivation, or `found: false` when
-# none is found within the row bound.
-# Uses Fourier-Motzkin with integer tightening first, then bounded Omega-style
-# exact integer branch splitting when a small non-unit system needs case analysis.
-task refutation
+task omega-combine-tracked
+  take first, like omega-tracked
+  take second, like omega-tracked
+  take first-weight, like big-integer
+  take second-weight, like big-integer
+
+  like omega-tracked
+
+  mark private
+
+  flex combined, make hash
+
+  walk first.terms.keys()
+    take variable
+    flex scaled, big-multiply(first-weight, first.terms.get(variable))
+    fork test, not(omega-is-zero(scaled))
+      hold
+        combined.set(variable, scaled)
+  walk second.terms.keys()
+    take variable
+    flex scaled, big-multiply(second-weight, second.terms.get(variable))
+    fork test, not(omega-is-zero(scaled))
+      hold
+        fork test, combined.has(variable)
+          hold
+            flex summed, big-add(combined.get(variable), scaled)
+            fork test, omega-is-zero(summed)
+              hold
+                combined.delete(variable)
+              miss
+                combined.set(variable, summed)
+          miss
+            combined.set(variable, scaled)
+  flex combined-constant
+    big-add
+      big-multiply(first-weight, first.constant)
+      big-multiply(second-weight, second.constant)
+  firm combined-step
+    make cutting-plane-step.combine-rows
+      bind first, first.derivation
+      bind second, second.derivation
+      bind first-weight, first-weight
+      bind second-weight, second-weight
+  flex raw
+    make omega-tracked
+      bind terms, combined
+      bind constant, combined-constant
+      bind derivation, combined-step
+  back omega-normalize-tracked(raw)
+
+# deduplicate rows with identical normalized term vectors, keeping the tightest constant
+task omega-prune-rows
+  take rows, like list, like omega-tracked
+
+  like list, like omega-tracked
+
+  mark private
+
+  flex best-by-key, make hash
+  flex order, make list
+
+  walk rows
+    take item
+    fork test, is-equal(item.terms.keys().length, 0)
+      hold
+        fork test, is-above(big-compare(item.constant, omega-zero()), 0)
+          hold
+            flex contradiction-only, make list
+            push(contradiction-only, item)
+            back contradiction-only
+        turn next
+    flex key, omega-terms-key(item.terms)
+    fork test, best-by-key.has(key)
+      hold
+        flex existing, best-by-key.get(key)
+        # larger constant means strictly tighter `L(x) + c <= 0`
+        fork test, is-above(big-compare(item.constant, existing.constant), 0)
+          hold
+            best-by-key.set(key, item)
+      miss
+        best-by-key.set(key, item)
+        push(order, key)
+  flex result, make list
+
+  walk order
+    take key
+    push(result, best-by-key.get(key))
+  back result
+
+task omega-collect-variables
+  take rows, like list, like omega-tracked
+
+  like list, like text
+
+  mark private
+
+  flex seen, make hash
+  flex names, make list
+
+  walk rows
+    take item
+    walk item.terms.keys()
+      take variable
+      fork test, not(seen.has(variable))
+        hold
+          seen.set(variable, true)
+          push(names, variable)
+  back sort(names, compare-names)
+
+task omega-evaluate-row
+  take terms
+    like hash
+      like text
+      like big-integer
+  take constant, like big-integer
+  take witness
+    like hash
+      like text
+      like big-integer
+
+  like big-integer
+
+  mark private
+
+  flex total, constant
+
+  walk terms.keys()
+    take variable
+    flex value, omega-zero()
+    fork test, witness.has(variable)
+      hold
+        save value, witness.get(variable)
+    save total, big-add(total, big-multiply(terms.get(variable), value))
+  back total
+
+task omega-verify-witness
+  take inputs, like list, like sparse-row
+  take witness
+    like hash
+      like text
+      like big-integer
+
+  like boolean
+
+  mark private
+
+  walk inputs
+    take row-item
+    flex evaluated, omega-evaluate-row(row-item.terms, row-item.constant, witness)
+    fork test, row-item.strict
+      hold
+        fork test, is-minimum(big-compare(evaluated, omega-zero()), 0)
+          hold
+            back false
+      miss
+        fork test, is-above(big-compare(evaluated, omega-zero()), 0)
+          hold
+            back false
+  back true
+
+# eliminate one variable `chosen` via exact BigInt real shadow (Fourier-Motzkin + GCD cuts)
+task omega-eliminate-real
+  take rows, like list, like omega-tracked
+  take chosen, like text
+  take row-limit, like number
+
+  like maybe, like list, like omega-tracked
+
+  mark private
+
+  flex positive, make list
+  flex negative, make list
+  flex next-rows, make list
+
+  walk rows
+    take item
+    fork test, not(item.terms.has(chosen))
+      hold
+        push(next-rows, item)
+        turn next
+    flex coefficient, item.terms.get(chosen)
+    fork test, is-above(big-compare(coefficient, omega-zero()), 0)
+      hold
+        push(positive, item)
+      miss
+        push(negative, item)
+  walk positive
+    take upper-row
+    flex upper-coeff, upper-row.terms.get(chosen)
+    walk negative
+      take lower-row
+      flex lower-coeff, big-negate(lower-row.terms.get(chosen))
+      flex divisor, big-gcd-exact(upper-coeff, lower-coeff)
+      flex upper-weight, big-divide(lower-coeff, divisor)
+      flex lower-weight, big-divide(upper-coeff, divisor)
+      flex combined, omega-combine-tracked(upper-row, lower-row, upper-weight, lower-weight)
+      push(next-rows, combined)
+      fork test, is-above(next-rows.length, multiply(row-limit, 4))
+        hold
+          back make none
+  back make some, bind value, omega-prune-rows(next-rows)
+
+# check if variable `variable` is unit-eliminable (`max(|pos|) <= 1` or `max(|neg|) <= 1` or one-sided)
+task omega-is-unit-variable
+  take rows, like list, like omega-tracked
+  take variable, like text
+
+  like boolean
+
+  mark private
+
+  flex maximum-positive, omega-zero()
+  flex maximum-negative, omega-zero()
+  flex positive-count, 0
+  flex negative-count, 0
+
+  walk rows
+    take item
+    fork test, item.terms.has(variable)
+      hold
+        flex coefficient, item.terms.get(variable)
+        fork test, is-above(big-compare(coefficient, omega-zero()), 0)
+          hold
+            save positive-count, add(positive-count, 1)
+            fork test, is-above(big-compare(coefficient, maximum-positive), 0)
+              hold
+                save maximum-positive, coefficient
+          miss
+            save negative-count, add(negative-count, 1)
+            flex magnitude, big-negate(coefficient)
+            fork test, is-above(big-compare(magnitude, maximum-negative), 0)
+              hold
+                save maximum-negative, magnitude
+  back
+    or is-equal(positive-count, 0)
+      or
+        is-equal(negative-count, 0)
+        or
+          is-maximum(big-compare(maximum-positive, omega-one()), 0)
+          is-maximum(big-compare(maximum-negative, omega-one()), 0)
+
+# pick best variable to eliminate: prefer unit variables with lowest pair count, then smallest max coefficient product
+task omega-pick-variable
+  take rows, like list, like omega-tracked
+  take variables, like list, like text
+
+  like text
+
+  mark private
+
+  flex best-name, ''
+  flex best-unit, false
+  flex best-cost, 999999999
+
+  walk variables
+    take variable
+    flex pos-count, 0
+    flex neg-count, 0
+    flex max-pos, omega-zero()
+    flex max-neg, omega-zero()
+    walk rows
+      take item
+      fork test, item.terms.has(variable)
+        hold
+          flex coefficient, item.terms.get(variable)
+          fork test, is-above(big-compare(coefficient, omega-zero()), 0)
+            hold
+              save pos-count, add(pos-count, 1)
+              fork test, is-above(big-compare(coefficient, max-pos), 0)
+                hold
+                  save max-pos, coefficient
+            miss
+              save neg-count, add(neg-count, 1)
+              flex magnitude, big-negate(coefficient)
+              fork test, is-above(big-compare(magnitude, max-neg), 0)
+                hold
+                  save max-neg, magnitude
+    flex unit-flag
+      or is-equal(pos-count, 0)
+        or
+          is-equal(neg-count, 0)
+          or(is-maximum(big-compare(max-pos, omega-one()), 0), is-maximum(big-compare(max-neg, omega-one()), 0))
+    flex cost, multiply(pos-count, neg-count)
+    fork test
+      or is-equal(best-name, '')
+        or(and(unit-flag, not(best-unit)), and(is-equal(unit-flag, best-unit), is-below(cost, best-cost)))
+      hold
+        save best-name, variable
+        save best-unit, unit-flag
+        save best-cost, cost
+  back best-name
+
+# compute real-shadow FM+GCD closure, returning an immediate cutting-plane contradiction if found
+# and also collecting all derived rows so narrow bounded linear forms can guide grey-shadow splits
+task omega-real-shadow-close
+  take initial-rows, like list, like omega-tracked
+  take budget, like omega-budget
+
+  like omega-real-closure
+
+  mark private
+
+  firm missing-step, make cutting-plane-step.load-input, bind row-index, -1
+  flex current, omega-prune-rows(initial-rows)
+  flex accumulated, make list
+
+  walk current
+    take item
+    push(accumulated, item)
+  flex round, 0
+
+  walk test
+    hook test, is-below(round, budget.maximum-variables)
+    hook hold
+      walk current
+        take item
+        fork test, and(is-equal(item.terms.keys().length, 0), is-above(big-compare(item.constant, omega-zero()), 0))
+          hold
+            back
+              make omega-real-closure
+                bind refuted, true
+                bind certificate, item.derivation
+                bind derived, accumulated
+      flex variables, omega-collect-variables(current)
+      fork test, is-equal(variables.length, 0)
+        hold
+          halt
+      flex chosen, omega-pick-variable(current, variables)
+      sift omega-eliminate-real(current, chosen, budget.maximum-rows)
+        case none
+          halt
+        case some
+          link projected
+          walk projected
+            take item
+            push(accumulated, item)
+          save current, projected
+      save round, add(round, 1)
+  walk current
+    take item
+    fork test, and(is-equal(item.terms.keys().length, 0), is-above(big-compare(item.constant, omega-zero()), 0))
+      hold
+        back
+          make omega-real-closure
+            bind refuted, true
+            bind certificate, item.derivation
+            bind derived, accumulated
+  back
+    make omega-real-closure
+      bind refuted, false
+      bind certificate, missing-step
+      bind derived, omega-prune-rows(accumulated)
+
+# reconstruct an exact integer value for `chosen` given values for all other variables in `rows`
+task omega-back-substitute-variable
+  take rows, like list, like omega-tracked
+  take chosen, like text
+  take witness
+    like hash
+      like text
+      like big-integer
+
+  like boolean
+
+  mark private
+
+  flex has-lower, false
+  flex has-upper, false
+  flex lower-bound, omega-zero()
+  flex upper-bound, omega-zero()
+
+  walk rows
+    take item
+    fork test, not(item.terms.has(chosen))
+      hold
+        turn next
+    flex coefficient, item.terms.get(chosen)
+    flex remainder-sum, item.constant
+    walk item.terms.keys()
+      take variable
+      fork test, is-unequal(variable, chosen)
+        hold
+          flex value, omega-zero()
+          fork test, witness.has(variable)
+            hold
+              save value, witness.get(variable)
+          save remainder-sum, big-add(remainder-sum, big-multiply(item.terms.get(variable), value))
+    fork test, is-above(big-compare(coefficient, omega-zero()), 0)
+      hold
+        # coefficient * chosen + remainder-sum <= 0  ==>  chosen <= floor(-remainder-sum / coefficient)
+        flex bound, floor-divide-big(big-negate(remainder-sum), coefficient)
+        fork test, or(not(has-upper), is-below(big-compare(bound, upper-bound), 0))
+          hold
+            save has-upper, true
+            save upper-bound, bound
+      miss
+        # -magnitude * chosen + remainder-sum <= 0  ==>  chosen >= ceil(remainder-sum / magnitude)
+        flex magnitude, big-negate(coefficient)
+        flex bound, omega-ceil-divide(remainder-sum, magnitude)
+        fork test, or(not(has-lower), is-above(big-compare(bound, lower-bound), 0))
+          hold
+            save has-lower, true
+            save lower-bound, bound
+  fork test, and(has-lower, has-upper)
+    hold
+      fork test, is-above(big-compare(lower-bound, upper-bound), 0)
+        hold
+          back false
+      witness.set(chosen, lower-bound)
+      back true
+  fork test, has-lower
+    hold
+      witness.set(chosen, lower-bound)
+      back true
+  fork test, has-upper
+    hold
+      witness.set(chosen, upper-bound)
+      back true
+  witness.set(chosen, omega-zero())
+  back true
+
+# exact BigInt dark-shadow SAT witness finder (sound: every returned witness is verified)
+task omega-dark-shadow-witness
+  take rows, like list, like omega-tracked
+  take depth, like number
+  take budget, like omega-budget
+
+  like maybe
+    like hash
+      like text
+      like big-integer
+
+  mark private
+
+  fork test, is-above(depth, budget.maximum-variables)
+    hold
+      back make none
+  flex pruned, omega-prune-rows(rows)
+
+  walk pruned
+    take item
+    fork test, and(is-equal(item.terms.keys().length, 0), is-above(big-compare(item.constant, omega-zero()), 0))
+      hold
+        back make none
+  flex variables, omega-collect-variables(pruned)
+
+  fork test, is-equal(variables.length, 0)
+    hold
+      flex empty-witness, make hash
+      back make some, empty-witness
+  flex chosen, omega-pick-variable(pruned, variables)
+  flex positive, make list
+  flex negative, make list
+  flex dark-rows, make list
+
+  walk pruned
+    take item
+    fork test, not(item.terms.has(chosen))
+      hold
+        push(dark-rows, item)
+        turn next
+    flex coefficient, item.terms.get(chosen)
+    fork test, is-above(big-compare(coefficient, omega-zero()), 0)
+      hold
+        push(positive, item)
+      miss
+        push(negative, item)
+  firm dummy-step, make cutting-plane-step.load-input, bind row-index, -1
+
+  walk positive
+    take upper-row
+    flex upper-coeff, upper-row.terms.get(chosen)
+    walk negative
+      take lower-row
+      flex lower-coeff, big-negate(lower-row.terms.get(chosen))
+      # exact Pugh dark shadow: lower_coeff * U + upper_coeff * L + (upper_coeff - 1) * (lower_coeff - 1) <= 0
+      flex combined, make hash
+      walk upper-row.terms.keys()
+        take variable
+        fork test, is-unequal(variable, chosen)
+          hold
+            flex scaled, big-multiply(lower-coeff, upper-row.terms.get(variable))
+            fork test, not(omega-is-zero(scaled))
+              hold
+                combined.set(variable, scaled)
+      walk lower-row.terms.keys()
+        take variable
+        fork test, is-unequal(variable, chosen)
+          hold
+            flex scaled, big-multiply(upper-coeff, lower-row.terms.get(variable))
+            fork test, not(omega-is-zero(scaled))
+              hold
+                fork test, combined.has(variable)
+                  hold
+                    flex summed, big-add(combined.get(variable), scaled)
+                    fork test, omega-is-zero(summed)
+                      hold
+                        combined.delete(variable)
+                      miss
+                        combined.set(variable, summed)
+                  miss
+                    combined.set(variable, scaled)
+      flex base-constant
+        big-add
+          big-multiply(lower-coeff, upper-row.constant)
+          big-multiply(upper-coeff, lower-row.constant)
+      flex dark-gap
+        big-multiply
+          big-subtract(upper-coeff, omega-one())
+          big-subtract(lower-coeff, omega-one())
+      flex dark-item
+        make omega-tracked
+          bind terms, combined
+          bind constant, big-add(base-constant, dark-gap)
+          bind derivation, dummy-step
+      push(dark-rows, omega-normalize-tracked(dark-item))
+      fork test, is-above(dark-rows.length, multiply(budget.maximum-rows, 2))
+        hold
+          back make none
+  sift omega-dark-shadow-witness(dark-rows, add(depth, 1), budget)
+    case none
+      back make none
+    case some
+      link partial-witness
+      fork test, omega-back-substitute-variable(pruned, chosen, partial-witness)
+        hold
+          back make some, partial-witness
+      back make none
+
+# pick the sharpest exact integer split `(F, bound)` for grey-shadow case analysis:
+#
+# 1. Any pair of opposite normalized rows `F + c_hi <= 0` and `-F + c_lo <= 0`
+#    (from `active-rows` or `derived-rows`) giving a finite bounded integer interval
+#    `c_lo <= F <= -c_hi` whose width is within `budget.maximum-splinter-width`,
+#    splitting at `floor((lo + hi) / 2)` (preferring smallest non-negative width
+#    and preferring single variables on ties).
+# 2. Otherwise, Pugh's exact grey-shadow splinter form `F = b * v - L_rest` for a
+#    non-unit variable `v`, splitting at `bound = c + floor((a_max - 1)*(b - 1)/a_max)`
+#    when that upper bound is not already present in `active-rows`.
+task omega-choose-grey-split
+  take active-rows, like list, like omega-tracked
+  take derived-rows, like list, like omega-tracked
+  take budget, like omega-budget
+
+  like omega-split-choice
+
+  mark private
+
+  flex active-by-key, make hash
+
+  walk active-rows
+    take item
+    flex key, omega-terms-key(item.terms)
+    fork test, active-by-key.has(key)
+      hold
+        flex existing, active-by-key.get(key)
+        fork test, is-above(big-compare(item.constant, existing.constant), 0)
+          hold
+            active-by-key.set(key, item)
+      miss
+        active-by-key.set(key, item)
+  flex combined-by-key, make hash
+
+  walk active-rows
+    take item
+    flex key, omega-terms-key(item.terms)
+    combined-by-key.set(key, item)
+  walk derived-rows
+    take item
+    flex key, omega-terms-key(item.terms)
+    fork test, combined-by-key.has(key)
+      hold
+        flex existing, combined-by-key.get(key)
+        fork test, is-above(big-compare(item.constant, existing.constant), 0)
+          hold
+            combined-by-key.set(key, item)
+      miss
+        combined-by-key.set(key, item)
+  flex best-found, false
+  flex best-terms, make hash
+  flex best-bound, omega-zero()
+  flex best-width, big-from-number(add(budget.maximum-splinter-width, 1))
+  flex best-term-count, 999999
+  firm width-limit, big-from-number(budget.maximum-splinter-width)
+  firm two-value, big-from-number(2)
+
+  walk sort(combined-by-key.keys(), compare-names)
+    take key
+    flex upper-item, combined-by-key.get(key)
+    flex negated, omega-negated-terms(upper-item.terms)
+    flex neg-key, omega-terms-key(negated)
+    fork test, not(combined-by-key.has(neg-key))
+      hold
+        turn next
+    flex lower-item, combined-by-key.get(neg-key)
+    # upper-item: F + c_hi <= 0 ==> F <= -c_hi
+    # lower-item: -F + c_lo <= 0 ==> F >= c_lo
+    flex hi, big-negate(upper-item.constant)
+    flex lo, lower-item.constant
+    flex width, big-subtract(hi, lo)
+    fork test, is-above(big-compare(width, width-limit), 0)
+      hold
+        turn next
+    flex candidate-ok, false
+    flex candidate-bound, omega-zero()
+    fork test, is-below(big-compare(hi, lo), 0)
+      hold
+        save candidate-bound, hi
+        save candidate-ok, true
+      miss
+        fork test, is-below(big-compare(lo, hi), 0)
+          hold
+            save candidate-bound, floor-divide-big(big-add(lo, hi), two-value)
+            save candidate-ok, true
+          miss
+            # exact point lo == hi: only split if active-rows does not already assert both halves
+            flex need-upper, true
+            fork test, active-by-key.has(key)
+              hold
+                fork test, is-minimum(big-compare(active-by-key.get(key).constant, big-negate(lo)), 0)
+                  hold
+                    save need-upper, false
+            fork test, need-upper
+              hold
+                save candidate-bound, lo
+                save candidate-ok, true
+              miss
+                flex need-lower, true
+                fork test, active-by-key.has(neg-key)
+                  hold
+                    fork test, is-minimum(big-compare(active-by-key.get(neg-key).constant, lo), 0)
+                      hold
+                        save need-lower, false
+                fork test, need-lower
+                  hold
+                    save candidate-bound, big-subtract(lo, omega-one())
+                    save candidate-ok, true
+    fork test, candidate-ok
+      hold
+        # verify the split actually tightens at least one branch relative to active-rows
+        flex upper-already, false
+        fork test, active-by-key.has(key)
+          hold
+            fork test, is-minimum(big-compare(active-by-key.get(key).constant, big-negate(candidate-bound)), 0)
+              hold
+                save upper-already, true
+        flex lower-already, false
+        fork test, active-by-key.has(neg-key)
+          hold
+            fork test, is-minimum(big-compare(active-by-key.get(neg-key).constant, big-add(candidate-bound, omega-one())), 0)
+              hold
+                save lower-already, true
+        fork test, and(not(upper-already), not(lower-already))
+          hold
+            flex term-size, upper-item.terms.keys().length
+            flex width-cmp, big-compare(width, best-width)
+            fork test
+              or not(best-found)
+                or(is-below(width-cmp, 0), and(is-equal(width-cmp, 0), is-below(term-size, best-term-count)))
+              hold
+                save best-found, true
+                save best-terms, upper-item.terms
+                save best-bound, candidate-bound
+                save best-width, width
+                save best-term-count, term-size
+  fork test, best-found
+    hold
+      back
+        make omega-split-choice
+          bind found, true
+          bind terms, best-terms
+          bind bound, best-bound
+  # fallback: exact Pugh grey-shadow splinter form on a non-unit variable
+  flex variables, omega-collect-variables(active-rows)
+
+  walk variables
+    take variable
+    flex max-pos, omega-zero()
+    flex max-neg, omega-zero()
+    walk active-rows
+      take item
+      fork test, item.terms.has(variable)
+        hold
+          flex coefficient, item.terms.get(variable)
+          fork test, is-above(big-compare(coefficient, omega-zero()), 0)
+            hold
+              fork test, is-above(big-compare(coefficient, max-pos), 0)
+                hold
+                  save max-pos, coefficient
+            miss
+              flex magnitude, big-negate(coefficient)
+              fork test, is-above(big-compare(magnitude, max-neg), 0)
+                hold
+                  save max-neg, magnitude
+    fork test
+      and is-above(big-compare(max-pos, omega-one()), 0)
+        is-above(big-compare(max-neg, omega-one()), 0)
+      hold
+        walk active-rows
+          take item
+          fork test, not(item.terms.has(variable))
+            hold
+              turn next
+          flex coefficient, item.terms.get(variable)
+          fork test, is-below(big-compare(coefficient, big-from-number(-1)), 0)
+            hold
+              # lower row `-b*v + L_rest + c <= 0`, let F = b*v - L_rest >= c
+              flex b-val, big-negate(coefficient)
+              flex splinter-gap
+                floor-divide-big
+                  big-multiply(big-subtract(max-pos, omega-one()), big-subtract(b-val, omega-one()))
+                  max-pos
+              flex split-bound, big-add(item.constant, splinter-gap)
+              flex form-terms, omega-negated-terms(item.terms)
+              flex form-key, omega-terms-key(form-terms)
+              flex already-bounded, false
+              fork test, active-by-key.has(form-key)
+                hold
+                  fork test, is-minimum(big-compare(active-by-key.get(form-key).constant, big-negate(split-bound)), 0)
+                    hold
+                      save already-bounded, true
+              fork test, not(already-bounded)
+                hold
+                  back
+                    make omega-split-choice
+                      bind found, true
+                      bind terms, form-terms
+                      bind bound, split-bound
+  back
+    make omega-split-choice
+      bind found, false
+      bind terms, make hash
+      bind bound, omega-zero()
+
+# exact unit-equality elimination: if `rows` contains opposite normalized rows
+# `F + c_1 <= 0` and `-F + c_2 <= 0`:
+# - if `c_1 + c_2 > 0`, return an immediate cutting-plane contradiction (`combine-rows` 1, 1);
+# - if `c_1 + c_2 == 0` and some variable `v` has `|coeff(v)| == 1`, substitute `v`
+#   out of every other row with exact `combine-rows` steps (zero shadow loss).
+task omega-try-unit-equality
+  take rows, like list, like omega-tracked
+
+  like omega-equality-elimination
+
+  mark private
+
+  firm missing-step, make cutting-plane-step.load-input, bind row-index, -1
+  flex by-key, make hash
+
+  walk rows
+    take item
+    flex key, omega-terms-key(item.terms)
+    by-key.set(key, item)
+  walk sort(by-key.keys(), compare-names)
+    take key
+    flex first-row, by-key.get(key)
+    flex negated, omega-negated-terms(first-row.terms)
+    flex neg-key, omega-terms-key(negated)
+    fork test, not(by-key.has(neg-key))
+      hold
+        turn next
+    flex second-row, by-key.get(neg-key)
+    flex constant-sum, big-add(first-row.constant, second-row.constant)
+    flex sum-sign, big-compare(constant-sum, omega-zero())
+    fork test, is-above(sum-sign, 0)
+      hold
+        flex combined, omega-combine-tracked(first-row, second-row, omega-one(), omega-one())
+        back
+          make omega-equality-elimination
+            bind kind, 'contradiction'
+            bind variable, ''
+            bind projected, make list
+            bind contradiction, combined.derivation
+    fork test, is-unequal(sum-sign, 0)
+      hold
+        turn next
+    # Exact equality `first-row == 0` and `second-row == 0`: pick first variable with |coeff| == 1
+    flex chosen-variable, ''
+    flex positive-row, first-row
+    flex negative-row, second-row
+    walk sort(first-row.terms.keys(), compare-names)
+      take candidate
+      flex coefficient, first-row.terms.get(candidate)
+      fork test, is-equal(big-compare(coefficient, omega-one()), 0)
+        hold
+          save chosen-variable, candidate
+          save positive-row, first-row
+          save negative-row, second-row
+          halt
+      fork test, is-equal(big-compare(coefficient, big-from-number(-1)), 0)
+        hold
+          save chosen-variable, candidate
+          save positive-row, second-row
+          save negative-row, first-row
+          halt
+    fork test, is-unequal(chosen-variable, '')
+      hold
+        flex projected, make list
+        walk rows
+          take item
+          flex item-key, omega-terms-key(item.terms)
+          fork test, or(is-equal(item-key, key), is-equal(item-key, neg-key))
+            hold
+              turn next
+          fork test, not(item.terms.has(chosen-variable))
+            hold
+              push(projected, item)
+              turn next
+          flex coefficient, item.terms.get(chosen-variable)
+          fork test, is-above(big-compare(coefficient, omega-zero()), 0)
+            hold
+              push(projected, omega-combine-tracked(item, negative-row, omega-one(), coefficient))
+            miss
+              push(projected, omega-combine-tracked(item, positive-row, omega-one(), big-negate(coefficient)))
+        back
+          make omega-equality-elimination
+            bind kind, 'substituted'
+            bind variable, chosen-variable
+            bind projected, omega-prune-rows(projected)
+            bind contradiction, missing-step
+  back
+    make omega-equality-elimination
+      bind kind, 'none'
+      bind variable, ''
+      bind projected, make list
+      bind contradiction, missing-step
+
+task omega-solve-node
+  take origin-inputs, like list, like sparse-row
+  take active-rows, like list, like omega-tracked
+  take depth, like number
+  take budget, like omega-budget
+  take counter, like omega-counter
+
+  like omega-status
+
+  mark private
+
+  save counter.nodes, add(counter.nodes, 1)
+
+  fork test, is-above(depth, budget.maximum-depth)
+    hold
+      save counter.exhausted, true
+      save counter.reason, 'omega depth budget exceeded ({depth} > {budget.maximum-depth})'
+      back
+        make omega-status.unknown
+          bind reason, counter.reason
+          bind nodes-explored, counter.nodes
+  fork test, is-above(counter.nodes, budget.maximum-nodes)
+    hold
+      save counter.exhausted, true
+      save counter.reason, 'omega node budget exceeded ({counter.nodes} > {budget.maximum-nodes})'
+      back
+        make omega-status.unknown
+          bind reason, counter.reason
+          bind nodes-explored, counter.nodes
+  flex pruned, omega-prune-rows(active-rows)
+
+  walk pruned
+    take item
+    fork test, and(is-equal(item.terms.keys().length, 0), is-above(big-compare(item.constant, omega-zero()), 0))
+      hold
+        back
+          make omega-status.unsat
+            bind certificate, item.derivation
+            bind nodes-explored, counter.nodes
+  flex variables, omega-collect-variables(pruned)
+
+  fork test, is-equal(variables.length, 0)
+    hold
+      flex empty-witness, make hash
+      back
+        make omega-status.sat
+          bind witness, empty-witness
+          bind verified, true
+          bind nodes-explored, counter.nodes
+  fork test, is-above(pruned.length, budget.maximum-rows)
+    hold
+      save counter.exhausted, true
+      save counter.reason, 'omega row budget exceeded ({pruned.length} > {budget.maximum-rows})'
+      back
+        make omega-status.unknown
+          bind reason, counter.reason
+          bind nodes-explored, counter.nodes
+  fork test, is-above(variables.length, budget.maximum-variables)
+    hold
+      save counter.exhausted, true
+      save counter.reason, 'omega variable budget exceeded ({variables.length} > {budget.maximum-variables})'
+      back
+        make omega-status.unknown
+          bind reason, counter.reason
+          bind nodes-explored, counter.nodes
+  # 0. Exact unit-equality substitution (zero shadow loss, preserves cutting-plane proof)
+  flex eq-elim, omega-try-unit-equality(pruned)
+
+  fork test, is-equal(eq-elim.kind, 'contradiction')
+    hold
+      back
+        make omega-status.unsat
+          bind certificate, eq-elim.contradiction
+          bind nodes-explored, counter.nodes
+  fork test, is-equal(eq-elim.kind, 'substituted')
+    hold
+      flex eq-sub, omega-solve-node(origin-inputs, eq-elim.projected, add(depth, 1), budget, counter)
+      sift eq-sub
+        case unsat
+          back eq-sub
+        case unknown
+          back eq-sub
+        case sat
+          fork test, omega-back-substitute-variable(pruned, eq-elim.variable, witness)
+            hold
+              back
+                make omega-status.sat
+                  bind witness, witness
+                  bind verified, verified
+                  bind nodes-explored, nodes-explored
+          back
+            make omega-status.unknown
+              bind reason, 'omega equality witness back-substitution failed'
+              bind nodes-explored, nodes-explored
+  # 1. Exact unit-variable elimination (zero shadow loss: real shadow == dark shadow)
+  flex chosen-unit, ''
+
+  walk variables
+    take variable
+    fork test, and(is-equal(chosen-unit, ''), omega-is-unit-variable(pruned, variable))
+      hold
+        save chosen-unit, variable
+  fork test, is-unequal(chosen-unit, '')
+    hold
+      sift omega-eliminate-real(pruned, chosen-unit, budget.maximum-rows)
+        case none
+          save counter.exhausted, true
+          save counter.reason, 'omega unit elimination exceeded row budget'
+          back
+            make omega-status.unknown
+              bind reason, counter.reason
+              bind nodes-explored, counter.nodes
+        case some
+          link projected
+          flex sub-result, omega-solve-node(origin-inputs, projected, add(depth, 1), budget, counter)
+          sift sub-result
+            case unsat
+              back sub-result
+            case unknown
+              back sub-result
+            case sat
+              fork test, omega-back-substitute-variable(pruned, chosen-unit, witness)
+                hold
+                  back
+                    make omega-status.sat
+                      bind witness, witness
+                      bind verified, verified
+                      bind nodes-explored, nodes-explored
+              back
+                make omega-status.unknown
+                  bind reason, 'omega unit witness back-substitution failed'
+                  bind nodes-explored, nodes-explored
+  # 2. Real shadow (exact Fourier-Motzkin + GCD cuts): immediate cutting-plane UNSAT if refuted
+  flex real-closure, omega-real-shadow-close(pruned, budget)
+
+  fork test, real-closure.refuted
+    hold
+      back
+        make omega-status.unsat
+          bind certificate, real-closure.certificate
+          bind nodes-explored, counter.nodes
+  # 3. Dark shadow: guaranteed exact integer SAT witness if dark shadow is feasible
+  sift omega-dark-shadow-witness(pruned, 0, budget)
+    case some
+      link candidate-witness
+      fork test, omega-verify-witness(origin-inputs, candidate-witness)
+        hold
+          back
+            make omega-status.sat
+              bind witness, candidate-witness
+              bind verified, true
+              bind nodes-explored, counter.nodes
+    case none
+      firm dark-empty, true
+  # 4. Grey shadow exact finite-splinter case analysis via certified `integer-split`
+  flex split-choice, omega-choose-grey-split(pruned, real-closure.derived, budget)
+
+  fork test, not(split-choice.found)
+    hold
+      back
+        make omega-status.unknown
+          bind reason, 'omega grey shadow found no bounded splinter within configured budget'
+          bind nodes-explored, counter.nodes
+  flex low-terms, omega-clean-terms(split-choice.terms)
+  flex high-terms, omega-negated-terms(low-terms)
+  firm low-row
+    make-sparse-row-from-terms
+      bind terms, low-terms
+      bind constant, big-negate(split-choice.bound)
+      bind strict, false
+      bind domain, integer-domain-value()
+  firm high-row
+    make-sparse-row-from-terms
+      bind terms, high-terms
+      bind constant, big-add(split-choice.bound, omega-one())
+      bind strict, false
+      bind domain, integer-domain-value()
+  flex split-index, origin-inputs.length
+  flex low-inputs, make list
+  flex high-inputs, make list
+
+  walk origin-inputs
+    take existing
+    push(low-inputs, existing)
+    push(high-inputs, existing)
+  push(low-inputs, low-row)
+  push(high-inputs, high-row)
+  flex low-active, make list
+  flex high-active, make list
+
+  walk pruned
+    take existing
+    push(low-active, existing)
+    push(high-active, existing)
+  firm split-load, make cutting-plane-step.load-input, bind row-index, split-index
+  push
+    low-active
+    omega-normalize-tracked
+      make omega-tracked
+        bind terms, low-terms
+        bind constant, big-negate(split-choice.bound)
+        bind derivation, split-load
+  push
+    high-active
+    omega-normalize-tracked
+      make omega-tracked
+        bind terms, high-terms
+        bind constant, big-add(split-choice.bound, omega-one())
+        bind derivation, split-load
+  flex low-status, omega-solve-node(low-inputs, low-active, add(depth, 1), budget, counter)
+
+  sift low-status
+    case sat
+      back low-status
+    case unknown
+      back low-status
+    case unsat
+      link certificate, name low-cert
+      flex high-status, omega-solve-node(high-inputs, high-active, add(depth, 1), budget, counter)
+      sift high-status
+        case sat
+          back high-status
+        case unknown
+          back high-status
+        case unsat
+          link certificate, name high-cert
+          firm split-certificate
+            make cutting-plane-step.integer-split
+              bind terms, low-terms
+              bind bound, split-choice.bound
+              bind low-branch, low-cert
+              bind high-branch, high-cert
+          back
+            make omega-status.unsat
+              bind certificate, split-certificate
+              bind nodes-explored, counter.nodes
+
+# Complete certified exact-BigInt Omega LIA decision procedure over `sparse-row` inputs.
+# Every `unsat` verdict is independently replayed through `cert-tcb.term:verify-cutting-plane-exact`;
+# every `sat` witness is independently verified in exact BigInt; budget exhaustion returns `unknown`.
+task omega-decide-exact
+  take inputs, like list, like sparse-row
+  take budget, like omega-budget
+
+  like omega-status
+
+  flex normalized-inputs, make list
+  flex active-rows, make list
+  flex index, 0
+
+  walk inputs
+    take source-row
+    flex constant-value, source-row.constant
+    fork test, source-row.strict
+      hold
+        save constant-value, big-add(constant-value, omega-one())
+    flex cleaned, omega-clean-terms(source-row.terms)
+    firm tightened-sparse
+      make-sparse-row-from-terms
+        bind terms, cleaned
+        bind constant, constant-value
+        bind strict, false
+        bind domain, integer-domain-value()
+    push(normalized-inputs, tightened-sparse)
+    firm load-step, make cutting-plane-step.load-input, bind row-index, index
+    push
+      active-rows
+      omega-normalize-tracked
+        make omega-tracked
+          bind terms, cleaned
+          bind constant, constant-value
+          bind derivation, load-step
+    save index, add(index, 1)
+  flex counter
+    make omega-counter
+      bind nodes, 0
+      bind exhausted, false
+      bind reason, ''
+  flex outcome, omega-solve-node(normalized-inputs, active-rows, 0, budget, counter)
+
+  sift outcome
+    case unsat
+      fork test, verify-cutting-plane-exact(normalized-inputs, certificate)
+        hold
+          back outcome
+      back
+        make omega-status.unknown
+          bind reason, 'omega refutation certificate failed cert-tcb verification'
+          bind nodes-explored, nodes-explored
+    case sat
+      fork test, omega-verify-witness(inputs, witness)
+        hold
+          back
+            make omega-status.sat
+              bind witness, witness
+              bind verified, true
+              bind nodes-explored, nodes-explored
+      back
+        make omega-status.unknown
+          bind reason, 'omega candidate witness failed original constraint check'
+          bind nodes-explored, nodes-explored
+    case unknown
+      back outcome
+
+# Decide a list of compiler `inequality` constraints using the complete exact-BigInt Omega solver.
+task omega-decide
   take inputs, like list, like inequality
+  take budget, like omega-budget
+
+  like omega-status
+
+  sift tighten(inputs)
+    case none
+      back
+        make omega-status.unknown
+          bind reason, 'non-integer or out-of-range linear input'
+          bind nodes-explored, 0
+    case some
+      link tightened
+      flex exact-rows, make list
+      walk tightened
+        take item
+        sift row-to-exact-sparse-row(item)
+          case none
+            back
+              make omega-status.unknown
+                bind reason, 'failed to lift linear row into exact big-integer row'
+                bind nodes-explored, 0
+          case some
+            link exact-row
+            push(exact-rows, exact-row)
+      back omega-decide-exact(exact-rows, budget)
+
+task big-to-safe-float
+  take value, like big-integer
+
+  like maybe, like float
+
+  mark private
+
+  firm safe-limit, make-big-integer('9007199254740991')
+
+  fork test, is-above(big-compare(big-absolute(value), safe-limit), 0)
+    hold
+      back make none
+  flex digits, value.text()
+  flex negative, false
+  flex index, 0
+
+  fork test, and(is-above(digits.length, 0), is-equal(rune-code-at(digits, 0), 45))
+    hold
+      save negative, true
+      save index, 1
+  flex total, 0.0
+
+  walk test
+    hook test, is-below(index, digits.length)
+    hook hold
+      flex code, rune-code-at(digits, index)
+      fork test, or(is-below(code, 48), is-above(code, 57))
+        hold
+          back make none
+      save total, add(multiply(total, 10.0), to-decimal(subtract(code, 48)))
+      save index, add(index, 1)
+  fork test, negative
+    hold
+      save total, subtract(0.0, total)
+  fork test, not(is-safe(total))
+    hold
+      back make none
+  back make some, total
+
+task cutting-plane-to-step
+  take derivation, like cutting-plane-step
+
+  like maybe, like step
+
+  mark private
+
+  sift derivation
+    case load-input
+      back
+        make some
+          make step.input
+            bind at, row-index
+    case combine-rows
+      sift cutting-plane-to-step(first)
+        case none
+          back make none
+        case some
+          link left-step
+          sift cutting-plane-to-step(second)
+            case none
+              back make none
+            case some
+              link right-step
+              sift big-to-safe-float(first-weight)
+                case none
+                  back make none
+                case some
+                  link left-float
+                  sift big-to-safe-float(second-weight)
+                    case none
+                      back make none
+                    case some
+                      link right-float
+                      back
+                        make some
+                          make step.sum
+                            bind first, left-step
+                            bind second, right-step
+                            bind a, left-float
+                            bind b, right-float
+    case gomory-cut
+      sift cutting-plane-to-step(inner)
+        case none
+          back make none
+        case some
+          link inner-step
+          sift big-to-safe-float(divisor)
+            case none
+              back make none
+            case some
+              link divisor-float
+              back
+                make some
+                  make step.cut
+                    bind of, inner-step
+                    bind g, divisor-float
+    case integer-split
+      flex float-terms, make hash
+      walk terms.keys()
+        take variable
+        sift big-to-safe-float(terms.get(variable))
+          case none
+            back make none
+          case some
+            link coefficient-float
+            float-terms.set(variable, coefficient-float)
+      sift big-to-safe-float(bound)
+        case none
+          back make none
+        case some
+          link bound-float
+          sift cutting-plane-to-step(low-branch)
+            case none
+              back make none
+            case some
+              link low-step
+              sift cutting-plane-to-step(high-branch)
+                case none
+                  back make none
+                case some
+                  link high-step
+                  back
+                    make some
+                      make step.split
+                        bind terms, float-terms
+                        bind bound, bound-float
+                        bind low, low-step
+                        bind high, high-step
+
+# find a certified refutation under an explicit `omega-budget`, returning `found: false` on SAT or unknown
+task refutation-with-budget
+  take inputs, like list, like inequality
+  take budget, like omega-budget
 
   like found
 
-  flex missing, make step.input, bind at, -1
-
-  flex none-found
+  firm missing, make step.input, bind at, -1
+  firm none-found
     make found
       bind found, false
       bind step, missing
 
+  # fast path: direct Fourier-Motzkin cutting-plane refutation on small unit systems
   sift tighten(inputs)
     case none
       back none-found
     case some
       link tightened
-      flex budget, make split-budget, bind nodes, 0
-      back omega-refutation(tightened, 0, budget)
+      flex direct, fm-refutation(tightened)
+      fork test, direct.found
+        hold
+          back direct
+      sift omega-decide(inputs, budget)
+        case unsat
+          sift cutting-plane-to-step(certificate)
+            case some
+              link converted
+              back
+                make found
+                  bind found, true
+                  bind step, converted
+            case none
+              back none-found
+        miss
+          back none-found
+
+# find a refutation of the inputs and return its derivation, or `found: false` when
+# satisfiable or beyond `default-omega-budget()`. Uses exact BigInt Omega dark/grey
+# shadow projection with certified cutting-plane and integer-split proofs.
+task refutation
+  take inputs, like list, like inequality
+
+  like found
+
+  back refutation-with-budget(inputs, default-omega-budget())
 
 # ===== GRAM CERTIFICATES for the polynomial provers =====
 #

@@ -76,6 +76,13 @@ load ./instance-search
 load ./scope
   find written-form-name
 
+load ./type-relations
+  find split-associated-projection
+  find resolve-associated-projection
+
+load ./traits
+  find resolve-associated-type
+
 load ./inferring-state
   find infer-state
   find symbol-id
@@ -577,6 +584,23 @@ task type-at-end
       back type-at-end(result)
     miss back false
 
+task has-associated-member-name
+  take st, like infer-state
+  take member-name, like text
+
+  like boolean
+
+  mark private
+
+  walk st.associated-types.declarations.keys()
+    take mask-name
+    walk st.associated-types.declarations.get(mask-name)
+      take declaration
+      fork test, is-equal(declaration.member-name, member-name)
+        hold
+          back true
+  back false
+
 task known-type
   take st, like infer-state
   take type-name, like text
@@ -608,7 +632,29 @@ task known-type
   fork test, st.opaque-types.has(type-name)
     hold
       back true
-  back st.transparent-alias.has(type-name)
+  fork test, st.transparent-alias.has(type-name)
+    hold
+      back true
+  sift split-associated-projection(type-name)
+    case some
+      link projection
+      firm owner-known
+        or
+          is-equal(projection.owner, 'self')
+          or
+            contains(own, projection.owner)
+            or
+              st.records.has(projection.owner)
+              or
+                st.enums.has(projection.owner)
+                or(st.mask-names.has(projection.owner), contains(primitives, projection.owner))
+      firm member-known
+        or
+          has-associated-member-name(st, projection.member)
+          contains(own, projection.member)
+      back and(owner-known, member-known)
+    case none
+      back false
 
 # EVERY `like <name>` ON A SIGNATURE OR A FIELD NAMES SOMETHING: a form, an enum, a
 # primitive, a generic of its own
@@ -1221,6 +1267,44 @@ task wear-refused
   flex kind, make type-mismatch
   push(st.diagnostics, diagnose(kind, input))
 
+# Builds the `self` and associated type substitution map for one `(mask, target)` wear.
+task build-wear-type-environment
+  take st, like infer-state
+  take target, like text
+  take mask-name, like text
+
+  like hash
+    like text
+    like type
+
+  mark private
+
+  flex wearer-type, make type.named, bind name, target
+  flex no-generics, make hash
+  flex wearer, make hash
+  firm self-name, 'self'
+  save wearer.{self-name}, seed-given-type(st, wearer-type, no-generics)
+  fork test, st.associated-types.declarations.has(mask-name)
+    hold
+      walk st.associated-types.declarations.get(mask-name)
+        take declaration
+        flex resolved-member, fresh-variable(st)
+        sift resolve-associated-type(st.associated-types, mask-name, target, declaration.member-name)
+          case some
+            link bound-type
+            save resolved-member, seed-given-type(st, bound-type, wearer)
+          case none
+            save resolved-member, resolved-member
+        firm bare-key, declaration.member-name
+        firm self-projection, 'self.{declaration.member-name}'
+        firm mask-projection, '{mask-name}.{declaration.member-name}'
+        firm target-projection, '{target}.{declaration.member-name}'
+        save wearer.{bare-key}, resolved-member
+        save wearer.{self-projection}, resolved-member
+        save wearer.{mask-projection}, resolved-member
+        save wearer.{target-projection}, resolved-member
+  back wearer
+
 # one mask task against the task the form wears for it
 task check-worn-task
   take st, like infer-state
@@ -1228,6 +1312,10 @@ task check-worn-task
   take mask-name, like text
   take declared, like mask-task
   take own, like task-signature
+  take wearer
+    like hash
+      like text
+      like type
   take where-file, like text
   take where, like span
 
@@ -1235,13 +1323,6 @@ task check-worn-task
 
   flex task-name, declared.name
   flex wanted, declared.signature.params.length
-
-  # `like self` in the mask is the form wearing it (decisions-2026-10.md, D5)
-  flex wearer-type, make type.named, bind name, target
-  flex no-generics, make hash
-  flex wearer, make hash
-  flex self-name, 'self'
-  save wearer.{self-name}, seed-given-type(st, wearer-type, no-generics)
 
   fork test, not(is-equal(own.params.length, wanted))
     hold
@@ -1263,7 +1344,8 @@ task check-worn-task
         sift param.type
           case some
             link param-type
-            flex declared-type, seed-given-type(st, param-type, wearer)
+            firm projected-param, resolve-associated-projection(param-type, wearer)
+            flex declared-type, seed-given-type(st, projected-param, wearer)
             flex own-param, get(own.params, at)
             fork test, not(unify(st, declared-type, own-param))
               hold
@@ -1279,7 +1361,8 @@ task check-worn-task
   sift declared.signature.result
     case some
       link result-type
-      flex declared-result, seed-given-type(st, result-type, wearer)
+      firm projected-result, resolve-associated-projection(result-type, wearer)
+      flex declared-result, seed-given-type(st, projected-result, wearer)
       fork test, not(unify(st, own.result, declared-result))
         hold
           flex own-shown, show-type(resolve-held(st, own.result))
@@ -1332,6 +1415,7 @@ task check-mask-wear
             turn next
         flex where-file, file-or(instance-span, st.file)
         flex mask-statement, masks.get(instance-mask)
+        firm wearer, build-wear-type-environment(st, instance-target, instance-mask)
         sift mask-statement
           case mask
             link tasks
@@ -1363,6 +1447,7 @@ task check-mask-wear
                 instance-mask
                 declared
                 st.functions.get(own-name)
+                wearer
                 where-file
                 instance-span
           miss flex nothing, 0

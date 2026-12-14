@@ -234,6 +234,12 @@ form judge-state
       like text
       like boolean
   link negative-defeq-count, like number
+  link positive-defeq-cache
+    like hash
+      like text
+      like boolean
+  link positive-defeq-count, like number
+  link defeq-context-epoch, like number
   link unfold-fuel, like number
   link truncation
     like hash
@@ -313,6 +319,32 @@ task clear-conversion-caches
   save state.whnf-cache-count, 0
   save state.negative-defeq-cache, make hash
   save state.negative-defeq-count, 0
+  save state.positive-defeq-cache, make hash
+  save state.positive-defeq-count, 0
+  save state.defeq-context-epoch, add(state.defeq-context-epoch, 1)
+
+task invalidate-defeq-caches
+  take state, like judge-state
+
+  save state.negative-defeq-cache, make hash
+  save state.negative-defeq-count, 0
+  save state.positive-defeq-cache, make hash
+  save state.positive-defeq-count, 0
+  save state.defeq-context-epoch, add(state.defeq-context-epoch, 1)
+
+task positive-defeq-cache-count
+  take state, like judge-state
+
+  like number
+
+  back state.positive-defeq-count
+
+task defeq-context-epoch-of
+  take state, like judge-state
+
+  like number
+
+  back state.defeq-context-epoch
 
 task new-state
   like judge-state
@@ -329,6 +361,9 @@ task new-state
       bind whnf-cache-count, 0
       bind negative-defeq-cache, make hash
       bind negative-defeq-count, 0
+      bind positive-defeq-cache, make hash
+      bind positive-defeq-count, 0
+      bind defeq-context-epoch, 0
       bind unfold-fuel, 0
       bind truncation, make hash
       bind circle, false
@@ -741,6 +776,7 @@ task register-truncation
   take arity, like number
 
   st.truncation.set(name, arity)
+  invalidate-defeq-caches(st)
 
 task is-truncation-constructor
   take st, like judge-state
@@ -756,6 +792,7 @@ task register-prop-const
   take arity, like number
 
   st.prop-consts.set(name, arity)
+  invalidate-defeq-caches(st)
 
 task register-struct-eta
   take st, like judge-state
@@ -799,6 +836,7 @@ task register-prop-type
   take name, like text
 
   st.prop-types.set(name, true)
+  invalidate-defeq-caches(st)
 
 task is-prop-type
   take st, like judge-state
@@ -808,11 +846,24 @@ task is-prop-type
 
   back st.prop-types.has(name)
 
+# ARCHITECTURAL ISOLATION DECISION:
+# Observational equality (`id-value` + `apply-cast` for Pi, Sigma, Prop, Sort,
+# and inductive families) is Term's canonical default equality theory.
+# Cubical circle rules (`st.circle`) and `check/cubical.term` are strictly
+# opt-in research features (`circle = false` by default) with zero default TCB
+# surface unless explicitly enabled by a caller via `enable-circle`.
 task enable-circle
   take st, like judge-state
 
   save st.circle, true
   clear-conversion-caches(st)
+
+task is-circle-enabled
+  take state, like judge-state
+
+  like boolean
+
+  back state.circle
 
 task reset-level-constraints
   take st, like judge-state
@@ -822,6 +873,7 @@ task reset-level-constraints
   save st.level-vars, make hash
   save st.next-level-meta, 0
   save st.last-level-error, ''
+  invalidate-defeq-caches(st)
 
 task level-constraint-mark
   take st, like judge-state
@@ -837,14 +889,20 @@ task level-constraint-undo
   take st, like judge-state
   take mark, like level-mark
 
+  flex rolled-back, false
   walk test
     hook test, is-above(st.level-edges.length, mark.edge-count)
     hook hold
       st.level-edges.pop()
+      save rolled-back, true
   walk test
     hook test, is-above(st.level-bounds.length, mark.bound-count)
     hook hold
       st.level-bounds.pop()
+      save rolled-back, true
+  fork test, rolled-back
+    hold
+      invalidate-defeq-caches(st)
 
 task register-polymorphic-universes
   take state, like judge-state
@@ -911,11 +969,16 @@ task meta-undo
   take st, like judge-state
   take mark, like number
 
+  flex rolled-back, false
   walk test
     hook test, is-above(st.meta-trail.length, mark)
     hook hold
       flex id, st.meta-trail.pop()
       st.meta-solution.delete(id)
+      save rolled-back, true
+  fork test, rolled-back
+    hold
+      invalidate-defeq-caches(st)
 
 task unfold-fuel-of
   take st, like judge-state
@@ -2445,6 +2508,38 @@ form kernel-closure
   case refl-type-cod
     link univ, like kernel-value
     link codomain, like kernel-closure
+  # constant closure ignoring its argument and returning `target`
+  case const-value
+    link target, like kernel-value
+  # identity closure `\x. x`
+  case identity-lambda
+  # canonical observational True proposition `(P : Prop) -> P -> P` for equal
+  # sorts or zero-argument inductive types
+  case id-type-true
+    link univ, like kernel-value
+    link left-type, like kernel-value
+    link right-type, like kernel-value
+  # canonical observational False proposition `(P : Prop) -> P` for provably
+  # distinct concrete sorts or distinct registered inductive families
+  case id-type-false
+    link univ, like kernel-value
+    link left-type, like kernel-value
+    link right-type, like kernel-value
+  # observational propositional extensionality `Id Prop P Q == (P -> Q) * (Q -> P)`
+  case id-prop-equiv
+    link prop-left, like kernel-value
+    link prop-right, like kernel-value
+  # observational inductive family equality tail: right-nested Sigma over remaining
+  # parameter and index equalities of `Ind a_0..a_{k-1}` and `Ind b_0..b_{k-1}`
+  case id-type-inductive-rest
+    link univ, like kernel-value
+    link ind-left, like kernel-value
+    link ind-right, like kernel-value
+    link left-telescope, like kernel-value
+    link right-telescope, like kernel-value
+    link left-arguments, like list, like kernel-value
+    link right-arguments, like list, like kernel-value
+    link argument-index, like number
 
 form kernel-elim
   mark tag, name e
@@ -3924,6 +4019,78 @@ task resolve-domain-sort
               back make none
           back make none
 
+task v-identity-lambda
+  like kernel-value
+
+  mark private
+
+  firm id-closure, make kernel-closure.identity-lambda
+  back v-lam(id-closure)
+
+task peel-app-spine-values
+  take spine, like list, like kernel-elim
+
+  like maybe, like list, like kernel-value
+
+  mark private
+
+  flex values, make list
+
+  walk spine
+    take frame
+    sift frame
+      case app
+        link arg
+        values.push(arg)
+      miss back make none
+  back make some, values
+
+task inductive-refl-tail
+  take st, like judge-state
+  take telescope, like kernel-value
+  take arguments, like list, like kernel-value
+  take start-index, like number
+
+  like maybe, like kernel-value
+
+  mark private
+
+  flex cursor, whnf(st, telescope)
+  flex index, start-index
+  flex proofs, make list
+
+  walk test
+    hook test, is-below(index, arguments.length)
+    hook hold
+      sift cursor
+        case pi
+          link domain
+          link codomain
+          firm argument, get(arguments, index)
+          firm proof-entry
+            make kernel-value.refl
+              bind type, domain
+              bind value, argument
+          proofs.push(proof-entry)
+          save cursor, whnf(st, close-over(st, codomain, argument))
+        miss back make none
+      save index, add(index, 1)
+  fork test, is-equal(proofs.length, 0)
+    hold
+      back make none
+  flex combined, get(proofs, subtract(proofs.length, 1))
+  flex back-index, subtract(proofs.length, 2)
+
+  walk test
+    hook test, is-minimum(back-index, 0)
+    hook hold
+      save combined
+        make kernel-value.pair
+          bind first, get(proofs, back-index)
+          bind second, combined
+      save back-index, subtract(back-index, 1)
+  back make some, combined
+
 task apply-fst
   take st, like judge-state
   take given, like kernel-value
@@ -3974,7 +4141,41 @@ task apply-fst
                           bind value, domain
                     case none
                       halt 'kernel-fault:fst of a non-pair'
-                miss halt 'kernel-fault:fst of a non-pair'
+                case rigid
+                  link name, name inductive-name
+                  link spine, name inductive-spine
+                  fork test
+                    and is-unequal(kind-of(ty-f), 'prop')
+                      and(st.inductives.has(inductive-name), st.globals.has(inductive-name))
+                    hold
+                      firm registered, st.inductives.get(inductive-name)
+                      firm total-arity, add(registered.param-count, registered.index-count)
+                      fork test
+                        and not(registered.is-prop)
+                          and(is-minimum(total-arity, 2), is-equal(inductive-spine.length, total-arity))
+                        hold
+                          sift peel-app-spine-values(inductive-spine)
+                            case some
+                              link arguments
+                              sift whnf(st, st.globals.get(inductive-name))
+                                case pi
+                                  link domain
+                                  back
+                                    make kernel-value.refl
+                                      bind type, domain
+                                      bind value, get(arguments, 0)
+                                miss flex skip-inductive-fst, 0
+                            case none
+                              flex skip-inductive-fst, 0
+                  fork test, is-equal(kind-of(ty-f), 'prop')
+                    hold
+                      back v-identity-lambda()
+                  halt 'kernel-fault:fst of a non-pair'
+                miss
+                  fork test, is-equal(kind-of(ty-f), 'prop')
+                    hold
+                      back v-identity-lambda()
+                  halt 'kernel-fault:fst of a non-pair'
           halt 'kernel-fault:fst of a non-pair'
     miss
       sift extend-stuck(val, e-fst())
@@ -4027,7 +4228,44 @@ task apply-snd
                       bind univ, ty-f
                       bind codomain, codomain
                   back v-lam(cl)
-                miss halt 'kernel-fault:snd of a non-pair'
+                case rigid
+                  link name, name inductive-name
+                  link spine, name inductive-spine
+                  fork test
+                    and is-unequal(kind-of(ty-f), 'prop')
+                      and(st.inductives.has(inductive-name), st.globals.has(inductive-name))
+                    hold
+                      firm registered, st.inductives.get(inductive-name)
+                      firm total-arity, add(registered.param-count, registered.index-count)
+                      fork test
+                        and not(registered.is-prop)
+                          and(is-minimum(total-arity, 2), is-equal(inductive-spine.length, total-arity))
+                        hold
+                          sift peel-app-spine-values(inductive-spine)
+                            case some
+                              link arguments
+                              sift whnf(st, st.globals.get(inductive-name))
+                                case pi
+                                  link codomain
+                                  firm next-telescope, close-over(st, codomain, get(arguments, 0))
+                                  sift inductive-refl-tail(st, next-telescope, arguments, 1)
+                                    case some
+                                      link tail-proof
+                                      back tail-proof
+                                    case none
+                                      flex skip-inductive-snd, 0
+                                miss flex skip-inductive-snd, 0
+                            case none
+                              flex skip-inductive-snd, 0
+                  fork test, is-equal(kind-of(ty-f), 'prop')
+                    hold
+                      back v-identity-lambda()
+                  halt 'kernel-fault:snd of a non-pair'
+                miss
+                  fork test, is-equal(kind-of(ty-f), 'prop')
+                    hold
+                      back v-identity-lambda()
+                  halt 'kernel-fault:snd of a non-pair'
           halt 'kernel-fault:snd of a non-pair'
     miss
       sift extend-stuck(val, e-snd())
@@ -4115,13 +4353,157 @@ task depends-on-argument
     case term-closure
       link body
       back uses-var(body, 0)
+    case const-value
+      back false
     miss back true
 
+task is-pure-constant-level
+  take target-level, like level
+
+  like boolean
+
+  mark private
+
+  back
+    and is-equal(target-level.vars.keys().length, 0)
+      is-equal(imaxes-of(target-level).length, 0)
+
+task levels-provably-distinct
+  take left-level, like level
+  take right-level, like level
+
+  like boolean
+
+  mark private
+
+  fork test, and(is-zero-level(left-level), is-positive-level(right-level))
+    hold
+      back true
+  fork test, and(is-positive-level(left-level), is-zero-level(right-level))
+    hold
+      back true
+  fork test, and(is-pure-constant-level(left-level), is-pure-constant-level(right-level))
+    hold
+      back is-unequal(left-level.constant, right-level.constant)
+  back false
+
+task is-type-universe
+  take sort-value, like kernel-value
+
+  like boolean
+
+  mark private
+
+  sift sort-value
+    case type
+      back true
+    case sort
+      link level
+      back is-positive-level(level)
+    miss back false
+
+task obs-true-type
+  take univ, like kernel-value
+  take left-type, like kernel-value
+  take right-type, like kernel-value
+
+  like kernel-value
+
+  mark private
+
+  firm body-closure
+    make kernel-closure.id-type-true
+      bind univ, univ
+      bind left-type, left-type
+      bind right-type, right-type
+  back
+    make kernel-value.pi
+      bind mult, mult-many()
+      bind domain, v-prop()
+      bind codomain, body-closure
+
+task obs-false-type
+  take univ, like kernel-value
+  take left-type, like kernel-value
+  take right-type, like kernel-value
+
+  like kernel-value
+
+  mark private
+
+  firm body-closure
+    make kernel-closure.id-type-false
+      bind univ, univ
+      bind left-type, left-type
+      bind right-type, right-type
+  back
+    make kernel-value.pi
+      bind mult, mult-many()
+      bind domain, v-prop()
+      bind codomain, body-closure
+
+task inductive-id-chain
+  take st, like judge-state
+  take univ, like kernel-value
+  take ind-left, like kernel-value
+  take ind-right, like kernel-value
+  take left-telescope, like kernel-value
+  take right-telescope, like kernel-value
+  take left-arguments, like list, like kernel-value
+  take right-arguments, like list, like kernel-value
+  take argument-index, like number
+
+  like maybe, like kernel-value
+
+  mark private
+
+  sift whnf(st, left-telescope)
+    case pi
+      link domain, name left-domain
+      link codomain, name left-codomain
+      sift whnf(st, right-telescope)
+        case pi
+          link domain, name right-domain
+          link codomain, name right-codomain
+          fork test
+            and is-above(argument-index, 0)
+              not(same-concrete-type(st, whnf(st, left-domain), whnf(st, right-domain)))
+            hold
+              back make none
+          firm left-argument, get(left-arguments, argument-index)
+          firm right-argument, get(right-arguments, argument-index)
+          firm head-equality, id-value(st, left-domain, left-argument, right-argument)
+          fork test, is-equal(add(argument-index, 1), left-arguments.length)
+            hold
+              back make some, head-equality
+          firm tail-closure
+            make kernel-closure.id-type-inductive-rest
+              bind univ, univ
+              bind ind-left, ind-left
+              bind ind-right, ind-right
+              bind left-telescope, close-over(st, left-codomain, left-argument)
+              bind right-telescope, close-over(st, right-codomain, right-argument)
+              bind left-arguments, left-arguments
+              bind right-arguments, right-arguments
+              bind argument-index, add(argument-index, 1)
+          firm wrapped-sigma
+            make kernel-value.sigma
+              bind mult, mult-many()
+              bind domain, head-equality
+              bind codomain, tail-closure
+          back make some, wrapped-sigma
+        miss back make none
+    miss back make none
+
 # the observational identity, which makes extensionality COMPUTE:
-#   Id ((a:S) -> T a) f g        ==  (a:S) -> Id (T a) (f a) (g a)
-#   Id ((x:A) * B) p q           ==  (Id A p.1 q.1) * (Id B p.2 q.2)
-#   Id U (Pi x:A1.B1) (Pi y:A2.B2) == (eA : Id U A2 A1) * ((a2:A2) -> Id U (B1 (cast A2 A1 eA a2)) (B2 a2))
-#   Id U (Sigma x:A1.B1) (Sigma y:A2.B2) == (eA : Id U A1 A2) * ((a1:A1) -> Id U (B1 a1) (B2 (cast A1 A2 eA a1)))
+#
+# - Id ((a:S) -> T a) f g        ==  (a:S) -> Id (T a) (f a) (g a)
+# - Id ((x:A) * B) p q           ==  (Id A p.1 q.1) * (Id B p.2 q.2)
+# - Id U (Pi x:A1.B1) (Pi y:A2.B2) == (eA : Id U A2 A1) * ((a2:A2) -> Id U (B1 (cast A2 A1 eA a2)) (B2 a2))
+# - Id U (Sigma x:A1.B1) (Sigma y:A2.B2) == (eA : Id U A1 A2) * ((a1:A1) -> Id U (B1 a1) (B2 (cast A1 A2 eA a1)))
+# - Id U S1 S2 (sorts)           ==  True (equal levels) / False (provably distinct concrete levels)
+# - Id (Type l) (Ind a..) (Ind b..) == nested component equalities (same inductive) / False (distinct inductives)
+# - Id Prop P Q                  ==  (P -> Q) * (Q -> P) (propositional extensionality)
 task id-value
   take st, like judge-state
   take ty, like kernel-value
@@ -4202,6 +4584,91 @@ task id-value
                       flex nothing, 0
             miss flex nothing, 0
         miss flex nothing, 0
+      # sort/universe observational equality: equal levels reduce to True,
+      # provably distinct concrete levels reduce to False
+      fork test, and(is-sort-value(lhs-w), is-sort-value(rhs-w))
+        hold
+          firm left-level, sort-level(lhs-w)
+          firm right-level, sort-level(rhs-w)
+          fork test, eq-level(left-level, right-level)
+            hold
+              back obs-true-type(forced-ty, lhs-w, rhs-w)
+          fork test, levels-provably-distinct(left-level, right-level)
+            hold
+              back obs-false-type(forced-ty, lhs-w, rhs-w)
+      # inductive family observational equality in Type universes
+      fork test, is-type-universe(forced-ty)
+        hold
+          sift lhs-w
+            case rigid
+              link name, name left-name
+              link spine, name left-spine
+              sift rhs-w
+                case rigid
+                  link name, name right-name
+                  link spine, name right-spine
+                  fork test
+                    and st.inductives.has(left-name)
+                      and(st.inductives.has(right-name), and(not(st.definition.has(left-name)), not(st.definition.has(right-name))))
+                    hold
+                      firm left-reg, st.inductives.get(left-name)
+                      firm right-reg, st.inductives.get(right-name)
+                      fork test, and(not(left-reg.is-prop), not(right-reg.is-prop))
+                        hold
+                          fork test, is-unequal(left-name, right-name)
+                            hold
+                              back obs-false-type(forced-ty, lhs-w, rhs-w)
+                          firm expected-arity, add(left-reg.param-count, left-reg.index-count)
+                          fork test
+                            and is-equal(left-spine.length, expected-arity)
+                              is-equal(right-spine.length, expected-arity)
+                            hold
+                              fork test, is-equal(expected-arity, 0)
+                                hold
+                                  back obs-true-type(forced-ty, lhs-w, rhs-w)
+                              fork test, st.globals.has(left-name)
+                                hold
+                                  sift peel-app-spine-values(left-spine)
+                                    case some
+                                      link left-arguments
+                                      sift peel-app-spine-values(right-spine)
+                                        case some
+                                          link right-arguments
+                                          firm former-type, st.globals.get(left-name)
+                                          sift inductive-id-chain(st, forced-ty, lhs-w, rhs-w, former-type, former-type, left-arguments, right-arguments, 0)
+                                            case some
+                                              link chain
+                                              back chain
+                                            case none
+                                              flex skip-inductive-chain, 0
+                                        case none
+                                          flex skip-inductive-chain, 0
+                                    case none
+                                      flex skip-inductive-chain, 0
+                miss flex skip-inductive-rhs, 0
+            miss flex skip-inductive-lhs, 0
+      # propositional extensionality: Id Prop P Q == (P -> Q) * (Q -> P)
+      fork test
+        and is-equal(kind-of(forced-ty), 'prop')
+          and(is-unequal(kind-of(lhs-w), 'flex'), is-unequal(kind-of(rhs-w), 'flex'))
+        hold
+          firm forward-codomain
+            make kernel-closure.const-value
+              bind target, rhs-w
+          firm forward-type
+            make kernel-value.pi
+              bind mult, mult-many()
+              bind domain, lhs-w
+              bind codomain, forward-codomain
+          firm backward-closure
+            make kernel-closure.id-prop-equiv
+              bind prop-left, lhs-w
+              bind prop-right, rhs-w
+          back
+            make kernel-value.sigma
+              bind mult, mult-many()
+              bind domain, forward-type
+              bind codomain, backward-closure
       back
         make kernel-value.id
           bind type, forced-ty
@@ -4423,6 +4890,67 @@ task close-over
         make kernel-value.refl
           bind type, cod-sort
           bind value, cod-val
+    case const-value
+      link target
+      back target
+    case identity-lambda
+      back x
+    case id-type-true
+      firm self-const
+        make kernel-closure.const-value
+          bind target, x
+      back
+        make kernel-value.pi
+          bind mult, mult-many()
+          bind domain, x
+          bind codomain, self-const
+    case id-type-false
+      back x
+    case id-prop-equiv
+      link prop-left
+      link prop-right
+      firm left-const
+        make kernel-closure.const-value
+          bind target, prop-left
+      back
+        make kernel-value.pi
+          bind mult, mult-many()
+          bind domain, prop-right
+          bind codomain, left-const
+    case id-type-inductive-rest
+      link univ
+      link ind-left
+      link ind-right
+      link left-telescope
+      link right-telescope
+      link left-arguments
+      link right-arguments
+      link argument-index
+      sift inductive-id-chain(st, univ, ind-left, ind-right, left-telescope, right-telescope, left-arguments, right-arguments, argument-index)
+        case some
+          link chain
+          back chain
+        case none
+          back obs-true-type(univ, ind-left, ind-right)
+
+task is-zero-arity-inductive-value
+  take st, like judge-state
+  take value, like kernel-value
+
+  like boolean
+
+  mark private
+
+  sift whnf(st, value)
+    case rigid
+      link name
+      link spine
+      fork test, and(st.inductives.has(name), is-equal(spine.length, 0))
+        hold
+          firm reg, st.inductives.get(name)
+          back and(not(reg.is-prop), is-equal(add(reg.param-count, reg.index-count), 0))
+      back false
+    miss back false
 
 task apply-value
   take st, like judge-state
@@ -4441,14 +4969,22 @@ task apply-value
     case refl
       link type
       link value
-      sift force(st, type)
+      firm forced-type, force(st, type)
+      sift forced-type
         case pi
           link codomain
           back
             make kernel-value.refl
               bind type, close-over(st, codomain, x)
               bind value, apply-value(st, value, x)
-        miss halt 'kernel-fault:applied a non-function'
+        miss
+          fork test, is-sort-value(forced-type)
+            hold
+              firm inner, whnf(st, value)
+              fork test, or(is-sort-value(inner), is-zero-arity-inductive-value(st, inner))
+                hold
+                  back v-identity-lambda()
+          halt 'kernel-fault:applied a non-function'
     case rigid
       link name
       link spine
@@ -4731,7 +5267,9 @@ task same-concrete-type
   fork test, or(is-equal(ka, 'type'), is-equal(ka, 'sort'))
     hold
       back eq-level(level-of(a), level-of(b))
-  fork test, or(is-equal(ka, 'rigid'), is-equal(ka, 'neutral'))
+  fork test
+    or or(is-equal(ka, 'rigid'), is-equal(ka, 'neutral'))
+      is-equal(ka, 'id')
     hold
       fork test, or(has-flex-value(st, a), has-flex-value(st, b))
         hold
@@ -4744,11 +5282,246 @@ task same-concrete-type
       back eq
   back false
 
+task is-prop-typed-value
+  take st, like judge-state
+  take value, like kernel-value
+
+  like boolean
+
+  mark private
+
+  sift infer-value-sort(st, value)
+    case some
+      link sort-value
+      back is-equal(kind-of(sort-value), 'prop')
+    case none
+      back false
+
+task peel-inductive-proof-tuple
+  take st, like judge-state
+  take proof, like kernel-value
+  take arity, like number
+
+  like maybe, like list, like kernel-value
+
+  mark private
+
+  flex out, make list
+  fork test, is-equal(arity, 0)
+    hold
+      back make some, out
+  fork test, is-equal(arity, 1)
+    hold
+      out.push(proof)
+      back make some, out
+  flex cursor, proof
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, subtract(arity, 1))
+    hook hold
+      fork test, not(can-project-pair(cursor))
+        hold
+          back make none
+      out.push(apply-fst(st, cursor))
+      save cursor, apply-snd(st, cursor)
+      save index, add(index, 1)
+  out.push(cursor)
+  back make some, out
+
+task synthesize-field-type-equality
+  take st, like judge-state
+  take left-field-type, like kernel-value
+  take right-field-type, like kernel-value
+  take parent-left, like kernel-value
+  take parent-right, like kernel-value
+  take parent-proof, like kernel-value
+  take left-arguments, like list, like kernel-value
+  take right-arguments, like list, like kernel-value
+  take argument-proofs, like list, like kernel-value
+
+  like maybe, like kernel-value
+
+  mark private
+
+  firm left-whnf, whnf(st, left-field-type)
+  firm right-whnf, whnf(st, right-field-type)
+
+  fork test
+    and same-concrete-type(st, left-whnf, parent-left)
+      same-concrete-type(st, right-whnf, parent-right)
+    hold
+      back make some, parent-proof
+  flex index, 0
+  walk test
+    hook test, is-below(index, argument-proofs.length)
+    hook hold
+      firm left-param, whnf(st, get(left-arguments, index))
+      firm right-param, whnf(st, get(right-arguments, index))
+      fork test
+        and same-concrete-type(st, left-whnf, left-param)
+          same-concrete-type(st, right-whnf, right-param)
+        hold
+          back make some, bind value, get(argument-proofs, index)
+      save index, add(index, 1)
+  sift left-whnf
+    case rigid
+      link name, name left-head
+      link spine, name left-spine
+      sift right-whnf
+        case rigid
+          link name, name right-head
+          link spine, name right-spine
+          fork test
+            and is-equal(left-head, right-head)
+              and(st.inductives.has(left-head), and(is-equal(left-spine.length, 1), is-equal(right-spine.length, 1)))
+            hold
+              sift peel-app-spine-values(left-spine)
+                case some
+                  link left-nested
+                  sift peel-app-spine-values(right-spine)
+                    case some
+                      link right-nested
+                      back
+                        synthesize-field-type-equality st
+                          get(left-nested, 0)
+                          get(right-nested, 0)
+                          parent-left
+                          parent-right
+                          parent-proof
+                          left-arguments
+                          right-arguments
+                          argument-proofs
+                    case none
+                      back make none
+                case none
+                  back make none
+          back make none
+        miss back make none
+    miss back make none
+
+task cast-inductive-constructor
+  take st, like judge-state
+  take registered, like registered-inductive
+  take from-type, like kernel-value
+  take to-type, like kernel-value
+  take from-spine, like list, like kernel-elim
+  take to-spine, like list, like kernel-elim
+  take proof, like kernel-value
+  take val, like kernel-value
+
+  like maybe, like kernel-value
+
+  mark private
+
+  firm total-arity, add(registered.param-count, registered.index-count)
+  fork test
+    or is-unequal(from-spine.length, total-arity)
+      is-unequal(to-spine.length, total-arity)
+    hold
+      back make none
+  firm forced-value, unfold-cofix-once(st, val)
+  sift forced-value
+    case rigid
+      link name, name ctor-name
+      link spine, name ctor-spine
+      fork test
+        or not(registered.ctor-names.contains(ctor-name))
+          not(st.globals.has(ctor-name))
+        hold
+          back make none
+      sift peel-app-spine-values(from-spine)
+        case some
+          link from-args
+          sift peel-app-spine-values(to-spine)
+            case some
+              link to-args
+              sift peel-app-spine-values(ctor-spine)
+                case some
+                  link ctor-args
+                  fork test, is-below(ctor-args.length, registered.param-count)
+                    hold
+                      back make none
+                  sift peel-inductive-proof-tuple(st, proof, total-arity)
+                    case some
+                      link arg-proofs
+                      flex left-ctor-type, whnf(st, st.globals.get(ctor-name))
+                      flex right-ctor-type, left-ctor-type
+                      flex param-index, 0
+                      walk test
+                        hook test, is-below(param-index, registered.param-count)
+                        hook hold
+                          sift left-ctor-type
+                            case pi
+                              link codomain, name left-cod
+                              sift right-ctor-type
+                                case pi
+                                  link codomain, name right-cod
+                                  save left-ctor-type, whnf(st, close-over(st, left-cod, get(from-args, param-index)))
+                                  save right-ctor-type, whnf(st, close-over(st, right-cod, get(to-args, param-index)))
+                                miss back make none
+                            miss back make none
+                          save param-index, add(param-index, 1)
+                      flex next-spine, make list
+                      flex copy-param, 0
+                      walk test
+                        hook test, is-below(copy-param, registered.param-count)
+                        hook hold
+                          next-spine.push(e-app(get(to-args, copy-param)))
+                          save copy-param, add(copy-param, 1)
+                      flex field-index, registered.param-count
+                      walk test
+                        hook test, is-below(field-index, ctor-args.length)
+                        hook hold
+                          sift left-ctor-type
+                            case pi
+                              link domain, name left-field-type
+                              link codomain, name left-field-cod
+                              sift right-ctor-type
+                                case pi
+                                  link domain, name right-field-type
+                                  link codomain, name right-field-cod
+                                  firm raw-field, get(ctor-args, field-index)
+                                  flex casted-field, raw-field
+                                  fork test, not(same-concrete-type(st, whnf(st, left-field-type), whnf(st, right-field-type)))
+                                    hold
+                                      sift synthesize-field-type-equality(st, left-field-type, right-field-type, from-type, to-type, proof, from-args, to-args, arg-proofs)
+                                        case some
+                                          link field-eq
+                                          save casted-field, apply-cast(st, left-field-type, right-field-type, field-eq, raw-field)
+                                        case none
+                                          back make none
+                                  next-spine.push(e-app(casted-field))
+                                  save left-ctor-type, whnf(st, close-over(st, left-field-cod, raw-field))
+                                  save right-ctor-type, whnf(st, close-over(st, right-field-cod, casted-field))
+                                miss back make none
+                            miss back make none
+                          save field-index, add(field-index, 1)
+                      firm rebuilt-ctor
+                        make kernel-value.rigid
+                          bind name, ctor-name
+                          bind spine, next-spine
+                      back make some, rebuilt-ctor
+                    case none
+                      back make none
+                case none
+                  back make none
+            case none
+              back make none
+        case none
+          back make none
+    miss back make none
+
 # observational cast computation:
-#   cast A A refl x                       ~> x
-#   cast (Pi A1 B1) (Pi A2 B2) eq f       ~> \a2. cast (B1 (cast A2 A1 eq.1 a2)) (B2 a2) (eq.2 a2) (f (cast A2 A1 eq.1 a2))
-#   cast (Sigma A1 B1) (Sigma A2 B2) eq p ~> (cast A1 A2 eq.1 p.1, cast (B1 p.1) (B2 a2) (eq.2 p.1) p.2)
-#   cast A B eq x (A == B concrete)       ~> x
+#
+# - cast A A refl x                       ~> x
+# - cast S S eq x (equal sorts)           ~> x
+# - cast (Pi A1 B1) (Pi A2 B2) eq f       ~> \a2. cast (B1 (cast A2 A1 eq.1 a2)) (B2 a2) (eq.2 a2) (f (cast A2 A1 eq.1 a2))
+# - cast (Sigma A1 B1) (Sigma A2 B2) eq p ~> (cast A1 A2 eq.1 p.1, cast (B1 p.1) (B2 a2) (eq.2 p.1) p.2)
+# - cast (Ind a..) (Ind b..) eq (C a.. f..) ~> C b.. (cast-fields f..)
+# - cast P Q eq p (Prop extensionality)   ~> (fst eq) p
+# - cast A B eq x (A == B concrete)       ~> x
+# - cast B A eq2 (cast A B eq1 x)         ~> x (observational cast coherence)
 task apply-cast
   take st, like judge-state
   take from-type, like kernel-value
@@ -4768,6 +5541,11 @@ task apply-cast
   flex a, whnf(st, from-type)
   flex b, whnf(st, to-type)
 
+  fork test
+    and is-sort-value(a)
+      and(is-sort-value(b), eq-level(sort-level(a), sort-level(b)))
+    hold
+      back val
   sift a
     case pi
       link mult, name m1
@@ -4823,10 +5601,58 @@ task apply-cast
                   bind first, q1
                   bind second, q2
         miss flex nothing, 0
+    case rigid
+      link name, name left-ind-name
+      link spine, name left-ind-spine
+      sift b
+        case rigid
+          link name, name right-ind-name
+          link spine, name right-ind-spine
+          fork test
+            and is-equal(left-ind-name, right-ind-name)
+              st.inductives.has(left-ind-name)
+            hold
+              firm registered, st.inductives.get(left-ind-name)
+              fork test, not(registered.is-prop)
+                hold
+                  sift cast-inductive-constructor(st, registered, a, b, left-ind-spine, right-ind-spine, eq, val)
+                    case some
+                      link casted-ctor
+                      back casted-ctor
+                    case none
+                      flex skip-inductive-cast, 0
+        miss flex nothing, 0
     miss flex nothing, 0
   fork test, same-concrete-type(st, a, b)
     hold
       back val
+  # observational propositional extensionality transport: cast P Q eq p ~> eq.1 p
+  fork test
+    and can-project-pair(eq)
+      and(is-prop-typed-value(st, a), is-prop-typed-value(st, b))
+    hold
+      back apply-value(st, apply-fst(st, eq), val)
+  # neutral/stuck cast coherence: cast B A eq2 (cast A B eq1 x) ~> x
+  sift whnf(st, val)
+    case rigid
+      link name, name inner-name
+      link spine, name inner-spine
+      fork test, and(is-cast-const(st, inner-name), is-equal(inner-spine.length, 4))
+        hold
+          sift peel-app-spine-values(inner-spine)
+            case some
+              link inner-args
+              firm inner-from, whnf(st, get(inner-args, 0))
+              firm inner-to, whnf(st, get(inner-args, 1))
+              firm inner-value, get(inner-args, 3)
+              fork test
+                and same-concrete-type(st, inner-from, b)
+                  same-concrete-type(st, inner-to, a)
+                hold
+                  back inner-value
+            case none
+              flex skip-roundtrip-cast, 0
+    miss flex skip-roundtrip-cast, 0
   flex sp, make list
   push(sp, e-app(from-type))
   push(sp, e-app(to-type))
@@ -7243,10 +8069,16 @@ task can-eta-apply
     case refl
       link type
       link value
-      sift force(st, type)
+      firm forced-type, force(st, type)
+      sift forced-type
         case pi
           back can-eta-apply(st, value)
-        miss back false
+        miss
+          fork test, is-sort-value(forced-type)
+            hold
+              firm inner, whnf(st, value)
+              back or(is-sort-value(inner), is-zero-arity-inductive-value(st, inner))
+          back false
     miss back false
 
 # whether `apply-fst` and `apply-snd` can project `given` without raising `kernel-fault`
@@ -7297,7 +8129,22 @@ task can-eta-project
                       back true
                     case none
                       back false
-                miss back false
+                case rigid
+                  link name, name inductive-name
+                  link spine, name inductive-spine
+                  fork test
+                    and is-unequal(kind-of(forced-type), 'prop')
+                      and(st.inductives.has(inductive-name), st.globals.has(inductive-name))
+                    hold
+                      firm reg, st.inductives.get(inductive-name)
+                      firm total-arity, add(reg.param-count, reg.index-count)
+                      fork test
+                        and not(reg.is-prop)
+                          and(is-minimum(total-arity, 2), is-equal(inductive-spine.length, total-arity))
+                        hold
+                          back true
+                  back is-equal(kind-of(forced-type), 'prop')
+                miss back is-equal(kind-of(forced-type), 'prop')
           back false
     miss back false
 
@@ -7712,7 +8559,8 @@ task convert-lazy-delta-loop
   save state.unfold-fuel, saved-fuel
   back make none
 
-task negative-defeq-cache-key
+task defeq-cache-key
+  take state, like judge-state
   take depth, like number
   take left, like kernel-value
   take right, like kernel-value
@@ -7727,11 +8575,27 @@ task negative-defeq-cache-key
       sift exact-ground-value-key(right, 10)
         case some
           link right-key
-          back make some, '{depth}|{left-key.length}:{left-key}|{right-key}'
+          back make some, '{state.defeq-context-epoch}|{depth}|{left-key.length}:{left-key}|{right-key}'
         case none
           back make none
     case none
       back make none
+
+task store-positive-defeq
+  take state, like judge-state
+  take key, like text
+
+  mark private
+
+  fork test, state.positive-defeq-cache.has(key)
+    hold
+      back
+  fork test, is-minimum(state.positive-defeq-count, conversion-cache-limit())
+    hold
+      save state.positive-defeq-cache, make hash
+      save state.positive-defeq-count, 0
+  state.positive-defeq-cache.set(key, true)
+  save state.positive-defeq-count, add(state.positive-defeq-count, 1)
 
 # Phase 2 full WHNF/unfolding conversion body backed by the per-conversion
 # path-compressing union-find equivalence table
@@ -8031,28 +8895,48 @@ task convert-step
   fork test, same-bare-atom(ka, kb, a, b)
     hold
       back true
-  flex negative-key, make none
+  flex cache-key, make none
 
   fork test, is-equal(st.unfold-fuel, 0)
     hold
-      save negative-key, negative-defeq-cache-key(lv, a, b)
-      sift negative-key
+      save cache-key, defeq-cache-key(st, lv, a, b)
+      sift cache-key
         case some
           link key
+          fork test, st.positive-defeq-cache.has(key)
+            hold
+              record-conversion-pair(st, equivalence, lv, given-a, a, given-b, b)
+              back true
           fork test, st.negative-defeq-cache.has(key)
             hold
               back false
         case none
-          flex no-negative-hit, true
+          flex no-cache-hit, true
+  firm metas-before, meta-mark(st)
+  firm levels-before, level-constraint-mark(st)
   flex matched, convert-body(st, lv, ka, kb, a, b, equivalence)
 
   fork test, matched
     hold
       record-conversion-pair(st, equivalence, lv, given-a, a, given-b, b)
+      fork test
+        and is-equal(st.unfold-fuel, 0)
+          and
+            is-equal(meta-mark(st), metas-before)
+            and
+              is-equal(st.level-edges.length, levels-before.edge-count)
+              is-equal(st.level-bounds.length, levels-before.bound-count)
+        hold
+          sift cache-key
+            case some
+              link key
+              store-positive-defeq(st, key)
+            case none
+              flex no-positive-store, true
       back true
   fork test, is-equal(st.unfold-fuel, 0)
     hold
-      sift negative-key
+      sift cache-key
         case some
           link key
           fork test, is-minimum(st.negative-defeq-count, conversion-cache-limit())
@@ -8088,12 +8972,44 @@ task convert
   fork test, same-bare-atom(ka, kb, a, b)
     hold
       back true
+  flex top-cache-key, make none
+
+  fork test, is-equal(st.unfold-fuel, 0)
+    hold
+      save top-cache-key, defeq-cache-key(st, lv, a, b)
+      sift top-cache-key
+        case some
+          link key
+          fork test, st.positive-defeq-cache.has(key)
+            hold
+              back true
+          fork test, st.negative-defeq-cache.has(key)
+            hold
+              back false
+        case none
+          flex no-top-cache-hit, true
+  firm metas-before, meta-mark(st)
+  firm levels-before, level-constraint-mark(st)
   # Phase 1: full-term rigid structural conversion without unfolding definitions,
   # wrapped in exact metavariable and universe-constraint rollback on miss
   flex rigid-equivalence, new-conversion-equivalence()
 
   fork test, try-convert-rigid(st, lv, a, b, rigid-equivalence)
     hold
+      fork test
+        and is-equal(st.unfold-fuel, 0)
+          and
+            is-equal(meta-mark(st), metas-before)
+            and
+              is-equal(st.level-edges.length, levels-before.edge-count)
+              is-equal(st.level-bounds.length, levels-before.bound-count)
+        hold
+          sift top-cache-key
+            case some
+              link key
+              store-positive-defeq(st, key)
+            case none
+              flex no-top-positive-store, true
       back true
   fork test, is-equal(rigid-equivalence.needs-full-pass, false)
     hold
@@ -8394,7 +9310,17 @@ form congruence
     like hash
       like text
       like list, like number
+  link interned
+    like hash
+      like text
+      like number
   link overflow, like boolean
+
+# reusable hash-consed congruence table for repeated definitional equality checks
+form congruence-table
+  mark shared
+  link closure, like congruence
+  link depth, like number
 
 task congruence-leaf-bucket
   take state, like judge-state
@@ -8537,42 +9463,98 @@ task node-of
 
   mark private
 
-  flex bucket-key, congruence-bucket-key(st, val)
+  firm raw-key, exact-value-identity-key(val, 12)
+  sift raw-key
+    case some
+      link encoded-raw
+      fork test, cg.interned.has(encoded-raw)
+        hold
+          back cg.interned.get(encoded-raw)
+    case none
+      flex skip-raw-intern, 0
+  firm head-val, whnf(st, val)
+  firm head-key, exact-value-identity-key(head-val, 12)
+  sift head-key
+    case some
+      link encoded-head
+      fork test, cg.interned.has(encoded-head)
+        hold
+          firm existing-node, cg.interned.get(encoded-head)
+          sift raw-key
+            case some
+              link encoded-raw
+              cg.interned.set(encoded-raw, existing-node)
+            case none
+              flex skip-backfill, 0
+          back existing-node
+    case none
+      flex skip-head-intern, 0
+  flex bucket-key, congruence-bucket-key(st, head-val)
 
   fork test, is-equal(bucket-key, '*')
     hold
       walk cg.nodes
         take node
         take at
-        fork test, convert(st, lv, node, val)
+        fork test, convert(st, lv, node, head-val)
           hold
+            sift head-key
+              case some
+                link encoded-head
+                cg.interned.set(encoded-head, at)
+              case none
+                flex skip-wildcard-intern, 0
             back at
     miss
       fork test, cg.buckets.has(bucket-key)
         hold
           walk cg.buckets.get(bucket-key)
             take at
-            fork test, convert(st, lv, get(cg.nodes, at), val)
+            fork test, convert(st, lv, get(cg.nodes, at), head-val)
               hold
+                sift head-key
+                  case some
+                    link encoded-head
+                    cg.interned.set(encoded-head, at)
+                  case none
+                    flex skip-bucket-intern, 0
                 back at
       fork test, cg.buckets.has('*')
         hold
           walk cg.buckets.get('*')
             take at
-            fork test, convert(st, lv, get(cg.nodes, at), val)
+            fork test, convert(st, lv, get(cg.nodes, at), head-val)
               hold
+                sift head-key
+                  case some
+                    link encoded-head
+                    cg.interned.set(encoded-head, at)
+                  case none
+                    flex skip-star-intern, 0
                 back at
   fork test, is-minimum(cg.nodes.length, congruence-terms())
     hold
       save cg.overflow, true
       back -1
   flex at, cg.nodes.length
-  push(cg.nodes, val)
+  push(cg.nodes, head-val)
   push(cg.parents, at)
   flex no-shape, make none
   push(cg.shapes, no-shape)
   add-congruence-bucket-entry(cg, bucket-key, at)
-  flex forced, force(st, val)
+  sift raw-key
+    case some
+      link encoded-raw
+      cg.interned.set(encoded-raw, at)
+    case none
+      flex skip-raw-store, 0
+  sift head-key
+    case some
+      link encoded-head
+      cg.interned.set(encoded-head, at)
+    case none
+      flex skip-head-store, 0
+  flex forced, force(st, head-val)
   flex head, ''
   flex has-head, false
 
@@ -8670,6 +9652,125 @@ task congruence-shape-signature
   flex joined-arguments, join(parts, ',')
   back '{shape.head.length}:{shape.head}|{shape.args.length}|{joined-arguments}'
 
+task make-empty-congruence
+  like congruence
+
+  mark private
+
+  back
+    make congruence
+      bind nodes, make list
+      bind shapes, make list
+      bind parents, make list
+      bind buckets, make hash
+      bind interned, make hash
+      bind overflow, false
+
+task propagate-congruence-closure
+  take cg, like congruence
+
+  mark private
+
+  flex changed, true
+
+  walk test
+    hook test, changed
+    hook hold
+      save changed, false
+      flex signature-table, make hash
+      flex i, 0
+      walk test
+        hook test, is-below(i, cg.nodes.length)
+        hook hold
+          sift get(cg.shapes, i)
+            case some
+              link shape
+              firm signature, congruence-shape-signature(cg, shape)
+              fork test, signature-table.has(signature)
+                hold
+                  firm existing, signature-table.get(signature)
+                  fork test, join-nodes(cg, existing, i)
+                    hold
+                      save changed, true
+                miss
+                  signature-table.set(signature, i)
+            case none
+              flex no-shape-entry, true
+          save i, add(i, 1)
+
+# public hash-consed congruence table for repeated definitional equality queries
+task new-congruence-table
+  take depth, like number
+
+  like congruence-table
+
+  back
+    make congruence-table
+      bind closure, make-empty-congruence()
+      bind depth, depth
+
+task congruence-node-count
+  take table, like congruence-table
+
+  like number
+
+  back table.closure.nodes.length
+
+task congruence-intern
+  take state, like judge-state
+  take table, like congruence-table
+  take value, like kernel-value
+
+  like number
+
+  back node-of(state, table.depth, table.closure, value)
+
+task congruence-merge
+  take state, like judge-state
+  take table, like congruence-table
+  take left, like kernel-value
+  take right, like kernel-value
+
+  like boolean
+
+  firm left-node, node-of(state, table.depth, table.closure, left)
+  fork test, table.closure.overflow
+    hold
+      back false
+  firm right-node, node-of(state, table.depth, table.closure, right)
+  fork test, table.closure.overflow
+    hold
+      back false
+  join-nodes(table.closure, left-node, right-node)
+  propagate-congruence-closure(table.closure)
+  back true
+
+task congruence-are-equal
+  take state, like judge-state
+  take table, like congruence-table
+  take left, like kernel-value
+  take right, like kernel-value
+
+  like boolean
+
+  firm left-node, node-of(state, table.depth, table.closure, left)
+  fork test, table.closure.overflow
+    hold
+      back convert(state, table.depth, left, right)
+  firm right-node, node-of(state, table.depth, table.closure, right)
+  fork test, table.closure.overflow
+    hold
+      back convert(state, table.depth, left, right)
+  fork test, is-equal(find-root(table.closure, left-node), find-root(table.closure, right-node))
+    hold
+      back true
+  fork test, convert(state, table.depth, left, right)
+    hold
+      join-nodes(table.closure, left-node, right-node)
+      propagate-congruence-closure(table.closure)
+      back true
+  back false
+
 # CONGRUENCE CLOSURE over the hypotheses: each hypothesis joins its two sides, and
 # two applications of one head join when their arguments are joined, until nothing
 # changes (O(N) signature-hashed per round)
@@ -8684,13 +9785,7 @@ task congruent
 
   mark private
 
-  flex cg
-    make congruence
-      bind nodes, make list
-      bind shapes, make list
-      bind parents, make list
-      bind buckets, make hash
-      bind overflow, false
+  flex cg, make-empty-congruence()
   flex na, node-of(st, lv, cg, a)
 
   fork test, cg.overflow
@@ -9777,6 +10872,16 @@ task extract-identity
               bind domain, domain
               bind codomain, inner-cod
           back identity-info-of(pi-ty, left, right)
+        case id-type-true
+          link univ
+          link left-type
+          link right-type
+          back identity-info-of(univ, left-type, right-type)
+        case id-type-false
+          link univ
+          link left-type
+          link right-type
+          back identity-info-of(univ, left-type, right-type)
         miss back make none
     case sigma
       link codomain
@@ -9801,6 +10906,15 @@ task extract-identity
           link sig-left
           link sig-right
           back identity-info-of(univ, sig-left, sig-right)
+        case id-prop-equiv
+          link prop-left
+          link prop-right
+          back identity-info-of(v-prop(), prop-left, prop-right)
+        case id-type-inductive-rest
+          link univ
+          link ind-left
+          link ind-right
+          back identity-info-of(univ, ind-left, ind-right)
         miss back make none
     miss
       fork test, is-unfoldable-rigid(st, val)
@@ -9994,23 +11108,33 @@ task check-core
               fork test, is-equal(kind-of(written-sort), 'prop')
                 hold
                   save is-prop-id, true
-              fork test
-                is-equal
-                  convert(st, ctx.level, evaluate(st, ctx.env, written), type)
-                  false
+              firm written-val, evaluate(st, ctx.env, written)
+              fork test, is-equal(convert(st, ctx.level, written-val, type), false)
                 hold
+                  # observational type equality (e.g. Id (Type 0) (Box A) (Box A) == Id (Type 0) A A)
+                  check(st, ctx, value, written-val)
+                  firm val-eval, evaluate(st, ctx.env, value)
+                  firm actual-id, id-value(st, written-val, val-eval, val-eval)
+                  fork test, subtype(st, ctx.level, actual-id, expected)
+                    hold
+                      back zero-usage(ctx.level)
                   halt 'kernel-type:refl: the written type is not the identity\'s type'
               check(st, ctx, value, type)
               fork test, is-equal(is-prop-id, false)
                 hold
+                  firm val-eval, evaluate(st, ctx.env, value)
                   fork test, is-equal(convert(st, ctx.level, left, right), false)
                     hold
                       halt 'kernel-type:refl: the two sides of the identity are not definitionally equal'
                   fork test
                     is-equal
-                      convert(st, ctx.level, evaluate(st, ctx.env, value), left)
+                      convert(st, ctx.level, val-eval, left)
                       false
                     hold
+                      firm actual-id, id-value(st, written-val, val-eval, val-eval)
+                      fork test, subtype(st, ctx.level, actual-id, expected)
+                        hold
+                          back zero-usage(ctx.level)
                       halt 'kernel-type:refl: the value is not a side of the identity'
             miss
               fork test, is-equal(convert(st, ctx.level, left, right), false)
@@ -12054,6 +13178,295 @@ task declare-inductives
         batch-polarity
         batch-pos
         batch-neg
+  back results
+
+# ---- speculative parallel-safe declaration checking (pure Term) ----
+# one declaration submitted for isolated or speculative checking
+form declaration-job
+  link name, like text
+  link type-term, like kernel-term
+  link body-term, like kernel-term
+  link is-opaque, like boolean
+  link is-abbrev, like boolean
+  link is-cofix, like boolean
+
+# deterministic outcome of checking one declaration in isolation
+form declaration-check-outcome
+  link name, like text
+  link ok, like boolean
+  link error, like text
+  link value, like maybe, like kernel-value
+  link type-value, like maybe, like kernel-value
+  link is-opaque, like boolean
+  link is-abbrev, like boolean
+  link is-cofix, like boolean
+
+task make-declaration-job
+  take name, like text
+  take type-term, like kernel-term
+  take body-term, like kernel-term
+  take is-opaque, like boolean
+  take is-abbrev, like boolean
+  take is-cofix, like boolean
+
+  like declaration-job
+
+  back
+    make declaration-job
+      bind name, name
+      bind type-term, type-term
+      bind body-term, body-term
+      bind is-opaque, is-opaque
+      bind is-abbrev, is-abbrev
+      bind is-cofix, is-cofix
+
+# shallow-clone immutable tables from `state` with fresh metas, level graph,
+# and conversion caches so an isolated worker check never mutates shared state
+task snapshot-judge-state
+  take state, like judge-state
+
+  like judge-state
+
+  flex definition-copy, make hash
+  walk state.definition.keys()
+    take key
+    definition-copy.set(key, state.definition.get(key))
+  flex heights-copy, make hash
+  walk state.definition-heights.keys()
+    take key
+    heights-copy.set(key, state.definition-heights.get(key))
+  flex truncation-copy, make hash
+  walk state.truncation.keys()
+    take key
+    truncation-copy.set(key, state.truncation.get(key))
+  flex prop-consts-copy, make hash
+  walk state.prop-consts.keys()
+    take key
+    prop-consts-copy.set(key, state.prop-consts.get(key))
+  flex prop-types-copy, make hash
+  walk state.prop-types.keys()
+    take key
+    prop-types-copy.set(key, state.prop-types.get(key))
+  flex structs-copy, make hash
+  walk state.structs.keys()
+    take key
+    structs-copy.set(key, state.structs.get(key))
+  flex struct-ctors-copy, make hash
+  walk state.struct-ctors.keys()
+    take key
+    struct-ctors-copy.set(key, state.struct-ctors.get(key))
+  flex struct-projs-copy, make hash
+  walk state.struct-projs.keys()
+    take key
+    struct-projs-copy.set(key, state.struct-projs.get(key))
+  flex inductives-copy, make hash
+  walk state.inductives.keys()
+    take key
+    inductives-copy.set(key, state.inductives.get(key))
+  flex inductive-elims-copy, make hash
+  walk state.inductive-elims.keys()
+    take key
+    inductive-elims-copy.set(key, state.inductive-elims.get(key))
+  flex polymorphic-copy, make hash
+  walk state.polymorphic-universe-parameters.keys()
+    take key
+    polymorphic-copy.set(key, state.polymorphic-universe-parameters.get(key))
+  flex cofix-copy, make hash
+  walk state.cofix.keys()
+    take key
+    cofix-copy.set(key, state.cofix.get(key))
+  flex globals-copy, make hash
+  walk state.globals.keys()
+    take key
+    globals-copy.set(key, state.globals.get(key))
+  back
+    make judge-state
+      bind meta-type, make hash
+      bind meta-solution, make hash
+      bind meta-trail, make list
+      bind next-meta, 0
+      bind definition, definition-copy
+      bind definition-heights, heights-copy
+      bind whnf-cache, make hash
+      bind whnf-cache-count, 0
+      bind negative-defeq-cache, make hash
+      bind negative-defeq-count, 0
+      bind positive-defeq-cache, make hash
+      bind positive-defeq-count, 0
+      bind defeq-context-epoch, 0
+      bind unfold-fuel, 0
+      bind truncation, truncation-copy
+      bind circle, state.circle
+      bind prop-consts, prop-consts-copy
+      bind prop-types, prop-types-copy
+      bind structs, structs-copy
+      bind struct-ctors, struct-ctors-copy
+      bind struct-projs, struct-projs-copy
+      bind inductives, inductives-copy
+      bind inductive-elims, inductive-elims-copy
+      bind level-edges, make list
+      bind level-bounds, make list
+      bind level-vars, make hash
+      bind next-level-meta, 0
+      bind polymorphic-universe-parameters, polymorphic-copy
+      bind last-level-error, ''
+      bind check-depth, 0
+      bind cofix, cofix-copy
+      bind globals, globals-copy
+      bind meta-check-depth, 0
+      bind eval-steps, 0
+      bind eval-budget, state.eval-budget
+      bind eval-depth, 0
+
+task clone-context
+  take source-context, like context
+
+  like context
+
+  flex env-copy, make list
+  walk source-context.env
+    take item
+    env-copy.push(item)
+  flex types-copy, make list
+  walk source-context.types
+    take item
+    types-copy.push(item)
+  flex mults-copy, make list
+  walk source-context.mults
+    take item
+    mults-copy.push(item)
+  flex names-copy, make list
+  walk source-context.names
+    take item
+    names-copy.push(item)
+  flex globals-copy, make hash
+  walk source-context.globals.keys()
+    take key
+    globals-copy.set(key, source-context.globals.get(key))
+  back
+    make context
+      bind level, source-context.level
+      bind env, env-copy
+      bind types, types-copy
+      bind mults, mults-copy
+      bind names, names-copy
+      bind globals, globals-copy
+
+# verify a single declaration against a completely isolated state snapshot
+# without mutating `base-state` or `base-context`
+task check-declaration-isolated
+  take base-state, like judge-state
+  take base-context, like context
+  take job, like declaration-job
+
+  like declaration-check-outcome
+
+  firm isolated-state, snapshot-judge-state(base-state)
+  firm isolated-context, clone-context(base-context)
+  flex ok, true
+  flex error-message, ''
+  flex checked-value, make none
+  flex checked-type, make none
+
+  fork
+    mark unsafe
+    infer-sort(isolated-state, isolated-context, job.type-term)
+    firm expected-type, evaluate(isolated-state, isolated-context.env, job.type-term)
+    check(isolated-state, isolated-context, job.body-term, expected-type)
+    firm evaluated-body, evaluate(isolated-state, isolated-context.env, job.body-term)
+    save checked-type, make some, expected-type
+    save checked-value, make some, evaluated-body
+  halt take
+    take problem
+    save ok, false
+    sift problem
+      case failure
+        link note
+        save error-message, note
+      miss save error-message, 'kernel-fault:isolated declaration check failed'
+  back
+    make declaration-check-outcome
+      bind name, job.name
+      bind ok, ok
+      bind error, error-message
+      bind value, checked-value
+      bind type-value, checked-type
+      bind is-opaque, job.is-opaque
+      bind is-abbrev, job.is-abbrev
+      bind is-cofix, job.is-cofix
+
+task commit-declaration-outcome
+  take state, like judge-state
+  take target-context, like context
+  take outcome, like declaration-check-outcome
+
+  mark private
+
+  fork test, not(outcome.ok)
+    hold
+      back
+  sift outcome.type-value
+    case some
+      link verified-type
+      target-context.globals.set(outcome.name, verified-type)
+      state.globals.set(outcome.name, verified-type)
+    case none
+      flex skip-type-commit, 0
+  sift outcome.value
+    case some
+      link verified-value
+      fork test, outcome.is-cofix
+        hold
+          define-cofix(state, outcome.name, verified-value)
+        miss
+          fork test, outcome.is-opaque
+            hold
+              define-opaque(state, outcome.name, verified-value)
+            miss
+              fork test, outcome.is-abbrev
+                hold
+                  define-abbrev(state, outcome.name, verified-value)
+                miss
+                  define-constant(state, outcome.name, verified-value)
+    case none
+      flex skip-value-commit, 0
+
+# check a batch of declarations speculatively against isolated snapshots, then
+# commit verified definitions into `state` in deterministic canonical source
+# order (re-checking dependent declarations against the updated state if needed)
+task check-declarations-speculative
+  take state, like judge-state
+  take base-context, like context
+  take jobs, like list, like declaration-job
+
+  like list, like declaration-check-outcome
+
+  firm base-snapshot, snapshot-judge-state(state)
+  firm base-context-snapshot, clone-context(base-context)
+  flex speculative, make list
+
+  walk jobs
+    take job
+    speculative.push(check-declaration-isolated(base-snapshot, base-context-snapshot, job))
+  flex committed-context, clone-context(base-context)
+  flex committed-count, 0
+  flex results, make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, jobs.length)
+    hook hold
+      firm job, get(jobs, index)
+      flex outcome, get(speculative, index)
+      fork test, and(not(outcome.ok), is-above(committed-count, 0))
+        hold
+          save outcome, check-declaration-isolated(state, committed-context, job)
+      fork test, outcome.ok
+        hold
+          commit-declaration-outcome(state, committed-context, outcome)
+          save committed-count, add(committed-count, 1)
+      results.push(outcome)
+      save index, add(index, 1)
   back results
 
 # check a closed term against a closed type

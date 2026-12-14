@@ -1,0 +1,1436 @@
+# Static OKLCH WCAG 2.1 contrast and APCA perceptual accessibility verifier.
+#
+# Performs exact compile-time color conversions and accessibility proofs:
+#
+# - OKLCH -> OKLab -> linear sRGB -> WCAG 2.1 relative luminance and contrast ratio
+# - Bidirectional linear sRGB <-> OKLCH conversion for hex, `rgb()`, `oklab()`, and `oklch()`
+# - APCA-W3 (0.0.98G-4g) perceptual lightness contrast (`Lc`) checks
+# - Compile-time verification across light and dark themes directly over `look-sheet` IR
+# - Minimal OKLCH lightness-shift repair suggestions computed by bidirectional binary search
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/hash
+  find hash
+
+load @term/base/float
+  find absolute
+  find arc-tangent-of
+  find cosine
+  find power
+  find round
+  find sine
+  find square-root
+  find to-decimal
+  find to-number
+
+load @term/base/text
+  find ends-with
+  find index-of
+  find rune-at
+  find rune-code-at
+  find rune-count
+  find starts-with
+  find substring
+  find to-lower-case
+  find trim
+
+load ../parser/diagnostic
+  find diagnostic
+  find marker
+  find position
+  find severity
+  find span
+
+load ../compile/look-ir
+  find look-decl
+  find look-sheet
+  find look-sheet-tokens-for
+  find look-value
+
+firm circle-pi, 3.141592653589793
+
+# ---- color space forms ----
+# Perceptual cylindrical OKLCH color (`lightness` in 0..1, `chroma` >= 0, `hue` in degrees).
+form oklch-color
+  link lightness, like float
+  link chroma, like float
+  link hue, like float
+  link alpha, like float
+    fall 1.0
+
+# Perceptual Cartesian OKLab color.
+form oklab-color
+  link lightness, like float
+  link axis-a, like float
+  link axis-b, like float
+  link alpha, like float
+    fall 1.0
+
+# Linear-light sRGB color (clamped to `[0, 1]` with gamut flag).
+form linear-srgb-color
+  link red, like float
+  link green, like float
+  link blue, like float
+  link alpha, like float
+  link in-gamut, like boolean
+
+# Gamma-encoded sRGB color in `[0, 1]`.
+form srgb-color
+  link red, like float
+  link green, like float
+  link blue, like float
+  link alpha, like float
+    fall 1.0
+
+# Minimal OKLCH lightness-shift repair achieving a required contrast ratio.
+form contrast-repair
+  link found, like boolean
+  link suggested-lightness, like float
+  link delta-lightness, like float
+  link achieved-ratio, like float
+  link suggested-oklch-text, like text
+
+# Full WCAG 2.1 and APCA evaluation for one foreground/background pair.
+form contrast-evaluation
+  link wcag-ratio, like float
+  link apca-lightness-contrast, like float
+  link foreground-luminance, like float
+  link background-luminance, like float
+  link passes-aa-normal, like boolean
+  link passes-aa-large, like boolean
+  link passes-aaa-normal, like boolean
+  link passes-apca-body, like boolean
+  link foreground-in-gamut, like boolean
+  link background-in-gamut, like boolean
+
+# One explicit foreground/background contrast obligation to prove.
+form contrast-pair
+  link name, like text
+  link theme, like text
+  link foreground, like oklch-color
+  link background, like oklch-color
+  link target-level, like text
+  link text-size, like text
+  link span, like span
+
+# Outcome of verifying a set of contrast obligations or a `look-sheet`.
+form contrast-proof-result
+  link ok, like boolean
+  link checked-count, like number
+  link diagnostics, like list, like diagnostic
+
+# ---- constructors ----
+task make-oklch-color
+  take lightness, like float
+  take chroma, like float
+  take hue, like float
+  take alpha, like float
+    fall 1.0
+
+  like oklch-color
+
+  back
+    make oklch-color
+      bind lightness, lightness
+      bind chroma, chroma
+      bind hue, hue
+      bind alpha, alpha
+
+task make-srgb-color
+  take red, like float
+  take green, like float
+  take blue, like float
+  take alpha, like float
+    fall 1.0
+
+  like srgb-color
+
+  back
+    make srgb-color
+      bind red, red
+      bind green, green
+      bind blue, blue
+      bind alpha, alpha
+
+# ---- scalar math and formatting helpers ----
+task clamp-unit
+  take value, like float
+
+  like float
+
+  mark private
+
+  fork test, is-below(value, 0.0)
+    hold
+      back 0.0
+  fork test, is-above(value, 1.0)
+    hold
+      back 1.0
+  back value
+
+task signed-cube-root
+  take value, like float
+
+  like float
+
+  mark private
+
+  firm exponent, divide(1.0, 3.0)
+
+  fork test, is-below(value, 0.0)
+    hold
+      back subtract(0.0, power(subtract(0.0, value), exponent))
+  fork test, is-equal(value, 0.0)
+    hold
+      back 0.0
+  back power(value, exponent)
+
+task format-fixed-two
+  take value, like float
+
+  like text
+
+  mark private
+
+  flex negative, false
+  flex magnitude, value
+
+  fork test, is-below(magnitude, 0.0)
+    hold
+      save negative, true
+      save magnitude, subtract(0.0, magnitude)
+  firm scaled, to-number(round(multiply(magnitude, 100.0)))
+  firm whole, divide(scaled, 100)
+  firm fraction, modulo(scaled, 100)
+  flex fraction-text, '{fraction}'
+
+  fork test, is-below(fraction, 10)
+    hold
+      save fraction-text, '0{fraction}'
+  fork test, negative
+    hold
+      back '-{whole}.{fraction-text}'
+  back '{whole}.{fraction-text}'
+
+task format-fixed-three
+  take value, like float
+
+  like text
+
+  mark private
+
+  flex negative, false
+  flex magnitude, value
+
+  fork test, is-below(magnitude, 0.0)
+    hold
+      save negative, true
+      save magnitude, subtract(0.0, magnitude)
+  firm scaled, to-number(round(multiply(magnitude, 1000.0)))
+  firm whole, divide(scaled, 1000)
+  firm fraction, modulo(scaled, 1000)
+  flex fraction-text, '{fraction}'
+
+  fork test, is-below(fraction, 10)
+    hold
+      save fraction-text, '00{fraction}'
+    miss
+      fork test, is-below(fraction, 100)
+        hold
+          save fraction-text, '0{fraction}'
+  fork test, negative
+    hold
+      back '-{whole}.{fraction-text}'
+  back '{whole}.{fraction-text}'
+
+task format-oklch-text
+  take color, like oklch-color
+
+  like text
+
+  firm lightness-text, format-fixed-three(color.lightness)
+  firm chroma-text, format-fixed-three(color.chroma)
+  firm hue-text, format-fixed-two(color.hue)
+  back 'oklch({lightness-text} {chroma-text} {hue-text})'
+
+# ---- exact OKLCH <-> OKLab <-> Linear sRGB <-> sRGB conversions ----
+task oklch-to-oklab
+  take color, like oklch-color
+
+  like oklab-color
+
+  firm radians, divide(multiply(color.hue, circle-pi), 180.0)
+  firm axis-a, multiply(color.chroma, cosine(radians))
+  firm axis-b, multiply(color.chroma, sine(radians))
+
+  back
+    make oklab-color
+      bind lightness, color.lightness
+      bind axis-a, axis-a
+      bind axis-b, axis-b
+      bind alpha, color.alpha
+
+task oklab-to-linear-srgb
+  take color, like oklab-color
+
+  like linear-srgb-color
+
+  firm cone-l-root
+    add color.lightness
+      add(multiply(0.3963377774, color.axis-a), multiply(0.2158037573, color.axis-b))
+  firm cone-m-root
+    subtract color.lightness
+      add(multiply(0.1055613458, color.axis-a), multiply(0.0638541728, color.axis-b))
+  firm cone-s-root
+    subtract color.lightness
+      add(multiply(0.0894841775, color.axis-a), multiply(1.2914855480, color.axis-b))
+
+  firm cone-l, multiply(cone-l-root, multiply(cone-l-root, cone-l-root))
+  firm cone-m, multiply(cone-m-root, multiply(cone-m-root, cone-m-root))
+  firm cone-s, multiply(cone-s-root, multiply(cone-s-root, cone-s-root))
+
+  firm raw-red
+    add subtract(multiply(4.0767416621, cone-l), multiply(3.3077115913, cone-m))
+      multiply(0.2309699292, cone-s)
+  firm raw-green
+    subtract add(multiply(-1.2684380046, cone-l), multiply(2.6097574011, cone-m))
+      multiply(0.3413193965, cone-s)
+  firm raw-blue
+    add subtract(multiply(-0.0041960863, cone-l), multiply(0.7034186147, cone-m))
+      multiply(1.7076147010, cone-s)
+
+  firm tolerance, 0.0005
+  firm upper-bound, add(1.0, tolerance)
+  firm lower-bound, subtract(0.0, tolerance)
+  firm red-in-gamut, and(is-minimum(raw-red, lower-bound), is-maximum(raw-red, upper-bound))
+  firm green-in-gamut, and(is-minimum(raw-green, lower-bound), is-maximum(raw-green, upper-bound))
+  firm blue-in-gamut, and(is-minimum(raw-blue, lower-bound), is-maximum(raw-blue, upper-bound))
+
+  back
+    make linear-srgb-color
+      bind red, clamp-unit(raw-red)
+      bind green, clamp-unit(raw-green)
+      bind blue, clamp-unit(raw-blue)
+      bind alpha, color.alpha
+      bind in-gamut, and(red-in-gamut, and(green-in-gamut, blue-in-gamut))
+
+task oklch-to-linear-srgb
+  take color, like oklch-color
+
+  like linear-srgb-color
+
+  back oklab-to-linear-srgb(oklch-to-oklab(color))
+
+task linear-channel-to-srgb
+  take channel, like float
+
+  like float
+
+  mark private
+
+  firm clamped, clamp-unit(channel)
+
+  fork test, is-maximum(clamped, 0.0031308)
+    hold
+      back multiply(12.92, clamped)
+  back subtract(multiply(1.055, power(clamped, divide(1.0, 2.4))), 0.055)
+
+task srgb-channel-to-linear
+  take channel, like float
+
+  like float
+
+  mark private
+
+  firm clamped, clamp-unit(channel)
+
+  fork test, is-maximum(clamped, 0.04045)
+    hold
+      back divide(clamped, 12.92)
+  back power(divide(add(clamped, 0.055), 1.055), 2.4)
+
+task linear-srgb-to-srgb
+  take color, like linear-srgb-color
+
+  like srgb-color
+
+  back
+    make srgb-color
+      bind red, linear-channel-to-srgb(color.red)
+      bind green, linear-channel-to-srgb(color.green)
+      bind blue, linear-channel-to-srgb(color.blue)
+      bind alpha, color.alpha
+
+task srgb-to-linear-srgb
+  take color, like srgb-color
+
+  like linear-srgb-color
+
+  back
+    make linear-srgb-color
+      bind red, srgb-channel-to-linear(color.red)
+      bind green, srgb-channel-to-linear(color.green)
+      bind blue, srgb-channel-to-linear(color.blue)
+      bind alpha, color.alpha
+      bind in-gamut, true
+
+task linear-srgb-to-oklch
+  take color, like linear-srgb-color
+
+  like oklch-color
+
+  firm cone-l
+    add multiply(0.4122214708, color.red)
+      add(multiply(0.5363325363, color.green), multiply(0.0514459929, color.blue))
+  firm cone-m
+    add multiply(0.2119034982, color.red)
+      add(multiply(0.6806995451, color.green), multiply(0.1073969566, color.blue))
+  firm cone-s
+    add multiply(0.0883024619, color.red)
+      add(multiply(0.2817188376, color.green), multiply(0.6299787005, color.blue))
+
+  firm root-l, signed-cube-root(cone-l)
+  firm root-m, signed-cube-root(cone-m)
+  firm root-s, signed-cube-root(cone-s)
+
+  firm lightness
+    subtract add(multiply(0.2104542553, root-l), multiply(0.7936177850, root-m))
+      multiply(0.0040720468, root-s)
+  firm axis-a
+    add subtract(multiply(1.9779984951, root-l), multiply(2.4285922050, root-m))
+      multiply(0.4505937099, root-s)
+  firm axis-b
+    subtract add(multiply(0.0259040371, root-l), multiply(0.7827717662, root-m))
+      multiply(0.8086757660, root-s)
+
+  firm chroma, square-root(add(multiply(axis-a, axis-a), multiply(axis-b, axis-b)))
+  flex hue, 0.0
+
+  fork test, is-above(chroma, 0.000001)
+    hold
+      save hue, divide(multiply(arc-tangent-of(axis-b, axis-a), 180.0), circle-pi)
+      fork test, is-below(hue, 0.0)
+        hold
+          save hue, add(hue, 360.0)
+  back
+    make oklch-color
+      bind lightness, clamp-unit(lightness)
+      bind chroma, chroma
+      bind hue, hue
+      bind alpha, color.alpha
+
+# ---- WCAG 2.1 luminance, contrast ratio, and APCA-W3 perceptual contrast ----
+# Exact WCAG 2.1 relative luminance: `L = 0.2126 R + 0.7152 G + 0.0722 B`.
+task wcag-relative-luminance
+  take color, like linear-srgb-color
+
+  like float
+
+  back
+    add multiply(0.2126, color.red)
+      add(multiply(0.7152, color.green), multiply(0.0722, color.blue))
+
+# Exact WCAG 2.1 contrast ratio: `(L1 + 0.05) / (L2 + 0.05)`.
+task wcag-contrast-ratio
+  take first-luminance, like float
+  take second-luminance, like float
+
+  like float
+
+  flex lighter, first-luminance
+  flex darker, second-luminance
+
+  fork test, is-above(second-luminance, first-luminance)
+    hold
+      save lighter, second-luminance
+      save darker, first-luminance
+  back divide(add(lighter, 0.05), add(darker, 0.05))
+
+# APCA-W3 (0.0.98G-4g) perceptual lightness contrast (`Lc`).
+# Positive values denote dark foreground on light background; negative values
+# denote light foreground on dark background.
+task apca-contrast
+  take foreground, like srgb-color
+  take background, like srgb-color
+
+  like float
+
+  flex text-luminance
+    add multiply(0.2126729, power(clamp-unit(foreground.red), 2.4))
+      add
+        multiply(0.7151522, power(clamp-unit(foreground.green), 2.4))
+        multiply(0.0721750, power(clamp-unit(foreground.blue), 2.4))
+  flex background-luminance
+    add multiply(0.2126729, power(clamp-unit(background.red), 2.4))
+      add
+        multiply(0.7151522, power(clamp-unit(background.green), 2.4))
+        multiply(0.0721750, power(clamp-unit(background.blue), 2.4))
+
+  firm black-threshold, 0.022
+  firm black-clamp, 1.414
+
+  fork test, is-below(text-luminance, black-threshold)
+    hold
+      save text-luminance, add(text-luminance, power(subtract(black-threshold, text-luminance), black-clamp))
+  fork test, is-below(background-luminance, black-threshold)
+    hold
+      save background-luminance, add(background-luminance, power(subtract(black-threshold, background-luminance), black-clamp))
+
+  fork test, is-below(absolute(subtract(background-luminance, text-luminance)), 0.0005)
+    hold
+      back 0.0
+
+  fork test, is-above(background-luminance, text-luminance)
+    hold
+      firm raw-contrast, multiply(subtract(power(background-luminance, 0.56), power(text-luminance, 0.57)), 1.14)
+      fork test, is-below(raw-contrast, 0.1)
+        hold
+          back 0.0
+      back multiply(subtract(raw-contrast, 0.027), 100.0)
+
+  firm reverse-contrast, multiply(subtract(power(background-luminance, 0.65), power(text-luminance, 0.62)), 1.14)
+
+  fork test, is-above(reverse-contrast, -0.1)
+    hold
+      back 0.0
+  back multiply(add(reverse-contrast, 0.027), 100.0)
+
+# Evaluate both WCAG 2.1 contrast and APCA perceptual contrast for an OKLCH pair.
+task evaluate-oklch-contrast
+  take foreground, like oklch-color
+  take background, like oklch-color
+
+  like contrast-evaluation
+
+  firm foreground-linear, oklch-to-linear-srgb(foreground)
+  firm background-linear, oklch-to-linear-srgb(background)
+  firm foreground-luminance, wcag-relative-luminance(foreground-linear)
+  firm background-luminance, wcag-relative-luminance(background-linear)
+  firm ratio, wcag-contrast-ratio(foreground-luminance, background-luminance)
+  firm apca-score, apca-contrast(linear-srgb-to-srgb(foreground-linear), linear-srgb-to-srgb(background-linear))
+
+  back
+    make contrast-evaluation
+      bind wcag-ratio, ratio
+      bind apca-lightness-contrast, apca-score
+      bind foreground-luminance, foreground-luminance
+      bind background-luminance, background-luminance
+      bind passes-aa-normal, is-minimum(ratio, 4.5)
+      bind passes-aa-large, is-minimum(ratio, 3.0)
+      bind passes-aaa-normal, is-minimum(ratio, 7.0)
+      bind passes-apca-body, is-minimum(absolute(apca-score), 60.0)
+      bind foreground-in-gamut, foreground-linear.in-gamut
+      bind background-in-gamut, background-linear.in-gamut
+
+# ---- minimal OKLCH lightness-shift repair solver ----
+task contrast-ratio-at-lightness
+  take lightness, like float
+  take foreground, like oklch-color
+  take background-luminance, like float
+
+  like float
+
+  mark private
+
+  firm candidate
+    make oklch-color
+      bind lightness, lightness
+      bind chroma, foreground.chroma
+      bind hue, foreground.hue
+      bind alpha, foreground.alpha
+  firm candidate-luminance, wcag-relative-luminance(oklch-to-linear-srgb(candidate))
+  back wcag-contrast-ratio(candidate-luminance, background-luminance)
+
+# Compute the minimal OKLCH lightness shift (`|delta-lightness|`) on `foreground`
+# preserving chroma and hue that reaches `required-ratio` against `background`.
+task suggest-oklch-lightness-repair
+  take foreground, like oklch-color
+  take background, like oklch-color
+  take required-ratio, like float
+
+  like contrast-repair
+
+  firm background-luminance, wcag-relative-luminance(oklch-to-linear-srgb(background))
+  firm current-ratio, contrast-ratio-at-lightness(foreground.lightness, foreground, background-luminance)
+
+  fork test, is-minimum(current-ratio, required-ratio)
+    hold
+      back
+        make contrast-repair
+          bind found, true
+          bind suggested-lightness, foreground.lightness
+          bind delta-lightness, 0.0
+          bind achieved-ratio, current-ratio
+          bind suggested-oklch-text, format-oklch-text(foreground)
+
+  # Search darker direction in `[0.0, foreground.lightness]`
+  flex has-darker, false
+  flex best-darker, 0.0
+  flex darker-ratio, contrast-ratio-at-lightness(0.0, foreground, background-luminance)
+
+  fork test, is-minimum(darker-ratio, required-ratio)
+    hold
+      save has-darker, true
+      flex low, 0.0
+      flex high, foreground.lightness
+      flex step, 0
+      walk test
+        hook test, is-below(step, 28)
+        hook hold
+          firm midpoint, divide(add(low, high), 2.0)
+          firm mid-ratio, contrast-ratio-at-lightness(midpoint, foreground, background-luminance)
+          fork test, is-minimum(mid-ratio, required-ratio)
+            hold
+              save low, midpoint
+            miss
+              save high, midpoint
+          save step, add(step, 1)
+      save best-darker, low
+      save darker-ratio, contrast-ratio-at-lightness(best-darker, foreground, background-luminance)
+
+  # Search lighter direction in `[foreground.lightness, 1.0]`
+  flex has-lighter, false
+  flex best-lighter, 1.0
+  flex lighter-ratio, contrast-ratio-at-lightness(1.0, foreground, background-luminance)
+
+  fork test, is-minimum(lighter-ratio, required-ratio)
+    hold
+      save has-lighter, true
+      flex low, foreground.lightness
+      flex high, 1.0
+      flex step, 0
+      walk test
+        hook test, is-below(step, 28)
+        hook hold
+          firm midpoint, divide(add(low, high), 2.0)
+          firm mid-ratio, contrast-ratio-at-lightness(midpoint, foreground, background-luminance)
+          fork test, is-minimum(mid-ratio, required-ratio)
+            hold
+              save high, midpoint
+            miss
+              save low, midpoint
+          save step, add(step, 1)
+      save best-lighter, high
+      save lighter-ratio, contrast-ratio-at-lightness(best-lighter, foreground, background-luminance)
+
+  fork test, and(not(has-darker), not(has-lighter))
+    hold
+      back
+        make contrast-repair
+          bind found, false
+          bind suggested-lightness, foreground.lightness
+          bind delta-lightness, 0.0
+          bind achieved-ratio, current-ratio
+          bind suggested-oklch-text, format-oklch-text(foreground)
+
+  flex chosen-lightness, best-darker
+  flex chosen-ratio, darker-ratio
+
+  fork test, not(has-darker)
+    hold
+      save chosen-lightness, best-lighter
+      save chosen-ratio, lighter-ratio
+    miss
+      fork test, has-lighter
+        hold
+          firm darker-distance, absolute(subtract(best-darker, foreground.lightness))
+          firm lighter-distance, absolute(subtract(best-lighter, foreground.lightness))
+          fork test, is-below(lighter-distance, darker-distance)
+            hold
+              save chosen-lightness, best-lighter
+              save chosen-ratio, lighter-ratio
+
+  firm repaired
+    make oklch-color
+      bind lightness, chosen-lightness
+      bind chroma, foreground.chroma
+      bind hue, foreground.hue
+      bind alpha, foreground.alpha
+
+  back
+    make contrast-repair
+      bind found, true
+      bind suggested-lightness, chosen-lightness
+      bind delta-lightness, subtract(chosen-lightness, foreground.lightness)
+      bind achieved-ratio, chosen-ratio
+      bind suggested-oklch-text, format-oklch-text(repaired)
+
+# ---- color literal parsers (`oklch`, `oklab`, `#hex`, `rgb`, named) ----
+task parse-decimal-text
+  take written, like text
+
+  like maybe, like float
+
+  mark private
+
+  firm cleaned, trim(written)
+  firm total, rune-count(cleaned)
+
+  fork test, is-equal(total, 0)
+    hold
+      back make none
+  flex index, 0
+  flex negative, false
+
+  fork test, is-equal(rune-at(cleaned, 0), '-')
+    hold
+      save negative, true
+      save index, 1
+    miss
+      fork test, is-equal(rune-at(cleaned, 0), '+')
+        hold
+          save index, 1
+
+  flex whole, 0.0
+  flex fraction, 0.0
+  flex fraction-scale, 0.1
+  flex seen-dot, false
+  flex digits, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm code, rune-code-at(cleaned, index)
+      fork test, is-equal(code, 46)
+        hold
+          fork test, seen-dot
+            hold
+              back make none
+          save seen-dot, true
+        miss
+          fork test, and(is-minimum(code, 48), is-maximum(code, 57))
+            hold
+              firm digit, to-decimal(subtract(code, 48))
+              save digits, add(digits, 1)
+              fork test, seen-dot
+                hold
+                  save fraction, add(fraction, multiply(digit, fraction-scale))
+                  save fraction-scale, divide(fraction-scale, 10.0)
+                miss
+                  save whole, add(multiply(whole, 10.0), digit)
+            miss
+              back make none
+      save index, add(index, 1)
+
+  fork test, is-equal(digits, 0)
+    hold
+      back make none
+  flex combined, add(whole, fraction)
+
+  fork test, negative
+    hold
+      save combined, subtract(0.0, combined)
+  back make some, combined
+
+task parse-hex-nibble
+  take character, like text
+
+  like number
+
+  mark private
+
+  firm lowered, to-lower-case(character)
+  firm code, rune-code-at(lowered, 0)
+
+  fork test, and(is-minimum(code, 48), is-maximum(code, 57))
+    hold
+      back subtract(code, 48)
+  fork test, and(is-minimum(code, 97), is-maximum(code, 102))
+    hold
+      back add(10, subtract(code, 97))
+  back -1
+
+task parse-hex-byte
+  take high-character, like text
+  take low-character, like text
+
+  like number
+
+  mark private
+
+  firm high, parse-hex-nibble(high-character)
+  firm low, parse-hex-nibble(low-character)
+
+  fork test, or(is-below(high, 0), is-below(low, 0))
+    hold
+      back -1
+  back add(multiply(high, 16), low)
+
+task parse-hex-color-to-oklch
+  take digits, like text
+
+  like maybe, like oklch-color
+
+  mark private
+
+  firm count, rune-count(digits)
+
+  fork test, or(is-equal(count, 3), is-equal(count, 4))
+    hold
+      firm red-byte, parse-hex-byte(rune-at(digits, 0), rune-at(digits, 0))
+      firm green-byte, parse-hex-byte(rune-at(digits, 1), rune-at(digits, 1))
+      firm blue-byte, parse-hex-byte(rune-at(digits, 2), rune-at(digits, 2))
+      fork test, or(is-below(red-byte, 0), or(is-below(green-byte, 0), is-below(blue-byte, 0)))
+        hold
+          back make none
+      firm srgb
+        make srgb-color
+          bind red, divide(to-decimal(red-byte), 255.0)
+          bind green, divide(to-decimal(green-byte), 255.0)
+          bind blue, divide(to-decimal(blue-byte), 255.0)
+          bind alpha, 1.0
+      firm converted, linear-srgb-to-oklch(srgb-to-linear-srgb(srgb))
+      back make some, converted
+
+  fork test, or(is-equal(count, 6), is-equal(count, 8))
+    hold
+      firm red-byte, parse-hex-byte(rune-at(digits, 0), rune-at(digits, 1))
+      firm green-byte, parse-hex-byte(rune-at(digits, 2), rune-at(digits, 3))
+      firm blue-byte, parse-hex-byte(rune-at(digits, 4), rune-at(digits, 5))
+      fork test, or(is-below(red-byte, 0), or(is-below(green-byte, 0), is-below(blue-byte, 0)))
+        hold
+          back make none
+      firm srgb
+        make srgb-color
+          bind red, divide(to-decimal(red-byte), 255.0)
+          bind green, divide(to-decimal(green-byte), 255.0)
+          bind blue, divide(to-decimal(blue-byte), 255.0)
+          bind alpha, 1.0
+      firm converted, linear-srgb-to-oklch(srgb-to-linear-srgb(srgb))
+      back make some, converted
+  back make none
+
+task parse-oklch-lightness-token
+  take raw, like text
+
+  like maybe, like float
+
+  mark private
+
+  firm cleaned, trim(raw)
+
+  fork test, ends-with(cleaned, '%')
+    hold
+      firm inner, substring(cleaned, 0, subtract(rune-count(cleaned), 1))
+      sift parse-decimal-text(inner)
+        case some
+          link value, name percent
+          firm scaled, divide(percent, 100.0)
+          back make some, scaled
+        case none
+          back make none
+  back parse-decimal-text(cleaned)
+
+task parse-oklch-chroma-token
+  take raw, like text
+
+  like maybe, like float
+
+  mark private
+
+  firm cleaned, trim(raw)
+
+  fork test, ends-with(cleaned, '%')
+    hold
+      firm inner, substring(cleaned, 0, subtract(rune-count(cleaned), 1))
+      sift parse-decimal-text(inner)
+        case some
+          link value, name percent
+          firm scaled, multiply(percent, 0.004)
+          back make some, scaled
+        case none
+          back make none
+  back parse-decimal-text(cleaned)
+
+task parse-angle-degrees
+  take raw, like text
+
+  like maybe, like float
+
+  mark private
+
+  firm cleaned, to-lower-case(trim(raw))
+
+  fork test, ends-with(cleaned, 'deg')
+    hold
+      back parse-decimal-text(substring(cleaned, 0, subtract(rune-count(cleaned), 3)))
+  fork test, ends-with(cleaned, 'turn')
+    hold
+      sift parse-decimal-text(substring(cleaned, 0, subtract(rune-count(cleaned), 4)))
+        case some
+          link value, name turns
+          firm degrees, multiply(turns, 360.0)
+          back make some, degrees
+        case none
+          back make none
+  fork test, ends-with(cleaned, 'grad')
+    hold
+      sift parse-decimal-text(substring(cleaned, 0, subtract(rune-count(cleaned), 4)))
+        case some
+          link value, name gradians
+          firm degrees, multiply(gradians, 0.9)
+          back make some, degrees
+        case none
+          back make none
+  fork test, ends-with(cleaned, 'rad')
+    hold
+      sift parse-decimal-text(substring(cleaned, 0, subtract(rune-count(cleaned), 3)))
+        case some
+          link value, name radians
+          firm degrees, divide(multiply(radians, 180.0), circle-pi)
+          back make some, degrees
+        case none
+          back make none
+  back parse-decimal-text(cleaned)
+
+task split-color-components
+  take body, like text
+
+  like list, like text
+
+  mark private
+
+  flex parts, like list, like text
+    make list
+  flex current, ''
+  flex index, 0
+  firm total, rune-count(body)
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm one-rune, rune-at(body, index)
+      fork test
+        or is-equal(one-rune, ' ')
+          or(is-equal(one-rune, ','), or(is-equal(one-rune, '/'), is-equal(one-rune, '\t')))
+        hold
+          fork test, is-unequal(current, '')
+            hold
+              parts.push(current)
+              save current, ''
+        miss
+          save current, '{current}{one-rune}'
+      save index, add(index, 1)
+  fork test, is-unequal(current, '')
+    hold
+      parts.push(current)
+  back parts
+
+task parse-rgb-channel
+  take raw, like text
+
+  like maybe, like float
+
+  mark private
+
+  firm cleaned, trim(raw)
+
+  fork test, ends-with(cleaned, '%')
+    hold
+      sift parse-decimal-text(substring(cleaned, 0, subtract(rune-count(cleaned), 1)))
+        case some
+          link value, name percent
+          firm unit, clamp-unit(divide(percent, 100.0))
+          back make some, unit
+        case none
+          back make none
+  sift parse-decimal-text(cleaned)
+    case some
+      link value, name byte-value
+      firm unit, clamp-unit(divide(byte-value, 255.0))
+      back make some, unit
+    case none
+      back make none
+
+task parse-oklch-components
+  take components, like list, like text
+
+  like maybe, like oklch-color
+
+  mark private
+
+  fork test, is-below(components.length, 3)
+    hold
+      back make none
+  sift parse-oklch-lightness-token(get(components, 0))
+    case some
+      link value, name lightness
+      sift parse-oklch-chroma-token(get(components, 1))
+        case some
+          link value, name chroma
+          sift parse-angle-degrees(get(components, 2))
+            case some
+              link value, name hue
+              firm color
+                make oklch-color
+                  bind lightness, clamp-unit(lightness)
+                  bind chroma, chroma
+                  bind hue, hue
+                  bind alpha, 1.0
+              back make some, color
+            case none
+              back make none
+        case none
+          back make none
+    case none
+      back make none
+
+task parse-oklab-components
+  take components, like list, like text
+
+  like maybe, like oklch-color
+
+  mark private
+
+  fork test, is-below(components.length, 3)
+    hold
+      back make none
+  sift parse-oklch-lightness-token(get(components, 0))
+    case some
+      link value, name lightness
+      sift parse-decimal-text(get(components, 1))
+        case some
+          link value, name axis-a
+          sift parse-decimal-text(get(components, 2))
+            case some
+              link value, name axis-b
+              firm lab
+                make oklab-color
+                  bind lightness, clamp-unit(lightness)
+                  bind axis-a, axis-a
+                  bind axis-b, axis-b
+                  bind alpha, 1.0
+              firm converted, linear-srgb-to-oklch(oklab-to-linear-srgb(lab))
+              back make some, converted
+            case none
+              back make none
+        case none
+          back make none
+    case none
+      back make none
+
+task parse-rgb-components
+  take components, like list, like text
+
+  like maybe, like oklch-color
+
+  mark private
+
+  fork test, is-below(components.length, 3)
+    hold
+      back make none
+  sift parse-rgb-channel(get(components, 0))
+    case some
+      link value, name red
+      sift parse-rgb-channel(get(components, 1))
+        case some
+          link value, name green
+          sift parse-rgb-channel(get(components, 2))
+            case some
+              link value, name blue
+              firm srgb
+                make srgb-color
+                  bind red, red
+                  bind green, green
+                  bind blue, blue
+                  bind alpha, 1.0
+              firm converted, linear-srgb-to-oklch(srgb-to-linear-srgb(srgb))
+              back make some, converted
+            case none
+              back make none
+        case none
+          back make none
+    case none
+      back make none
+
+# Parse a color text literal (`oklch(...)`, `oklab(...)`, `#rgb`, `#rrggbb`,
+# `rgb(...)`, `rgba(...)`, `white`, `black`) into an exact `oklch-color`.
+task parse-color-text
+  take written, like text
+
+  like maybe, like oklch-color
+
+  firm cleaned, to-lower-case(trim(written))
+
+  fork test, is-equal(cleaned, '')
+    hold
+      back make none
+  fork test, is-equal(cleaned, 'white')
+    hold
+      firm white, make-oklch-color(1.0, 0.0, 0.0, 1.0)
+      back make some, white
+  fork test, is-equal(cleaned, 'black')
+    hold
+      firm black, make-oklch-color(0.0, 0.0, 0.0, 1.0)
+      back make some, black
+  fork test, starts-with(cleaned, '#')
+    hold
+      back parse-hex-color-to-oklch(substring(cleaned, 1, rune-count(cleaned)))
+
+  firm open-paren, index-of(cleaned, '(')
+  firm close-paren, index-of(cleaned, ')')
+
+  fork test, and(is-above(open-paren, 0), is-above(close-paren, open-paren))
+    hold
+      firm space, trim(substring(cleaned, 0, open-paren))
+      firm body, substring(cleaned, add(open-paren, 1), close-paren)
+      firm components, split-color-components(body)
+      fork test, is-equal(space, 'oklch')
+        hold
+          back parse-oklch-components(components)
+      fork test, is-equal(space, 'oklab')
+        hold
+          back parse-oklab-components(components)
+      fork test, or(is-equal(space, 'rgb'), is-equal(space, 'rgba'))
+        hold
+          back parse-rgb-components(components)
+  back make none
+
+# ---- diagnostic and pair verification ----
+task required-wcag-ratio
+  take target-level, like text
+  take text-size, like text
+
+  like float
+
+  mark private
+
+  firm level, to-lower-case(trim(target-level))
+  firm size, to-lower-case(trim(text-size))
+
+  fork test, is-equal(level, 'aaa')
+    hold
+      fork test, or(is-equal(size, 'large'), is-equal(size, 'ui'))
+        hold
+          back 4.5
+      back 7.0
+  fork test, or(is-equal(size, 'large'), is-equal(size, 'ui'))
+    hold
+      back 3.0
+  back 4.5
+
+task make-contrast-diagnostic
+  take message, like text
+  take file-name, like text
+  take location, like span
+  take hint, like text
+
+  like diagnostic
+
+  mark private
+
+  flex markers, like list, like marker
+    make list
+  firm one-marker, make marker, bind span, location
+  markers.push(one-marker)
+
+  back
+    make diagnostic
+      bind code, 9006
+      bind rule, make none
+      bind name, 'accessibility/low-contrast'
+      bind message, message
+      bind file, file-name
+      bind span, location
+      bind markers, markers
+      bind hint, hint
+      bind severity, make error
+
+# Verify a list of explicit `contrast-pair` obligations, emitting exact computed
+# WCAG ratios, APCA lightness contrast scores, and minimal OKLCH lightness-shift repairs.
+task check-contrast-pairs
+  take pairs, like list, like contrast-pair
+  take file-name, like text
+
+  like contrast-proof-result
+
+  flex diagnostics, like list, like diagnostic
+    make list
+
+  walk pairs
+    take pair
+    firm evaluation, evaluate-oklch-contrast(pair.foreground, pair.background)
+    firm required, required-wcag-ratio(pair.target-level, pair.text-size)
+    fork test, is-below(evaluation.wcag-ratio, required)
+      hold
+        firm repair, suggest-oklch-lightness-repair(pair.foreground, pair.background, required)
+        firm actual-text, format-fixed-two(evaluation.wcag-ratio)
+        firm required-text, format-fixed-two(required)
+        firm apca-text, format-fixed-two(evaluation.apca-lightness-contrast)
+        flex hint-text, 'increase foreground/background luminance separation to reach {required-text}:1'
+        fork test, repair.found
+          hold
+            firm delta-text, format-fixed-three(repair.delta-lightness)
+            firm repaired-ratio-text, format-fixed-two(repair.achieved-ratio)
+            save hint-text
+              'shift foreground OKLCH lightness by {delta-text} to {repair.suggested-oklch-text} (achieves {repaired-ratio-text}:1)'
+        diagnostics.push
+          call make-contrast-diagnostic
+            bind message
+              '"{pair.name}" ({pair.theme} theme) contrast ratio {actual-text}:1 (APCA Lc {apca-text}) is below WCAG {pair.target-level} {pair.text-size} threshold {required-text}:1'
+            bind file-name, file-name
+            bind location, pair.span
+            bind hint, hint-text
+
+  back
+    make contrast-proof-result
+      bind ok, is-equal(diagnostics.length, 0)
+      bind checked-count, pairs.length
+      bind diagnostics, diagnostics
+
+# ---- read-only `look-ir.term` sheet integration ----
+task resolve-token-color-text
+  take token-name, like text
+  take theme-tokens
+    like hash
+      like text
+      like text
+
+  like text
+
+  mark private
+
+  flex current, token-name
+  flex hops, 0
+
+  walk test
+    hook test, is-below(hops, 8)
+    hook hold
+      fork test, not(theme-tokens.has(current))
+        hold
+          back ''
+      firm resolved, trim(theme-tokens.get(current))
+      fork test, starts-with(resolved, 'var(--')
+        hold
+          firm close, index-of(resolved, ')')
+          fork test, is-above(close, 6)
+            hold
+              save current, substring(resolved, 6, close)
+              save hops, add(hops, 1)
+              turn next
+      back resolved
+  back ''
+
+task resolve-look-value-color
+  take value, like look-value
+  take theme-tokens
+    like hash
+      like text
+      like text
+
+  like maybe, like oklch-color
+
+  mark private
+
+  sift value
+    case tint
+      link space, name color-space
+      link components, name color-components
+      fork test, is-equal(color-space, 'oklch')
+        hold
+          back parse-oklch-components(color-components)
+      fork test, is-equal(color-space, 'oklab')
+        hold
+          back parse-oklab-components(color-components)
+      fork test, is-equal(color-space, 'hex')
+        hold
+          fork test, is-above(color-components.length, 0)
+            hold
+              back parse-hex-color-to-oklch(get(color-components, 0))
+          back make none
+      fork test, or(is-equal(color-space, 'rgb'), is-equal(color-space, 'rgba'))
+        hold
+          back parse-rgb-components(color-components)
+      back make none
+    case token-ref
+      link name, name token-name
+      firm resolved-text, resolve-token-color-text(token-name, theme-tokens)
+      back parse-color-text(resolved-text)
+    case keyword
+      link word, name color-word
+      back parse-color-text(color-word)
+    case raw
+      link written, name raw-text
+      back parse-color-text(raw-text)
+    miss back make none
+
+task infer-text-size-from-declarations
+  take declarations, like list, like look-decl
+
+  like text
+
+  mark private
+
+  flex font-pixels, 16.0
+  flex is-bold, false
+
+  walk declarations
+    take declaration
+    fork test, is-equal(declaration.property, 'font-size')
+      hold
+        sift declaration.value
+          case length
+            link amount, name size-amount
+            link unit, name size-unit
+            sift parse-decimal-text(size-amount)
+              case some
+                link value, name numeric-size
+                fork test, is-equal(size-unit, 'px')
+                  hold
+                    save font-pixels, numeric-size
+                fork test, is-equal(size-unit, 'rem')
+                  hold
+                    save font-pixels, multiply(numeric-size, 16.0)
+                fork test, is-equal(size-unit, 'pt')
+                  hold
+                    save font-pixels, divide(multiply(numeric-size, 4.0), 3.0)
+              case none
+                flex nothing, 0
+          miss flex nothing, 0
+    fork test, is-equal(declaration.property, 'font-weight')
+      hold
+        fork test, or(is-equal(declaration.rendered, 'bold'), or(is-equal(declaration.rendered, '700'), or(is-equal(declaration.rendered, '800'), is-equal(declaration.rendered, '900'))))
+          hold
+            save is-bold, true
+
+  fork test, is-minimum(font-pixels, 24.0)
+    hold
+      back 'large'
+  fork test, and(is-bold, is-minimum(font-pixels, 18.66))
+    hold
+      back 'large'
+  back 'normal'
+
+task collect-declaration-contrast-pair
+  take rule-label, like text
+  take theme-name, like text
+  take declarations, like list, like look-decl
+  take theme-tokens
+    like hash
+      like text
+      like text
+  take target-level, like text
+  take rule-span, like span
+  take output, like list, like contrast-pair
+
+  like void
+
+  mark private
+
+  flex foreground, like maybe, like oklch-color
+    make none
+  flex background, like maybe, like oklch-color
+    make none
+  flex diagnostic-span, rule-span
+
+  walk declarations
+    take declaration
+    fork test, is-equal(declaration.property, 'color')
+      hold
+        save foreground, resolve-look-value-color(declaration.value, theme-tokens)
+        save diagnostic-span, declaration.span
+    fork test, or(is-equal(declaration.property, 'background-color'), is-equal(declaration.property, 'background'))
+      hold
+        save background, resolve-look-value-color(declaration.value, theme-tokens)
+
+  sift foreground
+    case some
+      link value, name foreground-color
+      sift background
+        case some
+          link value, name background-color
+          firm text-size, infer-text-size-from-declarations(declarations)
+          output.push
+            make contrast-pair
+              bind name, rule-label
+              bind theme, theme-name
+              bind foreground, foreground-color
+              bind background, background-color
+              bind target-level, target-level
+              bind text-size, text-size
+              bind span, diagnostic-span
+        case none
+          flex nothing, 0
+    case none
+      flex nothing, 0
+
+# Verify WCAG contrast across both `'light'` and `'dark'` themes for every rule
+# and variant in a lowered `look-sheet` (read-only over `look-ir.term`).
+task check-look-sheet-contrast
+  take sheet, like look-sheet
+  take target-level, like text
+    fall 'aa'
+
+  like contrast-proof-result
+
+  flex pairs, like list, like contrast-pair
+    make list
+  flex themes, like list, like text
+    make list
+  themes.push('light')
+  themes.push('dark')
+
+  walk themes
+    take theme-name
+    firm theme-tokens, look-sheet-tokens-for(sheet, theme-name)
+    walk sheet.rules
+      take rule
+      sift rule
+        case face
+          link name, name face-name
+          link declarations, name face-declarations
+          link variants, name face-variants
+          link span, name face-span
+          call collect-declaration-contrast-pair
+            bind rule-label, face-name
+            bind theme-name, theme-name
+            bind declarations, face-declarations
+            bind theme-tokens, theme-tokens
+            bind target-level, target-level
+            bind rule-span, face-span
+            bind output, pairs
+          walk face-variants
+            take variant
+            call collect-declaration-contrast-pair
+              bind rule-label, '{face-name}:{variant.name}'
+              bind theme-name, theme-name
+              bind declarations, variant.declarations
+              bind theme-tokens, theme-tokens
+              bind target-level, target-level
+              bind rule-span, variant.span
+              bind output, pairs
+        case base-rule
+          link name, name base-name
+          link declarations, name base-declarations
+          link span, name base-span
+          call collect-declaration-contrast-pair
+            bind rule-label, base-name
+            bind theme-name, theme-name
+            bind declarations, base-declarations
+            bind theme-tokens, theme-tokens
+            bind target-level, target-level
+            bind rule-span, base-span
+            bind output, pairs
+
+  back check-contrast-pairs(pairs, sheet.file)
+
+# Build a zero-position span for standalone contrast pair checks.
+task contrast-zero-span
+  take file-name, like text
+
+  like span
+
+  firm origin
+    make position
+      bind line, 0
+      bind column, 0
+  back
+    make span
+      bind start, origin
+      bind end, origin
+      bind file, make some, file-name

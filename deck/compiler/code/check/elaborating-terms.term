@@ -48,6 +48,10 @@ load ../parser/member-path
   find first-member-separator
   find is-mixed-member-path
 
+load ../parser/diagnostic
+  find position
+  find span
+
 load ../compile/node
   find expression
   find statement
@@ -124,11 +128,13 @@ load ./elaborating-data
   find type-zero
   find has-free-var
   find ctor-key
+  find is-known-constructor
   find number-literal-constant
 
 load ./elaborating-rewrite
   find substitute-vars
   find free-var-indices
+  find terms-equal
 
 load ./elaborating-cases
   find attempt-term
@@ -4845,11 +4851,14 @@ task body-in
       back loop-jump(ts, label, false, tail, scope, ctx)
     miss note-miss(ts, statement-words(head)), back no-term()
 
-# the binder name a match arm gives field `index`: its rename, else the field's own
+# the binder name a match arm gives field `index`: checks explicit `bind-fields`
+# mapping first (`link count, name right-count`), allowing single-field shorthand
+# when `field-count == 1`, and only using positional `binds` when `bind-fields` is empty
 task arm-name
   take arm, like match-case
   take index, like number
   take field, like field-info
+  take field-count, like number
 
   like text
 
@@ -4860,6 +4869,24 @@ task arm-name
   walk arm.binds
     take one
     push(renames, one)
+  flex declared-fields, make list
+  walk arm.bind-fields
+    take declared-field
+    push(declared-fields, declared-field)
+  fork test, is-above(declared-fields.length, 0)
+    hold
+      flex bind-index, 0
+      walk declared-fields
+        take declared-field
+        fork test
+          and(is-equal(declared-field, field.name), is-below(bind-index, renames.length))
+          hold
+            back get(renames, bind-index)
+        save bind-index, add(bind-index, 1)
+      fork test, and(is-equal(field-count, 1), is-equal(renames.length, 1))
+        hold
+          back get(renames, 0)
+      back field.name
   fork test, is-below(index, renames.length)
     hold
       back get(renames, index)
@@ -5123,6 +5150,21 @@ task match-term
             push(type-witnesses, a)
           miss
             push(index-arguments, a)
+      # full Cockx/Lean-style unification equation compiler across ALL index
+      # positions simultaneously (catches cross-index disjointness like
+      # `eq nat zero (succ k)`, nested constructor conflicts, and occurs-check
+      # cycles like `eq nat n (succ n)`)
+      walk order
+        take variant
+        firm key, ctor-key(enum-name, variant)
+        fork test, data.variant-index-terms.has(key)
+          hold
+            firm vterms, data.variant-index-terms.get(key)
+            firm vfc, variant-fields(data, key).length
+            sift check-variant-index-compatibility(data, index-arguments, vterms, vfc, type-witnesses)
+              case refuted
+                impossible.set(variant, true)
+              miss flex variant-compatible, 0
       flex pos, 0
       walk test
         hook test, is-below(pos, index-count)
@@ -5202,12 +5244,12 @@ task match-term
   flex refine-at-head
     and and(is-equal(use-inversion, false), is-equal(impossible.keys().length, 0))
       is-minimum(headed-pos, 0)
-  # CONVOY-FREE DEPENDENT SIFT: when outer locals depend on the scrutinee or its
-  # value indices (or the return type depends on the scrutinee or its indices),
-  # generalize them into the motive's Pi-telescope, elaborate each branch (including
-  # residual `miss` branches) against its kernel-refined field + convoy + expected
-  # types with variable refinement, and re-apply the outer locals to the eliminator.
-  fork test, and(not(has-join), and(not(use-inversion), not(refine-at-head)))
+  # CONVOY-FREE DEPENDENT SIFT (including combined convoy + indexed inversion /
+  # constructor-headed index refinement for multi-scrutinee matches such as `zip`):
+  # generalize outer locals depending on the scrutinee or its indices into the
+  # motive's Pi-telescope, elaborate each branch against kernel-refined field +
+  # convoy + expected types, and re-apply the outer locals to the eliminator.
+  fork test, not(has-join)
     hold
       sift
         try-convoy-match ts
@@ -5224,6 +5266,9 @@ task match-term
           target-is-prop
           joined
           join
+          impossible
+          use-inversion
+          refine-at-head
         case some
           link convoy-term
           back some-term(convoy-term)
@@ -5284,14 +5329,17 @@ task match-term
     flex field-infos, variant-fields(data, ctor-key(enum-name, variant))
     fork test, and(use-inversion, impossible.has(variant))
       hold
-        flex imp-val, constant('unitValue')
-        fork test, and(target-is-prop, ctx.globals.has('matchProp__{enum-name}'))
+        flex peeled-for-imp, make none
+        fork test, is-below(variant-index, peeled-branch-types.length)
           hold
-            save imp-val
-              make refl
-                bind type, constant('Unit')
-                bind value, constant('unitValue')
-        push(branches, wrapped(field-infos.length, imp-val))
+            save peeled-for-imp, make some, bind value, get(peeled-branch-types, variant-index)
+        push branches
+          build-impossible-branch-term ts
+            enum-name
+            field-infos
+            peeled-for-imp
+            target-is-prop
+            ctx
         turn next
     flex has-peeled
       and(is-above(index-count, 0), is-below(variant-index, peeled-branch-types.length))
@@ -5308,7 +5356,7 @@ task match-term
             walk field-infos
               take field
               take field-index
-              flex local-name, arm-name(arm, field-index, field)
+              flex local-name, arm-name(arm, field-index, field, field-infos.length)
               fork test, joined.has(local-name)
                 hold
                   note-miss(ts, 'an arm that binds a name the task already has')
@@ -5339,7 +5387,7 @@ task match-term
             walk field-infos
               take field
               take field-index
-              flex local-name, arm-name(arm, field-index, field)
+              flex local-name, arm-name(arm, field-index, field, field-infos.length)
               fork test, joined.has(local-name)
                 hold
                   note-miss(ts, 'an arm that binds a name the task already has')
@@ -5382,7 +5430,7 @@ task match-term
             walk test
               hook test, is-minimum(w, 0)
               hook hold
-                save term, named-lam(term, arm-name(arm, w, get(field-infos, w)))
+                save term, named-lam(term, arm-name(arm, w, get(field-infos, w), field-infos.length))
                 save w, subtract(w, 1)
             push(branches, term)
           case none
@@ -5799,6 +5847,545 @@ task instantiate-ctor-index
           bind second, instantiate-ctor-index(second, witness-count, field-count, witnesses, field-base, target-depth, ctx-level, binder-offset)
     miss back trm
 
+# ---- Cockx/Lean-style unification equation compiler for index constraints ----
+form index-equation
+  link left, like kernel-term
+  link right, like kernel-term
+
+form index-substitution
+  link variable-index, like number
+  link term, like kernel-term
+
+form equation-unification-result
+  case unified
+    link substitutions, like list, like index-substitution
+  case refuted
+    link reason, like text
+  case stuck
+    link substitutions, like list, like index-substitution
+    link remaining, like list, like index-equation
+
+task make-index-equation
+  take left, like kernel-term
+  take right, like kernel-term
+
+  like index-equation
+
+  back
+    make index-equation
+      bind left, left
+      bind right, right
+
+task substitute-var-in-term
+  take term, like kernel-term
+  take target-var, like number
+  take replacement, like kernel-term
+  take depth, like number
+
+  like kernel-term
+
+  mark private
+
+  sift term
+    case var
+      link index
+      fork test, is-equal(index, add(target-var, depth))
+        hold
+          back shift-refined-term(replacement, depth, 0)
+      back term
+    case app
+      link fun
+      link arg
+      back
+        apply-term
+          substitute-var-in-term(fun, target-var, replacement, depth)
+          substitute-var-in-term(arg, target-var, replacement, depth)
+    case lam
+      link body
+      back make lam, bind body, substitute-var-in-term(body, target-var, replacement, add(depth, 1))
+    case pi
+      link mult
+      link domain
+      link codomain
+      back
+        make pi
+          bind mult, mult
+          bind domain, substitute-var-in-term(domain, target-var, replacement, depth)
+          bind codomain, substitute-var-in-term(codomain, target-var, replacement, add(depth, 1))
+    case sigma
+      link mult
+      link domain
+      link codomain
+      back
+        make sigma
+          bind mult, mult
+          bind domain, substitute-var-in-term(domain, target-var, replacement, depth)
+          bind codomain, substitute-var-in-term(codomain, target-var, replacement, add(depth, 1))
+    case pair
+      link first
+      link second
+      back
+        make pair
+          bind first, substitute-var-in-term(first, target-var, replacement, depth)
+          bind second, substitute-var-in-term(second, target-var, replacement, depth)
+    case fst
+      link pair
+      back make fst, bind pair, substitute-var-in-term(pair, target-var, replacement, depth)
+    case snd
+      link pair
+      back make snd, bind pair, substitute-var-in-term(pair, target-var, replacement, depth)
+    case id
+      link type
+      link left
+      link right
+      back
+        make id
+          bind type, substitute-var-in-term(type, target-var, replacement, depth)
+          bind left, substitute-var-in-term(left, target-var, replacement, depth)
+          bind right, substitute-var-in-term(right, target-var, replacement, depth)
+    case refl
+      link type
+      link value
+      back
+        make refl
+          bind type, substitute-var-in-term(type, target-var, replacement, depth)
+          bind value, substitute-var-in-term(value, target-var, replacement, depth)
+    case j
+      link proof
+      link motive
+      link base
+      link level
+      back
+        make j
+          bind proof, substitute-var-in-term(proof, target-var, replacement, depth)
+          bind motive, substitute-var-in-term(motive, target-var, replacement, depth)
+          bind base, substitute-var-in-term(base, target-var, replacement, depth)
+          bind level, level
+    case self
+      link body
+      back make self, bind body, substitute-var-in-term(body, target-var, replacement, add(depth, 1))
+    case ann
+      link term, name inner
+      link type
+      back
+        make ann
+          bind term, substitute-var-in-term(inner, target-var, replacement, depth)
+          bind type, substitute-var-in-term(type, target-var, replacement, depth)
+    miss back term
+
+task term-contains-free-var
+  take term, like kernel-term
+  take target-var, like number
+
+  like boolean
+
+  mark private
+
+  flex found, make hash
+  free-var-indices(term, 0, found)
+  back found.has(target-var)
+
+# whether `target-var` occurs strictly underneath a constructor-only spine
+# (witnessing an impossible acyclic inductive cycle `v = C(... v ...)`)
+task occurs-strictly-under-constructor
+  take data, like elaboration-data
+  take target-var, like number
+  take term, like kernel-term
+  take under-constructor, like boolean
+  take fuel, like number
+
+  like boolean
+
+  mark private
+
+  fork test, is-maximum(fuel, 0)
+    hold
+      back false
+  sift term
+    case var
+      link index
+      back and(under-constructor, is-equal(index, target-var))
+    miss flex descend-constructor, 0
+  firm sp, spine-of(term)
+  sift const-name(sp.head)
+    case some
+      link head-name
+      fork test, is-known-constructor(data, head-name)
+        hold
+          firm fc, data.variant-field-info.get(head-name).length
+          fork test, is-minimum(sp.args.length, fc)
+            hold
+              flex fi, 0
+              walk test
+                hook test, is-below(fi, fc)
+                hook hold
+                  firm arg-term, get(sp.args, add(subtract(sp.args.length, fc), fi))
+                  fork test
+                    occurs-strictly-under-constructor data
+                      target-var
+                      arg-term
+                      true
+                      subtract(fuel, 1)
+                    hold
+                      back true
+                  save fi, add(fi, 1)
+      back false
+    case none
+      back false
+
+task apply-index-substitution-to-equations
+  take equations, like list, like index-equation
+  take start-index, like number
+  take target-var, like number
+  take replacement, like kernel-term
+
+  mark private
+
+  flex index, start-index
+  walk test
+    hook test, is-below(index, equations.length)
+    hook hold
+      firm current, get(equations, index)
+      firm next-equation
+        make-index-equation
+          substitute-var-in-term(current.left, target-var, replacement, 0)
+          substitute-var-in-term(current.right, target-var, replacement, 0)
+      save equations.{index}, next-equation
+      save index, add(index, 1)
+
+task apply-index-substitution-to-solved
+  take solved, like list, like index-substitution
+  take target-var, like number
+  take replacement, like kernel-term
+
+  mark private
+
+  flex index, 0
+  walk test
+    hook test, is-below(index, solved.length)
+    hook hold
+      firm entry, get(solved, index)
+      firm next-entry
+        make index-substitution
+          bind variable-index, entry.variable-index
+          bind term, substitute-var-in-term(entry.term, target-var, replacement, 0)
+      save solved.{index}, next-entry
+      save index, add(index, 1)
+
+# Cockx/Lean-style first-order unification equation compiler for dependent
+# index constraints:
+#
+# - deletion (`t == t`)
+# - constructor disjointness (`C1 a.. == C2 b..` -> refuted)
+# - constructor injectivity (`C a.. == C b..` -> decompose field equations)
+# - cycle / occurs check (`v == C(... v ...)` -> refuted)
+# - variable solution & substitution (`v == t` -> substitute across remaining)
+# - conservative stuck preservation for neutral/defined non-constructor heads
+task unify-index-equations
+  take data, like elaboration-data
+  take initial-equations, like list, like index-equation
+
+  like equation-unification-result
+
+  flex worklist, make list
+  walk initial-equations
+    take eq
+    worklist.push(eq)
+  flex solved, make list
+  flex stuck-equations, make list
+  flex cursor, 0
+  flex steps, 0
+
+  walk test
+    hook test, and(is-below(cursor, worklist.length), is-below(steps, 256))
+    hook hold
+      firm eq, get(worklist, cursor)
+      save cursor, add(cursor, 1)
+      save steps, add(steps, 1)
+      # 1. Deletion
+      fork test, terms-equal(eq.left, eq.right)
+        hold
+          turn next
+      # 2. Variable solution / occurs-cycle check (left is var)
+      flex handled-var, false
+      sift eq.left
+        case var
+          link left-var
+          fork test, occurs-strictly-under-constructor(data, left-var, eq.right, false, 64)
+            hold
+              back make refuted, bind reason, 'occurs-cycle'
+          fork test, not(term-contains-free-var(eq.right, left-var))
+            hold
+              apply-index-substitution-to-equations(worklist, cursor, left-var, eq.right)
+              apply-index-substitution-to-solved(solved, left-var, eq.right)
+              apply-index-substitution-to-equations(stuck-equations, 0, left-var, eq.right)
+              firm sub-entry
+                make index-substitution
+                  bind variable-index, left-var
+                  bind term, eq.right
+              solved.push(sub-entry)
+              save handled-var, true
+        miss flex not-left-var, 0
+      fork test, handled-var
+        hold
+          turn next
+      # 3. Variable solution / occurs-cycle check (right is var)
+      sift eq.right
+        case var
+          link right-var
+          fork test, occurs-strictly-under-constructor(data, right-var, eq.left, false, 64)
+            hold
+              back make refuted, bind reason, 'occurs-cycle'
+          fork test, not(term-contains-free-var(eq.left, right-var))
+            hold
+              apply-index-substitution-to-equations(worklist, cursor, right-var, eq.left)
+              apply-index-substitution-to-solved(solved, right-var, eq.left)
+              apply-index-substitution-to-equations(stuck-equations, 0, right-var, eq.left)
+              firm sub-entry
+                make index-substitution
+                  bind variable-index, right-var
+                  bind term, eq.left
+              solved.push(sub-entry)
+              save handled-var, true
+        miss flex not-right-var, 0
+      fork test, handled-var
+        hold
+          turn next
+      # 4. Constructor disjointness & injectivity decomposition
+      firm left-spine, spine-of(eq.left)
+      firm right-spine, spine-of(eq.right)
+      flex left-head, ''
+      flex right-head, ''
+      sift const-name(left-spine.head)
+        case some
+          link found
+          save left-head, found
+        case none
+          save left-head, ''
+      sift const-name(right-spine.head)
+        case some
+          link found
+          save right-head, found
+        case none
+          save right-head, ''
+      fork test
+        and is-known-constructor(data, left-head)
+          is-known-constructor(data, right-head)
+        hold
+          fork test, is-unequal(left-head, right-head)
+            hold
+              back make refuted, bind reason, 'constructor-disjoint'
+          firm fc, data.variant-field-info.get(left-head).length
+          fork test
+            and is-minimum(left-spine.args.length, fc)
+              is-minimum(right-spine.args.length, fc)
+            hold
+              flex fi, 0
+              walk test
+                hook test, is-below(fi, fc)
+                hook hold
+                  firm la, get(left-spine.args, add(subtract(left-spine.args.length, fc), fi))
+                  firm ra, get(right-spine.args, add(subtract(right-spine.args.length, fc), fi))
+                  worklist.push(make-index-equation(la, ra))
+                  save fi, add(fi, 1)
+              turn next
+      # 5. Otherwise conservative stuck equation
+      stuck-equations.push(eq)
+  fork test, is-equal(stuck-equations.length, 0)
+    hold
+      back make unified, bind substitutions, solved
+  back
+    make stuck
+      bind substitutions, solved
+      bind remaining, stuck-equations
+
+task resolve-variant-witnesses-for-unify
+  take term, like kernel-term
+  take ctor-field-count, like number
+  take shifted-witnesses, like list, like kernel-term
+  take depth, like number
+
+  like kernel-term
+
+  mark private
+
+  sift term
+    case var
+      link index
+      firm adjusted, subtract(index, depth)
+      fork test, is-below(adjusted, ctor-field-count)
+        hold
+          back term
+      firm witness-index, subtract(subtract(shifted-witnesses.length, 1), subtract(adjusted, ctor-field-count))
+      fork test, and(is-minimum(witness-index, 0), is-below(witness-index, shifted-witnesses.length))
+        hold
+          back shift-refined-term(get(shifted-witnesses, witness-index), depth, 0)
+      back term
+    case app
+      link fun
+      link arg
+      back
+        apply-term
+          resolve-variant-witnesses-for-unify(fun, ctor-field-count, shifted-witnesses, depth)
+          resolve-variant-witnesses-for-unify(arg, ctor-field-count, shifted-witnesses, depth)
+    case lam
+      link body
+      back make lam, bind body, resolve-variant-witnesses-for-unify(body, ctor-field-count, shifted-witnesses, add(depth, 1))
+    case pair
+      link first
+      link second
+      back
+        make pair
+          bind first, resolve-variant-witnesses-for-unify(first, ctor-field-count, shifted-witnesses, depth)
+          bind second, resolve-variant-witnesses-for-unify(second, ctor-field-count, shifted-witnesses, depth)
+    miss back term
+
+# test whether a constructor variant's output indices can unify with a match
+# subject's index arguments across ALL index positions simultaneously
+task check-variant-index-compatibility
+  take data, like elaboration-data
+  take subject-indices, like list, like kernel-term
+  take variant-indices, like list, like kernel-term
+  take ctor-field-count, like number
+  take type-witnesses, like list, like kernel-term
+
+  like equation-unification-result
+
+  flex shifted-witnesses, make list
+  walk type-witnesses
+    take witness
+    shifted-witnesses.push(shift-refined-term(witness, ctor-field-count, 0))
+  flex equations, make list
+  flex index, 0
+  walk test
+    hook test, and(is-below(index, subject-indices.length), is-below(index, variant-indices.length))
+    hook hold
+      firm shifted-subject, shift-refined-term(get(subject-indices, index), ctor-field-count, 0)
+      firm instantiated-variant
+        resolve-variant-witnesses-for-unify
+          get(variant-indices, index)
+          ctor-field-count
+          shifted-witnesses
+          0
+      # place variant term on the left so constructor field variables (< ctor-field-count)
+      # are solved in terms of outer context variables first
+      equations.push(make-index-equation(instantiated-variant, shifted-subject))
+      save index, add(index, 1)
+  back unify-index-equations(data, equations)
+
+# synthesize a kernel-valid proof term for an impossible variant branch:
+# uses bare `unitValue` / `refl Unit unitValue` when the peeled branch type
+# already reduces to `Unit` / `Id Unit unitValue unitValue`, and falls back to
+# a 1-step case split over a field of enum type when cross-index inversion
+# leaves the motive stuck on a shared constructor variable (such as `refl a` in
+# `eq nat zero (succ k)`)
+task build-impossible-branch-term
+  take ts, like term-state
+  take enum-name, like text
+  take field-infos, like list, like field-info
+  take peeled-branch-type, like maybe, like kernel-value
+  take target-is-prop, like boolean
+  take ctx, like context
+
+  like kernel-term
+
+  mark private
+
+  firm st, ts.st
+  firm data, ts.data
+  flex imp-val, constant('unitValue')
+  fork test, and(target-is-prop, ctx.globals.has('matchProp__{enum-name}'))
+    hold
+      save imp-val
+        make refl
+          bind type, constant('Unit')
+          bind value, constant('unitValue')
+  sift peeled-branch-type
+    case none
+      back wrapped(field-infos.length, imp-val)
+    case some
+      link branch-type
+      flex cursor-ctx, ctx
+      flex cursor-type, whnf(st, branch-type)
+      flex field-domains, make list
+      flex peeled-ok, true
+      walk field-infos
+        take field
+        sift cursor-type
+          case pi
+            link mult
+            link domain
+            link codomain
+            field-domains.push(whnf(st, domain))
+            save cursor-ctx, bind-in(st, cursor-ctx, mult, domain, field.name)
+            save cursor-type, whnf(st, close-over(st, codomain, get(cursor-ctx.env, 0)))
+          miss save peeled-ok, false
+      fork test, not(peeled-ok)
+        hold
+          back wrapped(field-infos.length, imp-val)
+      firm quoted-target, quote(st, cursor-ctx.level, cursor-type)
+      # if the target already reduced directly to Unit or Id Unit unitValue unitValue,
+      # emit the direct trivial witness
+      sift quoted-target
+        case const
+          link target-const
+          fork test, is-equal(target-const, 'Unit')
+            hold
+              back wrapped(field-infos.length, imp-val)
+        case id
+          back wrapped(field-infos.length, imp-val)
+        miss flex try-field-split, 0
+      # otherwise split on the first enum-typed field so `P a a` reduces to Unit
+      # on every constructor of that field
+      flex fi, 0
+      walk test
+        hook test, is-below(fi, field-domains.length)
+        hook hold
+          firm dom-term, quote(st, ctx.level, get(field-domains, fi))
+          firm dom-spine, spine-of(dom-term)
+          sift const-name(dom-spine.head)
+            case some
+              link field-enum
+              fork test, data.variant-names.has(field-enum)
+                hold
+                  flex split-elim, 'matchType__{field-enum}'
+                  fork test, and(target-is-prop, ctx.globals.has('matchDepProp__{field-enum}'))
+                    hold
+                      save split-elim, 'matchDepProp__{field-enum}'
+                  fork test, ctx.globals.has(split-elim)
+                    hold
+                      firm field-var-idx, subtract(subtract(field-infos.length, 1), fi)
+                      # abstract `field-var-idx` into a 1-binder motive `\x. target[field := x]`
+                      flex lift-map, make hash
+                      flex k, 0
+                      walk test
+                        hook test, is-below(k, cursor-ctx.level)
+                        hook hold
+                          fork test, is-equal(k, field-var-idx)
+                            hold
+                              lift-map.set(k, 0)
+                            miss
+                              lift-map.set(k, add(k, 1))
+                          save k, add(k, 1)
+                      firm split-motive, lam-of(substitute-vars(quoted-target, lift-map, 0))
+                      flex split-term, constant(split-elim)
+                      walk dom-spine.args
+                        take witness-arg
+                        save split-term
+                          apply-term split-term
+                            shift-refined-term(witness-arg, field-infos.length, 0)
+                      save split-term, apply-term(split-term, split-motive)
+                      walk data.variant-names.get(field-enum)
+                        take ctor-variant
+                        firm ctor-fc, variant-fields(data, ctor-key(field-enum, ctor-variant)).length
+                        save split-term, apply-term(split-term, wrapped(ctor-fc, imp-val))
+                      save split-term, apply-term(split-term, variable(field-var-idx))
+                      back wrapped(field-infos.length, split-term)
+            case none
+              flex skip-non-enum-field, 0
+          save fi, add(fi, 1)
+      back wrapped(field-infos.length, imp-val)
+
 # recursively decide whether a subject index term and a constructor output index
 # term are provably disjoint (supports nested constructor indices of arbitrary depth)
 task indices-disjoint
@@ -6120,6 +6707,7 @@ task build-pattern-motive
   take result-value, like kernel-value
   take motive-in-prop, like boolean
   take ctx, like context
+  take convoys, like list, like convoy-local
 
   like maybe, like kernel-term
 
@@ -6130,16 +6718,61 @@ task build-pattern-motive
 
   fork test, is-minimum(ob-idx, obligations.length)
     hold
-      flex leaf, quote(st, cur-depth, result-value)
+      firm m, convoys.length
+      flex domains, make list
+      flex j, 0
+      walk test
+        hook test, is-below(j, m)
+        hook hold
+          firm cj, get(convoys, j)
+          firm dj, add(cur-depth, j)
+          firm tidx, subtract(subtract(ctx-level, cj.level), 1)
+          firm raw-dom, quote(st, dj, get(ctx.types, tidx))
+          flex sub-j, make hash
+          walk refine-map.keys()
+            take outer-lv
+            firm target-lv, refine-map.get(outer-lv)
+            sub-j.set subtract(subtract(dj, outer-lv), 1)
+              subtract(subtract(dj, target-lv), 1)
+          flex r, 0
+          walk test
+            hook test, is-below(r, j)
+            hook hold
+              firm cr, get(convoys, r)
+              sub-j.set subtract(subtract(dj, cr.level), 1)
+                subtract(subtract(j, 1), r)
+              save r, add(r, 1)
+          fork test, is-above(sub-j.keys().length, 0)
+            hold
+              domains.push(substitute-vars(raw-dom, sub-j, 0))
+            miss
+              domains.push(raw-dom)
+          save j, add(j, 1)
+      firm dm, add(cur-depth, m)
+      flex leaf, quote(st, dm, result-value)
       flex sub, make hash
       walk refine-map.keys()
         take outer-lv
         flex target-lv, refine-map.get(outer-lv)
-        sub.set subtract(subtract(cur-depth, outer-lv), 1)
-          subtract(subtract(cur-depth, target-lv), 1)
+        sub.set subtract(subtract(dm, outer-lv), 1)
+          subtract(subtract(dm, target-lv), 1)
+      flex r, 0
+      walk test
+        hook test, is-below(r, m)
+        hook hold
+          firm cr, get(convoys, r)
+          sub.set subtract(subtract(dm, cr.level), 1)
+            subtract(subtract(m, 1), r)
+          save r, add(r, 1)
       fork test, is-above(sub.keys().length, 0)
         hold
           save leaf, substitute-vars(leaf, sub, 0)
+      flex dj-idx, subtract(m, 1)
+      walk test
+        hook test, is-minimum(dj-idx, 0)
+        hook hold
+          save leaf, arrow(get(domains, dj-idx), leaf)
+          save dj-idx, subtract(dj-idx, 1)
       back some-term(leaf)
   flex ob, get(obligations, ob-idx)
   flex ty-name, ob.type-name
@@ -6159,6 +6792,7 @@ task build-pattern-motive
           result-value
           motive-in-prop
           ctx
+          convoys
   flex sp, spine-of(ob.pattern)
   flex pat-ctor, ''
 
@@ -6177,6 +6811,7 @@ task build-pattern-motive
           result-value
           motive-in-prop
           ctx
+          convoys
   flex param-count, 0
 
   fork test, data.type-former-arity.has(ty-name)
@@ -6250,6 +6885,7 @@ task build-pattern-motive
             result-value
             motive-in-prop
             ctx
+            convoys
           case some
             link inner-leaf
             push(index-branches, wrapped(fc, inner-leaf))
@@ -6384,6 +7020,7 @@ task build-indexed-motive
           save pos, add(pos, 1)
       fork test, is-above(obligations.length, 0)
         hold
+          firm empty-convoys, make list
           sift
             build-pattern-motive ts
               obligations
@@ -6394,6 +7031,7 @@ task build-indexed-motive
               result-value
               motive-in-prop
               ctx
+              empty-convoys
             case some
               link inner-body
               save motive, some-term(lambdas(motive-binders, inner-body))
@@ -6501,6 +7139,12 @@ task try-convoy-match
       like text
       like boolean
   take join, like maybe, like join-point
+  take impossible
+    like hash
+      like text
+      like boolean
+  take use-inversion, like boolean
+  take refine-at-head, like boolean
 
   like maybe, like kernel-term
 
@@ -6524,8 +7168,9 @@ task try-convoy-match
         push(type-witnesses, a)
       miss
         push(index-arguments, a)
-  # collect every level refined by this match: variable indices plus the scrutinee
-  # variable itself
+  # collect every level refined by this match: variable indices, variables inside
+  # constructor-headed indices (such as `count` in `vecnat (succ count)`), plus
+  # the scrutinee variable itself
   flex refined-levels, make hash
   flex subject-level, -1
 
@@ -6542,7 +7187,8 @@ task try-convoy-match
         link ix
         flex lv, subtract(subtract(ctx.level, ix), 1)
         refined-levels.set(lv, true)
-      miss flex nothing, 0
+      miss
+        collect-pattern-var-levels(data, ia, ctx.level, refined-levels)
   fork test, is-equal(refined-levels.keys().length, 0)
     hold
       back no-term()
@@ -6582,6 +7228,11 @@ task try-convoy-match
           save sj, subtract(sj, 1)
       save convoys.{add(sj, 1)}, cur
       save si, add(si, 1)
+  # when inversion or head refinement is needed with zero convoys, delegate to
+  # the direct non-convoy indexed inversion path
+  fork test, and(or(use-inversion, refine-at-head), is-equal(convoys.length, 0))
+    hold
+      back no-term()
   flex res-mentions
     term-mentions-level quote(st, ctx.level, result-value)
       ctx.level
@@ -6594,11 +7245,13 @@ task try-convoy-match
       back no-term()
   # select the eliminator
   flex elim-name, 'match__{enum-name}'
+  flex motive-in-prop, false
   fork test, is-equal(index-count, 0)
     hold
       fork test, and(target-is-prop, ctx.globals.has('matchDepProp__{enum-name}'))
         hold
           save elim-name, 'matchDepProp__{enum-name}'
+          save motive-in-prop, true
         miss
           fork test, not(ctx.globals.has('matchType__{enum-name}'))
             hold
@@ -6608,53 +7261,125 @@ task try-convoy-match
       fork test, and(target-is-prop, ctx.globals.has('matchProp__{enum-name}'))
         hold
           save elim-name, 'matchProp__{enum-name}'
+          save motive-in-prop, true
   fork test, not(ctx.globals.has(elim-name))
     hold
       back no-term()
-  # build the convoy Pi-motive: `\i0.. \s. (c0 : T0) -> ... -> (cm-1 : Tm-1) -> R`
+  # build the convoy Pi-motive (using nested `matchType__*` discriminator
+  # obligations when inversion or constructor-headed index refinement is active)
   flex m, convoys.length
   flex motive-binders, add(index-count, 1)
   flex motive-depth, add(ctx.level, motive-binders)
-  flex domains, make list
-  flex j, 0
-
-  walk test
-    hook test, is-below(j, m)
-    hook hold
-      flex cj, get(convoys, j)
-      flex dj, add(motive-depth, j)
-      flex tidx, subtract(subtract(ctx.level, cj.level), 1)
-      flex raw-dom, quote(st, dj, get(ctx.types, tidx))
-      flex sub-j
-        convoy-subst-map dj
+  flex motive, type-zero()
+  fork test, and(is-above(index-count, 0), or(use-inversion, refine-at-head))
+    hold
+      flex obligations, make list
+      flex init-refine, make hash
+      fork test, is-minimum(subject-level, 0)
+        hold
+          init-refine.set(subject-level, add(ctx.level, index-count))
+      flex pos, 0
+      walk test
+        hook test, is-below(pos, index-count)
+        hook hold
+          fork test, is-below(pos, index-arguments.length)
+            hold
+              firm ia, get(index-arguments, pos)
+              sift ia
+                case var
+                  link idx
+                  firm lv, subtract(subtract(ctx.level, idx), 1)
+                  init-refine.set(lv, add(ctx.level, pos))
+                miss
+                  sift const-name(spine-of(ia).head)
+                    case some
+                      link head-ctor
+                      flex idx-ty, ''
+                      fork test, data.family-index-types.has(enum-name)
+                        hold
+                          firm types, data.family-index-types.get(enum-name)
+                          fork test, is-below(pos, types.length)
+                            hold
+                              sift get(types, pos)
+                                case some
+                                  link found
+                                  save idx-ty, found
+                                case none
+                                  save idx-ty, ''
+                      fork test, is-equal(idx-ty, '')
+                        hold
+                          save idx-ty, ctor-owner-of(head-ctor)
+                      fork test
+                        and
+                          is-unequal(idx-ty, '')
+                          and(data.variant-names.has(idx-ty), ctx.globals.has('matchType__{idx-ty}'))
+                        hold
+                          firm ob-entry
+                            make pattern-obligation
+                              bind pattern, ia
+                              bind type-name, idx-ty
+                              bind scrut-level, add(ctx.level, pos)
+                          obligations.push(ob-entry)
+                    case none
+                      flex skip-non-ctor-index, 0
+          save pos, add(pos, 1)
+      fork test, is-equal(obligations.length, 0)
+        hold
+          back no-term()
+      sift
+        build-pattern-motive ts
+          obligations
+          0
+          motive-depth
+          ctx.level
+          init-refine
+          result-value
+          motive-in-prop
+          ctx
+          convoys
+        case some
+          link inner-body
+          save motive, lambdas(motive-binders, inner-body)
+        case none
+          back no-term()
+    miss
+      flex domains, make list
+      flex j, 0
+      walk test
+        hook test, is-below(j, m)
+        hook hold
+          flex cj, get(convoys, j)
+          flex dj, add(motive-depth, j)
+          flex tidx, subtract(subtract(ctx.level, cj.level), 1)
+          flex raw-dom, quote(st, dj, get(ctx.types, tidx))
+          flex sub-j
+            convoy-subst-map dj
+              ctx.level
+              index-count
+              index-arguments
+              subject-level
+              convoys
+              j
+          push(domains, substitute-vars(raw-dom, sub-j, 0))
+          save j, add(j, 1)
+      flex dm, add(motive-depth, m)
+      flex raw-res, quote(st, dm, result-value)
+      flex sub-m
+        convoy-subst-map dm
           ctx.level
           index-count
           index-arguments
           subject-level
           convoys
-          j
-      push(domains, substitute-vars(raw-dom, sub-j, 0))
-      save j, add(j, 1)
-  flex dm, add(motive-depth, m)
-  flex raw-res, quote(st, dm, result-value)
-
-  flex sub-m
-    convoy-subst-map dm
-      ctx.level
-      index-count
-      index-arguments
-      subject-level
-      convoys
-      m
-  flex motive-body, substitute-vars(raw-res, sub-m, 0)
-  flex dj-idx, subtract(m, 1)
-
-  walk test
-    hook test, is-minimum(dj-idx, 0)
-    hook hold
-      save motive-body, arrow(get(domains, dj-idx), motive-body)
-      save dj-idx, subtract(dj-idx, 1)
-  flex motive, lambdas(motive-binders, motive-body)
+          m
+      flex motive-body, substitute-vars(raw-res, sub-m, 0)
+      flex dj-idx, subtract(m, 1)
+      walk test
+        hook test, is-minimum(dj-idx, 0)
+        hook hold
+          save motive-body, arrow(get(domains, dj-idx), motive-body)
+          save dj-idx, subtract(dj-idx, 1)
+      save motive, lambdas(motive-binders, motive-body)
 
   # peel the exact kernel branch types from `elim-name`'s type applied to witnesses
   # and `motive`
@@ -6685,6 +7410,17 @@ task try-convoy-match
         save elim-ty, whnf(st, close-over(st, codomain, neutral-var(ctx.level)))
       miss back no-term()
     flex field-infos, variant-fields(data, ctor-key(enum-name, variant))
+    fork test, and(use-inversion, impossible.has(variant))
+      hold
+        firm wrapped-branch, make some, branch-ty
+        push branches
+          build-impossible-branch-term ts
+            enum-name
+            field-infos
+            wrapped-branch
+            target-is-prop
+            ctx
+        turn next
     sift find-arm(cases, variant)
       case some
         link arm
@@ -6695,7 +7431,7 @@ task try-convoy-match
         walk field-infos
           take field
           take field-index
-          flex local-name, arm-name(arm, field-index, field)
+          flex local-name, arm-name(arm, field-index, field, field-infos.length)
           fork test, joined.has(local-name)
             hold
               back no-term()
@@ -6754,7 +7490,7 @@ task try-convoy-match
             walk test
               hook test, is-minimum(w, 0)
               hook hold
-                save term, named-lam(term, arm-name(arm, w, get(field-infos, w)))
+                save term, named-lam(term, arm-name(arm, w, get(field-infos, w), field-infos.length))
                 save w, subtract(w, 1)
             push(branches, term)
           case none
@@ -6852,3 +7588,160 @@ task try-convoy-match
     take cj
     save out, apply-term(out, variable(subtract(subtract(ctx.level, cj.level), 1)))
   back some-term(out)
+
+# ---- multi-scrutinee dependent pattern matching compiler ----
+form multi-pattern-column
+  link label, like text
+  link binds, like list, like text
+
+form multi-scrutinee-arm
+  link columns, like list, like multi-pattern-column
+  link body, like list, like statement
+
+task make-multi-pattern-column
+  take label, like text
+  take binds, like list, like text
+
+  like multi-pattern-column
+
+  back
+    make multi-pattern-column
+      bind label, label
+      bind binds, binds
+
+task make-multi-scrutinee-arm
+  take columns, like list, like multi-pattern-column
+  take body, like list, like statement
+
+  like multi-scrutinee-arm
+
+  back
+    make multi-scrutinee-arm
+      bind columns, columns
+      bind body, body
+
+task synthetic-match-span
+  like span
+
+  mark private
+
+  firm zero-pos
+    make position
+      bind line, 0
+      bind column, 0
+  back
+    make span
+      bind start, zero-pos
+      bind end, zero-pos
+
+task tail-multi-arm
+  take arm, like multi-scrutinee-arm
+
+  like multi-scrutinee-arm
+
+  mark private
+
+  flex rest-columns, make list
+  flex index, 1
+  walk test
+    hook test, is-below(index, arm.columns.length)
+    hook hold
+      rest-columns.push(get(arm.columns, index))
+      save index, add(index, 1)
+  back make-multi-scrutinee-arm(rest-columns, arm.body)
+
+# compile a multi-scrutinee dependent pattern matrix into nested `statement.match`
+# nodes (grouping column 0 constructors + wildcard fallback rows) so every level
+# elaborates with full convoy generalization, equation compilation, and inversion
+task desugar-multi-scrutinee-match
+  take scrutinees, like list, like expression
+  take arms, like list, like multi-scrutinee-arm
+
+  like list, like statement
+
+  fork test, is-equal(scrutinees.length, 0)
+    hold
+      fork test, is-above(arms.length, 0)
+        hold
+          back get(arms, 0).body
+      back make list
+  firm head-scrutinee, get(scrutinees, 0)
+  flex tail-scrutinees, make list
+  flex s-index, 1
+  walk test
+    hook test, is-below(s-index, scrutinees.length)
+    hook hold
+      tail-scrutinees.push(get(scrutinees, s-index))
+      save s-index, add(s-index, 1)
+  flex ctor-order, make list
+  flex ctor-arms, make hash
+  flex ctor-binds, make hash
+  flex wildcard-arms, make list
+
+  walk arms
+    take arm
+    fork test, is-equal(arm.columns.length, 0)
+      hold
+        turn next
+    firm col0, get(arm.columns, 0)
+    firm tail-arm, tail-multi-arm(arm)
+    fork test, or(is-equal(col0.label, '*'), is-equal(col0.label, '_'))
+      hold
+        wildcard-arms.push(tail-arm)
+      miss
+        fork test, not(ctor-arms.has(col0.label))
+          hold
+            ctor-order.push(col0.label)
+            ctor-arms.set(col0.label, make list)
+            ctor-binds.set(col0.label, col0.binds)
+        ctor-arms.get(col0.label).push(tail-arm)
+  flex cases, make list
+  walk ctor-order
+    take label
+    flex combined, make list
+    walk ctor-arms.get(label)
+      take sub-arm
+      combined.push(sub-arm)
+    walk wildcard-arms
+      take wild-arm
+      combined.push(wild-arm)
+    firm nested-body, desugar-multi-scrutinee-match(tail-scrutinees, combined)
+    firm binds, ctor-binds.get(label)
+    firm match-arm
+      make match-case
+        bind label, label
+        bind body, nested-body
+        bind binds, binds
+    cases.push(match-arm)
+  flex otherwise, make none
+  fork test, is-above(wildcard-arms.length, 0)
+    hold
+      firm wild-body, desugar-multi-scrutinee-match(tail-scrutinees, wildcard-arms)
+      save otherwise, make some, wild-body
+  firm match-statement
+    make statement.match
+      bind subject, head-scrutinee
+      bind cases, cases
+      bind otherwise, otherwise
+      bind span, synthetic-match-span()
+  flex out, make list
+  out.push(match-statement)
+  back out
+
+# elaborate a multi-scrutinee dependent pattern match directly to a kernel term
+task elaborate-multi-scrutinee-match
+  take ts, like term-state
+  take scrutinees, like list, like expression
+  take arms, like list, like multi-scrutinee-arm
+  take scope
+    like hash
+      like text
+      like number
+  take ctx, like context
+  take result-value, like kernel-value
+
+  like maybe, like kernel-term
+
+  firm statements, desugar-multi-scrutinee-match(scrutinees, arms)
+  firm no-join, make none
+  back body-in(ts, statements, scope, ctx, result-value, no-join)

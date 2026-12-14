@@ -44,7 +44,12 @@ load ./expression-grammar
   find expression
   find enumerate
   find eval-expr
+  find show-expr
   find constant-of
+
+load ./bounded-proof
+  find prove-result
+  find step-point
 
 load ./smt-query
   find smt-term
@@ -729,3 +734,189 @@ task cegis-loop-invariant-hint
       firm joint, make all-of, bind items, surviving
       back hint-invariant(formula-text(joint), joint, 'cegis-joint-inductive-candidate')
   back hint-unknown('no consistent CEGIS invariant template found')
+
+# ---- SyGuS / CEGIS typed-hole synthesis with observational-equivalence pruning ----
+
+form sygus-hole-result
+  link found, like boolean
+  link expression-node, like expression
+  link printed-term, like text
+  link counterexamples, like list, like list, like number
+  link candidates-considered, like number
+  link pruned-equivalent, like number
+  link bounded-verified, like boolean
+  link reason, like text
+
+task candidate-observation-key
+  take candidate, like expression
+  take points, like list, like list, like number
+  like text
+
+  mark private
+
+  flex pieces, make list
+  walk points
+    take point
+    pieces.push(text '{eval-expr(candidate, point)}')
+  back pieces.join(',')
+
+task verify-candidate-bounded
+  take specification
+    like task
+      take inputs, like list, like number
+      take output, like number
+      like boolean
+  take candidate, like expression
+  take arity, like number
+  take bound, like number
+  like prove-result
+
+  mark private
+
+  flex point, make list
+  flex index-value, 0
+  walk test
+    hook test, is-below(index-value, arity)
+    hook hold
+      point.push(subtract(0, bound))
+      save index-value, add(index-value, 1)
+
+  flex checked, 0
+  walk test
+    hook test, true
+    hook hold
+      save checked, add(checked, 1)
+      fork test, not(meets(specification, candidate, point))
+        hold
+          back
+            make prove-result
+              bind ok, false
+              bind counterexample, copy(point)
+              bind checked, checked
+      fork test, not(step-point(point, subtract(0, bound), bound))
+        hold
+          back
+            make prove-result
+              bind ok, true
+              bind counterexample, make list
+              bind checked, checked
+
+  back
+    make prove-result
+      bind ok, true
+      bind counterexample, make list
+      bind checked, checked
+
+# Synthesize a Term expression filling a typed hole from a specification using
+# CEGIS + observational-equivalence pruning + exact bounded verification over
+# `[-verification-bound, verification-bound]^arity`.
+task synthesize-hole-expression
+  take parameter-names, like list, like text
+  take specification
+    like task
+      take inputs, like list, like number
+      take output, like number
+      like boolean
+  take maximum-size, like number
+  take verification-bound, like number
+  like sygus-hole-result
+
+  firm arity, parameter-names.length
+  firm candidates, enumerate(maximum-size, arity)
+  flex counterexamples, make list
+
+  # Seed initial distinguishing points (zeros, ones, negatives, pairs)
+  flex seed-zero, make list
+  flex seed-one, make list
+  flex seed-neg, make list
+  flex index-value, 0
+  walk test
+    hook test, is-below(index-value, arity)
+    hook hold
+      seed-zero.push(0)
+      seed-one.push(add(index-value, 1))
+      seed-neg.push(subtract(0, add(index-value, 1)))
+      save index-value, add(index-value, 1)
+  counterexamples.push(seed-zero)
+  counterexamples.push(seed-one)
+  counterexamples.push(seed-neg)
+
+  flex total-considered, 0
+  flex total-pruned, 0
+  flex round, 0
+  firm round-limit, add(candidates.length, 16)
+
+  walk test
+    hook test, is-below(round, round-limit)
+    hook hold
+      flex seen-signatures, make hash
+      flex chosen-found, false
+      flex chosen-expression, constant-of(0)
+
+      walk candidates
+        take candidate
+        save total-considered, add(total-considered, 1)
+        firm signature, candidate-observation-key(candidate, counterexamples)
+        fork test, seen-signatures.has(signature)
+          hold
+            save total-pruned, add(total-pruned, 1)
+            turn next
+        save seen-signatures.{signature}, true
+
+        flex matches-all, true
+        walk counterexamples
+          take point
+          fork test, not(meets(specification, candidate, point))
+            hold
+              save matches-all, false
+              halt
+        fork test, matches-all
+          hold
+            save chosen-expression, candidate
+            save chosen-found, true
+            halt
+
+      fork test, not(chosen-found)
+        hold
+          back
+            make sygus-hole-result
+              bind found, false
+              bind expression-node, constant-of(0)
+              bind printed-term, ''
+              bind counterexamples, counterexamples
+              bind candidates-considered, total-considered
+              bind pruned-equivalent, total-pruned
+              bind bounded-verified, false
+              bind reason, text 'no expression up to size {maximum-size} satisfies all counterexamples'
+
+      # Exhaustively check candidate over [-verification-bound, verification-bound]^arity
+      firm verifier-outcome, verify-candidate-bounded(specification, chosen-expression, arity, verification-bound)
+
+      fork test, verifier-outcome.ok
+        hold
+          back
+            make sygus-hole-result
+              bind found, true
+              bind expression-node, chosen-expression
+              bind printed-term, show-expr(chosen-expression, parameter-names)
+              bind counterexamples, counterexamples
+              bind candidates-considered, total-considered
+              bind pruned-equivalent, total-pruned
+              bind bounded-verified, true
+              bind reason, text 'verified exhaustively over [-{verification-bound}, {verification-bound}]^{arity}'
+
+      # Shrink counterexample and refine
+      firm shrunk, minimize(specification, chosen-expression, verifier-outcome.counterexample)
+      counterexamples.push(shrunk)
+      save round, add(round, 1)
+
+  back
+    make sygus-hole-result
+      bind found, false
+      bind expression-node, constant-of(0)
+      bind printed-term, ''
+      bind counterexamples, counterexamples
+      bind candidates-considered, total-considered
+      bind pruned-equivalent, total-pruned
+      bind bounded-verified, false
+      bind reason, 'CEGIS hole synthesis reached round limit without converging'

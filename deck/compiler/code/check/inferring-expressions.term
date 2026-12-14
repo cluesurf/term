@@ -75,6 +75,7 @@ load ../parser/diagnostic
   find diagnose
   find diagnostic-input
   find diagnostic-name
+  find marker
   find span
   find nearest
 
@@ -155,8 +156,10 @@ load ./substitution
   find holds-loose-clash
   find is-width-clash
   find snapshot-substitution
+  find commit-substitution
   find rollback-substitution
   find unify-types-deep
+  find effective-value-args
 
 load ./type-transform
   find map-type-children
@@ -166,8 +169,15 @@ load ./type-relations
   find comparison-is-equal
   find effects-compatible
   find value-args-compare
+  find canonical-value-index-key
   find substitute-value-expression
   find substitute-type-value-args
+  find never-type
+  find is-never-type
+  find is-gradual-type
+  find is-text-index-type
+  find is-text-index-mismatch
+  find canonical-type-key
 
 load ./instance-search
   find instance-goal
@@ -785,6 +795,8 @@ task infer-wanted
   like inferred
 
   sift node
+    case call
+      back infer-call-with(st, node, env, wanted)
     case closure
       back infer-closure-with(st, node, env, wanted)
     case record
@@ -1552,13 +1564,350 @@ task arrange-arguments
   flex arranged-call, without-names(with-arguments(current, kept-args))
   back arranged-of(arranged-call, kept-args, left-out)
 
-# choose among same-arity overloads by the arguments' types: each candidate's
-# parameter types compared structurally
-# with the arguments' resolved types, a type variable or an unknown on either side
-# fitting anything. The unique fit
-# wins; among several, the ones that fit with no wildcard, and of those the LAST
-# definition (the per-environment shim
-# that loads after the shared signature it refines); none is refused (part 6)
+# Deterministic constraint-based specificity score for one overload candidate.
+# Higher exact/narrowed/bound counts and fewer coercions or arity slack win.
+form overload-score
+  link feasible, like boolean
+  link exact-count, like number
+  link narrowed-count, like number
+  link generic-count, like number
+  link coercion-count, like number
+  link bound-count, like number
+  link arity-slack, like number
+  link minimum-tier, like number
+
+# Whether `given` contains any unresolved inference variable anywhere inside it.
+task type-has-variable
+  take st, like infer-state
+  take given, like type
+
+  like boolean
+
+  mark private
+  mark roam
+
+  firm resolved, resolve-held(st, given)
+  sift resolved
+    case variable
+      back true
+    case array
+      link element
+      back type-has-variable(st, element)
+    case map
+      link key
+      link value
+      back or(type-has-variable(st, key), type-has-variable(st, value))
+    case named
+      link args
+      walk args
+        take argument-type
+        fork test, type-has-variable(st, argument-type)
+          hold
+            back true
+      back false
+    case function
+      link params
+      link result
+      walk params
+        take parameter-type
+        fork test, type-has-variable(st, parameter-type)
+          hold
+            back true
+      back type-has-variable(st, result)
+    miss back false
+
+# Verifies that all instantiated trait bounds of a candidate overload hold after
+# trial unification of its arguments.
+task overload-bounds-satisfied
+  take st, like infer-state
+  take bounds, like list, like type-bound
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(bounds.length, 0)
+    hold
+      back true
+  flex locals, make list
+  walk st.current-bounds
+    take enclosing-bound
+    firm enclosing-variable, resolve-deep(st, enclosing-bound.variable)
+    sift enclosing-variable
+      case variable
+        link enclosing-id
+        flex enclosing-arguments, make list
+        walk enclosing-bound.args
+          take extra-argument
+          enclosing-arguments.push(resolve-deep(st, extra-argument))
+        locals.push
+          make local-bound
+            bind var-id, enclosing-id
+            bind var-name, ''
+            bind mask, enclosing-bound.mask
+            bind args, enclosing-arguments
+            bind dict-var, 'trait-arg-{enclosing-bound.mask}-{enclosing-id}'
+      miss flex not-local-variable, 0
+  walk bounds
+    take bound
+    firm concrete, resolve-deep(st, bound.variable)
+    sift concrete
+      case unknown
+        turn next
+      case dynamic
+        turn next
+      miss flex check-bound, 0
+    flex goal-arguments, make list
+    goal-arguments.push(concrete)
+    walk bound.args
+      take extra-argument
+      goal-arguments.push(resolve-deep(st, extra-argument))
+    firm goal
+      make instance-goal
+        bind mask, bound.mask
+        bind args, goal-arguments
+    firm outcome, resolve-instance-outcome(st.search-table, goal, locals)
+    sift outcome.solution
+      case none
+        back false
+      case some
+        flex satisfied, 0
+  back true
+
+# Scores one `(argument, parameter)` pair BEFORE unification:
+#
+# - 4: exact concrete type match (including numeric width and text index kind)
+# - 3: narrowed match (bottom `never`, bounded generic, or structured generic like `list(t)`)
+# - 2: unconstrained generic parameter (`head t`)
+# - 1: coercion or gradual wildcard (`unknown`/`dynamic`, numeric width/float widening)
+# - 0: incompatible (e.g., cross-text-index clash)
+task score-overload-parameter
+  take st, like infer-state
+  take argument-type, like type
+  take parameter-type, like type
+  take bounded-ids
+    like hash
+      like number
+      like boolean
+
+  like number
+
+  mark private
+
+  firm argument-resolved, unfold-held(st, resolve-held(st, argument-type))
+  firm parameter-resolved, unfold-held(st, resolve-held(st, parameter-type))
+  fork test, is-text-index-mismatch(argument-resolved, parameter-resolved)
+    hold
+      back 0
+  fork test, is-never-type(argument-resolved)
+    hold
+      back 3
+  fork test, or(is-gradual-type(argument-resolved), is-gradual-type(parameter-resolved))
+    hold
+      back 1
+  sift parameter-resolved
+    case variable
+      link variable-id
+      fork test, bounded-ids.has(variable-id)
+        hold
+          back 3
+      back 2
+    miss flex concrete-parameter, 0
+  sift argument-resolved
+    case variable
+      back 2
+    miss flex concrete-argument, 0
+  fork test
+    and
+      not(type-has-variable(st, parameter-resolved))
+      is-equal(canonical-type-key(argument-resolved), canonical-type-key(parameter-resolved))
+    hold
+      back 4
+  fork test, type-has-variable(st, parameter-resolved)
+    hold
+      back 3
+  # Numeric width widening or number/float coercion is tier 1 (strictly below exact).
+  sift argument-resolved
+    case number
+      sift parameter-resolved
+        case number
+          back 1
+        case float
+          back 1
+        miss back 0
+    case float
+      sift parameter-resolved
+        case number
+          back 1
+        miss back 0
+    miss back 3
+
+# Scores one overload candidate transactionally without leaking substitution bindings.
+task score-overload-candidate
+  take st, like infer-state
+  take candidate, like text
+  take argument-types, like list, like type
+
+  like overload-score
+
+  mark private
+
+  firm infeasible
+    make overload-score
+      bind feasible, false
+      bind exact-count, 0
+      bind narrowed-count, 0
+      bind generic-count, 0
+      bind coercion-count, 0
+      bind bound-count, 0
+      bind arity-slack, 0
+      bind minimum-tier, 0
+  fork test, not(st.functions.has(candidate))
+    hold
+      back infeasible
+  firm signature, st.functions.get(candidate)
+  fork test
+    or
+      is-below(argument-types.length, signature.min-args)
+      is-above(argument-types.length, signature.params.length)
+    hold
+      back infeasible
+
+  firm snapshot, snapshot-substitution(st.sub)
+  firm instance, instantiate(signature, st.sub)
+  flex bounded-ids
+    like hash
+      like number
+      like boolean
+    make hash
+  walk instance.bounds
+    take bound
+    firm bound-variable, resolve-held(st, bound.variable)
+    sift bound-variable
+      case variable
+        link variable-id
+        save bounded-ids.{variable-id}, true
+      miss flex concrete-bound, 0
+
+  flex exact-count, 0
+  flex narrowed-count, 0
+  flex generic-count, 0
+  flex coercion-count, 0
+  flex minimum-tier, 4
+  flex feasible, true
+  flex position-index, 0
+
+  walk argument-types
+    take argument-type
+    firm parameter-type, get(instance.params, position-index)
+    firm tier, score-overload-parameter(st, argument-type, parameter-type, bounded-ids)
+    fork test, is-equal(tier, 0)
+      hold
+        save feasible, false
+        halt
+    fork test, is-below(tier, minimum-tier)
+      hold
+        save minimum-tier, tier
+    fork test, is-equal(tier, 4)
+      hold
+        save exact-count, add(exact-count, 1)
+    fork test, is-equal(tier, 3)
+      hold
+        save narrowed-count, add(narrowed-count, 1)
+    fork test, is-equal(tier, 2)
+      hold
+        save generic-count, add(generic-count, 1)
+    fork test, is-equal(tier, 1)
+      hold
+        save coercion-count, add(coercion-count, 1)
+    firm argument-resolved, unfold-held(st, resolve-held(st, argument-type))
+    firm parameter-resolved, unfold-held(st, resolve-held(st, parameter-type))
+    fork test, not(is-never-type(argument-resolved))
+      hold
+        fork test
+          and
+            not(fits-type(st, argument-resolved, parameter-resolved))
+            not(unify-types-deep(st.sub, argument-resolved, parameter-resolved))
+          hold
+            save feasible, false
+            halt
+        unify-types-deep(st.sub, argument-resolved, parameter-resolved)
+    save position-index, add(position-index, 1)
+
+  fork test, and(feasible, not(overload-bounds-satisfied(st, instance.bounds)))
+    hold
+      save feasible, false
+
+  firm bound-count, instance.bounds.length
+  firm arity-slack, subtract(signature.params.length, argument-types.length)
+  rollback-substitution(st.sub, snapshot)
+
+  fork test, not(feasible)
+    hold
+      back infeasible
+  back
+    make overload-score
+      bind feasible, true
+      bind exact-count, exact-count
+      bind narrowed-count, narrowed-count
+      bind generic-count, generic-count
+      bind coercion-count, coercion-count
+      bind bound-count, bound-count
+      bind arity-slack, arity-slack
+      bind minimum-tier, minimum-tier
+
+# Lexicographic specificity comparator: 1 if `left` strictly dominates `right`,
+# -1 if `right` strictly dominates `left`, 0 if tied.
+task compare-overload-scores
+  take left, like overload-score
+  take right, like overload-score
+
+  like number
+
+  mark private
+
+  fork test, is-above(left.exact-count, right.exact-count)
+    hold
+      back 1
+  fork test, is-below(left.exact-count, right.exact-count)
+    hold
+      back -1
+  fork test, is-above(left.narrowed-count, right.narrowed-count)
+    hold
+      back 1
+  fork test, is-below(left.narrowed-count, right.narrowed-count)
+    hold
+      back -1
+  fork test, is-above(left.bound-count, right.bound-count)
+    hold
+      back 1
+  fork test, is-below(left.bound-count, right.bound-count)
+    hold
+      back -1
+  fork test, is-below(left.coercion-count, right.coercion-count)
+    hold
+      back 1
+  fork test, is-above(left.coercion-count, right.coercion-count)
+    hold
+      back -1
+  fork test, is-below(left.arity-slack, right.arity-slack)
+    hold
+      back 1
+  fork test, is-above(left.arity-slack, right.arity-slack)
+    hold
+      back -1
+  fork test, is-above(left.minimum-tier, right.minimum-tier)
+    hold
+      back 1
+  fork test, is-below(left.minimum-tier, right.minimum-tier)
+    hold
+      back -1
+  back 0
+
+# Choose among same-arity overloads by deterministic constraint-based specificity
+# scoring (exact > narrowed/bounded/structured-generic > unconstrained generic >
+# coercion/gradual), verifying trait bounds transactionally and attaching candidate
+# definition spans on genuine ambiguity ties.
 task choose-overload
   take st, like infer-state
   take node, like expression
@@ -1594,47 +1943,61 @@ task choose-overload
   fork test, is-unequal(picked, '')
     hold
       back with-callee(current, renamed-variable(callee-of(current), picked))
-  flex fitting, make list
+
+  flex best-pool, make list
+  flex best-score
+    make overload-score
+      bind feasible, false
+      bind exact-count, 0
+      bind narrowed-count, 0
+      bind generic-count, 0
+      bind coercion-count, 0
+      bind bound-count, 0
+      bind arity-slack, 0
+      bind minimum-tier, 0
 
   walk candidates
     take candidate
-    fork test, st.functions.has(candidate)
+    firm score, score-overload-candidate(st, candidate, arg-types)
+    fork test, score.feasible
       hold
-        flex signature, st.functions.get(candidate)
-        fork test
-          and is-minimum(arg-types.length, signature.min-args)
-            is-maximum(arg-types.length, signature.params.length)
+        fork test, not(best-score.feasible)
           hold
-            flex instance, instantiate(signature, st.sub)
-            fork test, all-fit(st, arg-types, instance.params)
+            save best-score, score
+            flex fresh-pool, make list
+            fresh-pool.push(candidate)
+            save best-pool, fresh-pool
+          miss
+            firm ordering, compare-overload-scores(score, best-score)
+            fork test, is-above(ordering, 0)
               hold
-                push(fitting, candidate)
-  fork test, is-equal(fitting.length, 1)
+                save best-score, score
+                flex replaced-pool, make list
+                replaced-pool.push(candidate)
+                save best-pool, replaced-pool
+              miss
+                fork test, is-equal(ordering, 0)
+                  hold
+                    best-pool.push(candidate)
+
+  fork test, is-equal(best-pool.length, 1)
     hold
       back
-        with-callee(current, renamed-variable(callee-of(current), get(fitting, 0)))
-  fork test, is-above(fitting.length, 1)
+        with-callee(current, renamed-variable(callee-of(current), get(best-pool, 0)))
+  fork test, is-above(best-pool.length, 1)
     hold
-      flex exact, make list
-      walk fitting
-        take candidate
-        flex instance, instantiate(st.functions.get(candidate), st.sub)
-        fork test, all-exact(st, arg-types, instance.params)
-          hold
-            push(exact, candidate)
-      flex pool, fitting
-      fork test, is-above(exact.length, 0)
-        hold
-          save pool, exact
+      flex pool, best-pool
       flex chosen, get(pool, subtract(pool.length, 1))
       save current
         with-callee(current, renamed-variable(callee-of(current), chosen))
-      # a tie is refused, naming every definition it could be: on by default since
-      # D10
+      # a tie is refused, naming every definition and attaching each candidate's
+      # definition span as a diagnostic marker: on by default since D10
       fork test, and(is-above(pool.length, 1), refuses-ambiguous(st.switches))
         hold
           flex written, strip-overload-suffix(chosen)
           flex each, make list
+          flex candidate-markers, make list
+          flex candidate-number, 1
           walk pool
             take candidate
             flex shown, make list
@@ -1649,12 +2012,27 @@ task choose-overload
                 save where, ' in {defined}'
             flex shown-listed, shown.join(', ')
             push(each, '({shown-listed}){where}')
+            fork test, st.function-spans.has(candidate)
+              hold
+                candidate-markers.push
+                  make marker
+                    bind span, st.function-spans.get(candidate)
+                    bind label, 'candidate {candidate-number}: {written}({shown-listed})'
+            save candidate-number, add(candidate-number, 1)
           flex each-listed, each.join(' and ')
-          say-hinted st
-            make type-mismatch
-            expression-span(current)
-            'ambiguous call: {pool.length} definitions of "{written}" fit these arguments equally, {each-listed}, and the last one would run'
-            'give the argument a type where it is made, or name the definition apart'
+          firm ambiguity-input
+            make diagnostic-input
+              bind file, st.current-file
+              bind span, expression-span(current)
+              bind message
+                make some
+                  'ambiguous call: {pool.length} definitions of "{written}" fit these arguments equally, {each-listed}, and the last one would run'
+              bind hint
+                make some
+                  'give the argument a type where it is made, or name the definition apart'
+              bind markers, make some, candidate-markers
+          firm ambiguity-kind, make type-mismatch
+          st.diagnostics.push(diagnose(ambiguity-kind, ambiguity-input))
       back current
   flex shown, make list
 
@@ -1910,6 +2288,26 @@ task filter-candidates-by-arity
     hold
       back matching
   back candidates
+
+task filter-self-method-candidates
+  take st, like infer-state
+  take candidates, like list, like text
+
+  like list, like text
+
+  mark private
+
+  flex matched, make list
+
+  walk candidates
+    take candidate
+    fork test, st.functions.has(candidate)
+      hold
+        flex signature, st.functions.get(candidate)
+        fork test, is-equal(text-at(signature.names, 0), 'self')
+          hold
+            push(matched, candidate)
+  back matched
 
 task format-candidate-ids
   take st, like infer-state
@@ -2251,9 +2649,12 @@ task resolve-member-method
       # native map / list collections
       fork test, or(is-equal(owner, 'hash'), is-equal(owner, 'list'))
         hold
+          flex self-candidates
+            filter-self-method-candidates st
+              method-candidates-of(st, owner, method-name)
           flex candidates
             filter-candidates-by-arity st
-              method-candidates-of(st, owner, method-name)
+              self-candidates
               total-arity
           fork test, is-above(candidates.length, 1)
             hold
@@ -2337,9 +2738,12 @@ task resolve-member-method
           fork test, target-fields.has(method-name)
             hold
               back unhandled-member-bind(current)
+      flex self-candidates
+        filter-self-method-candidates st
+          method-candidates-of(st, owner, method-name)
       flex form-candidates
         filter-candidates-by-arity st
-          method-candidates-of(st, owner, method-name)
+          self-candidates
           total-arity
       fork test, is-above(form-candidates.length, 1)
         hold
@@ -6400,6 +6804,550 @@ task check-exception-match
       back node
     miss back node
 
+# a single surface value-index equation `left == right`
+form surface-index-equation
+  link left, like expression
+  link right, like expression
+
+# result of unifying a match subject's value indices against a variant's output indices
+form surface-index-unification
+  link compatible, like boolean
+  link substitutions
+    like hash
+      like text
+      like expression
+
+# whether variable `target-name` occurs free anywhere inside surface expression `node`
+task surface-index-contains-variable
+  take node, like expression
+  take target-name, like text
+
+  like boolean
+
+  mark private
+  mark roam
+
+  sift node
+    case variable
+      link name, name variable-name
+      back is-equal(variable-name, target-name)
+    case unary
+      link operand, name unary-operand
+      back surface-index-contains-variable(unary-operand, target-name)
+    case binary
+      link left, name binary-left
+      link right, name binary-right
+      back
+        or
+          surface-index-contains-variable(binary-left, target-name)
+          surface-index-contains-variable(binary-right, target-name)
+    case call
+      link callee, name call-callee
+      link args, name call-arguments
+      fork test, surface-index-contains-variable(call-callee, target-name)
+        hold
+          back true
+      walk call-arguments
+        take argument-item
+        fork test, surface-index-contains-variable(argument-item, target-name)
+          hold
+            back true
+      back false
+    case record
+      link fields, name record-fields
+      link positional, name record-positional
+      walk record-fields
+        take field-item
+        fork test, surface-index-contains-variable(field-item.value, target-name)
+          hold
+            back true
+      walk record-positional
+        take position-item
+        fork test, surface-index-contains-variable(position-item, target-name)
+          hold
+            back true
+      back false
+    miss back false
+
+# whether any unmapped `#ctor:` placeholder variable remains in `node`
+task surface-index-has-constructor-placeholder
+  take node, like expression
+
+  like boolean
+
+  mark private
+  mark roam
+
+  sift node
+    case variable
+      link name, name variable-name
+      back starts-with(variable-name, '#ctor:')
+    case unary
+      link operand, name unary-operand
+      back surface-index-has-constructor-placeholder(unary-operand)
+    case binary
+      link left, name binary-left
+      link right, name binary-right
+      back
+        or
+          surface-index-has-constructor-placeholder(binary-left)
+          surface-index-has-constructor-placeholder(binary-right)
+    case call
+      link callee, name call-callee
+      link args, name call-arguments
+      fork test, surface-index-has-constructor-placeholder(call-callee)
+        hold
+          back true
+      walk call-arguments
+        take argument-item
+        fork test, surface-index-has-constructor-placeholder(argument-item)
+          hold
+            back true
+      back false
+    case record
+      link fields, name record-fields
+      link positional, name record-positional
+      walk record-fields
+        take field-item
+        fork test, surface-index-has-constructor-placeholder(field-item.value)
+          hold
+            back true
+      walk record-positional
+        take position-item
+        fork test, surface-index-has-constructor-placeholder(position-item)
+          hold
+            back true
+      back false
+    miss back false
+
+# whether `target-name` occurs strictly underneath a constructor spine in `node`
+# (acyclic inductive well-foundedness: `x == succ(x)` is impossible)
+task surface-index-occurs-under-constructor
+  take st, like infer-state
+  take target-name, like text
+  take node, like expression
+  take under-constructor, like boolean
+  take depth, like number
+
+  like boolean
+
+  mark private
+  mark roam
+
+  fork test, is-maximum(depth, 0)
+    hold
+      back false
+  sift node
+    case variable
+      link name, name variable-name
+      back and(under-constructor, is-equal(variable-name, target-name))
+    case record
+      link name, name record-name
+      link fields, name record-fields
+      link positional, name record-positional
+      fork test, or(st.variant-enum.has(record-name), st.records.has(record-name))
+        hold
+          walk record-fields
+            take field-item
+            fork test
+              surface-index-occurs-under-constructor st
+                target-name
+                field-item.value
+                true
+                subtract(depth, 1)
+              hold
+                back true
+          walk record-positional
+            take position-item
+            fork test
+              surface-index-occurs-under-constructor st
+                target-name
+                position-item
+                true
+                subtract(depth, 1)
+              hold
+                back true
+      back false
+    miss back false
+
+# whether `node` has a rigid concrete literal or known constructor head
+task is-surface-concrete-head
+  take st, like infer-state
+  take node, like expression
+
+  like boolean
+
+  mark private
+
+  sift node
+    case integer
+      back true
+    case boolean
+      back true
+    case string
+      back true
+    case unit
+      back true
+    case record
+      link name, name record-name
+      back or(st.variant-enum.has(record-name), st.records.has(record-name))
+    miss back false
+
+# apply one variable substitution `target -> replacement` across remaining
+# worklist equations and all previously solved substitutions
+task apply-surface-index-binding
+  take worklist, like list, like surface-index-equation
+  take start-index, like number
+  take solved
+    like hash
+      like text
+      like expression
+  take target, like text
+  take replacement, like expression
+
+  mark private
+
+  flex single
+    like hash
+      like text
+      like expression
+    make hash
+  save single.{target}, replacement
+  flex index, start-index
+  walk test
+    hook test, is-below(index, worklist.length)
+    hook hold
+      firm current, get(worklist, index)
+      firm updated
+        make surface-index-equation
+          bind left, substitute-value-expression(current.left, single)
+          bind right, substitute-value-expression(current.right, single)
+      save worklist.{index}, updated
+      save index, add(index, 1)
+  flex solved-keys, make list
+  walk solved.keys()
+    take solved-key
+    push(solved-keys, solved-key)
+  walk solved-keys
+    take solved-key
+    save solved.{solved-key}, substitute-value-expression(solved.get(solved-key), single)
+  save solved.{target}, replacement
+
+# first-order unification over surface dependent value indices:
+# detects constructor disjointness, nested constructor conflicts, cross-index
+# contradictions (`eq-refl(w, w)` against `nateq[zero, succ(k)]`), and occurs
+# cycles (`x == succ(x)`), while computing outer-variable refinements for arms
+task unify-surface-index-equations
+  take st, like infer-state
+  take initial, like list, like surface-index-equation
+
+  like surface-index-unification
+
+  mark private
+
+  flex worklist, make list
+  walk initial
+    take equation
+    push(worklist, equation)
+  flex solved
+    like hash
+      like text
+      like expression
+    make hash
+  flex cursor, 0
+  flex steps, 0
+
+  walk test
+    hook test, and(is-below(cursor, worklist.length), is-below(steps, 256))
+    hook hold
+      firm current, get(worklist, cursor)
+      save cursor, add(cursor, 1)
+      save steps, add(steps, 1)
+      firm left, current.left
+      firm right, current.right
+      # 1. Deletion on canonically equal index terms
+      fork test, is-equal(canonical-value-index-key(left), canonical-value-index-key(right))
+        hold
+          turn next
+      # 2. Variable-variable equation: prefer solving outer variables in terms of `#ctor:` variables
+      flex left-variable-name, ''
+      flex right-variable-name, ''
+      sift left
+        case variable
+          link name, name found-left-variable
+          save left-variable-name, found-left-variable
+        miss flex not-left-variable, 0
+      sift right
+        case variable
+          link name, name found-right-variable
+          save right-variable-name, found-right-variable
+        miss flex not-right-variable, 0
+      fork test, and(is-unequal(left-variable-name, ''), is-unequal(right-variable-name, ''))
+        hold
+          fork test, is-equal(left-variable-name, right-variable-name)
+            hold
+              turn next
+          firm left-is-constructor, starts-with(left-variable-name, '#ctor:')
+          firm right-is-constructor, starts-with(right-variable-name, '#ctor:')
+          fork test, and(left-is-constructor, not(right-is-constructor))
+            hold
+              apply-surface-index-binding(worklist, cursor, solved, right-variable-name, left)
+            miss
+              apply-surface-index-binding(worklist, cursor, solved, left-variable-name, right)
+          turn next
+      # 3. Left variable vs non-variable
+      fork test, is-unequal(left-variable-name, '')
+        hold
+          fork test, surface-index-occurs-under-constructor(st, left-variable-name, right, false, 64)
+            hold
+              back
+                make surface-index-unification
+                  bind compatible, false
+                  bind substitutions, solved
+          fork test, not(surface-index-contains-variable(right, left-variable-name))
+            hold
+              apply-surface-index-binding(worklist, cursor, solved, left-variable-name, right)
+          turn next
+      # 4. Right variable vs non-variable
+      fork test, is-unequal(right-variable-name, '')
+        hold
+          fork test, surface-index-occurs-under-constructor(st, right-variable-name, left, false, 64)
+            hold
+              back
+                make surface-index-unification
+                  bind compatible, false
+                  bind substitutions, solved
+          fork test, not(surface-index-contains-variable(left, right-variable-name))
+            hold
+              apply-surface-index-binding(worklist, cursor, solved, right-variable-name, left)
+          turn next
+      # 5. Constructor and literal disjointness & injectivity decomposition
+      sift left
+        case record
+          link name, name left-name
+          link fields, name left-fields
+          link positional, name left-positional
+          sift right
+            case record
+              link name, name right-name
+              link fields, name right-fields
+              link positional, name right-positional
+              fork test
+                and
+                  or(st.variant-enum.has(left-name), st.records.has(left-name))
+                  or(st.variant-enum.has(right-name), st.records.has(right-name))
+                hold
+                  fork test, is-unequal(left-name, right-name)
+                    hold
+                      back
+                        make surface-index-unification
+                          bind compatible, false
+                          bind substitutions, solved
+                  flex left-positional-list, make list
+                  walk left-positional
+                    take item
+                    push(left-positional-list, item)
+                  flex right-positional-list, make list
+                  walk right-positional
+                    take item
+                    push(right-positional-list, item)
+                  fork test
+                    and(is-above(left-positional-list.length, 0), is-equal(left-positional-list.length, right-positional-list.length))
+                    hold
+                      flex position-index, 0
+                      walk test
+                        hook test, is-below(position-index, left-positional-list.length)
+                        hook hold
+                          push worklist
+                            make surface-index-equation
+                              bind left, get(left-positional-list, position-index)
+                              bind right, get(right-positional-list, position-index)
+                          save position-index, add(position-index, 1)
+                  fork test
+                    and(is-above(left-fields.length, 0), is-above(right-fields.length, 0))
+                    hold
+                      walk left-fields
+                        take left-field
+                        walk right-fields
+                          take right-field
+                          fork test, is-equal(left-field.name, right-field.name)
+                            hold
+                              push worklist
+                                make surface-index-equation
+                                  bind left, left-field.value
+                                  bind right, right-field.value
+                  fork test
+                    and
+                      is-above(left-fields.length, 0)
+                      and(is-equal(right-fields.length, 0), is-equal(left-fields.length, right-positional-list.length))
+                    hold
+                      flex field-index, 0
+                      walk left-fields
+                        take left-field
+                        push worklist
+                          make surface-index-equation
+                            bind left, left-field.value
+                            bind right, get(right-positional-list, field-index)
+                        save field-index, add(field-index, 1)
+                  fork test
+                    and
+                      is-equal(left-fields.length, 0)
+                      and(is-above(right-fields.length, 0), is-equal(left-positional-list.length, right-fields.length))
+                    hold
+                      flex field-index, 0
+                      walk right-fields
+                        take right-field
+                        push worklist
+                          make surface-index-equation
+                            bind left, get(left-positional-list, field-index)
+                            bind right, right-field.value
+                        save field-index, add(field-index, 1)
+            miss
+              fork test, and(is-surface-concrete-head(st, left), is-surface-concrete-head(st, right))
+                hold
+                  back
+                    make surface-index-unification
+                      bind compatible, false
+                      bind substitutions, solved
+        case integer
+          link value, name left-integer
+          sift right
+            case integer
+              link value, name right-integer
+              fork test, is-unequal(left-integer, right-integer)
+                hold
+                  back
+                    make surface-index-unification
+                      bind compatible, false
+                      bind substitutions, solved
+            miss
+              fork test, is-surface-concrete-head(st, right)
+                hold
+                  back
+                    make surface-index-unification
+                      bind compatible, false
+                      bind substitutions, solved
+        case boolean
+          link value, name left-boolean
+          sift right
+            case boolean
+              link value, name right-boolean
+              fork test, is-unequal(left-boolean, right-boolean)
+                hold
+                  back
+                    make surface-index-unification
+                      bind compatible, false
+                      bind substitutions, solved
+            miss
+              fork test, is-surface-concrete-head(st, right)
+                hold
+                  back
+                    make surface-index-unification
+                      bind compatible, false
+                      bind substitutions, solved
+        case string
+          link value, name left-string
+          sift right
+            case string
+              link value, name right-string
+              fork test, is-unequal(left-string, right-string)
+                hold
+                  back
+                    make surface-index-unification
+                      bind compatible, false
+                      bind substitutions, solved
+            miss
+              fork test, is-surface-concrete-head(st, right)
+                hold
+                  back
+                    make surface-index-unification
+                      bind compatible, false
+                      bind substitutions, solved
+        miss flex stuck-index-equation, 0
+  back
+    make surface-index-unification
+      bind compatible, true
+      bind substitutions, solved
+
+# extract the effective dependent value indices of a match subject's type
+task surface-subject-value-indices
+  take st, like infer-state
+  take subject-type, like type
+
+  like list, like expression
+
+  mark private
+
+  flex out, make list
+  firm resolved, unfold-held(st, resolve-held(st, subject-type))
+  sift resolved
+    case named
+      link name, name subject-name
+      link value-args, name subject-value-args
+      flex raw-values, make list
+      walk subject-value-args
+        take value-arg
+        push(raw-values, value-arg)
+      back effective-value-args(st.sub, subject-name, raw-values)
+    miss back out
+
+# build hygienically renamed surface index equations pairing variant output indices
+# (with variant fields renamed to `#ctor:<field>`) against the subject's indices
+task build-variant-index-equations
+  take st, like infer-state
+  take family, like text
+  take variant, like text
+  take subject-values, like list, like expression
+  take at, like span
+
+  like list, like surface-index-equation
+
+  mark private
+
+  flex equations, make list
+  fork test, is-equal(subject-values.length, 0)
+    hold
+      back equations
+  firm pair-key, '{family}/{variant}'
+  fork test, not(st.variant-index-values.has(pair-key))
+    hold
+      back equations
+  firm variant-values, st.variant-index-values.get(pair-key)
+  flex constructor-rename
+    like hash
+      like text
+      like expression
+    make hash
+  fork test, st.case-fields.has(pair-key)
+    hold
+      walk st.case-fields.get(pair-key).keys()
+        take field-name
+        save constructor-rename.{field-name}
+          make expression.variable
+            bind name, '#ctor:{field-name}'
+            bind span, at
+    miss
+      fork test, st.variant-fields.has(variant)
+        hold
+          walk st.variant-fields.get(variant).keys()
+            take field-name
+            save constructor-rename.{field-name}
+              make expression.variable
+                bind name, '#ctor:{field-name}'
+                bind span, at
+  flex index, 0
+  walk test
+    hook test, and(is-below(index, subject-values.length), is-below(index, variant-values.length))
+    hook hold
+      firm instantiated-variant
+        substitute-value-expression(get(variant-values, index), constructor-rename)
+      push equations
+        make surface-index-equation
+          bind left, instantiated-variant
+          bind right, get(subject-values, index)
+      save index, add(index, 1)
+  back equations
+
 # the head name of each value index of a family's subject, `''` where an index is no
 # construction
 task subject-heads-of
@@ -6426,42 +7374,48 @@ task subject-heads-of
     miss flex nothing, 0
   back out
 
-# INVERSION: when the subject is an indexed family at a constructor-headed index
-# (`vec (succ n)`), a variant whose
-# output-index head differs at some position where both are constructor-headed is
-# impossible there and may be omitted
+# INVERSION: a variant of an indexed family is unreachable whenever its output
+# indices cannot unify with the subject's indices (head mismatch, nested constructor
+# conflict, cross-index contradiction like `eq-refl(w, w)` against `nateq[zero, succ(k)]`,
+# or occurs-check cycle `x == succ(x)`), so impossible variants may be omitted
 task variant-reachable
   take st, like infer-state
   take family, like text
   take variant, like text
+  take subject-type, like type
   take subject-heads, like list, like text
+  take at, like span
 
   like boolean
 
   mark private
 
-  fork test, not(st.family-variant-index-head.has(family))
+  fork test, st.family-variant-index-head.has(family)
     hold
-      back true
-  flex index-heads, st.family-variant-index-head.get(family)
-
-  fork test, not(index-heads.has(variant))
+      flex index-heads, st.family-variant-index-head.get(family)
+      fork test, index-heads.has(variant)
+        hold
+          flex head-at, 0
+          walk index-heads.get(variant)
+            take variant-head
+            flex subject-head, ''
+            fork test, is-below(head-at, subject-heads.length)
+              hold
+                save subject-head, get(subject-heads, head-at)
+            fork test
+              and and(is-unequal(variant-head, ''), is-unequal(subject-head, ''))
+                is-unequal(variant-head, subject-head)
+              hold
+                back false
+            save head-at, add(head-at, 1)
+  firm subject-values, surface-subject-value-indices(st, subject-type)
+  firm equations, build-variant-index-equations(st, family, variant, subject-values, at)
+  fork test, is-above(equations.length, 0)
     hold
-      back true
-  flex at, 0
-
-  walk index-heads.get(variant)
-    take variant-head
-    flex subject-head, ''
-    fork test, is-below(at, subject-heads.length)
-      hold
-        save subject-head, get(subject-heads, at)
-    fork test
-      and and(is-unequal(variant-head, ''), is-unequal(subject-head, ''))
-        is-unequal(variant-head, subject-head)
-      hold
-        back false
-    save at, add(at, 1)
+      firm outcome, unify-surface-index-equations(st, equations)
+      fork test, not(outcome.compatible)
+        hold
+          back false
   back true
 
 # the file recorded on a span, or empty text when none is carried
@@ -6874,7 +7828,7 @@ task enum-closes
         take variant
         fork test
           and not(contains(covered, variant))
-            variant-reachable(st, enum-name, variant, subject-heads)
+            variant-reachable(st, enum-name, variant, subject-type, subject-heads, at)
           hold
             push(missing, variant)
             fork test, contains(guarded-labels, variant)
@@ -7058,6 +8012,132 @@ task checked-arms
                   hold
                     save fields, make some, st.records.get(label)
     flex inner, copy-env(env)
+    flex branch-result, result
+    flex family-owner, subject-name
+    fork test, and(is-equal(family-owner, ''), st.variant-enum.has(label))
+      hold
+        save family-owner, st.variant-enum.get(label)
+    flex arm-field-to-local
+      like hash
+        like text
+        like expression
+      make hash
+    flex constructor-to-local
+      like hash
+        like text
+        like expression
+      make hash
+    flex has-field-renames, false
+    flex mapped-locals, make list
+    sift fields
+      case some
+        link arm-fields
+        flex field-names, make list
+        walk arm-fields.keys()
+          take field-name
+          push(field-names, field-name)
+          firm default-constructor-key, '#ctor:{field-name}'
+          save constructor-to-local.{default-constructor-key}
+            make expression.variable
+              bind name, field-name
+              bind span, at
+        flex binds, binds-of(branch)
+        flex bind-fields, bind-fields-of(branch)
+        check-arm-link-fields(st, label, field-names, branch, at)
+        save mapped-locals, arm-locals-mapped(field-names, binds, bind-fields)
+        walk mapped-locals
+          take pair
+          firm local-variable
+            make expression.variable
+              bind name, pair.local
+              bind span, at
+          firm mapped-field-key, pair.field
+          firm mapped-constructor-key, '#ctor:{mapped-field-key}'
+          save arm-field-to-local.{mapped-field-key}, local-variable
+          save constructor-to-local.{mapped-constructor-key}, local-variable
+          fork test, is-unequal(pair.field, pair.local)
+            hold
+              save has-field-renames, true
+      case none
+        flex no-arm-fields, 0
+    # Dependent index refinement: unify the subject's value indices against this
+    # variant's output indices, then apply outer-variable refinements to outer
+    # locals in `inner` (before binding arm locals) and to `branch-result`.
+    flex arm-field-refinements
+      like hash
+        like text
+        like expression
+      make hash
+    flex has-arm-field-refinements, false
+    fork test, is-unequal(family-owner, '')
+      hold
+        firm subject-values, surface-subject-value-indices(st, subject-type)
+        firm index-equations
+          build-variant-index-equations(st, family-owner, label, subject-values, at)
+        fork test, is-above(index-equations.length, 0)
+          hold
+            firm unified-indices, unify-surface-index-equations(st, index-equations)
+            fork test, unified-indices.compatible
+              hold
+                flex outer-refinements
+                  like hash
+                    like text
+                    like expression
+                  make hash
+                flex has-outer-refinements, false
+                walk unified-indices.substitutions.keys()
+                  take substitution-key
+                  firm resolved-right
+                    substitute-value-expression
+                      unified-indices.substitutions.get(substitution-key)
+                      constructor-to-local
+                  fork test, not(surface-index-has-constructor-placeholder(resolved-right))
+                    hold
+                      fork test, starts-with(substitution-key, '#ctor:')
+                        hold
+                          fork test, constructor-to-local.has(substitution-key)
+                            hold
+                              sift constructor-to-local.get(substitution-key)
+                                case variable
+                                  link name, name local-target
+                                  fork test
+                                    and
+                                      not(surface-index-contains-variable(resolved-right, local-target))
+                                      is-unequal(canonical-value-index-key(resolved-right), 'var:{local-target}')
+                                    hold
+                                      save arm-field-refinements.{local-target}, resolved-right
+                                      save has-arm-field-refinements, true
+                                miss flex non-variable-local, 0
+                        miss
+                          fork test, is-unequal(canonical-value-index-key(resolved-right), 'var:{substitution-key}')
+                            hold
+                              save outer-refinements.{substitution-key}, resolved-right
+                              save has-outer-refinements, true
+                fork test, has-outer-refinements
+                  hold
+                    flex inner-keys, make list
+                    walk inner.keys()
+                      take inner-key
+                      push(inner-keys, inner-key)
+                    walk inner-keys
+                      take inner-key
+                      firm existing-scheme, inner.get(inner-key)
+                      fork test, is-equal(existing-scheme.vars.length, 0)
+                        hold
+                          firm refined-local-type
+                            substitute-type-value-args
+                              resolve-held(st, existing-scheme.type)
+                              outer-refinements
+                          flex empty-vars, make list
+                          save inner.{inner-key}
+                            make scheme
+                              bind vars, empty-vars
+                              bind type, refined-local-type
+                              bind binding, existing-scheme.binding
+                    save branch-result
+                      substitute-type-value-args
+                        resolve-held(st, result)
+                        outer-refinements
     sift fields
       case some
         link arm-fields
@@ -7078,14 +8158,7 @@ task checked-arms
             hold
               save arg-map.{param}, get(subject-args, param-at)
           save param-at, add(param-at, 1)
-        flex field-names, make list
-        walk arm-fields.keys()
-          take field-name
-          push(field-names, field-name)
-        flex binds, binds-of(branch)
-        flex bind-fields, bind-fields-of(branch)
-        check-arm-link-fields(st, label, field-names, branch, at)
-        walk arm-locals-mapped(field-names, binds, bind-fields)
+        walk mapped-locals
           take pair
           flex local, pair.local
           flex field, pair.field
@@ -7110,8 +8183,16 @@ task checked-arms
                     at
                     '"case {label}" binds its field "{field}" as "{local}", which hides the "{local}" already in scope for the whole arm'
                     'bind the field under a different local name with `link {field}, name <local>`, or rename the outer "{local}"'
-          save inner.{local}
-            plain-scheme(st, seed-given-type(st, arm-fields.get(field), arg-map))
+          flex seeded-field-type, seed-given-type(st, arm-fields.get(field), arg-map)
+          fork test, has-field-renames
+            hold
+              save seeded-field-type
+                substitute-type-value-args(seeded-field-type, arm-field-to-local)
+          fork test, has-arm-field-refinements
+            hold
+              save seeded-field-type
+                substitute-type-value-args(seeded-field-type, arm-field-refinements)
+          save inner.{local}, plain-scheme(st, seeded-field-type)
           # the name IS the field for the whole arm, so a path off it is the field's
           # own
           fork test, is-equal(local, subject-var)
@@ -7119,7 +8200,7 @@ task checked-arms
               st.narrowing.remove(subject-var)
       case none
         flex nothing, 0
-    save branch.body, check-body-at(st, branch.body, inner, result, in-tail)
+    save branch.body, check-body-at(st, branch.body, inner, branch-result, in-tail)
     push(checked, branch)
     # preserve outer narrowings that survived this arm; drop any outer narrowing
     # reassigned inside it
@@ -8523,17 +9604,25 @@ task fits-type
           fork test, is-unequal(a-name, p-name)
             hold
               back false
-          flex left-values, make list
-          walk a-values
-            take value-expression
-            push(left-values, value-expression)
-          flex right-values, make list
-          walk p-values
-            take value-expression
-            push(right-values, value-expression)
-          fork test, not(comparison-is-equal(value-args-compare(left-values, right-values)))
+          firm is-universe-sort
+            or
+              or(is-equal(a-name, 'type'), is-equal(a-name, 'sort'))
+              or(is-equal(a-name, 'hold'), is-equal(a-name, 'rank'))
+          fork test, not(is-universe-sort)
             hold
-              back false
+              flex raw-left-values, make list
+              walk a-values
+                take value-expression
+                push(raw-left-values, value-expression)
+              flex raw-right-values, make list
+              walk p-values
+                take value-expression
+                push(raw-right-values, value-expression)
+              flex left-values, effective-value-args(st.sub, a-name, raw-left-values)
+              flex right-values, effective-value-args(st.sub, p-name, raw-right-values)
+              fork test, not(comparison-is-equal(value-args-compare(left-values, right-values)))
+                hold
+                  back false
           fork test, is-unequal(a-args.length, p-args.length)
             hold
               back false
@@ -8936,7 +10025,9 @@ task infer-expression
       back infer-closure-with(st, node, env, make none)
 
 # a conditional expression inferred with an optional contextual expected type pushed
-# into every branch value and the `otherwise` expression
+# into every branch value and the `otherwise` expression; diverging `never` branches
+# satisfy any sibling branch type (`join(never, T) = T`), and all-diverging
+# conditionals with no contextual expected type infer as `never`
 task infer-conditional-with
   take st, like infer-state
   take node, like expression
@@ -8955,12 +10046,16 @@ task infer-conditional-with
       link branches, name value-branches
       link otherwise, name value-otherwise
       flex found-type, fresh-variable(st)
+      flex has-wanted, false
       sift wanted
         case some
           link wanted-type
           save found-type, wanted-type
+          save has-wanted, true
         case none
           save found-type, found-type
+      flex saw-branch, false
+      flex all-never, true
       flex branches-out, make list
       walk value-branches
         take branch
@@ -8976,6 +10071,10 @@ task infer-conditional-with
         apply-narrowing-facts(st, branch-env, positive-facts)
         flex value-found, infer-wanted(st, branch.value, wanted, branch-env)
         save st.narrowing, saved-narrowing
+        save saw-branch, true
+        fork test, not(is-never-type(resolve-held(st, value-found.type)))
+          hold
+            save all-never, false
         expect st
           value-found.type
           found-type
@@ -8989,6 +10088,10 @@ task infer-conditional-with
         case some
           link otherwise-value
           flex otherwise-found, infer-wanted(st, otherwise-value, wanted, env)
+          save saw-branch, true
+          fork test, not(is-never-type(resolve-held(st, otherwise-found.type)))
+            hold
+              save all-never, false
           expect st
             otherwise-found.type
             found-type
@@ -8997,6 +10100,9 @@ task infer-conditional-with
           save node.otherwise, make some, otherwise-found.node
         case none
           flex nothing, 0
+      fork test, and(not(has-wanted), and(saw-branch, all-never))
+        hold
+          save found-type, never-type()
       back inferred-of(found-type, with-type(node, found-type))
     miss back inferred-of(unknown-type(), node)
 
@@ -9257,7 +10363,9 @@ task infer-binary
       back inferred-of(numeric, with-type(node, numeric))
     miss back inferred-of(unknown-type(), node)
 
-# an ordering comparison: two numbers of one kind, answering a boolean
+# an ordering comparison: two numbers of one kind, or two matching nominal text
+# index values (`byte-index`, `rune-index`, `grapheme-index`, `utf16-index`),
+# answering a boolean
 task compared
   take st, like infer-state
   take node, like expression
@@ -9271,6 +10379,13 @@ task compared
 
   mark private
 
+  firm left-resolved, unfold-held(st, resolve-held(st, left-type))
+  firm right-resolved, unfold-held(st, resolve-held(st, right-type))
+  fork test, or(is-text-index-type(left-resolved), is-text-index-type(right-resolved))
+    hold
+      expect(st, right-type, left-type, right-span, 'comparison operand')
+      firm index-result, boolean-type()
+      back inferred-of(index-result, with-type(node, index-result))
   expect(st, left-type, numeric, left-span, 'comparison operand')
   expect(st, right-type, numeric, right-span, 'comparison operand')
   flex found-type, boolean-type()
@@ -10857,6 +11972,37 @@ task native-result-of
 # same-arity overloads chosen, the arguments inferred, receiver dispatch to the
 # mangled method of the receiver's form,
 # then the callee's signature (its arity, every argument, every trait bound) or,
+# Whether a deferred call argument (closure or contextual record) now has its
+# guiding parameter types solved enough to infer before sibling deferred arguments.
+task deferred-argument-ready
+  take st, like infer-state
+  take argument-node, like expression
+  take expected-type, like type
+
+  like boolean
+
+  mark private
+
+  firm resolved, unfold-held(st, resolve-held(st, expected-type))
+  sift argument-node
+    case closure
+      sift resolved
+        case function
+          link params
+          walk params
+            take parameter-type
+            sift resolve-held(st, parameter-type)
+              case variable
+                back false
+              miss flex solved-parameter, 0
+          back true
+        miss back false
+    miss
+      sift resolved
+        case variable
+          back false
+        miss back true
+
 # without one, a native collection
 # method's result, a first-class task, a host function or a mask's task
 task infer-call
@@ -10866,6 +12012,23 @@ task infer-call
     like hash
       like text
       like scheme
+
+  like inferred
+
+  mark private
+
+  back infer-call-with(st, node, env, make none)
+
+# Bidirectional call inference with optional contextual `wanted` return type and
+# call-order-independent iterative deferred argument checking.
+task infer-call-with
+  take st, like infer-state
+  take node, like expression
+  take env
+    like hash
+      like text
+      like scheme
+  take wanted, like maybe, like type
 
   like inferred
 
@@ -11229,6 +12392,30 @@ task infer-call
           is-maximum(call-arguments.length, declared-signature.params.length)
         hold
           flex instantiated-call-signature, instantiate(declared-signature, st.sub)
+          # Bidirectional return-type propagation: atomically pre-unify contextual
+          # `wanted` with the instantiated result before Pass 1 & Pass 2 so generic
+          # parameters driven by the expected return type solve closures in any order.
+          sift wanted
+            case some
+              link wanted-return
+              firm resolved-wanted, unfold-held(st, resolve-held(st, wanted-return))
+              fork test
+                and
+                  not(is-gradual-type(resolved-wanted))
+                  not(is-never-type(resolved-wanted))
+                hold
+                  firm wanted-snapshot, snapshot-substitution(st.sub)
+                  fork test
+                    unify-types-deep
+                      st.sub
+                      unfold-held(st, resolve-held(st, instantiated-call-signature.result))
+                      resolved-wanted
+                    hold
+                      commit-substitution(st.sub, wanted-snapshot)
+                    miss
+                      rollback-substitution(st.sub, wanted-snapshot)
+            case none
+              flex no-wanted-return, 0
           save pre-signature, make some, instantiated-call-signature
           save pre-signature-name, name
           save expected-parameters, instantiated-call-signature.params
@@ -11242,8 +12429,30 @@ task infer-call
               sift local-function
                 case function
                   link params, name local-function-parameters
+                  link result, name local-function-result
                   fork test, is-equal(local-function-parameters.length, call-arguments.length)
                     hold
+                      sift wanted
+                        case some
+                          link wanted-return
+                          firm resolved-wanted, unfold-held(st, resolve-held(st, wanted-return))
+                          fork test
+                            and
+                              not(is-gradual-type(resolved-wanted))
+                              not(is-never-type(resolved-wanted))
+                            hold
+                              firm local-wanted-snapshot, snapshot-substitution(st.sub)
+                              fork test
+                                unify-types-deep
+                                  st.sub
+                                  unfold-held(st, resolve-held(st, local-function-result))
+                                  resolved-wanted
+                                hold
+                                  commit-substitution(st.sub, local-wanted-snapshot)
+                                miss
+                                  rollback-substitution(st.sub, local-wanted-snapshot)
+                        case none
+                          flex no-local-wanted, 0
                       save expected-parameters, local-function-parameters
                 miss save expected-parameters, expected-parameters
 
@@ -11311,26 +12520,77 @@ task infer-call
                       expression-span(argument-found.node)
     save argument-index, add(argument-index, 1)
 
-  # Pass 2: infer deferred closure and overloaded-variant arguments with solved parameter types
+  # Pass 2: call-order-independent iterative resolution of deferred closures and
+  # contextual arguments, always inferring ready arguments first and propagating
+  # their solved types immediately to sibling deferred arguments.
+  flex deferred-indices, make list
+  flex collect-index, 0
+  walk call-arguments
+    take candidate-argument
+    fork test, not(pre-typed-types.has(collect-index))
+      hold
+        deferred-indices.push(collect-index)
+    save collect-index, add(collect-index, 1)
+
+  flex solved-deferred
+    like hash
+      like number
+      like boolean
+    make hash
+  flex remaining-deferred, deferred-indices.length
+  walk test
+    hook test, is-above(remaining-deferred, 0)
+    hook hold
+      flex chosen-index, -1
+      flex fallback-index, -1
+      walk deferred-indices
+        take candidate-index
+        fork test, not(solved-deferred.has(candidate-index))
+          hold
+            fork test, is-below(fallback-index, 0)
+              hold
+                save fallback-index, candidate-index
+            fork test, and(is-below(chosen-index, 0), has-expected-parameters)
+              hold
+                fork test
+                  deferred-argument-ready
+                    st
+                    get(call-arguments, candidate-index)
+                    get(expected-parameters, candidate-index)
+                  hold
+                    save chosen-index, candidate-index
+      fork test, is-below(chosen-index, 0)
+        hold
+          save chosen-index, fallback-index
+      save solved-deferred.{chosen-index}, true
+      save remaining-deferred, subtract(remaining-deferred, 1)
+      flex deferred-wanted, make none
+      fork test, has-expected-parameters
+        hold
+          firm resolved-deferred
+            resolve-deep(st, get(expected-parameters, chosen-index))
+          save deferred-wanted, make some, resolved-deferred
+      firm deferred-argument, get(call-arguments, chosen-index)
+      firm deferred-found, infer-wanted(st, deferred-argument, deferred-wanted, env)
+      save pre-typed-types.{chosen-index}, deferred-found.type
+      save pre-typed-arguments.{chosen-index}, deferred-found.node
+      fork test
+        and
+          has-expected-parameters
+          and(is-above(remaining-deferred, 0), not(contains(left-out, chosen-index)))
+        hold
+          unify-at st
+            deferred-found.type
+            get(expected-parameters, chosen-index)
+            expression-span(deferred-found.node)
+
   flex arg-types, make list
   flex args-out, make list
   flex pass-index, 0
   walk call-arguments
     take arg
-    fork test, pre-typed-types.has(pass-index)
-      hold
-        push(arg-types, pre-typed-types.get(pass-index))
-        push(args-out, pre-typed-arguments.get(pass-index))
-      miss
-        flex deferred-wanted, make none
-        fork test, has-expected-parameters
-          hold
-            flex resolved-deferred
-              resolve-deep(st, get(expected-parameters, pass-index))
-            save deferred-wanted, make some, resolved-deferred
-        flex deferred-found, infer-wanted(st, arg, deferred-wanted, env)
-        push(arg-types, deferred-found.type)
-        push(args-out, deferred-found.node)
+    arg-types.push(pre-typed-types.get(pass-index))
+    args-out.push(pre-typed-arguments.get(pass-index))
     save pass-index, add(pass-index, 1)
   save current, with-arguments(current, args-out)
 

@@ -322,6 +322,20 @@ load @term/cli/work/item/event
 load @term/compiler/compile/reach
   find stale-entries
 
+load @term/test/simulate
+  find fault-mask
+  find make-empty-fault-mask
+  find make-seeded-fault-mask
+  find set-fault-bit
+  find active-fault-bits
+  find serialize-fault-mask
+  find deserialize-fault-mask
+  find seed-sequence-for-campaign
+  find build-replay-command
+
+load @term/test/interleaving
+  find build-dpor-replay-command
+
 # ---- this run's own state ----
 # the readers and the session every file of one project root of the run is compiled
 # with. At a workspace (a deck.tree
@@ -459,6 +473,8 @@ form test-context
   link verdict-cache, like verdict-cache-state
   link simulation-enabled, like boolean
   link deterministic-enabled, like boolean
+  link dpor-enabled, like boolean
+  link dpor-max-schedules, like text
   link simulation-seed, like text
   link simulation-fault-mask, like text
   link simulation-runs, like text
@@ -653,6 +669,12 @@ form test-ask
   # shrink failing simulation fault masks to 1-minimal (`--shrink`)
   link shrink, like boolean
     need false
+  # run stateless dynamic partial-order reduction concurrency exploration (`--dpor`)
+  link dpor, like boolean
+    need false
+  # maximum interleaving schedules under `--dpor` (`--dpor-max-schedules`)
+  link dpor-max-schedules, like text
+    need false
   # run tests in a deterministic virtual world (`--deterministic`)
   link deterministic, like boolean
     need false
@@ -687,6 +709,37 @@ task simulation-boolean-option
 
   back is-truthy(raw-value)
 
+task parse-positive-integer-option
+  take raw-text, like text
+  take fallback-value, like number
+
+  like number
+
+  mark private
+
+  firm parsed, number-given(raw-text)
+  fork test, or(not(is-finite(parsed)), is-below(parsed, 1.0))
+    hold
+      back fallback-value
+  back float-to-number(round-down(parsed))
+
+task parse-seed-integer-option
+  take raw-text, like text
+
+  like number
+
+  mark private
+
+  firm cleaned, trim(raw-text)
+  fork test, is-equal(cleaned, '')
+    hold
+      back 0
+  firm parsed, number-given(cleaned)
+  fork test, not(is-finite(parsed))
+    hold
+      back 0
+  back float-to-number(round-down(parsed))
+
 task build-simulation-environment
   take enabled, like boolean
   take seed-text, like text
@@ -694,6 +747,8 @@ task build-simulation-environment
   take runs-text, like text
   take shrink-enabled, like boolean
   take deterministic-enabled, like boolean, fall false
+  take dpor-enabled, like boolean, fall false
+  take dpor-max-schedules-text, like text, fall ''
 
   like list, like environment-pair
 
@@ -711,6 +766,19 @@ task build-simulation-environment
       pairs.push(make environment-pair, bind(name, 'TERM_SEED'), bind value, resolved-seed)
       pairs.push(make environment-pair, bind(name, 'TERM_CLOCK_EPOCH_MS'), bind value, '1704067200000')
       pairs.push(make environment-pair, bind(name, 'TERM_DENY_NET'), bind value, '1')
+  fork test, dpor-enabled
+    hold
+      flex resolved-schedules, trim(dpor-max-schedules-text)
+      fork test, is-equal(resolved-schedules, '')
+        hold
+          save resolved-schedules, '4096'
+      pairs.push(make environment-pair, bind(name, 'TERM_DPOR'), bind value, '1')
+      pairs.push(make environment-pair, bind(name, 'TERM_DPOR_MAX_SCHEDULES'), bind value, resolved-schedules)
+      fork test, shrink-enabled
+        hold
+          pairs.push(make environment-pair, bind(name, 'TERM_DPOR_SHRINK'), bind value, '1')
+        miss
+          pairs.push(make environment-pair, bind(name, 'TERM_DPOR_SHRINK'), bind value, '0')
   fork test, not(enabled)
     hold
       back pairs
@@ -741,11 +809,14 @@ task simulation-replay-command
   fork test, is-equal(resolved-seed, '')
     hold
       save resolved-seed, '0'
-  flex command, 'term test {relative-file} --simulate --seed {resolved-seed}'
+  fork test, and(context.dpor-enabled, not(context.simulation-enabled))
+    hold
+      back build-dpor-replay-command(relative-file, make list)
   fork test, is-unequal(context.simulation-fault-mask, '')
     hold
-      save command, '{command} --fault-mask {context.simulation-fault-mask}'
-  back command
+      firm mask-value, deserialize-fault-mask(context.simulation-fault-mask)
+      back build-replay-command(relative-file, parse-seed-integer-option(resolved-seed), mask-value)
+  back 'term test {relative-file} --simulate --seed {resolved-seed}'
 
 # a number flag as `Number(value)` reads one: the empty text, and one that is not a
 # decimal, are 0
@@ -3182,6 +3253,100 @@ task case-selector
 # one test file of a round, its counts added to the round's. `turn` is its turn in
 # the round's pool, and `gate` is
 # called once the file is built, before its child runs
+task test-run-has-failure
+  take ran, like test-run
+
+  like boolean
+
+  mark private
+
+  fork test, is-unequal(ran.failure, '')
+    hold
+      back true
+  walk ran.results
+    take one
+    fork test, not(or(one.held, one.skipped))
+      hold
+        back true
+  back false
+
+task mask-from-bit-list
+  take bit-indices, like list, like number
+
+  like fault-mask
+
+  mark private
+
+  flex mask, make-empty-fault-mask()
+  walk bit-indices
+    take bit-index
+    set-fault-bit(mask, bit-index, true)
+  back mask
+
+task execute-file-once
+  take context, like test-context
+  take file, like text
+  take listed-text, like text
+  take source, like text
+  take chosen, like list, like listed-test
+  take resolve, like dynamic
+  take snapshots, like snapshot-ask
+  take gate
+    like task
+      mark async
+      like number
+  take file-temporary-directory, like text
+  take environment-pairs, like list, like environment-pair
+
+  like test-run
+
+  mark async
+  mark private
+
+  fork test, and(is-unequal(context.native, ''), is-above(chosen.length, 0))
+    hold
+      back
+        run-native-test-file
+          make native-ask
+            bind root, context.root
+            bind file, file
+            bind text, listed-text
+            bind source, source
+            bind tests, chosen
+            bind env, context.native
+            bind role-of, context.role-of
+            bind lean-of, context.lean-of
+            bind deck-of, context.deck-of
+            bind limit, context.limit
+            bind chosen, context.chosen
+            bind gate, gate
+            bind simulation-environment, environment-pairs
+  flex ask
+    make run-ask
+      bind file, file
+      bind source, source
+      bind resolve, resolve
+      bind env, 'node'
+      bind read-runtime, context.read-runtime
+      bind role-of, context.role-of
+      bind lean-of, context.lean-of
+      bind snapshots, snapshots
+      bind limit, context.limit
+      bind chosen, context.chosen
+      bind gate, gate
+      bind simulation-environment, environment-pairs
+      bind force-bundle, context.force-bundle
+      bind temporary-directory, file-temporary-directory
+  fork test, is-above(context.units.length, 0)
+    hold
+      save ask.units, context.units.0
+  fork test, is-unequal(context.chosen, '')
+    hold
+      save ask.select, box-select(case-selector(context.chosen))
+  back run-test-file(ask)
+
+# Run a single test file (or multi-seed DST campaign with 1-minimal fault-mask
+# shrinking when `--simulate` is active).
 task run-file
   take context, like test-context
   take tally, like round-count
@@ -3327,40 +3492,151 @@ task run-file
         hold
           save file-temporary-directory, context.temporary-directories.get(rel)
   # the file runs as a child on every target, and what it printed is quoted under
-  # its item
+  # its item. Under `--simulate`, run deterministic seeds from `@term/test/simulate`
+  # and delta-debug shrink any failing fault mask to a 1-minimal witness.
   flex ran
     make test-run
       bind ok, false
       bind results, make list
-  fork test, and(is-unequal(context.native, ''), is-above(chosen.length, 0))
+  flex effective-replay-command, ''
+
+  fork test, context.simulation-enabled
     hold
-      save ran
-        run-native-test-file
-          make native-ask, bind(root, context.root), bind(file, file), bind(text, listed.text), bind(source, source), bind(tests, chosen), bind(env, context.native), bind(role-of, context.role-of), bind(lean-of, context.lean-of), bind(deck-of, context.deck-of), bind(limit, context.limit), bind(chosen, context.chosen), bind(gate, gate), bind simulation-environment, context.simulation-environment
+      firm base-seed, parse-seed-integer-option(context.simulation-seed)
+      firm campaign-runs, parse-positive-integer-option(context.simulation-runs, 1)
+      firm has-explicit-mask, is-unequal(context.simulation-fault-mask, '')
+      flex seed-list, seed-sequence-for-campaign(base-seed, campaign-runs)
+      fork test, has-explicit-mask
+        hold
+          flex single-seed, make list
+          single-seed.push(base-seed)
+          save seed-list, single-seed
+
+      flex failing-seed, base-seed
+      flex failing-mask, make-empty-fault-mask()
+      flex campaign-failed, false
+
+      walk seed-list
+        take current-seed
+        flex current-mask, make-seeded-fault-mask(current-seed, 25)
+        fork test, has-explicit-mask
+          hold
+            save current-mask, deserialize-fault-mask(context.simulation-fault-mask)
+        firm serialized-mask, serialize-fault-mask(current-mask)
+        firm attempt-env
+          build-simulation-environment
+            true
+            text '{current-seed}'
+            serialized-mask
+            context.simulation-runs
+            context.simulation-shrink
+            context.deterministic-enabled
+            context.dpor-enabled
+            context.dpor-max-schedules
+        save ran, execute-file-once(context, file, listed.text, source, chosen, resolve, snapshots, gate, file-temporary-directory, attempt-env)
+        fork test, test-run-has-failure(ran)
+          hold
+            save campaign-failed, true
+            save failing-seed, current-seed
+            save failing-mask, current-mask
+            save effective-replay-command, build-replay-command(rel, current-seed, current-mask)
+            halt
+
+      # 1-minimal delta-debugging shrink over active fault bits when `--shrink` is enabled
+      fork test, and(campaign-failed, context.simulation-shrink)
+        hold
+          flex current-bits, active-fault-bits(failing-mask)
+          fork test, is-above(current-bits.length, 0)
+            hold
+              # Fast check: does zero-fault mask already fail?
+              firm empty-mask, make-empty-fault-mask()
+              firm empty-env
+                build-simulation-environment
+                  true
+                  text '{failing-seed}'
+                  serialize-fault-mask(empty-mask)
+                  '1'
+                  false
+                  context.deterministic-enabled
+                  context.dpor-enabled
+                  context.dpor-max-schedules
+              firm empty-probe, execute-file-once(context, file, listed.text, source, chosen, resolve, snapshots, gate, file-temporary-directory, empty-env)
+              fork test, test-run-has-failure(empty-probe)
+                hold
+                  save ran, empty-probe
+                  save failing-mask, empty-mask
+                  save current-bits, make list
+                  save effective-replay-command, build-replay-command(rel, failing-seed, empty-mask)
+                miss
+                  flex granularity, 2
+                  flex budget-evals, 32
+                  walk test
+                    hook test, and(is-above(current-bits.length, 1), is-above(budget-evals, 0))
+                    hook hold
+                      flex chunk-size, divide(add(current-bits.length, subtract(granularity, 1)), granularity)
+                      fork test, is-below(chunk-size, 1)
+                        hold
+                          save chunk-size, 1
+                      flex reduced, false
+                      flex chunk-index, 0
+                      walk test
+                        hook test, and(is-below(chunk-index, granularity), is-above(budget-evals, 0))
+                        hook hold
+                          firm start-pos, multiply(chunk-index, chunk-size)
+                          fork test, is-minimum(start-pos, current-bits.length)
+                            hold
+                              halt
+                          flex end-pos, add(start-pos, chunk-size)
+                          fork test, is-above(end-pos, current-bits.length)
+                            hold
+                              save end-pos, current-bits.length
+                          # Try complement (drop chunk)
+                          flex complement, make list
+                          flex bit-cursor, 0
+                          walk test
+                            hook test, is-below(bit-cursor, current-bits.length)
+                            hook hold
+                              fork test, or(is-below(bit-cursor, start-pos), is-minimum(bit-cursor, end-pos))
+                                hold
+                                  complement.push(get(current-bits, bit-cursor))
+                              save bit-cursor, add(bit-cursor, 1)
+                          firm candidate-mask, mask-from-bit-list(complement)
+                          firm candidate-env
+                            build-simulation-environment
+                              true
+                              text '{failing-seed}'
+                              serialize-fault-mask(candidate-mask)
+                              '1'
+                              false
+                              context.deterministic-enabled
+                              context.dpor-enabled
+                              context.dpor-max-schedules
+                          save budget-evals, subtract(budget-evals, 1)
+                          firm probe, execute-file-once(context, file, listed.text, source, chosen, resolve, snapshots, gate, file-temporary-directory, candidate-env)
+                          fork test, test-run-has-failure(probe)
+                            hold
+                              save ran, probe
+                              save current-bits, complement
+                              save failing-mask, candidate-mask
+                              save effective-replay-command, build-replay-command(rel, failing-seed, candidate-mask)
+                              save granularity, 2
+                              save reduced, true
+                              halt
+                          save chunk-index, add(chunk-index, 1)
+                      fork test, not(reduced)
+                        hold
+                          fork test, is-minimum(granularity, current-bits.length)
+                            hold
+                              halt
+                          save granularity, multiply(granularity, 2)
+                          fork test, is-above(granularity, current-bits.length)
+                            hold
+                              save granularity, current-bits.length
     miss
-      flex ask
-        make run-ask
-          bind file, file
-          bind source, source
-          bind resolve, resolve
-          bind env, 'node'
-          bind read-runtime, context.read-runtime
-          bind role-of, context.role-of
-          bind lean-of, context.lean-of
-          bind snapshots, snapshots
-          bind limit, context.limit
-          bind chosen, context.chosen
-          bind gate, gate
-          bind simulation-environment, context.simulation-environment
-          bind force-bundle, context.force-bundle
-          bind temporary-directory, file-temporary-directory
-      fork test, is-above(context.units.length, 0)
+      save ran, execute-file-once(context, file, listed.text, source, chosen, resolve, snapshots, gate, file-temporary-directory, context.simulation-environment)
+      fork test, context.dpor-enabled
         hold
-          save ask.units, context.units.0
-      fork test, is-unequal(context.chosen, '')
-        hold
-          save ask.select, box-select(case-selector(context.chosen))
-      save ran, run-test-file(ask)
+          save effective-replay-command, simulation-replay-command(rel, context)
   flex printed, ran.printed
 
   # under `--commit`, the texts each test's `want snapshot`s saw replace the ones it
@@ -3530,7 +3806,7 @@ task run-file
     take one
     fork test, not(or(one.held, one.skipped))
       hold
-        report-case(one, rel, context)
+        report-case(one, rel, context, effective-replay-command)
   flex suite-status, 'pass'
   fork test, is-above(missed, 0)
     hold
@@ -3595,6 +3871,7 @@ task report-case
   take one, like test-result
   take rel, like text
   take context, like test-context
+  take replay-override, like text, fall ''
 
   like void
 
@@ -3611,9 +3888,13 @@ task report-case
   fork test, is-unequal(one.error, '')
     hold
       fields.push(field('why', one.error))
-  fork test, context.simulation-enabled
+  fork test, or(context.simulation-enabled, context.dpor-enabled)
     hold
-      fields.push(field('replay', simulation-replay-command(rel, context)))
+      flex replay-text, replay-override
+      fork test, is-equal(replay-text, '')
+        hold
+          save replay-text, simulation-replay-command(rel, context)
+      fields.push(field('replay', replay-text))
   flex case-item
     make-typed-item
       make item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(verb, 'case'), bind(subject, case-subject(one.label)), bind(fields, fields), bind duration, one.ms
@@ -3715,6 +3996,9 @@ task run-seed-tests
   flex simulation-fault-mask, simulation-text-option(input.fault-mask)
   flex simulation-runs, simulation-text-option(input.simulate-runs)
   flex simulation-shrink, simulation-boolean-option(input.shrink)
+  flex dpor-max-schedules, simulation-text-option(input.dpor-max-schedules)
+  flex dpor-enabled
+    or(simulation-boolean-option(input.dpor), is-unequal(dpor-max-schedules, ''))
   flex deterministic-enabled, simulation-boolean-option(input.deterministic)
   flex simulation-enabled
     or
@@ -3730,6 +4014,8 @@ task run-seed-tests
       simulation-runs
       simulation-shrink
       deterministic-enabled
+      dpor-enabled
+      dpor-max-schedules
   flex facts, make list
 
   fork test, is-unequal(filter, '')
@@ -3747,6 +4033,12 @@ task run-seed-tests
       fork test, and(not(simulation-enabled), is-unequal(simulation-seed, ''))
         hold
           facts.push('seed {simulation-seed}')
+  fork test, dpor-enabled
+    hold
+      facts.push('dpor')
+      fork test, is-unequal(dpor-max-schedules, '')
+        hold
+          facts.push('dpor-max-schedules {dpor-max-schedules}')
   fork test, simulation-enabled
     hold
       facts.push('simulate')
@@ -3866,7 +4158,7 @@ task run-seed-tests
   flex filter-allows-cache, or(is-equal(filter, ''), manifest-plan-loaded.enabled)
   flex verdict-cache-on
     and
-      and(not(bypass-verdict-cache), and(not(ride), and(not(simulation-enabled), not(deterministic-enabled))))
+      and(not(bypass-verdict-cache), and(not(ride), and(not(simulation-enabled), and(not(deterministic-enabled), not(dpor-enabled)))))
       and
         and(not(update), filter-allows-cache)
         and(is-equal(chosen, ''), and(is-equal(native, ''), not(merged)))
@@ -3942,6 +4234,8 @@ task run-seed-tests
             bind verdict-cache, vcache
             bind simulation-enabled, simulation-enabled
             bind deterministic-enabled, deterministic-enabled
+            bind dpor-enabled, dpor-enabled
+            bind dpor-max-schedules, dpor-max-schedules
             bind simulation-seed, simulation-seed
             bind simulation-fault-mask, simulation-fault-mask
             bind simulation-runs, simulation-runs

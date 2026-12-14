@@ -22,9 +22,22 @@
 # position. The two differ only for a system that lists one action object twice.
 load @term/base/list
   find list
+  find get
+  find join
 
 load @term/base/hash
   find hash
+
+load @term/base/text
+  find split
+  find trim
+
+load @term/base/text/number
+  find parse-integer
+
+load @term/base/environment
+  find variable
+  find has-variable
 
 # an action of one process: when it is enabled, how it fires, and which state
 # variables it reads and writes
@@ -259,3 +272,842 @@ task ample-set
     save at, add(at, 1)
 
   back enabled
+
+# ---- Stateless Dynamic Partial-Order Reduction (DPOR) Concurrency Model Checker ----
+
+form dpor-step-record
+  link thread-identifier, like number
+  link label, like text
+  link reads, like list, like text
+  link writes, like list, like text
+  link state-snapshot, like text
+
+form dpor-step-outcome
+  suit s
+  link finished, like boolean
+  link enabled, like boolean
+  link next-state, like s
+  link label, like text
+  link reads, like list, like text
+  link writes, like list, like text
+
+form dpor-thread
+  suit s
+  link thread-identifier, like number
+  link name, like text
+  link step
+    like task
+      take state, like s
+      take step-index, like number
+      like dpor-step-outcome s
+
+form dpor-system
+  suit s
+  link initial-state, like s
+  link threads, like list, like dpor-thread s
+  link invariant
+    like task
+      take state, like s
+      like boolean
+  link format-state
+    like task
+      take state, like s
+      like text
+
+form dpor-result
+  link safe, like boolean
+  link schedules-explored, like number
+  link steps-executed, like number
+  link pruned-sleep-branches, like number
+  link races-detected, like number
+  link failing-schedule, like list, like number
+  link minimal-failing-schedule, like list, like number
+  link failing-trace, like list, like dpor-step-record
+  link reason, like text
+
+form dpor-environment-configuration
+  link enabled, like boolean
+  link maximum-schedules, like number
+  link shrink-enabled, like boolean
+  link replay-schedule, like list, like number
+
+form dpor-replay-outcome
+  link valid, like boolean
+  link violated, like boolean
+  link trace, like list, like dpor-step-record
+
+form dpor-event
+  link thread-identifier, like number
+  link label, like text
+  link reads, like list, like text
+  link writes, like list, like text
+  link state-snapshot, like text
+  link vector-clock, like list, like number
+
+form dpor-frame
+  mark shared
+  link backtrack, like list, like number
+  link explored, like list, like number
+  link sleep-set, like list, like number
+  link enabled-threads, like list, like number
+
+form dpor-explorer-state
+  mark shared
+  link schedules-explored, like number
+  link steps-executed, like number
+  link pruned-sleep-branches, like number
+  link races-detected, like number
+  link violation-found, like boolean
+  link failing-schedule, like list, like number
+  link failing-trace, like list, like dpor-step-record
+  link budget, like number
+
+task make-dpor-step-done
+  suit s
+  take state, like s
+  like dpor-step-outcome s
+
+  back
+    make dpor-step-outcome
+      bind finished, true
+      bind enabled, false
+      bind next-state, state
+      bind label, 'done'
+      bind reads, make list
+      bind writes, make list
+
+task make-dpor-step-blocked
+  suit s
+  take state, like s
+  take label, like text
+  like dpor-step-outcome s
+
+  back
+    make dpor-step-outcome
+      bind finished, false
+      bind enabled, false
+      bind next-state, state
+      bind label, label
+      bind reads, make list
+      bind writes, make list
+
+task make-dpor-step-ran
+  suit s
+  take next-state, like s
+  take label, like text
+  take reads, like list, like text
+  take writes, like list, like text
+  like dpor-step-outcome s
+
+  back
+    make dpor-step-outcome
+      bind finished, false
+      bind enabled, true
+      bind next-state, next-state
+      bind label, label
+      bind reads, reads
+      bind writes, writes
+
+task access-sets-dependent
+  take first-reads, like list, like text
+  take first-writes, like list, like text
+  take second-reads, like list, like text
+  take second-writes, like list, like text
+  like boolean
+
+  walk first-writes
+    take key
+    fork test, or(second-reads.contains(key), second-writes.contains(key))
+      hold
+        back true
+  walk second-writes
+    take key
+    fork test, or(first-reads.contains(key), first-writes.contains(key))
+      hold
+        back true
+  back false
+
+task empty-vector-clock
+  take thread-count, like number
+  like list, like number
+
+  mark private
+
+  flex clock, make list
+  flex index-value, 0
+  walk test
+    hook test, is-below(index-value, thread-count)
+    hook hold
+      clock.push(0)
+      save index-value, add(index-value, 1)
+  back clock
+
+task join-vector-clocks
+  take target, like list, like number
+  take source, like list, like number
+  like list, like number
+
+  mark private
+
+  flex merged, make list
+  flex index-value, 0
+  walk test
+    hook test, is-below(index-value, target.length)
+    hook hold
+      firm left-value, get(target, index-value)
+      firm right-value, get(source, index-value)
+      fork test, is-above(right-value, left-value)
+        hold
+          merged.push(right-value)
+        miss
+          merged.push(left-value)
+      save index-value, add(index-value, 1)
+  back merged
+
+# Returns true when event `earlier` happens-before `later` under vector clocks.
+task clock-happens-before
+  take earlier-thread, like number
+  take earlier-clock, like list, like number
+  take later-clock, like list, like number
+  like boolean
+
+  mark private
+
+  firm earlier-tick, get(earlier-clock, earlier-thread)
+  firm later-tick, get(later-clock, earlier-thread)
+  back is-maximum(earlier-tick, later-tick)
+
+task clone-number-list
+  take source, like list, like number
+  like list, like number
+
+  mark private
+
+  flex out, make list
+  walk source
+    take value
+    out.push(value)
+  back out
+
+# Replay a concrete thread schedule on `system`, recording every step and
+# verifying whether the schedule reaches an invariant violation.
+task replay-dpor-schedule
+  suit s
+  take system, like dpor-system s
+  take schedule, like list, like number
+  like dpor-replay-outcome
+
+  flex current-state, system.initial-state
+  flex thread-cursors, empty-vector-clock(system.threads.length)
+  flex trace, make list
+
+  fork test, not(system.invariant(current-state))
+    hold
+      back
+        make dpor-replay-outcome
+          bind valid, true
+          bind violated, true
+          bind trace, trace
+
+  walk schedule
+    take thread-id
+    fork test, or(is-below(thread-id, 0), is-minimum(thread-id, system.threads.length))
+      hold
+        back
+          make dpor-replay-outcome
+            bind valid, false
+            bind violated, false
+            bind trace, trace
+    firm thread, get(system.threads, thread-id)
+    firm cursor, get(thread-cursors, thread-id)
+    firm outcome, thread.step(current-state, cursor)
+    fork test, not(outcome.enabled)
+      hold
+        back
+          make dpor-replay-outcome
+            bind valid, false
+            bind violated, false
+            bind trace, trace
+    save current-state, outcome.next-state
+    thread-cursors.set(thread-id, add(cursor, 1))
+    trace.push
+      make dpor-step-record
+        bind thread-identifier, thread-id
+        bind label, outcome.label
+        bind reads, outcome.reads
+        bind writes, outcome.writes
+        bind state-snapshot, system.format-state(current-state)
+    fork test, not(system.invariant(current-state))
+      hold
+        back
+          make dpor-replay-outcome
+            bind valid, true
+            bind violated, true
+            bind trace, trace
+
+  back
+    make dpor-replay-outcome
+      bind valid, true
+      bind violated, false
+      bind trace, trace
+
+# Shrink a failing DPOR schedule by removing suffix steps and redundant
+# independent transitions/context switches while preserving the invariant failure.
+task shrink-dpor-schedule
+  suit s
+  take system, like dpor-system s
+  take schedule, like list, like number
+  like list, like number
+
+  flex current, clone-number-list(schedule)
+
+  # 1. Trim trailing steps after the first violation
+  firm initial-replay, replay-dpor-schedule(system, current)
+  fork test, and(initial-replay.valid, initial-replay.violated)
+    hold
+      flex trimmed, make list
+      flex idx, 0
+      walk test
+        hook test, is-below(idx, initial-replay.trace.length)
+        hook hold
+          trimmed.push(get(current, idx))
+          save idx, add(idx, 1)
+      save current, trimmed
+
+  # 2. Greedily delete any individual step that still reproduces the violation
+  flex improved, true
+  walk test
+    hook test, improved
+    hook hold
+      save improved, false
+      flex drop-index, 0
+      walk test
+        hook test, is-below(drop-index, current.length)
+        hook hold
+          flex candidate, make list
+          flex copy-index, 0
+          walk test
+            hook test, is-below(copy-index, current.length)
+            hook hold
+              fork test, not(is-equal(copy-index, drop-index))
+                hold
+                  candidate.push(get(current, copy-index))
+              save copy-index, add(copy-index, 1)
+          firm probe, replay-dpor-schedule(system, candidate)
+          fork test, and(probe.valid, probe.violated)
+            hold
+              save current, candidate
+              save improved, true
+              halt
+          save drop-index, add(drop-index, 1)
+
+  # 3. Greedily swap adjacent out-of-order thread ids toward lower preemption count
+  flex swap-improved, true
+  walk test
+    hook test, swap-improved
+    hook hold
+      save swap-improved, false
+      flex pos, 0
+      walk test
+        hook test, is-below(add(pos, 1), current.length)
+        hook hold
+          firm left-tid, get(current, pos)
+          firm right-tid, get(current, add(pos, 1))
+          fork test, is-above(left-tid, right-tid)
+            hold
+              flex swapped, clone-number-list(current)
+              swapped.set(pos, right-tid)
+              swapped.set(add(pos, 1), left-tid)
+              firm probe, replay-dpor-schedule(system, swapped)
+              fork test, and(probe.valid, probe.violated)
+                hold
+                  save current, swapped
+                  save swap-improved, true
+                  halt
+          save pos, add(pos, 1)
+
+  back current
+
+# Update Flanagan-Godefroid backtrack sets whenever a newly executed event races
+# with an earlier non-happens-before dependent event in the prefix.
+task update-dpor-backtrack-sets
+  take events, like list, like dpor-event
+  take frames, like list, like dpor-frame
+  take new-event, like dpor-event
+  take thread-clock, like list, like number
+  take explorer, like dpor-explorer-state
+  like boolean
+
+  mark private
+
+  firm new-thread, new-event.thread-identifier
+  flex seen-clock, clone-number-list(thread-clock)
+  flex scan-index, subtract(events.length, 1)
+
+  walk test
+    hook test, is-minimum(scan-index, 0)
+    hook hold
+      firm earlier, get(events, scan-index)
+      fork test, not(is-equal(earlier.thread-identifier, new-thread))
+        hold
+          firm dependent, access-sets-dependent(earlier.reads, earlier.writes, new-event.reads, new-event.writes)
+          fork test, dependent
+            hold
+              fork test, not(clock-happens-before(earlier.thread-identifier, earlier.vector-clock, seen-clock))
+                hold
+                  save explorer.races-detected, add(explorer.races-detected, 1)
+                  firm target-frame, get(frames, scan-index)
+                  fork test, target-frame.enabled-threads.contains(new-thread)
+                    hold
+                      fork test, and(not(target-frame.backtrack.contains(new-thread)), not(target-frame.explored.contains(new-thread)))
+                        hold
+                          target-frame.backtrack.push(new-thread)
+                    miss
+                      # Flanagan-Godefroid fallback when `new-thread` was not yet enabled at `scan-index`:
+                      # backtrack on an enabled thread whose later step happens-before `new-event`,
+                      # or fall back to all enabled threads at `scan-index`.
+                      flex added-enabler, false
+                      walk target-frame.enabled-threads
+                        take enabled-candidate
+                        flex enabler-scan, add(scan-index, 1)
+                        walk test
+                          hook test, is-below(enabler-scan, events.length)
+                          hook hold
+                            firm later-event, get(events, enabler-scan)
+                            fork test, is-equal(later-event.thread-identifier, enabled-candidate)
+                              hold
+                                fork test, clock-happens-before(enabled-candidate, later-event.vector-clock, seen-clock)
+                                  hold
+                                    fork test, and(not(target-frame.backtrack.contains(enabled-candidate)), not(target-frame.explored.contains(enabled-candidate)))
+                                      hold
+                                        target-frame.backtrack.push(enabled-candidate)
+                                    save added-enabler, true
+                                halt
+                            save enabler-scan, add(enabler-scan, 1)
+                        fork test, added-enabler
+                          hold
+                            halt
+                      fork test, not(added-enabler)
+                        hold
+                          walk target-frame.enabled-threads
+                            take enabled-candidate
+                            fork test, and(not(target-frame.backtrack.contains(enabled-candidate)), not(target-frame.explored.contains(enabled-candidate)))
+                              hold
+                                target-frame.backtrack.push(enabled-candidate)
+                  save seen-clock, join-vector-clocks(seen-clock, earlier.vector-clock)
+      save scan-index, subtract(scan-index, 1)
+
+  back true
+
+task dpor-dfs
+  suit s
+  take system, like dpor-system s
+  take current-state, like s
+  take thread-cursors, like list, like number
+  take events, like list, like dpor-event
+  take frames, like list, like dpor-frame
+  take sleep-set, like list, like number
+  take explorer, like dpor-explorer-state
+  like boolean
+
+  mark private
+
+  fork test, or(explorer.violation-found, is-minimum(explorer.schedules-explored, explorer.budget))
+    hold
+      back false
+
+  # Check invariant at current state
+  fork test, not(system.invariant(current-state))
+    hold
+      save explorer.violation-found, true
+      save explorer.schedules-explored, add(explorer.schedules-explored, 1)
+      flex schedule, make list
+      flex trace, make list
+      walk events
+        take event-item
+        schedule.push(event-item.thread-identifier)
+        trace.push
+          make dpor-step-record
+            bind thread-identifier, event-item.thread-identifier
+            bind label, event-item.label
+            bind reads, event-item.reads
+            bind writes, event-item.writes
+            bind state-snapshot, event-item.state-snapshot
+      save explorer.failing-schedule, schedule
+      save explorer.failing-trace, trace
+      back false
+
+  # Discover enabled threads and their read/write footprints at this state
+  flex enabled-ids, make list
+  flex enabled-outcomes, make hash
+  flex thread-index, 0
+  walk system.threads
+    take thread
+    firm cursor, get(thread-cursors, thread-index)
+    firm probe, thread.step(current-state, cursor)
+    fork test, probe.enabled
+      hold
+        enabled-ids.push(thread-index)
+        enabled-outcomes.set(thread-index, probe)
+    save thread-index, add(thread-index, 1)
+
+  # Terminal execution reached (all threads finished or blocked)
+  fork test, is-equal(enabled-ids.length, 0)
+    hold
+      save explorer.schedules-explored, add(explorer.schedules-explored, 1)
+      back true
+
+  # Pick first enabled thread not in sleep-set to seed this frame's backtrack set
+  flex initial-backtrack, make list
+  flex picked-initial, false
+  walk enabled-ids
+    take candidate-id
+    fork test, not(sleep-set.contains(candidate-id))
+      hold
+        initial-backtrack.push(candidate-id)
+        save picked-initial, true
+        halt
+
+  fork test, not(picked-initial)
+    hold
+      # Every enabled thread is already sleeping: entire subtree is redundant!
+      save explorer.pruned-sleep-branches, add(explorer.pruned-sleep-branches, 1)
+      back true
+
+  firm frame
+    make dpor-frame
+      bind backtrack, initial-backtrack
+      bind explored, make list
+      bind sleep-set, clone-number-list(sleep-set)
+      bind enabled-threads, clone-number-list(enabled-ids)
+  frames.push(frame)
+
+  # Explore threads requested by this frame's backtrack set
+  flex active-sleep, clone-number-list(sleep-set)
+  walk test
+    hook test, and(not(explorer.violation-found), is-below(explorer.schedules-explored, explorer.budget))
+    hook hold
+      flex next-thread, -1
+      walk frame.backtrack
+        take candidate-id
+        fork test, and(enabled-outcomes.has(candidate-id), and(not(frame.explored.contains(candidate-id)), not(active-sleep.contains(candidate-id))))
+          hold
+            save next-thread, candidate-id
+            halt
+
+      fork test, is-below(next-thread, 0)
+        hold
+          halt
+
+      frame.explored.push(next-thread)
+      firm chosen-outcome, enabled-outcomes.get(next-thread)
+      save explorer.steps-executed, add(explorer.steps-executed, 1)
+
+      # Compute previous vector clock of `next-thread` (for race detection) and
+      # full happens-before vector clock for `new-event` (merging same-thread and dependent events)
+      flex thread-clock, empty-vector-clock(system.threads.length)
+      flex event-clock, empty-vector-clock(system.threads.length)
+      walk events
+        take earlier
+        firm same-thread, is-equal(earlier.thread-identifier, next-thread)
+        firm dependent, access-sets-dependent(earlier.reads, earlier.writes, chosen-outcome.reads, chosen-outcome.writes)
+        fork test, same-thread
+          hold
+            save thread-clock, join-vector-clocks(thread-clock, earlier.vector-clock)
+        fork test, or(same-thread, dependent)
+          hold
+            save event-clock, join-vector-clocks(event-clock, earlier.vector-clock)
+      event-clock.set(next-thread, add(get(event-clock, next-thread), 1))
+
+      firm new-event
+        make dpor-event
+          bind thread-identifier, next-thread
+          bind label, chosen-outcome.label
+          bind reads, chosen-outcome.reads
+          bind writes, chosen-outcome.writes
+          bind state-snapshot, system.format-state(chosen-outcome.next-state)
+          bind vector-clock, event-clock
+
+      # Detect dynamic races with earlier events and register backtrack points
+      update-dpor-backtrack-sets(events, frames, new-event, thread-clock, explorer)
+
+      # Advance sleep set: retain sleeping threads whose current enabled step is
+      # independent of `chosen-outcome`
+      flex next-sleep, make list
+      walk active-sleep
+        take sleeping-id
+        fork test, enabled-outcomes.has(sleeping-id)
+          hold
+            firm sleeping-outcome, enabled-outcomes.get(sleeping-id)
+            fork test, not(access-sets-dependent(chosen-outcome.reads, chosen-outcome.writes, sleeping-outcome.reads, sleeping-outcome.writes))
+              hold
+                next-sleep.push(sleeping-id)
+
+      # Recurse into child state
+      flex next-cursors, clone-number-list(thread-cursors)
+      next-cursors.set(next-thread, add(get(next-cursors, next-thread), 1))
+      events.push(new-event)
+      dpor-dfs(system, chosen-outcome.next-state, next-cursors, events, frames, next-sleep, explorer)
+      events.pop()
+
+      # Add finished thread to active sleep set for remaining backtrack branches at this frame
+      fork test, not(active-sleep.contains(next-thread))
+        hold
+          active-sleep.push(next-thread)
+
+  frames.pop()
+  back true
+
+# Run stateless Dynamic Partial-Order Reduction (DPOR) with sleep sets and
+# dynamic race backtracking over `system`. On invariant violation, optionally
+# shrinks the failing schedule to a minimal reproducing interleaving.
+task explore-dpor
+  suit s
+  take system, like dpor-system s
+  take maximum-schedules, like number
+  take shrink-failure, like boolean
+  like dpor-result
+
+  flex effective-budget, maximum-schedules
+  fork test, is-maximum(effective-budget, 0)
+    hold
+      save effective-budget, 4096
+
+  flex explorer
+    make dpor-explorer-state
+      bind schedules-explored, 0
+      bind steps-executed, 0
+      bind pruned-sleep-branches, 0
+      bind races-detected, 0
+      bind violation-found, false
+      bind failing-schedule, make list
+      bind failing-trace, make list
+      bind budget, effective-budget
+
+  flex initial-cursors, empty-vector-clock(system.threads.length)
+  flex events, make list
+  flex frames, make list
+  flex initial-sleep, make list
+
+  dpor-dfs(system, system.initial-state, initial-cursors, events, frames, initial-sleep, explorer)
+
+  fork test, explorer.violation-found
+    hold
+      flex minimal, explorer.failing-schedule
+      flex trace, explorer.failing-trace
+      fork test, shrink-failure
+        hold
+          save minimal, shrink-dpor-schedule(system, explorer.failing-schedule)
+          firm replayed, replay-dpor-schedule(system, minimal)
+          fork test, and(replayed.valid, replayed.violated)
+            hold
+              save trace, replayed.trace
+      back
+        make dpor-result
+          bind safe, false
+          bind schedules-explored, explorer.schedules-explored
+          bind steps-executed, explorer.steps-executed
+          bind pruned-sleep-branches, explorer.pruned-sleep-branches
+          bind races-detected, explorer.races-detected
+          bind failing-schedule, explorer.failing-schedule
+          bind minimal-failing-schedule, minimal
+          bind failing-trace, trace
+          bind reason, text 'DPOR detected invariant violation after {explorer.schedules-explored} schedule(s)'
+
+  back
+    make dpor-result
+      bind safe, true
+      bind schedules-explored, explorer.schedules-explored
+      bind steps-executed, explorer.steps-executed
+      bind pruned-sleep-branches, explorer.pruned-sleep-branches
+      bind races-detected, explorer.races-detected
+      bind failing-schedule, make list
+      bind minimal-failing-schedule, make list
+      bind failing-trace, make list
+      bind reason, text 'DPOR verified all {explorer.schedules-explored} equivalence classes safe ({explorer.pruned-sleep-branches} sleep-pruned)'
+
+task naive-interleaving-dfs
+  suit s
+  take system, like dpor-system s
+  take current-state, like s
+  take thread-cursors, like list, like number
+  take schedule, like list, like number
+  take trace, like list, like dpor-step-record
+  take explorer, like dpor-explorer-state
+  like boolean
+
+  mark private
+
+  fork test, or(explorer.violation-found, is-minimum(explorer.schedules-explored, explorer.budget))
+    hold
+      back false
+
+  fork test, not(system.invariant(current-state))
+    hold
+      save explorer.violation-found, true
+      save explorer.schedules-explored, add(explorer.schedules-explored, 1)
+      save explorer.failing-schedule, clone-number-list(schedule)
+      flex copied-trace, make list
+      walk trace
+        take item
+        copied-trace.push(item)
+      save explorer.failing-trace, copied-trace
+      back false
+
+  flex any-enabled, false
+  flex thread-index, 0
+  walk system.threads
+    take thread
+    firm cursor, get(thread-cursors, thread-index)
+    firm probe, thread.step(current-state, cursor)
+    fork test, probe.enabled
+      hold
+        save any-enabled, true
+        save explorer.steps-executed, add(explorer.steps-executed, 1)
+        flex next-cursors, clone-number-list(thread-cursors)
+        next-cursors.set(thread-index, add(cursor, 1))
+        schedule.push(thread-index)
+        trace.push
+          make dpor-step-record
+            bind thread-identifier, thread-index
+            bind label, probe.label
+            bind reads, probe.reads
+            bind writes, probe.writes
+            bind state-snapshot, system.format-state(probe.next-state)
+        naive-interleaving-dfs(system, probe.next-state, next-cursors, schedule, trace, explorer)
+        schedule.pop()
+        trace.pop()
+        fork test, or(explorer.violation-found, is-minimum(explorer.schedules-explored, explorer.budget))
+          hold
+            back false
+    save thread-index, add(thread-index, 1)
+
+  fork test, not(any-enabled)
+    hold
+      save explorer.schedules-explored, add(explorer.schedules-explored, 1)
+  back true
+
+# Unpruned exhaustive interleaving baseline for benchmarking DPOR sleep-set and
+# backtrack reductions.
+task explore-all-interleavings
+  suit s
+  take system, like dpor-system s
+  take maximum-schedules, like number
+  like dpor-result
+
+  flex effective-budget, maximum-schedules
+  fork test, is-maximum(effective-budget, 0)
+    hold
+      save effective-budget, 4096
+
+  flex explorer
+    make dpor-explorer-state
+      bind schedules-explored, 0
+      bind steps-executed, 0
+      bind pruned-sleep-branches, 0
+      bind races-detected, 0
+      bind violation-found, false
+      bind failing-schedule, make list
+      bind failing-trace, make list
+      bind budget, effective-budget
+
+  flex initial-cursors, empty-vector-clock(system.threads.length)
+  flex schedule, make list
+  flex trace, make list
+  naive-interleaving-dfs(system, system.initial-state, initial-cursors, schedule, trace, explorer)
+
+  fork test, explorer.violation-found
+    hold
+      back
+        make dpor-result
+          bind safe, false
+          bind schedules-explored, explorer.schedules-explored
+          bind steps-executed, explorer.steps-executed
+          bind pruned-sleep-branches, 0
+          bind races-detected, 0
+          bind failing-schedule, explorer.failing-schedule
+          bind minimal-failing-schedule, explorer.failing-schedule
+          bind failing-trace, explorer.failing-trace
+          bind reason, text 'exhaustive search found violation after {explorer.schedules-explored} schedules'
+
+  back
+    make dpor-result
+      bind safe, true
+      bind schedules-explored, explorer.schedules-explored
+      bind steps-executed, explorer.steps-executed
+      bind pruned-sleep-branches, 0
+      bind races-detected, 0
+      bind failing-schedule, make list
+      bind minimal-failing-schedule, make list
+      bind failing-trace, make list
+      bind reason, text 'exhaustive search checked {explorer.schedules-explored} schedules'
+
+task parse-dpor-integer
+  take raw-text, like text
+  take fallback-value, like number
+  like number
+
+  mark private
+
+  firm cleaned, trim(raw-text)
+  fork test, is-equal(cleaned, '')
+    hold
+      back fallback-value
+  fork
+    mark unsafe
+    back parse-integer(cleaned, 10)
+  halt take
+    take problem
+    back fallback-value
+
+# Read CLI-injected DPOR environment variables (`TERM_DPOR*`) set by
+# `term test --dpor`.
+task read-dpor-environment
+  like dpor-environment-configuration
+
+  firm enabled, is-equal(trim(variable('TERM_DPOR')), '1')
+  firm maximum-schedules, parse-dpor-integer(variable('TERM_DPOR_MAX_SCHEDULES'), 4096)
+  firm shrink-raw, trim(variable('TERM_DPOR_SHRINK'))
+  flex shrink-enabled, true
+  fork test, is-equal(shrink-raw, '0')
+    hold
+      save shrink-enabled, false
+  flex replay-schedule, make list
+  firm schedule-raw, trim(variable('TERM_DPOR_SCHEDULE'))
+  fork test, not(is-equal(schedule-raw, ''))
+    hold
+      walk split(schedule-raw, ',')
+        take piece
+        firm parsed, parse-dpor-integer(piece, -1)
+        fork test, is-minimum(parsed, 0)
+          hold
+            replay-schedule.push(parsed)
+
+  back
+    make dpor-environment-configuration
+      bind enabled, enabled
+      bind maximum-schedules, maximum-schedules
+      bind shrink-enabled, shrink-enabled
+      bind replay-schedule, replay-schedule
+
+task build-dpor-replay-command
+  take target-file, like text
+  take schedule, like list, like number
+  like text
+
+  fork test, is-equal(schedule.length, 0)
+    hold
+      fork test, is-equal(trim(target-file), '')
+        hold
+          back 'term test --dpor'
+      back 'term test {target-file} --dpor'
+
+  flex pieces, make list
+  walk schedule
+    take thread-id
+    pieces.push(text '{thread-id}')
+  firm joined, join(pieces, ',')
+  fork test, is-equal(trim(target-file), '')
+    hold
+      back 'TERM_DPOR_SCHEDULE={joined} term test --dpor'
+  back 'TERM_DPOR_SCHEDULE={joined} term test {target-file} --dpor'

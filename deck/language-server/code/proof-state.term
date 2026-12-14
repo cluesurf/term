@@ -20,6 +20,7 @@
 load @term/base/list
   find list
   find get
+  find join
 
 load @term/base/maybe
   find maybe
@@ -28,7 +29,9 @@ load @term/base/text
   find split
   find substring
   find starts-with
+  find trim
   find trim-start
+  find index-of
   find replace-all
 
 load @term/compiler/parser/diagnostic
@@ -36,6 +39,11 @@ load @term/compiler/parser/diagnostic
 
 load @term/compiler/compile/node
   find statement
+  find expression
+  find type, name surface-type
+
+load @term/compiler/check/explain
+  find print-expression
 
 load @term/cli/context-slice
   find written-name
@@ -62,13 +70,47 @@ load ./server-reply
   find position-in
   find is-position
 
-# one goal on the wire: `detail` is left out of a proved rule
+# structured local hypothesis binding (`seat`, `have`, or `guard`) for interactive proof mode
+form proof-hypothesis
+  link name, like text
+  link kind, like text
+  link statement, like text
+
+# exact variable assignment from a verified refutation counterexample
+form counterexample-binding
+  link variable, like text
+  link value, like text
+
+# search-vs-replay certificate status for a rule in the proof panel
+form proof-certificate-status
+  link mode, like text
+  link solver, like text
+  link verified, like boolean
+  link cached, like boolean
+
+# one-click interactive tactic or hint suggestion (`ring`, `omega`, `fold`, `rewrite`, `add down`)
+form tactic-action
+  link label, like text
+  link tactic, like text
+  link insert-text, like text
+  link line, like number
+
+# one goal on the wire: `detail` is left out of a proved rule; enriched context fields
+# are optional (`need false`) so existing `proof/state` consumers stay 100% compatible.
 form proof-goal
   link name, like text
   link status, like text
   link detail, like text
     need false
   link range, like lsp-range
+  link hypotheses, like list, like proof-hypothesis
+    need false
+  link counterexample, like list, like counterexample-binding
+    need false
+  link certificate, like proof-certificate-status
+    need false
+  link actions, like list, like tactic-action
+    need false
 
 form proof-answer
   link uri, like text
@@ -81,11 +123,17 @@ form proof-answer
   link html, like text
 
 # a rule as the program holds it: its written name, its whole definition in the
-# author's coordinates, and whether it is `mark open`
+# author's coordinates, whether it is `mark open`, and its structured AST context
 form rule-head
   link title, like text
   link place, like lsp-range
   link open, like boolean
+  link hypotheses, like list, like proof-hypothesis
+  link first-param, like text
+  link param-names, like list, like text
+  link has-fold, like boolean
+  link has-multiply, like boolean
+  link has-down, like boolean
 
 # a goal as this module reads it, the detail the empty text when there is none
 form checked-goal
@@ -93,6 +141,10 @@ form checked-goal
   link status, like text
   link detail, like text
   link place, like lsp-range
+  link hypotheses, like list, like proof-hypothesis
+  link counterexample, like list, like counterexample-binding
+  link certificate, like proof-certificate-status
+  link actions, like list, like tactic-action
 
 form goal-verdict
   link status, like text
@@ -249,6 +301,255 @@ task is-rule-head
   flex head, trim-start(substring(row, column))
   back or(is-equal(head, 'rule'), starts-with(head, 'rule '))
 
+task format-surface-type-short
+  take maybe-type, like maybe, like surface-type
+
+  like text
+
+  mark private
+
+  sift maybe-type
+    case none
+      back 'value'
+    case some
+      link ty
+      sift ty
+        case number
+          back 'number'
+        case float
+          back 'float'
+        case boolean
+          back 'boolean'
+        case string
+          back 'text'
+        case unit
+          back 'void'
+        case named
+          link name
+          back name
+        case array
+          back 'list'
+        case map
+          back 'hash'
+        miss
+          back 'value'
+
+task collect-guard-hypotheses
+  take body, like list, like statement
+  take hypotheses, like list, like proof-hypothesis
+
+  mark private
+
+  walk body
+    take stmt
+    sift stmt
+      case if
+        link branches
+        walk branches
+          take branch
+          hypotheses.push
+            make proof-hypothesis
+              bind name, 'guard'
+              bind kind, 'guard'
+              bind statement, print-expression(branch.cond, 0)
+          collect-guard-hypotheses(branch.body, hypotheses)
+      case hold
+        link expr
+        # stop collecting guards once we reach the target hold
+        firm skip-hold, true
+      miss
+        firm skip-stmt, true
+
+task body-mentions-pattern
+  take statements, like list, like statement
+  take needle, like text
+
+  like boolean
+
+  mark private
+
+  walk statements
+    take stmt
+    sift stmt
+      case hold
+        link expr
+        flex rendered, print-expression(expr, 0)
+        fork test, is-minimum(index-of(rendered, needle), 0)
+          hold
+            back true
+      case if
+        link branches
+        walk branches
+          take branch
+          fork test, body-mentions-pattern(branch.body, needle)
+            hold
+              back true
+      miss
+        firm skip-other, true
+  back false
+
+# parse exact variable assignments from a refutation message such as
+# `this rule is FALSE: at x = 0, y = -1 (...)`
+task parse-counterexample-table
+  take detail, like text
+
+  like list, like counterexample-binding
+
+  flex bindings, make list
+  firm prefix, 'this rule is FALSE: at '
+
+  fork test, not(starts-with(detail, prefix))
+    hold
+      back bindings
+  flex tail, substring(detail, prefix.length)
+  flex stop-paren, index-of(tail, ' (')
+
+  fork test, is-minimum(stop-paren, 0)
+    hold
+      save tail, substring(tail, 0, stop-paren)
+  flex stop-newline, index-of(tail, '\n')
+
+  fork test, is-minimum(stop-newline, 0)
+    hold
+      save tail, substring(tail, 0, stop-newline)
+  flex stop-colon, index-of(tail, ':')
+
+  fork test, is-minimum(stop-colon, 0)
+    hold
+      save tail, substring(tail, 0, stop-colon)
+  walk split(tail, ',')
+    take chunk
+    flex trimmed, trim(chunk)
+    flex eq-index, index-of(trimmed, '=')
+    fork test, is-above(eq-index, 0)
+      hold
+        flex variable, trim(substring(trimmed, 0, eq-index))
+        flex value, trim(substring(trimmed, add(eq-index, 1)))
+        fork test, and(is-unequal(variable, ''), is-unequal(value, ''))
+          hold
+            bindings.push
+              make counterexample-binding
+                bind variable, variable
+                bind value, value
+  back bindings
+
+task certificate-status-for
+  take head, like rule-head
+  take status, like text
+
+  like proof-certificate-status
+
+  mark private
+
+  flex solver, 'omega-lia'
+
+  fork test, head.has-fold
+    hold
+      save solver, 'induction'
+    miss
+      fork test, head.has-multiply
+        hold
+          save solver, 'ring'
+  fork test, is-equal(status, 'proved')
+    hold
+      back
+        make proof-certificate-status
+          bind mode, 'replay'
+          bind solver, solver
+          bind verified, true
+          bind cached, true
+  fork test, is-equal(status, 'refuted')
+    hold
+      back
+        make proof-certificate-status
+          bind mode, 'refuted'
+          bind solver, 'counterexample'
+          bind verified, true
+          bind cached, false
+  back
+    make proof-certificate-status
+      bind mode, 'open'
+      bind solver, solver
+      bind verified, false
+      bind cached, false
+
+task suggest-down-snippet
+  take param-names, like list, like text
+
+  like text
+
+  mark private
+
+  fork test, and(param-names.contains('lo'), param-names.contains('hi'))
+    hold
+      back '  down subtract(hi, lo)'
+  fork test, and(param-names.contains('low'), param-names.contains('high'))
+    hold
+      back '  down subtract(high, low)'
+  fork test, and(param-names.contains('index'), param-names.contains('limit'))
+    hold
+      back '  down subtract(limit, index)'
+  fork test, is-equal(param-names.length, 1)
+    hold
+      back '  down {get(param-names, 0)}'
+  fork test, is-minimum(param-names.length, 2)
+    hold
+      back '  down [{get(param-names, 0)}, {get(param-names, 1)}]'
+  back '  down n'
+
+task suggest-tactic-actions
+  take head, like rule-head
+  take status, like text
+
+  like list, like tactic-action
+
+  mark private
+
+  flex actions, make list
+
+  fork test, is-equal(status, 'proved')
+    hold
+      back actions
+  flex insert-line, head.place.start.line
+  flex fold-target, 'n'
+
+  fork test, is-unequal(head.first-param, '')
+    hold
+      save fold-target, head.first-param
+  actions.push
+    make tactic-action
+      bind label, 'ring'
+      bind tactic, 'ring'
+      bind insert-text, '  step ring'
+      bind line, insert-line
+  actions.push
+    make tactic-action
+      bind label, 'omega'
+      bind tactic, 'omega'
+      bind insert-text, '  step omega'
+      bind line, insert-line
+  actions.push
+    make tactic-action
+      bind label, 'fold'
+      bind tactic, 'fold'
+      bind insert-text, '  fold {fold-target}'
+      bind line, insert-line
+  actions.push
+    make tactic-action
+      bind label, 'rewrite'
+      bind tactic, 'rewrite'
+      bind insert-text, '  step rewrite'
+      bind line, insert-line
+  fork test, not(head.has-down)
+    hold
+      actions.push
+        make tactic-action
+          bind label, 'add down'
+          bind tactic, 'add down'
+          bind insert-text, suggest-down-snippet(head.param-names)
+          bind line, insert-line
+  back actions
+
 # a top-level statement as a rule, none for anything else
 task rule-of
   take one, like statement
@@ -261,16 +562,60 @@ task rule-of
 
   sift one
     case function
+      link name
+      link params
+      link have
+      link down
+      link body
+      link open
+      link span
       fork test, is-rule-head(text-rows, span.start.line, span.start.column)
         miss
           back make none
       flex place, outer-range(placing, to-range(span))
       flex is-open, is-equal(open, true)
+      flex hypotheses, make list
+      flex param-names, make list
+      flex first-param, ''
+      walk params
+        take param
+        fork test, is-equal(first-param, '')
+          hold
+            save first-param, param.name
+        param-names.push(param.name)
+        hypotheses.push
+          make proof-hypothesis
+            bind name, param.name
+            bind kind, 'seat'
+            bind statement, '{param.name} : {format-surface-type-short(param.type)}'
+      walk have
+        take precondition
+        hypotheses.push
+          make proof-hypothesis
+            bind name, 'have'
+            bind kind, 'have'
+            bind statement, print-expression(precondition, 0)
+      collect-guard-hypotheses(body, hypotheses)
+      flex has-down, false
+      sift down
+        case some
+          link measure
+          save has-down, true
+        case none
+          save has-down, false
+      flex has-fold, body-mentions-pattern(body, 'fold')
+      flex has-multiply, body-mentions-pattern(body, '*')
       flex head
         make rule-head
           bind title, written-name(name)
           bind place, place
           bind open, is-open
+          bind hypotheses, hypotheses
+          bind first-param, first-param
+          bind param-names, param-names
+          bind has-fold, has-fold
+          bind has-multiply, has-multiply
+          bind has-down, has-down
       back make some, head
     miss back make none
 
@@ -300,8 +645,22 @@ task checked-goals
               make goal-verdict
                 bind status, 'open'
                 bind detail, 'marked open'
+        flex counterexample, make list
+        fork test, is-equal(verdict.status, 'refuted')
+          hold
+            save counterexample, parse-counterexample-table(verdict.detail)
+        firm certificate, certificate-status-for(found, verdict.status)
+        firm actions, suggest-tactic-actions(found, verdict.status)
         push out
-          make(checked-goal, bind(title, found.title), bind(status, verdict.status), bind(detail, verdict.detail), bind place, found.place)
+          make checked-goal
+            bind title, found.title
+            bind status, verdict.status
+            bind detail, verdict.detail
+            bind place, found.place
+            bind hypotheses, found.hypotheses
+            bind counterexample, counterexample
+            bind certificate, certificate
+            bind actions, actions
       case none
         flex skipped, true
   back out
@@ -455,13 +814,41 @@ task render-html
       hold
         save classes, '{goal.status} focus'
     flex line-number, add(goal.place.start.line, 1)
+    flex cert-label, '{goal.certificate.mode} · {goal.certificate.solver}'
+    flex cert-html, '\<span class="cert-badge">{escape-html(cert-label)}\</span>'
+    flex hyp-html, ''
+    fork test, is-above(goal.hypotheses.length, 0)
+      hold
+        flex hyp-items, make list
+        walk goal.hypotheses
+          take hyp
+          hyp-items.push('\<div class="hyp-row"><span class="hyp-kind">{escape-html(hyp.kind)}\</span><code>{escape-html(hyp.statement)}\</code></div>')
+        save hyp-html, '\n    <div class="hyp-list">{join(hyp-items, '')}\</div>'
+    flex ce-html, ''
+    fork test, is-above(goal.counterexample.length, 0)
+      hold
+        flex ce-rows, make list
+        walk goal.counterexample
+          take binding
+          ce-rows.push('\<tr><td><code>{escape-html(binding.variable)}\</code></td><td><code>{escape-html(binding.value)}\</code></td></tr>')
+        save ce-html
+          '\n    <table class="ce-table"><thead><tr><th>Variable</th><th>Counterexample</th></tr></thead><tbody>{join(ce-rows, '')}\</tbody></table>'
     flex detail-html, ''
     fork test, is-unequal(goal.detail, '')
       hold
         save detail-html
           '\n    <pre class="detail">{escape-html(goal.detail)}\</pre>'
+    flex tactics-html, ''
+    fork test, is-above(goal.actions.length, 0)
+      hold
+        flex tactic-buttons, make list
+        walk goal.actions
+          take act
+          tactic-buttons.push
+            '\<button class="tactic" type="button" data-action="tactic" data-tactic="{escape-html(act.tactic)}" data-line="{act.line}" data-insert="{escape-html(act.insert-text)}">{escape-html(act.label)}\</button>'
+        save tactics-html, '\n    <div class="tactics">{join(tactic-buttons, '')}\</div>'
     flex row
-      '\<li class="{classes}"><div class="card-head"><span class="mark">{mark-of(goal.status)}\</span><b>{escape-html(goal.title)}\</b><span class="badge">{goal.status}\</span><span class="actions"><button class="jump" type="button" data-line="{goal.place.start.line}">L{line-number}\</button><button class="copy" type="button">Copy</button></span></div>{detail-html}\</li>'
+      '\<li class="{classes}"><div class="card-head"><span class="mark">{mark-of(goal.status)}\</span><b>{escape-html(goal.title)}\</b><span class="badge">{goal.status}\</span>{cert-html}<span class="actions"><button class="jump" type="button" data-line="{goal.place.start.line}">L{line-number}\</button><button class="copy" type="button">Copy</button></span></div>{hyp-html}{ce-html}{detail-html}{tactics-html}\</li>'
     fork test, first
       hold
         save rows, row
@@ -517,6 +904,24 @@ task render-html
     '{html}  .open .mark, .open .badge \{ color: var(--vscode-term-proofView-open, var(--vscode-descriptionForeground, #a1a1aa)); \}\n'
   save html
     '{html}  .detail \{ margin: 6px 0 0 0; padding: 6px 8px; font-family: var(--vscode-editor-font-family); font-size: 0.9em; white-space: pre-wrap; word-break: break-word; color: var(--vscode-descriptionForeground); background: var(--vscode-textCodeBlock-background, transparent); border-radius: 4px; \}\n'
+  save html
+    '{html}  .cert-badge \{ font-size: 0.75em; padding: 1px 6px; border-radius: 4px; background: var(--vscode-textCodeBlock-background, transparent); color: var(--vscode-descriptionForeground); \}\n'
+  save html
+    '{html}  .hyp-list \{ margin-top: 6px; display: flex; flex-direction: column; gap: 3px; \}\n'
+  save html
+    '{html}  .hyp-row \{ display: flex; align-items: baseline; gap: 6px; font-size: 0.85em; \}\n'
+  save html
+    '{html}  .hyp-kind \{ font-size: 0.8em; color: var(--vscode-descriptionForeground); min-width: 38px; \}\n'
+  save html
+    '{html}  .ce-table \{ width: 100%; border-collapse: collapse; margin-top: 6px; font-size: 0.85em; \}\n'
+  save html
+    '{html}  .ce-table th, .ce-table td \{ text-align: left; padding: 3px 6px; border-bottom: 1px solid var(--vscode-panel-border); \}\n'
+  save html
+    '{html}  .tactics \{ margin-top: 6px; display: flex; flex-wrap: wrap; gap: 6px; \}\n'
+  save html
+    '{html}  button.tactic \{ background: transparent; color: var(--vscode-editor-foreground); border: 1px solid var(--vscode-panel-border); border-radius: 4px; padding: 2px 8px; font-family: inherit; font-size: 0.8em; cursor: pointer; \}\n'
+  save html
+    '{html}  button.tactic:hover \{ background: var(--vscode-list-hoverBackground); border-color: var(--vscode-focusBorder); \}\n'
   save html
     '{html}  .empty \{ color: var(--vscode-descriptionForeground); margin: 12px 0; \}\n'
   save html, '{html}\</style>\n</head>\n<body>\n'
@@ -576,6 +981,16 @@ task proof-answer-of
     fork test, is-unequal(goal.detail, '')
       hold
         save one.detail, goal.detail
+    fork test, is-above(goal.hypotheses.length, 0)
+      hold
+        save one.hypotheses, goal.hypotheses
+    fork test, is-above(goal.counterexample.length, 0)
+      hold
+        save one.counterexample, goal.counterexample
+    save one.certificate, goal.certificate
+    fork test, is-above(goal.actions.length, 0)
+      hold
+        save one.actions, goal.actions
     fork test, is-equal(goal.status, 'proved')
       hold
         save solved, add(solved, 1)
@@ -625,3 +1040,17 @@ task proof-state-request
     case none
       flex skipped, true
   back respond(message, proof-answer-of(uri, goals, cursor))
+
+# build a structured `proof-answer` directly from parsed program + diagnostics (for tests & tools)
+task build-proof-answer
+  take uri, like text
+  take program, like list, like statement
+  take inner, like text
+  take placing, like mapping
+  take diagnostics, like list, like dynamic
+  take cursor, like maybe, like lsp-position
+
+  like proof-answer
+
+  flex goals, checked-goals(program, inner, placing, diagnostics)
+  back proof-answer-of(uri, goals, cursor)

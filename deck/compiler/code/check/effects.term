@@ -44,6 +44,7 @@ load @term/base/text
   find index-of
   find last-index-of
   find split
+  find starts-with
   find substring
 
 load ../parser/diagnostic
@@ -1099,104 +1100,699 @@ task function-places
       miss flex nothing, 0
   back out
 
-# the inferred effect row of each function: the set of effects it may perform.
-# `async` is the marker effect (resolved
-# at an await, so it does not propagate). `throw` propagates transitively through
-# the call graph (a caller of a
-# throwing function may itself throw). Row polymorphism through callbacks: a
-# function that calls an effectful callback
-# parameter inherits that callback's declared effects
+# ---- unified effect rows and row-polymorphic algebraic effects ----
+# Structured effect row separating concrete effect atoms (`async`, `throw`,
+# `halt <form>`, `io`, `mutate`, `cap:<name>`, `perform:<effect>.<operation>`)
+# from open polymorphic row tail variables (such as higher-order callback params).
+form effect-row
+  link atoms, like list, like text
+  link tails, like list, like text
+
+# O(1) indexed insertion into a deduplicated text list paired with its hash index.
+task add-indexed-text
+  take items, like list, like text
+  take index
+    like hash
+      like text
+      like boolean
+  take value, like text
+
+  like boolean
+
+  mark private
+
+  fork test, index.has(value)
+    hold
+      back false
+  save index.{value}, true
+  items.push(value)
+  back true
+
+task is-io-capability-name
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  fork test
+    or
+      is-equal(name, 'io')
+      or(is-equal(name, 'file'), or(is-equal(name, 'net'), is-equal(name, 'env')))
+    hold
+      back true
+  fork test
+    or
+      is-equal(name, 'proc')
+      or(is-equal(name, 'clock'), or(is-equal(name, 'random'), is-equal(name, 'fs')))
+    hold
+      back true
+  back
+    or
+      is-equal(name, 'http')
+      or(is-equal(name, 'console'), is-equal(name, 'stdio'))
+
+task collect-program-exceptions
+  take program, like list, like statement
+
+  like list, like text
+
+  mark private
+
+  flex names, make list
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+  walk program
+    take one
+    sift one
+      case record-type
+        link name
+        link chain
+        fork test, or(is-equal(name, 'exception'), has-text(chain, 'exception'))
+          hold
+            add-indexed-text(names, seen, name)
+      miss turn next
+  back names
+
+# Collects `mask` declarations that model algebraic effects (named `*-effect` or
+# declaring operations performed via `<mask>.<op>` or `perform`).
+task collect-effect-masks
+  take program, like list, like statement
+
+  like hash
+    like text
+    like hash
+      like text
+      like boolean
+
+  mark private
+
+  flex table, make hash
+  walk program
+    take one
+    sift one
+      case mask
+        link name
+        link methods
+        flex operations, make hash
+        walk methods
+          take method-name
+          save operations.{method-name}, true
+        save table.{name}, operations
+      miss turn next
+  back table
+
+# Traces a nested `member` / `index` assignment target down to its base variable name.
+task assignment-base-variable
+  take target, like expression
+
+  like text
+
+  mark private
+  mark roam
+
+  sift target
+    case variable
+      link name
+      back name
+    case member
+      link target, name inner-target
+      back assignment-base-variable(inner-target)
+    miss back ''
+
+# Whether a function body mutates a parameter or non-local binding (local `flex`
+# mutations stay purely local and do not escape as a `mutate` effect).
+task body-mutates-nonlocal
+  take body, like list, like statement
+  take local-set
+    like hash
+      like text
+      like boolean
+
+  like boolean
+
+  mark private
+
+  flex queue, block-handles(body)
+  flex empty-skip, make list
+  flex cursor, 0
+  walk test
+    hook test, is-below(cursor, queue.length)
+    hook hold
+      firm current, get(queue, cursor)
+      save cursor, add(cursor, 1)
+      sift current
+        case statement-handle
+          link held
+          sift held
+            case assign
+              link target
+              firm base-name, assignment-base-variable(target)
+              fork test, and(is-unequal(base-name, ''), not(local-set.has(base-name)))
+                hold
+                  back true
+            case function
+              turn next
+            miss flex descend, 0
+        case expression-handle
+          link held
+          sift held
+            case closure
+              turn next
+            miss flex descend, 0
+        miss flex descend, 0
+      walk node-children(current, empty-skip)
+        take child
+        queue.push(child)
+  back false
+
+# Extracts a single effect name from a `perform(...)` or `handle(...)` first argument.
+task effect-argument-name
+  take argument-expression, like expression
+
+  like text
+
+  mark private
+
+  sift argument-expression
+    case string
+      link value
+      back value
+    case variable
+      link name
+      back name
+    case member
+      link target
+      link name, name member-name
+      sift target
+        case variable
+          link name, name owner-name
+          back '{owner-name}.{member-name}'
+        miss back member-name
+    miss back ''
+
+# Records algebraic effect operations performed by `body` while discharging any
+# effect handled inside `handle(<effect>, ...)` or `with-handler(<effect>, ...)`.
+task collect-algebraic-performs-in
+  take body, like list, like statement
+  take effect-masks
+    like hash
+      like text
+      like hash
+        like text
+        like boolean
+  take handled
+    like hash
+      like text
+      like boolean
+  take out, like list, like text
+  take out-index
+    like hash
+      like text
+      like boolean
+
+  like void
+
+  mark private
+  mark roam
+
+  flex queue, block-handles(body)
+  flex empty-skip, make list
+  flex cursor, 0
+  walk test
+    hook test, is-below(cursor, queue.length)
+    hook hold
+      firm current, get(queue, cursor)
+      save cursor, add(cursor, 1)
+      sift current
+        case statement-handle
+          link held
+          sift held
+            case function
+              turn next
+            miss flex descend, 0
+        case expression-handle
+          link held
+          sift held
+            case call
+              link callee
+              link args
+              sift callee
+                case variable
+                  link name, name callee-name
+                  fork test
+                    and
+                      or(is-equal(callee-name, 'handle'), is-equal(callee-name, 'with-handler'))
+                      is-above(args.length, 0)
+                    hold
+                      firm handled-effect, effect-argument-name(get(args, 0))
+                      fork test, is-unequal(handled-effect, '')
+                        hold
+                          flex inner-handled, make hash
+                          walk handled.keys()
+                            take existing-key
+                            save inner-handled.{existing-key}, true
+                          save inner-handled.{handled-effect}, true
+                          flex argument-index, 1
+                          walk test
+                            hook test, is-below(argument-index, args.length)
+                            hook hold
+                              firm inner-argument, get(args, argument-index)
+                              sift inner-argument
+                                case closure
+                                  link body, name closure-body
+                                  collect-algebraic-performs-in
+                                    closure-body
+                                    effect-masks
+                                    inner-handled
+                                    out
+                                    out-index
+                                miss
+                                  flex single-statement, make list
+                                  single-statement.push
+                                    make statement.expression
+                                      bind expr, inner-argument
+                                      bind span, expression-span(inner-argument)
+                                  collect-algebraic-performs-in
+                                    single-statement
+                                    effect-masks
+                                    inner-handled
+                                    out
+                                    out-index
+                              save argument-index, add(argument-index, 1)
+                          turn next
+                  fork test, and(is-equal(callee-name, 'perform'), is-above(args.length, 0))
+                    hold
+                      firm operation-name, effect-argument-name(get(args, 0))
+                      fork test, is-unequal(operation-name, '')
+                        hold
+                          firm dot-index, index-of(operation-name, '.', 0)
+                          flex effect-owner, operation-name
+                          fork test, is-above(dot-index, 0)
+                            hold
+                              save effect-owner, substring(operation-name, 0, dot-index)
+                          fork test, and(not(handled.has(operation-name)), not(handled.has(effect-owner)))
+                            hold
+                              add-indexed-text(out, out-index, 'perform:{operation-name}')
+                case member
+                  link target
+                  link name, name operation-name
+                  sift target
+                    case variable
+                      link name, name owner-name
+                      fork test
+                        and
+                          effect-masks.has(owner-name)
+                          effect-masks.get(owner-name).has(operation-name)
+                        hold
+                          firm full-operation, '{owner-name}.{operation-name}'
+                          fork test, and(not(handled.has(owner-name)), not(handled.has(full-operation)))
+                            hold
+                              add-indexed-text(out, out-index, 'perform:{full-operation}')
+                    miss flex not-effect-owner, 0
+                miss flex not-perform, 0
+            case closure
+              turn next
+            miss flex descend, 0
+        miss flex descend, 0
+      walk node-children(current, empty-skip)
+        take child
+        queue.push(child)
+
+# Subtracts handled failure forms from an `effect-row` (for example when `halt take`
+# handles `timeout` and re-raises everything else). Drops bare `throw` when every
+# concrete `halt <form>` atom has been discharged.
+task subtract-failure-atoms
+  take row, like effect-row
+  take handled, like list, like text
+
+  like effect-row
+
+  firm handled-set, flags-of(handled)
+  firm catches-all
+    or
+      handled-set.has('exception')
+      or(handled-set.has('kink'), handled-set.has('any'))
+  flex remaining-atoms, make list
+  flex remaining-index, make hash
+  flex had-halt-atom, false
+  flex kept-halt-atom, false
+
+  walk row.atoms
+    take atom
+    fork test, starts-with(atom, 'halt ')
+      hold
+        save had-halt-atom, true
+        firm form-name, substring(atom, 5, atom.length)
+        fork test, and(not(catches-all), not(handled-set.has(form-name)))
+          hold
+            save kept-halt-atom, true
+            add-indexed-text(remaining-atoms, remaining-index, atom)
+      miss
+        fork test, is-equal(atom, 'throw')
+          hold
+            flex defer-throw, 0
+          miss
+            add-indexed-text(remaining-atoms, remaining-index, atom)
+
+  fork test, and(has-text(row.atoms, 'throw'), not(catches-all))
+    hold
+      fork test, or(not(had-halt-atom), kept-halt-atom)
+        hold
+          add-indexed-text(remaining-atoms, remaining-index, 'throw')
+
+  flex copied-tails, make list
+  walk row.tails
+    take tail-name
+    copied-tails.push(tail-name)
+  back
+    make effect-row
+      bind atoms, sort(remaining-atoms, from-texts)
+      bind tails, sort(copied-tails, from-texts)
+
+# Instantiates open row tail variables in a polymorphic `effect-row` with concrete
+# callback or handler rows, deduplicating and canonically sorting the result.
+task instantiate-effect-row
+  take row, like effect-row
+  take tail-bindings
+    like hash
+      like text
+      like effect-row
+
+  like effect-row
+
+  flex merged-atoms, make list
+  flex atom-index, make hash
+  flex merged-tails, make list
+  flex tail-index, make hash
+
+  walk row.atoms
+    take atom
+    add-indexed-text(merged-atoms, atom-index, atom)
+
+  walk row.tails
+    take tail-name
+    fork test, tail-bindings.has(tail-name)
+      hold
+        firm bound-row, tail-bindings.get(tail-name)
+        walk bound-row.atoms
+          take bound-atom
+          add-indexed-text(merged-atoms, atom-index, bound-atom)
+        walk bound-row.tails
+          take bound-tail
+          add-indexed-text(merged-tails, tail-index, bound-tail)
+      miss
+        add-indexed-text(merged-tails, tail-index, tail-name)
+
+  back
+    make effect-row
+      bind atoms, sort(merged-atoms, from-texts)
+      bind tails, sort(merged-tails, from-texts)
+
+# Whether an effect atom propagates transitively from callee to caller.
+# `async` is a marker effect (resolved at `await`/`tick`), and `row:<param>` is
+# local to the declaring higher-order function's own signature.
+task effect-atom-propagates
+  take atom, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(atom, 'async')
+    hold
+      back false
+  fork test, starts-with(atom, 'row:')
+    hold
+      back false
+  back true
+
+# The unified inferred effect row of each function, returning a flat deduplicated
+# atom list (`async`, `throw`, `halt <form>`, `io`, `mutate`, `cap:<name>`,
+# `row:<param>`, `perform:<effect>.<operation>`). Uses O(1) indexed hash sets and
+# a reverse-caller worklist for linear-time propagation, and honors `halt take`
+# failure-atom subtraction from `raise-sets-of`.
 task effect-rows
   take program, like list, like statement
+
   like hash
     like text
     like list, like text
 
-  flex places, function-places(program)
+  firm places, function-places(program)
   flex names, make list
   flex known, make hash
 
   walk places.keys()
     take name
-    push(names, name)
+    names.push(name)
     save known.{name}, true
 
+  firm program-exceptions, collect-program-exceptions(program)
+  firm raise-summary, raise-sets-of(program, program-exceptions)
+  firm native-set, flags-of(raise-summary.native)
+  firm effect-masks, collect-effect-masks(program)
+
   flex rows, make hash
+  flex row-indices, make hash
   flex calls, make hash
+  flex callers-of, make hash
+  flex callers-index, make hash
 
   walk names
     take name
-    flex one, get(program, places.get(name))
+    firm one, get(program, places.get(name))
 
     sift one
       case function
         flex row, make list
+        flex index, make hash
 
         fork test, async
           hold
-            save row, add-text(row, 'async')
-        fork test, body-throws(body)
+            add-indexed-text(row, index, 'async')
+
+        # Use `raise-sets-of` (which honors `halt take` failure-atom subtraction)
+        # for concrete failure atoms and `throw`, preserving `body-throws` when
+        # no guard subtraction cleared the throw.
+        flex has-concrete-raise, false
+        fork test, raise-summary.raises.has(name)
           hold
-            save row, add-text(row, 'throw')
+            walk raise-summary.raises.get(name)
+              take raised-form
+              save has-concrete-raise, true
+              add-indexed-text(row, index, 'throw')
+              add-indexed-text(row, index, 'halt {raised-form}')
+        fork test, and(not(has-concrete-raise), body-throws(body))
+          hold
+            fork test, not(raise-summary.raises.has(name))
+              hold
+                add-indexed-text(row, index, 'throw')
 
-        flex own-params, param-names(one)
-        flex called-params, called-names(body, flags-of(own-params))
-
-        walk params
-          take param
-          fork test, has-text(called-params, param.name)
+        # Capabilities and I/O effects.
+        fork test, native-set.has(name)
+          hold
+            add-indexed-text(row, index, 'io')
+        walk declared-capabilities
+          take capability-name
+          add-indexed-text(row, index, 'cap:{capability-name}')
+          fork test, is-io-capability-name(capability-name)
             hold
-              flex effects-of, declared-effects(param.type)
+              add-indexed-text(row, index, 'io')
 
-              walk effects-of
-                take effect
-                save row, add-text(row, effect)
+        # Mutation effects (non-local field/slot writes).
+        firm own-parameters, param-names(one)
+        firm own-parameter-set, flags-of(own-parameters)
+        firm bound-list, bound-names(body)
+        firm bound-set, flags-of(bound-list)
+        fork test, body-mutates-nonlocal(body, bound-set)
+          hold
+            add-indexed-text(row, index, 'mutate')
+
+        # Algebraic effect operations (`perform` / effect-mask calls, minus `handle`).
+        flex empty-handled, make hash
+        collect-algebraic-performs-in(body, effect-masks, empty-handled, row, index)
+
+        # Row polymorphism through callback parameters: inherit declared effects and
+        # expose an open `row:<param>` tail whenever a function parameter is called.
+        firm called-parameters, flags-of(called-names(body, own-parameter-set))
+        walk params
+          take parameter
+          fork test, called-parameters.has(parameter.name)
+            hold
+              sift parameter.type
+                case some
+                  link parameter-type
+                  sift parameter-type
+                    case function
+                      add-indexed-text(row, index, 'row:{parameter.name}')
+                    miss flex not-function-parameter, 0
+                case none
+                  flex untyped-parameter, 0
+              walk declared-effects(parameter.type)
+                take effect-atom
+                add-indexed-text(row, index, effect-atom)
 
         save rows.{name}, row
-        # a call to one of its own parameters is that parameter, whose effects were
-        # added just above, never the
-        # top-level task of the same name. A local it binds is the same
-        # (`bound-names`)
-        flex bound, bound-names(body)
+        save row-indices.{name}, index
+
         flex callees, make list
-        flex every, called-names(body, known)
-
-        walk every
+        flex callee-seen, make hash
+        walk called-names(body, known)
           take callee
-          fork test
-            and(not(has-text(own-params, callee)), not(has-text(bound, callee)))
+          fork test, and(not(own-parameter-set.has(callee)), not(bound-set.has(callee)))
             hold
-              push(callees, callee)
-
+              fork test, add-indexed-text(callees, callee-seen, callee)
+                hold
+                  fork test, not(callers-of.has(callee))
+                    hold
+                      flex empty-callers, make list
+                      flex empty-caller-index, make hash
+                      save callers-of.{callee}, empty-callers
+                      save callers-index.{callee}, empty-caller-index
+                  add-indexed-text(callers-of.get(callee), callers-index.get(callee), name)
         save calls.{name}, callees
       miss
         flex nothing, 0
 
-  # least fixed point: a function throws if it calls (transitively) a throwing
-  # function
-  flex changed, true
+  # Indexed reverse-caller worklist fixed point: propagate every transitive atom
+  # (`throw`, `halt <form>`, `io`, `mutate`, `cap:*`, `perform:*`).
+  flex worklist, make list
+  flex in-worklist, make hash
+  walk names
+    take name
+    worklist.push(name)
+    save in-worklist.{name}, true
 
+  flex cursor, 0
   walk test
-    hook test, changed
+    hook test, is-below(cursor, worklist.length)
     hook hold
-      save changed, false
-
-      walk names
-        take name
-        flex row, rows.get(name)
-        flex callees, calls.get(name)
-
-        walk callees
-          take callee
-          fork test
-            and(has-text(rows.get(callee), 'throw'), not(has-text(row, 'throw')))
-            hold
-              push(row, 'throw')
-              save changed, true
-
-        save rows.{name}, row
+      firm current, get(worklist, cursor)
+      save cursor, add(cursor, 1)
+      in-worklist.remove(current)
+      fork test, not(calls.has(current))
+        hold
+          turn next
+      firm current-row, rows.get(current)
+      firm current-index, row-indices.get(current)
+      flex grew, false
+      walk calls.get(current)
+        take callee
+        fork test, rows.has(callee)
+          hold
+            walk rows.get(callee)
+              take atom
+              fork test, effect-atom-propagates(atom)
+                hold
+                  fork test, add-indexed-text(current-row, current-index, atom)
+                    hold
+                      save grew, true
+      fork test, and(grew, callers-of.has(current))
+        hold
+          walk callers-of.get(current)
+            take caller
+            fork test, not(in-worklist.has(caller))
+              hold
+                save in-worklist.{caller}, true
+                worklist.push(caller)
 
   back rows
+
+# Structured view of `effect-rows`, separating sorted concrete atoms from open
+# polymorphic row tail variables (`row:<name>` -> `<name>`).
+task unified-effect-rows
+  take program, like list, like statement
+
+  like hash
+    like text
+    like effect-row
+
+  firm flat-rows, effect-rows(program)
+  flex out, make hash
+  walk flat-rows.keys()
+    take name
+    flex atoms, make list
+    flex tails, make list
+    walk flat-rows.get(name)
+      take entry
+      fork test, starts-with(entry, 'row:')
+        hold
+          tails.push(substring(entry, 4, entry.length))
+        miss
+          atoms.push(entry)
+    save out.{name}
+      make effect-row
+        bind atoms, sort(atoms, from-texts)
+        bind tails, sort(tails, from-texts)
+  back out
+
+# Checks row-polymorphic algebraic effect discipline across a program:
+#
+# - `mark pure` tasks cannot perform unhandled algebraic effects, `io`, or non-local
+#   `mutate`
+# - tasks declaring explicit capability rows cannot perform undeclared algebraic
+#   effect operations without discharging them via `handle` / `with-handler`
+task check-algebraic-effects
+  take program, like list, like statement
+  take file, like text
+
+  like list, like diagnostic
+
+  flex diagnostics, make list
+  firm rows, unified-effect-rows(program)
+
+  walk program
+    take one
+    sift one
+      case function
+        link name
+        link declared-pure
+        link declared-capabilities
+        link span
+        fork test, not(rows.has(name))
+          hold
+            turn next
+        firm row, rows.get(name)
+        fork test, declared-pure
+          hold
+            walk row.atoms
+              take atom
+              fork test
+                or
+                  is-equal(atom, 'io')
+                  or(is-equal(atom, 'mutate'), starts-with(atom, 'perform:'))
+                hold
+                  diagnostics.push
+                    effect-error
+                      file
+                      span
+                      'pure task "{name}" cannot perform effect "{atom}"'
+        fork test, is-above(declared-capabilities.length, 0)
+          hold
+            firm allowed, flags-of(declared-capabilities)
+            walk row.atoms
+              take atom
+              fork test, starts-with(atom, 'perform:')
+                hold
+                  firm operation-name, substring(atom, 8, atom.length)
+                  firm dot-index, index-of(operation-name, '.', 0)
+                  flex effect-owner, operation-name
+                  fork test, is-above(dot-index, 0)
+                    hold
+                      save effect-owner, substring(operation-name, 0, dot-index)
+                  fork test, and(not(allowed.has(operation-name)), not(allowed.has(effect-owner)))
+                    hold
+                      diagnostics.push
+                        effect-error
+                          file
+                          span
+                          'task "{name}" performs algebraic effect "{operation-name}" without declaring capability "{effect-owner}" or handling it'
+      miss turn next
+  back diagnostics
 
 # ---- the async discipline inside tasks ----
 form effect-state
@@ -2600,6 +3196,34 @@ form raise-sets
       like text
       like list, like text
 
+# One partially-reraising `halt take` guard whose handler discharges specific
+# failure forms while re-raising all others through a filtered stand-in node.
+form guard-subtraction-entry
+  link stand-in, like text
+  link direct, like list, like text
+  link called, like list, like text
+  link bindings, like list, like pass-binding
+  link subtracted, like list, like text
+
+task guard-name
+  take owner, like text
+  take index, like number
+
+  like text
+
+  mark private
+
+  back '{owner} guard {index}'
+
+task is-guard-name
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  back is-minimum(index-of(name, ' guard ', 0), 0)
+
 form raise-state
   mark shared
   link exceptions
@@ -2608,9 +3232,17 @@ form raise-state
       like boolean
   link reach, like call-reach
   # the function being scanned: what its body raises directly, and the functions it
-  # calls outside a guarded body
+  # calls outside a guarded body, each paired with an O(1) hash membership index
   link direct, like list, like text
+  link direct-index
+    like hash
+      like text
+      like boolean
   link called, like list, like text
+  link called-index
+    like hash
+      like text
+      like boolean
   # the stand-in of the jobs the scanned task makes, `<>` when it makes none
   # (decision 092)
   link jobs, like text
@@ -2626,6 +3258,194 @@ form raise-state
   # 3)
   link caught, like text
   link again, like boolean
+  link current-task, like text
+  link guard-counter, like number
+  link guard-subtractions, like list, like guard-subtraction-entry
+
+# O(1) indexed direct-raise append on `raise-state` (T010).
+task add-direct
+  take state, like raise-state
+  take raised, like text
+
+  like void
+
+  mark private
+
+  fork test, not(state.direct-index.has(raised))
+    hold
+      save state.direct-index.{raised}, true
+      state.direct.push(raised)
+
+# O(1) indexed callee append on `raise-state` (T010).
+task add-called
+  take state, like raise-state
+  take callee, like text
+
+  like void
+
+  mark private
+
+  fork test, not(state.called-index.has(callee))
+    hold
+      save state.called-index.{callee}, true
+      state.called.push(callee)
+
+task reset-raise-scan
+  take state, like raise-state
+
+  like void
+
+  mark private
+
+  flex fresh-direct, make list
+  flex fresh-direct-index, make hash
+  flex fresh-called, make list
+  flex fresh-called-index, make hash
+  save state.direct, fresh-direct
+  save state.direct-index, fresh-direct-index
+  save state.called, fresh-called
+  save state.called-index, fresh-called-index
+
+# Whether any statement inside `body` re-raises `caught-name` via `halt kink, <caught>`.
+task body-reraises-caught
+  take body, like list, like statement
+  take caught-name, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(caught-name, '')
+    hold
+      back false
+  flex queue, block-handles(body)
+  flex empty-skip, make list
+  flex cursor, 0
+  walk test
+    hook test, is-below(cursor, queue.length)
+    hook hold
+      firm current, get(queue, cursor)
+      save cursor, add(cursor, 1)
+      sift current
+        case statement-handle
+          link held
+          sift held
+            case throw
+              link raise
+              link value
+              link again
+              fork test, and(is-equal(raise, ''), and(again, is-caught-read(value, caught-name)))
+                hold
+                  back true
+            case guard
+              turn next
+            case function
+              turn next
+            miss flex descend, 0
+        miss flex descend, 0
+      walk node-children(current, empty-skip)
+        take child
+        queue.push(child)
+  back false
+
+# Whether a statement block always exits via `return` or `throw`.
+task block-always-exits
+  take body, like list, like statement
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(body.length, 0)
+    hold
+      back false
+  firm last-statement, get(body, subtract(body.length, 1))
+  sift last-statement
+    case return
+      back true
+    case throw
+      back true
+    miss back false
+
+# Analyzes a `halt take` catch handler body to identify specific failure form
+# names that are matched and handled without re-raising `caught-name`.
+task analyze-handler-subtraction
+  take handler-body, like list, like statement
+  take caught-name, like text
+  take exceptions
+    like hash
+      like text
+      like boolean
+
+  like list, like text
+
+  mark private
+
+  flex subtracted, make list
+  flex subtracted-index, make hash
+  fork test, is-equal(caught-name, '')
+    hold
+      back subtracted
+  # Check if a top-level unconditional re-raise follows a `sift` in the same block.
+  flex top-unconditional-reraise, false
+  walk handler-body
+    take item
+    sift item
+      case throw
+        link raise
+        link value
+        link again
+        fork test, and(is-equal(raise, ''), and(again, is-caught-read(value, caught-name)))
+          hold
+            save top-unconditional-reraise, true
+      miss flex not-top-reraise, 0
+
+  walk handler-body
+    take item
+    sift item
+      case match
+        link subject
+        link cases
+        flex matches-caught, false
+        sift subject
+          case variable
+            link name
+            fork test, is-equal(name, caught-name)
+              hold
+                save matches-caught, true
+          case member
+            link target
+            link name, name field-name
+            sift target
+              case variable
+                link name, name target-name
+                fork test
+                  and
+                    is-equal(target-name, caught-name)
+                    or(is-equal(field-name, 'form'), is-equal(field-name, 'kind'))
+                  hold
+                    save matches-caught, true
+              miss flex not-caught-member, 0
+          miss flex not-caught-subject, 0
+        fork test, matches-caught
+          hold
+            walk cases
+              take arm
+              firm form-label, arm.label
+              firm is-known-failure
+                or
+                  exceptions.has(form-label)
+                  or(is-equal(form-label, 'failure'), is-equal(form-label, 'defect'))
+              fork test
+                and
+                  is-known-failure
+                  and
+                    not(body-reraises-caught(arm.body, caught-name))
+                    or(not(top-unconditional-reraise), block-always-exits(arm.body))
+                hold
+                  add-indexed-text(subtracted, subtracted-index, form-label)
+      miss flex not-match, 0
+  back subtracted
 
 # collect local bindings initialized to raising tasks or task parameters so
 # calls through local aliases (`save f, boom; f()`) propagate raises accurately
@@ -2794,6 +3614,53 @@ task is-infallible-stdlib-global
                                     or is-equal(module-name, 'global:shape')
                                       is-equal(module-name, 'global:termworker')
 
+# O(1) indexed reverse-edge helper for the `raise-sets-of` worklist.
+task register-reverse-caller
+  take callers-of
+    like hash
+      like text
+      like list, like text
+  take callers-index
+    like hash
+      like text
+      like hash
+        like text
+        like boolean
+  take callee, like text
+  take caller, like text
+
+  like void
+
+  mark private
+
+  fork test, not(callers-of.has(callee))
+    hold
+      flex empty-callers, make list
+      flex empty-caller-index, make hash
+      save callers-of.{callee}, empty-callers
+      save callers-index.{callee}, empty-caller-index
+  add-indexed-text(callers-of.get(callee), callers-index.get(callee), caller)
+
+# O(1) indexed membership lookup in a `raised-index` map.
+task raised-index-has
+  take raised-index
+    like hash
+      like text
+      like hash
+        like text
+        like boolean
+  take name, like text
+  take exception, like text
+
+  like boolean
+
+  mark private
+
+  fork test, raised-index.has(name)
+    hold
+      back raised-index.get(name).has(exception)
+  back false
+
 # `checked-division` is the one place an emitter tells the raise sets which integer
 # `/` and `%` it writes checked
 # (divisor/spec.md section 3.1, 4.1). Every check-time caller passes nothing, and
@@ -2863,6 +3730,7 @@ task raise-sets-of
   # `handle` (decision 092 rule 2)
   flex param-lists, make hash
   flex waits, make hash
+  flex implementation-indices, make hash
 
   walk names
     take name
@@ -2877,14 +3745,16 @@ task raise-sets-of
             link owner
             fork test, mask-methods.has(owner.name)
               hold
-                flex these, make list
-
-                fork test, reach.implementations.has(owner.name)
+                fork test, not(reach.implementations.has(owner.name))
                   hold
-                    save these, reach.implementations.get(owner.name)
-
-                save these, add-text(these, name)
-                save reach.implementations.{owner.name}, these
+                    flex empty-impls, make list
+                    flex empty-impl-index, make hash
+                    save reach.implementations.{owner.name}, empty-impls
+                    save implementation-indices.{owner.name}, empty-impl-index
+                add-indexed-text
+                  reach.implementations.get(owner.name)
+                  implementation-indices.get(owner.name)
+                  name
             fork test
               and is-equal(written-name(owner.form), 'handle')
                 or(is-equal(owner.name, 'wait'), is-equal(owner.name, 'wait-within'))
@@ -2910,19 +3780,30 @@ task raise-sets-of
       bind exceptions, flags-of(exceptions)
       bind reach, reach
       bind direct, make list
+      bind direct-index, make hash
       bind called, make list
+      bind called-index, make hash
       bind jobs, ''
       bind checked-division, checked-division
       bind caught, ''
       bind again, false
+      bind current-task, ''
+      bind guard-counter, 0
+      bind guard-subtractions, make list
   # named apart from a task's own `raises`, which the arm over a task binds
   flex raised-by, make hash
+  flex raised-index, make hash
   flex via, make hash
   flex calls, make hash
+  flex callees-index, make hash
+  flex callers-of, make hash
+  flex callers-index, make hash
+  flex subtracted-by, make hash
   # each task's pass-through bindings (`pass-binding`), by the task that made the
   # calls
   flex bound-calls, make hash
   flex native-shims, make list
+  flex native-shims-index, make hash
   flex fill-only, make hash
   flex fill-key, 'fill-form'
   save fill-only.{fill-key}, true
@@ -2944,7 +3825,9 @@ task raise-sets-of
                 link stored
                 save stubbed, true
                 flex known-raises, make list
+                flex known-raises-index, make hash
                 flex given-jobs, make list
+                flex given-jobs-index, make hash
 
                 walk stored
                   take raised
@@ -2954,17 +3837,18 @@ task raise-sets-of
                   # (`lent-facts-of`), never a raise
                   fork test, is-give-member(raised)
                     hold
-                      push(given-jobs, substring(raised, 5, raised.length))
+                      add-indexed-text(given-jobs, given-jobs-index, substring(raised, 5, raised.length))
                     miss
                       fork test
                         not(or(is-pass-member(raised), is-lent-member(raised)))
                         hold
-                          save known-raises, add-text(known-raises, raised)
+                          add-indexed-text(known-raises, known-raises-index, raised)
 
                 fork test, is-above(given-jobs.length, 0)
                   hold
                     flex giving, give-name(name)
                     save raised-by.{giving}, given-jobs
+                    save raised-index.{giving}, given-jobs-index
                     flex given-directs, make hash
 
                     walk given-jobs
@@ -2973,7 +3857,9 @@ task raise-sets-of
 
                     save via.{giving}, given-directs
                     flex no-give-calls, make list
+                    flex no-give-calls-index, make hash
                     save calls.{giving}, no-give-calls
+                    save callees-index.{giving}, no-give-calls-index
 
                 flex facts, make list
 
@@ -2984,18 +3870,20 @@ task raise-sets-of
                   case none
                     flex nothing, 0
 
-                fork test, has-text(facts, 'native')
+                firm facts-set, flags-of(facts)
+                fork test, facts-set.has('native')
                   hold
-                    save native-shims, add-text(native-shims, name)
+                    add-indexed-text(native-shims, native-shims-index, name)
                 # a task that raises `failure` raises it here, as its own body's
                 # scan would (`fails`, compile/stub.ts),
                 # with or without the form in this program (term/compiler decision
                 # 014)
-                fork test, has-text(facts, 'fails')
+                fork test, facts-set.has('fails')
                   hold
-                    save known-raises, add-text(known-raises, 'failure')
+                    add-indexed-text(known-raises, known-raises-index, 'failure')
 
                 save raised-by.{name}, known-raises
+                save raised-index.{name}, known-raises-index
                 flex directs, make hash
 
                 walk known-raises
@@ -3004,17 +3892,20 @@ task raise-sets-of
 
                 save via.{name}, directs
                 flex no-calls, make list
+                flex no-calls-index, make hash
                 save calls.{name}, no-calls
+                save callees-index.{name}, no-calls-index
               case none
                 flex nothing, 0
         fork test, stubbed
           hold
             turn next
 
-        flex fresh-direct, make list
-        flex fresh-called, make list
-        save state.direct, fresh-direct
-        save state.called, fresh-called
+        reset-raise-scan(state)
+        save state.current-task, name
+        save state.guard-counter, 0
+        flex fresh-guards, make list
+        save state.guard-subtractions, fresh-guards
         save state.reach.native, false
         # each parameter typed as a task raises its declared set when called
         # (decision 086 rule 2), and a
@@ -3026,12 +3917,13 @@ task raise-sets-of
           hold
             save passing, table.passes.get(name)
 
+        firm passing-set, flags-of(passing)
         flex own-slots, make hash
 
         walk params
           take param
           take i
-          fork test, has-text(passing, param.name)
+          fork test, passing-set.has(param.name)
             hold
               flex member, make list
               push(member, 'kink {i}')
@@ -3039,13 +3931,14 @@ task raise-sets-of
             miss
               save own-slots.{param.name}, slot-halts(param.type)
 
+        firm own-params, param-names(one)
+        firm own-params-set, flags-of(own-params)
+        firm bound-set, flags-of(bound-names(body))
         save state.reach.slots, own-slots
-        save state.reach.shadowed, flags-of(bound-names(body))
+        save state.reach.shadowed, bound-set
         populate-reach-local-aliases(state.reach, body)
         flex no-bindings, make list
         save state.reach.bindings, no-bindings
-        flex own-params, param-names(one)
-        flex bound, bound-names(body)
         # THE JOBS THE TASK MAKES, scanned apart into its stand-in, which each wait
         # in the task calls (decision 092
         # rules 1 and 2): a guard around the start subtracts nothing, a guard around
@@ -3073,27 +3966,32 @@ task raise-sets-of
                     take raised
                     fork test, is-task-member(raised)
                       hold
-                        save state.called
-                          add-text state.called, substring(raised, 5, raised.length)
+                        add-called(state, substring(raised, 5, raised.length))
                       miss
                         fork test, is-raise-member(state, raised)
                           hold
-                            save state.direct, add-text(state.direct, raised)
+                            add-direct(state, raised)
 
             flex job-callees, make list
+            flex job-callees-index, make hash
 
             walk state.called
               take callee
-              fork test
-                and(not(has-text(own-params, callee)), not(has-text(bound, callee)))
+              fork test, and(not(own-params-set.has(callee)), not(bound-set.has(callee)))
                 hold
-                  push(job-callees, callee)
+                  fork test, add-indexed-text(job-callees, job-callees-index, callee)
+                    hold
+                      register-reverse-caller(callers-of, callers-index, callee, stand-in)
 
             walk lent-to
               take borrower
-              save job-callees, add-text(job-callees, give-name(borrower))
+              firm borrower-give, give-name(borrower)
+              fork test, add-indexed-text(job-callees, job-callees-index, borrower-give)
+                hold
+                  register-reverse-caller(callers-of, callers-index, borrower-give, stand-in)
 
             save raised-by.{stand-in}, state.direct
+            save raised-index.{stand-in}, state.direct-index
             flex job-directs, make hash
 
             walk state.direct
@@ -3102,18 +4000,57 @@ task raise-sets-of
 
             save via.{stand-in}, job-directs
             save calls.{stand-in}, job-callees
+            save callees-index.{stand-in}, job-callees-index
             save bound-calls.{stand-in}, state.reach.bindings
+            walk state.reach.bindings
+              take pass-entry
+              register-reverse-caller(callers-of, callers-index, pass-entry.callee, stand-in)
             save state.jobs, stand-in
-            flex fresh-job-direct, make list
-            flex fresh-job-called, make list
+            reset-raise-scan(state)
             flex fresh-job-bindings, make list
-            save state.direct, fresh-job-direct
-            save state.called, fresh-job-called
             save state.reach.bindings, fresh-job-bindings
 
         scan(state, body)
         flex direct, state.direct
+        flex direct-index, state.direct-index
         save bound-calls.{name}, state.reach.bindings
+        walk state.reach.bindings
+          take pass-entry
+          register-reverse-caller(callers-of, callers-index, pass-entry.callee, name)
+
+        # Register any guard-subtraction stand-ins created while scanning `body`.
+        walk state.guard-subtractions
+          take guard-entry
+          firm guard-id, guard-entry.stand-in
+          firm guard-subtracted-set, flags-of(guard-entry.subtracted)
+          save subtracted-by.{guard-id}, guard-subtracted-set
+          flex filtered-direct, make list
+          flex filtered-direct-index, make hash
+          flex guard-directs, make hash
+          walk guard-entry.direct
+            take raised
+            fork test, not(guard-subtracted-set.has(raised))
+              hold
+                add-indexed-text(filtered-direct, filtered-direct-index, raised)
+                save guard-directs.{raised}, ''
+          flex guard-callees, make list
+          flex guard-callees-index, make hash
+          walk guard-entry.called
+            take callee
+            fork test, and(not(own-params-set.has(callee)), not(bound-set.has(callee)))
+              hold
+                fork test, add-indexed-text(guard-callees, guard-callees-index, callee)
+                  hold
+                    register-reverse-caller(callers-of, callers-index, callee, guard-id)
+          save raised-by.{guard-id}, filtered-direct
+          save raised-index.{guard-id}, filtered-direct-index
+          save via.{guard-id}, guard-directs
+          save calls.{guard-id}, guard-callees
+          save callees-index.{guard-id}, guard-callees-index
+          save bound-calls.{guard-id}, guard-entry.bindings
+          walk guard-entry.bindings
+            take pass-entry
+            register-reverse-caller(callers-of, callers-index, pass-entry.callee, guard-id)
 
         # what it puts into a handle-bearing parameter it is lent: its own jobs,
         # where it fills one, and what the tasks
@@ -3122,10 +4059,20 @@ task raise-sets-of
           hold
             flex giving, give-name(name)
             flex no-give, make list
+            flex no-give-index, make hash
             save raised-by.{giving}, no-give
+            save raised-index.{giving}, no-give-index
             flex no-give-via, make hash
             save via.{giving}, no-give-via
-            save calls.{giving}, lending.gives.get(name)
+            flex give-callees, make list
+            flex give-callees-index, make hash
+            walk lending.gives.get(name)
+              take give-callee
+              fork test, add-indexed-text(give-callees, give-callees-index, give-callee)
+                hold
+                  register-reverse-caller(callers-of, callers-index, give-callee, giving)
+            save calls.{giving}, give-callees
+            save callees-index.{giving}, give-callees-index
         # a task that calls into a `dock load` module is a native shim: foreign code
         # can fail in ways nobody listed, so
         # the runtime boundary wraps any foreign throw into `failure`, and the
@@ -3136,14 +4083,14 @@ task raise-sets-of
         # (term/compiler decision 014)
         fork test, state.reach.native
           hold
-            save native-shims, add-text(native-shims, name)
-            save direct, add-text(direct, 'failure')
+            add-indexed-text(native-shims, native-shims-index, name)
+            add-indexed-text(direct, direct-index, 'failure')
 
             walk raises
               take declared
               fork test, state.exceptions.has(declared)
                 hold
-                  save direct, add-text(direct, declared)
+                  add-indexed-text(direct, direct-index, declared)
 
         # `call fill / <data> / like <form>` raises the data package's
         # `data-mismatch` when the value does not fit
@@ -3151,23 +4098,24 @@ task raise-sets-of
 
         fork test, is-above(fills.length, 0)
           hold
-            save direct, add-text(direct, 'data-mismatch')
+            add-indexed-text(direct, direct-index, 'data-mismatch')
 
         # a call to one of its own parameters is that parameter, not the task of the
         # same name, and a call to a local it
         # binds is that local (`bound-names`)
-        save own-params, param-names(one)
-        save bound, bound-names(body)
         flex callees, make list
+        flex callee-set, make hash
 
         walk state.called
           take callee
-          fork test
-            and(not(has-text(own-params, callee)), not(has-text(bound, callee)))
+          fork test, and(not(own-params-set.has(callee)), not(bound-set.has(callee)))
             hold
-              push(callees, callee)
+              fork test, add-indexed-text(callees, callee-set, callee)
+                hold
+                  register-reverse-caller(callers-of, callers-index, callee, name)
 
         save raised-by.{name}, direct
+        save raised-index.{name}, direct-index
         flex directs, make hash
 
         walk direct
@@ -3176,75 +4124,158 @@ task raise-sets-of
 
         save via.{name}, directs
         save calls.{name}, callees
+        save callees-index.{name}, callee-set
       miss
         flex nothing, 0
 
-  flex changed, true
+  # O(1)-indexed reverse-caller worklist fixed point (T010): replaces full-graph
+  # quadratic `has-text` rescans while honoring guard-subtraction filters.
+  flex worklist, make list
+  flex in-worklist, make hash
+  walk calls.keys()
+    take node-name
+    worklist.push(node-name)
+    save in-worklist.{node-name}, true
 
+  flex cursor, 0
   walk test
-    hook test, changed
+    hook test, is-below(cursor, worklist.length)
     hook hold
-      save changed, false
+      firm name, get(worklist, cursor)
+      save cursor, add(cursor, 1)
+      in-worklist.remove(name)
 
-      walk calls.keys()
-        take name
-        flex set, raised-by.get(name)
-        flex from, via.get(name)
-        flex callees, calls.get(name)
+      firm set, raised-by.get(name)
+      firm set-index, raised-index.get(name)
+      firm from, via.get(name)
+      firm callees, calls.get(name)
+      firm callee-set, callees-index.get(name)
+      flex self-subtracted, make hash
+      flex has-self-subtraction, subtracted-by.has(name)
+      fork test, has-self-subtraction
+        hold
+          save self-subtracted, subtracted-by.get(name)
+      flex grew, false
+      flex added-callee, false
 
-        walk callees
-          take callee
-          fork test, raised-by.has(callee)
-            hold
-              # a callee's pass-through member is its own parameter's, put in place
-              # by the bindings below, except
-              # the task's own jobs', which are the task's parameters
-              flex raw, is-equal(callee, job-name(name))
-              flex theirs, raised-by.get(callee)
-
-              walk theirs
-                take exception
-                fork test
-                  and not(has-text(set, exception))
-                    or(raw, not(is-kink(exception)))
-                  hold
-                    push(set, exception)
-                    save from.{exception}, callee
-                    save changed, true
-
-        # A CALL TO A TASK THAT PASSES AN ARGUMENT'S RAISES THROUGH raises what that
-        # argument raises, where the
-        # callee's set holds the parameter's member (decision 089 rule 1)
-        fork test, bound-calls.has(name)
+      walk callees
+        take callee
+        fork test, raised-by.has(callee)
           hold
-            walk bound-calls.get(name)
-              take binding
-              fork test, raises-has(raised-by, binding.callee, 'kink {binding.at}')
+            # a callee's pass-through member is its own parameter's, put in place
+            # by the bindings below, except the task's own jobs' or guard stand-ins
+            firm raw, or(is-equal(callee, job-name(name)), is-guard-name(callee))
+            firm theirs, raised-by.get(callee)
+
+            walk theirs
+              take exception
+              fork test
+                and
+                  not(set-index.has(exception))
+                  and
+                    or(raw, not(is-kink(exception)))
+                    or(not(has-self-subtraction), not(self-subtracted.has(exception)))
                 hold
-                  walk binding.given
-                    take given
-                    fork test, is-task-member(given)
-                      hold
-                        flex task-name, substring(given, 5, given.length)
+                  save set-index.{exception}, true
+                  set.push(exception)
+                  save from.{exception}, callee
+                  save grew, true
 
-                        fork test
-                          and not(has-text(callees, task-name))
-                            raised-by.has(task-name)
-                          hold
-                            push(callees, task-name)
-                            save changed, true
-                      miss
-                        fork test
-                          and not(has-text(set, given))
+      # A CALL TO A TASK THAT PASSES AN ARGUMENT'S RAISES THROUGH raises what that
+      # argument raises, where the callee's set holds the parameter's member
+      # (decision 089 rule 1)
+      fork test, bound-calls.has(name)
+        hold
+          walk bound-calls.get(name)
+            take binding
+            fork test, raised-index-has(raised-index, binding.callee, 'kink {binding.at}')
+              hold
+                walk binding.given
+                  take given
+                  fork test, is-task-member(given)
+                    hold
+                      firm task-name, substring(given, 5, given.length)
+
+                      fork test, and(not(callee-set.has(task-name)), raised-by.has(task-name))
+                        hold
+                          save callee-set.{task-name}, true
+                          callees.push(task-name)
+                          register-reverse-caller(callers-of, callers-index, task-name, name)
+                          save added-callee, true
+                    miss
+                      fork test
+                        and
+                          not(set-index.has(given))
+                          and
                             is-raise-member(state, given)
-                          hold
-                            push(set, given)
-                            save from.{given}, binding.callee
-                            save changed, true
+                            or(not(has-self-subtraction), not(self-subtracted.has(given)))
+                        hold
+                          save set-index.{given}, true
+                          set.push(given)
+                          save from.{given}, binding.callee
+                          save grew, true
 
-        save raised-by.{name}, set
-        save via.{name}, from
-        save calls.{name}, callees
+      fork test, and(added-callee, not(in-worklist.has(name)))
+        hold
+          save in-worklist.{name}, true
+          worklist.push(name)
+
+      fork test, and(grew, callers-of.has(name))
+        hold
+          walk callers-of.get(name)
+            take caller
+            fork test, not(in-worklist.has(caller))
+              hold
+                save in-worklist.{caller}, true
+                worklist.push(caller)
+
+  # Fold guard stand-in `via` and `calls` transparently into their owning tasks.
+  walk calls.keys()
+    take name
+    fork test, or(is-job-name(name), is-guard-name(name))
+      hold
+        turn next
+    firm from, via.get(name)
+    walk from.keys()
+      take raised
+      flex target, from.get(raised)
+      flex hops, 0
+      walk test
+        hook test, and(is-guard-name(target), is-below(hops, 32))
+        hook hold
+          save hops, add(hops, 1)
+          fork test, and(via.has(target), via.get(target).has(raised))
+            hold
+              save target, via.get(target).get(raised)
+            miss
+              save target, ''
+      fork test, is-unequal(target, from.get(raised))
+        hold
+          save from.{raised}, target
+    flex folded-calls, make list
+    flex folded-calls-index, make hash
+    flex pending-calls, make list
+    walk calls.get(name)
+      take callee
+      pending-calls.push(callee)
+    flex call-cursor, 0
+    flex seen-guards, make hash
+    walk test
+      hook test, is-below(call-cursor, pending-calls.length)
+      hook hold
+        firm callee, get(pending-calls, call-cursor)
+        save call-cursor, add(call-cursor, 1)
+        fork test, is-guard-name(callee)
+          hold
+            fork test, and(not(seen-guards.has(callee)), calls.has(callee))
+              hold
+                save seen-guards.{callee}, true
+                walk calls.get(callee)
+                  take inner-callee
+                  pending-calls.push(inner-callee)
+          miss
+            add-indexed-text(folded-calls, folded-calls-index, callee)
+    save calls.{name}, folded-calls
 
   # EACH TASK'S JOBS FOLD INTO IT: a raise that reached it through its stand-in
   # reads through to the job's own path,
@@ -3286,18 +4317,19 @@ task raise-sets-of
                   save from.{raised}, through-job
 
             flex folded, make list
+            flex folded-index, make hash
 
             walk calls.get(name)
               take callee
-              fork test, not(is-job-name(callee))
+              fork test, and(not(is-job-name(callee)), not(is-guard-name(callee)))
                 hold
-                  save folded, add-text(folded, callee)
+                  add-indexed-text(folded, folded-index, callee)
 
             walk calls.get(stand-in)
               take callee
-              fork test, not(is-job-name(callee))
+              fork test, and(not(is-job-name(callee)), not(is-guard-name(callee)))
                 hold
-                  save folded, add-text(folded, callee)
+                  add-indexed-text(folded, folded-index, callee)
 
             save calls.{name}, folded
 
@@ -3310,7 +4342,7 @@ task raise-sets-of
 
   walk calls.keys()
     take name
-    fork test, is-job-name(name)
+    fork test, or(is-job-name(name), is-guard-name(name))
       hold
         turn next
 
@@ -3341,12 +4373,12 @@ task raise-sets-of
 
     fork test, table.passes.has(name)
       hold
-        flex passing, table.passes.get(name)
+        firm passing-set, flags-of(table.passes.get(name))
 
         walk param-lists.get(name)
           take param-name
           take i
-          fork test, has-text(passing, param-name)
+          fork test, passing-set.has(param-name)
             hold
               push(carried, 'pass {i}')
 
@@ -3408,7 +4440,7 @@ task scan
 
         fork test, is-unequal(raised, '')
           hold
-            save state.direct, add-text(state.direct, raised)
+            add-direct(state, raised)
           miss
             # `halt kink, e` of the handler's own caught name raises what its guard
             # caught, added at the guard; any
@@ -3418,8 +4450,7 @@ task scan
               hold
                 save state.again, true
               miss
-                save state.direct
-                  add-text(state.direct, thrown-exception(state, thrown))
+                add-direct(state, thrown-exception(state, thrown))
 
         # a division in the thrown value is written checked like any other
         mark-divisions(state, thrown)
@@ -3442,12 +4473,40 @@ task scan
             save state.caught, outer-caught
             save state.again, outer-again
 
-            # a handler that raises what it caught again raises exactly what the
-            # guarded body raises: the body's
-            # own scan (decision 002)
+            # a handler that raises what it caught again raises what the guarded
+            # body raises MINUS any failure forms explicitly matched and handled
+            # without re-raising in `clause.body`
             fork test, re-raised
               hold
-                scan(state, body)
+                firm subtracted, analyze-handler-subtraction(clause.body, clause.name, state.exceptions)
+                fork test, is-above(subtracted.length, 0)
+                  hold
+                    firm saved-direct, state.direct
+                    firm saved-direct-index, state.direct-index
+                    firm saved-called, state.called
+                    firm saved-called-index, state.called-index
+                    firm saved-bindings, state.reach.bindings
+                    reset-raise-scan(state)
+                    flex guard-bindings, make list
+                    save state.reach.bindings, guard-bindings
+                    scan(state, body)
+                    firm stand-in, guard-name(state.current-task, state.guard-counter)
+                    save state.guard-counter, add(state.guard-counter, 1)
+                    state.guard-subtractions.push
+                      make guard-subtraction-entry
+                        bind stand-in, stand-in
+                        bind direct, state.direct
+                        bind called, state.called
+                        bind bindings, state.reach.bindings
+                        bind subtracted, subtracted
+                    save state.direct, saved-direct
+                    save state.direct-index, saved-direct-index
+                    save state.called, saved-called
+                    save state.called-index, saved-called-index
+                    save state.reach.bindings, saved-bindings
+                    add-called(state, stand-in)
+                  miss
+                    scan(state, body)
               miss
                 # closures and nested tasks constructed inside a guard body may be
                 # called after the guard exits, so their own bodies are still scanned
@@ -3603,7 +4662,7 @@ task mark-divisions
 
   fork test, divisions-in(state.checked-division, node)
     hold
-      save state.direct, add-text(state.direct, 'defect')
+      add-direct(state, 'defect')
 
 # whether a declared or passed-on raise counts in a set: a form the program holds,
 # `failure` (raised by text even with
@@ -3713,7 +4772,7 @@ task expression-calls
 
   walk state.reach.found
     take name
-    save state.called, add-text(state.called, name)
+    add-called(state, name)
   # a call through a slot raises the slot's declared set, as a direct raise: a form
   # the program holds, `failure`
   # (raised by text even with no form), or `exception` (any), or the member of a
@@ -3722,11 +4781,11 @@ task expression-calls
     take raised
     fork test, is-raise-member(state, raised)
       hold
-        save state.direct, add-text(state.direct, raised)
+        add-direct(state, raised)
   # a wait on a handle raises every job the task makes (decision 092 rule 2)
   fork test, and(state.reach.waited, is-unequal(state.jobs, ''))
     hold
-      save state.called, add-text(state.called, state.jobs)
+      add-called(state, state.jobs)
   mark-divisions(state, node)
   flex made, closures-in(node)
 
@@ -3770,6 +4829,12 @@ task canonical-via
 
   mark private
 
+  # Pre-index every function's raise list once so `canonical-via` checks membership in O(1).
+  flex raises-index, make hash
+  walk raises.keys()
+    take function-name
+    save raises-index.{function-name}, flags-of(raises.get(function-name))
+
   flex component, cycles-of(calls)
 
   # within each cycle, each member's distance to a raise of each exception: 0 for a
@@ -3804,7 +4869,7 @@ task canonical-via
           take callee
           fork test
             and is-unequal(component.get(callee), component.get(name))
-              raises-has(raises, callee, exception)
+              raised-index-has(raises-index, callee, exception)
             hold
               save leaves, true
         fork test, or(direct, leaves)
@@ -3856,7 +4921,7 @@ task canonical-via
         take callee
         fork test
           and is-unequal(component.get(callee), component.get(name))
-            raises-has(raises, callee, exception)
+            raised-index-has(raises-index, callee, exception)
           hold
             save chosen, callee
             halt

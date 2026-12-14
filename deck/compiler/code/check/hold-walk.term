@@ -96,6 +96,8 @@ load ./certificate
   find inequality
   find step
   find refutation
+  find default-omega-budget
+  find omega-decide
 
 load ./cert-tcb
   find replay-artifact
@@ -103,12 +105,23 @@ load ./cert-tcb
   find sparse-entry
   find replay-step
   find farkas-multiplier
+  find cutting-plane-step
+  find verified-certificate
   find integer-domain-value
+  find make-sparse-row-from-terms
   find verify-replay-artifact-exact
+  find verify-cutting-plane-exact
+  find verify-certificate-exact
+  find certificate-evidence-digest
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
 
 load @term/base/integer/big
   find big-integer
   find big-from-number
+  find big-add
+  find big-negate
 
 load @term/base/float
   find is-finite
@@ -228,6 +241,11 @@ load ./hold-state
   find new-name-memo
   find name-memo-answer
   find theorem-of
+  find cached-proof-witness
+  find proof-replay-telemetry
+  find canonical-witness-key
+  find record-witness-entry
+  find witness-memo-telemetry
 
 load ./hold-facts
   find forget
@@ -5606,3 +5624,266 @@ task collect-replay-artifact-for
         hold
           back make some, artifact
       back make none
+
+# ---- T012 Proof Search vs Certificate Replay Memoization ----
+#
+# Strictly separates expensive proof search from cheap `cert-tcb` certificate
+# replay, keying cached tiny witnesses by canonical
+# `(goal-hash, sorted-assumption-hashes, solver-id, feature-version)`.
+task canonical-inequality-hash
+  take item, like inequality
+
+  like text
+
+  flex names, sort(item.linear.terms.keys(), utf16-order)
+  flex entries, make list
+
+  walk names
+    take variable
+    flex value, item.linear.terms.get(variable)
+    fork test, is-unequal(value, 0.0)
+      hold
+        entries.push('{variable}={js-text(value)}')
+  flex relation, '<='
+
+  fork test, item.strict
+    hold
+      save relation, '<'
+  flex joined, join(entries, ',')
+  back digest-sha256-text('ineq/1|{relation}|{joined}|{js-text(item.linear.constant)}')
+
+task tighten-sparse-row-integer
+  take row-item, like sparse-row
+
+  like sparse-row
+
+  mark private
+
+  flex constant-value, row-item.constant
+
+  fork test, row-item.strict
+    hold
+      save constant-value, big-add(constant-value, big-from-number(1))
+  back
+    make-sparse-row-from-terms
+      bind terms, row-item.terms
+      bind constant, constant-value
+      bind strict, false
+      bind domain, integer-domain-value()
+
+task negate-goal-to-exact-row
+  take goal, like inequality
+
+  like maybe, like sparse-row
+
+  mark private
+
+  flex negated-terms, make hash
+
+  walk goal.linear.terms.keys()
+    take variable
+    negated-terms.set(variable, multiply(goal.linear.terms.get(variable), -1.0))
+  flex negated-goal
+    make inequality
+      bind linear
+        make linear
+          bind terms, negated-terms
+          bind constant, multiply(goal.linear.constant, -1.0)
+      bind strict, not(goal.strict)
+  sift inequality-to-sparse-row(negated-goal)
+    case none
+      back make none
+    case some
+      link row-item
+      back make some, bind value, tighten-sparse-row-integer(row-item)
+
+# Prove a linear obligation with T012 search-vs-replay separation:
+#
+# - Cache hit: skips all proof search and replays the tiny cached certificate
+#   directly through `cert-tcb.term:verify-cutting-plane-exact` while recording
+#   replay timing telemetry. If a cached witness is tampered or stale, rejects it,
+#   evicts the entry, and falls back to fresh certified search.
+# - Cache miss: runs exact Omega search once, records search timing telemetry,
+#   and memoizes the verified tiny certificate under the canonical witness key.
+task prove-linear-with-witness-memo
+  take state, like hold-state
+  take assumptions, like list, like inequality
+  take goal, like inequality
+  take feature-version, like text, fall 't012-v1'
+
+  like boolean
+
+  flex goal-hash, canonical-inequality-hash(goal)
+  flex by-hash, make hash
+  flex raw-hashes, make list
+
+  walk assumptions
+    take item
+    flex item-hash, canonical-inequality-hash(item)
+    fork test, not(by-hash.has(item-hash))
+      hold
+        by-hash.set(item-hash, item)
+        raw-hashes.push(item-hash)
+  flex assumption-hashes, sort(raw-hashes, utf16-order)
+  flex ordered-assumptions, make list
+  flex exact-rows, make list
+
+  walk assumption-hashes
+    take item-hash
+    flex item, by-hash.get(item-hash)
+    ordered-assumptions.push(item)
+    sift inequality-to-sparse-row(item)
+      case none
+        back false
+      case some
+        link row-item
+        exact-rows.push(tighten-sparse-row-integer(row-item))
+  sift negate-goal-to-exact-row(goal)
+    case none
+      back false
+    case some
+      link negated-row
+      exact-rows.push(negated-row)
+  firm key, canonical-witness-key(goal-hash, assumption-hashes, 'omega-lia', feature-version)
+  flex telemetry, state.replay-telemetry
+
+  # 1. Fast replay path on canonical witness cache hit (zero proof search)
+  fork test, state.witness-memo.has(key)
+    hold
+      flex cached, state.witness-memo.get(key)
+      sift cached.linear-certificate
+        case some
+          link cert
+          flex replay-start, hold-clock()
+          flex replay-ok, verify-cutting-plane-exact(exact-rows, cert)
+          flex replay-elapsed, subtract(hold-clock(), replay-start)
+          fork test, is-above(replay-elapsed, 0.0)
+            hold
+              save telemetry.replay-milliseconds, add(telemetry.replay-milliseconds, replay-elapsed)
+          fork test, replay-ok
+            hold
+              save telemetry.replay-hit-count, add(telemetry.replay-hit-count, 1)
+              back true
+          # tampered or invalidated witness: count rejection, evict, and re-search cleanly
+          save telemetry.replay-rejected-count, add(telemetry.replay-rejected-count, 1)
+          state.witness-memo.delete(key)
+        case none
+          save telemetry.replay-rejected-count, add(telemetry.replay-rejected-count, 1)
+          state.witness-memo.delete(key)
+  # 2. Search path on cache miss
+  save telemetry.replay-miss-count, add(telemetry.replay-miss-count, 1)
+  save telemetry.search-count, add(telemetry.search-count, 1)
+  flex negated-terms, make hash
+
+  walk goal.linear.terms.keys()
+    take variable
+    negated-terms.set(variable, multiply(goal.linear.terms.get(variable), -1.0))
+  flex negated-ineq
+    make inequality
+      bind linear
+        make linear
+          bind terms, negated-terms
+          bind constant, multiply(goal.linear.constant, -1.0)
+      bind strict, not(goal.strict)
+  flex system, make list
+
+  walk ordered-assumptions
+    take item
+    system.push(item)
+  system.push(negated-ineq)
+  flex search-start, hold-clock()
+  flex outcome, omega-decide(system, default-omega-budget())
+  flex search-elapsed, subtract(hold-clock(), search-start)
+
+  fork test, is-above(search-elapsed, 0.0)
+    hold
+      save telemetry.search-milliseconds, add(telemetry.search-milliseconds, search-elapsed)
+  sift outcome
+    case unsat
+      firm wrapped-cert, make some, certificate
+      firm entry
+        make cached-proof-witness
+          bind cache-key, key
+          bind goal-hash, goal-hash
+          bind assumption-hashes, assumption-hashes
+          bind solver-id, 'omega-lia'
+          bind feature-version, feature-version
+          bind evidence-digest, digest-sha256-text(key)
+          bind linear-certificate, wrapped-cert
+          bind envelope, make none
+          bind search-milliseconds, search-elapsed
+      record-witness-entry(state, entry)
+      back true
+    miss
+      back false
+
+# Generic T012 search-vs-replay memoization wrapper for any `verified-certificate` engine
+# (`ring`, `sturm-sequence`, `sturm-sign`, `cad-sample`, `induction`, `linear`).
+task prove-certificate-with-witness-memo
+  take state, like hold-state
+  take goal-hash, like text
+  take assumption-hashes, like list, like text
+  take solver-id, like text
+  take feature-version, like text
+  take expected-interface-digest, like text
+  take search
+    like task
+      like maybe, like verified-certificate
+
+  like boolean
+
+  firm key, canonical-witness-key(goal-hash, assumption-hashes, solver-id, feature-version)
+  flex telemetry, state.replay-telemetry
+
+  fork test, state.witness-memo.has(key)
+    hold
+      flex cached, state.witness-memo.get(key)
+      sift cached.envelope
+        case some
+          link cert
+          flex replay-start, hold-clock()
+          flex replay-ok, verify-certificate-exact(cert, expected-interface-digest)
+          flex replay-elapsed, subtract(hold-clock(), replay-start)
+          fork test, is-above(replay-elapsed, 0.0)
+            hold
+              save telemetry.replay-milliseconds, add(telemetry.replay-milliseconds, replay-elapsed)
+          fork test, replay-ok
+            hold
+              save telemetry.replay-hit-count, add(telemetry.replay-hit-count, 1)
+              back true
+          save telemetry.replay-rejected-count, add(telemetry.replay-rejected-count, 1)
+          state.witness-memo.delete(key)
+        case none
+          save telemetry.replay-rejected-count, add(telemetry.replay-rejected-count, 1)
+          state.witness-memo.delete(key)
+  save telemetry.replay-miss-count, add(telemetry.replay-miss-count, 1)
+  save telemetry.search-count, add(telemetry.search-count, 1)
+  flex search-start, hold-clock()
+  flex found-cert, search()
+  flex search-elapsed, subtract(hold-clock(), search-start)
+
+  fork test, is-above(search-elapsed, 0.0)
+    hold
+      save telemetry.search-milliseconds, add(telemetry.search-milliseconds, search-elapsed)
+  sift found-cert
+    case none
+      back false
+    case some
+      link cert
+      fork test, not(verify-certificate-exact(cert, expected-interface-digest))
+        hold
+          back false
+      firm wrapped-envelope, make some, cert
+      firm entry
+        make cached-proof-witness
+          bind cache-key, key
+          bind goal-hash, goal-hash
+          bind assumption-hashes, assumption-hashes
+          bind solver-id, solver-id
+          bind feature-version, feature-version
+          bind evidence-digest, certificate-evidence-digest(cert)
+          bind linear-certificate, make none
+          bind envelope, wrapped-envelope
+          bind search-milliseconds, search-elapsed
+      record-witness-entry(state, entry)
+      back true
