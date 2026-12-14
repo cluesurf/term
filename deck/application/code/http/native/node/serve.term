@@ -20,6 +20,11 @@ load ../../http
   find upstream-fetch
   find resolve-body-limits
   find is-text-content-type
+  find drain, name http-drain
+  find drain-outcome
+  find drain-report
+  find running-server
+  find make-managed-running-server
 
 load ../../logging
   find begin-http-request-scope
@@ -859,6 +864,175 @@ task typed-dev
 
   back node-headers-over(out, dev-headers())
 
+# Start a managed node:http server tracking active in-flight requests and
+# streaming responses so `drain(running, deadline)` stops accepting new
+# connections first, rejects any late keep-alive requests with 503, waits up to
+# a monotonic deadline for active handlers to finish, and closes cleanly.
+bind node-listen-managed
+  take run
+    like task
+      mark async
+      take incoming, like dynamic
+      take outgoing, like dynamic
+  take port, like number
+  take on-begin
+    like task
+      like void
+  take on-end
+    like task
+      like void
+  take on-reject
+    like task
+      like void
+  like dynamic
+  case node
+    role typescript
+      ((
+        run: (incoming: any, outgoing: any) => Promise<void>,
+        port: number,
+        onBegin: () => void,
+        onEnd: () => void,
+        onReject: () => void,
+      ) => {
+        const httpMod = process.getBuiltinModule('node:http') as typeof import('node:http')
+        let draining = false
+        let inFlight = 0
+        const idleWaiters: Array<() => void> = []
+        const wakeIdle = (): void => {
+          if (inFlight === 0) {
+            for (const resolve of idleWaiters.splice(0)) {
+              resolve()
+            }
+          }
+        }
+        const server = httpMod.createServer((incoming, outgoing) => {
+          if (draining) {
+            onReject()
+            outgoing.writeHead(503, {
+              'content-type': 'text/plain; charset=utf-8',
+              connection: 'close',
+            })
+            outgoing.end('Service Unavailable')
+            return
+          }
+          inFlight += 1
+          onBegin()
+          let finished = false
+          const completeOnce = (): void => {
+            if (finished) {
+              return
+            }
+            finished = true
+            inFlight = Math.max(0, inFlight - 1)
+            onEnd()
+            wakeIdle()
+          }
+          outgoing.once('finish', completeOnce)
+          outgoing.once('close', completeOnce)
+          void Promise.resolve()
+            .then(() => run(incoming, outgoing))
+            .catch(() => undefined)
+            .finally(() => {
+              if (outgoing.writableEnded || outgoing.destroyed) {
+                completeOnce()
+              }
+            })
+        })
+        server.listen(port)
+        const currentPort = (): number => {
+          const address = server.address()
+          return address !== null && typeof address === 'object' && typeof address.port === 'number'
+            ? address.port
+            : port
+        }
+        return {
+          server,
+          get port(): number {
+            return currentPort()
+          },
+          stopAccepting: (): void => {
+            draining = true
+            try {
+              server.close()
+            } catch {}
+            if (typeof (server as { closeIdleConnections?: () => void }).closeIdleConnections === 'function') {
+              try {
+                ;(server as { closeIdleConnections: () => void }).closeIdleConnections()
+              } catch {}
+            }
+          },
+          waitIdle: async (deadlineMs: number): Promise<boolean> => {
+            if (inFlight === 0) {
+              return true
+            }
+            const waitLimit = Math.max(0, deadlineMs)
+            if (waitLimit === 0) {
+              return inFlight === 0
+            }
+            return await new Promise<boolean>((resolve) => {
+              let settled = false
+              const timer = setTimeout(() => {
+                if (!settled) {
+                  settled = true
+                  resolve(inFlight === 0)
+                }
+              }, waitLimit)
+              const onIdle = (): void => {
+                if (!settled) {
+                  settled = true
+                  clearTimeout(timer)
+                  resolve(true)
+                }
+              }
+              idleWaiters.push(onIdle)
+            })
+          },
+          forceClose: (): void => {
+            draining = true
+            if (typeof (server as { closeAllConnections?: () => void }).closeAllConnections === 'function') {
+              try {
+                ;(server as { closeAllConnections: () => void }).closeAllConnections()
+              } catch {}
+            }
+            try {
+              server.close()
+            } catch {}
+          },
+        }
+      })({run}, {port}, {on-begin}, {on-end}, {on-reject})
+
+bind node-managed-server, take managed, like dynamic
+  like dynamic
+  case node
+    role typescript
+      ({managed} as { server: unknown }).server
+
+bind node-managed-port, take managed, like dynamic
+  like number
+  case node
+    role typescript
+      ({managed} as { port: number }).port
+
+bind node-managed-stop-accepting, take managed, like dynamic
+  like void
+  case node
+    role typescript
+      ({managed} as { stopAccepting: () => void }).stopAccepting()
+
+bind node-managed-wait-idle, mark async
+  take managed, like dynamic
+  take deadline-ms, like number
+  like boolean
+  case node
+    role typescript
+      ({managed} as { waitIdle: (ms: number) => Promise<boolean> }).waitIdle({deadline-ms})
+
+bind node-managed-force-close, take managed, like dynamic
+  like void
+  case node
+    role typescript
+      ({managed} as { forceClose: () => void }).forceClose()
+
 task serve
   take server, like server
   take port, like u16
@@ -891,6 +1065,115 @@ task serve-with-websockets
         answer-incoming(server, incoming, outgoing)
       port
   attach-websocket-upgrade(handle, ws-handlers)
+
+# Start a managed Node HTTP server on `port` (supports ephemeral `0`) returning
+# a `running-server` handle for graceful `drain(running, deadline-milliseconds)`.
+task serve-managed
+  take server, like server
+  take port, like u16
+  like running-server
+
+  flex empty-ws, like list, like websocket-handler
+    make list
+  back serve-managed-with-websockets(server, port, empty-ws)
+
+# Start a managed Node HTTP + WebSocket server returning a `running-server`
+# handle for graceful `drain(running, deadline-milliseconds)`.
+task serve-managed-with-websockets
+  take server, like server
+  take port, like u16
+  take ws-handlers, like list, like websocket-handler
+  like running-server
+
+  flex running
+    make-managed-running-server
+      bind port, add(port, 0)
+      bind stop-accepting
+        task noop-stop
+          like void
+
+          flex skip, 0
+      bind wait-idle
+        task noop-wait
+          mark async
+          take deadline-milliseconds, like number
+          like boolean
+
+          read deadline-milliseconds
+          back true
+      bind force-close
+        task noop-force
+          like void
+
+          flex skip, 0
+
+  firm managed
+    call node-listen-managed
+      bind run
+        task on-managed-incoming
+          mark async
+          take incoming, like dynamic
+          take outgoing, like dynamic
+
+          answer-incoming(server, incoming, outgoing)
+      bind port, add(port, 0)
+      bind on-begin
+        task record-begin
+          like void
+
+          save running.in-flight, add(running.in-flight, 1)
+      bind on-end
+        task record-end
+          like void
+
+          fork test
+            hook test, is-above(running.in-flight, 0)
+            hold
+              save running.in-flight, subtract(running.in-flight, 1)
+          fork test
+            hook test, running.draining
+            hold
+              save running.completed-during-drain, add(running.completed-during-drain, 1)
+      bind on-reject
+        task record-reject
+          like void
+
+          save running.rejected-during-drain, add(running.rejected-during-drain, 1)
+
+  save running.port, node-managed-port(managed)
+  save running.stop-accepting
+    task stop-node-accepting
+      like void
+
+      node-managed-stop-accepting(managed)
+  save running.wait-idle
+    task wait-node-idle
+      mark async
+      take deadline-milliseconds, like number
+      like boolean
+
+      back node-managed-wait-idle(managed, deadline-milliseconds, wait true)
+  save running.force-close
+    task force-node-close
+      like void
+
+      node-managed-force-close(managed)
+
+  fork test
+    hook test, is-above(ws-handlers.length, 0)
+    hold
+      attach-websocket-upgrade(node-managed-server(managed), ws-handlers)
+
+  back running
+
+# Gracefully drain a managed Node HTTP server up to `deadline-milliseconds`.
+task drain
+  mark async
+  take running, like running-server
+  take deadline-milliseconds, like number
+  like drain-report
+
+  back http-drain(running, deadline-milliseconds, wait true)
 
 # one request answered. A raise anywhere is answered 500, as hono's error handler
 # answered it

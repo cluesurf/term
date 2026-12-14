@@ -1,0 +1,291 @@
+# Versioned search projection and query engine with mandatory live visibility
+# re-verification.
+#
+# Search documents carry workspace, owner, revision, analyzer version, searchable
+# text, and filter metadata. Before returning ANY hit or computing result totals,
+# `execute-authorized-search` re-checks:
+#
+# - live workspace membership in `membership-directory`
+# - resource authorization through `policy-engine`
+# - live source-record existence callback (`is-source-live`)
+#
+# Deleted or revoked private records can NEVER leak through a lagging index.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find to-lower-case
+  find contains
+  find trim
+  find split
+
+load @term/base/exception
+  find defect
+
+load ../access/membership
+  find membership-directory
+  find read-membership
+
+load ../access/policy
+  find policy-engine
+  find actor-context
+  find resource-descriptor
+  find evaluate-policy
+
+# Versioned search document stored in a search index projection.
+form search-document
+  link document-identifier, like text
+  link workspace-identifier, like text
+  link resource-kind, like text
+  link owner-account-identifier, like text
+  link revision, like number
+  link analyzer-version, like number
+  link title, like text
+  link body-text, like text
+  link tags, like list, like text
+
+# Query parameters executed against a `search-index`.
+form search-query
+  link workspace-identifier, like text
+  link resource-kind, like text
+  link action, like text
+  link query-text, like text
+  link required-tag, like maybe, like text
+  link limit, like number
+
+# Authorized search result returned only after live policy and existence checks.
+form search-hit
+  link document-identifier, like text
+  link revision, like number
+  link title, like text
+  link snippet, like text
+  link score, like number
+
+# Search response whose `total-authorized` counts ONLY items visible to `actor`
+# right now (never disclosing inaccessible rows).
+form search-response
+  link index-version, like number
+  link hits, like list, like search-hit
+  link total-authorized, like number
+  link filtered-out-count, like number
+
+# Shared versioned in-memory search index.
+form search-index
+  mark shared
+  link index-version, like number
+  link documents
+    like hash
+      like text
+      like search-document
+  link document-order, like list, like text
+
+# Create an empty `search-index` tagged with `index-version`.
+task make-search-index
+  take index-version, like number
+    fall 1
+  like search-index
+
+  flex documents
+    like hash
+      like text
+      like search-document
+    make hash
+  flex document-order, like list, like text
+    make list
+
+  back
+    make search-index
+      bind index-version, index-version
+      bind documents, documents
+      bind document-order, document-order
+
+# Index or update a `search-document`. Rejects stale out-of-order revisions
+# older than an already indexed revision for the same document.
+task index-search-document
+  take index, like search-index
+  take document, like search-document
+  like boolean
+
+  fork test, or(is-equal(document.document-identifier, ''), is-equal(document.workspace-identifier, ''))
+    hold
+      halt defect
+        bind thing, 'search-document'
+        bind expected, 'non-empty document-identifier and workspace-identifier'
+
+  fork test, index.documents.has(document.document-identifier)
+    hold
+      firm existing, index.documents.get(document.document-identifier)
+      fork test, is-below(document.revision, existing.revision)
+        hold
+          back false
+    miss
+      index.document-order.push(document.document-identifier)
+
+  index.documents.set(document.document-identifier, document)
+  back true
+
+# Remove a document from `index`. Returns `true` if present.
+task remove-search-document
+  take index, like search-index
+  take document-identifier, like text
+  like boolean
+
+  fork test, not(index.documents.has(document-identifier))
+    hold
+      back false
+
+  index.documents.remove(document-identifier)
+  back true
+
+# Score how well `doc` matches all lowercase whitespace-separated terms in
+# `query-text`. Returns 0 when any term is missing.
+task score-document-match
+  mark private
+  take doc, like search-document
+  take query-text, like text
+  like number
+
+  firm cleaned, to-lower-case(trim(query-text))
+  fork test, is-equal(cleaned, '')
+    hold
+      back 1
+
+  firm title-lower, to-lower-case(doc.title)
+  firm body-lower, to-lower-case(doc.body-text)
+  firm terms, split(cleaned, ' ')
+  flex score, 0
+
+  walk terms
+    take raw-term
+    firm term, trim(raw-term)
+    fork test, is-unequal(term, '')
+      hold
+        flex matched-term, false
+        fork test, contains(title-lower, term)
+          hold
+            save score, add(score, 3)
+            save matched-term, true
+        fork test, contains(body-lower, term)
+          hold
+            save score, add(score, 1)
+            save matched-term, true
+        fork test, not(matched-term)
+          hold
+            back 0
+
+  back score
+
+# Execute a search query and strictly re-check live membership, policy
+# authorization, and live source existence (`is-source-live`) for EVERY matched
+# candidate before including it in hits or totals.
+task execute-authorized-search
+  take index, like search-index
+  take engine, like policy-engine
+  take directory, like membership-directory
+  take actor, like actor-context
+  take query, like search-query
+  take is-source-live
+    like task
+      take workspace-identifier, like text
+      take document-identifier, like text
+      like boolean
+  like search-response
+
+  flex hits, like list, like search-hit
+    make list
+
+  fork test, not(actor.is-authenticated)
+    hold
+      back
+        make search-response
+          bind index-version, index.index-version
+          bind hits, hits
+          bind total-authorized, 0
+          bind filtered-out-count, 0
+
+  firm live-membership, read-membership(directory, query.workspace-identifier, actor.account-id)
+  flex membership-valid, false
+  sift live-membership
+    case none
+      save membership-valid, false
+    case some
+      link membership
+      save membership-valid, is-equal(membership.authorization-generation, actor.authorization-generation)
+
+  fork test, not(membership-valid)
+    hold
+      back
+        make search-response
+          bind index-version, index.index-version
+          bind hits, hits
+          bind total-authorized, 0
+          bind filtered-out-count, 0
+
+  flex total-authorized, 0
+  flex filtered-out, 0
+
+  walk index.document-order
+    take document-identifier
+    fork test, index.documents.has(document-identifier)
+      hold
+        firm doc, index.documents.get(document-identifier)
+        fork test
+          and
+            is-equal(doc.workspace-identifier, query.workspace-identifier)
+            is-equal(doc.resource-kind, query.resource-kind)
+          hold
+            flex tag-ok, true
+            sift query.required-tag
+              case some
+                link needed-tag
+                save tag-ok, doc.tags.contains(needed-tag)
+              case none
+                code 0
+
+            fork test, tag-ok
+              hold
+                firm score, score-document-match(doc, query.query-text)
+                fork test, is-above(score, 0)
+                  hold
+                    firm descriptor
+                      make resource-descriptor
+                        bind kind, doc.resource-kind
+                        bind workspace-id, doc.workspace-identifier
+                        bind resource-id, doc.document-identifier
+                        bind owner-account-id, doc.owner-account-identifier
+                    flex allowed, false
+                    sift evaluate-policy(engine, actor, query.action, descriptor)
+                      case policy-allow
+                        save allowed, true
+                      case policy-deny
+                        save allowed, false
+
+                    fork test, and(allowed, is-source-live(doc.workspace-identifier, doc.document-identifier))
+                      hold
+                        save total-authorized, add(total-authorized, 1)
+                        fork test, is-below(hits.length, query.limit)
+                          hold
+                            hits.push
+                              make search-hit
+                                bind document-identifier, doc.document-identifier
+                                bind revision, doc.revision
+                                bind title, doc.title
+                                bind snippet, doc.body-text
+                                bind score, score
+                      miss
+                        save filtered-out, add(filtered-out, 1)
+
+  back
+    make search-response
+      bind index-version, index.index-version
+      bind hits, hits
+      bind total-authorized, total-authorized
+      bind filtered-out-count, filtered-out

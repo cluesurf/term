@@ -235,6 +235,20 @@ load ./entry-finding
 load ./host-environment
   find load-host-env
 
+load @term/compiler/dev/unified-server
+  find dev-route-entry
+  find dev-request-target
+  find classify-dev-request
+  find parse-asset-manifest
+  find resolve-manifest-asset
+  find format-unified-sse-event
+  find unified-connected-payload
+  find unified-css-update-payload
+  find unified-error-payload
+  find unified-clear-error-payload
+  find unified-reload-payload
+  find unified-module-update-payload
+
 load ./client-bundle
   find boot-cache-epoch
   find build-client-bundle
@@ -544,23 +558,15 @@ form boot-latest
   link bin-name, like text
 
 # ---- dev SSE /__hmr event formatting and hub ----
-# Format one Server-Sent Events frame (`event: <name>\ndata: <line>\n\n`),
-# prefixing each line of multi-line data cleanly per the SSE specification.
+# Delegate SSE frame and payload formatting to `@term/compiler/dev/unified-server`
+# so `term boot` and `term dev` speak one identical wire protocol.
 task format-sse-event
   take event-name, like text
   take payload, like text
 
   like text
 
-  flex out, ''
-
-  fork test, is-unequal(event-name, '')
-    hold
-      save out, 'event: {event-name}\n'
-  walk split(payload, '\n')
-    take line, like text
-    save out, '{out}data: {line}\n'
-  back '{out}\n'
+  back format-unified-sse-event(event-name, payload)
 
 # Structured JSON payload for live CSS hot-swap (`css-update`).
 task hmr-css-update-payload
@@ -569,16 +575,7 @@ task hmr-css-update-payload
 
   like text
 
-  flex arr, json-array()
-
-  walk sheets
-    take sheet, like text
-    json-push(arr, json-text(sheet))
-  flex doc, json-object()
-  json-set(doc, 'type', json-text('css-update'))
-  json-set(doc, 'sheets', arr)
-  json-set(doc, 'timestamp', json-from-number(to-decimal(timestamp)))
-  back json-stringify(doc)
+  back unified-css-update-payload(sheets, timestamp)
 
 # Structured JSON payload for a compile or style error overlay (`error`).
 task hmr-error-payload
@@ -590,31 +587,13 @@ task hmr-error-payload
 
   like text
 
-  flex item, json-object()
-  json-set(item, 'file', json-text(file))
-  json-set(item, 'line', json-from-number(to-decimal(line)))
-  json-set(item, 'column', json-from-number(to-decimal(column)))
-  json-set(item, 'message', json-text(message))
-  json-set(item, 'snippet', json-text(snippet))
-  flex list-arr, json-array()
-  json-push(list-arr, item)
-  flex doc, json-object()
-  json-set(doc, 'type', json-text('error'))
-  json-set(doc, 'file', json-text(file))
-  json-set(doc, 'line', json-from-number(to-decimal(line)))
-  json-set(doc, 'column', json-from-number(to-decimal(column)))
-  json-set(doc, 'message', json-text(message))
-  json-set(doc, 'snippet', json-text(snippet))
-  json-set(doc, 'errors', list-arr)
-  back json-stringify(doc)
+  back unified-error-payload(file, line, column, message, snippet)
 
 # Structured JSON payload for clearing an active error overlay (`clear-error`).
 task hmr-clear-error-payload
   like text
 
-  flex doc, json-object()
-  json-set(doc, 'type', json-text('clear-error'))
-  back json-stringify(doc)
+  back unified-clear-error-payload()
 
 # Structured JSON payload for an immediate full reload (`reload`).
 task hmr-reload-payload
@@ -623,11 +602,7 @@ task hmr-reload-payload
 
   like text
 
-  flex doc, json-object()
-  json-set(doc, 'type', json-text('reload'))
-  json-set(doc, 'reason', json-text(reason))
-  json-set(doc, 'timestamp', json-from-number(to-decimal(timestamp)))
-  back json-stringify(doc)
+  back unified-reload-payload(reason, timestamp)
 
 # Structured JSON payload for client-only module hot-replacement (`hmr-update`).
 task hmr-module-update-payload
@@ -636,20 +611,7 @@ task hmr-module-update-payload
 
   like text
 
-  flex arr, json-array()
-
-  walk updates
-    take url, like text
-    flex entry, json-object()
-    json-set(entry, 'boundary', json-text(url))
-    json-set(entry, 'accepted', json-text(url))
-    json-set(entry, 'timestamp', json-from-number(to-decimal(timestamp)))
-    json-push(arr, entry)
-  flex doc, json-object()
-  json-set(doc, 'type', json-text('hmr-update'))
-  json-set(doc, 'updates', arr)
-  json-set(doc, 'timestamp', json-from-number(to-decimal(timestamp)))
-  back json-stringify(doc)
+  back unified-module-update-payload(updates, timestamp)
 
 task format-hmr-css-update
   take sheets, like list, like text
@@ -812,58 +774,77 @@ task hmr-hub-handle
 
   mark private
 
-  fork test, is-unequal(asked.method, 'GET')
-    hold
-      back hmr-hub-answer(404, 'text/plain; charset=UTF-8', '404 Not Found')
-  flex path, asked.path
-
-  fork test, is-equal(path, '/__hmr')
-    hold
+  flex empty-routes, like list, like dev-route-entry
+    make list
+  sift classify-dev-request(asked.method, asked.path, empty-routes)
+    case target-hmr-stream
+      link stream-path
       flex stream, open-stream(asked)
       fork
         mark unsafe
-        flex connected, json-object()
-        json-set(connected, 'type', json-text('connected'))
-        send-event(stream, 'connected', json-stringify(connected))
-        fork test, is-unequal(hub.last-error, '')
+        fork test, is-equal(stream-path, '/__hmr')
           hold
-            send-event(stream, 'error', hub.last-error)
+            send-event(stream, 'connected', unified-connected-payload())
+            fork test, is-unequal(hub.last-error, '')
+              hold
+                send-event(stream, 'error', hub.last-error)
+          miss
+            send-event(stream, '', unified-connected-payload())
+            fork test, is-unequal(hub.last-error, '')
+              hold
+                send-event(stream, '', hub.last-error)
         hub.clients.push(stream)
       halt take
         take problem
         flex dropped, problem
       flex resp, make-stream(stream)
       back with-header(resp, 'access-control-allow-origin', '*')
-  fork test, is-equal(path, '/__hmr/client.mjs')
-    hold
+    case target-hmr-client
+      link stream-path
       back
         hmr-hub-answer 200
           'text/javascript; charset=UTF-8'
-          dev-client('/__hmr')
-  fork test, is-equal(path, '/base/__id')
-    hold
+          dev-client(stream-path)
+    case target-build-id
       back hmr-hub-answer(200, 'text/plain; charset=UTF-8', hmr-hub-read-id(hub))
-  fork test
-    and starts-with(path, '/base/style/')
-      and(ends-with(path, '.css'), not(text-contains(path, '..')))
-    hold
+    case target-static-asset
+      link relative-path
+      link content-type
+      link is-hashed
       fork test, is-unequal(hub.app-dir, '')
         hold
-          flex rel, substring(path, 6, rune-count(path))
-          flex css-file, path-join(path-join(hub.app-dir, 'build'), rel)
-          fork test, path-exists(css-file)
+          firm build-dir, path-join(hub.app-dir, 'build')
+          flex manifest-text, ''
+          firm manifest-file, path-join(build-dir, 'asset-manifest.json')
+          fork test, path-exists(manifest-file)
             hold
               fork
                 mark unsafe
-                back
-                  hmr-hub-answer 200
-                    'text/css; charset=UTF-8'
-                    read-whole(css-file)
+                save manifest-text, read-whole(manifest-file)
               halt take
                 take problem
-                back hmr-hub-answer(500, 'text/plain; charset=UTF-8', 'style read failed')
+                save manifest-text, ''
+          firm manifest, parse-asset-manifest(manifest-text)
+          firm resolved-relative, resolve-manifest-asset(manifest, relative-path)
+          flex asset-file, path-join(build-dir, resolved-relative)
+          fork test, not(path-exists(asset-file))
+            hold
+              save asset-file, path-join(build-dir, relative-path)
+          fork test, path-exists(asset-file)
+            hold
+              fork
+                mark unsafe
+                flex reply, hmr-hub-answer(200, content-type, read-whole(asset-file))
+                fork test, is-hashed
+                  hold
+                    save reply, with-header(reply, 'cache-control', 'public, max-age=31536000, immutable')
+                back reply
+              halt take
+                take problem
+                back hmr-hub-answer(500, 'text/plain; charset=UTF-8', 'asset read failed')
       back hmr-hub-answer(404, 'text/plain; charset=UTF-8', '404 Not Found')
-  back hmr-hub-answer(404, 'text/plain; charset=UTF-8', '404 Not Found')
+    miss
+      back hmr-hub-answer(404, 'text/plain; charset=UTF-8', '404 Not Found')
 
 # Push one named SSE event to every open client on `hub`, dropping closed streams.
 task hmr-hub-send

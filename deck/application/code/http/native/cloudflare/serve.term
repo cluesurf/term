@@ -26,6 +26,11 @@ load ../../http
   find upstream-fetch
   find resolve-body-limits
   find is-text-content-type
+  find drain, name http-drain
+  find drain-outcome
+  find drain-report
+  find running-server
+  find make-managed-running-server
 
 load ../../logging
   find begin-http-request-scope
@@ -709,6 +714,134 @@ task one-header
 
   back out
 
+# Managed Cloudflare Workers fetch handler paired with its `running-server`
+# drain controller so callers can reject new requests with 503 and await
+# in-flight requests within a monotonic deadline.
+form cloudflare-managed-server
+  link handler, like dynamic
+  link running, like running-server
+
+bind cloud-drain-gate
+  take run
+    like task
+      take request, like dynamic
+      take bindings, like dynamic
+      like dynamic
+      mark async
+  take on-begin
+    like task
+      like void
+  take on-end
+    like task
+      like void
+  take on-reject
+    like task
+      like void
+  like dynamic
+  case cloudflare
+    role typescript
+      ((
+        run: (request: Request, bindings: unknown) => Promise<Response>,
+        onBegin: () => void,
+        onEnd: () => void,
+        onReject: () => void,
+      ) => {
+        let draining = false
+        let inFlight = 0
+        const idleWaiters: Array<() => void> = []
+        const wakeIdle = (): void => {
+          if (inFlight === 0) {
+            for (const resolve of idleWaiters.splice(0)) {
+              resolve()
+            }
+          }
+        }
+        const handler = {
+          fetch: async (request: Request, bindings: unknown, _context: unknown): Promise<Response> => {
+            if (draining) {
+              onReject()
+              return new Response('Service Unavailable', {
+                status: 503,
+                headers: {
+                  'content-type': 'text/plain; charset=utf-8',
+                  connection: 'close',
+                },
+              })
+            }
+            inFlight += 1
+            onBegin()
+            try {
+              return await run(request, bindings)
+            } finally {
+              inFlight = Math.max(0, inFlight - 1)
+              onEnd()
+              wakeIdle()
+            }
+          },
+        }
+        return {
+          handler,
+          stopAccepting: (): void => {
+            draining = true
+          },
+          waitIdle: async (deadlineMs: number): Promise<boolean> => {
+            if (inFlight === 0) {
+              return true
+            }
+            const waitLimit = Math.max(0, deadlineMs)
+            if (waitLimit === 0) {
+              return inFlight === 0
+            }
+            return await new Promise<boolean>((resolve) => {
+              let settled = false
+              const timer = setTimeout(() => {
+                if (!settled) {
+                  settled = true
+                  resolve(inFlight === 0)
+                }
+              }, waitLimit)
+              const onIdle = (): void => {
+                if (!settled) {
+                  settled = true
+                  clearTimeout(timer)
+                  resolve(true)
+                }
+              }
+              idleWaiters.push(onIdle)
+            })
+          },
+          forceClose: (): void => {
+            draining = true
+          },
+        }
+      })({run}, {on-begin}, {on-end}, {on-reject})
+
+bind cloud-gate-handler, take gate, like dynamic
+  like dynamic
+  case cloudflare
+    role typescript
+      ({gate} as { handler: unknown }).handler
+
+bind cloud-gate-stop, take gate, like dynamic
+  like void
+  case cloudflare
+    role typescript
+      ({gate} as { stopAccepting: () => void }).stopAccepting()
+
+bind cloud-gate-wait, mark async
+  take gate, like dynamic
+  take deadline-ms, like number
+  like boolean
+  case cloudflare
+    role typescript
+      ({gate} as { waitIdle: (ms: number) => Promise<boolean> }).waitIdle({deadline-ms})
+
+bind cloud-gate-force, take gate, like dynamic
+  like void
+  case cloudflare
+    role typescript
+      ({gate} as { forceClose: () => void }).forceClose()
+
 task serve
   take server, like server
   take port, like u16
@@ -735,6 +868,113 @@ task serve-with-websockets
         mark async
 
         back answer-fetch(server, ws-handlers, incoming, bindings)
+
+# Return a managed Cloudflare Workers `{ fetch }` handler paired with its
+# `running-server` handle for graceful `drain(running, deadline-milliseconds)`.
+task serve-managed
+  take server, like server
+  take port, like u16
+  like cloudflare-managed-server
+
+  flex empty-ws, like list, like websocket-handler
+    make list
+  back serve-managed-with-websockets(server, port, empty-ws)
+
+# Return a managed Cloudflare Workers HTTP + WebSocket handler paired with its
+# `running-server` drain controller.
+task serve-managed-with-websockets
+  take server, like server
+  take port, like u16
+  take ws-handlers, like list, like websocket-handler
+  like cloudflare-managed-server
+
+  flex running
+    make-managed-running-server
+      bind port, add(port, 0)
+      bind stop-accepting
+        task noop-cloud-stop
+          like void
+
+          flex skip, 0
+      bind wait-idle
+        task noop-cloud-wait
+          mark async
+          take deadline-milliseconds, like number
+          like boolean
+
+          read deadline-milliseconds
+          back true
+      bind force-close
+        task noop-cloud-force
+          like void
+
+          flex skip, 0
+
+  firm gate
+    call cloud-drain-gate
+      bind run
+        task on-managed-request
+          take incoming, like dynamic
+          take bindings, like dynamic
+          like dynamic
+          mark async
+
+          back answer-fetch(server, ws-handlers, incoming, bindings)
+      bind on-begin
+        task record-cloud-begin
+          like void
+
+          save running.in-flight, add(running.in-flight, 1)
+      bind on-end
+        task record-cloud-end
+          like void
+
+          fork test
+            hook test, is-above(running.in-flight, 0)
+            hold
+              save running.in-flight, subtract(running.in-flight, 1)
+          fork test
+            hook test, running.draining
+            hold
+              save running.completed-during-drain, add(running.completed-during-drain, 1)
+      bind on-reject
+        task record-cloud-reject
+          like void
+
+          save running.rejected-during-drain, add(running.rejected-during-drain, 1)
+
+  save running.stop-accepting
+    task stop-cloud-accepting
+      like void
+
+      cloud-gate-stop(gate)
+  save running.wait-idle
+    task wait-cloud-idle
+      mark async
+      take deadline-milliseconds, like number
+      like boolean
+
+      back cloud-gate-wait(gate, deadline-milliseconds, wait true)
+  save running.force-close
+    task force-cloud-close
+      like void
+
+      cloud-gate-force(gate)
+
+  back
+    make cloudflare-managed-server
+      bind handler, cloud-gate-handler(gate)
+      bind running, running
+
+# Gracefully drain a managed Cloudflare Workers handler up to
+# `deadline-milliseconds`.
+task drain
+  mark async
+  take running, like running-server
+  take deadline-milliseconds, like number
+  like drain-report
+
+  back http-drain(running, deadline-milliseconds, wait true)
 
 task answer-fetch
   mark private

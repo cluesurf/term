@@ -19,6 +19,15 @@ load @term/base/list
   find get
   find push
 
+load @term/base/hash
+  find keys
+  find get-or
+
+load @term/base/text
+  find split
+  find to-lower-case
+  find trim
+
 load ./http
   find request
   find response
@@ -36,6 +45,8 @@ load ./csrf
 load ./logging
   find begin-http-request-scope
   find end-http-request-scope
+  find extract-http-context
+  find format-traceparent
   find make-http-log-error
   find yield-async-frame
 
@@ -288,5 +299,109 @@ task request-logging-middleware
             answered.status
             incoming-request.headers
             failure
+
+          back answered
+
+# Append `header-name` to the response's `Vary` header case-insensitively
+# without duplicates so shared caches never mix negotiated representations.
+task append-vary-header
+  take res, like response
+  take header-name, like text
+  like response
+
+  firm clean-name, trim(header-name)
+
+  fork test
+    hook test, is-equal(clean-name, '')
+    hold
+      back res
+
+  flex existing, ''
+
+  walk keys(res.headers)
+    take site, name key-name
+    fork test
+      hook test, is-equal(to-lower-case(key-name), 'vary')
+      hold
+        save existing, get-or(res.headers, key-name, '')
+
+  fork test
+    hook test, is-equal(trim(existing), '')
+    hold
+      back set-header(res, 'Vary', clean-name)
+
+  firm target-lower, to-lower-case(clean-name)
+
+  walk split(existing, ',')
+    take site, name part
+    fork test
+      hook test, is-equal(to-lower-case(trim(part)), target-lower)
+      hold
+        back res
+
+  back set-header(res, 'Vary', '{existing}, {clean-name}')
+
+# Middleware that merges every declared `header-names` entry into the outgoing
+# response's `Vary` header without clobbering existing values.
+task vary-middleware
+  take header-names, like list, like text
+  like http-middleware
+
+  back
+    make http-middleware
+      bind run
+        task run-vary
+          mark async
+          take incoming, like request
+          take next
+            like task
+              mark async
+              take req, like request
+              like response
+          like response
+
+          flex answered, call next, incoming, wait true
+
+          walk header-names
+            take site, name header-name
+            save answered, append-vary-header(answered, header-name)
+
+          back answered
+
+# Middleware that propagates sanitized `x-request-id` and W3C `traceparent`
+# correlation identifiers onto responses without reflecting credentials.
+task trace-correlation-middleware
+  like http-middleware
+
+  back
+    make http-middleware
+      bind run
+        task run-trace-correlation
+          mark async
+          take incoming, like request
+          take next
+            like task
+              mark async
+              take req, like request
+              like response
+          like response
+
+          firm extracted, extract-http-context(incoming.headers)
+          flex answered, call next, incoming, wait true
+
+          fork test
+            hook test, is-unequal(extracted.request-id, '')
+            hold
+              save answered, set-header(answered, 'X-Request-Id', extracted.request-id)
+
+          fork test
+            hook test, is-unequal(extracted.trace-id, '')
+            hold
+              firm formatted, format-traceparent(extracted.trace-id, '0000000000000001')
+
+              fork test
+                hook test, is-unequal(formatted, '')
+                hold
+                  save answered, set-header(answered, 'traceparent', formatted)
 
           back answered

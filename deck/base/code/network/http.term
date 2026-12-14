@@ -50,7 +50,10 @@ load @term/base/list
   find sort
 
 load @term/base/bytes
+  find from-text, name bytes-from-text
   find length, name bytes-length
+  find utf8-stream-decoder
+  find make-utf8-stream-decoder
 
 load @term/base/ordering
   find from-texts
@@ -62,6 +65,7 @@ load @term/base/float
   find to-number
 
 load @term/base/maybe
+  find maybe
   find unwrap-or
 
 load @term/base/exception
@@ -71,6 +75,7 @@ load @term/base/exception
   find refusal
   find absence
   find exclusion
+  find defect
 
 # the response headers the backend answered from place `from` of `got` on (a
 # lower-case name, then its value): a header
@@ -460,3 +465,219 @@ task cancel-exchange
   take exchange, like http-exchange
 
   exchange-cancel(exchange.ticket)
+
+# Options for opt-in streaming UTF-8 HTTP response consumption across every
+# backend: bounds each incremental read by `high-water-mark` bytes for slow-reader
+# backpressure, preserves split multi-byte UTF-8 scalars across chunk boundaries,
+# enforces per-chunk and overall monotonic deadlines, and supports cancellation.
+form http-stream-options
+  link high-water-mark, like number
+    fall 65536
+  link chunk-timeout-milliseconds, like number
+    fall -1
+  link overall-timeout-milliseconds, like number
+    fall 30000
+  link redirect, like text
+    fall text 'follow'
+  link strict-utf8, like boolean
+    fall false
+
+# Default streaming options: 64 KiB high-water mark, 30 s overall monotonic
+# deadline, redirects followed, and lossy UTF-8 replacement on malformed bytes.
+task default-http-stream-options
+  like http-stream-options
+
+  back
+    make http-stream-options
+      bind high-water-mark, 65536
+      bind chunk-timeout-milliseconds, -1
+      bind overall-timeout-milliseconds, 30000
+      bind redirect, 'follow'
+      bind strict-utf8, false
+
+# Open streaming UTF-8 HTTP response reader carrying its underlying
+# `http-exchange`, incremental `utf8-stream-decoder` (split-scalar safe),
+# high-water mark, and monotonic per-chunk timeout.
+form http-text-stream
+  mark shared
+  link exchange, like http-exchange
+  link decoder, like utf8-stream-decoder
+  link high-water-mark, like number
+  link chunk-timeout-milliseconds, like number
+  link strict-utf8, like boolean
+  link closed, like boolean
+  link bytes-read, like number
+
+  # Read the next decoded UTF-8 text chunk (up to `self.high-water-mark` bytes
+  # per pull), skipping empty intermediate pieces when a multi-byte scalar is
+  # split across chunk boundaries. Returns `none` at end-of-stream and closes the
+  # underlying exchange cleanly.
+  task read-chunk
+    mark async
+    take self
+    take chunk-timeout, like number
+      fall -2
+    like maybe, like text
+
+    fork test
+      hook test, self.closed
+      hold
+        back make none
+
+    flex effective-timeout, self.chunk-timeout-milliseconds
+
+    fork test
+      hook test, is-minimum(chunk-timeout, -1)
+      hold
+        save effective-timeout, chunk-timeout
+
+    walk test
+      hook test, not(self.closed)
+      hook hold
+        flex piece
+          read-exchange-part self.exchange
+            self.high-water-mark
+            effective-timeout
+            wait true
+            halt kink
+        flex count, bytes-length(piece)
+
+        fork test
+          hook test, is-equal(count, 0)
+          hold
+            save self.closed, true
+
+            fork test
+              hook test, self.strict-utf8
+              hold
+                sift self.decoder.finish-strict()
+                  case some
+                    link trailing
+                    fork test
+                      hook test, is-unequal(trailing, '')
+                      hold
+                        back make some, bind value, trailing
+                    back make none
+                  case none
+                    halt defect
+                      bind thing, self.exchange.url
+                      bind expected, 'complete utf-8 scalar'
+              miss
+                flex trailing, self.decoder.finish-lossy()
+
+                fork test
+                  hook test, is-unequal(trailing, '')
+                  hold
+                    back make some, bind value, trailing
+
+                back make none
+
+        save self.bytes-read, add(self.bytes-read, count)
+
+        fork test
+          hook test, self.strict-utf8
+          hold
+            sift self.decoder.push-strict(piece)
+              case some
+                link decoded
+                fork test
+                  hook test, is-unequal(decoded, '')
+                  hold
+                    back make some, bind value, decoded
+              case none
+                cancel-exchange(self.exchange)
+                save self.closed, true
+
+                halt defect
+                  bind thing, self.exchange.url
+                  bind expected, 'valid utf-8 sequence'
+          miss
+            flex decoded, self.decoder.push-lossy(piece)
+
+            fork test
+              hook test, is-unequal(decoded, '')
+              hold
+                back make some, bind value, decoded
+
+    back make none
+
+  # Cancel and close the stream idempotently, releasing the underlying exchange.
+  task cancel
+    take self
+    like void
+
+    fork test
+      hook test, not(self.closed)
+      hold
+        save self.closed, true
+        cancel-exchange(self.exchange)
+
+  # Whether this stream has reached end-of-stream or been cancelled.
+  task is-closed
+    take self
+    like boolean
+
+    back self.closed
+
+# Open an opt-in streaming UTF-8 HTTP response reader without buffering the whole
+# response body up front. Preserves `request`, `fetch`, and `post` unchanged.
+task open-text-stream
+  mark async
+  take method, like text
+  take url, like text
+  take body, like text
+    fall text ''
+  take header
+    like hash
+      like text
+      like text
+    need false
+  take options, like http-stream-options
+    fall default-http-stream-options()
+  like http-text-stream
+
+  fork test
+    hook test, is-below(options.high-water-mark, 1)
+    hold
+      halt exclusion
+        bind thing, 'high-water-mark'
+        bind value, '{options.high-water-mark}'
+
+  flex opened
+    open-exchange method
+      url
+      bytes-from-text(body)
+      header
+      options.overall-timeout-milliseconds
+      options.redirect
+      wait true
+      halt kink
+
+  back
+    make http-text-stream
+      bind exchange, opened
+      bind decoder, make-utf8-stream-decoder()
+      bind high-water-mark, options.high-water-mark
+      bind chunk-timeout-milliseconds, options.chunk-timeout-milliseconds
+      bind strict-utf8, options.strict-utf8
+      bind closed, false
+      bind bytes-read, 0
+
+# Read the next incrementally decoded UTF-8 text chunk from `stream`.
+task read-text-stream-chunk
+  mark async
+  take stream, like http-text-stream
+  take chunk-timeout, like number
+    fall -2
+  like maybe, like text
+
+  back
+    stream.read-chunk(chunk-timeout, wait true)
+      halt kink
+
+# Cancel and close an open `http-text-stream` idempotently.
+task cancel-text-stream
+  take stream, like http-text-stream
+  like void
+
+  stream.cancel()

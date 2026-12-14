@@ -89,8 +89,8 @@ bind host-has-ssr-children, take root, like dynamic
         return Boolean(element.firstChild)
       })()
 
-# Validate SSR route and build identity on `#term-root` and `__term_data__`
-# before hydrating in place or consuming embedded SSR data.
+# Validate SSR route, build, and wire contract identity on `#term-root` and
+# `__term_data__` before hydrating in place or consuming embedded SSR data.
 bind host-ssr-matches-route, take root, like dynamic
   take expected-route, like text
   like boolean
@@ -107,6 +107,7 @@ bind host-ssr-matches-route, take root, like dynamic
           return false
         }
         const rootBuild = element.getAttribute('data-term-build') || ''
+        const rootContract = element.getAttribute('data-term-contract') || ''
         if (typeof document !== 'undefined') {
           const dataEl = document.getElementById('__term_data__')
           if (dataEl && typeof dataEl.getAttribute === 'function') {
@@ -114,9 +115,18 @@ bind host-ssr-matches-route, take root, like dynamic
             if (rootBuild !== '' && dataBuild !== '' && rootBuild !== dataBuild) {
               return false
             }
+            const dataContract = dataEl.getAttribute('data-term-contract') || ''
+            if (rootContract !== '' && dataContract !== '' && rootContract !== dataContract) {
+              return false
+            }
           }
-          const globalBuild = (globalThis as Record<string, any>).__TERM_BUILD__
+          const globalObj = globalThis as Record<string, any>
+          const globalBuild = globalObj.__TERM_BUILD__
           if (typeof globalBuild === 'string' && globalBuild !== '' && rootBuild !== '' && globalBuild !== rootBuild) {
+            return false
+          }
+          const globalContract = globalObj.__TERM_CONTRACT__
+          if (typeof globalContract === 'string' && globalContract !== '' && rootContract !== '' && globalContract !== rootContract) {
             return false
           }
         }
@@ -124,8 +134,8 @@ bind host-ssr-matches-route, take root, like dynamic
       })()
 
 # Read `<script id="__term_data__" type="application/json">` ONLY when its
-# `data-term-route` and `data-term-build` attributes match the requested route
-# and `#term-root` build identity.
+# `data-term-route`, `data-term-build`, and `data-term-contract` attributes
+# match the requested route and `#term-root` build/contract identity.
 bind host-read-initial-data-for, take expected-route, like text
   like text
   case browser
@@ -148,15 +158,29 @@ bind host-read-initial-data-for, take expected-route, like text
         const dataBuild = typeof dataEl.getAttribute === 'function'
           ? (dataEl.getAttribute('data-term-build') || '')
           : ''
+        const dataContract = typeof dataEl.getAttribute === 'function'
+          ? (dataEl.getAttribute('data-term-contract') || '')
+          : ''
         const rootEl = document.getElementById('term-root')
         const rootBuild = rootEl && typeof rootEl.getAttribute === 'function'
           ? (rootEl.getAttribute('data-term-build') || '')
           : ''
+        const rootContract = rootEl && typeof rootEl.getAttribute === 'function'
+          ? (rootEl.getAttribute('data-term-contract') || '')
+          : ''
         if (rootBuild !== '' && dataBuild !== '' && rootBuild !== dataBuild) {
           return ''
         }
-        const globalBuild = (globalThis as Record<string, any>).__TERM_BUILD__
+        if (rootContract !== '' && dataContract !== '' && rootContract !== dataContract) {
+          return ''
+        }
+        const globalObj = globalThis as Record<string, any>
+        const globalBuild = globalObj.__TERM_BUILD__
         if (typeof globalBuild === 'string' && globalBuild !== '' && dataBuild !== '' && globalBuild !== dataBuild) {
+          return ''
+        }
+        const globalContract = globalObj.__TERM_CONTRACT__
+        if (typeof globalContract === 'string' && globalContract !== '' && dataContract !== '' && globalContract !== dataContract) {
           return ''
         }
         return dataEl.textContent ?? ''
@@ -178,7 +202,10 @@ bind host-clear-ssr-marker, take target, like dynamic
       })()
 
 # Atomically commit an offscreen CSR `stage` into `#term-root` ONLY (never
-# wiping `document.body` or sibling external widgets).
+# wiping `document.body` or sibling external widgets). When replacing stale SSR
+# markup after a build or contract mismatch, preserves live user edits in
+# `<input>`, `<textarea>`, and `<select>` controls keyed by `id`, `name`, or
+# control ordinal.
 bind host-commit-stage, take target, like dynamic
   take stage, like dynamic
   like boolean
@@ -190,6 +217,27 @@ bind host-commit-stage, take target, like dynamic
         if (!root || !staged) {
           return false
         }
+        const preserveControls = typeof root.getAttribute === 'function' && root.getAttribute('data-term-ssr') === '1'
+        const savedInputs = new Map<string, { value: string; checked: boolean; hasChecked: boolean }>()
+        if (preserveControls && typeof root.querySelectorAll === 'function') {
+          const controls = root.querySelectorAll('input, textarea, select')
+          for (let index = 0; index < controls.length; index++) {
+            const el = controls[index] as any
+            const tag = String(el.nodeName || '').toLowerCase()
+            const kind = String(el.type || '').toLowerCase()
+            const isCheck = tag === 'input' && (kind === 'checkbox' || kind === 'radio')
+            const dirty = isCheck
+              ? Boolean(el.checked) !== Boolean(el.defaultChecked)
+              : (tag === 'select'
+                  ? Array.from(el.options || []).some((opt: any) => Boolean(opt.selected) !== Boolean(opt.defaultSelected))
+                  : String(el.value ?? '') !== String(el.defaultValue ?? ''))
+            if (!dirty) {
+              continue
+            }
+            const key = el.id ? ('id:' + tag + ':' + el.id) : (el.name ? ('name:' + tag + ':' + el.name) : ('pos:' + tag + ':' + index))
+            savedInputs.set(key, { value: String(el.value ?? ''), checked: Boolean(el.checked), hasChecked: isCheck })
+          }
+        }
         const kids = Array.from(staged.childNodes)
         if (typeof root.replaceChildren === 'function') {
           root.replaceChildren(...kids)
@@ -197,6 +245,22 @@ bind host-commit-stage, take target, like dynamic
           root.textContent = ''
           for (const child of kids) {
             root.appendChild(child)
+          }
+        }
+        if (savedInputs.size > 0 && typeof root.querySelectorAll === 'function') {
+          const nextControls = root.querySelectorAll('input, textarea, select')
+          for (let index = 0; index < nextControls.length; index++) {
+            const el = nextControls[index] as any
+            const tag = String(el.nodeName || '').toLowerCase()
+            const key = el.id ? ('id:' + tag + ':' + el.id) : (el.name ? ('name:' + tag + ':' + el.name) : ('pos:' + tag + ':' + index))
+            const snap = savedInputs.get(key)
+            if (snap) {
+              if (snap.hasChecked) {
+                el.checked = snap.checked
+              } else {
+                el.value = snap.value
+              }
+            }
           }
         }
         if (typeof root.removeAttribute === 'function') {

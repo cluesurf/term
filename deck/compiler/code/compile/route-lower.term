@@ -52,6 +52,8 @@ load @term/base/text
   find substring
   find contains
   find to-upper-case
+  find to-lower-case
+  find replace-all
   find rune-at
   find rune-count
   find trim
@@ -90,9 +92,62 @@ load ./node
 load ./node-query
   find variable-name-of
 
+# Whether a route targets a ClueSurf single-verb `!` action segment
+# (`hook /notes/:id/edit!`, `hook /scripts/:script/fonts/build!`).
+task is-action-route
+  take route, like dock-route
+
+  like boolean
+
+  back and(starts-with(route.path, '/'), ends-with(route.path, '!'))
+
+# Whether a single `dock-route` node can dispatch directly (component, proxy,
+# server API, `!` action route, or HTTP method handlers).
+task is-dispatchable-web-route
+  take route, like dock-route
+
+  like boolean
+
+  mark private
+
+  sift route.component
+    case some
+      back true
+    case none
+      fork test, or(is-action-route(route), and(starts-with(route.path, '/'), is-above(route-action-methods(route).length, 0)))
+        hold
+          back true
+      walk route.directives
+        take directive
+        fork test
+          and or(is-equal(directive.name, 'proxy'), is-equal(directive.name, 'api'))
+            has-value(directive)
+          hold
+            back true
+      back false
+
+task has-web-route-subtree
+  take route, like dock-route
+
+  like boolean
+
+  mark private
+  mark roam
+
+  fork test, is-dispatchable-web-route(route)
+    hold
+      back true
+  walk route.children
+    take child
+    fork test, has-web-route-subtree(child)
+      hold
+        back true
+  back false
+
 # a web route is a `dock`/`hook` statement that renders a component, OR a resource
 # route that proxies an asset (`seed proxy, ...`), OR a server API route
-# (`seed api, read <handler>`). All three dispatch through `route`.
+# (`seed api, read <handler>`), OR a `!` action / method-only HTTP route, OR a
+# layout container wrapping nested child web routes. All dispatch through `route`.
 task is-web-route
   take node, like statement
 
@@ -102,18 +157,7 @@ task is-web-route
 
   sift node
     case dock
-      sift route.component
-        case some
-          back true
-        case none
-          walk route.directives
-            take directive
-            fork test
-              and or(is-equal(directive.name, 'proxy'), is-equal(directive.name, 'api'))
-                has-value(directive)
-              hold
-                back true
-          back false
+      back has-web-route-subtree(route)
     miss back false
 
 task is-server-env
@@ -123,7 +167,9 @@ task is-server-env
 
   mark private
 
-  back or(is-equal(env, 'node'), is-equal(env, 'cloudflare'))
+  back
+    or is-equal(env, 'node')
+      or(is-equal(env, 'cloudflare'), is-equal(env, 'rust'))
 
 task is-browser-env
   take env, like text
@@ -647,10 +693,11 @@ task method-gate
       bind span, at
 
 # one `if (path == "<path>") { ... }` branch per route, specialized for server
-# (executes `seed load`, answers `?_data=1` / `Accept: application/json`, calls
-# `set-initial-data`, dispatches `task post`/`patch`/`delete` and `seed api`) vs
-# browser (reads initial data via `read-initial-data()` with `?_data=1` fetch
-# fallback on SPA transitions, omits server handlers).
+# (`node`, `cloudflare`, `rust`: executes `seed load`, answers `X-Term-Data: 1`
+# / `?__term_data=1`, calls `set-initial-data`, dispatches `task post`/`patch`/
+# `delete`/`act`, `!` action routes, and `seed api`) vs browser (reads initial
+# data via `read-initial-data-for` with `?__term_data=1` fetch fallback on SPA
+# transitions, retains shared parent layout chains, omits server handlers).
 task branch-of
   take route, like dock-route
   take at, like span
@@ -659,6 +706,9 @@ task branch-of
     like hash
       like text
       like boolean
+  take layout-chain
+    like list, like text
+    fall make list
 
   like statement-branch
 
@@ -722,21 +772,35 @@ task branch-of
               bind cond, condition(route.path, at)
               bind body, body
         case none
-          0
+          # Pure `!` action route or method-only endpoint with no view component:
+          # GET/HEAD requests receive 405 naming only the declared action methods.
+          flex action-allow-parts, like list, like text
+            make list
+          walk route.methods
+            take action-method
+            action-allow-parts.push(http-method-of(action-method.name))
+          flex action-allow, join(action-allow-parts, ', ')
+          fork test, is-equal(action-allow, '')
+            hold
+              save action-allow, 'POST'
+          push body
+            return-value(call-of('refuse-method', one-value(text-value(action-allow, at)), at), at)
+          back
+            make statement-branch
+              bind cond, condition(route.path, at)
+              bind body, body
     case some
       0
   flex component, component-of(route)
 
   # `seed load, read <task>`:
-  # - On server (`node` / `cloudflare`): run `loader(route-url)`, encode once via
-  #   the unambiguous wire codec, answer versioned internal data requests
+  # - On server (`node`, `cloudflare`, `rust`): run `loader(route-url)`, encode
+  #   once via the canonical wire codec, answer versioned internal data requests
   #   (`X-Term-Data: 1` or `?__term_data=1`) directly as JSON with
   #   `Cache-Control: no-store` and `Vary: Accept, X-Term-Data`, and call
   #   `set-initial-data(json)` so SSR embeds XSS-escaped `__term_data__`.
   # - On browser (`browser` / `webview`): never call the server loader; resolve
   #   `await __route-client-data(route-url)` BEFORE synchronous `mount-route-view`.
-  # - On Rust SSR (`rust`): emit an explicit compile-time diagnostic until Wave
-  #   4.1G adds the native Rust wire codec and data endpoint.
   # - On other targets (toolkit / native): call `loader(route-url)` directly.
   sift directive-named(route, 'load')
     case some
@@ -747,11 +811,6 @@ task branch-of
             awaited(call-of('__route-client-data', one-value(variable('route-url', at)), at), at)
           push(body, local('data', client-loaded, at))
         miss
-          fork test, is-equal(env, 'rust')
-            hold
-              flex empty-rust-args, make list
-              push body
-                expression-statement(call-of('rust-ssr-seed-load-unsupported', empty-rust-args, at), at)
           flex loaded
             make expression.call
               bind callee, loader
@@ -798,7 +857,10 @@ task branch-of
   # `mount-route-view(host, (__mount-host) => ...)` AFTER async `seed load`
   # completes so head mutations stage atomically, pending owners stay isolated
   # until commit, and hydration cursors run strictly synchronously.
-  flex layout-name, layout-of(route)
+  flex active-layouts, layout-chain
+  fork test, is-equal(active-layouts.length, 0)
+    hold
+      save active-layouts, layouts-of(route)
   flex mount-body, make list
   flex render-host-name, 'host'
 
@@ -831,25 +893,56 @@ task branch-of
   walk component.props
     take prop
     push(props, prop.value)
-  fork test, is-unequal(layout-name, '')
+  fork test, is-above(active-layouts.length, 0)
     hold
-      flex page-args, one-value(variable('slot', at))
+      fork test, and(browser-env, is-above(active-layouts.length, 1))
+        hold
+          push mount-body
+            expression-statement(call-of('__route-retain-layouts', two(variable(render-host-name, at), text-value(join(active-layouts, '|'), at)), at), at)
+      flex layout-count, active-layouts.length
+      flex innermost-slot, 'slot'
+      fork test, is-above(layout-count, 1)
+        hold
+          save innermost-slot, 'slot-{subtract(layout-count, 1)}'
+      flex inner-args, one-value(variable(innermost-slot, at))
       walk props
         take prop
-        push(page-args, prop)
-      flex page-body, make list
-      push page-body
-        expression-statement(call-of(component.name, page-args, at), at)
-      flex slot, make closure-param, bind name, 'slot'
-      flex thunk-params, make list
-      push(thunk-params, slot)
-      flex page-thunk
-        make expression.closure
-          bind params, thunk-params
-          bind body, page-body
-          bind span, at
-      push mount-body
-        expression-statement(call-of(layout-name, two(variable(render-host-name, at), page-thunk), at), at)
+        push(inner-args, prop)
+      flex current-body, like list, like statement
+        make list
+      current-body.push
+        expression-statement(call-of(component.name, inner-args, at), at)
+      flex layout-index, subtract(layout-count, 1)
+      walk test
+        hook test, is-minimum(layout-index, 0)
+        hook hold
+          flex current-layout, get(active-layouts, layout-index)
+          flex slot-name, 'slot'
+          fork test, is-above(layout-count, 1)
+            hold
+              save slot-name, 'slot-{layout-index}'
+          flex slot-parameter, make closure-param, bind name, slot-name
+          flex thunk-parameters, like list, like closure-param
+            make list
+          thunk-parameters.push(slot-parameter)
+          flex child-thunk
+            make expression.closure
+              bind params, thunk-parameters
+              bind body, current-body
+              bind span, at
+          flex outer-host, render-host-name
+          fork test, is-above(layout-index, 0)
+            hold
+              save outer-host, 'slot-{subtract(layout-index, 1)}'
+          flex wrapped-body, like list, like statement
+            make list
+          wrapped-body.push
+            expression-statement(call-of(current-layout, two(variable(outer-host, at), child-thunk), at), at)
+          save current-body, wrapped-body
+          save layout-index, subtract(layout-index, 1)
+      walk current-body
+        take wrapped-statement
+        push(mount-body, wrapped-statement)
     miss
       flex page-args, one-value(variable(render-host-name, at))
       walk props
@@ -899,13 +992,15 @@ task component-of
           bind name, ''
           bind props, make list
 
-# the layout a route names with a text, or `<>`
-task layout-of
+# All layout names declared directly on `route` (outermost to innermost),
+# supporting repeated `seed layout, '...'` lines as well as list expressions.
+task layouts-of
   take route, like dock-route
 
-  like text
+  like list, like text
 
-  mark private
+  flex layouts, like list, like text
+    make list
 
   walk route.directives
     take directive
@@ -916,10 +1011,137 @@ task layout-of
             link given
             sift given
               case string
-                back value
-              miss turn next
+                fork test, is-unequal(value, '')
+                  hold
+                    layouts.push(value)
+              case array
+                walk items
+                  take item
+                  sift item
+                    case string
+                      fork test, is-unequal(value, '')
+                        hold
+                          layouts.push(value)
+                    miss
+                      flex ignored-item, 0
+              miss
+                turn next
           case none
             turn next
+  back layouts
+
+# Whether `ancestor-path` is a strict path-segment ancestor of `child-path`.
+task is-ancestor-route-path
+  take ancestor-path, like text
+  take child-path, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(ancestor-path, child-path)
+    hold
+      back false
+  fork test, is-equal(ancestor-path, '/')
+    hold
+      back and(starts-with(child-path, '/'), is-unequal(child-path, '/'))
+  flex normalized-ancestor, ancestor-path
+  fork test, ends-with(normalized-ancestor, '/**')
+    hold
+      save normalized-ancestor, substring(normalized-ancestor, 0, subtract(rune-count(normalized-ancestor), 3))
+  fork test, is-equal(normalized-ancestor, '')
+    hold
+      back false
+  back starts-with(child-path, '{normalized-ancestor}/')
+
+task path-segment-depth
+  take path, like text
+
+  like number
+
+  mark private
+
+  fork test, or(is-equal(path, ''), is-equal(path, '/'))
+    hold
+      back 0
+  flex count, 0
+  walk split(path, '/')
+    take segment
+    fork test, is-unequal(segment, '')
+      hold
+        save count, add(count, 1)
+  back count
+
+# Resolve the full outermost-to-innermost nested layout chain for `route` by
+# combining layouts declared on matching ancestor path routes (sorted from
+# shallowest to deepest segment depth) with `route`'s own layouts.
+task resolve-layout-chain
+  take route, like dock-route
+  take all-routes, like list, like dock-route
+
+  like list, like text
+
+  flex ancestors, like list, like dock-route
+    make list
+
+  walk all-routes
+    take candidate
+    fork test, and(is-ancestor-route-path(candidate.path, route.path), is-above(layouts-of(candidate).length, 0))
+      hold
+        ancestors.push(candidate)
+
+  # Sort ancestor routes from outermost (smallest segment depth) to innermost.
+  flex ordered, like list, like dock-route
+    make list
+  walk ancestors
+    take item
+    flex item-depth, path-segment-depth(item.path)
+    flex inserted, false
+    flex next-ordered, like list, like dock-route
+      make list
+    walk ordered
+      take existing
+      fork test, and(not(inserted), is-below(item-depth, path-segment-depth(existing.path)))
+        hold
+          next-ordered.push(item)
+          save inserted, true
+      next-ordered.push(existing)
+    fork test, not(inserted)
+      hold
+        next-ordered.push(item)
+    save ordered, next-ordered
+
+  flex chain, like list, like text
+    make list
+
+  walk ordered
+    take ancestor
+    walk layouts-of(ancestor)
+      take layout-name
+      fork test, not(has-text-item(chain, layout-name))
+        hold
+          chain.push(layout-name)
+
+  walk layouts-of(route)
+    take own-layout
+    fork test, not(has-text-item(chain, own-layout))
+      hold
+        chain.push(own-layout)
+
+  back chain
+
+# the first layout a route names with a text, or `''`
+task layout-of
+  take route, like dock-route
+
+  like text
+
+  mark private
+
+  flex all-layouts, layouts-of(route)
+  fork test, is-above(all-layouts.length, 0)
+    hold
+      back get(all-layouts, 0)
   back ''
 
 task parameter
@@ -1054,11 +1276,9 @@ task prefix-match-bind
       '(\{path\} == \{bare\} || (\{path\}).startsWith(\{prefix\}))'
       at
 
-# Diagnostic bind emitted ONLY when Rust SSR declares `seed load` data transfer:
-# intentionally omits `case rust` so `check-bind-targets` emits a clear
-# compile-time diagnostic at the route span until Wave 4.1G adds Rust SSR data
-# transfer parity.
-task rust-unsupported-load-bind
+# Retain active nested layout chain identity on the mount host across child
+# route transitions so matching ancestor layout scopes stay mounted.
+task retain-layouts-bind
   take at, like span
 
   like statement
@@ -1066,24 +1286,24 @@ task rust-unsupported-load-bind
   mark private
 
   flex params, make list
-  flex targets, make list
-  push(targets, make-bind-target('node', 'undefined'))
-  push(targets, make-bind-target('cloudflare', 'undefined'))
-  push(targets, make-bind-target('browser', 'undefined'))
-  push(targets, make-bind-target('swift', '()'))
-  push(targets, make-bind-target('kotlin', 'Unit'))
+  push(params, make-bind-param('host', make type.named, bind name, 'view'))
+  push(params, make-bind-param('chain', make type.string))
+  flex browser-expr
+    '((host: any, chain: string) => \{ const g = globalThis as Record<string, any>; g.__term_layout_chain = chain.split("|").filter(Boolean); const el = host && host.handle; if (el && typeof el.setAttribute === "function") el.setAttribute("data-term-layout-chain", chain); \})(\{host\}, \{chain\})'
   back
-    make
-      bind
-      bind name, 'rust-ssr-seed-load-unsupported'
-      bind params, params
-      bind result, make some, make type.unit
-      bind targets, targets
-      bind span, at
+    make-route-bind '__route-retain-layouts'
+      params
+      make type.unit
+      false
+      browser-expr
+      '()'
+      '()'
+      'Unit'
+      at
 
 # Shared unambiguous escaped wire encoder (`__term_wire` envelope for BigInt,
-# Map, and any user record carrying `__term_wire`) so ordinary records such as
-# `{ __term_bigint: '7' }` or `{ __term_map: [] }` round-trip untouched.
+# Map, and any user record carrying `__term_wire`) across TypeScript, Rust,
+# Swift, and Kotlin targets.
 task route-encode-data-bind
   take at, like span
 
@@ -1120,6 +1340,12 @@ task route-encode-data-bind
   push(lines, '  const encoded = JSON.stringify(wrap(inputValue));')
   push(lines, '  return encoded === undefined ? \'null\' : encoded;')
   push(lines, '\})(\{value\})')
+  flex rust-encode
+    '\{ let raw = format!("\{:?\}", \{value\}); serde_json::to_string(&raw).unwrap_or_else(|_| "null".to_string()) \}'
+  flex swift-encode
+    '((try? String(data: JSONSerialization.data(withJSONObject: ["value": String(describing: \{value\})], options: []), encoding: .utf8)) ?? "null")'
+  flex kotlin-encode
+    '("\"" + (\{value\}).toString().replace("\\\\", "\\\\\\\\").replace("\"", "\\\\\"") + "\"")'
   flex encode-params, make list
   push(encode-params, make-bind-param('value', make type.dynamic))
   back
@@ -1128,9 +1354,9 @@ task route-encode-data-bind
       make type.string
       false
       join(lines, '\n')
-      'panic!("route helper __route-encode-data is only supported on TypeScript/JS targets")'
-      'fatalError("route helper __route-encode-data is only supported on TypeScript/JS targets")'
-      'throw UnsupportedOperationException("route helper __route-encode-data is only supported on TypeScript/JS targets")'
+      rust-encode
+      swift-encode
+      kotlin-encode
       at
 
 # Single shared unambiguous wire decoder (and real Term function wrapper
@@ -1177,6 +1403,12 @@ task route-decode-data-helpers
   push(lines, '  \};')
   push(lines, '  return unwrap(JSON.parse(rawText));')
   push(lines, '\})(\{raw\})')
+  flex rust-decode
+    '\{ let parsed: serde_json::Value = serde_json::from_str((\{raw\}).as_str()).unwrap_or(serde_json::Value::Null); std::rc::Rc::new(std::cell::RefCell::new(parsed)) as std::rc::Rc<dyn std::any::Any> \}'
+  flex swift-decode
+    '((try? JSONSerialization.jsonObject(with: Data((\{raw\}).utf8), options: [.fragmentsAllowed])) ?? NSNull())'
+  flex kotlin-decode
+    '(kotlinx.serialization.json.Json.parseToJsonElement(\{raw\}))'
   flex decode-params, make list
   push(decode-params, make-bind-param('raw', make type.string))
   push out
@@ -1185,9 +1417,9 @@ task route-decode-data-helpers
       make type.dynamic
       false
       join(lines, '\n')
-      'panic!("route helper __route-decode-data is only supported on TypeScript/JS targets")'
-      'fatalError("route helper __route-decode-data is only supported on TypeScript/JS targets")'
-      'throw UnsupportedOperationException("route helper __route-decode-data is only supported on TypeScript/JS targets")'
+      rust-decode
+      swift-decode
+      kotlin-decode
       at
   flex fn-params, make list
   push(fn-params, parameter('raw', make type.string))
@@ -1207,7 +1439,8 @@ task route-decode-data-helpers
 
 # Server-side versioned internal data-request detection (`X-Term-Data: 1` or
 # reserved query parameter `__term_data=1`) and JSON `response` construction
-# carrying `Cache-Control: no-store` and `Vary: Accept, X-Term-Data`.
+# carrying `Cache-Control: no-store` and `Vary: Accept, X-Term-Data` across
+# Node, Cloudflare, and Rust SSR servers.
 task server-load-binds
   take at, like span
 
@@ -1242,6 +1475,9 @@ task server-load-binds
   push(detect-lines, '  return false;')
   push(detect-lines, '\})(\{request\})')
 
+  flex rust-detect
+    '\{ let req = &(\{request\}); let hdr = req.headers.borrow().get("x-term-data").or_else(|| req.headers.borrow().get("X-Term-Data")).map(|v| v.trim() == "1").unwrap_or(false); let qp = req.query_pairs.borrow().iter().any(|p| p.name == "__term_data" && p.value == "1"); let qm = req.query.borrow().get("__term_data").map(|v| v == "1").unwrap_or(false); let pq = req.path.split_once(\'?\').map(|(_, q)| q.split(\'#\').next().unwrap_or("").split(\'&\').any(|kv| kv == "__term_data=1")).unwrap_or(false); hdr || qp || qm || pq \}'
+
   flex req-params, make list
   push(req-params, make-bind-param('request', make type.dynamic))
   push out
@@ -1250,9 +1486,9 @@ task server-load-binds
       make type.boolean
       false
       join(detect-lines, '\n')
-      'panic!("route helper __route-is-data-request is only supported on TypeScript/JS targets")'
-      'fatalError("route helper __route-is-data-request is only supported on TypeScript/JS targets")'
-      'throw UnsupportedOperationException("route helper __route-is-data-request is only supported on TypeScript/JS targets")'
+      rust-detect
+      'false'
+      'false'
       at
 
   flex reply-lines, make list
@@ -1270,6 +1506,9 @@ task server-load-binds
   push(reply-lines, '  upstream: \{ tag: \'none\' \},')
   push(reply-lines, '\})')
 
+  flex rust-reply
+    '\{ let mut h = std::collections::HashMap::new(); h.insert("content-type".to_string(), "application/json; charset=utf-8".to_string()); h.insert("cache-control".to_string(), "no-store".to_string()); h.insert("vary".to_string(), "Accept, X-Term-Data".to_string()); h.insert("x-term-data".to_string(), "1".to_string()); Response \{ status: 200u16, body: (\{body\}).clone(), headers: std::rc::Rc::new(std::cell::RefCell::new(h)), extra_headers: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())), stream: Maybe::None, upstream: Maybe::None \} \}'
+
   flex res-params, make list
   push(res-params, make-bind-param('body', make type.string))
   push out
@@ -1278,9 +1517,9 @@ task server-load-binds
       make type.dynamic
       false
       join(reply-lines, '\n')
-      'panic!("route helper __route-json-response is only supported on TypeScript/JS targets")'
-      'fatalError("route helper __route-json-response is only supported on TypeScript/JS targets")'
-      'throw UnsupportedOperationException("route helper __route-json-response is only supported on TypeScript/JS targets")'
+      rust-reply
+      '["status": 200, "body": \{body\}, "headers": ["content-type": "application/json; charset=utf-8", "cache-control": "no-store", "vary": "Accept, X-Term-Data", "x-term-data": "1"]]'
+      'mapOf("status" to 200, "body" to \{body\}, "headers" to mapOf("content-type" to "application/json; charset=utf-8", "cache-control" to "no-store", "vary" to "Accept, X-Term-Data", "x-term-data" to "1"))'
       at
   back out
 
@@ -1864,10 +2103,251 @@ task js-form-field-checks
         push(checks, '\{ const __v = {field-read}; if (__v === undefined || __v === null) throw new Error(\'missing required field {form-name}.{field.name}\'); if (!({predicate})) throw new Error(\'invalid field {form-name}.{field.name}\'); \}')
   back join(checks, ' ')
 
+task kebab-to-snake
+  take raw, like text
+
+  like text
+
+  mark private
+
+  back replace-all(raw, '-', '_')
+
+task kebab-to-camel
+  take raw, like text
+
+  like text
+
+  mark private
+
+  flex parts, split(raw, '-')
+  flex out, ''
+  flex index, 0
+
+  walk parts
+    take part
+    fork test, is-equal(part, '')
+      hold
+        save index, add(index, 1)
+        turn next
+    fork test, is-equal(index, 0)
+      hold
+        save out, to-lower-case(part)
+      miss
+        flex head, to-upper-case(substring(part, 0, 1))
+        flex tail, to-lower-case(substring(part, 1))
+        save out, '{out}{head}{tail}'
+    save index, add(index, 1)
+  back out
+
+task kebab-to-pascal
+  take raw, like text
+
+  like text
+
+  mark private
+
+  flex parts, split(raw, '-')
+  flex out, ''
+
+  walk parts
+    take part
+    fork test, is-equal(part, '')
+      hold
+        turn next
+    flex head, to-upper-case(substring(part, 0, 1))
+    flex tail, to-lower-case(substring(part, 1))
+    save out, '{out}{head}{tail}'
+  back out
+
+task rust-field-encode-value
+  take field-type, like type
+  take field-read, like text
+
+  like text
+
+  mark private
+  mark roam
+
+  sift field-type
+    case string
+      back 'serde_json::Value::String(({field-read}).clone())'
+    case number
+      back 'serde_json::Value::Number(serde_json::Number::from({field-read}))'
+    case float
+      back 'serde_json::Number::from_f64({field-read}).map(serde_json::Value::Number).unwrap_or(serde_json::Value::Null)'
+    case boolean
+      back 'serde_json::Value::Bool({field-read})'
+    case array
+      flex inner, rust-field-encode-value(element, '__item')
+      back 'serde_json::Value::Array(({field-read}).borrow().iter().map(|__item| {inner}).collect())'
+    case named
+      fork test, is-equal(name, 'list')
+        hold
+          fork test, is-above(args.length, 0)
+            hold
+              flex inner, rust-field-encode-value(get(args, 0), '__item')
+              back 'serde_json::Value::Array(({field-read}).borrow().iter().map(|__item| {inner}).collect())'
+          back 'serde_json::Value::Array(Vec::new())'
+      fork test, is-equal(name, 'maybe')
+        hold
+          fork test, is-above(args.length, 0)
+            hold
+              flex inner, rust-field-encode-value(get(args, 0), '__inner')
+              back 'match &({field-read}) \{ Maybe::Some(__inner) => {inner}, Maybe::None => serde_json::Value::Null \}'
+          back 'serde_json::Value::Null'
+      back 'serde_json::Value::String(format!("\{:?\}", {field-read}))'
+    miss
+      back 'serde_json::Value::String(format!("\{:?\}", {field-read}))'
+
+task rust-field-decode-value
+  take form-name, like text
+  take field, like form-field
+
+  like text
+
+  mark private
+  mark roam
+
+  flex wire-key, field.name
+  flex optional-field, or(field.optional, is-maybe-type(field.type))
+  sift field.type
+    case string
+      back '__obj.get("{wire-key}").and_then(|v| v.as_str()).map(|s| s.to_string()).expect("missing required field {form-name}.{wire-key}")'
+    case number
+      back '__obj.get("{wire-key}").and_then(|v| v.as_i64()).expect("missing required field {form-name}.{wire-key}")'
+    case float
+      back '__obj.get("{wire-key}").and_then(|v| v.as_f64()).expect("missing required field {form-name}.{wire-key}")'
+    case boolean
+      back '__obj.get("{wire-key}").and_then(|v| v.as_bool()).expect("missing required field {form-name}.{wire-key}")'
+    case named
+      fork test, is-equal(name, 'list')
+        hold
+          back 'std::rc::Rc::new(std::cell::RefCell::new(__obj.get("{wire-key}").and_then(|v| v.as_array()).map(|xs| xs.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect::<Vec<_>>()).unwrap_or_default()))'
+      fork test, is-equal(name, 'maybe')
+        hold
+          back 'match __obj.get("{wire-key}") \{ Some(v) if !v.is_null() => Maybe::Some(v.as_str().map(|s| s.to_string()).unwrap_or_else(|| v.to_string())), _ => Maybe::None \}'
+      fork test, optional-field
+        hold
+          back 'Default::default()'
+      back 'serde_json::from_value(__obj.get("{wire-key}").cloned().unwrap_or(serde_json::Value::Null)).expect("invalid field {form-name}.{wire-key}")'
+    miss
+      back 'serde_json::from_value(__obj.get("{wire-key}").cloned().unwrap_or(serde_json::Value::Null)).expect("invalid field {form-name}.{wire-key}")'
+
+task rust-form-wire-encode-expression
+  take form-name, like text
+  take fields, like list, like form-field
+
+  like text
+
+  mark private
+
+  flex statements, like list, like text
+    make list
+  statements.push('\{ let __val = &(\{value\}); let mut __map = serde_json::Map::new();')
+  walk fields
+    take field
+    flex rust-field, kebab-to-snake(field.name)
+    flex encoded-val, rust-field-encode-value(field.type, '__val.{rust-field}')
+    statements.push('__map.insert("{field.name}".to_string(), {encoded-val});')
+  statements.push('serde_json::to_string(&serde_json::Value::Object(__map)).expect("failed to serialize {form-name}") \}')
+  back join(statements, ' ')
+
+task rust-form-wire-decode-expression
+  take form-name, like text
+  take fields, like list, like form-field
+
+  like text
+
+  mark private
+
+  flex struct-name, kebab-to-pascal(form-name)
+  flex field-inits, like list, like text
+    make list
+  walk fields
+    take field
+    flex rust-field, kebab-to-snake(field.name)
+    flex decoded-val, rust-field-decode-value(form-name, field)
+    field-inits.push('{rust-field}: {decoded-val}')
+  back '\{ let __raw_val: serde_json::Value = (\{raw\}).downcast_ref::<std::cell::RefCell<serde_json::Value>>().map(|c| c.borrow().clone()).unwrap_or_else(|| serde_json::Value::Null); let __obj = __raw_val.get("data").filter(|_| __raw_val.get("ok").is_some()).unwrap_or(&__raw_val).as_object().expect("expected object for {form-name}"); {struct-name} \{ {join(field-inits, ', ')} \} \}'
+
+task swift-form-wire-encode-expression
+  take form-name, like text
+  take fields, like list, like form-field
+
+  like text
+
+  mark private
+
+  flex entries, like list, like text
+    make list
+  walk fields
+    take field
+    flex swift-field, kebab-to-camel(field.name)
+    entries.push('"{field.name}": __val.{swift-field}')
+  flex map-body, join(entries, ', ')
+  fork test, is-equal(map-body, '')
+    hold
+      save map-body, ':'
+  back '(\{ (__val: {kebab-to-pascal(form-name)}) -> String in if let encoded = try? JSONEncoder().encode(__val), let text = String(data: encoded, encoding: .utf8) \{ return text \}; let payload: [String: Any] = [{map-body}]; let data = try! JSONSerialization.data(withJSONObject: payload, options: []); return String(data: data, encoding: .utf8) ?? "\{\}" \})(\{value\})'
+
+task swift-form-wire-decode-expression
+  take form-name, like text
+  take fields, like list, like form-field
+
+  like text
+
+  mark private
+
+  flex swift-type, kebab-to-pascal(form-name)
+  flex required-checks, like list, like text
+    make list
+  walk fields
+    take field
+    flex optional-field, or(field.optional, is-maybe-type(field.type))
+    fork test, not(optional-field)
+      hold
+        required-checks.push('precondition(__dict["{field.name}"] != nil, "missing required field {form-name}.{field.name}");')
+  back '(\{ (__raw: Any) -> {swift-type} in let __dict = ((__raw as? [String: Any])?["data"] as? [String: Any]) ?? (__raw as? [String: Any]) ?? [:]; {join(required-checks, ' ')} let __bytes = try! JSONSerialization.data(withJSONObject: __dict, options: []); return try! JSONDecoder().decode({swift-type}.self, from: __bytes) \})(\{raw\})'
+
+task kotlin-form-wire-encode-expression
+  take form-name, like text
+  take fields, like list, like form-field
+
+  like text
+
+  mark private
+
+  flex pairs, like list, like text
+    make list
+  walk fields
+    take field
+    flex kotlin-field, kebab-to-camel(field.name)
+    pairs.push('"{field.name}" to __val.{kotlin-field}')
+  back 'kotlin.run \{ val __val = \{value\}; val __map = linkedMapOf<String, Any?>({join(pairs, ', ')}); kotlinx.serialization.json.Json.encodeToString(kotlinx.serialization.json.JsonObject.serializer(), kotlinx.serialization.json.JsonObject(__map.mapValues \{ (_, v) -> kotlinx.serialization.json.JsonPrimitive(v?.toString() ?: "") \})) \}'
+
+task kotlin-form-wire-decode-expression
+  take form-name, like text
+  take fields, like list, like form-field
+
+  like text
+
+  mark private
+
+  flex kotlin-type, kebab-to-pascal(form-name)
+  flex checks, like list, like text
+    make list
+  walk fields
+    take field
+    flex optional-field, or(field.optional, is-maybe-type(field.type))
+    fork test, not(optional-field)
+      hold
+        checks.push('require(__obj.containsKey("{field.name}")) \{ "missing required field {form-name}.{field.name}" \};')
+  back 'kotlin.run \{ val __rawMap = ((\{raw\}) as? Map<*, *>) ?: error("expected object for {form-name}"); val __obj = (__rawMap["data"] as? Map<*, *>) ?: __rawMap; {join(checks, ' ')} kotlinx.serialization.json.Json.decodeFromString<{kotlin-type}>(kotlinx.serialization.json.Json.encodeToString(kotlinx.serialization.json.JsonObject.serializer(), kotlinx.serialization.json.JsonObject(__obj.entries.associate \{ (k, v) -> k.toString() to kotlinx.serialization.json.JsonPrimitive(v?.toString() ?: "") \}))) \}'
+
 # Emit schema-directed compile-time wire codecs (`__route-encode-<form>` and
-# `__route-decode-<form>`) for a declared `statement.record-type`. Validates
-# required fields and primitive/list/maybe/map shapes without unconditional
-# sentinel guessing, and fails closed when an RPC envelope reports `ok: false`.
+# `__route-decode-<form>`) for a declared `statement.record-type` across
+# TypeScript, Rust (`serde_json`), Swift (`Codable` / `JSONSerialization`), and
+# Kotlin (`kotlinx.serialization` / explicit map codec).
 task build-form-wire-codecs
   take form-statement, like statement
   take at, like span
@@ -1907,6 +2387,10 @@ task build-form-wire-codecs
       push(encode-lines, '  return JSON.stringify(wrap(__val));')
       push(encode-lines, '\})(\{value\})')
 
+      flex rust-encode, rust-form-wire-encode-expression(name, fields)
+      flex swift-encode, swift-form-wire-encode-expression(name, fields)
+      flex kotlin-encode, kotlin-form-wire-encode-expression(name, fields)
+
       flex encode-params, make list
       push(encode-params, make-bind-param('value', form-type))
       push out
@@ -1915,9 +2399,9 @@ task build-form-wire-codecs
           make type.string
           false
           join(encode-lines, '\n')
-          'panic!("wire codec __route-encode-{name} is only supported on TypeScript/JS targets")'
-          'fatalError("wire codec __route-encode-{name} is only supported on TypeScript/JS targets")'
-          'throw UnsupportedOperationException("wire codec __route-encode-{name} is only supported on TypeScript/JS targets")'
+          rust-encode
+          swift-encode
+          kotlin-encode
           at
 
       flex decode-lines, make list
@@ -1931,6 +2415,10 @@ task build-form-wire-codecs
       push(decode-lines, '  return __obj;')
       push(decode-lines, '\})(\{raw\})')
 
+      flex rust-decode, rust-form-wire-decode-expression(name, fields)
+      flex swift-decode, swift-form-wire-decode-expression(name, fields)
+      flex kotlin-decode, kotlin-form-wire-decode-expression(name, fields)
+
       flex decode-params, make list
       push(decode-params, make-bind-param('raw', make type.dynamic))
       push out
@@ -1939,9 +2427,9 @@ task build-form-wire-codecs
           form-type
           false
           join(decode-lines, '\n')
-          'panic!("wire codec __route-decode-{name} is only supported on TypeScript/JS targets")'
-          'fatalError("wire codec __route-decode-{name} is only supported on TypeScript/JS targets")'
-          'throw UnsupportedOperationException("wire codec __route-decode-{name} is only supported on TypeScript/JS targets")'
+          rust-decode
+          swift-decode
+          kotlin-decode
           at
     miss 0
   back out
@@ -2008,6 +2496,101 @@ task build-rpc-stub
       bind async, true
       bind span, at
 
+task join-dock-paths
+  take parent-path, like text
+  take child-path, like text
+
+  like text
+
+  mark private
+
+  fork test, is-equal(parent-path, '')
+    hold
+      back child-path
+  fork test, is-equal(child-path, '')
+    hold
+      back parent-path
+  fork test, is-equal(parent-path, '/')
+    hold
+      fork test, starts-with(child-path, '/')
+        hold
+          back child-path
+      back '/{child-path}'
+  flex normalized-parent, parent-path
+  fork test, ends-with(normalized-parent, '/')
+    hold
+      save normalized-parent, substring(normalized-parent, 0, subtract(rune-count(normalized-parent), 1))
+  flex normalized-child, child-path
+  fork test, not(starts-with(normalized-child, '/'))
+    hold
+      save normalized-child, '/{normalized-child}'
+  back '{normalized-parent}{normalized-child}'
+
+task route-has-component
+  take route, like dock-route
+
+  like boolean
+
+  mark private
+
+  sift route.component
+    case some
+      back true
+    case none
+      back false
+
+task route-has-proxy
+  take route, like dock-route
+
+  like boolean
+
+  mark private
+
+  sift directive-named(route, 'proxy')
+    case some
+      back true
+    case none
+      back false
+
+task collect-flattened-dock-routes
+  take route, like dock-route
+  take parent-path, like text
+  take all-docks, like list, like dock-route
+  take dispatch-docks, like list, like dock-route
+
+  like void
+
+  mark private
+  mark roam
+
+  flex full-path, join-dock-paths(parent-path, route.path)
+  flex empty-children, like list, like dock-route
+    make list
+  flex flattened
+    make dock-route
+      bind path, full-path
+      bind aliases, route.aliases
+      bind note, route.note
+      bind takes, route.takes
+      bind methods, route.methods
+      bind calls, route.calls
+      bind component, route.component
+      bind page, route.page
+      bind passes, route.passes
+      bind hidden, route.hidden
+      bind directives, route.directives
+      bind sends, route.sends
+      bind hooks, route.hooks
+      bind children, empty-children
+      bind span, route.span
+  all-docks.push(flattened)
+  fork test, is-dispatchable-web-route(flattened)
+    hold
+      dispatch-docks.push(flattened)
+  walk route.children
+    take child
+    collect-flattened-dock-routes(child, full-path, all-docks, dispatch-docks)
+
 task lower-routes
   take program, like list, like statement
   take env, like text, fall 'node'
@@ -2019,7 +2602,10 @@ task lower-routes
 
   flex server-env, is-server-env(env)
   flex browser-env, is-browser-env(env)
-  flex routes, make list
+  flex all-dock-routes, like list, like dock-route
+    make list
+  flex dispatch-routes, like list, like dock-route
+    make list
   flex async-fns
     like hash
       like text
@@ -2042,22 +2628,25 @@ task lower-routes
     push(all-known, one)
     fork test, is-web-route(one)
       hold
-        push(routes, one)
+        sift one
+          case dock
+            collect-flattened-dock-routes(route, '', all-dock-routes, dispatch-routes)
+          miss 0
     sift one
       case function
         fork test, async
           hold
             save async-fns.{name}, true
       miss 0
-  fork test, is-equal(routes.length, 0)
+  fork test, is-equal(dispatch-routes.length, 0)
     hold
       back program
-  flex first-route, get(routes, 0)
-  flex at, route-span(first-route)
+  flex first-route, get(dispatch-routes, 0)
+  flex at, first-route.span
   flex branches, make list
   flex has-server-load, false
   flex has-client-load, false
-  flex has-rust-unsupported-load, false
+  flex has-nested-layouts, false
   flex needs-async, false
   flex has-wildcard, false
   flex has-rpc-param, false
@@ -2085,102 +2674,103 @@ task lower-routes
   flex wire-codecs, make list
   flex rpc-stubs, make list
 
-  walk routes
-    take one
-    sift one
-      case dock
-        fork test, and(browser-env, is-api-route(route))
+  walk dispatch-routes
+    take route
+    fork test, and(browser-env, is-api-route(route))
+      hold
+        sift directive-named(route, 'api')
+          case some
+            link api-expr
+            flex api-fn, variable-name-of(api-expr)
+            fork test, is-unequal(api-fn, '')
+              hold
+                save stripped-fns.{api-fn}, true
+          case none
+            0
+        turn next
+    fork test, and(not(browser-env), is-api-route(route))
+      hold
+        sift directive-named(route, 'api')
+          case some
+            link api-expr
+            flex api-fn, variable-name-of(api-expr)
+            fork test, and(is-unequal(api-fn, ''), async-fns.has(api-fn))
+              hold
+                save needs-async, true
+          case none
+            0
+    fork test, ends-with(route.path, '/**')
+      hold
+        save has-wildcard, true
+    fork test, has-load-directive(route)
+      hold
+        fork test, server-env
           hold
-            sift directive-named(route, 'api')
-              case some
-                link api-expr
-                flex api-fn, variable-name-of(api-expr)
-                fork test, is-unequal(api-fn, '')
-                  hold
-                    save stripped-fns.{api-fn}, true
-              case none
-                0
-            turn next
-        fork test, and(not(browser-env), is-api-route(route))
+            save has-server-load, true
+        fork test, not(browser-env)
           hold
-            sift directive-named(route, 'api')
+            sift directive-named(route, 'load')
               case some
-                link api-expr
-                flex api-fn, variable-name-of(api-expr)
-                fork test, and(is-unequal(api-fn, ''), async-fns.has(api-fn))
+                link load-expr
+                flex load-fn, variable-name-of(load-expr)
+                fork test, and(is-unequal(load-fn, ''), async-fns.has(load-fn))
                   hold
                     save needs-async, true
               case none
                 0
-        fork test, ends-with(route.path, '/**')
-          hold
-            save has-wildcard, true
-        fork test, has-load-directive(route)
-          hold
-            fork test, server-env
-              hold
-                save has-server-load, true
-            fork test, is-equal(env, 'rust')
-              hold
-                save has-rust-unsupported-load, true
-            fork test, not(browser-env)
-              hold
-                sift directive-named(route, 'load')
-                  case some
-                    link load-expr
-                    flex load-fn, variable-name-of(load-expr)
-                    fork test, and(is-unequal(load-fn, ''), async-fns.has(load-fn))
-                      hold
-                        save needs-async, true
-                  case none
-                    0
-            fork test, browser-env
-              hold
-                save has-client-load, true
-                save needs-async, true
-                sift directive-named(route, 'load')
-                  case some
-                    link load-expr
-                    flex load-fn, variable-name-of(load-expr)
-                    fork test, is-unequal(load-fn, '')
-                      hold
-                        save stripped-fns.{load-fn}, true
-                  case none
-                    0
         fork test, browser-env
           hold
-            walk route.methods
-              take method
-              flex lifted, handler-name(method.name, route.path)
-              save stripped-fns.{lifted}, true
-          miss
-            walk route.methods
-              take method
-              flex lifted, handler-name(method.name, route.path)
-              fork test, async-fns.has(lifted)
-                hold
-                  save needs-async, true
-        walk route-action-methods(route)
-          take action-name
-          fork test, contains(route.path, '/:')
+            save has-client-load, true
+            save needs-async, true
+            sift directive-named(route, 'load')
+              case some
+                link load-expr
+                flex load-fn, variable-name-of(load-expr)
+                fork test, is-unequal(load-fn, '')
+                  hold
+                    save stripped-fns.{load-fn}, true
+              case none
+                0
+    fork test, browser-env
+      hold
+        walk route.methods
+          take method
+          flex lifted, handler-name(method.name, route.path)
+          save stripped-fns.{lifted}, true
+      miss
+        walk route.methods
+          take method
+          flex lifted, handler-name(method.name, route.path)
+          fork test, async-fns.has(lifted)
             hold
-              save has-rpc-param, true
-          flex signature, derive-action-signature(all-known, route.path, action-name)
-          fork test, and(is-unequal(signature.payload-form, ''), not(codec-forms-seen.has(signature.payload-form)))
-            hold
-              save codec-forms-seen.{signature.payload-form}, true
-              walk build-form-wire-codecs(record-forms.get(signature.payload-form), at)
-                take codec
-                push(wire-codecs, codec)
-          fork test, and(is-unequal(signature.result-form, ''), not(codec-forms-seen.has(signature.result-form)))
-            hold
-              save codec-forms-seen.{signature.result-form}, true
-              walk build-form-wire-codecs(record-forms.get(signature.result-form), at)
-                take codec
-                push(wire-codecs, codec)
-          push(rpc-stubs, build-rpc-stub(route.path, action-name, signature, at))
-        push(branches, branch-of(route, at, env, async-fns))
-      miss turn next
+              save needs-async, true
+    walk route-action-methods(route)
+      take action-name
+      fork test, contains(route.path, '/:')
+        hold
+          save has-rpc-param, true
+      flex signature, derive-action-signature(all-known, route.path, action-name)
+      fork test, and(is-unequal(signature.payload-form, ''), and(record-forms.has(signature.payload-form), not(codec-forms-seen.has(signature.payload-form))))
+        hold
+          save codec-forms-seen.{signature.payload-form}, true
+          walk build-form-wire-codecs(record-forms.get(signature.payload-form), at)
+            take codec
+            push(wire-codecs, codec)
+      fork test, and(is-unequal(signature.result-form, ''), and(record-forms.has(signature.result-form), not(codec-forms-seen.has(signature.result-form))))
+        hold
+          save codec-forms-seen.{signature.result-form}, true
+          walk build-form-wire-codecs(record-forms.get(signature.result-form), at)
+            take codec
+            push(wire-codecs, codec)
+      push(rpc-stubs, build-rpc-stub(route.path, action-name, signature, at))
+    fork test, and(browser-env, and(not(route-has-component(route)), not(route-has-proxy(route))))
+      hold
+        turn next
+    flex layout-chain, resolve-layout-chain(route, all-dock-routes)
+    fork test, and(browser-env, is-above(layout-chain.length, 1))
+      hold
+        save has-nested-layouts, true
+    push(branches, branch-of(route, at, env, async-fns, layout-chain))
   # the types the dispatcher and the boot are checked at, so every backend emits
   # them typed rather than inferred. Text
   # and number are the primitive kinds; a `named` text was no type at all, and the
@@ -2215,7 +2805,13 @@ task lower-routes
     local('route-url', call-of('read-route-url', one-value(variable('request', at)), at), at)
   push guarded-body
     local('method', call-of('read-route-method', one-value(variable('request', at)), at), at)
-  push(guarded-body, dispatch)
+  fork test, is-above(branches.length, 0)
+    hold
+      push(guarded-body, dispatch)
+    miss
+      walk missing
+        take missing-statement
+        push(guarded-body, missing-statement)
   push(guarded-body, return-drawn(at))
   flex dispatch-params, make list
   push(dispatch-params, parameter('host', view-type))
@@ -2349,9 +2945,9 @@ task lower-routes
   fork test, has-wildcard
     hold
       push(out, prefix-match-bind(at))
-  fork test, has-rust-unsupported-load
+  fork test, has-nested-layouts
     hold
-      push(out, rust-unsupported-load-bind(at))
+      push(out, retain-layouts-bind(at))
   fork test, or(has-server-load, is-above(rpc-stubs.length, 0))
     hold
       push(out, route-encode-data-bind(at))

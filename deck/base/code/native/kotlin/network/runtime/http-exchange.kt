@@ -180,8 +180,47 @@ class HttpExchangeBody : java.net.http.HttpResponse.BodySubscriber<HttpExchangeB
 
 class HttpExchangeHeld(val body: HttpExchangeBody, val deadline: Long, val timeout: Long) {
     var rest: ByteArray = ByteArray(0)
+    var restOffset: Int = 0
     var done = false
     var fault: MutableList<String> = kotlin.collections.mutableListOf("", "")
+
+    val restRemaining: Int
+        get() = rest.size - restOffset
+
+    fun clearRest() {
+        rest = ByteArray(0)
+        restOffset = 0
+    }
+
+    fun setRest(data: ByteArray, offset: Int) {
+        val remaining = data.size - offset
+        if (remaining <= 0) {
+            clearRest()
+        } else if (data.size > 65536 && remaining * 8 <= data.size) {
+            rest = data.copyOfRange(offset, data.size)
+            restOffset = 0
+        } else {
+            rest = data
+            restOffset = offset
+        }
+    }
+
+    fun takeRest(want: Int): ByteArray {
+        val remaining = rest.size - restOffset
+        val take = kotlin.comparisons.minOf(want, remaining)
+        val out = rest.copyOfRange(restOffset, restOffset + take)
+        val nextOffset = restOffset + take
+        val tailLen = rest.size - nextOffset
+        if (tailLen <= 0) {
+            clearRest()
+        } else if (rest.size > 65536 && tailLen * 8 <= rest.size) {
+            rest = rest.copyOfRange(nextOffset, rest.size)
+            restOffset = 0
+        } else {
+            restOffset = nextOffset
+        }
+        return out
+    }
 }
 
 object httpExchange {
@@ -313,10 +352,9 @@ object httpExchange {
         one.fault = kotlin.collections.mutableListOf("", "")
         val want = room.coerceIn(0L, (Int.MAX_VALUE - 8).toLong()).toInt()
         val out = java.io.ByteArrayOutputStream()
-        if (one.rest.isNotEmpty()) {
-            val take = kotlin.comparisons.minOf(want, one.rest.size)
-            out.write(one.rest, 0, take)
-            one.rest = if (take < one.rest.size) one.rest.copyOfRange(take, one.rest.size) else ByteArray(0)
+        if (one.restRemaining > 0 && want > 0) {
+            val prefix = one.takeRest(want)
+            out.write(prefix)
         }
         try {
             while (out.size() < want) {
@@ -324,6 +362,7 @@ object httpExchange {
                 if (left <= 0L) {
                     one.fault = late(one.timeout)
                     one.done = true
+                    one.clearRest()
                     one.body.cancel()
                     return ByteArray(0)
                 }
@@ -338,13 +377,14 @@ object httpExchange {
                     out.write(chunk)
                 } else {
                     out.write(chunk, 0, need)
-                    one.rest = chunk.copyOfRange(need, chunk.size)
+                    one.setRest(chunk, need)
                 }
             }
             return out.toByteArray()
         } catch (error: Throwable) {
             one.fault = failed(error)
             one.done = true
+            one.clearRest()
             one.body.cancel()
             return ByteArray(0)
         }
@@ -358,18 +398,15 @@ object httpExchange {
         }
         one.fault = kotlin.collections.mutableListOf("", "")
         val want = room.coerceIn(0L, (Int.MAX_VALUE - 8).toLong()).toInt()
-        if (one.rest.isNotEmpty()) {
+        if (one.restRemaining > 0) {
             if (want == 0) return ByteArray(0)
-            val take = kotlin.comparisons.minOf(want, one.rest.size)
-            val out = one.rest.copyOfRange(0, take)
-            one.rest = if (take < one.rest.size) one.rest.copyOfRange(take, one.rest.size) else ByteArray(0)
-            return out
+            return one.takeRest(want)
         }
         if (want > 0) {
             val immediate = one.body.takeImmediate()
             if (immediate != null) {
                 if (immediate.size <= want) return immediate
-                one.rest = immediate.copyOfRange(want, immediate.size)
+                one.setRest(immediate, want)
                 return immediate.copyOfRange(0, want)
             }
         }
@@ -377,6 +414,7 @@ object httpExchange {
         if (priorError != null) {
             one.fault = failed(priorError)
             one.done = true
+            one.clearRest()
             one.body.cancel()
             return ByteArray(0)
         }
@@ -390,6 +428,7 @@ object httpExchange {
         if (overallLeft <= 0L) {
             one.fault = late(one.timeout)
             one.done = true
+            one.clearRest()
             one.body.cancel()
             return ByteArray(0)
         }
@@ -398,6 +437,7 @@ object httpExchange {
         if (waitMs <= 0L) {
             one.fault = if (pieceWins) latePart(kotlin.comparisons.maxOf(0L, pieceTimeout)) else late(one.timeout)
             one.done = true
+            one.clearRest()
             one.body.cancel()
             return ByteArray(0)
         }
@@ -410,7 +450,7 @@ object httpExchange {
             } else if (chunk.size <= want) {
                 chunk
             } else {
-                one.rest = chunk.copyOfRange(want, chunk.size)
+                one.setRest(chunk, want)
                 chunk.copyOfRange(0, want)
             }
         } catch (error: Throwable) {
@@ -422,6 +462,7 @@ object httpExchange {
                 else -> failed(error)
             }
             one.done = true
+            one.clearRest()
             one.body.cancel()
             ByteArray(0)
         }
@@ -435,6 +476,7 @@ object httpExchange {
 
     fun cancel(ticket: Long) {
         val one = held.remove(ticket) ?: return
+        one.clearRest()
         one.body.cancel()
     }
 }
