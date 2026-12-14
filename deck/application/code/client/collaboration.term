@@ -67,12 +67,17 @@ form rga-node
   link tombstone, like boolean
 
 # Deterministic Replicated Growable Array (RGA) sequence storing causal nodes
-# keyed by unique node identifier (`{clock}@{replica}`).
+# keyed by unique node identifier (`{clock}@{replica}`) plus a monotone tombstone
+# set so out-of-order deletes commute and merge associatively.
 form rga-sequence
   link nodes
     like hash
       like text
       like rga-node
+  link tombstones
+    like hash
+      like text
+      like boolean
 
 # Compare two `lww-stamp` values under a strict total order where higher
 # `timestamp` wins and ties break deterministically by UTF-8 code-point order on
@@ -500,8 +505,16 @@ task make-rga-sequence
       like text
       like rga-node
     make hash
+  flex empty-tombstones
+    like hash
+      like text
+      like boolean
+    make hash
 
-  back make rga-sequence, bind nodes, empty
+  back
+    make rga-sequence
+      bind nodes, empty
+      bind tombstones, empty-tombstones
 
 task copy-rga-nodes
   mark private
@@ -525,6 +538,28 @@ task copy-rga-nodes
 
   back out
 
+task copy-tombstone-set
+  mark private
+  take source
+    like hash
+      like text
+      like boolean
+  like hash
+    like text
+    like boolean
+
+  flex out
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk source.keys()
+    take site, name key-name
+    out.set(key-name, source.get(key-name))
+
+  back out
+
 # Insert a text fragment after `origin-identifier` (`''` inserts at the start)
 # tagged with Lamport `(clock, replica-identifier)`.
 task rga-insert-after
@@ -536,13 +571,14 @@ task rga-insert-after
   like rga-sequence
 
   flex next-nodes, copy-rga-nodes(sequence.nodes)
+  flex next-tombstones, copy-tombstone-set(sequence.tombstones)
   firm node-id, format-rga-identifier(clock, replica-identifier)
-  flex already-tombstoned, false
+  flex already-tombstoned, next-tombstones.has(node-id)
 
   fork test
     hook test, next-nodes.has(node-id)
     hold
-      save already-tombstoned, next-nodes.get(node-id).tombstone
+      save already-tombstoned, or(already-tombstoned, next-nodes.get(node-id).tombstone)
 
   next-nodes.set
     node-id
@@ -554,15 +590,22 @@ task rga-insert-after
       bind content, content
       bind tombstone, already-tombstoned
 
-  back make rga-sequence, bind nodes, next-nodes
+  back
+    make rga-sequence
+      bind nodes, next-nodes
+      bind tombstones, next-tombstones
 
-# Tombstone (delete) the RGA node identified by `node-identifier`.
+# Tombstone (delete) the RGA node identified by `node-identifier`. Records the
+# tombstone even if the insert has not arrived yet so out-of-order deletes
+# remain associative and commutative.
 task rga-delete
   take sequence, like rga-sequence
   take node-identifier, like text
   like rga-sequence
 
   flex next-nodes, copy-rga-nodes(sequence.nodes)
+  flex next-tombstones, copy-tombstone-set(sequence.tombstones)
+  next-tombstones.set(node-identifier, true)
 
   fork test
     hook test, next-nodes.has(node-identifier)
@@ -578,7 +621,10 @@ task rga-delete
           bind content, existing.content
           bind tombstone, true
 
-  back make rga-sequence, bind nodes, next-nodes
+  back
+    make rga-sequence
+      bind nodes, next-nodes
+      bind tombstones, next-tombstones
 
 # Merge two `rga-sequence` replicas by taking the union of nodes and logical OR
 # of tombstones (strictly associative, commutative, and idempotent).
@@ -588,16 +634,22 @@ task merge-rga-sequences
   like rga-sequence
 
   flex merged, copy-rga-nodes(left.nodes)
+  flex merged-tombstones, copy-tombstone-set(left.tombstones)
+
+  walk right.tombstones.keys()
+    take site, name dead-id
+    merged-tombstones.set(dead-id, true)
 
   walk right.nodes.keys()
     take site, name node-id
     firm right-node, right.nodes.get(node-id)
+    firm dead-from-set, merged-tombstones.has(node-id)
 
     fork test
       hook test, merged.has(node-id)
       hold
         firm left-node, merged.get(node-id)
-        firm tombstoned, or(left-node.tombstone, right-node.tombstone)
+        firm tombstoned, or(dead-from-set, or(left-node.tombstone, right-node.tombstone))
         merged.set
           node-id
           make rga-node
@@ -608,9 +660,39 @@ task merge-rga-sequences
             bind content, left-node.content
             bind tombstone, tombstoned
       miss
-        merged.set(node-id, right-node)
+        merged.set
+          node-id
+          make rga-node
+            bind identifier, right-node.identifier
+            bind clock, right-node.clock
+            bind replica-identifier, right-node.replica-identifier
+            bind origin-identifier, right-node.origin-identifier
+            bind content, right-node.content
+            bind tombstone, or(dead-from-set, right-node.tombstone)
 
-  back make rga-sequence, bind nodes, merged
+  walk merged-tombstones.keys()
+    take site, name dead-id
+    fork test
+      hook test, merged.has(dead-id)
+      hold
+        firm existing, merged.get(dead-id)
+        fork test
+          hook test, not(existing.tombstone)
+          hold
+            merged.set
+              dead-id
+              make rga-node
+                bind identifier, existing.identifier
+                bind clock, existing.clock
+                bind replica-identifier, existing.replica-identifier
+                bind origin-identifier, existing.origin-identifier
+                bind content, existing.content
+                bind tombstone, true
+
+  back
+    make rga-sequence
+      bind nodes, merged
+      bind tombstones, merged-tombstones
 
 # Canonical RGA sibling comparator: higher `(clock, replica-identifier)` sorts
 # first so concurrent insertions after the same origin converge identically.
