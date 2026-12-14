@@ -1,0 +1,902 @@
+# Validate a Term catalogue entry markdown file (YAML frontmatter, required fields,
+# cross-references, HTML code sample parity, word count, American English spelling,
+# zero em-dashes, and optional pinned GitHub evidence links).
+#
+# Pure Term port of task/term/gate/check-catalogue-entry.ts with zero npm
+# dependencies (no js-yaml required).
+#
+# Usage:
+#   sh task/run.sh task/gate/check-catalogue-entry.term -- check-catalogue-entry <path/to/term.md>
+#   sh task/run.sh task/gate/check-catalogue-entry.term -- check-catalogue-entry --file <path> [--sample <path>] [--allow-uk-spelling] [--require-pinned-links] [--json]
+
+load @term/base/console
+  find log
+  find error
+
+load @term/base/process
+  find exit
+
+load @term/base/environment
+  find directory
+
+load @term/base/path
+  find join, name path-join
+  find resolve-path
+
+load @term/base/file/blocking
+  find exists, name path-exists
+  find read, name read-file
+
+load @term/base/text
+  find split
+  find trim
+  find trim-start
+  find starts-with
+  find ends-with
+  find contains, name text-contains
+  find index-of
+  find substring
+  find rune-count
+  find to-lower-case
+  find to-upper-case
+  find replace-all
+
+load @term/base/text/unicode
+  find rune-to-text
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find join, name list-join
+  find contains, name list-contains
+
+load @term/base/hash
+  find hash
+  find has, name hash-has
+
+load @term/base/pattern
+  find pattern
+  find matches
+  find find-matches
+
+load @term/base/json
+  find make-object
+  find set-field
+  find make-array
+  find push-item
+  find from-text
+  find from-number
+  find from-boolean
+
+load @term/base/json/indent
+  find stringify-indented
+
+load ../lib/root
+  find term-root, name term-base-directory
+
+form validation-finding
+  link code, like text
+  link severity, like text
+  link message, like text
+
+form catalogue-validation-result
+  link ok, like boolean
+  link word-count, like number
+  link findings, like list, like validation-finding
+
+form cross-reference-entry
+  link slug, like text
+  link name, like text
+  link camp, like text
+  link relation, like text
+
+form parsed-frontmatter
+  link ok, like boolean
+  link error-message, like text
+  link present-fields
+    like hash
+      like text
+      like boolean
+  link scalars
+    like hash
+      like text
+      like text
+  link null-fields
+    like hash
+      like text
+      like boolean
+  link string-lists
+    like hash
+      like text
+      like list, like text
+  link cross-references, like list, like cross-reference-entry
+
+form spelling-rule
+  link pattern-text, like text
+  link preferred, like text
+
+task default-sample-path
+  take repository-base, like text
+
+  like text
+
+  back path-join(repository-base, 'case/token-bench/tasks/01-safe-divide/term-round3.term')
+
+task add-finding
+  take findings, like list, like validation-finding
+  take code, like text
+  take severity, like text
+  take message, like text
+
+  like void
+
+  mark private
+
+  findings.push
+    make validation-finding
+      bind code, code
+      bind severity, severity
+      bind message, message
+
+task strip-quotes
+  take raw, like text
+
+  like text
+
+  mark private
+
+  firm cleaned, trim(raw)
+  firm length, rune-count(cleaned)
+  fork test, is-minimum(length, 2)
+    hold
+      fork test, and(starts-with(cleaned, '"'), ends-with(cleaned, '"'))
+        hold
+          firm inner, substring(cleaned, 1, subtract(length, 1))
+          firm backslash, rune-to-text(92)
+          flex unescaped, replace-all(inner, '{backslash}"', '"')
+          save unescaped, replace-all(unescaped, '{backslash}{backslash}', backslash)
+          back unescaped
+      fork test, and(starts-with(cleaned, '\''), ends-with(cleaned, '\''))
+        hold
+          firm inner, substring(cleaned, 1, subtract(length, 1))
+          back replace-all(inner, '\'\'', '\'')
+  back cleaned
+
+task parse-inline-yaml-list
+  take raw, like text
+
+  like list, like text
+
+  mark private
+
+  firm cleaned, trim(raw)
+  firm length, rune-count(cleaned)
+  flex items, make list
+  fork test, or(not(starts-with(cleaned, '[')), not(ends-with(cleaned, ']')))
+    hold
+      back items
+  firm inner, trim(substring(cleaned, 1, subtract(length, 1)))
+  fork test, is-equal(inner, '')
+    hold
+      back items
+  walk split(inner, ',')
+    take piece
+    firm value, strip-quotes(piece)
+    fork test, is-unequal(value, '')
+      hold
+        items.push(value)
+  back items
+
+task leading-spaces
+  take line, like text
+
+  like number
+
+  mark private
+
+  back subtract(rune-count(line), rune-count(trim-start(line)))
+
+task set-cross-reference-field
+  take entry, like cross-reference-entry
+  take key, like text
+  take value, like text
+
+  like void
+
+  mark private
+
+  fork test, is-equal(key, 'slug')
+    hold
+      save entry.slug, value
+    miss
+      fork test, is-equal(key, 'name')
+        hold
+          save entry.name, value
+        miss
+          fork test, is-equal(key, 'camp')
+            hold
+              save entry.camp, value
+            miss
+              fork test, is-equal(key, 'relation')
+                hold
+                  save entry.relation, value
+
+task parse-catalogue-frontmatter
+  take raw-frontmatter, like text
+
+  like parsed-frontmatter
+
+  flex present-fields
+    like hash
+      like text
+      like boolean
+    make hash
+  flex scalars
+    like hash
+      like text
+      like text
+    make hash
+  flex null-fields
+    like hash
+      like text
+      like boolean
+    make hash
+  flex string-lists
+    like hash
+      like text
+      like list, like text
+    make hash
+  flex cross-references, make list
+
+  flex current-list-key, ''
+  flex active-cross-reference-index, -1
+  firm lines, split(raw-frontmatter, '\n')
+  flex line-index, 0
+
+  walk test
+    hook test, is-below(line-index, lines.length)
+    hook hold
+      firm line, list-get(lines, line-index)
+      firm trimmed, trim(line)
+      save line-index, add(line-index, 1)
+
+      fork test, or(is-equal(trimmed, ''), starts-with(trimmed, '#'))
+        hold
+          turn next
+
+      firm indent, leading-spaces(line)
+
+      fork test, is-equal(indent, 0)
+        hold
+          save current-list-key, ''
+          save active-cross-reference-index, -1
+          firm colon, index-of(line, ':', 0)
+          fork test, is-below(colon, 1)
+            hold
+              back
+                make parsed-frontmatter
+                  bind ok, false
+                  bind error-message, 'Invalid YAML line (missing colon): {trimmed}'
+                  bind present-fields, present-fields
+                  bind scalars, scalars
+                  bind null-fields, null-fields
+                  bind string-lists, string-lists
+                  bind cross-references, cross-references
+          firm key, trim(substring(line, 0, colon))
+          firm raw-value, trim(substring(line, add(colon, 1)))
+          present-fields.set(key, true)
+
+          fork test, is-equal(raw-value, '')
+            hold
+              save current-list-key, key
+              fork test, is-unequal(key, 'crossrefs')
+                hold
+                  flex empty-list, make list
+                  string-lists.set(key, empty-list)
+            miss
+              fork test, or(is-equal(raw-value, 'null'), is-equal(raw-value, '~'))
+                hold
+                  null-fields.set(key, true)
+                miss
+                  fork test, and(starts-with(raw-value, '['), ends-with(raw-value, ']'))
+                    hold
+                      string-lists.set(key, parse-inline-yaml-list(raw-value))
+                    miss
+                      fork test, or(is-equal(raw-value, '>'), or(is-equal(raw-value, '>-'), or(is-equal(raw-value, '|'), is-equal(raw-value, '|-'))))
+                        hold
+                          flex block-lines, make list
+                          walk test
+                            hook test, is-below(line-index, lines.length)
+                            hook hold
+                              firm next-line, list-get(lines, line-index)
+                              fork test, and(is-unequal(trim(next-line), ''), is-equal(leading-spaces(next-line), 0))
+                                hold
+                                  halt
+                              block-lines.push(trim(next-line))
+                              save line-index, add(line-index, 1)
+                          scalars.set(key, trim(list-join(block-lines, ' ')))
+                        miss
+                          scalars.set(key, strip-quotes(raw-value))
+          turn next
+
+      fork test, is-equal(current-list-key, 'crossrefs')
+        hold
+          fork test, starts-with(trimmed, '- ')
+            hold
+              flex entry
+                make cross-reference-entry
+                  bind slug, ''
+                  bind name, ''
+                  bind camp, ''
+                  bind relation, ''
+              firm rest, trim(substring(trimmed, 2))
+              firm pair-colon, index-of(rest, ':', 0)
+              fork test, is-above(pair-colon, 0)
+                hold
+                  firm item-key, trim(substring(rest, 0, pair-colon))
+                  firm item-value, strip-quotes(substring(rest, add(pair-colon, 1)))
+                  set-cross-reference-field(entry, item-key, item-value)
+              cross-references.push(entry)
+              save active-cross-reference-index, subtract(cross-references.length, 1)
+            miss
+              fork test, is-minimum(active-cross-reference-index, 0)
+                hold
+                  firm pair-colon, index-of(trimmed, ':', 0)
+                  fork test, is-above(pair-colon, 0)
+                    hold
+                      firm item-key, trim(substring(trimmed, 0, pair-colon))
+                      firm item-value, strip-quotes(substring(trimmed, add(pair-colon, 1)))
+                      firm active-entry, list-get(cross-references, active-cross-reference-index)
+                      set-cross-reference-field(active-entry, item-key, item-value)
+          turn next
+
+      fork test, and(is-unequal(current-list-key, ''), starts-with(trimmed, '- '))
+        hold
+          firm item-value, strip-quotes(substring(trimmed, 2))
+          fork test, hash-has(string-lists, current-list-key)
+            hold
+              firm existing, string-lists.get(current-list-key)
+              existing.push(item-value)
+            miss
+              flex fresh-list, make list
+              fresh-list.push(item-value)
+              string-lists.set(current-list-key, fresh-list)
+
+  back
+    make parsed-frontmatter
+      bind ok, true
+      bind error-message, ''
+      bind present-fields, present-fields
+      bind scalars, scalars
+      bind null-fields, null-fields
+      bind string-lists, string-lists
+      bind cross-references, cross-references
+
+task unescape-html
+  take raw, like text
+
+  like text
+
+  flex out, replace-all(raw, '&lt;', '<')
+  save out, replace-all(out, '&gt;', '>')
+  save out, replace-all(out, '&quot;', '"')
+  save out, replace-all(out, '&#39;', '\'')
+  save out, replace-all(out, '&amp;', '&')
+  back out
+
+task strip-html-tags
+  take raw, like text
+  take replacement, like text
+
+  like text
+
+  mark private
+
+  flex out, ''
+  flex inside-tag, false
+  firm count, rune-count(raw)
+  flex index, 0
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      firm character, substring(raw, index, add(index, 1))
+      fork test, is-equal(character, '<')
+        hold
+          save inside-tag, true
+        miss
+          fork test, is-equal(character, '>')
+            hold
+              fork test, inside-tag
+                hold
+                  save inside-tag, false
+                  save out, '{out}{replacement}'
+                miss
+                  save out, '{out}>'
+            miss
+              fork test, not inside-tag
+                hold
+                  save out, '{out}{character}'
+      save index, add(index, 1)
+  back out
+
+task is-valid-https-url
+  take value, like text
+
+  like boolean
+
+  fork test, not starts-with(value, 'https://')
+    hold
+      back false
+  firm after-scheme, substring(value, 8)
+  fork test, is-equal(after-scheme, '')
+    hold
+      back false
+  firm slash-at, index-of(after-scheme, '/', 0)
+  flex host, after-scheme
+  fork test, is-minimum(slash-at, 0)
+    hold
+      save host, substring(after-scheme, 0, slash-at)
+  back and(text-contains(host, '.'), not(text-contains(host, ' ')))
+
+task count-words
+  take plain-text, like text
+
+  like number
+
+  mark private
+
+  firm word-pattern, make pattern, bind text, '\\S+'
+  firm found, find-matches(word-pattern, plain-text)
+  back found.length
+
+task british-spelling-rules
+  like list, like spelling-rule
+
+  mark private
+
+  flex rules, make list
+  rules.push(make spelling-rule, bind(pattern-text, '\\bcentres\\b'), bind(preferred, 'centers'))
+  rules.push(make spelling-rule, bind(pattern-text, '\\bcentre\\b'), bind(preferred, 'center'))
+  rules.push(make spelling-rule, bind(pattern-text, '\\bneighbouring\\b'), bind(preferred, 'neighboring'))
+  rules.push(make spelling-rule, bind(pattern-text, '\\bneighbours\\b'), bind(preferred, 'neighbors'))
+  rules.push(make spelling-rule, bind(pattern-text, '\\bneighbour\\b'), bind(preferred, 'neighbor'))
+  rules.push(make spelling-rule, bind(pattern-text, '\\bbehavioural\\b'), bind(preferred, 'behavioral'))
+  rules.push(make spelling-rule, bind(pattern-text, '\\bbehaviours\\b'), bind(preferred, 'behaviors'))
+  rules.push(make spelling-rule, bind(pattern-text, '\\bbehaviour\\b'), bind(preferred, 'behavior'))
+  rules.push(make spelling-rule, bind(pattern-text, '\\bcolours\\b'), bind(preferred, 'colors'))
+  rules.push(make spelling-rule, bind(pattern-text, '\\bcolour\\b'), bind(preferred, 'color'))
+  rules.push(make spelling-rule, bind(pattern-text, '\\boptimise(?:d|s|ing)?\\b'), bind(preferred, 'optimize*'))
+  rules.push(make spelling-rule, bind(pattern-text, '\\banalyse(?:d|s|ing)?\\b'), bind(preferred, 'analyze*'))
+  rules.push(make spelling-rule, bind(pattern-text, '\\borganise(?:d|s|ing)?\\b'), bind(preferred, 'organize*'))
+  rules.push(make spelling-rule, bind(pattern-text, '\\bstandardise(?:d|s|ing)?\\b'), bind(preferred, 'standardize*'))
+  rules.push(make spelling-rule, bind(pattern-text, '\\brealise(?:d|s|ing)?\\b'), bind(preferred, 'realize*'))
+  rules.push(make spelling-rule, bind(pattern-text, '\\bmodelling\\b'), bind(preferred, 'modeling'))
+  rules.push(make spelling-rule, bind(pattern-text, '\\bmodelled\\b'), bind(preferred, 'modeled'))
+  back rules
+
+task extract-pre-block
+  take body, like text
+
+  like text
+
+  mark private
+
+  firm open-at, index-of(body, '<pre>', 0)
+  fork test, is-below(open-at, 0)
+    hold
+      back ''
+  firm close-at, index-of(body, '</pre>', add(open-at, 5))
+  fork test, is-below(close-at, 0)
+    hold
+      back ''
+  back substring(body, add(open-at, 5), close-at)
+
+task remove-pre-blocks
+  take body, like text
+
+  like text
+
+  mark private
+
+  flex current, body
+  walk test
+    hook test, is-minimum(index-of(current, '<pre>', 0), 0)
+    hook hold
+      firm open-at, index-of(current, '<pre>', 0)
+      firm close-at, index-of(current, '</pre>', add(open-at, 5))
+      fork test, is-below(close-at, 0)
+        hold
+          halt
+      firm before, substring(current, 0, open-at)
+      firm after, substring(current, add(close-at, 6))
+      save current, '{before}{after}'
+  back current
+
+task validate-catalogue-entry
+  take entry-path, like text
+  take sample-path, like text
+  take allow-uk-spelling, like boolean
+  take require-pinned-links, like boolean
+
+  like catalogue-validation-result
+
+  flex findings, make list
+
+  fork test, not path-exists(entry-path)
+    hold
+      add-finding(findings, 'file_not_found', 'error', 'Catalogue entry file does not exist: {entry-path}')
+      back
+        make catalogue-validation-result
+          bind ok, false
+          bind word-count, 0
+          bind findings, findings
+
+  firm raw-text, replace-all(read-file(entry-path), '\r\n', '\n')
+  fork test, not starts-with(raw-text, '---\n')
+    hold
+      add-finding(findings, 'missing_frontmatter', 'error', 'Expected YAML frontmatter delimited by leading and closing --- lines.')
+      back
+        make catalogue-validation-result
+          bind ok, false
+          bind word-count, 0
+          bind findings, findings
+
+  firm closing-delimiter, index-of(raw-text, '\n---\n', 3)
+  fork test, is-below(closing-delimiter, 0)
+    hold
+      add-finding(findings, 'missing_frontmatter', 'error', 'Expected YAML frontmatter delimited by leading and closing --- lines.')
+      back
+        make catalogue-validation-result
+          bind ok, false
+          bind word-count, 0
+          bind findings, findings
+
+  firm raw-frontmatter, substring(raw-text, 4, closing-delimiter)
+  firm body, substring(raw-text, add(closing-delimiter, 5))
+  firm parsed, parse-catalogue-frontmatter(raw-frontmatter)
+
+  fork test, not parsed.ok
+    hold
+      add-finding(findings, 'invalid_yaml', 'error', 'Invalid YAML frontmatter: {parsed.error-message}')
+      back
+        make catalogue-validation-result
+          bind ok, false
+          bind word-count, 0
+          bind findings, findings
+
+  firm required-fields
+    make list
+      'name'
+      'camp'
+      'spans_camps'
+      'one_liner'
+      'url'
+      'repo'
+      'paper'
+      'author'
+      'implementation_language'
+      'compilation_target'
+      'license'
+      'maturity'
+      'date_appeared'
+      'agent_tooling'
+      'key_idea'
+      'crossrefs'
+
+  walk required-fields
+    take field-name
+    fork test, not hash-has(parsed.present-fields, field-name)
+      hold
+        add-finding(findings, 'missing_field', 'error', 'Missing required frontmatter field: {field-name}')
+
+  flex name-value, ''
+  fork test, hash-has(parsed.scalars, 'name')
+    hold
+      save name-value, parsed.scalars.get('name')
+  fork test, is-unequal(name-value, 'Term')
+    hold
+      add-finding(findings, 'invalid_name', 'error', 'Expected name to be "Term", found "{name-value}".')
+
+  flex camp-value, ''
+  fork test, hash-has(parsed.scalars, 'camp')
+    hold
+      save camp-value, parsed.scalars.get('camp')
+  fork test, is-unequal(camp-value, 'verification')
+    hold
+      add-finding(findings, 'invalid_camp', 'error', 'Expected camp to be "verification", found "{camp-value}".')
+
+  flex spans-ok, false
+  fork test, hash-has(parsed.string-lists, 'spans_camps')
+    hold
+      save spans-ok, list-contains(parsed.string-lists.get('spans_camps'), 'syntactic')
+  fork test, not spans-ok
+    hold
+      add-finding(findings, 'invalid_spans_camps', 'error', 'Expected spans_camps to be a string list including "syntactic".')
+
+  flex maturity-value, ''
+  fork test, hash-has(parsed.scalars, 'maturity')
+    hold
+      save maturity-value, parsed.scalars.get('maturity')
+  fork test, is-unequal(maturity-value, 'working_compiler')
+    hold
+      add-finding(findings, 'invalid_maturity', 'error', 'Expected maturity to be "working_compiler", found "{maturity-value}".')
+
+  flex license-value, ''
+  fork test, hash-has(parsed.scalars, 'license')
+    hold
+      save license-value, parsed.scalars.get('license')
+  fork test, is-unequal(license-value, 'Apache-2.0')
+    hold
+      add-finding(findings, 'invalid_license', 'error', 'Expected license to be "Apache-2.0", found "{license-value}".')
+
+  firm text-fields
+    make list
+      'one_liner'
+      'author'
+      'implementation_language'
+      'compilation_target'
+      'key_idea'
+
+  walk text-fields
+    take field-name
+    flex field-value, ''
+    fork test, hash-has(parsed.scalars, field-name)
+      hold
+        save field-value, trim(parsed.scalars.get(field-name))
+    fork test, is-equal(field-value, '')
+      hold
+        add-finding(findings, 'empty_text_field', 'error', 'Frontmatter field "{field-name}" must be a non-empty string.')
+
+  flex url-value, ''
+  fork test, hash-has(parsed.scalars, 'url')
+    hold
+      save url-value, parsed.scalars.get('url')
+  fork test, not is-valid-https-url(url-value)
+    hold
+      add-finding(findings, 'invalid_url', 'error', 'Frontmatter "url" must be a valid https URL, found "{url-value}".')
+
+  fork test, and(hash-has(parsed.present-fields, 'paper'), not(hash-has(parsed.null-fields, 'paper')))
+    hold
+      flex paper-value, ''
+      fork test, hash-has(parsed.scalars, 'paper')
+        hold
+          save paper-value, parsed.scalars.get('paper')
+      fork test, not is-valid-https-url(paper-value)
+        hold
+          add-finding(findings, 'invalid_paper_url', 'error', 'Frontmatter "paper" must be null or a valid https URL, found "{paper-value}".')
+
+  flex repository-value, ''
+  fork test, hash-has(parsed.scalars, 'repo')
+    hold
+      save repository-value, parsed.scalars.get('repo')
+  firm repository-pattern, make pattern, bind text, '^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$'
+  fork test, not matches(repository-pattern, repository-value)
+    hold
+      add-finding(findings, 'invalid_repo', 'error', 'Frontmatter "repo" must match owner/name, found "{repository-value}".')
+
+  flex tooling-ok, false
+  fork test, hash-has(parsed.string-lists, 'agent_tooling')
+    hold
+      firm tooling-list, parsed.string-lists.get('agent_tooling')
+      fork test, is-above(tooling-list.length, 0)
+        hold
+          save tooling-ok, true
+          walk tooling-list
+            take item
+            fork test, is-equal(trim(item), '')
+              hold
+                save tooling-ok, false
+  fork test, not tooling-ok
+    hold
+      add-finding(findings, 'invalid_agent_tooling', 'error', 'Frontmatter "agent_tooling" must be a non-empty list of strings.')
+
+  flex date-value, ''
+  fork test, hash-has(parsed.scalars, 'date_appeared')
+    hold
+      save date-value, parsed.scalars.get('date_appeared')
+  firm lowered-date, to-lower-case(date-value)
+  firm date-pattern, make pattern, bind text, '^[0-9]{4}-(0[1-9]|1[0-2])$'
+  fork test
+    or text-contains(lowered-date, 'confirm')
+      or text-contains(lowered-date, 'tbd')
+        or text-contains(lowered-date, 'todo')
+          text-contains(lowered-date, 'yyyy')
+    hold
+      add-finding(findings, 'unresolved_date_placeholder', 'error', 'Unresolved date_appeared placeholder ("{date-value}"). Confirm YYYY-MM before submitting.')
+    miss
+      fork test, not matches(date-pattern, date-value)
+        hold
+          add-finding(findings, 'invalid_date_format', 'error', 'Frontmatter "date_appeared" must match YYYY-MM (01-12), found "{date-value}".')
+
+  firm expected-slugs
+    make list
+      'vera'
+      'lom'
+      'axis'
+
+  fork test, is-equal(parsed.cross-references.length, 0)
+    hold
+      add-finding(findings, 'invalid_crossrefs', 'error', 'Frontmatter "crossrefs" must be a list of cross-reference objects.')
+    miss
+      flex slug-mismatch, is-unequal(parsed.cross-references.length, expected-slugs.length)
+      flex found-slugs, make list
+      flex cross-index, 0
+      walk parsed.cross-references
+        take entry
+        found-slugs.push(entry.slug)
+        fork test, is-below(cross-index, expected-slugs.length)
+          hold
+            fork test, is-unequal(entry.slug, list-get(expected-slugs, cross-index))
+              hold
+                save slug-mismatch, true
+        fork test, is-equal(trim(entry.slug), '')
+          hold
+            add-finding(findings, 'invalid_crossref_entry', 'error', 'crossrefs[{cross-index}].slug must be a non-empty string.')
+        fork test, is-equal(trim(entry.name), '')
+          hold
+            add-finding(findings, 'invalid_crossref_entry', 'error', 'crossrefs[{cross-index}].name must be a non-empty string.')
+        fork test, is-equal(trim(entry.camp), '')
+          hold
+            add-finding(findings, 'invalid_crossref_entry', 'error', 'crossrefs[{cross-index}].camp must be a non-empty string.')
+        fork test, is-equal(trim(entry.relation), '')
+          hold
+            add-finding(findings, 'invalid_crossref_entry', 'error', 'crossrefs[{cross-index}].relation must be a non-empty string.')
+        save cross-index, add(cross-index, 1)
+      fork test, slug-mismatch
+        hold
+          add-finding(findings, 'unexpected_crossref_slugs', 'error', 'Expected crossrefs slugs [vera, lom, axis], found [{list-join(found-slugs, ', ')}].')
+
+  firm has-pre-open, is-minimum(index-of(body, '<pre>', 0), 0)
+  firm has-pre-close, is-minimum(index-of(body, '</pre>', 0), 0)
+  fork test, or(not(has-pre-open), not(has-pre-close))
+    hold
+      add-finding(findings, 'missing_code_sample', 'error', 'Body must contain a <pre>...</pre> code sample block.')
+    miss
+      firm sample-html, extract-pre-block(body)
+      fork test, text-contains(sample-html, '\n\n')
+        hold
+          add-finding(findings, 'blank_line_in_sample', 'error', 'Code sample inside <pre> must not contain blank lines.')
+      fork test, path-exists(sample-path)
+        hold
+          firm expected-sample, trim(replace-all(read-file(sample-path), '\r\n', '\n'))
+          firm rendered-sample, trim(unescape-html(strip-html-tags(sample-html, '')))
+          fork test, is-unequal(rendered-sample, expected-sample)
+            hold
+              add-finding(findings, 'sample_mismatch', 'error', 'Rendered <pre> sample does not match {sample-path}.')
+        miss
+          add-finding(findings, 'missing_reference_sample', 'warning', 'Reference sample file not found for comparison: {sample-path}')
+
+  firm plain-body, trim(strip-html-tags(body, ' '))
+  firm words, count-words(plain-body)
+  fork test, is-below(words, 200)
+    hold
+      add-finding(findings, 'body_too_short', 'error', 'Body word count is {words} (minimum 200 words required).')
+
+  firm prose-for-checks, to-lower-case('{raw-frontmatter}\n{remove-pre-blocks(body)}')
+  fork test, not allow-uk-spelling
+    hold
+      walk british-spelling-rules()
+        take rule
+        firm compiled, make pattern, bind text, rule.pattern-text
+        firm hits, find-matches(compiled, prose-for-checks)
+        fork test, is-above(hits.length, 0)
+          hold
+            firm first-hit, list-get(hits, 0)
+            add-finding(findings, 'british_spelling', 'error', 'Found British spelling "{first-hit.text}" ({hits.length} occurrence(s)); use American English "{rule.preferred}" (or pass --allow-uk-spelling).')
+
+  firm em-dash, rune-to-text(8212)
+  fork test, text-contains('{raw-frontmatter}\n{remove-pre-blocks(body)}', em-dash)
+    hold
+      add-finding(findings, 'em_dash_found', 'error', 'Prose contains an em-dash. Use commas or separate sentences instead.')
+
+  fork test, require-pinned-links
+    hold
+      firm unpinned-pattern, make pattern, bind text, 'https://github\\.com/cluesurf/term/(?:blob|tree)/make\\b'
+      firm unpinned-hits, find-matches(unpinned-pattern, raw-text)
+      fork test, is-above(unpinned-hits.length, 0)
+        hold
+          add-finding(findings, 'unpinned_branch_link', 'error', 'Found {unpinned-hits.length} unpinned GitHub /make/ link(s); pin evidence URLs to an exact release tag or commit SHA.')
+
+  flex has-errors, false
+  walk findings
+    take item
+    fork test, is-equal(item.severity, 'error')
+      hold
+        save has-errors, true
+
+  back
+    make catalogue-validation-result
+      bind ok, not(has-errors)
+      bind word-count, words
+      bind findings, findings
+
+task format-result-json
+  take entry-path, like text
+  take outcome, like catalogue-validation-result
+
+  like text
+
+  mark private
+
+  flex root, make-object()
+  save root, set-field(root, 'file', from-text(entry-path))
+  save root, set-field(root, 'ok', from-boolean(outcome.ok))
+  save root, set-field(root, 'wordCount', from-number(outcome.word-count))
+  flex items, make-array()
+  walk outcome.findings
+    take finding
+    flex row, make-object()
+    save row, set-field(row, 'code', from-text(finding.code))
+    save row, set-field(row, 'severity', from-text(finding.severity))
+    save row, set-field(row, 'message', from-text(finding.message))
+    save items, push-item(items, row)
+  save root, set-field(root, 'findings', items)
+  back stringify-indented(root, 2)
+
+task check-catalogue-entry-command
+  take entry, like text
+  take file, like text
+  take sample, like text
+  take allow-uk-spelling, like boolean
+  take require-pinned-links, like boolean
+  take json, like boolean
+
+  like void
+
+  flex raw-target, trim(file)
+  fork test, is-equal(raw-target, '')
+    hold
+      save raw-target, trim(entry)
+
+  fork test, is-equal(raw-target, '')
+    hold
+      error 'Usage: sh task/run.sh task/gate/check-catalogue-entry.term -- check-catalogue-entry <path/to/term.md> [--sample <path>] [--allow-uk-spelling] [--require-pinned-links] [--json]'
+      exit 2
+
+  firm repository-base, term-base-directory()
+  firm resolved-entry, resolve-path(directory(), raw-target)
+  flex resolved-sample, default-sample-path(repository-base)
+  fork test, is-unequal(trim(sample), '')
+    hold
+      save resolved-sample, resolve-path(directory(), trim(sample))
+
+  firm outcome, validate-catalogue-entry(resolved-entry, resolved-sample, allow-uk-spelling, require-pinned-links)
+
+  fork test, json
+    hold
+      log format-result-json(resolved-entry, outcome)
+    miss
+      flex badge, 'FAIL'
+      fork test, outcome.ok
+        hold
+          save badge, 'PASS'
+      log '{badge} {resolved-entry} (words={outcome.word-count}, findings={outcome.findings.length})'
+      walk outcome.findings
+        take finding
+        log '  [{to-upper-case(finding.severity)}] {finding.code}: {finding.message}'
+
+  fork test, not outcome.ok
+    hold
+      exit 1
+
+# Validate a Term catalogue entry markdown file
+hook check-catalogue-entry
+  # Positional path to the catalogue entry markdown file
+  slot entry, like text
+    bind ''
+  # Explicit path to the catalogue entry markdown file
+  take file, like text
+    bind ''
+  # Reference .term code sample path to compare against the <pre> block
+  take sample, like text
+    bind ''
+  # Allow British English spelling variants
+  take allow-uk-spelling, like boolean
+    bind code false
+  # Require GitHub evidence links to be pinned to a tag or commit SHA instead of make
+  take require-pinned-links, like boolean
+    bind code false
+  # Print structured JSON output
+  take json, like boolean
+    bind code false
+  task check-catalogue-entry-command

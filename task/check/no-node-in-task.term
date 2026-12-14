@@ -1,0 +1,292 @@
+# Zero-Node Task Gate (fail-closed pre-4.0.0 invariant).
+#
+# Scans `task/` shell entry points (`task/run.sh`, `task/term.sh`, `task/launch.sh`,
+# `task/lint.sh`), `package.json` scripts, `task/bundle-release.term`, and
+# `task/check/census-sources.term` to ensure ZERO required Node.js / tsx / npx /
+# prettier / eslint / esbuild dependency exists on the native execution path.
+#
+# Run via:
+#   sh task/run.sh task/check/no-node-in-task.term -- no-node-in-task [--root <dir>] [--json]
+
+load @term/base/console
+  find log
+  find error
+
+load @term/base/process
+  find exit
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/base/path
+  find join, name path-join
+
+load @term/base/file/blocking
+  find read, name read-file
+  find exists, name path-exists
+
+load @term/base/bytes
+  find to-text, name bytes-to-text
+
+load @term/base/text
+  find split
+  find starts-with
+  find contains, name text-contains
+  find index-of
+  find trim
+
+load @term/base/list
+  find list
+
+load @term/base/json
+  find parse, name json-parse
+  find get-field
+  find object-keys
+  find field-text
+  find make-object
+  find make-array
+  find set-field
+  find push-item
+  find from-text
+  find from-number
+  find from-boolean
+
+load @term/base/json/indent
+  find stringify-indented
+
+load ../lib/root
+  find term-root
+
+# ---- records ----
+
+form no-node-audit
+  link ok, like boolean
+  link checked-scripts, like number
+  link checked-shells, like number
+  link violations, like list, like text
+
+# ---- helpers ----
+
+task is-allowed-bootstrap-script
+  take script-name, like text
+  like boolean
+  mark private
+
+  # Only `make:cli:steps` retains temporary `bundle-cli.mjs` until Pair 4 proves
+  # 5-platform native-stage0 fixpoint without Node.
+  back is-equal(script-name, 'make:cli:steps')
+
+task is-forbidden-package-script-command
+  take command, like text
+  like text
+  mark private
+
+  flex normalized, ' {trim(command)} '
+  fork test, text-contains(normalized, ' node ')
+    hold
+      back 'invokes `node` directly'
+  fork test, text-contains(normalized, ' tsx ')
+    hold
+      back 'invokes `tsx` directly'
+  fork test, text-contains(normalized, ' npx ')
+    hold
+      back 'invokes `npx` directly'
+  fork test, text-contains(normalized, ' prettier ')
+    hold
+      back 'invokes `prettier` directly'
+  fork test, text-contains(normalized, ' eslint ')
+    hold
+      back 'invokes `eslint` directly'
+  fork test, text-contains(normalized, ' esbuild ')
+    hold
+      back 'invokes `esbuild` directly'
+  fork test, text-contains(normalized, 'NODE_OPTIONS=')
+    hold
+      back 'sets NODE_OPTIONS directly'
+  back ''
+
+task check-shell-syntax
+  take shell-path, like text
+  take repository-root, like text
+  like boolean
+  mark private
+
+  flex arguments, make list
+  arguments.push '-n'
+  arguments.push shell-path
+  flex ran, run-wait('sh', arguments, '', repository-root)
+  back is-equal(ran.code, 0)
+
+task scan-shell-for-forbidden-tokens
+  take relative-name, like text
+  take body, like text
+  take violations, like list, like text
+  like void
+  mark private
+
+  walk split(body, '\n')
+    take raw-line
+    flex line, trim(raw-line)
+    fork test, or(is-equal(line, ''), starts-with(line, '#'))
+      hold
+        turn next
+    fork test, text-contains(line, 'node -e')
+      hold
+        violations.push '{relative-name}: forbidden inline `node -e` call'
+    fork test, text-contains(line, 'npx ')
+      hold
+        violations.push '{relative-name}: forbidden `npx` call'
+    fork test, text-contains(line, 'tsx ')
+      hold
+        violations.push '{relative-name}: forbidden `tsx` call'
+    fork test, text-contains(line, 'prettier')
+      hold
+        violations.push '{relative-name}: forbidden `prettier` call'
+    fork test, text-contains(line, 'eslint')
+      hold
+        violations.push '{relative-name}: forbidden `eslint` call'
+    fork test, text-contains(line, 'esbuild')
+      hold
+        violations.push '{relative-name}: forbidden `esbuild` call'
+    fork test, text-contains(line, 'NODE_OPTIONS')
+      hold
+        violations.push '{relative-name}: forbidden NODE_OPTIONS usage'
+
+task audit-no-node-in-task
+  take repository-root, like text
+  like no-node-audit
+
+  flex violations, make list
+  flex checked-shells, 0
+  flex checked-scripts, 0
+
+  flex required-shells, make list
+  required-shells.push 'task/run.sh'
+  required-shells.push 'task/term.sh'
+  required-shells.push 'task/launch.sh'
+  required-shells.push 'task/lint.sh'
+
+  walk required-shells
+    take relative-shell
+    flex full-shell, path-join(repository-root, relative-shell)
+    save checked-shells, add(checked-shells, 1)
+    fork test, not(path-exists(full-shell))
+      hold
+        violations.push '{relative-shell}: missing required POSIX shell entry point'
+        turn next
+    flex body, read-file(full-shell)
+    fork test, not(starts-with(body, '#!/bin/sh'))
+      hold
+        violations.push '{relative-shell}: must use POSIX `#!/bin/sh` shebang'
+    fork test, not(check-shell-syntax(full-shell, repository-root))
+      hold
+        violations.push '{relative-shell}: failed `sh -n` syntax check'
+    scan-shell-for-forbidden-tokens relative-shell, body, violations
+
+    fork test, is-equal(relative-shell, 'task/lint.sh')
+      hold
+        fork test, text-contains(body, 'node ')
+          hold
+            violations.push 'task/lint.sh: must not reference `node`'
+      miss
+        flex native-at, index-of(body, 'host/native/term', 0)
+        fork test, is-below(native-at, 0)
+          hold
+            violations.push '{relative-shell}: must resolve host/native/term first'
+        flex fallback-at, index-of(body, 'host/line.js', 0)
+        fork test, and(is-minimum(fallback-at, 0), is-below(fallback-at, native-at))
+          hold
+            violations.push '{relative-shell}: host/line.js appears before host/native/term'
+
+  flex bundle-release-path, path-join(repository-root, 'task/bundle-release.term')
+  fork test, not(path-exists(bundle-release-path))
+    hold
+      violations.push 'task/bundle-release.term: missing pure-Term release bundler'
+    miss
+      flex bundle-body, read-file(bundle-release-path)
+      fork test, text-contains(bundle-body, 'from \'esbuild\'')
+        hold
+          violations.push 'task/bundle-release.term: must not depend on esbuild'
+      fork test, not(text-contains(bundle-body, 'hook bundle-release'))
+        hold
+          violations.push 'task/bundle-release.term: missing `hook bundle-release`'
+
+  flex census-path, path-join(repository-root, 'task/check/census-sources.term')
+  fork test, not(path-exists(census-path))
+    hold
+      violations.push 'task/check/census-sources.term: missing pure-Term census gate'
+    miss
+      flex census-body, read-file(census-path)
+      fork test, not(text-contains(census-body, 'task save-census-program'))
+        hold
+          violations.push 'task/check/census-sources.term: missing inlined corpus-keeping helper `save-census-program`'
+
+  flex package-path, path-join(repository-root, 'package.json')
+  fork test, not(path-exists(package-path))
+    hold
+      violations.push 'package.json: missing'
+    miss
+      flex package-document, json-parse(read-file(package-path))
+      flex scripts, get-field(package-document, 'scripts')
+      walk object-keys(scripts)
+        take script-name
+        save checked-scripts, add(checked-scripts, 1)
+        fork test, is-allowed-bootstrap-script(script-name)
+          hold
+            turn next
+        flex command, field-text(scripts, script-name)
+        flex reason, is-forbidden-package-script-command(command)
+        fork test, is-unequal(reason, '')
+          hold
+            violations.push 'package.json scripts.{script-name}: {reason} ({command})'
+
+  back
+    make no-node-audit
+      bind ok, is-equal(violations.length, 0)
+      bind checked-scripts, checked-scripts
+      bind checked-shells, checked-shells
+      bind violations, violations
+
+task no-node-in-task-command
+  take root, like text
+  take json, like boolean
+  like void
+
+  flex repository-root, trim(root)
+  fork test, is-equal(repository-root, '')
+    hold
+      save repository-root, term-root()
+  flex outcome, audit-no-node-in-task(repository-root)
+
+  fork test, json
+    hold
+      flex violation-array, make-array()
+      walk outcome.violations
+        take item
+        save violation-array, push-item(violation-array, from-text(item))
+      flex report, make-object()
+      save report, set-field(report, 'ok', from-boolean(outcome.ok))
+      save report, set-field(report, 'checkedShells', from-number(outcome.checked-shells))
+      save report, set-field(report, 'checkedScripts', from-number(outcome.checked-scripts))
+      save report, set-field(report, 'violationCount', from-number(outcome.violations.length))
+      save report, set-field(report, 'violations', violation-array)
+      log stringify-indented(report, 2)
+    miss
+      walk outcome.violations
+        take item
+        error 'NO-NODE VIOLATION: {item}'
+      log 'term no-node-in-task: {outcome.checked-shells} shell runners, {outcome.checked-scripts} scripts, {outcome.violations.length} violations'
+
+  fork test, not(outcome.ok)
+    hold
+      exit 1
+
+# Audit task/ shell runners and package.json scripts for zero required Node.js dependency
+hook no-node-in-task
+  # Override repository root directory to audit
+  take root, like text
+    bind ''
+  # Emit JSON report instead of plain text
+  take json, like boolean
+    bind code false
+  task no-node-in-task-command
