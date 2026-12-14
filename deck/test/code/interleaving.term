@@ -345,9 +345,11 @@ form dpor-event
   link vector-clock, like list, like number
 
 form dpor-frame
+  mark shared
   link backtrack, like list, like number
   link explored, like list, like number
   link sleep-set, like list, like number
+  link enabled-threads, like list, like number
 
 form dpor-explorer-state
   mark shared
@@ -632,12 +634,14 @@ task update-dpor-backtrack-sets
   take events, like list, like dpor-event
   take frames, like list, like dpor-frame
   take new-event, like dpor-event
+  take thread-clock, like list, like number
   take explorer, like dpor-explorer-state
   like boolean
 
   mark private
 
   firm new-thread, new-event.thread-identifier
+  flex seen-clock, clone-number-list(thread-clock)
   flex scan-index, subtract(events.length, 1)
 
   walk test
@@ -649,15 +653,48 @@ task update-dpor-backtrack-sets
           firm dependent, access-sets-dependent(earlier.reads, earlier.writes, new-event.reads, new-event.writes)
           fork test, dependent
             hold
-              fork test, not(clock-happens-before(earlier.thread-identifier, earlier.vector-clock, new-event.vector-clock))
+              fork test, not(clock-happens-before(earlier.thread-identifier, earlier.vector-clock, seen-clock))
                 hold
                   save explorer.races-detected, add(explorer.races-detected, 1)
                   firm target-frame, get(frames, scan-index)
-                  fork test, and(not(target-frame.backtrack.contains(new-thread)), not(target-frame.explored.contains(new-thread)))
+                  fork test, target-frame.enabled-threads.contains(new-thread)
                     hold
-                      target-frame.backtrack.push(new-thread)
-                  # Only the latest conflicting event per thread needs backtracking
-                  halt
+                      fork test, and(not(target-frame.backtrack.contains(new-thread)), not(target-frame.explored.contains(new-thread)))
+                        hold
+                          target-frame.backtrack.push(new-thread)
+                    miss
+                      # Flanagan-Godefroid fallback when `new-thread` was not yet enabled at `scan-index`:
+                      # backtrack on an enabled thread whose later step happens-before `new-event`,
+                      # or fall back to all enabled threads at `scan-index`.
+                      flex added-enabler, false
+                      walk target-frame.enabled-threads
+                        take enabled-candidate
+                        flex enabler-scan, add(scan-index, 1)
+                        walk test
+                          hook test, is-below(enabler-scan, events.length)
+                          hook hold
+                            firm later-event, get(events, enabler-scan)
+                            fork test, is-equal(later-event.thread-identifier, enabled-candidate)
+                              hold
+                                fork test, clock-happens-before(enabled-candidate, later-event.vector-clock, seen-clock)
+                                  hold
+                                    fork test, and(not(target-frame.backtrack.contains(enabled-candidate)), not(target-frame.explored.contains(enabled-candidate)))
+                                      hold
+                                        target-frame.backtrack.push(enabled-candidate)
+                                    save added-enabler, true
+                                halt
+                            save enabler-scan, add(enabler-scan, 1)
+                        fork test, added-enabler
+                          hold
+                            halt
+                      fork test, not(added-enabler)
+                        hold
+                          walk target-frame.enabled-threads
+                            take enabled-candidate
+                            fork test, and(not(target-frame.backtrack.contains(enabled-candidate)), not(target-frame.explored.contains(enabled-candidate)))
+                              hold
+                                target-frame.backtrack.push(enabled-candidate)
+                  save seen-clock, join-vector-clocks(seen-clock, earlier.vector-clock)
       save scan-index, subtract(scan-index, 1)
 
   back true
@@ -742,6 +779,7 @@ task dpor-dfs
       bind backtrack, initial-backtrack
       bind explored, make list
       bind sleep-set, clone-number-list(sleep-set)
+      bind enabled-threads, clone-number-list(enabled-ids)
   frames.push(frame)
 
   # Explore threads requested by this frame's backtrack set
@@ -765,12 +803,17 @@ task dpor-dfs
       firm chosen-outcome, enabled-outcomes.get(next-thread)
       save explorer.steps-executed, add(explorer.steps-executed, 1)
 
-      # Compute event vector clock: merge clocks of all earlier dependent or same-thread events
+      # Compute previous vector clock of `next-thread` (for race detection) and
+      # full happens-before vector clock for `new-event` (merging same-thread and dependent events)
+      flex thread-clock, empty-vector-clock(system.threads.length)
       flex event-clock, empty-vector-clock(system.threads.length)
       walk events
         take earlier
         firm same-thread, is-equal(earlier.thread-identifier, next-thread)
         firm dependent, access-sets-dependent(earlier.reads, earlier.writes, chosen-outcome.reads, chosen-outcome.writes)
+        fork test, same-thread
+          hold
+            save thread-clock, join-vector-clocks(thread-clock, earlier.vector-clock)
         fork test, or(same-thread, dependent)
           hold
             save event-clock, join-vector-clocks(event-clock, earlier.vector-clock)
@@ -786,7 +829,7 @@ task dpor-dfs
           bind vector-clock, event-clock
 
       # Detect dynamic races with earlier events and register backtrack points
-      update-dpor-backtrack-sets(events, frames, new-event, explorer)
+      update-dpor-backtrack-sets(events, frames, new-event, thread-clock, explorer)
 
       # Advance sleep set: retain sleeping threads whose current enabled step is
       # independent of `chosen-outcome`
