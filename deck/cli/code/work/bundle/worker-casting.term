@@ -41,6 +41,23 @@ load @term/base/maybe
 
 load @term/base/path
   find join, name path-join
+  find directory, name path-directory
+  find file-name, name path-file-name
+
+load @term/base/text
+  find ends-with
+
+load ./bundle-targets
+  find supported-bundle-targets
+  find is-supported-bundle-target
+  find normalize-bundle-target
+  find static-route-violation
+  find static-audit-result
+  find bundle-artifact
+  find bundle-plan
+  find bundle-dispatch-result
+  find audit-static-routes-source
+  find dispatch-bundle-plan
 
 load @term/base/time
   find now-instant
@@ -442,11 +459,63 @@ task cast-worker-build
     make bundle-pair, bind(name, 'process.env.NODE_ENV'), bind value, '"production"'
   save asked.defines, defines
   save asked.minify, true
+  save asked.sourcemap, 'external'
   flex built, build-bundle(asked)
 
   fork test, not(built.ok)
     hold
-      halt 'the Worker bundle failed:\n{notes-said(built.notes)}'
+      halt 'the bundle failed:\n{notes-said(built.notes)}'
+
+# Collect all relative file paths recursively inside `folder` (for Rust static
+# asset embedding and static stylesheet discovery).
+task collect-relative-files
+  take root-folder, like text
+  take prefix, like text
+  take into, like list, like text
+
+  like void
+
+  mark private
+
+  fork test, not(path-exists(root-folder))
+    hold
+      back void
+
+  walk list-folder(root-folder)
+    take entry
+    firm child-path, path-join(root-folder, entry.name)
+    flex rel, entry.name
+    fork test, is-unequal(prefix, '')
+      hold
+        save rel, '{prefix}/{entry.name}'
+    sift entry.kind
+      case directory
+        collect-relative-files(child-path, rel, into)
+      case file
+        into.push(rel)
+      miss
+        flex skipped, 0
+
+# Write every planned artifact into `base-dir`, creating nested parent folders
+# automatically.
+task write-bundle-plan-artifacts
+  take base-dir, like text
+  take plan, like bundle-plan
+  take root-dir, like text
+
+  like void
+
+  mark private
+
+  make-folder(base-dir)
+
+  walk plan.artifacts
+    take artifact, like bundle-artifact
+    firm destination, path-join(base-dir, artifact.relative-path)
+    make-folder(path-directory(destination))
+    write-cast-file(destination, artifact.content)
+    report-typed
+      make-typed-item(make item-input, bind(glyph, 'done'), bind(verb, 'write'), bind(subject, show-path(destination, root-dir)), bind fields, no-item-fields())
 
 task no-swift-runtime
   like text
@@ -512,17 +581,17 @@ task call-cast
   like void
 
   mark async
-  flex target, cast-target-of(input.target)
+  flex target, normalize-bundle-target(cast-target-of(input.target))
   flex started, now-instant().to-epoch-milliseconds()
   flex facts, make list
   facts.push(target)
 
   open-typed-run
     make run-opening, bind(verb, 'bundle'), bind(root, input.root), bind(facts, facts), bind counts, no-tallies()
-  fork test, is-unequal(target, 'cloudflare')
+  fork test, not(is-supported-bundle-target(target))
     hold
       flex fields, make list
-      fields.push(field('next', 'term bundle --target cloudflare'))
+      fields.push(field('next', 'term bundle --target cloudflare|node|rust|static|vercel'))
       report-typed
         make-typed-item(make item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(subject, 'There is no bundle target named {target}'), bind fields, fields)
       close-typed-run
@@ -530,13 +599,26 @@ task call-cast
       back void
   fork
     mark unsafe
-    cast-worker(input, started)
+    cast-target(input, target, started)
   halt take
     take error
     fail-raised-run(error, input.root)
 
-task cast-worker
+task compile-env-for-target
+  take target, like text
+
+  like text
+
+  mark private
+
+  fork test, is-equal(target, 'cloudflare')
+    hold
+      back 'cloudflare'
+  back 'node'
+
+task cast-target
   take input, like cast-ask
+  take target, like text
   take started, like number
 
   like void
@@ -572,20 +654,36 @@ task cast-worker
   fork test, is-equal(app, '')
     hold
       save app, project-root
-  # the original's link/ walk from its own folder, `host/` in the bundle: the
-  # running install's host/ (decision 006)
   flex install-root, find-project-root(path-join(find-install-root(), 'host'))
-  # a cast is always a production build (a Worker deploy): the client bundle is
-  # minified and the style build takes its
-  # production path
   set-variable('NODE_ENV', 'production')
-  flex env, 'cloudflare'
+  flex source-text, read-whole(entry-file)
+  flex shown, show-path(entry-file, input.root)
+
+  # Static target fail-closed audit runs BEFORE emitting any static artifacts:
+  # refuse immediately if any route depends on private/session/request-scoped
+  # loaders, mutating handlers, or unenumerated dynamic paths.
+  fork test, is-equal(target, 'static')
+    hold
+      firm audit, audit-static-routes-source(source-text)
+      fork test, not(audit.ok)
+        hold
+          walk audit.violations
+            take violation, like static-route-violation
+            flex violation-fields, like list, like item-field
+              make list
+            violation-fields.push(field('route', violation.route))
+            violation-fields.push(field('reason', violation.reason))
+            report-typed
+              make-typed-item(make item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(subject, 'Static export refused for {violation.route}: {violation.detail}'), bind fields, violation-fields)
+          close-typed-run
+            make run-closing, bind(verdict, 'Static export refused'), bind(next, 'Use --target node, cloudflare, vercel, or rust for routes with private or request-scoped loaders'), bind counts, no-tallies()
+          back void
+
+  flex env, compile-env-for-target(target)
   flex resolver, make-project-resolver(app, env, install-root)
   flex cache, project-cache(project-root)
 
-  # 1. compile the SSR entry for the cloudflare env through
-  # compile/program-entry.tree `compile-text`
-  flex source-text, read-whole(entry-file)
+  # 1. compile the app entry for the target runtime env
   flex hands, project-hands(resolver)
   save hands.clean, compile-cache-clean(cache)
   flex cache-state, compile-cache-state(cache)
@@ -602,9 +700,8 @@ task cast-worker
       bind cache, make some, cache-state
       bind hands, make some, hands
   flex result, compile-text(request)
-  flex shown, show-path(entry-file, input.root)
   flex build-facts, make list
-  build-facts.push('cloudflare')
+  build-facts.push(target)
 
   fork test, not(result.ok)
     hold
@@ -614,95 +711,126 @@ task cast-worker
       close-typed-run
         make run-closing, bind(verdict, 'Bundle failed'), bind counts, no-tallies()
       back void
-  # the Worker's default export is what `boot` returns, so a `boot` that returns
-  # nothing casts to a Worker with no
-  # `fetch`, and the first request is where that showed (guides: commands/cast,
-  # 2026-10-04). Refused here instead
-  fork test, not(returns-handler(result.program))
+
+  # Server targets (`cloudflare`, `node`, `vercel`) require `boot` to return a
+  # Web fetch handler.
+  fork test
+    and or(is-equal(target, 'cloudflare'), or(is-equal(target, 'node'), is-equal(target, 'vercel')))
+      not(returns-handler(result.program))
     hold
       flex fields, make list
       fields.push(location('{shown}{cast-boot-line(result.program)}'))
       fields.push(field('next', 'end boot with `back host(route, port)`'))
       report-typed
-        make-typed-item(make item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(subject, '`boot` returns no fetch handler, so the Worker would have none'), bind fields, fields)
+        make-typed-item(make item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(subject, '`boot` returns no fetch handler for target `{target}`'), bind fields, fields)
       report-typed
         make-typed-item(make item-input, bind(glyph, 'failed'), bind(verb, 'build'), bind(subject, shown), bind(duration, subtract(now-instant().to-epoch-milliseconds(), started)), bind(facts, build-facts), bind fields, no-item-fields())
       close-typed-run
         make run-closing, bind(verdict, 'Nothing bundled'), bind counts, no-tallies()
       back void
+
   report-typed
     make-typed-item(make item-input, bind(glyph, 'done'), bind(verb, 'build'), bind(subject, shown), bind(duration, subtract(now-instant().to-epoch-milliseconds(), started)), bind(facts, build-facts), bind fields, no-item-fields())
-  # 2. the browser client bundle and styles the SSR page loads (served from build/
-  # via the Worker's ASSETS binding).
-  # Same pipeline as the node SSR build, content hashes included: a Worker cannot
-  # read `build/asset-manifest.json`, so
-  # the manifest is baked into the bundle below, as the import map is
+
+  # 2. Build styles, browser client bundle with external source maps, and
+  # content-hashed `/base/` assets.
   build-styles(app)
   build-client-bundle
-    make client-ask, bind(entry, entry-file), bind(app-dir, app), bind(project-root, project-root), bind(install-root, install-root), bind prod, true
+    make client-ask, bind(entry, entry-file), bind(app-dir, app), bind(project-root, project-root), bind(install-root, install-root), bind(prod, true), bind source-map, true
   flex build-dir, path-join(app, 'build')
   hash-assets(build-dir, true)
   write-build-id(app)
 
-  # static passthrough: everything under the app's `asset/` is copied into `build/`
-  # verbatim (fonts, logos, favicons),
-  # served from `/base/...` by the ASSETS binding
   flex asset-dir, path-join(app, 'asset')
   fork test, path-exists(asset-dir)
     hold
       copy-folder(asset-dir, build-dir)
-  # 3. bundle the compiled app to work/app.mjs. Node built-ins stay external
-  # (platform node), so the Worker's
-  # `nodejs_compat` provides them at runtime; everything else is inlined
-  flex prelude, cast-prelude(result.program, env)
-  # the client bundle's import map and the asset manifest, baked in as `globalThis`
-  # constants: a Worker has no file
-  # system for the document shell to read them from
+
   flex import-map-file, path-join(build-dir, 'import-map.json')
   flex import-map-json, '\{"imports":\{\}\}'
-
   fork test, path-exists(import-map-file)
     hold
       save import-map-json, read-whole(import-map-file)
-  flex baked-import-map, 'globalThis.__SEED_IMPORT_MAP__ = {import-map-json};\n'
-  flex manifest-file, path-join(build-dir, 'asset-manifest.json')
-  flex baked-manifest, ''
 
+  flex manifest-file, path-join(build-dir, 'asset-manifest.json')
+  flex manifest-json, '\{\}'
   fork test, path-exists(manifest-file)
     hold
-      save baked-manifest
-        'globalThis.__SEED_ASSET_MANIFEST__ = {read-whole(manifest-file)};\n'
-  flex typescript, emit-typescript(result)
-  flex body, make list
-  body.push('{baked-import-map}{baked-manifest}{prelude}')
-  body.push(typescript)
-  flex work-dir, path-join(app, 'work')
-  make-folder(work-dir)
-  flex app-ts, path-join(work-dir, 'app.ts')
-  write-cast-file(app-ts, join-lines(body, '\n'))
-  flex app-mjs, path-join(work-dir, 'app.mjs')
-  cast-worker-build(app-ts, app-mjs)
+      save manifest-json, read-whole(manifest-file)
 
-  # 4. the Worker entry: run the app (its `boot` builds the routes and returns the
-  # fetch handler) and re-export that
-  # handler as the Worker's default export
-  flex lines, make list
-  lines.push '// GENERATED by `term bundle --target cloudflare`. The Cloudflare Worker entry: it runs the'
-  lines.push '// compiled Term SSR app (./app.mjs) and re-exports the Web fetch handler its `boot` returns'
-  lines.push '// as the Worker\'s default export. Static assets are served from build/ via the ASSETS'
-  lines.push '// binding (see wrangler.toml). Do not edit by hand -- re-run `term bundle` to regenerate.'
-  lines.push('import * as app from \'./app.mjs\'')
-  lines.push('')
-  lines.push('const worker = await app.boot(\'\', 0)')
-  lines.push('')
-  lines.push('export default worker')
-  lines.push('')
-  flex index-ts, path-join(work-dir, 'index.ts')
-  write-cast-file(index-ts, join-lines(lines, '\n'))
+  flex all-assets, like list, like text
+    make list
+  collect-relative-files(build-dir, '', all-assets)
+  flex stylesheets, like list, like text
+    make list
+  walk all-assets
+    take rel-asset, like text
+    fork test, ends-with(rel-asset, '.css')
+      hold
+        stylesheets.push(rel-asset)
 
-  report-typed
-    make-typed-item(make item-input, bind(glyph, 'done'), bind(verb, 'write'), bind(subject, show-path(app-mjs, input.root)), bind fields, no-item-fields())
-  report-typed
-    make-typed-item(make item-input, bind(glyph, 'done'), bind(verb, 'write'), bind(subject, show-path(index-ts, input.root)), bind fields, no-item-fields())
-  close-typed-run
-    make run-closing, bind(verdict, 'Bundled for a Cloudflare Worker'), bind(next, 'wrangler deploy'), bind counts, no-tallies()
+  flex app-name, path-file-name(app)
+  fork test, is-equal(app-name, '')
+    hold
+      save app-name, 'term-app'
+
+  sift dispatch-bundle-plan(target, app-name, source-text, manifest-json, import-map-json, all-assets, stylesheets, true)
+    case dispatch-refused
+      link reason
+      link violations
+      report-typed
+        make-typed-item(make item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(subject, reason), bind fields, no-item-fields())
+      close-typed-run
+        make run-closing, bind(verdict, 'Nothing bundled'), bind counts, no-tallies()
+      back void
+    case dispatch-ok
+      link plan
+      firm target-dir, path-join(app, plan.output-directory)
+      make-folder(target-dir)
+
+      # Emit server ESM bundle (`app.mjs` + `app.mjs.map`) for server targets.
+      fork test
+        or is-equal(target, 'cloudflare')
+          or(is-equal(target, 'node'), is-equal(target, 'vercel'))
+        hold
+          flex prelude, cast-prelude(result.program, env)
+          flex baked-import-map, 'globalThis.__SEED_IMPORT_MAP__ = {import-map-json};\n'
+          flex baked-manifest, ''
+          fork test, path-exists(manifest-file)
+            hold
+              save baked-manifest
+                'globalThis.__SEED_ASSET_MANIFEST__ = {manifest-json};\n'
+          flex typescript, emit-typescript(result)
+          flex body, make list
+          body.push('{baked-import-map}{baked-manifest}{prelude}')
+          body.push(typescript)
+          flex server-out-dir, target-dir
+          fork test, is-equal(target, 'vercel')
+            hold
+              save server-out-dir, path-join(target-dir, 'functions/index.func')
+          make-folder(server-out-dir)
+          flex app-ts, path-join(server-out-dir, 'app.ts')
+          write-cast-file(app-ts, join-lines(body, '\n'))
+          flex app-mjs, path-join(server-out-dir, 'app.mjs')
+          cast-worker-build(app-ts, app-mjs)
+          report-typed
+            make-typed-item(make item-input, bind(glyph, 'done'), bind(verb, 'write'), bind(subject, show-path(app-mjs, input.root)), bind fields, no-item-fields())
+
+      # Copy content-hashed `/base/` static assets & source maps into each
+      # target's expected static directory.
+      fork test, is-equal(target, 'node')
+        hold
+          copy-folder(build-dir, path-join(target-dir, 'public/base'))
+      fork test, is-equal(target, 'rust')
+        hold
+          copy-folder(build-dir, path-join(target-dir, 'assets'))
+      fork test, is-equal(target, 'static')
+        hold
+          copy-folder(build-dir, path-join(target-dir, 'base'))
+      fork test, is-equal(target, 'vercel')
+        hold
+          copy-folder(build-dir, path-join(target-dir, 'static/base'))
+
+      write-bundle-plan-artifacts(target-dir, plan, input.root)
+      close-typed-run
+        make run-closing, bind(verdict, plan.verdict), bind(next, plan.next-command), bind counts, no-tallies()

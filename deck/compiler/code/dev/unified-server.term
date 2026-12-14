@@ -1,0 +1,934 @@
+# Unified dev server routing, asset resolution, and SSE protocol helpers.
+#
+# Shared by both `deck/cli/code/work/serve/dev-serving.term` and
+# `deck/cli/code/work/boot/boot-running.term` so every dev mode serves:
+#
+# - native ESM modules at `/@mod/<hash>.mjs`
+# - unified SSE HMR streams at `/__hmr` and `/@seed/hmr`
+# - Shadow-DOM HMR client runtime at `/__hmr/client.mjs` and `/@seed/client.mjs`
+# - build version marker at `/base/__id`
+# - content-hashed and direct static assets under `/base/*` (CSS, JS, maps, media)
+# - registered API endpoints across HTTP methods
+# - registered deep SSR routes with static, `:parameter`, and `*wildcard` segments
+# - fallback dev HTML shell at `/` when no explicit SSR root route is registered
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find join, name list-join
+
+load @term/base/hash
+  find hash
+  find set, name hash-set
+  find has, name hash-has
+  find get-or, name hash-get-or
+  find entries, name hash-entries
+
+load @term/base/pair
+  find pair
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/float
+  find to-decimal
+
+load @term/base/text
+  find starts-with
+  find ends-with
+  find index-of
+  find last-index-of
+  find substring
+  find rune-count
+  find rune-code-at
+  find split
+  find trim
+  find contains
+  find to-lower-case
+  find to-upper-case
+
+load @term/base/json
+  find parse, name json-parse
+  find format, name json-stringify
+  find make-object, name json-object
+  find make-array, name json-array
+  find set-field, name json-set
+  find push-item, name json-push
+  find from-text, name json-text
+  find from-number, name json-number
+  find is-object, name json-is-object
+  find is-text, name json-is-text
+  find as-text, name json-as-text
+  find object-keys, name json-object-keys
+  find get-field, name json-field
+
+# One registered SSR or API route served by the unified dev server.
+form dev-route-entry
+  link method, like text
+  link pattern, like text
+  link kind, like text
+  link name, like text
+
+# One matched route together with extracted `:parameter` and `*wildcard` bindings.
+form dev-route-match
+  link entry, like dev-route-entry
+  link parameters
+    like hash
+      like text
+      like text
+
+# One stamped module boundary update carried in an SSE `update` frame.
+form unified-hmr-update
+  link boundary, like text
+  link accepted, like text
+  link timestamp, like number
+
+# Parsed asset manifest mapping logical paths to hashed URLs and hashed URLs back
+# to relative build files.
+form dev-asset-manifest
+  link logical-to-url
+    like hash
+      like text
+      like text
+  link url-to-relative
+    like hash
+      like text
+      like text
+
+# Classified target for one incoming dev server HTTP request.
+form dev-request-target
+  mark tag, name kind
+  case target-module
+    link module-name, like text
+  case target-hmr-stream
+    link stream-path, like text
+  case target-hmr-client
+    link stream-path, like text
+  case target-build-id
+  case target-static-asset
+    link relative-path, like text
+    link content-type, like text
+    link is-hashed, like boolean
+  case target-api-route
+    link match, like dev-route-match
+  case target-ssr-route
+    link match, like dev-route-match
+  case target-shell
+    link request-path, like text
+  case target-not-found
+    link request-path, like text
+
+task make-dev-route
+  take method, like text
+  take pattern, like text
+  take kind, like text
+  take name, like text
+
+  like dev-route-entry
+
+  back
+    make dev-route-entry
+      bind method, to-upper-case(trim(method))
+      bind pattern, normalize-request-path(pattern)
+      bind kind, to-lower-case(trim(kind))
+      bind name, name
+
+# Remove `?query` and `#fragment` suffixes from a raw HTTP request target.
+task strip-query-path
+  take raw-path, like text
+
+  like text
+
+  flex cleaned, raw-path
+  firm query-at, index-of(cleaned, '?', 0)
+
+  fork test, is-minimum(query-at, 0)
+    hold
+      save cleaned, substring(cleaned, 0, query-at)
+  firm hash-at, index-of(cleaned, '#', 0)
+
+  fork test, is-minimum(hash-at, 0)
+    hold
+      save cleaned, substring(cleaned, 0, hash-at)
+  back cleaned
+
+# Normalize a request path to a leading `/` with trailing slashes collapsed
+# (keeping root `'/'` intact).
+task normalize-request-path
+  take raw-path, like text
+
+  like text
+
+  flex cleaned, strip-query-path(trim(raw-path))
+
+  fork test, is-equal(cleaned, '')
+    hold
+      back '/'
+  fork test, not(starts-with(cleaned, '/'))
+    hold
+      save cleaned, '/{cleaned}'
+  walk test
+    hook test
+      and is-above(rune-count(cleaned), 1)
+        ends-with(cleaned, '/')
+    hook hold
+      save cleaned, substring(cleaned, 0, subtract(rune-count(cleaned), 1))
+  back cleaned
+
+# Reject traversal, empty paths, backslashes, null bytes, or absolute escapes
+# for `/base/*` static assets.
+task is-safe-asset-path
+  take relative-path, like text
+
+  like boolean
+
+  fork test, is-equal(relative-path, '')
+    hold
+      back false
+  fork test, starts-with(relative-path, '/')
+    hold
+      back false
+  fork test
+    or contains(relative-path, '..')
+      or(contains(relative-path, '\\'), contains(relative-path, '\0'))
+    hold
+      back false
+  fork test, or(contains(relative-path, '%2e'), contains(relative-path, '%2E'))
+    hold
+      back false
+  back true
+
+# True when a character code is an ASCII lowercase hex digit (`0-9` or `a-f`).
+task is-hex-code
+  take code, like number
+
+  like boolean
+
+  mark private
+
+  firm is-digit, and(is-minimum(code, 48), not(is-above(code, 57)))
+  firm is-lower-hex, and(is-minimum(code, 97), not(is-above(code, 102)))
+  firm is-upper-hex, and(is-minimum(code, 65), not(is-above(code, 70)))
+
+  back or(is-digit, or(is-lower-hex, is-upper-hex))
+
+# True when every character in `segment` is a hexadecimal digit and there are
+# at least 8 characters.
+task is-hash-segment
+  take segment, like text
+
+  like boolean
+
+  mark private
+
+  firm count, rune-count(segment)
+
+  fork test, is-below(count, 8)
+    hold
+      back false
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      fork test, not(is-hex-code(rune-code-at(segment, index)))
+        hold
+          back false
+      save index, add(index, 1)
+  back true
+
+# Detect content-hashed static asset filenames such as `boot.a1b2c3d4.js` or
+# `panel-a1b2c3d4.css`.
+task is-hashed-asset-name
+  take relative-path, like text
+
+  like boolean
+
+  firm slash-at, last-index-of(relative-path, '/')
+  flex file-name, relative-path
+
+  fork test, is-minimum(slash-at, 0)
+    hold
+      save file-name, substring(relative-path, add(slash-at, 1))
+  firm dot-parts, split(file-name, '.')
+
+  fork test, is-above(dot-parts.length, 2)
+    hold
+      flex index, 1
+      firm last-inner, subtract(dot-parts.length, 1)
+      walk test
+        hook test, is-below(index, last-inner)
+        hook hold
+          fork test, is-hash-segment(list-get(dot-parts, index))
+            hold
+              back true
+          save index, add(index, 1)
+  firm stem, list-get(dot-parts, 0)
+  firm dash-parts, split(stem, '-')
+
+  fork test, is-above(dash-parts.length, 1)
+    hold
+      firm tail, list-get(dash-parts, subtract(dash-parts.length, 1))
+      fork test, is-hash-segment(tail)
+        hold
+          back true
+  back false
+
+# Resolve MIME content type for static dev assets.
+task mime-type-for-path
+  take path, like text
+
+  like text
+
+  firm lowered, to-lower-case(strip-query-path(path))
+
+  fork test, or(ends-with(lowered, '.js'), ends-with(lowered, '.mjs'))
+    hold
+      back 'text/javascript; charset=UTF-8'
+  fork test, ends-with(lowered, '.css')
+    hold
+      back 'text/css; charset=UTF-8'
+  fork test, or(ends-with(lowered, '.map'), ends-with(lowered, '.json'))
+    hold
+      back 'application/json; charset=UTF-8'
+  fork test, or(ends-with(lowered, '.html'), ends-with(lowered, '.htm'))
+    hold
+      back 'text/html; charset=UTF-8'
+  fork test, ends-with(lowered, '.svg')
+    hold
+      back 'image/svg+xml'
+  fork test, ends-with(lowered, '.png')
+    hold
+      back 'image/png'
+  fork test, or(ends-with(lowered, '.jpg'), ends-with(lowered, '.jpeg'))
+    hold
+      back 'image/jpeg'
+  fork test, ends-with(lowered, '.webp')
+    hold
+      back 'image/webp'
+  fork test, ends-with(lowered, '.woff2')
+    hold
+      back 'font/woff2'
+  fork test, ends-with(lowered, '.woff')
+    hold
+      back 'font/woff'
+  fork test, ends-with(lowered, '.wasm')
+    hold
+      back 'application/wasm'
+  fork test, ends-with(lowered, '.txt')
+    hold
+      back 'text/plain; charset=UTF-8'
+  back 'application/octet-stream'
+
+# Split a normalized route path into non-empty path segments (`'/'` yields `[]`).
+task route-segments
+  take normalized-path, like text
+
+  like list, like text
+
+  mark private
+
+  flex segments, like list, like text
+    make list
+
+  fork test, is-equal(normalized-path, '/')
+    hold
+      back segments
+  walk split(normalized-path, '/')
+    take piece, like text
+    fork test, is-unequal(piece, '')
+      hold
+        segments.push(piece)
+  back segments
+
+# Match `request-path` against a route `pattern` supporting static segments,
+# `:parameter` dynamic segments, and trailing `*wildcard` segments.
+task match-route-pattern
+  take pattern, like text
+  take request-path, like text
+
+  like maybe
+    like hash
+      like text
+      like text
+
+  firm pattern-parts, route-segments(normalize-request-path(pattern))
+  firm path-parts, route-segments(normalize-request-path(request-path))
+  flex parameters
+    like hash
+      like text
+      like text
+    make hash
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, pattern-parts.length)
+    hook hold
+      firm expected, list-get(pattern-parts, index)
+      fork test, starts-with(expected, '*')
+        hold
+          firm parameter-name, substring(expected, 1)
+          flex rest-parts, like list, like text
+            make list
+          flex rest-index, index
+          walk test
+            hook test, is-below(rest-index, path-parts.length)
+            hook hold
+              rest-parts.push(list-get(path-parts, rest-index))
+              save rest-index, add(rest-index, 1)
+          fork test, is-unequal(parameter-name, '')
+            hold
+              hash-set(parameters, parameter-name, list-join(rest-parts, '/'))
+          back make some, parameters
+      fork test, not(is-below(index, path-parts.length))
+        hold
+          back make none
+      firm actual, list-get(path-parts, index)
+      fork test, starts-with(expected, ':')
+        hold
+          firm parameter-name, substring(expected, 1)
+          fork test, is-unequal(parameter-name, '')
+            hold
+              hash-set(parameters, parameter-name, actual)
+        miss
+          fork test, is-unequal(expected, actual)
+            hold
+              back make none
+      save index, add(index, 1)
+  fork test, is-unequal(pattern-parts.length, path-parts.length)
+    hold
+      back make none
+  back make some, parameters
+
+# Specificity score so exact static routes always beat parameterized and wildcard
+# routes regardless of registration order.
+task route-specificity-score
+  take pattern, like text
+
+  like number
+
+  mark private
+
+  flex score, 0
+  firm parts, route-segments(normalize-request-path(pattern))
+
+  walk parts
+    take piece, like text
+    fork test, starts-with(piece, '*')
+      hold
+        save score, add(score, 1)
+      miss
+        fork test, starts-with(piece, ':')
+          hold
+            save score, add(score, 10)
+          miss
+            save score, add(score, 100)
+  back score
+
+task method-matches-route
+  take route-method, like text
+  take request-method, like text
+
+  like boolean
+
+  mark private
+
+  firm expected, to-upper-case(trim(route-method))
+  firm actual, to-upper-case(trim(request-method))
+
+  fork test, or(is-equal(expected, '*'), is-equal(expected, actual))
+    hold
+      back true
+  fork test, and(is-equal(expected, 'GET'), is-equal(actual, 'HEAD'))
+    hold
+      back true
+  back false
+
+# Find the highest-specificity route of `wanted-kind` (`'api'` or `'ssr'`) matching
+# `method` and `request-path`.
+task match-dev-route
+  take routes, like list, like dev-route-entry
+  take method, like text
+  take request-path, like text
+  take wanted-kind, like text
+
+  like maybe, like dev-route-match
+
+  flex best, like maybe, like dev-route-match
+    make none
+  flex best-score, -1
+
+  walk routes
+    take entry, like dev-route-entry
+    fork test, is-unequal(entry.kind, wanted-kind)
+      hold
+        turn next
+    fork test, not(method-matches-route(entry.method, method))
+      hold
+        turn next
+    sift match-route-pattern(entry.pattern, request-path)
+      case none
+        flex skipped, 0
+      case some
+        link parameters
+        firm score, route-specificity-score(entry.pattern)
+        fork test, is-above(score, best-score)
+          hold
+            save best-score, score
+            save best
+              make some
+                make dev-route-match
+                  bind entry, entry
+                  bind parameters, parameters
+  back best
+
+# Strip a trailing `.mjs` suffix from a `/@mod/<id>.mjs` segment.
+task strip-mjs-suffix
+  take name, like text
+
+  like text
+
+  mark private
+
+  fork test, ends-with(name, '.mjs')
+    hold
+      back substring(name, 0, subtract(rune-count(name), 4))
+  back name
+
+# Classify one incoming dev server HTTP request through the unified pipeline.
+task classify-dev-request
+  take method, like text
+  take raw-path, like text
+  take routes, like list, like dev-route-entry
+
+  like dev-request-target
+
+  firm verb, to-upper-case(trim(method))
+  firm path, normalize-request-path(raw-path)
+
+  fork test, or(is-equal(verb, 'GET'), is-equal(verb, 'HEAD'))
+    hold
+      fork test
+        and starts-with(path, '/@mod/')
+          is-above(rune-count(path), 6)
+        hold
+          firm module-name, strip-mjs-suffix(substring(path, 6))
+          fork test, and(is-unequal(module-name, ''), not(contains(module-name, '/')))
+            hold
+              back make target-module, bind module-name, module-name
+      fork test, is-equal(path, '/__hmr')
+        hold
+          back make target-hmr-stream, bind stream-path, '/__hmr'
+      fork test, is-equal(path, '/@seed/hmr')
+        hold
+          back make target-hmr-stream, bind stream-path, '/@seed/hmr'
+      fork test, is-equal(path, '/__hmr/client.mjs')
+        hold
+          back make target-hmr-client, bind stream-path, '/__hmr'
+      fork test, is-equal(path, '/@seed/client.mjs')
+        hold
+          back make target-hmr-client, bind stream-path, '/@seed/hmr'
+      fork test, is-equal(path, '/base/__id')
+        hold
+          back make target-build-id
+      fork test, starts-with(path, '/base/')
+        hold
+          firm relative-path, substring(path, 6)
+          fork test, is-safe-asset-path(relative-path)
+            hold
+              back
+                make target-static-asset
+                  bind relative-path, relative-path
+                  bind content-type, mime-type-for-path(relative-path)
+                  bind is-hashed, is-hashed-asset-name(relative-path)
+          back make target-not-found, bind request-path, path
+
+  # API endpoints match across all HTTP methods before SSR fallback.
+  sift match-dev-route(routes, verb, path, 'api')
+    case some
+      link matched
+      back make target-api-route, bind match, matched
+    case none
+      flex no-api, 0
+
+  # Deep SSR routes match on GET and HEAD.
+  fork test, or(is-equal(verb, 'GET'), is-equal(verb, 'HEAD'))
+    hold
+      sift match-dev-route(routes, verb, path, 'ssr')
+        case some
+          link matched
+          back make target-ssr-route, bind match, matched
+        case none
+          flex no-ssr, 0
+      fork test, is-equal(path, '/')
+        hold
+          back make target-shell, bind request-path, '/'
+
+  back make target-not-found, bind request-path, path
+
+# Parse an `asset-manifest.json` payload into bidirectional lookup tables so
+# `/base/<hashed>` URLs resolve deterministically to build files on disk.
+task parse-asset-manifest
+  take manifest-json, like text
+
+  like dev-asset-manifest
+
+  flex logical-to-url
+    like hash
+      like text
+      like text
+    make hash
+  flex url-to-relative
+    like hash
+      like text
+      like text
+    make hash
+
+  fork test, is-equal(trim(manifest-json), '')
+    hold
+      back
+        make dev-asset-manifest
+          bind logical-to-url, logical-to-url
+          bind url-to-relative, url-to-relative
+
+  fork
+    mark unsafe
+    firm parsed, json-parse(manifest-json)
+    fork test, json-is-object(parsed)
+      hold
+        walk json-object-keys(parsed)
+          take key, like text
+          firm entry, json-field(parsed, key)
+          fork test, json-is-text(entry)
+            hold
+              firm value, json-as-text(entry)
+              hash-set(logical-to-url, key, value)
+              flex hashed-relative, value
+              fork test, starts-with(value, '/base/')
+                hold
+                  save hashed-relative, substring(value, 6)
+              flex clean-key, key
+              fork test, starts-with(key, '/base/')
+                hold
+                  save clean-key, substring(key, 6)
+              fork test, is-safe-asset-path(hashed-relative)
+                hold
+                  hash-set(url-to-relative, hashed-relative, hashed-relative)
+              fork test, is-safe-asset-path(clean-key)
+                hold
+                  hash-set(url-to-relative, clean-key, hashed-relative)
+  halt take
+    take problem
+    flex ignored, problem
+
+  back
+    make dev-asset-manifest
+      bind logical-to-url, logical-to-url
+      bind url-to-relative, url-to-relative
+
+# Resolve a `/base/<relative-path>` request against `manifest`, returning the
+# build-relative file path when mapped or the original safe relative path.
+task resolve-manifest-asset
+  take manifest, like dev-asset-manifest
+  take relative-path, like text
+
+  like text
+
+  fork test, not(is-safe-asset-path(relative-path))
+    hold
+      back ''
+  fork test, hash-has(manifest.url-to-relative, relative-path)
+    hold
+      back hash-get-or(manifest.url-to-relative, relative-path, relative-path)
+  back relative-path
+
+# ---- unified SSE event framing and payloads ----
+
+# Format one Server-Sent Events frame (`event: <name>\ndata: <line>\n\n`),
+# prefixing every line of multi-line payloads cleanly.
+task format-unified-sse-event
+  take event-name, like text
+  take payload, like text
+
+  like text
+
+  flex output, ''
+
+  fork test, is-unequal(event-name, '')
+    hold
+      save output, 'event: {event-name}\n'
+  walk split(payload, '\n')
+    take line, like text
+    save output, '{output}data: {line}\n'
+  back '{output}\n'
+
+task unified-connected-payload
+  like text
+
+  flex doc, json-object()
+  json-set(doc, 'type', json-text('connected'))
+  back json-stringify(doc)
+
+task unified-css-update-payload
+  take sheets, like list, like text
+  take timestamp, like number
+
+  like text
+
+  flex array, json-array()
+
+  walk sheets
+    take sheet, like text
+    json-push(array, json-text(sheet))
+  flex doc, json-object()
+  json-set(doc, 'type', json-text('css-update'))
+  json-set(doc, 'sheets', array)
+  json-set(doc, 'timestamp', json-number(to-decimal(timestamp)))
+  back json-stringify(doc)
+
+task unified-error-payload
+  take file, like text
+  take line, like number
+  take column, like number
+  take message, like text
+  take snippet, like text
+
+  like text
+
+  flex item, json-object()
+  json-set(item, 'file', json-text(file))
+  json-set(item, 'line', json-number(to-decimal(line)))
+  json-set(item, 'column', json-number(to-decimal(column)))
+  json-set(item, 'message', json-text(message))
+  json-set(item, 'snippet', json-text(snippet))
+  flex errors-array, json-array()
+  json-push(errors-array, item)
+  flex doc, json-object()
+  json-set(doc, 'type', json-text('error'))
+  json-set(doc, 'file', json-text(file))
+  json-set(doc, 'line', json-number(to-decimal(line)))
+  json-set(doc, 'column', json-number(to-decimal(column)))
+  json-set(doc, 'message', json-text(message))
+  json-set(doc, 'snippet', json-text(snippet))
+  json-set(doc, 'errors', errors-array)
+  back json-stringify(doc)
+
+task unified-error-list-payload
+  take messages, like list, like text
+
+  like text
+
+  flex errors-array, json-array()
+
+  walk messages
+    take message, like text
+    json-push(errors-array, json-text(message))
+  flex doc, json-object()
+  json-set(doc, 'type', json-text('error'))
+  json-set(doc, 'errors', errors-array)
+
+  fork test, is-above(messages.length, 0)
+    hold
+      json-set(doc, 'message', json-text(list-get(messages, 0)))
+  back json-stringify(doc)
+
+task unified-clear-error-payload
+  like text
+
+  flex doc, json-object()
+  json-set(doc, 'type', json-text('clear-error'))
+  back json-stringify(doc)
+
+task unified-reload-payload
+  take reason, like text
+  take timestamp, like number
+
+  like text
+
+  flex doc, json-object()
+  json-set(doc, 'type', json-text('reload'))
+  json-set(doc, 'reason', json-text(reason))
+  json-set(doc, 'timestamp', json-number(to-decimal(timestamp)))
+  back json-stringify(doc)
+
+task unified-full-reload-payload
+  like text
+
+  flex doc, json-object()
+  json-set(doc, 'type', json-text('full-reload'))
+  back json-stringify(doc)
+
+task unified-module-update-payload
+  take urls, like list, like text
+  take timestamp, like number
+
+  like text
+
+  flex array, json-array()
+
+  walk urls
+    take url, like text
+    flex entry, json-object()
+    json-set(entry, 'boundary', json-text(url))
+    json-set(entry, 'accepted', json-text(url))
+    json-set(entry, 'timestamp', json-number(to-decimal(timestamp)))
+    json-push(array, entry)
+  flex doc, json-object()
+  json-set(doc, 'type', json-text('hmr-update'))
+  json-set(doc, 'updates', array)
+  json-set(doc, 'timestamp', json-number(to-decimal(timestamp)))
+  back json-stringify(doc)
+
+task unified-stamped-update-payload
+  take updates, like list, like unified-hmr-update
+
+  like text
+
+  flex array, json-array()
+
+  walk updates
+    take one, like unified-hmr-update
+    flex entry, json-object()
+    json-set(entry, 'boundary', json-text(one.boundary))
+    json-set(entry, 'accepted', json-text(one.accepted))
+    json-set(entry, 'timestamp', json-number(to-decimal(one.timestamp)))
+    json-push(array, entry)
+  flex doc, json-object()
+  json-set(doc, 'type', json-text('update'))
+  json-set(doc, 'updates', array)
+  back json-stringify(doc)
+
+# Render an HTML5 dev document that mounts the Shadow-DOM HMR client, any
+# active scoped stylesheets, optional SSR body HTML, and the entry ESM module.
+task render-dev-html-shell
+  take client-script-path, like text
+  take entry-module-path, like text
+  take stylesheet-paths, like list, like text
+  take call-boot, like boolean
+  take page-title, like text, fall 'term dev'
+  take ssr-body, like text, fall ''
+
+  like text
+
+  flex lines, like list, like text
+    make list
+  lines.push('\<!doctype html>')
+  lines.push('\<html>')
+  lines.push('  <head>')
+  lines.push('    <meta charset="utf-8" />')
+  lines.push('    <title>{page-title}</title>')
+
+  walk stylesheet-paths
+    take sheet-href, like text
+    fork test, is-unequal(sheet-href, '')
+      hold
+        lines.push('    <link rel="stylesheet" href="{sheet-href}" />')
+  lines.push('  </head>')
+  lines.push('  <body>')
+
+  fork test, is-unequal(ssr-body, '')
+    hold
+      lines.push('    <div id="app" data-term-ssr="true">{ssr-body}</div>')
+  fork test, is-unequal(client-script-path, '')
+    hold
+      lines.push('    <script type="module" src="{client-script-path}"></script>')
+  fork test, is-unequal(entry-module-path, '')
+    hold
+      lines.push('    <script type="module" src="{entry-module-path}"></script>')
+      fork test, call-boot
+        hold
+          lines.push '    <script type="module">import \{ boot \} from "{entry-module-path}"; boot()</script>'
+  lines.push('  </body>')
+  lines.push('\</html>')
+  lines.push('')
+  back list-join(lines, '\n')
+
+# Extract HTTP `hook /...` routes from Term source text so the unified dev
+# server discovers deep SSR and API routes automatically.
+task extract-source-dev-routes
+  take source-text, like text
+
+  like list, like dev-route-entry
+
+  flex routes, like list, like dev-route-entry
+    make list
+  flex current-pattern, ''
+  flex current-has-method, false
+
+  walk split(source-text, '\n')
+    take raw-line, like text
+    firm trimmed, trim(raw-line)
+
+    fork test, starts-with(trimmed, 'hook /')
+      hold
+        fork test, and(is-unequal(current-pattern, ''), not(current-has-method))
+          hold
+            flex default-kind, 'ssr'
+            fork test, starts-with(current-pattern, '/api')
+              hold
+                save default-kind, 'api'
+            routes.push(make-dev-route('GET', current-pattern, default-kind, current-pattern))
+        firm after-hook, trim(substring(trimmed, 5))
+        firm space-at, index-of(after-hook, ' ', 0)
+        flex route-path, after-hook
+        fork test, is-minimum(space-at, 0)
+          hold
+            save route-path, substring(after-hook, 0, space-at)
+        save current-pattern, normalize-request-path(route-path)
+        save current-has-method, false
+        turn next
+
+    fork test, is-unequal(current-pattern, '')
+      hold
+        fork test
+          and not(starts-with(raw-line, ' '))
+            and(is-unequal(trimmed, ''), not(starts-with(trimmed, '#')))
+          hold
+            fork test, not(current-has-method)
+              hold
+                flex fallback-kind, 'ssr'
+                fork test, starts-with(current-pattern, '/api')
+                  hold
+                    save fallback-kind, 'api'
+                routes.push(make-dev-route('GET', current-pattern, fallback-kind, current-pattern))
+            save current-pattern, ''
+            save current-has-method, false
+            turn next
+
+        flex detected-verb, ''
+        fork test, or(is-equal(trimmed, 'task get'), starts-with(trimmed, 'task get '))
+          hold
+            save detected-verb, 'GET'
+        fork test, or(is-equal(trimmed, 'task post'), starts-with(trimmed, 'task post '))
+          hold
+            save detected-verb, 'POST'
+        fork test, or(is-equal(trimmed, 'task put'), starts-with(trimmed, 'task put '))
+          hold
+            save detected-verb, 'PUT'
+        fork test, or(is-equal(trimmed, 'task patch'), starts-with(trimmed, 'task patch '))
+          hold
+            save detected-verb, 'PATCH'
+        fork test, or(is-equal(trimmed, 'task delete'), starts-with(trimmed, 'task delete '))
+          hold
+            save detected-verb, 'DELETE'
+
+        fork test, is-unequal(detected-verb, '')
+          hold
+            save current-has-method, true
+            flex entry-kind, 'ssr'
+            fork test
+              or starts-with(current-pattern, '/api')
+                is-unequal(detected-verb, 'GET')
+              hold
+                save entry-kind, 'api'
+            routes.push(make-dev-route(detected-verb, current-pattern, entry-kind, '{detected-verb} {current-pattern}'))
+
+  fork test, and(is-unequal(current-pattern, ''), not(current-has-method))
+    hold
+      flex tail-kind, 'ssr'
+      fork test, starts-with(current-pattern, '/api')
+        hold
+          save tail-kind, 'api'
+      routes.push(make-dev-route('GET', current-pattern, tail-kind, current-pattern))
+
+  back routes

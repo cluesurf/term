@@ -204,6 +204,7 @@ load @term/base/list
 # was
 load ../bundle/bundling
   find bundle-options, name bundle-asked
+  find bundle-ask
   find build-bundle
   find notes-said
 
@@ -229,10 +230,12 @@ load ../bundle/bundling/pin
 # its own beside boot.ts (decision 152, item 1283)
 # 14: route entry split for browser bundling strips server-only loads/actions and
 # wires initial-data hydration + RPC stubs
+# 15: external browser source maps (`boot.js.map`) emitted by default via esbuild
+# `--sourcemap`
 task boot-cache-epoch
   like text
 
-  back '14'
+  back '15'
 
 # what `build-client-bundle` is handed, as the original's one input record
 form client-ask
@@ -241,6 +244,7 @@ form client-ask
   link project-root, like text
   link install-root, like text
   link prod, like boolean
+  link source-map, like boolean, fall true
 
 # the browser bundle: minified in prod for the smallest payload. Its
 # fields in the original's order: the cache key holds it as JSON
@@ -249,6 +253,7 @@ form client-config
   link format, like text
   link platform, like text
   link minify, like boolean
+  link source-map, like boolean, fall true
 
 # lines joined with a line break
 task boot-joined-lines
@@ -258,7 +263,7 @@ task boot-joined-lines
 
   back list-join(parts, '\n')
 
-# the config as `JSON.stringify` wrote the record: its four fields in their order
+# the config as `JSON.stringify` wrote the record: its five fields in their order
 task client-config-json
   take config, like client-config
 
@@ -269,7 +274,37 @@ task client-config-json
   json-set(shown, 'format', json-text(config.format))
   json-set(shown, 'platform', json-text(config.platform))
   json-set(shown, 'minify', json-boolean(config.minify))
+  json-set(shown, 'sourceMap', json-boolean(config.source-map))
   back json-stringify(shown)
+
+# Build the esbuild `bundle-input` options for the browser client bundle,
+# enabling external browser source maps (`--sourcemap`) whenever `source-map` is
+# true.
+task client-bundle-options-for
+  take entry-file, like text
+  take output-file, like text
+  take production, like boolean
+  take source-map, like boolean, fall true
+
+  like bundle-ask
+
+  flex entries, make list
+  entries.push(entry-file)
+  flex asked, bundle-asked(entries)
+  save asked.outfile, output-file
+  save asked.bundle, true
+  save asked.format, 'esm'
+  save asked.platform, 'browser'
+  save asked.minify, production
+  save asked.metafile, true
+  save asked.externals, boot-bare-externals()
+
+  fork test, source-map
+    hold
+      save asked.sourcemap, 'external'
+    miss
+      save asked.sourcemap, ''
+  back asked
 
 # a text written whole, or a raise naming the file, where writeFileSync threw
 task write-bundle-file
@@ -1065,6 +1100,7 @@ task bundle-compiled
       bind format, 'esm'
       bind platform, 'browser'
       bind minify, opts.prod
+      bind source-map, opts.source-map
   flex calls, 'entry: import and call boot'
 
   fork test, runs
@@ -1084,15 +1120,17 @@ task bundle-compiled
   flex build-dir, path-join(opts.app-dir, 'build')
   make-folder(build-dir)
   flex out-file, path-join(build-dir, 'boot.js')
+  flex out-sourcemap, path-join(build-dir, 'boot.js.map')
   flex map-file, path-join(build-dir, 'import-map.json')
   flex stamp-file, path-join(build-dir, '.boot.js.key')
 
   # the stamp is the content hash of the last-built bundle: if it matches,
-  # build/boot.js is already current
+  # build/boot.js (and build/boot.js.map when enabled) is already current
   flex current, false
   fork test, and(path-exists(out-file), path-exists(stamp-file))
     hold
-      save current, is-equal(read-whole(stamp-file), key)
+      flex sourcemap-ready, or(not(opts.source-map), path-exists(out-sourcemap))
+      save current, and(is-equal(read-whole(stamp-file), key), sourcemap-ready)
   fork test, current
     hold
       flex facts, make list
@@ -1109,8 +1147,12 @@ task bundle-compiled
       client-parts.push(key)
       flex cache-out, project-home(opts.project-root, client-parts)
       flex cache-file, path-join(cache-out, 'boot.js')
+      flex cache-sourcemap, path-join(cache-out, 'boot.js.map')
       flex cache-map, path-join(cache-out, 'import-map.json')
-      fork test, not(path-exists(cache-file))
+      flex cache-ready
+        and path-exists(cache-file)
+          or(not(opts.source-map), path-exists(cache-sourcemap))
+      fork test, not(cache-ready)
         hold
           make-folder(cache-out)
           write-bundle-file path-join(cache-out, 'boot.ts')
@@ -1121,16 +1163,11 @@ task bundle-compiled
           # drops every task nothing reaches (guides: applications/web, 2026-10-04)
           flex entry-file, path-join(cache-out, 'entry.ts')
           write-bundle-file(entry-file, client-entry-text(runs))
-          flex entries, make list
-          entries.push(entry-file)
-          flex asked, bundle-asked(entries)
-          save asked.outfile, cache-file
-          save asked.bundle, true
-          save asked.format, 'esm'
-          save asked.platform, 'browser'
-          save asked.minify, opts.prod
-          save asked.metafile, true
-          save asked.externals, boot-bare-externals()
+          flex asked
+            client-bundle-options-for entry-file
+              cache-file
+              opts.prod
+              opts.source-map
           flex built, build-bundle(asked)
           # a failed build raises its notes, as the JS API's build raised, and
           # build-client-bundle warns with them
@@ -1140,6 +1177,9 @@ task bundle-compiled
           write-bundle-file cache-map
             boot-import-map(boot-kept-externals(json-parse(built.meta)))
       copy-file(cache-file, out-file)
+      fork test, and(opts.source-map, path-exists(cache-sourcemap))
+        hold
+          copy-file(cache-sourcemap, out-sourcemap)
       fork test, path-exists(cache-map)
         hold
           copy-file(cache-map, map-file)

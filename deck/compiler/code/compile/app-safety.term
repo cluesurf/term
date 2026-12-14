@@ -1,0 +1,1400 @@
+# Static web-safety diagnostic analyzer for Term full-stack applications.
+#
+# Enforces all five static web-safety diagnostic families at build time:
+#
+# 1. Browser reachability and secret leak (`web-safety/browser-secret-leak`)
+# 2. Missing policy or row-scope (`web-safety/missing-policy-or-row-scope`)
+# 3. Write-path invariants (`web-safety/unsafe-write-path`)
+# 4. Route and hydration contracts (`web-safety/hydration-contract-mismatch`,
+#    `web-safety/static-private-loader`)
+# 5. Non-escaping transaction/request scope and mutating prefetch
+#    (`web-safety/escaping-scope`, `web-safety/mutating-prefetch`)
+load @term/base/list
+  find list
+  find get
+  find join
+  find contains
+  find sort
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/ordering
+  find ordering
+
+load @term/base/text
+  find ends-with
+  find contains, name text-contains
+  find to-lower-case
+
+load @term/base/json
+  find format, name json-stringify
+  find from-text, name json-from-text
+
+load ../check/eliminate
+  find utf16-order
+
+load ./node
+  find expression
+  find statement
+  find type
+  find statement-span
+
+load ./node-query
+  find variable-name-of
+  find file-of-statement
+
+load ./node-reach
+  find reach-statements
+  find reach-expression
+
+load ./type-text
+  find type-key
+
+load ./native-env
+  find native-env
+
+load ./capability-ledger
+  find build-capability-ledger
+  find browser-forbidden-capabilities
+  find is-server-only-capability-module
+
+load ./app-graph
+  find application-graph
+  find model-node
+  find find-model-node
+
+# ---- diagnostic records ----
+form safety-severity
+  case error
+  case warning
+
+form safety-diagnostic
+  link code, like text
+  link family, like text
+  link severity, like safety-severity
+  link subject, like text
+  link message, like text
+  link remediation, like text
+  link source-file, like text
+  link source-line, like number
+
+form safety-report
+  link ok, like boolean
+  link error-count, like number
+  link warning-count, like number
+  link diagnostics, like list, like safety-diagnostic
+
+# ---- internal AST and call-graph helpers ----
+task severity-text
+  take severity, like safety-severity
+
+  like text
+
+  mark private
+
+  sift severity
+    case error
+      back 'error'
+    case warning
+      back 'warning'
+
+task quote-safety-json
+  take value, like text
+
+  like text
+
+  mark private
+
+  back json-stringify(json-from-text(value))
+
+task boolean-safety-json
+  take flag, like boolean
+
+  like text
+
+  mark private
+
+  fork test, flag
+    hold
+      back 'true'
+  back 'false'
+
+task statement-line
+  take item, like statement
+
+  like number
+
+  mark private
+
+  firm location, statement-span(item)
+  back location.start.line
+
+task callee-name-from-expression
+  take candidate, like expression
+
+  like text
+
+  mark private
+
+  sift candidate
+    case variable
+      back name
+    case member
+      back name
+    miss
+      back ''
+
+task callee-owner-from-expression
+  take candidate, like expression
+
+  like text
+
+  mark private
+
+  sift candidate
+    case member
+      back variable-name-of(target)
+    miss
+      back ''
+
+task string-literal-from-expression
+  take candidate, like expression
+
+  like text
+
+  mark private
+
+  sift candidate
+    case string
+      back value
+    miss
+      back ''
+
+task build-function-index
+  take program, like list, like statement
+
+  like hash
+    like text
+    like statement
+
+  mark private
+
+  flex index
+    like hash
+      like text
+      like statement
+    make hash
+  walk program
+    take item
+    sift item
+      case function
+        save index.{name}, item
+      miss
+        flex ignored, 0
+  back index
+
+task build-view-index
+  take program, like list, like statement
+
+  like hash
+    like text
+    like statement
+
+  mark private
+
+  flex index
+    like hash
+      like text
+      like statement
+    make hash
+  walk program
+    take item
+    sift item
+      case view
+        save index.{name}, item
+      miss
+        flex ignored, 0
+  back index
+
+task collect-direct-callees-of-statements
+  take statements, like list, like statement
+
+  like list, like text
+
+  mark private
+
+  flex skip-fields, like list, like text
+    make list
+  skip-fields.push('span')
+  skip-fields.push('type')
+  firm reached, reach-statements(statements, skip-fields)
+  flex callees, like list, like text
+    make list
+  walk reached.expressions
+    take item
+    sift item
+      case call
+        firm called, callee-name-from-expression(callee)
+        fork test, and(is-unequal(called, ''), not(callees.contains(called)))
+          hold
+            callees.push(called)
+        firm owner, callee-owner-from-expression(callee)
+        fork test, and(is-unequal(owner, ''), not(callees.contains(owner)))
+          hold
+            callees.push(owner)
+      case variable
+        fork test, and(is-unequal(name, ''), not(callees.contains(name)))
+          hold
+            callees.push(name)
+      miss
+        flex ignored, 0
+  back callees
+
+task collect-transitive-names-into
+  take start-name, like text
+  take functions
+    like hash
+      like text
+      like statement
+  take views
+    like hash
+      like text
+      like statement
+  take visited
+    like hash
+      like text
+      like boolean
+  take collected
+    like hash
+      like text
+      like boolean
+
+  like void
+
+  mark private
+  mark roam
+
+  fork test, or(is-equal(start-name, ''), visited.has(start-name))
+    hold
+      back
+  save visited.{start-name}, true
+  save collected.{start-name}, true
+
+  flex single, like list, like statement
+    make list
+  fork test, functions.has(start-name)
+    hold
+      single.push(functions.get(start-name))
+  fork test, views.has(start-name)
+    hold
+      single.push(views.get(start-name))
+  fork test, is-equal(single.length, 0)
+    hold
+      back
+
+  firm direct, collect-direct-callees-of-statements(single)
+  walk direct
+    take target-name
+    save collected.{target-name}, true
+    fork test, or(functions.has(target-name), views.has(target-name))
+      hold
+        collect-transitive-names-into(target-name, functions, views, visited, collected)
+
+task transitive-symbol-set
+  take start-name, like text
+  take functions
+    like hash
+      like text
+      like statement
+  take views
+    like hash
+      like text
+      like statement
+
+  like hash
+    like text
+    like boolean
+
+  mark private
+
+  flex visited
+    like hash
+      like text
+      like boolean
+    make hash
+  flex collected
+    like hash
+      like text
+      like boolean
+    make hash
+  collect-transitive-names-into(start-name, functions, views, visited, collected)
+  back collected
+
+task set-has-any
+  take symbols
+    like hash
+      like text
+      like boolean
+  take candidates, like list, like text
+
+  like boolean
+
+  mark private
+
+  walk candidates
+    take candidate
+    fork test, symbols.has(candidate)
+      hold
+        back true
+  back false
+
+task make-error-diagnostic
+  take code, like text
+  take family, like text
+  take subject, like text
+  take message, like text
+  take remediation, like text
+  take source-file, like text
+  take source-line, like number
+
+  like safety-diagnostic
+
+  mark private
+
+  back
+    make safety-diagnostic
+      bind code, code
+      bind family, family
+      bind severity, make safety-severity.error
+      bind subject, subject
+      bind message, message
+      bind remediation, remediation
+      bind source-file, source-file
+      bind source-line, source-line
+
+task compare-safety-diagnostics
+  take left, like safety-diagnostic
+  take right, like safety-diagnostic
+
+  like ordering
+
+  mark private
+
+  fork test, is-unequal(left.code, right.code)
+    hold
+      back utf16-order(left.code, right.code)
+  fork test, is-unequal(left.subject, right.subject)
+    hold
+      back utf16-order(left.subject, right.subject)
+  back utf16-order(left.message, right.message)
+
+# ---- family 1: browser reachability and secret leak ----
+task is-server-only-module-name
+  take module-path, like text
+
+  like boolean
+
+  mark private
+
+  firm lowered, to-lower-case(module-path)
+  back
+    or is-server-only-capability-module(module-path)
+      or
+        or(text-contains(lowered, 'postgres'), text-contains(lowered, 'sqlite'))
+        or
+          or(text-contains(lowered, 'session-store'), text-contains(lowered, 'scope/settings'))
+          or(text-contains(lowered, 'node:fs'), text-contains(lowered, 'child_process'))
+
+task is-server-only-symbol-name
+  take symbol-name, like text
+
+  like boolean
+
+  mark private
+
+  firm lowered, to-lower-case(symbol-name)
+  back
+    or
+      or
+        or(is-equal(lowered, 'open-postgres'), is-equal(lowered, 'query-postgres'))
+        or(is-equal(lowered, 'execute-postgres'), is-equal(lowered, 'postgres-pool'))
+      or
+        or
+          or(is-equal(lowered, 'open-sqlite'), is-equal(lowered, 'query-sqlite'))
+          or(is-equal(lowered, 'create-session'), is-equal(lowered, 'read-session'))
+        or
+          or(is-equal(lowered, 'revoke-session'), is-equal(lowered, 'rotate-session'))
+          or
+            or(is-equal(lowered, 'secret-setting'), is-equal(lowered, 'read-secret-setting'))
+            or(is-equal(lowered, 'require-secret'), is-equal(lowered, 'session-store'))
+
+task is-secret-field-access-name
+  take field-name, like text
+
+  like boolean
+
+  mark private
+
+  firm lowered, to-lower-case(field-name)
+  back
+    or
+      or(text-contains(lowered, 'password-hash'), text-contains(lowered, 'secret-key'))
+      or
+        or(text-contains(lowered, 'signing-key'), text-contains(lowered, 'private-key'))
+        or(text-contains(lowered, 'api-secret'), text-contains(lowered, 'token-hash'))
+
+# Select the subset of `program` reachable from client views and page components
+# (views, transitively reachable functions, and referenced native bindings).
+# When `program` defines no views or page components (pure client bundle), returns
+# all statements of `program`.
+task select-client-reachable-program
+  take program, like list, like statement
+  take graph, like application-graph
+
+  like list, like statement
+
+  firm functions, build-function-index(program)
+  firm views, build-view-index(program)
+
+  flex client-entries, like list, like text
+    make list
+  walk program
+    take item
+    sift item
+      case view
+        fork test, not(client-entries.contains(name))
+          hold
+            client-entries.push(name)
+      miss
+        flex ignored, 0
+  walk graph.pages
+    take page
+    fork test, and(is-unequal(page.component, ''), not(client-entries.contains(page.component)))
+      hold
+        client-entries.push(page.component)
+
+  flex selected, like list, like statement
+    make list
+  fork test, is-equal(client-entries.length, 0)
+    hold
+      walk program
+        take item
+        selected.push(item)
+      back selected
+
+  flex all-client-reachable
+    like hash
+      like text
+      like boolean
+    make hash
+  walk client-entries
+    take entry-name
+    firm reachable, transitive-symbol-set(entry-name, functions, views)
+    walk reachable.keys()
+      take reachable-name
+      save all-client-reachable.{reachable-name}, true
+
+  walk program
+    take item
+    sift item
+      case view
+        fork test, client-entries.contains(name)
+          hold
+            selected.push(item)
+      case function
+        fork test, all-client-reachable.has(name)
+          hold
+            selected.push(item)
+      case native
+        fork test, all-client-reachable.has(alias)
+          hold
+            selected.push(item)
+      miss
+        flex ignored, 0
+  back selected
+
+# Check family 1: server-only secrets, database pools, or session stores
+# reachable from browser views/client bundles or leaked via page loaders.
+task check-browser-secret-leaks
+  take program, like list, like statement
+  take graph, like application-graph
+  take target-environment, like native-env
+    fall make native-env.browser
+
+  like list, like safety-diagnostic
+
+  flex diagnostics, like list, like safety-diagnostic
+    make list
+  firm functions, build-function-index(program)
+  firm views, build-view-index(program)
+
+  # Map native server-only aliases declared in the program.
+  flex server-native-aliases
+    like hash
+      like text
+      like text
+    make hash
+  walk program
+    take item
+    sift item
+      case native
+        fork test, is-server-only-module-name(module)
+          hold
+            save server-native-aliases.{alias}, module
+      miss
+        flex ignored, 0
+
+  # Collect client-reachable symbols starting from every view and page component.
+  flex client-entries, like list, like text
+    make list
+  walk program
+    take item
+    sift item
+      case view
+        fork test, not(client-entries.contains(name))
+          hold
+            client-entries.push(name)
+      miss
+        flex ignored, 0
+  walk graph.pages
+    take page
+    fork test, and(is-unequal(page.component, ''), not(client-entries.contains(page.component)))
+      hold
+        client-entries.push(page.component)
+
+  flex reported-keys
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk client-entries
+    take entry-name
+    firm reachable, transitive-symbol-set(entry-name, functions, views)
+
+    # Check every reachable function or view body for server-only calls/aliases/secret fields.
+    flex inspected-statements, like list, like statement
+      make list
+    fork test, views.has(entry-name)
+      hold
+        inspected-statements.push(views.get(entry-name))
+    walk program
+      take item
+      sift item
+        case function
+          fork test, reachable.has(name)
+            hold
+              inspected-statements.push(item)
+        miss
+          flex ignored, 0
+
+    flex skip-fields, like list, like text
+      make list
+    skip-fields.push('span')
+    skip-fields.push('type')
+    firm reached, reach-statements(inspected-statements, skip-fields)
+
+    walk reached.expressions
+      take expression-item
+      sift expression-item
+        case call
+          firm called, callee-name-from-expression(callee)
+          firm owner, callee-owner-from-expression(callee)
+          fork test, or(is-server-only-symbol-name(called), server-native-aliases.has(owner))
+            hold
+              firm leak-target, called
+              firm dedupe, '{entry-name}::{leak-target}'
+              fork test, not(reported-keys.has(dedupe))
+                hold
+                  save reported-keys.{dedupe}, true
+                  diagnostics.push
+                    make-error-diagnostic
+                      'web-safety/browser-secret-leak'
+                      'browser-secret-leak'
+                      entry-name
+                      'Browser view "{entry-name}" transitively reaches server-only operation "{leak-target}".'
+                      'Move database, session-store, and secret access into a server route loader or "!" action.'
+                      ''
+                      1
+        case variable
+          fork test, or(server-native-aliases.has(name), is-server-only-symbol-name(name))
+            hold
+              firm dedupe, '{entry-name}::{name}'
+              fork test, not(reported-keys.has(dedupe))
+                hold
+                  save reported-keys.{dedupe}, true
+                  diagnostics.push
+                    make-error-diagnostic
+                      'web-safety/browser-secret-leak'
+                      'browser-secret-leak'
+                      entry-name
+                      'Browser view "{entry-name}" transitively references server-only binding "{name}".'
+                      'Keep server-only bindings inside server modules and pass projected data through a route loader.'
+                      ''
+                      1
+        case member
+          fork test, is-secret-field-access-name(name)
+            hold
+              firm dedupe, '{entry-name}::field::{name}'
+              fork test, not(reported-keys.has(dedupe))
+                hold
+                  save reported-keys.{dedupe}, true
+                  diagnostics.push
+                    make-error-diagnostic
+                      'web-safety/browser-secret-leak'
+                      'browser-secret-leak'
+                      entry-name
+                      'Browser view "{entry-name}" reads sensitive credential field "{name}".'
+                      'Project records to a public DTO on the server before returning data to browser views.'
+                      ''
+                      1
+        miss
+          flex ignored, 0
+
+  # Check page loaders returning raw models containing sensitive fields.
+  walk graph.pages
+    take page
+    fork test, is-unequal(page.loader-output-type, '')
+      hold
+        sift find-model-node(graph, page.loader-output-type)
+          case some
+            link output-model
+            fork test, output-model.has-sensitive-fields
+              hold
+                firm dedupe, 'loader::{page.path}::{output-model.name}'
+                fork test, not(reported-keys.has(dedupe))
+                  hold
+                    save reported-keys.{dedupe}, true
+                    diagnostics.push
+                      make-error-diagnostic
+                        'web-safety/browser-secret-leak'
+                        'browser-secret-leak'
+                        page.path
+                        'Page loader "{page.loader-name}" returns model "{output-model.name}" containing sensitive fields to browser route "{page.path}".'
+                        'Return a projected public view model that omits password hashes, tokens, and secrets.'
+                        page.source-file
+                        page.source-line
+          case none
+            flex ignored, 0
+
+  # Cross-check capability ledger on browser-reachable statements only (never
+  # flagging server-only route handlers or loaders when analyzing a full-stack program).
+  firm client-program, select-client-reachable-program(program, graph)
+  firm ledger, build-capability-ledger(client-program, target-environment)
+  walk browser-forbidden-capabilities(ledger)
+    take forbidden
+    firm dedupe, 'capability::{forbidden.module}::{forbidden.operation}'
+    fork test, not(reported-keys.has(dedupe))
+      hold
+        save reported-keys.{dedupe}, true
+        diagnostics.push
+          make-error-diagnostic
+            'web-safety/browser-secret-leak'
+            'browser-secret-leak'
+            forbidden.operation
+            'Browser target reaches server-only capability "{forbidden.operation}" from "{forbidden.module}".'
+            'Move "{forbidden.operation}" behind a server loader or typed "!" action endpoint.'
+            forbidden.source-file
+            forbidden.source-line
+
+  back diagnostics
+
+# ---- family 2: missing policy or row-scope ----
+task policy-gate-names
+  like list, like text
+
+  mark private
+
+  flex names, like list, like text
+    make list
+  names.push('evaluate-policy')
+  names.push('require-policy')
+  names.push('authorize')
+  names.push('check-policy')
+  names.push('require-membership')
+  names.push('require-permission')
+  names.push('enforce-policy')
+  names.push('verify-access')
+  names.push('require-actor')
+  names.push('require-role')
+  back names
+
+task row-scope-names
+  like list, like text
+
+  mark private
+
+  flex names, like list, like text
+    make list
+  names.push('build-row-scope')
+  names.push('apply-row-scope')
+  names.push('row-scope')
+  names.push('scope-by-workspace')
+  names.push('scope-by-tenant')
+  names.push('require-workspace-scope')
+  names.push('enforce-row-scope')
+  names.push('with-tenant-scope')
+  names.push('filter-by-workspace')
+  back names
+
+# Check family 2: tenant-scoped endpoints must invoke both a policy check and a
+# tenant row-scope predicate before accessing tenant-scoped models.
+task check-missing-policy-or-row-scope
+  take program, like list, like statement
+  take graph, like application-graph
+
+  like list, like safety-diagnostic
+
+  flex diagnostics, like list, like safety-diagnostic
+    make list
+  firm functions, build-function-index(program)
+  firm views, build-view-index(program)
+  firm policy-names, policy-gate-names()
+  firm scope-names, row-scope-names()
+
+  walk graph.endpoints
+    take endpoint
+    fork test, or(not(endpoint.tenant-scoped), endpoint.public-access)
+      hold
+        turn next
+
+    firm reachable, transitive-symbol-set(endpoint.handler-name, functions, views)
+    firm has-policy, set-has-any(reachable, policy-names)
+    firm has-row-scope, set-has-any(reachable, scope-names)
+
+    fork test, not(has-policy)
+      hold
+        diagnostics.push
+          make-error-diagnostic
+            'web-safety/missing-policy-or-row-scope'
+            'missing-policy-or-row-scope'
+            '{endpoint.method} {endpoint.path}'
+            'Tenant-scoped endpoint "{endpoint.method} {endpoint.path}" ({endpoint.handler-name}) lacks a policy authorization check.'
+            'Invoke `evaluate-policy` or `require-policy` for the authenticated actor before reading or mutating tenant records.'
+            endpoint.source-file
+            endpoint.source-line
+
+    fork test, not(has-row-scope)
+      hold
+        diagnostics.push
+          make-error-diagnostic
+            'web-safety/missing-policy-or-row-scope'
+            'missing-policy-or-row-scope'
+            '{endpoint.method} {endpoint.path}'
+            'Tenant-scoped endpoint "{endpoint.method} {endpoint.path}" ({endpoint.handler-name}) lacks a tenant row-scope predicate.'
+            'Bind every tenant query through `build-row-scope` or `apply-row-scope` scoped to the actor workspace.'
+            endpoint.source-file
+            endpoint.source-line
+
+  back diagnostics
+
+# ---- family 3: write-path invariants ----
+task validation-call-names
+  like list, like text
+
+  mark private
+
+  flex names, like list, like text
+    make list
+  names.push('validate')
+  names.push('validate-input')
+  names.push('validate-payload')
+  names.push('parse-body')
+  names.push('decode-validated')
+  names.push('check-schema')
+  names.push('verify-input')
+  names.push('assert-valid')
+  names.push('sanitize-input')
+  names.push('validate-form')
+  back names
+
+task csrf-origin-call-names
+  like list, like text
+
+  mark private
+
+  flex names, like list, like text
+    make list
+  names.push('verify-csrf')
+  names.push('require-csrf')
+  names.push('check-csrf')
+  names.push('verify-origin')
+  names.push('require-same-origin')
+  names.push('check-origin')
+  names.push('verify-csrf-token')
+  names.push('enforce-origin')
+  names.push('verify-webhook-signature')
+  back names
+
+task revision-idempotency-call-names
+  like list, like text
+
+  mark private
+
+  flex names, like list, like text
+    make list
+  names.push('conditional-update')
+  names.push('verify-revision-match')
+  names.push('require-if-match')
+  names.push('check-revision')
+  names.push('assert-revision')
+  names.push('with-idempotency-key')
+  names.push('require-idempotency-key')
+  names.push('check-idempotency')
+  names.push('compare-and-swap')
+  back names
+
+# Check family 3: state-changing (`POST`/`PUT`/`PATCH`/`DELETE` or `!` action)
+# routes must enforce input validation, CSRF/origin verification, and optimistic
+# revision or idempotency handling on versioned models.
+task check-unsafe-write-paths
+  take program, like list, like statement
+  take graph, like application-graph
+
+  like list, like safety-diagnostic
+
+  flex diagnostics, like list, like safety-diagnostic
+    make list
+  firm functions, build-function-index(program)
+  firm views, build-view-index(program)
+  firm validators, validation-call-names()
+  firm csrf-guards, csrf-origin-call-names()
+  firm revision-guards, revision-idempotency-call-names()
+
+  walk graph.endpoints
+    take endpoint
+    fork test, not(endpoint.mutating)
+      hold
+        turn next
+
+    firm reachable, transitive-symbol-set(endpoint.handler-name, functions, views)
+    firm has-payload, or(is-unequal(endpoint.request-model, ''), is-unequal(endpoint.request-type-key, ''))
+
+    fork test, and(has-payload, not(set-has-any(reachable, validators)))
+      hold
+        diagnostics.push
+          make-error-diagnostic
+            'web-safety/unsafe-write-path'
+            'unsafe-write-path'
+            '{endpoint.method} {endpoint.path}'
+            'Mutating endpoint "{endpoint.method} {endpoint.path}" ({endpoint.handler-name}) accepts a request payload without input validation.'
+            'Validate incoming fields with `validate-input` or `parse-body` before mutating application state.'
+            endpoint.source-file
+            endpoint.source-line
+
+    fork test, and(not(endpoint.public-access), not(set-has-any(reachable, csrf-guards)))
+      hold
+        diagnostics.push
+          make-error-diagnostic
+            'web-safety/unsafe-write-path'
+            'unsafe-write-path'
+            '{endpoint.method} {endpoint.path}'
+            'Mutating endpoint "{endpoint.method} {endpoint.path}" ({endpoint.handler-name}) lacks a CSRF or origin check.'
+            'Call `verify-csrf` or `verify-origin` (or `verify-webhook-signature` for signed webhooks) before performing writes.'
+            endpoint.source-file
+            endpoint.source-line
+
+    fork test, and(endpoint.requires-revision, not(set-has-any(reachable, revision-guards)))
+      hold
+        diagnostics.push
+          make-error-diagnostic
+            'web-safety/unsafe-write-path'
+            'unsafe-write-path'
+            '{endpoint.method} {endpoint.path}'
+            'Mutating endpoint "{endpoint.method} {endpoint.path}" ({endpoint.handler-name}) writes a versioned model without conditional update or idempotency guard.'
+            'Guard the mutation with `conditional-update`, `require-if-match`, or `with-idempotency-key` so stale writes return HTTP 412.'
+            endpoint.source-file
+            endpoint.source-line
+
+  back diagnostics
+
+# ---- family 4: route and hydration contract mismatch ----
+task private-loader-call-names
+  like list, like text
+
+  mark private
+
+  flex names, like list, like text
+    make list
+  names.push('read-session')
+  names.push('current-session')
+  names.push('require-session')
+  names.push('current-actor')
+  names.push('require-actor')
+  names.push('read-cookie')
+  names.push('get-cookie')
+  names.push('read-authorization-header')
+  names.push('session-store')
+  names.push('verify-session-cookie')
+  names.push('read-request-header')
+  back names
+
+task loader-uses-private-parameter
+  take loader-statement, like statement
+
+  like boolean
+
+  mark private
+
+  sift loader-statement
+    case function
+      walk params
+        take parameter
+        firm lowered, to-lower-case(parameter.name)
+        fork test
+          or
+            or(is-equal(lowered, 'session'), is-equal(lowered, 'actor'))
+            or(is-equal(lowered, 'principal'), text-contains(lowered, 'auth-token'))
+          hold
+            back true
+      back false
+    miss
+      back false
+
+# Check family 4: SSR loader output type must match client view input type, and
+# static-target pages must not invoke private or session-scoped loaders.
+task check-hydration-contracts
+  take program, like list, like statement
+  take graph, like application-graph
+
+  like list, like safety-diagnostic
+
+  flex diagnostics, like list, like safety-diagnostic
+    make list
+  firm functions, build-function-index(program)
+  firm views, build-view-index(program)
+  firm private-calls, private-loader-call-names()
+
+  walk graph.pages
+    take page
+    fork test, is-equal(page.loader-name, '')
+      hold
+        turn next
+
+    fork test, not(functions.has(page.loader-name))
+      hold
+        diagnostics.push
+          make-error-diagnostic
+            'web-safety/hydration-contract-mismatch'
+            'hydration-contract'
+            page.path
+            'Page "{page.path}" references undefined loader "{page.loader-name}".'
+            'Define loader task "{page.loader-name}" returning the exact type expected by view "{page.component}".'
+            page.source-file
+            page.source-line
+        turn next
+
+    fork test
+      and is-unequal(page.loader-output-type, '')
+        and(is-unequal(page.component-data-type, ''), is-unequal(page.loader-output-type, page.component-data-type))
+      hold
+        diagnostics.push
+          make-error-diagnostic
+            'web-safety/hydration-contract-mismatch'
+            'hydration-contract'
+            page.path
+            'SSR loader "{page.loader-name}" returns "{page.loader-output-type}" but view "{page.component}" on "{page.path}" expects "{page.component-data-type}".'
+            'Align the loader return type and view `data` parameter type so SSR and browser hydration share one contract.'
+            page.source-file
+            page.source-line
+
+    fork test, is-equal(page.render-mode, 'static')
+      hold
+        firm loader-statement, functions.get(page.loader-name)
+        firm reachable, transitive-symbol-set(page.loader-name, functions, views)
+        fork test, or(set-has-any(reachable, private-calls), loader-uses-private-parameter(loader-statement))
+          hold
+            diagnostics.push
+              make-error-diagnostic
+                'web-safety/static-private-loader'
+                'hydration-contract'
+                page.path
+                'Static page "{page.path}" uses private or session-scoped loader "{page.loader-name}".'
+                'Either remove session/cookie reads from the static loader or change the page render mode from `static` to `dynamic`.'
+                page.source-file
+                page.source-line
+
+  back diagnostics
+
+# ---- family 5: escaping scope and mutating prefetch ----
+task is-scoped-handle-name
+  take candidate-name, like text
+
+  like boolean
+
+  mark private
+
+  firm lowered, to-lower-case(candidate-name)
+  back
+    or
+      or
+        or(is-equal(lowered, 'transaction'), text-contains(lowered, 'transaction-scope'))
+        or(is-equal(lowered, 'request-scope'), is-equal(lowered, 'request-context'))
+      or
+        or(is-equal(lowered, 'unit-of-work'), text-contains(lowered, 'db-transaction'))
+        or(is-equal(lowered, 'scoped-connection'), is-equal(lowered, 'tx-scope'))
+
+task is-scoped-handle-type
+  take maybe-type, like maybe, like type
+
+  like boolean
+
+  mark private
+
+  sift maybe-type
+    case some
+      link declared-type
+      firm key, to-lower-case(type-key(declared-type))
+      back
+        or
+          or(text-contains(key, 'transaction'), text-contains(key, 'request-scope'))
+          or(text-contains(key, 'request-context'), text-contains(key, 'unit-of-work'))
+    case none
+      back false
+
+task is-detached-launcher-name
+  take callee-name, like text
+
+  like boolean
+
+  mark private
+
+  firm lowered, to-lower-case(callee-name)
+  back
+    or
+      or
+        or(is-equal(lowered, 'spawn'), is-equal(lowered, 'spawn-task'))
+        or(is-equal(lowered, 'enqueue-job'), is-equal(lowered, 'schedule-job'))
+      or
+        or(is-equal(lowered, 'run-background'), is-equal(lowered, 'start-worker'))
+        or
+          or(is-equal(lowered, 'defer-detached'), is-equal(lowered, 'set-timeout'))
+          or(is-equal(lowered, 'set-interval'), is-equal(lowered, 'fork-background'))
+
+task expression-mentions-any-scope
+  take candidate, like expression
+  take scoped-names
+    like hash
+      like text
+      like boolean
+
+  like text
+
+  mark private
+
+  flex skip-fields, like list, like text
+    make list
+  skip-fields.push('span')
+  skip-fields.push('type')
+  firm reached, reach-expression(candidate, skip-fields)
+  walk reached.expressions
+    take item
+    sift item
+      case variable
+        fork test, scoped-names.has(name)
+          hold
+            back name
+      miss
+        flex ignored, 0
+  back ''
+
+task is-mutating-target-path
+  take target-path, like text
+  take graph, like application-graph
+
+  like boolean
+
+  mark private
+
+  fork test, ends-with(target-path, '!')
+    hold
+      back true
+  flex has-mutating, false
+  flex has-safe-get, false
+  walk graph.endpoints
+    take endpoint
+    fork test, is-equal(endpoint.path, target-path)
+      hold
+        fork test, endpoint.mutating
+          hold
+            save has-mutating, true
+        fork test, is-equal(endpoint.method, 'GET')
+          hold
+            save has-safe-get, true
+  back and(has-mutating, not(has-safe-get))
+
+# Check family 5: transaction and request scopes must not escape into detached
+# jobs or module globals, and `prefetch` must never target mutating endpoints.
+task check-escaping-scopes-and-prefetch
+  take program, like list, like statement
+  take graph, like application-graph
+
+  like list, like safety-diagnostic
+
+  flex diagnostics, like list, like safety-diagnostic
+    make list
+
+  # Collect module-level global bindings so assignments to globals are flagged.
+  flex module-globals
+    like hash
+      like text
+      like boolean
+    make hash
+  walk program
+    take item
+    sift item
+      case let
+        save module-globals.{name}, true
+      miss
+        flex ignored, 0
+
+  # 5a. Scan every function for escaping transaction or request scopes.
+  walk program
+    take item
+    sift item
+      case function
+        flex scoped-names
+          like hash
+            like text
+            like boolean
+          make hash
+        walk params
+          take parameter
+          fork test, or(is-scoped-handle-name(parameter.name), is-scoped-handle-type(parameter.type))
+            hold
+              save scoped-names.{parameter.name}, true
+        flex skip-fields, like list, like text
+          make list
+        skip-fields.push('span')
+        skip-fields.push('type')
+        firm reached, reach-statements(body, skip-fields)
+        walk reached.statements
+          take inner-statement
+          sift inner-statement
+            case let
+              link name, name local-name
+              link init, name local-init
+              link type, name local-type
+              fork test
+                or is-scoped-handle-name(local-name)
+                  or(is-scoped-handle-type(local-type), is-unequal(expression-mentions-any-scope(local-init, scoped-names), ''))
+                hold
+                  save scoped-names.{local-name}, true
+            miss
+              flex ignored, 0
+
+        # Check detached background launches capturing a scoped handle.
+        walk reached.expressions
+          take expression-item
+          sift expression-item
+            case call
+              firm called, callee-name-from-expression(callee)
+              fork test, is-detached-launcher-name(called)
+                hold
+                  walk args
+                    take call-argument
+                    firm leaked-handle, expression-mentions-any-scope(call-argument, scoped-names)
+                    fork test, is-unequal(leaked-handle, '')
+                      hold
+                        diagnostics.push
+                          make-error-diagnostic
+                            'web-safety/escaping-scope'
+                            'escaping-scope-and-prefetch'
+                            name
+                            'Scoped handle "{leaked-handle}" in "{name}" escapes into detached background call "{called}".'
+                            'Copy plain serializable identifiers before scheduling background work or write to the transactional outbox.'
+                            file-of-statement(item)
+                            statement-line(item)
+            miss
+              flex ignored, 0
+
+        # Check assignments into module-level globals.
+        walk reached.statements
+          take inner-statement
+          sift inner-statement
+            case assign
+              firm target-name, variable-name-of(target)
+              firm leaked-handle, expression-mentions-any-scope(value, scoped-names)
+              fork test, and(module-globals.has(target-name), is-unequal(leaked-handle, ''))
+                hold
+                  diagnostics.push
+                    make-error-diagnostic
+                      'web-safety/escaping-scope'
+                      'escaping-scope-and-prefetch'
+                      name
+                      'Scoped handle "{leaked-handle}" in "{name}" escapes into module-level global "{target-name}".'
+                      'Never store request or transaction scopes in module globals; pass them explicitly within the live request.'
+                      file-of-statement(item)
+                      statement-line(item)
+            case return
+              sift value
+                case some
+                  link returned-expression
+                  firm returned-handle, expression-mentions-any-scope(returned-expression, scoped-names)
+                  fork test
+                    and is-unequal(returned-handle, '')
+                      or(text-contains(to-lower-case(name), 'transaction'), text-contains(to-lower-case(name), 'scope'))
+                    hold
+                      diagnostics.push
+                        make-error-diagnostic
+                          'web-safety/escaping-scope'
+                          'escaping-scope-and-prefetch'
+                          name
+                          'Scoped handle "{returned-handle}" escapes by being returned from "{name}".'
+                          'Consume transaction and request scopes inside their enclosing lexical block and return plain values.'
+                          file-of-statement(item)
+                          statement-line(item)
+                case none
+                  flex ignored, 0
+            miss
+              flex ignored, 0
+      miss
+        flex ignored, 0
+
+  # 5b. Scan page prefetch targets and direct `prefetch(...)` calls for mutating endpoints.
+  flex seen-prefetches
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk graph.pages
+    take page
+    walk page.prefetch-targets
+      take target-path
+      fork test, is-mutating-target-path(target-path, graph)
+        hold
+          firm dedupe, '{page.path}::{target-path}'
+          fork test, not(seen-prefetches.has(dedupe))
+            hold
+              save seen-prefetches.{dedupe}, true
+              diagnostics.push
+                make-error-diagnostic
+                  'web-safety/mutating-prefetch'
+                  'escaping-scope-and-prefetch'
+                  page.path
+                  'Page "{page.path}" prefetches mutating endpoint "{target-path}".'
+                  'Only prefetch safe read-only GET routes; trigger mutating "!" actions strictly on explicit user submission.'
+                  page.source-file
+                  page.source-line
+
+  flex skip-fields, like list, like text
+    make list
+  skip-fields.push('span')
+  skip-fields.push('type')
+  firm whole-reached, reach-statements(program, skip-fields)
+  walk whole-reached.expressions
+    take expression-item
+    sift expression-item
+      case call
+        firm called, callee-name-from-expression(callee)
+        fork test
+          and or(is-equal(called, 'prefetch'), or(is-equal(called, 'prefetch-route'), is-equal(called, 'preload-route')))
+            is-above(args.length, 0)
+          hold
+            firm target-path, string-literal-from-expression(get(args, 0))
+            fork test, and(is-unequal(target-path, ''), is-mutating-target-path(target-path, graph))
+              hold
+                firm dedupe, 'call::{target-path}'
+                fork test, not(seen-prefetches.has(dedupe))
+                  hold
+                    save seen-prefetches.{dedupe}, true
+                    diagnostics.push
+                      make-error-diagnostic
+                        'web-safety/mutating-prefetch'
+                        'escaping-scope-and-prefetch'
+                        target-path
+                        'Call to `{called}` targets mutating endpoint "{target-path}".'
+                        'Restrict prefetch calls to safe idempotent GET pages or read endpoints.'
+                        ''
+                        1
+      miss
+        flex ignored, 0
+
+  back diagnostics
+
+# ---- combined analyzer and JSON formatter ----
+# Run all five static web-safety diagnostic families against `program` and
+# `graph`, returning a canonically sorted `safety-report`.
+task check-application-safety
+  take program, like list, like statement
+  take graph, like application-graph
+  take target-environment, like native-env
+    fall make native-env.browser
+
+  like safety-report
+
+  flex all-diagnostics, like list, like safety-diagnostic
+    make list
+
+  walk check-browser-secret-leaks(program, graph, target-environment)
+    take item
+    all-diagnostics.push(item)
+  walk check-missing-policy-or-row-scope(program, graph)
+    take item
+    all-diagnostics.push(item)
+  walk check-unsafe-write-paths(program, graph)
+    take item
+    all-diagnostics.push(item)
+  walk check-hydration-contracts(program, graph)
+    take item
+    all-diagnostics.push(item)
+  walk check-escaping-scopes-and-prefetch(program, graph)
+    take item
+    all-diagnostics.push(item)
+
+  firm sorted, sort(all-diagnostics, compare-safety-diagnostics)
+  flex errors, 0
+  flex warnings, 0
+  walk sorted
+    take diagnostic
+    sift diagnostic.severity
+      case error
+        save errors, add(errors, 1)
+      case warning
+        save warnings, add(warnings, 1)
+
+  back
+    make safety-report
+      bind ok, is-equal(errors, 0)
+      bind error-count, errors
+      bind warning-count, warnings
+      bind diagnostics, sorted
+
+task format-safety-diagnostic-json
+  take diagnostic, like safety-diagnostic
+
+  like text
+
+  mark private
+
+  flex parts, like list, like text
+    make list
+  parts.push('"code":{quote-safety-json(diagnostic.code)}')
+  parts.push('"family":{quote-safety-json(diagnostic.family)}')
+  parts.push('"severity":{quote-safety-json(severity-text(diagnostic.severity))}')
+  parts.push('"subject":{quote-safety-json(diagnostic.subject)}')
+  parts.push('"message":{quote-safety-json(diagnostic.message)}')
+  parts.push('"remediation":{quote-safety-json(diagnostic.remediation)}')
+  parts.push('"source_file":{quote-safety-json(diagnostic.source-file)}')
+  parts.push('"source_line":{diagnostic.source-line}')
+  back '\{{join(parts, ',')}\}'
+
+task format-safety-report-json
+  take report, like safety-report
+
+  like text
+
+  flex items, like list, like text
+    make list
+  walk report.diagnostics
+    take diagnostic
+    items.push(format-safety-diagnostic-json(diagnostic))
+  flex outer, like list, like text
+    make list
+  outer.push('"ok":{boolean-safety-json(report.ok)}')
+  outer.push('"error_count":{report.error-count}')
+  outer.push('"warning_count":{report.warning-count}')
+  outer.push('"diagnostics":[{join(items, ',')}]')
+  back '\{{join(outer, ',')}\}'

@@ -55,6 +55,9 @@ load @term/base/bytes
   find to-text, name bytes-to-text
   find length, name bytes-length
 
+load @term/base/clock
+  find now-monotonic
+
 load @term/base/log/event
   find log-error
   find no-log-error
@@ -1651,3 +1654,135 @@ task disconnect-buffer-stream
       save state.closed, true
       save state.writer.closed, true
       notify-buffer-close(state)
+
+# Terminal result of gracefully draining a live HTTP server.
+form drain-outcome
+  case drained
+  case timed-out
+    link remaining-in-flight, like number
+
+# Observable report returned by `drain(running, deadline-milliseconds)`:
+# distinguishes cleanly drained shutdowns from deadline timeouts where active
+# requests or writers remained in flight.
+form drain-report
+  link outcome, like drain-outcome
+  link completed-requests, like number
+  link remaining-in-flight, like number
+  link elapsed-milliseconds, like number
+  link rejected-during-drain, like number
+
+# Managed handle for a running HTTP server supporting graceful shutdown:
+# stops accepting new connections/requests before waiting for in-flight work up
+# to a monotonic deadline, then closes shared transport handles cleanly.
+form running-server
+  mark shared
+  link port, like number
+  link draining, like boolean
+  link closed, like boolean
+  link in-flight, like number
+  link completed-during-drain, like number
+  link rejected-during-drain, like number
+  link stop-accepting
+    like task
+      like void
+  link wait-idle
+    like task
+      mark async
+      take deadline-milliseconds, like number
+      like boolean
+  link force-close
+    like task
+      like void
+
+# Gracefully drain `running` up to `deadline-milliseconds`: stops accepting new
+# traffic first, waits for active in-flight requests to finish within the
+# monotonic deadline, then closes the transport and reports whether every active
+# request finished or how many remained in flight.
+task drain
+  mark async
+  take running, like running-server
+  take deadline-milliseconds, like number
+  like drain-report
+
+  fork test
+    hook test, running.closed
+    hold
+      back
+        make drain-report
+          bind outcome, make drained
+          bind completed-requests, running.completed-during-drain
+          bind remaining-in-flight, 0
+          bind elapsed-milliseconds, 0
+          bind rejected-during-drain, running.rejected-during-drain
+
+  firm started, now-monotonic().to-milliseconds()
+  flex safe-deadline, deadline-milliseconds
+
+  fork test
+    hook test, is-below(safe-deadline, 0)
+    hold
+      save safe-deadline, 0
+
+  save running.draining, true
+  running.stop-accepting()
+  firm became-idle, running.wait-idle(safe-deadline, wait true)
+  read became-idle
+
+  flex elapsed, subtract(now-monotonic().to-milliseconds(), started)
+
+  fork test
+    hook test, is-below(elapsed, 0)
+    hold
+      save elapsed, 0
+
+  firm remaining, running.in-flight
+  running.force-close()
+  save running.closed, true
+
+  fork test
+    hook test, is-equal(remaining, 0)
+    hold
+      back
+        make drain-report
+          bind outcome, make drained
+          bind completed-requests, running.completed-during-drain
+          bind remaining-in-flight, 0
+          bind elapsed-milliseconds, elapsed
+          bind rejected-during-drain, running.rejected-during-drain
+
+  back
+    make drain-report
+      bind outcome, make timed-out, bind remaining-in-flight, remaining
+      bind completed-requests, running.completed-during-drain
+      bind remaining-in-flight, remaining
+      bind elapsed-milliseconds, elapsed
+      bind rejected-during-drain, running.rejected-during-drain
+
+# Construct an in-memory `running-server` handle for deterministic drain testing
+# across every backend without opening a network socket.
+task make-managed-running-server
+  take port, like number
+  take stop-accepting
+    like task
+      like void
+  take wait-idle
+    like task
+      mark async
+      take deadline-milliseconds, like number
+      like boolean
+  take force-close
+    like task
+      like void
+  like running-server
+
+  back
+    make running-server
+      bind port, port
+      bind draining, false
+      bind closed, false
+      bind in-flight, 0
+      bind completed-during-drain, 0
+      bind rejected-during-drain, 0
+      bind stop-accepting, stop-accepting
+      bind wait-idle, wait-idle
+      bind force-close, force-close

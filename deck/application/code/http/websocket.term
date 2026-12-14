@@ -3,6 +3,7 @@
 #
 # Platform transports wrap proven ecosystem libraries with zero hand-rolled
 # RFC 6455 binary framing:
+#
 # - Node (`native/node/websocket`): `ws` (`WebSocketServer({ noServer: true })`
 #   hooked to `node:http` Server `'upgrade'` event)
 # - Cloudflare Workers (`native/cloudflare/websocket`): native `new WebSocketPair()`
@@ -507,3 +508,134 @@ task hub-count
   like number
 
   back length(hub.sockets)
+
+# Authorized WebSocket subscriber pairing a live socket with its principal,
+# workspace, topic, and last delivered replay cursor.
+form websocket-authorized-member
+  link socket, like websocket-socket
+  link workspace-identifier, like text
+  link account-identifier, like text
+  link topic, like text
+  link last-cursor, like number
+
+# Policy-checked WebSocket topic hub that tracks per-connection tenant/account
+# metadata and replay cursors, and checks an authorization predicate before
+# sending every frame.
+form websocket-topic-hub
+  mark shared
+  link members, like list, like websocket-authorized-member
+
+# Create an empty `websocket-topic-hub`.
+task make-websocket-topic-hub
+  like websocket-topic-hub
+
+  flex members, like list, like websocket-authorized-member
+    make list
+
+  back make websocket-topic-hub, bind members, members
+
+# Remove `socket` from `hub`.
+task topic-hub-leave
+  take hub, like websocket-topic-hub
+  take socket, like websocket-socket
+  like void
+
+  flex kept
+    filter hub.members
+      task keep-other-member
+        take entry, like websocket-authorized-member
+        like boolean
+
+        back is-unequal(entry.socket.id, socket.id)
+  save hub.members, kept
+
+# Register an already-authorized socket into `hub` for `(workspace-identifier,
+# topic)` starting at `initial-cursor`, automatically cleaning up on disconnect.
+task topic-hub-join
+  take hub, like websocket-topic-hub
+  take socket, like websocket-socket
+  take workspace-identifier, like text
+  take account-identifier, like text
+  take topic, like text
+  take initial-cursor, like number
+    fall 0
+  like void
+
+  hub.members.push
+    make websocket-authorized-member
+      bind socket, socket
+      bind workspace-identifier, workspace-identifier
+      bind account-identifier, account-identifier
+      bind topic, topic
+      bind last-cursor, initial-cursor
+
+  call on-close
+    bind socket, socket
+    bind handler
+      task auto-topic-leave
+        take code, like number
+        take reason, like text
+        like void
+
+        read code
+        read reason
+        topic-hub-leave(hub, socket)
+
+# Deliver a cursor-tagged message to every open member subscribed to
+# `(workspace-identifier, topic)` whose `allow-member(member)` policy check
+# still holds AND whose `last-cursor < cursor`. Members failing authorization
+# are evicted immediately. Returns the count of delivered sockets.
+task topic-hub-broadcast-authorized
+  take hub, like websocket-topic-hub
+  take workspace-identifier, like text
+  take topic, like text
+  take cursor, like number
+  take data, like text
+  take allow-member
+    like task
+      take member, like websocket-authorized-member
+      like boolean
+  like number
+
+  flex delivered, 0
+  flex next-members, like list, like websocket-authorized-member
+    make list
+
+  walk hub.members
+    take member
+    fork test, not(member.socket.open)
+      hold
+        code 0
+      miss
+        fork test, and(is-equal(member.workspace-identifier, workspace-identifier), is-equal(member.topic, topic))
+          hold
+            fork test, allow-member(member)
+              hold
+                flex updated-cursor, member.last-cursor
+                fork test, is-above(cursor, member.last-cursor)
+                  hold
+                    websocket-send(member.socket, data)
+                    save updated-cursor, cursor
+                    save delivered, add(delivered, 1)
+                next-members.push
+                  make websocket-authorized-member
+                    bind socket, member.socket
+                    bind workspace-identifier, member.workspace-identifier
+                    bind account-identifier, member.account-identifier
+                    bind topic, member.topic
+                    bind last-cursor, updated-cursor
+              miss
+                # Policy check revoked: close socket with 4403 and evict member.
+                websocket-close(member.socket, 4403, 'authorization-revoked')
+          miss
+            next-members.push(member)
+
+  save hub.members, next-members
+  back delivered
+
+# Count active members in `hub`.
+task topic-hub-count
+  take hub, like websocket-topic-hub
+  like number
+
+  back length(hub.members)

@@ -92,6 +92,34 @@ load @term/compiler/compile/separate-units
 load ../boot/entry-finding
   find find-project-root
 
+load ../boot/asset-building
+  find build-styles-detailed
+  find is-look-sheet-path
+  find style-build-result
+  find style-build-error
+
+load @term/base/path
+  find join, name path-join
+
+load @term/compiler/dev/unified-server
+  find dev-route-entry
+  find dev-route-match
+  find dev-request-target
+  find dev-asset-manifest
+  find unified-hmr-update
+  find make-dev-route
+  find classify-dev-request
+  find parse-asset-manifest
+  find resolve-manifest-asset
+  find extract-source-dev-routes
+  find unified-connected-payload
+  find unified-css-update-payload
+  find unified-error-list-payload
+  find unified-clear-error-payload
+  find unified-full-reload-payload
+  find unified-stamped-update-payload
+  find render-dev-html-shell
+
 load ../build/project-resolving
   find project-resolver
   find make-project-resolver
@@ -263,6 +291,11 @@ form dev-run
       like text
   link transform-count, like number
   link reused-transform-count, like number
+  link build-directory, like text
+  link project-root, like text
+  link last-error, like text
+  link build-id, like text
+  link stylesheets, like list, like text
 
 # build and transform telemetry for the dev server, exposed via `read-last-dev-stats`
 form dev-build-stats
@@ -313,8 +346,8 @@ form dev-server
       mark async
       like void
 
-# what the handler reads: the run, the hosts it answers, the entry's url, and
-# whether the shell calls `boot`
+# what the handler reads: the run, the hosts it answers, the entry's url, whether
+# the shell calls `boot`, and the registered SSR and API routes
 form dev-serve-state
   link run, like dev-run
   link allowed-hosts
@@ -323,6 +356,42 @@ form dev-serve-state
       like boolean
   link entry-url, like text
   link boot, like boolean
+  link routes, like list, like dev-route-entry
+  link ssr-renderer
+    like maybe
+      like task
+        take path, like text
+        take match, like dev-route-match
+        like text
+  link api-responder
+    like maybe
+      like task
+        take asked, like request
+        take match, like dev-route-match
+        like response
+
+# Typed options for `start-unified-dev-server` when callers supply explicit SSR
+# routes, API routes, custom renderers, or a prebuilt asset directory.
+form unified-dev-options
+  link root, like text
+  link entry, like text
+  link port, like number, fall 0
+  link environment, like text, fall 'browser'
+  link boot, like boolean, fall false
+  link build-directory, like text, fall ''
+  link routes, like list, like dev-route-entry
+  link ssr-renderer
+    like maybe
+      like task
+        take path, like text
+        take match, like dev-route-match
+        like text
+  link api-responder
+    like maybe
+      like task
+        take asked, like request
+        take match, like dev-route-match
+        like response
 
 # ---- options, messages, hosts and HTML ----
 # a text field of the options record, or `fallback` when absent or not text
@@ -568,26 +637,13 @@ task dev-shell
   take client, like text
   take entry, like text
   take boot, like boolean
+  take stylesheets, like list, like text
 
   like text
 
   mark private
 
-  flex lines, make list
-  lines.push('\<!doctype html>')
-  lines.push('\<html>')
-  lines.push('  <head><meta charset="utf-8" /><title>term dev</title></head>')
-  lines.push('  <body>')
-  lines.push('    <script type="module" src="{client}"></script>')
-  lines.push('    <script type="module" src="{entry}"></script>')
-
-  fork test, boot
-    hold
-      lines.push '    <script type="module">import \{ boot \} from "{entry}"; boot()</script>'
-  lines.push('  </body>')
-  lines.push('\</html>')
-  lines.push('')
-  back list-join(lines, '\n')
+  back render-dev-html-shell(client, entry, stylesheets, boot, 'term dev', '')
 
 # ---- serving ----
 task mod-prefix
@@ -605,6 +661,16 @@ task hmr-url
 
   back '/@seed/hmr'
 
+task unified-hmr-client-url
+  like text
+
+  back '/__hmr/client.mjs'
+
+task unified-hmr-stream-url
+  like text
+
+  back '/__hmr'
+
 # a stable served url per source file, the reverse kept for incoming requests
 task url-for-file
   take run, like dev-run
@@ -615,6 +681,31 @@ task url-for-file
   flex id, hash-text(file)
   hash-set(run.file-by-hash, id, file)
   back '{mod-prefix()}{id}.mjs'
+
+# Push one named (or unnamed when `event-name` is empty) SSE payload to every
+# connected client, dropping any closed streams cleanly.
+task broadcast-payload
+  take run, like dev-run
+  take event-name, like text
+  take data, like text
+
+  like void
+
+  flex kept, like list, like event-stream
+    make list
+  walk run.clients
+    take client, like event-stream
+    flex open, true
+    fork
+      mark unsafe
+      send-event(client, event-name, data)
+    halt take
+      take problem
+      save open, false
+    fork test, open
+      hold
+        kept.push(client)
+  save run.clients, kept
 
 # push one HMR message to every connected client
 task broadcast
@@ -628,24 +719,20 @@ task broadcast
   halt take
     take problem
     back
+  broadcast-payload(run, '', data)
 
-  # a write to a stream whose peer left raises: that stream is dropped, the others
-  # kept in their order
-  flex kept, like list, like event-stream
-    make list
-  walk run.clients
-    take client, like event-stream
-    flex open, true
-    fork
-      mark unsafe
-      send-event(client, '', data)
-    halt take
-      take problem
-      save open, false
-    fork test, open
-      hold
-        kept.push(client)
-  save run.clients, kept
+# Push a live CSS hot-swap event (`css-update`) to all connected SSE clients so
+# the browser runs `swapCss` with zero full reload.
+task broadcast-css-update
+  take run, like dev-run
+  take sheets, like list, like text
+
+  like void
+
+  save run.clock, add(run.clock, 1)
+  save run.build-id, '{run.clock}'
+  save run.last-error, ''
+  broadcast-payload(run, 'css-update', unified-css-update-payload(sheets, run.clock))
 
 # TypeScript to an ES module, as esbuild's `transformSync(code, \{ loader: 'ts',
 # format: 'esm' \})` answered it. A
@@ -1218,25 +1305,48 @@ task dev-build
     case separate-fallback
       back dev-build-whole(run, entry-file, source-text, project-root, cache, url-of)
 
-# start the dev server. `options` is the original's record: root, entry, and port,
-# env and boot when given. Answers
-# the port, a manual `update` (what the watcher calls) and `close`, once the port is
-# bound
-task start-dev-server
-  take options, like dynamic
+# Internal shared implementation for `start-dev-server` and
+# `start-unified-dev-server`: compiles ESM modules, discovers SSR and API
+# routes, builds scoped look stylesheets, serves `/base/` hashed static assets,
+# and pushes ESM/CSS HMR and Shadow-DOM error overlays over `/__hmr` and
+# `/@seed/hmr`.
+task start-dev-server-internal
+  take root-path, like text
+  take entry-path, like text
+  take port, like number
+  take environment, like text
+  take boot, like boolean
+  take build-directory-option, like text
+  take extra-routes, like list, like dev-route-entry
+  take ssr-renderer
+    like maybe
+      like task
+        take path, like text
+        take match, like dev-route-match
+        like text
+  take api-responder
+    like maybe
+      like task
+        take asked, like request
+        take match, like dev-route-match
+        like response
 
   like dev-server
 
   mark async
-  flex project-root, find-project-root(dev-option-text(options, 'root', ''))
-  flex env, dev-option-text(options, 'env', 'browser')
-  flex port, dev-option-number(options, 'port', 5173)
+  mark private
+
+  flex project-root, find-project-root(root-path)
+  flex build-directory, build-directory-option
+  fork test, is-equal(build-directory, '')
+    hold
+      save build-directory, path-join(project-root, 'build')
   flex bg, make-build-graph(project-root)
-  save bg.session.kept, make-kept-answers(make-project-resolver(project-root, env))
+  save bg.session.kept, make-kept-answers(make-project-resolver(project-root, environment))
 
   # canonicalize the entry so its graph-node id matches the watcher's realpath'd
   # change events
-  flex entry-file, resolve-real(dev-option-text(options, 'entry', ''))
+  flex entry-file, resolve-real(entry-path)
   flex file-by-hash
     like hash
       like text
@@ -1254,6 +1364,8 @@ task start-dev-server
       like text
       like text
     make hash
+  flex initial-stylesheets, like list, like text
+    make list
   flex run
     make dev-run
       bind graph, make-module-graph()
@@ -1262,11 +1374,16 @@ task start-dev-server
       bind file-by-hash, file-by-hash
       bind build-graph, bg
       bind compile-state, fresh-compile-state()
-      bind env, env
+      bind env, environment
       bind last-emitted-hash, last-emitted-hash
       bind transformed-code, transformed-code
       bind transform-count, 0
       bind reused-transform-count, 0
+      bind build-directory, build-directory
+      bind project-root, project-root
+      bind last-error, ''
+      bind build-id, '1'
+      bind stylesheets, initial-stylesheets
   save last-dev-stats.builds, 0
   save last-dev-stats.transforms, 0
   save last-dev-stats.reused-transforms, 0
@@ -1279,7 +1396,39 @@ task start-dev-server
   flex cache, process-cache(project-root)
   dev-build(run, entry-file, project-root, cache, '')
 
-  # recompile and decide the HMR action for a changed source file
+  # Compile any project look stylesheets into `build/style/*.css` on startup.
+  fork
+    mark unsafe
+    firm style-result, build-styles-detailed(project-root)
+    fork test, style-result.ok
+      hold
+        flex sheet-urls, like list, like text
+          make list
+        walk style-result.sheets
+          take logical, like text
+          sheet-urls.push('/base/{logical}')
+        save run.stylesheets, sheet-urls
+  halt take
+    take problem
+    flex style-ignored, problem
+
+  # Discover HTTP routes from the entry source and combine with caller routes.
+  flex routes, like list, like dev-route-entry
+    make list
+  walk extra-routes
+    take route-entry, like dev-route-entry
+    routes.push(route-entry)
+  fork
+    mark unsafe
+    firm entry-source, read-file(entry-file)
+    walk extract-source-dev-routes(entry-source)
+      take discovered, like dev-route-entry
+      routes.push(discovered)
+  halt take
+    take problem
+    flex route-ignored, problem
+
+  # recompile and decide the HMR action for a changed source or style file
   flex update
     task
       take file, like text
@@ -1295,6 +1444,38 @@ task start-dev-server
           hold
             save changed, resolve-real(file)
 
+        # Look stylesheet edits compile and hot-swap CSS over SSE with zero reload.
+        fork test, is-look-sheet-path(changed)
+          hold
+            firm styled, build-styles-detailed(project-root)
+            fork test, not(styled.ok)
+              hold
+                flex style-errors, like list, like text
+                  make list
+                walk styled.errors
+                  take item, like style-build-error
+                  style-errors.push(item.diagnostic.message)
+                fork test, is-equal(style-errors.length, 0)
+                  hold
+                    style-errors.push('style rebuild failed')
+                firm error-json, unified-error-list-payload(style-errors)
+                save run.last-error, error-json
+                broadcast-payload(run, 'error', error-json)
+                back make error, bind errors, style-errors
+            flex next-sheets, like list, like text
+              make list
+            walk styled.sheets
+              take logical, like text
+              next-sheets.push('/base/{logical}')
+            save run.stylesheets, next-sheets
+            save run.build-id, '{run.clock}'
+            fork test, is-unequal(run.last-error, '')
+              hold
+                save run.last-error, ''
+                broadcast-payload(run, 'clear-error', unified-clear-error-payload())
+            broadcast-payload(run, 'css-update', unified-css-update-payload(next-sheets, run.clock))
+            back make update, bind updates, make list
+
         # invalidate the changed module and everything that imports it, then recompile
         walk affected-modules(run.graph, changed)
           take id, like text
@@ -1305,8 +1486,15 @@ task start-dev-server
           hold
             # recovery: keep the running app on its last-good code and state, push an
             # error overlay instead of reloading
-            broadcast(run, dev-message-error(errors))
+            firm error-json, unified-error-list-payload(errors)
+            save run.last-error, error-json
+            broadcast-payload(run, '', error-json)
             back make error, bind errors, errors
+        save run.build-id, '{run.clock}'
+        fork test, is-unequal(run.last-error, '')
+          hold
+            save run.last-error, ''
+            broadcast-payload(run, 'clear-error', unified-clear-error-payload())
         flex answer, propagate-update(run.graph, changed)
 
         sift answer
@@ -1314,7 +1502,7 @@ task start-dev-server
             link found-updates
             # stamp each accepted module's url with its hmr timestamp so the client
             # re-imports a fresh copy
-            flex stamped, like list, like stamped-update
+            flex stamped, like list, like unified-hmr-update
               make list
             walk found-updates
               take one, like hmr-update
@@ -1326,35 +1514,26 @@ task start-dev-server
                 hold
                   save at, run.clock
               stamped.push
-                make stamped-update, bind(boundary, one.boundary), bind(accepted, one.accepted), bind timestamp, at
-            broadcast(run, dev-message-update(stamped))
+                make unified-hmr-update, bind(boundary, one.boundary), bind(accepted, one.accepted), bind timestamp, at
+            broadcast-payload(run, '', unified-stamped-update-payload(stamped))
           case full-reload
-            broadcast(run, dev-message-reload())
+            broadcast-payload(run, '', unified-full-reload-payload())
           case error
             link walk-errors
-            broadcast(run, dev-message-reload())
+            broadcast-payload(run, '', unified-full-reload-payload())
         back answer
       halt take
         take problem
         flex errors, like list, like text
           make list
         errors.push(problem.note)
-        broadcast(run, dev-message-error(errors))
+        firm error-json, unified-error-list-payload(errors)
+        save run.last-error, error-json
+        broadcast-payload(run, '', error-json)
         back make error, bind errors, errors
   # the served entry url (the browser loads this as the app root module)
   flex entry-url, url-for-file(run, entry-file)
-  # Only this machine may ask (native-dom-0018). A page anywhere on the web can
-  # point a name it controls at 127.0.0.1
-  # and then read this server as its own origin (DNS rebinding), and a cross-site
-  # page can open the HMR stream. So a
-  # request whose Host is not a loopback name is refused, and so is one whose Origin
-  # is some other site. `10.0.2.2` is
-  # how the Android emulator reaches this machine's loopback, and the iOS simulator
-  # shares the host's network.
-  # TERM_DEV_HOSTS (comma-separated) adds names, for a real device on the local
-  # network.
   flex allowed-hosts, dev-allowed-hosts()
-  flex boot, is-truthy(json-field(options, 'boot'))
 
   flex state
     make dev-serve-state
@@ -1362,6 +1541,9 @@ task start-dev-server
       bind allowed-hosts, allowed-hosts
       bind entry-url, entry-url
       bind boot, boot
+      bind routes, routes
+      bind ssr-renderer, ssr-renderer
+      bind api-responder, api-responder
   # loopback only: nothing on the network can reach it at all, whatever it sends as
   # Host
   flex server
@@ -1409,6 +1591,51 @@ task start-dev-server
       bind update, update
       bind close, close
 
+# start the dev server. `options` is the original's record: root, entry, and port,
+# env and boot when given. Answers the port, a manual `update` (what the watcher
+# calls) and `close`, once the port is bound
+task start-dev-server
+  take options, like dynamic
+
+  like dev-server
+
+  mark async
+
+  flex empty-routes, like list, like dev-route-entry
+    make list
+  back
+    start-dev-server-internal
+      bind root-path, dev-option-text(options, 'root', '')
+      bind entry-path, dev-option-text(options, 'entry', '')
+      bind port, dev-option-number(options, 'port', 5173)
+      bind environment, dev-option-text(options, 'env', 'browser')
+      bind boot, is-truthy(json-field(options, 'boot'))
+      bind build-directory-option, dev-option-text(options, 'buildDir', '')
+      bind extra-routes, empty-routes
+      bind ssr-renderer, make none
+      bind api-responder, make none
+
+# Start the unified dev server with typed options including explicit deep SSR
+# routes, API endpoints, custom SSR/API responders, and static asset directory.
+task start-unified-dev-server
+  take options, like unified-dev-options
+
+  like dev-server
+
+  mark async
+
+  back
+    start-dev-server-internal
+      bind root-path, options.root
+      bind entry-path, options.entry
+      bind port, options.port
+      bind environment, options.environment
+      bind boot, options.boot
+      bind build-directory-option, options.build-directory
+      bind extra-routes, options.routes
+      bind ssr-renderer, options.ssr-renderer
+      bind api-responder, options.api-responder
+
 # the guard's refusal of a request, or the empty text when it may be answered. Only
 # this machine may ask
 # (native-dom-0018): a request whose Host is not a loopback name is refused, and so
@@ -1444,9 +1671,148 @@ task dev-refusal
           back 'refused: a page from {origin} may not read the dev server'
   back ''
 
-# one request answered, as hono's routes answered it: the guard, then GET of a
-# module, the client, the event stream
-# and the shell, else 404
+task dev-read-build-id
+  take run, like dev-run
+
+  like text
+
+  mark private
+
+  firm id-file, path-join(run.build-directory, '__id')
+
+  fork test, path-exists(id-file)
+    hold
+      fork
+        mark unsafe
+        back text-trim(read-file(id-file))
+      halt take
+        take problem
+        back run.build-id
+  back run.build-id
+
+task dev-read-manifest
+  take build-directory, like text
+
+  like dev-asset-manifest
+
+  mark private
+
+  firm manifest-file, path-join(build-directory, 'asset-manifest.json')
+
+  fork test, path-exists(manifest-file)
+    hold
+      fork
+        mark unsafe
+        back parse-asset-manifest(read-file(manifest-file))
+      halt take
+        take problem
+        back parse-asset-manifest('')
+  back parse-asset-manifest('')
+
+task dev-serve-static-asset
+  take run, like dev-run
+  take relative-path, like text
+  take content-type, like text
+  take is-hashed, like boolean
+
+  like response
+
+  mark private
+
+  firm manifest, dev-read-manifest(run.build-directory)
+  firm resolved-relative, resolve-manifest-asset(manifest, relative-path)
+
+  fork test, is-equal(resolved-relative, '')
+    hold
+      back dev-answer(404, 'text/plain; charset=UTF-8', '404 Not Found')
+  flex candidate, path-join(run.build-directory, resolved-relative)
+
+  fork test, not(path-exists(candidate))
+    hold
+      firm direct-candidate, path-join(run.build-directory, relative-path)
+      fork test, path-exists(direct-candidate)
+        hold
+          save candidate, direct-candidate
+        miss
+          firm public-candidate, path-join(path-join(run.project-root, 'public'), relative-path)
+          fork test, path-exists(public-candidate)
+            hold
+              save candidate, public-candidate
+            miss
+              back dev-answer(404, 'text/plain; charset=UTF-8', '404 Not Found')
+  fork
+    mark unsafe
+    firm body, read-file(candidate)
+    flex reply, dev-answer(200, content-type, body)
+    fork test, is-hashed
+      hold
+        save reply, with-header(reply, 'cache-control', 'public, max-age=31536000, immutable')
+      miss
+        save reply, with-header(reply, 'cache-control', 'no-store')
+    back reply
+  halt take
+    take problem
+    back dev-answer(500, 'text/plain; charset=UTF-8', problem.note)
+
+task dev-default-api-response
+  take asked, like request
+  take matched, like dev-route-match
+
+  like response
+
+  mark private
+
+  flex parameters-json, json-make-object()
+  walk hash-entries(matched.parameters)
+    take item, like pair, like text, like text
+    save parameters-json, json-set-field(parameters-json, item.first, json-from-text(item.second))
+  flex doc, json-make-object()
+  save doc, json-set-field(doc, 'ok', json-from-text('true'))
+  save doc, json-set-field(doc, 'method', json-from-text(asked.method))
+  save doc, json-set-field(doc, 'route', json-from-text(matched.entry.pattern))
+  save doc, json-set-field(doc, 'path', json-from-text(asked.path))
+  save doc, json-set-field(doc, 'parameters', parameters-json)
+  back with-header(dev-answer(200, 'application/json; charset=UTF-8', json-stringify(doc)), 'cache-control', 'no-store')
+
+task dev-default-ssr-response
+  take asked, like request
+  take state, like dev-serve-state
+  take matched, like dev-route-match
+
+  like response
+
+  mark private
+
+  sift state.ssr-renderer
+    case some
+      link render-fn
+      firm rendered, render-fn(asked.path, matched)
+      fork test, text-starts-with(text-trim(rendered), '\<!doctype')
+        hold
+          back with-header(dev-answer(200, 'text/html; charset=UTF-8', rendered), 'cache-control', 'no-store')
+      firm wrapped
+        render-dev-html-shell unified-hmr-client-url()
+          state.entry-url
+          state.run.stylesheets
+          state.boot
+          'term dev'
+          rendered
+      back with-header(dev-answer(200, 'text/html; charset=UTF-8', wrapped), 'cache-control', 'no-store')
+    case none
+      firm body, '<main data-term-route="{matched.entry.pattern}" data-term-path="{asked.path}"></main>'
+      firm html
+        render-dev-html-shell unified-hmr-client-url()
+          state.entry-url
+          state.run.stylesheets
+          state.boot
+          'term dev'
+          body
+      back with-header(dev-answer(200, 'text/html; charset=UTF-8', html), 'cache-control', 'no-store')
+
+# Unified request dispatch: loopback guard, then ESM modules, SSE HMR streams
+# (`/__hmr` and `/@seed/hmr`), Shadow-DOM HMR client (`/__hmr/client.mjs` and
+# `/@seed/client.mjs`), `/base/__id`, `/base/*` hashed/static assets, API
+# routes, deep SSR routes, and fallback shell, else 404.
 task dev-answer-asked
   take asked, like request
   take state, like dev-serve-state
@@ -1462,56 +1828,68 @@ task dev-answer-asked
       back dev-answer(403, 'text/plain; charset=UTF-8', refusal)
   flex run, state.run
 
-  fork test, is-unequal(asked.method, 'GET')
-    hold
-      back dev-answer(404, 'text/plain; charset=UTF-8', '404 Not Found')
-  flex prefix, mod-prefix()
-  flex path, asked.path
-
-  # each compiled module, served as native ESM, by the one path part after the
-  # prefix (hono's `:name`)
-  fork test
-    and text-starts-with(path, prefix)
-      is-above(text-count(path), text-count(prefix))
-    hold
-      flex name, dev-without-mjs(text-substring(path, text-count(prefix)))
-      fork test, not(text-contains(name, '/'))
+  sift classify-dev-request(asked.method, asked.path, state.routes)
+    case target-module
+      link module-name
+      flex compiled, ''
+      fork test, hash-has(run.file-by-hash, module-name)
         hold
-          flex compiled, ''
-          fork test, hash-has(run.file-by-hash, name)
+          flex file, hash-get-or(run.file-by-hash, module-name, '')
+          fork test, has-module(run.graph, file)
             hold
-              flex file, hash-get-or(run.file-by-hash, name, '')
-              # a module never compiled, or invalidated and not yet rebuilt, holds
-              # `<>`
-              fork test, has-module(run.graph, file)
-                hold
-                  save compiled, module-by-id(run.graph, file).compiled
-          fork test, is-equal(compiled, '')
-            hold
-              back dev-answer(404, 'text/plain; charset=UTF-8', 'module not found')
-          back dev-answer(200, 'text/javascript', compiled)
-  # the HMR client runtime
-  fork test, is-equal(path, client-url())
-    hold
-      back dev-answer(200, 'text/javascript', dev-client(hmr-url()))
-  # the HMR event stream (SSE): opened, `connected` written, and kept until a write
-  # to it fails
-  fork test, is-equal(path, hmr-url())
-    hold
+              save compiled, module-by-id(run.graph, file).compiled
+      fork test, is-equal(compiled, '')
+        hold
+          back dev-answer(404, 'text/plain; charset=UTF-8', 'module not found')
+      back dev-answer(200, 'text/javascript', compiled)
+    case target-hmr-client
+      link stream-path
+      back dev-answer(200, 'text/javascript', dev-client(stream-path))
+    case target-hmr-stream
+      link stream-path
       flex stream, open-stream(asked)
       fork
         mark unsafe
-        send-event(stream, '', json-stringify(dev-message-connected()))
+        fork test, is-equal(stream-path, '/__hmr')
+          hold
+            send-event(stream, 'connected', unified-connected-payload())
+            fork test, is-unequal(run.last-error, '')
+              hold
+                send-event(stream, 'error', run.last-error)
+          miss
+            send-event(stream, '', unified-connected-payload())
+            fork test, is-unequal(run.last-error, '')
+              hold
+                send-event(stream, '', run.last-error)
         run.clients.push(stream)
       halt take
         take problem
         flex gone, true
       back make-stream(stream)
-  # the app shell: load the client and the entry module
-  fork test, is-equal(path, '/')
-    hold
+    case target-build-id
+      back with-header(dev-answer(200, 'text/plain; charset=UTF-8', dev-read-build-id(run)), 'cache-control', 'no-store')
+    case target-static-asset
+      link relative-path
+      link content-type
+      link is-hashed
+      back dev-serve-static-asset(run, relative-path, content-type, is-hashed)
+    case target-api-route
+      link match
+      sift state.api-responder
+        case some
+          link responder
+          back responder(asked, match)
+        case none
+          back dev-default-api-response(asked, match)
+    case target-ssr-route
+      link match
+      back dev-default-ssr-response(asked, state, match)
+    case target-shell
+      link request-path
       back
         dev-answer 200
           'text/html; charset=UTF-8'
-          dev-shell(client-url(), state.entry-url, state.boot)
-  back dev-answer(404, 'text/plain; charset=UTF-8', '404 Not Found')
+          dev-shell(client-url(), state.entry-url, state.boot, run.stylesheets)
+    case target-not-found
+      link request-path
+      back dev-answer(404, 'text/plain; charset=UTF-8', '404 Not Found')
