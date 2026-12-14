@@ -38,6 +38,7 @@ load @term/base/hash
 load @term/base/text
   find index-of
   find split
+  find starts-with
   find substring
   find rune-code-at
 
@@ -125,7 +126,8 @@ task escape-unit-payload
   back replace-literal(encoded, end-mark(), '{escape}2')
 
 # Inverse of `escape-unit-payload`. Restores every escaped U+E000..U+E003 rune
-# inside a marked unit while leaving unescaped text untouched.
+# inside a marked unit while leaving unescaped text untouched. Scans in O(N) via
+# one `split` on the escape rune instead of repeated grapheme `index-of` calls.
 task unescape-unit-payload
   take value, like text
 
@@ -134,9 +136,9 @@ task unescape-unit-payload
   mark private
 
   flex escape, escape-mark()
-  flex first, index-of(value, escape)
+  flex chunks, split(value, escape)
 
-  fork test, is-below(first, 0)
+  fork test, is-maximum(chunks.length, 1)
     hold
       back value
   flex open, open-mark()
@@ -144,48 +146,45 @@ task unescape-unit-payload
   flex end, end-mark()
   flex pieces, like list, like text
     make list
-  flex cursor, 0
-  flex size, value.length
+  push(pieces, get(chunks, 0))
+  flex chunk-index, 1
 
   walk test
-    hook test, is-below(cursor, size)
+    hook test, is-below(chunk-index, chunks.length)
     hook hold
-      flex found, index-of(value, escape, cursor)
-      fork test, is-below(found, 0)
-        hold
-          push(pieces, substring(value, cursor, size))
-          halt
-      fork test, is-above(found, cursor)
-        hold
-          push(pieces, substring(value, cursor, found))
-      flex tag-position, add(found, 1)
-      fork test, is-minimum(tag-position, size)
+      flex part, get(chunks, chunk-index)
+      fork test, is-equal(part, '')
         hold
           push(pieces, escape)
-          halt
-      flex tag, substring(value, tag-position, add(tag-position, 1))
-      fork test, is-equal(tag, '0')
+          save chunk-index, add(chunk-index, 1)
+          turn next
+      fork test, starts-with(part, '0')
         hold
           push(pieces, open)
-          save cursor, add(tag-position, 1)
+          push(pieces, substring(part, 1, part.length))
+          save chunk-index, add(chunk-index, 1)
           turn next
-      fork test, is-equal(tag, '1')
+      fork test, starts-with(part, '1')
         hold
           push(pieces, close)
-          save cursor, add(tag-position, 1)
+          push(pieces, substring(part, 1, part.length))
+          save chunk-index, add(chunk-index, 1)
           turn next
-      fork test, is-equal(tag, '2')
+      fork test, starts-with(part, '2')
         hold
           push(pieces, end)
-          save cursor, add(tag-position, 1)
+          push(pieces, substring(part, 1, part.length))
+          save chunk-index, add(chunk-index, 1)
           turn next
-      fork test, is-equal(tag, '3')
+      fork test, starts-with(part, '3')
         hold
           push(pieces, escape)
-          save cursor, add(tag-position, 1)
+          push(pieces, substring(part, 1, part.length))
+          save chunk-index, add(chunk-index, 1)
           turn next
       push(pieces, escape)
-      save cursor, tag-position
+      push(pieces, part)
+      save chunk-index, add(chunk-index, 1)
   back join(pieces, '')
 
 # Whether a candidate file header between U+E000 and U+E001 is a valid unit path
@@ -197,7 +196,7 @@ task is-valid-unit-file
 
   mark private
 
-  fork test, is-equal(file.length, 0)
+  fork test, is-equal(file, '')
     hold
       back false
   fork test
@@ -207,6 +206,156 @@ task is-valid-unit-file
     hold
       back false
   back true
+
+# Join `parts[1..]` with `separator` without allocating when `parts.length == 2`.
+task join-tail
+  take parts, like list, like text
+  take separator, like text
+
+  like text
+
+  mark private
+
+  fork test, is-equal(parts.length, 2)
+    hold
+      back get(parts, 1)
+  flex rest, like list, like text
+    make list
+  flex index, 1
+
+  walk test
+    hook test, is-below(index, parts.length)
+    hook hold
+      push(rest, get(parts, index))
+      save index, add(index, 1)
+  back join(rest, separator)
+
+# One linear segment of a unit-marked program: either unmarked plain text
+# (`is-unit = false`, held in `text`) or a valid unit envelope (`is-unit = true`,
+# with its raw escaped `raw-file` and `raw-body`).
+form marked-segment
+  link is-unit, like boolean
+  link raw-file, like text
+  link raw-body, like text
+  link text, like text
+
+# Linear O(N) scanner over unit-marked text using one native `split` on U+E000
+# so multi-megabyte Rust/Swift/Kotlin emissions never trigger quadratic Unicode
+# grapheme index scans. Preserves stray U+E000..U+E002 runes inside plain text
+# and inside unit bodies identically to the original character-cursor scan.
+task scan-marked-segments
+  take source, like text
+
+  like list, like marked-segment
+
+  flex open, open-mark()
+  flex chunks, split(source, open)
+  flex out, like list, like marked-segment
+    make list
+
+  fork test, is-maximum(chunks.length, 1)
+    hold
+      fork test, is-unequal(source, '')
+        hold
+          push out
+            make marked-segment
+              bind is-unit, false
+              bind raw-file, ''
+              bind raw-body, ''
+              bind text, source
+      back out
+  flex close, close-mark()
+  flex end, end-mark()
+  flex plain-pieces, like list, like text
+    make list
+  flex first-chunk, get(chunks, 0)
+
+  fork test, is-unequal(first-chunk, '')
+    hold
+      push(plain-pieces, first-chunk)
+  flex chunk-index, 1
+
+  walk test
+    hook test, is-below(chunk-index, chunks.length)
+    hook hold
+      flex chunk, get(chunks, chunk-index)
+      flex header-parts, split(chunk, close)
+      fork test, is-below(header-parts.length, 2)
+        hold
+          push(plain-pieces, '{open}{chunk}')
+          save chunk-index, add(chunk-index, 1)
+          turn next
+      flex raw-file, get(header-parts, 0)
+      fork test, not(is-valid-unit-file(raw-file))
+        hold
+          push(plain-pieces, '{open}{chunk}')
+          save chunk-index, add(chunk-index, 1)
+          turn next
+      flex after-close, join-tail(header-parts, close)
+      flex end-parts, split(after-close, end)
+      flex found-end, false
+      flex raw-body, ''
+      flex tail, ''
+      flex next-index, add(chunk-index, 1)
+      fork test, is-minimum(end-parts.length, 2)
+        hold
+          save found-end, true
+          save raw-body, get(end-parts, 0)
+          save tail, join-tail(end-parts, end)
+        miss
+          flex body-pieces, like list, like text
+            make list
+          push(body-pieces, after-close)
+          flex scan-index, add(chunk-index, 1)
+          walk test
+            hook test, is-below(scan-index, chunks.length)
+            hook hold
+              flex next-chunk, get(chunks, scan-index)
+              flex next-end-parts, split(next-chunk, end)
+              fork test, is-minimum(next-end-parts.length, 2)
+                hold
+                  push(body-pieces, '{open}{get(next-end-parts, 0)}')
+                  save raw-body, join(body-pieces, '')
+                  save tail, join-tail(next-end-parts, end)
+                  save found-end, true
+                  save next-index, add(scan-index, 1)
+                  halt
+                miss
+                  push(body-pieces, '{open}{next-chunk}')
+                  save scan-index, add(scan-index, 1)
+      fork test, not(found-end)
+        hold
+          push(plain-pieces, '{open}{chunk}')
+          save chunk-index, add(chunk-index, 1)
+          turn next
+      fork test, is-above(plain-pieces.length, 0)
+        hold
+          push out
+            make marked-segment
+              bind is-unit, false
+              bind raw-file, ''
+              bind raw-body, ''
+              bind text, join(plain-pieces, '')
+          save plain-pieces, make list
+      push out
+        make marked-segment
+          bind is-unit, true
+          bind raw-file, raw-file
+          bind raw-body, raw-body
+          bind text, ''
+      fork test, is-unequal(tail, '')
+        hold
+          push(plain-pieces, tail)
+      save chunk-index, next-index
+  fork test, is-above(plain-pieces.length, 0)
+    hold
+      push out
+        make marked-segment
+          bind is-unit, false
+          bind raw-file, ''
+          bind raw-body, ''
+          bind text, join(plain-pieces, '')
+  back out
 
 # a statement's text, marked with the module it came from. Nothing is marked without
 # a file (a statement the build
@@ -231,64 +380,17 @@ task unmarked
 
   like text
 
-  flex open, open-mark()
-  flex first-open, index-of(text, open)
-
-  fork test, is-below(first-open, 0)
-    hold
-      back text
-  flex close, close-mark()
-  flex end, end-mark()
+  flex segments, scan-marked-segments(text)
   flex kept, like list, like text
     make list
-  flex plain-start, 0
-  flex cursor, first-open
-  flex found-unit, false
-  flex size, text.length
 
-  walk test
-    hook test, is-below(cursor, size)
-    hook hold
-      flex open-at, index-of(text, open, cursor)
-      fork test, is-below(open-at, 0)
-        hold
-          halt
-      flex after-open, add(open-at, 1)
-      flex close-at, index-of(text, close, after-open)
-      fork test, is-below(close-at, after-open)
-        hold
-          save cursor, after-open
-          turn next
-      flex next-open, index-of(text, open, after-open)
-      fork test, and(is-minimum(next-open, after-open), is-below(next-open, close-at))
-        hold
-          save cursor, next-open
-          turn next
-      flex raw-file, substring(text, after-open, close-at)
-      fork test, not(is-valid-unit-file(raw-file))
-        hold
-          save cursor, after-open
-          turn next
-      flex body-start, add(close-at, 1)
-      flex end-at, index-of(text, end, body-start)
-      fork test, is-below(end-at, body-start)
-        hold
-          save cursor, after-open
-          turn next
-      save found-unit, true
-      fork test, is-above(open-at, plain-start)
-        hold
-          push(kept, substring(text, plain-start, open-at))
-      flex raw-body, substring(text, body-start, end-at)
-      push(kept, unescape-unit-payload(raw-body))
-      save plain-start, add(end-at, 1)
-      save cursor, plain-start
-  fork test, not(found-unit)
-    hold
-      back text
-  fork test, is-below(plain-start, size)
-    hold
-      push(kept, substring(text, plain-start, size))
+  walk segments
+    take segment
+    fork test, segment.is-unit
+      hold
+        push(kept, unescape-unit-payload(segment.raw-body))
+      miss
+        push(kept, segment.text)
   back join(kept, '')
 
 # one module's statements, in their order
@@ -301,16 +403,13 @@ form split-program
   link units, like list, like unit-text
 
 # the program cut by module: what no module owns, in its order, and each module's
-# statements, in their order. Scans linearly in O(N) over `text` using offset
-# searches and O(1) module-index lookup instead of repeatedly slicing the tail.
+# statements, in their order. Scans linearly in O(N) via `scan-marked-segments`
+# and O(1) module-index lookup.
 task split-units
   take text, like text
 
   like split-program
 
-  flex open, open-mark()
-  flex close, close-mark()
-  flex end, end-mark()
   flex files, like list, like text
     make list
   flex parts, like list, like list, like text
@@ -322,74 +421,32 @@ task split-units
     make hash
   flex shared-parts, like list, like text
     make list
-  flex first-open, index-of(text, open)
+  flex segments, scan-marked-segments(text)
 
-  fork test, is-below(first-open, 0)
-    hold
-      fork test, is-above(text.length, 0)
-        hold
-          push(shared-parts, text)
-      back
-        make split-program
-          bind shared, closed-up(join(shared-parts, ''))
-          bind units, make list
-  flex plain-start, 0
-  flex cursor, first-open
-  flex size, text.length
-
-  walk test
-    hook test, is-below(cursor, size)
-    hook hold
-      flex open-at, index-of(text, open, cursor)
-      fork test, is-below(open-at, 0)
-        hold
-          halt
-      flex after-open, add(open-at, 1)
-      flex close-at, index-of(text, close, after-open)
-      fork test, is-below(close-at, after-open)
-        hold
-          save cursor, after-open
-          turn next
-      flex next-open, index-of(text, open, after-open)
-      fork test, and(is-minimum(next-open, after-open), is-below(next-open, close-at))
-        hold
-          save cursor, next-open
-          turn next
-      flex raw-file, substring(text, after-open, close-at)
-      fork test, not(is-valid-unit-file(raw-file))
-        hold
-          save cursor, after-open
-          turn next
-      flex body-start, add(close-at, 1)
-      flex end-at, index-of(text, end, body-start)
-      fork test, is-below(end-at, body-start)
-        hold
-          save cursor, after-open
-          turn next
-      fork test, is-above(open-at, plain-start)
-        hold
-          push(shared-parts, substring(text, plain-start, open-at))
-      flex file, unescape-unit-payload(raw-file)
-      flex body, unescape-unit-payload(substring(text, body-start, end-at))
-      fork test, index-of-file.has(file)
-        hold
-          flex place, index-of-file.get(file)
-          flex these, get(parts, place)
-          push(these, body)
-          set(parts, place, these)
-        miss
-          flex place, files.length
-          save index-of-file.{file}, place
-          push(files, file)
-          flex fresh, like list, like text
-            make list
-          push(fresh, body)
-          push(parts, fresh)
-      save plain-start, add(end-at, 1)
-      save cursor, plain-start
-  fork test, is-below(plain-start, size)
-    hold
-      push(shared-parts, substring(text, plain-start, size))
+  walk segments
+    take segment
+    fork test, not(segment.is-unit)
+      hold
+        fork test, is-unequal(segment.text, '')
+          hold
+            push(shared-parts, segment.text)
+        turn next
+    flex file, unescape-unit-payload(segment.raw-file)
+    flex body, unescape-unit-payload(segment.raw-body)
+    fork test, index-of-file.has(file)
+      hold
+        flex place, index-of-file.get(file)
+        flex these, get(parts, place)
+        push(these, body)
+        set(parts, place, these)
+      miss
+        flex place, files.length
+        save index-of-file.{file}, place
+        push(files, file)
+        flex fresh, like list, like text
+          make list
+        push(fresh, body)
+        push(parts, fresh)
   flex units, make list
 
   walk files
