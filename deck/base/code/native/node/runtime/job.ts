@@ -86,19 +86,59 @@ type SeedJob = {
   // any Term value: the public `handle` form is what types it
   result: unknown
   error: unknown
-  // resolvers of every `settle` waiting on this job, released by settling OR by cancel
-  waiting: (() => void)[]
-  // the clearers of the job's pending sleeps, each run by cancel
+  // removable waiter callbacks waiting on this job, released by settling OR by cancel
+  waiting: Set<() => void>
+  // the clearers of the job's pending sleeps and active waits, each run by cancel
   stops: Set<() => void>
 }
 
 const __termJobRelease = (self: SeedJob): void => {
-  const waiting = self.waiting
+  if (self.waiting.size === 0) {
+    return
+  }
 
-  self.waiting = []
+  const waiting = [...self.waiting]
 
-  for (const resolve of waiting) {
-    resolve()
+  self.waiting.clear()
+
+  for (let i = 0; i < waiting.length; i++) {
+    waiting[i]!()
+  }
+}
+
+const __termJobSnapshotUnique = (jobs: SeedJob[]): SeedJob[] => {
+  const unique: SeedJob[] = []
+  const seen = new Set<SeedJob>()
+
+  for (let i = 0; i < jobs.length; i++) {
+    const one = jobs[i]!
+
+    if (!seen.has(one)) {
+      seen.add(one)
+      unique.push(one)
+    }
+  }
+
+  return unique
+}
+
+const __termJobOnParentCancel = (detach: () => void): (() => void) => {
+  const caller = __termJobCurrent.getStore()
+
+  if (caller === undefined) {
+    return () => {}
+  }
+
+  if (caller.state === 'cancelled') {
+    detach()
+
+    return () => {}
+  }
+
+  caller.stops.add(detach)
+
+  return () => {
+    caller.stops.delete(detach)
   }
 }
 
@@ -112,7 +152,7 @@ const job = {
       state: 'running',
       result: undefined,
       error: undefined,
-      waiting: [],
+      waiting: new Set(),
       stops: new Set(),
     }
 
@@ -143,83 +183,258 @@ const job = {
   // resolve once the job is no longer running: settled, or cancelled
   settle: async (self: SeedJob): Promise<void> => {
     if (self.state === 'running') {
-      await new Promise<void>(resolve => self.waiting.push(resolve))
+      const caller = __termJobCurrent.getStore()
+
+      if (caller !== undefined && caller.state === 'cancelled') {
+        return __termJobNever()
+      }
+
+      await new Promise<void>(resolve => {
+        let over = false
+        let detachParent = (): void => {}
+        const wake = (): void => {
+          if (over) {
+            return
+          }
+
+          over = true
+          self.waiting.delete(wake)
+          detachParent()
+          resolve()
+        }
+
+        detachParent = __termJobOnParentCancel(() => {
+          if (over) {
+            return
+          }
+
+          over = true
+          self.waiting.delete(wake)
+        })
+        self.waiting.add(wake)
+      })
     }
 
     await __termJobStop()
   },
 
   // the same, giving up after `ms` milliseconds: true when it stopped running in time
-  settleWithin: (self: SeedJob, ms: number): Promise<boolean> => {
+  settleWithin: async (self: SeedJob, ms: number): Promise<boolean> => {
     if (self.state !== 'running') {
-      return Promise.resolve(true)
+      await __termJobStop()
+
+      return true
     }
 
-    return new Promise<boolean>(resolve => {
-      const timer = setTimeout(() => resolve(false), Math.max(0, ms))
+    const caller = __termJobCurrent.getStore()
 
-      self.waiting.push(() => {
-        clearTimeout(timer)
+    if (caller !== undefined && caller.state === 'cancelled') {
+      await __termJobNever()
+
+      return false
+    }
+
+    const settled = await new Promise<boolean>(resolve => {
+      let over = false
+      let timer: ReturnType<typeof setTimeout> | undefined = undefined
+      let detachParent = (): void => {}
+      const detach = (): void => {
+        self.waiting.delete(wake)
+
+        if (timer !== undefined) {
+          clearTimeout(timer)
+          timer = undefined
+        }
+
+        detachParent()
+      }
+      const wake = (): void => {
+        if (over) {
+          return
+        }
+
+        over = true
+        detach()
         resolve(true)
+      }
+
+      detachParent = __termJobOnParentCancel(() => {
+        if (over) {
+          return
+        }
+
+        over = true
+        detach()
       })
+      timer = setTimeout(() => {
+        if (over) {
+          return
+        }
+
+        over = true
+        detach()
+        resolve(false)
+      }, Math.max(0, ms))
+      self.waiting.add(wake)
     })
+
+    await __termJobStop()
+
+    return settled
   },
 
   // resolve once every job has stopped running, or as soon as ONE has failed or been cancelled: what `gather` waits
   // for, so the first failure is seen when it happens rather than after every job before it in the list
-  settleGroup: (jobs: SeedJob[]): Promise<void> =>
-    new Promise<void>(resolve => {
-      let left = jobs.length
-      let over = false
-      const finish = (): void => {
-        if (!over) {
-          over = true
-          resolve()
-        }
-      }
+  settleGroup: async (jobs: SeedJob[]): Promise<void> => {
+    const unique = __termJobSnapshotUnique(jobs)
 
-      if (left === 0) {
-        finish()
+    if (unique.length === 0) {
+      await __termJobStop()
+
+      return
+    }
+
+    const pending: SeedJob[] = []
+
+    for (let i = 0; i < unique.length; i++) {
+      const one = unique[i]!
+
+      if (one.state === 'failed' || one.state === 'cancelled') {
+        await __termJobStop()
 
         return
       }
 
-      for (const one of jobs) {
-        void job.settle(one).then(() => {
+      if (one.state === 'running') {
+        pending.push(one)
+      }
+    }
+
+    if (pending.length === 0) {
+      await __termJobStop()
+
+      return
+    }
+
+    const caller = __termJobCurrent.getStore()
+
+    if (caller !== undefined && caller.state === 'cancelled') {
+      return __termJobNever()
+    }
+
+    await new Promise<void>(resolve => {
+      let left = pending.length
+      let over = false
+      let detachParent = (): void => {}
+      const entries: Array<[SeedJob, () => void]> = []
+      const detachAll = (): void => {
+        for (let i = 0; i < entries.length; i++) {
+          const entry = entries[i]!
+
+          entry[0].waiting.delete(entry[1])
+        }
+
+        entries.length = 0
+        detachParent()
+      }
+      const finish = (): void => {
+        if (over) {
+          return
+        }
+
+        over = true
+        detachAll()
+        void Promise.resolve().then(resolve)
+      }
+
+      detachParent = __termJobOnParentCancel(() => {
+        if (over) {
+          return
+        }
+
+        over = true
+        detachAll()
+      })
+
+      for (let i = 0; i < pending.length; i++) {
+        const one = pending[i]!
+        const onDone = (): void => {
+          if (over) {
+            return
+          }
+
+          one.waiting.delete(onDone)
           left--
 
           if (one.state !== 'done' || left === 0) {
             finish()
           }
-        })
+        }
+
+        entries.push([one, onDone])
+        one.waiting.add(onDone)
       }
-    }),
+    })
+
+    await __termJobStop()
+  },
 
   // resolve as soon as ANY job has stopped running, for any reason: what a supervisor waits for, since a permanent
   // child that returns normally must be restarted too, and `settleGroup` waits through a normal return
-  settleAny: (jobs: SeedJob[]): Promise<void> =>
-    new Promise<void>(resolve => {
+  settleAny: async (jobs: SeedJob[]): Promise<void> => {
+    const unique = __termJobSnapshotUnique(jobs)
+
+    if (
+      unique.length === 0 ||
+      unique.some(one => one.state !== 'running')
+    ) {
+      await __termJobStop()
+
+      return
+    }
+
+    const caller = __termJobCurrent.getStore()
+
+    if (caller !== undefined && caller.state === 'cancelled') {
+      return __termJobNever()
+    }
+
+    await new Promise<void>(resolve => {
       let over = false
-      const finish = (): void => {
-        if (!over) {
-          over = true
-          resolve()
+      let detachParent = (): void => {}
+      const detachAll = (): void => {
+        for (let i = 0; i < unique.length; i++) {
+          unique[i]!.waiting.delete(wake)
         }
+
+        detachParent()
+      }
+      const wake = (): void => {
+        if (over) {
+          return
+        }
+
+        over = true
+        detachAll()
+        void Promise.resolve().then(resolve)
       }
 
-      if (
-        jobs.length === 0 ||
-        jobs.some(one => one.state !== 'running')
-      ) {
-        finish()
+      detachParent = __termJobOnParentCancel(() => {
+        if (over) {
+          return
+        }
 
-        return
-      }
+        over = true
+        detachAll()
+      })
 
-      for (const one of jobs) {
-        void job.settle(one).then(finish)
+      for (let i = 0; i < unique.length; i++) {
+        unique[i]!.waiting.add(wake)
       }
-    }),
+    })
+
+    await __termJobStop()
+  },
 
   state: (self: SeedJob): string => self.state,
 

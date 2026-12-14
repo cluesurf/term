@@ -52,6 +52,17 @@ load @term/base/text
   find split
   find index-of
   find substring
+  find to-lower-case
+  find starts-with
+
+load @term/base/ordering
+  find from-texts
+
+load @term/compiler/package-paths
+  find scan-defs
+
+load @term/compiler/term/hash
+  find hash-key
 
 load @term/compiler/parser/diagnostic
   find position
@@ -2492,3 +2503,570 @@ task resolve-overload
             save best-score, score
             save best-definition, make some, entry.definition
   back best-definition
+
+# ---- incremental file-id inverted symbol postings ----
+# One symbol posting contributed by a specific dense file identifier.
+form symbol-posting
+  link file-id, like number
+  link file, like text
+  link name, like text
+  link lower-name, like text
+  link kind, like text
+  link line, like number
+  link column, like number
+
+# Observability counters tracking incremental file-ID symbol posting updates.
+form postings-metrics
+  mark shared
+  link file-updates, like number
+  link file-removals, like number
+  link symbols-rebuilt, like number
+  link touched-buckets-sorted, like number
+  link queries, like number
+
+# File-ID inverted symbol postings table: editing 1 file replaces ONLY that
+# file's postings in O(symbols-in-file) and batch-sorts ONLY touched name buckets.
+form incremental-symbol-postings
+  mark shared
+  link next-file-id, like number
+  link file-to-id
+    like hash
+      like text
+      like number
+  link id-to-file
+    like hash
+      like number
+      like text
+  link by-file-id
+    like hash
+      like number
+      like list, like symbol-posting
+  link by-name
+    like hash
+      like text
+      like list, like symbol-posting
+  link dirty-buckets
+    like hash
+      like text
+      like boolean
+  link file-hashes
+    like hash
+      like number
+      like text
+  link metrics, like postings-metrics
+
+# Create a fresh incremental file-ID symbol postings index.
+task make-symbol-postings
+  like incremental-symbol-postings
+
+  firm metrics
+    make postings-metrics
+      bind file-updates, 0
+      bind file-removals, 0
+      bind symbols-rebuilt, 0
+      bind touched-buckets-sorted, 0
+      bind queries, 0
+
+  back
+    make incremental-symbol-postings
+      bind next-file-id, 1
+      bind file-to-id, make hash
+      bind id-to-file, make hash
+      bind by-file-id, make hash
+      bind by-name, make hash
+      bind dirty-buckets, make hash
+      bind file-hashes, make hash
+      bind metrics, metrics
+
+# Return or assign the dense integer identifier for a canonical file path.
+task intern-file-id
+  take postings, like incremental-symbol-postings
+  take file, like text
+
+  like number
+
+  fork test, postings.file-to-id.has(file)
+    hold
+      back postings.file-to-id.get(file)
+  firm assigned, postings.next-file-id
+  save postings.next-file-id, add(assigned, 1)
+  postings.file-to-id.set(file, assigned)
+  postings.id-to-file.set(assigned, file)
+  back assigned
+
+# Extract symbol postings for one source file using the canonical parser.
+task extract-file-postings
+  take file-id, like number
+  take file, like text
+  take source-text, like text
+
+  like list, like symbol-posting
+
+  firm output, like list, like symbol-posting
+    make list
+
+  walk scan-defs(source-text)
+    take entry
+    firm item
+      make symbol-posting
+        bind file-id, file-id
+        bind file, file
+        bind name, entry.name
+        bind lower-name, to-lower-case(entry.name)
+        bind kind, entry.kind
+        bind line, entry.line
+        bind column, entry.column
+    output.push(item)
+  back output
+
+# Build symbol postings directly from an already-indexed `symbol-index`.
+task postings-from-index
+  take file-id, like number
+  take file, like text
+  take index, like symbol-index
+
+  like list, like symbol-posting
+
+  firm output, like list, like symbol-posting
+    make list
+
+  walk index.definitions.values()
+    take entry
+    flex line-at, entry.span.start.line
+    flex column-at, entry.span.start.column
+    sift entry.at
+      case some
+        link written
+        save line-at, written.start.line
+        save column-at, written.start.column
+      case none
+        flex unchanged, true
+    flex mapped-kind, entry.kind
+    fork test, is-equal(mapped-kind, 'function')
+      hold
+        save mapped-kind, 'task'
+      miss
+        fork test, is-equal(mapped-kind, 'type')
+          hold
+            save mapped-kind, 'form'
+          miss
+            fork test, is-equal(mapped-kind, 'trait')
+              hold
+                save mapped-kind, 'mask'
+    firm label, written-name(entry.name)
+    firm item
+      make symbol-posting
+        bind file-id, file-id
+        bind file, file
+        bind name, label
+        bind lower-name, to-lower-case(label)
+        bind kind, mapped-kind
+        bind line, line-at
+        bind column, column-at
+    output.push(item)
+  back output
+
+task posting-comes-before
+  take left, like symbol-posting
+  take right, like symbol-posting
+
+  like boolean
+
+  mark private
+
+  firm order, from-texts(left.file, right.file)
+
+  fork test, order.is-less()
+    hold
+      back true
+  fork test, order.is-greater()
+    hold
+      back false
+  fork test, is-below(left.line, right.line)
+    hold
+      back true
+  fork test, is-above(left.line, right.line)
+    hold
+      back false
+  back is-below(left.column, right.column)
+
+task sort-posting-bucket
+  take items, like list, like symbol-posting
+
+  like list, like symbol-posting
+
+  mark private
+  mark roam
+
+  fork test, is-below(items.length, 2)
+    hold
+      back items
+  firm middle, divide(items.length, 2)
+  firm left, like list, like symbol-posting
+    make list
+  firm right, like list, like symbol-posting
+    make list
+  flex index, 0
+
+  walk items
+    take one
+    fork test, is-below(index, middle)
+      hold
+        left.push(one)
+      miss
+        right.push(one)
+    save index, add(index, 1)
+
+  firm sorted-left, sort-posting-bucket(left)
+  firm sorted-right, sort-posting-bucket(right)
+  firm merged, like list, like symbol-posting
+    make list
+  flex left-index, 0
+  flex right-index, 0
+
+  walk test
+    hook test, and(is-below(left-index, sorted-left.length), is-below(right-index, sorted-right.length))
+    hook hold
+      fork test, posting-comes-before(get(sorted-right, right-index), get(sorted-left, left-index))
+        hold
+          merged.push(get(sorted-right, right-index))
+          save right-index, add(right-index, 1)
+        miss
+          merged.push(get(sorted-left, left-index))
+          save left-index, add(left-index, 1)
+  walk test
+    hook test, is-below(left-index, sorted-left.length)
+    hook hold
+      merged.push(get(sorted-left, left-index))
+      save left-index, add(left-index, 1)
+  walk test
+    hook test, is-below(right-index, sorted-right.length)
+    hook hold
+      merged.push(get(sorted-right, right-index))
+      save right-index, add(right-index, 1)
+  back merged
+
+task detach-file-id-from-bucket
+  take postings, like incremental-symbol-postings
+  take bucket-key, like text
+  take file-id, like number
+
+  like void
+
+  mark private
+
+  fork test, postings.by-name.has(bucket-key)
+    miss
+      back
+  firm existing, postings.by-name.get(bucket-key)
+  firm retained, like list, like symbol-posting
+    make list
+
+  walk existing
+    take item
+    fork test, is-unequal(item.file-id, file-id)
+      hold
+        retained.push(item)
+  fork test, is-equal(retained.length, 0)
+    hold
+      postings.by-name.remove(bucket-key)
+      postings.dirty-buckets.remove(bucket-key)
+    miss
+      postings.by-name.set(bucket-key, retained)
+      postings.dirty-buckets.set(bucket-key, true)
+
+# Replace one file's symbol contributions by file ID in O(symbols-in-file),
+# leaving every other file's postings untouched and deferring bucket sorting
+# to `flush-dirty-postings`.
+task replace-file-postings
+  take postings, like incremental-symbol-postings
+  take file, like text
+  take next-items, like list, like symbol-posting
+
+  like number
+
+  firm file-id, intern-file-id(postings, file)
+
+  fork test, postings.by-file-id.has(file-id)
+    hold
+      firm previous-items, postings.by-file-id.get(file-id)
+      firm cleared-keys, make hash
+      walk previous-items
+        take old-item
+        fork test, not(cleared-keys.has(old-item.lower-name))
+          hold
+            cleared-keys.set(old-item.lower-name, true)
+            detach-file-id-from-bucket(postings, old-item.lower-name, file-id)
+
+  firm normalized, like list, like symbol-posting
+    make list
+
+  walk next-items
+    take candidate
+    firm entry
+      make symbol-posting
+        bind file-id, file-id
+        bind file, file
+        bind name, candidate.name
+        bind lower-name, candidate.lower-name
+        bind kind, candidate.kind
+        bind line, candidate.line
+        bind column, candidate.column
+    normalized.push(entry)
+    flex bucket, like list, like symbol-posting
+      make list
+    fork test, postings.by-name.has(entry.lower-name)
+      hold
+        save bucket, postings.by-name.get(entry.lower-name)
+    bucket.push(entry)
+    postings.by-name.set(entry.lower-name, bucket)
+    postings.dirty-buckets.set(entry.lower-name, true)
+
+  postings.by-file-id.set(file-id, normalized)
+  save postings.metrics.file-updates, add(postings.metrics.file-updates, 1)
+  save postings.metrics.symbols-rebuilt, add(postings.metrics.symbols-rebuilt, normalized.length)
+  back normalized.length
+
+# Update one file's postings directly from source text, skipping all work when the
+# file content hash matches the last indexed revision.
+task update-file-postings-from-text
+  take postings, like incremental-symbol-postings
+  take file, like text
+  take source-text, like text
+
+  like number
+
+  firm file-id, intern-file-id(postings, file)
+  firm digest, hash-key(source-text)
+
+  fork test
+    and postings.file-hashes.has(file-id)
+      is-equal(postings.file-hashes.get(file-id), digest)
+    hold
+      back 0
+
+  firm extracted, extract-file-postings(file-id, file, source-text)
+  firm rebuilt, replace-file-postings(postings, file, extracted)
+  postings.file-hashes.set(file-id, digest)
+  back rebuilt
+
+# Remove every symbol posting contributed by `file` in O(symbols-in-file).
+task remove-file-postings
+  take postings, like incremental-symbol-postings
+  take file, like text
+
+  like void
+
+  fork test, postings.file-to-id.has(file)
+    miss
+      back
+  firm file-id, postings.file-to-id.get(file)
+
+  fork test, postings.by-file-id.has(file-id)
+    hold
+      firm previous-items, postings.by-file-id.get(file-id)
+      firm cleared-keys, make hash
+      walk previous-items
+        take old-item
+        fork test, not(cleared-keys.has(old-item.lower-name))
+          hold
+            cleared-keys.set(old-item.lower-name, true)
+            detach-file-id-from-bucket(postings, old-item.lower-name, file-id)
+      postings.by-file-id.remove(file-id)
+  postings.file-hashes.remove(file-id)
+  save postings.metrics.file-removals, add(postings.metrics.file-removals, 1)
+
+# Batch-sort only the posting buckets touched since the last flush.
+task flush-dirty-postings
+  take postings, like incremental-symbol-postings
+
+  like number
+
+  flex sorted-count, 0
+  firm dirty-keys, like list, like text
+    make list
+
+  walk postings.dirty-buckets.keys()
+    take key
+    dirty-keys.push(key)
+
+  walk dirty-keys
+    take key
+    fork test, postings.by-name.has(key)
+      hold
+        firm bucket, postings.by-name.get(key)
+        postings.by-name.set(key, sort-posting-bucket(bucket))
+        save sorted-count, add(sorted-count, 1)
+  postings.dirty-buckets.clear()
+  save postings.metrics.touched-buckets-sorted
+    add(postings.metrics.touched-buckets-sorted, sorted-count)
+  back sorted-count
+
+task fuzzy-matches-posting
+  take name-lower, like text
+  take query-lower, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(query-lower, '')
+    hold
+      back true
+  firm name-units, units-of(name-lower)
+  firm query-units, units-of(query-lower)
+  flex name-cursor, 0
+  flex query-cursor, 0
+
+  walk test
+    hook test, and(is-below(query-cursor, query-units.length), is-below(name-cursor, name-units.length))
+    hook hold
+      fork test, is-equal(get(name-units, name-cursor), get(query-units, query-cursor))
+        hold
+          save query-cursor, add(query-cursor, 1)
+      save name-cursor, add(name-cursor, 1)
+  back is-equal(query-cursor, query-units.length)
+
+task sort-text-keys
+  take items, like list, like text
+
+  like list, like text
+
+  mark private
+  mark roam
+
+  fork test, is-below(items.length, 2)
+    hold
+      back items
+  firm middle, divide(items.length, 2)
+  firm left, like list, like text
+    make list
+  firm right, like list, like text
+    make list
+  flex index, 0
+
+  walk items
+    take one
+    fork test, is-below(index, middle)
+      hold
+        left.push(one)
+      miss
+        right.push(one)
+    save index, add(index, 1)
+
+  firm sorted-left, sort-text-keys(left)
+  firm sorted-right, sort-text-keys(right)
+  firm merged, like list, like text
+    make list
+  flex left-index, 0
+  flex right-index, 0
+
+  walk test
+    hook test, and(is-below(left-index, sorted-left.length), is-below(right-index, sorted-right.length))
+    hook hold
+      fork test, from-texts(get(sorted-right, right-index), get(sorted-left, left-index)).is-less()
+        hold
+          merged.push(get(sorted-right, right-index))
+          save right-index, add(right-index, 1)
+        miss
+          merged.push(get(sorted-left, left-index))
+          save left-index, add(left-index, 1)
+  walk test
+    hook test, is-below(left-index, sorted-left.length)
+    hook hold
+      merged.push(get(sorted-left, left-index))
+      save left-index, add(left-index, 1)
+  walk test
+    hook test, is-below(right-index, sorted-right.length)
+    hook hold
+      merged.push(get(sorted-right, right-index))
+      save right-index, add(right-index, 1)
+  back merged
+
+# Exact-name O(1) lookup of sorted postings after flushing only dirty buckets.
+task lookup-symbol-postings
+  take postings, like incremental-symbol-postings
+  take symbol-name, like text
+
+  like list, like symbol-posting
+
+  flush-dirty-postings(postings)
+  firm key, to-lower-case(symbol-name)
+
+  fork test, postings.by-name.has(key)
+    hold
+      back postings.by-name.get(key)
+  firm empty, like list, like symbol-posting
+    make list
+  back empty
+
+# Query the incremental postings index with exact matches first, prefix matches
+# second, and ordered fuzzy matches third, bounded by `limit`.
+task query-symbol-postings
+  take postings, like incremental-symbol-postings
+  take query, like text
+  take limit, like number, fall 100
+
+  like list, like symbol-posting
+
+  flush-dirty-postings(postings)
+  save postings.metrics.queries, add(postings.metrics.queries, 1)
+  firm wanted, to-lower-case(query)
+  firm exact-keys, like list, like text
+    make list
+  firm prefix-keys, like list, like text
+    make list
+  firm fuzzy-keys, like list, like text
+    make list
+
+  walk postings.by-name.keys()
+    take key
+    fork test, is-equal(wanted, '')
+      hold
+        prefix-keys.push(key)
+      miss
+        fork test, is-equal(key, wanted)
+          hold
+            exact-keys.push(key)
+          miss
+            fork test, starts-with(key, wanted)
+              hold
+                prefix-keys.push(key)
+              miss
+                fork test, fuzzy-matches-posting(key, wanted)
+                  hold
+                    fuzzy-keys.push(key)
+
+  firm ordered-keys, like list, like text
+    make list
+
+  walk sort-text-keys(exact-keys)
+    take key
+    ordered-keys.push(key)
+  walk sort-text-keys(prefix-keys)
+    take key
+    ordered-keys.push(key)
+  walk sort-text-keys(fuzzy-keys)
+    take key
+    ordered-keys.push(key)
+
+  firm output, like list, like symbol-posting
+    make list
+
+  walk ordered-keys
+    take key
+    walk postings.by-name.get(key)
+      take item
+      output.push(item)
+      fork test, is-minimum(output.length, limit)
+        hold
+          back output
+  back output
+
+# Read observability counters for incremental file-ID symbol postings.
+task read-postings-metrics
+  take postings, like incremental-symbol-postings
+
+  like postings-metrics
+
+  back postings.metrics

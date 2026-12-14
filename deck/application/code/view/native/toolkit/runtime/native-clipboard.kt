@@ -48,13 +48,21 @@ object nativeClipboard {
         }
     }
 
+    // Tagged clipboard read distinguishing unavailable Activity (`unavailable`)
+    // from empty clipboard (`value:`) and non-empty text (`value:<payload>`).
+    suspend fun readTagged(): String {
+        val activity = hostActivity() ?: return "unavailable"
+        awaitFocus(activity)
+        val manager = manager() ?: return "unavailable"
+        val clip = manager.primaryClip ?: return "value:"
+        if (clip.itemCount == 0) return "value:"
+        return "value:${clip.getItemAt(0).coerceToText(activity)}"
+    }
+
     // the text on the clipboard now, or empty text when it holds none
     suspend fun read(): String {
-        val activity = hostActivity() ?: return ""
-        awaitFocus(activity)
-        val clip = manager()?.primaryClip ?: return ""
-        if (clip.itemCount == 0) return ""
-        return clip.getItemAt(0).coerceToText(activity).toString()
+        val tagged = readTagged()
+        return if (tagged.startsWith("value:")) tagged.substring(6) else ""
     }
 
     // `written`, or `unavailable` before the Activity exists. A write needs no focus

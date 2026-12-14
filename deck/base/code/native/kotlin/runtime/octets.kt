@@ -72,15 +72,16 @@ object octets {
 
     fun toText(value: ByteArray): String = String(value, Charsets.UTF_8)
 
-    fun isValidText(value: ByteArray): Boolean {
+    fun isValidText(value: ByteArray): Boolean = tryDecodeUtf8(value) != null
+
+    fun tryDecodeUtf8(value: ByteArray): String? {
         val decoder = Charsets.UTF_8.newDecoder()
             .onMalformedInput(CodingErrorAction.REPORT)
             .onUnmappableCharacter(CodingErrorAction.REPORT)
         return try {
-            decoder.decode(ByteBuffer.wrap(value))
-            true
+            decoder.decode(ByteBuffer.wrap(value)).toString()
         } catch (e: Throwable) {
-            false
+            null
         }
     }
 
@@ -107,22 +108,24 @@ object octets {
         return true
     }
 
-    fun fromHex(text: String): ByteArray {
+    fun tryFromHex(text: String): ByteArray? {
         val len = text.length
-        if (len == 0 || (len and 1) != 0) {
+        if (len == 0) {
             return ByteArray(0)
+        }
+        if (!isValidHex(text)) {
+            return null
         }
         val out = ByteArray(len / 2)
         for (i in out.indices) {
             val hi = hexNibble(text[i * 2])
             val lo = hexNibble(text[i * 2 + 1])
-            if (hi < 0 || lo < 0) {
-                return ByteArray(0)
-            }
             out[i] = ((hi shl 4) or lo).toByte()
         }
         return out
     }
+
+    fun fromHex(text: String): ByteArray = tryFromHex(text) ?: ByteArray(0)
 
     fun toBase64(value: ByteArray): String = Base64.getEncoder().encodeToString(value)
 
@@ -160,16 +163,21 @@ object octets {
         return true
     }
 
-    fun fromBase64(text: String): ByteArray {
-        if (text.isEmpty() || !isValidBase64(text)) {
+    fun tryFromBase64(text: String): ByteArray? {
+        if (text.isEmpty()) {
             return ByteArray(0)
+        }
+        if (!isValidBase64(text)) {
+            return null
         }
         return try {
             Base64.getDecoder().decode(text)
         } catch (e: Throwable) {
-            ByteArray(0)
+            null
         }
     }
+
+    fun fromBase64(text: String): ByteArray = tryFromBase64(text) ?: ByteArray(0)
 
     fun length(value: ByteArray): Long = value.size.toLong()
 

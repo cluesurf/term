@@ -111,18 +111,46 @@ mod job {
         !job.running()
     }
 
+    fn snapshot_unique(jobs: &Rc<RefCell<Vec<SeedJob>>>) -> Vec<SeedJob> {
+        let list = jobs.borrow();
+        let mut seen = std::collections::HashSet::with_capacity(list.len());
+        let mut unique = Vec::with_capacity(list.len());
+        for job in list.iter() {
+            let key = Rc::as_ptr(&job.0) as usize;
+            if seen.insert(key) {
+                unique.push(job.clone());
+            }
+        }
+        unique
+    }
+
     // every job stopped, or the first one failed or was cancelled
     pub async fn settle_group(jobs: Rc<RefCell<Vec<SeedJob>>>) {
+        let snapshot = snapshot_unique(&jobs);
+        if snapshot.is_empty()
+            || snapshot.iter().all(|job| !job.running())
+            || snapshot
+                .iter()
+                .any(|job| matches!(job.0.borrow().state, "failed" | "cancelled"))
+        {
+            return;
+        }
         super::__term_until(move || {
-            let jobs = jobs.borrow();
-            jobs.iter().all(|job| !job.running()) || jobs.iter().any(|job| matches!(job.0.borrow().state, "failed" | "cancelled"))
+            snapshot.iter().all(|job| !job.running())
+                || snapshot
+                    .iter()
+                    .any(|job| matches!(job.0.borrow().state, "failed" | "cancelled"))
         })
         .await
     }
 
-    // any one job stopped, for any reason
+    // any one job stopped, for any reason (empty list returns immediately)
     pub async fn settle_any(jobs: Rc<RefCell<Vec<SeedJob>>>) {
-        super::__term_until(move || jobs.borrow().iter().any(|job| !job.running())).await
+        let snapshot = snapshot_unique(&jobs);
+        if snapshot.is_empty() || snapshot.iter().any(|job| !job.running()) {
+            return;
+        }
+        super::__term_until(move || snapshot.iter().any(|job| !job.running())).await
     }
 
     pub fn state(job: SeedJob) -> String {

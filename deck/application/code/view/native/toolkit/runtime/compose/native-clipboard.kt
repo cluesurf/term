@@ -1,7 +1,7 @@
-// The clipboard under Compose on the desktop (device-layer-0005), docked by ../../clipboard.tree as
+// The clipboard under Compose on the desktop (device-layer-0005), docked by ../../clipboard.term as
 // `<global:native-clipboard>` and found ahead of ../native-clipboard.kt (Android's) because the prelude tries
-// `runtime/<env>/` first. The AWT system clipboard, the one every desktop app shares, on macOS, Linux and Windows. A JVM
-// with no display (a server, a headless run on Linux) has none, and answers `unavailable`.
+// `runtime/<env>/` first. Uses the AWT system clipboard on macOS, Linux, and Windows while exposing an explicit
+// headless profile so headless servers distinguish `unavailable` from an empty desktop clipboard (`value:`).
 
 import java.awt.GraphicsEnvironment
 import java.awt.Toolkit
@@ -9,13 +9,39 @@ import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.StringSelection
 
 object nativeClipboard {
-    private fun clipboard(): java.awt.datatransfer.Clipboard? =
-        if (GraphicsEnvironment.isHeadless()) null else kotlin.runCatching { Toolkit.getDefaultToolkit().systemClipboard }.getOrNull()
+    fun isHeadless(): Boolean = GraphicsEnvironment.isHeadless()
 
-    // the text on the clipboard now, or empty text when it holds none or holds no text
+    // Explicit desktop runtime profile: `headless` when no display server is attached, else `desktop-gui`.
+    fun profile(): String = if (isHeadless()) "headless" else "desktop-gui"
+
+    private fun clipboard(): java.awt.datatransfer.Clipboard? =
+        if (isHeadless()) null else kotlin.runCatching { Toolkit.getDefaultToolkit().systemClipboard }.getOrNull()
+
+    // Tagged clipboard read distinguishing headless unavailability (`unavailable`),
+    // permission/ownership denial (`denied`), empty clipboard (`value:`), and
+    // non-empty text (`value:<payload>`).
+    fun readTagged(): String {
+        val board = clipboard() ?: return "unavailable"
+        return try {
+            if (!board.isDataFlavorAvailable(DataFlavor.stringFlavor)) {
+                "value:"
+            } else {
+                val payload = board.getData(DataFlavor.stringFlavor) as? String ?: ""
+                "value:$payload"
+            }
+        } catch (_: SecurityException) {
+            "denied"
+        } catch (_: IllegalStateException) {
+            "denied"
+        } catch (_: Throwable) {
+            "unavailable"
+        }
+    }
+
+    // Legacy plain-text read preserved for existing callers: empty text when clipboard holds no text or is headless.
     fun read(): String {
-        val board = clipboard() ?: return ""
-        return kotlin.runCatching { board.getData(DataFlavor.stringFlavor) as? String }.getOrNull() ?: ""
+        val tagged = readTagged()
+        return if (tagged.startsWith("value:")) tagged.substring(6) else ""
     }
 
     // `written`, `denied` when another app holds the clipboard open, or `unavailable` with no display

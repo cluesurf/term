@@ -1,0 +1,1038 @@
+# PER-LINE SEMANTIC TOKEN CACHE AND INCREMENTAL DELTAS
+#
+# Caches resolved semantic tokens per line keyed by `(line-content-hash,
+# incoming-lexical-state, line-scope-fingerprint)` and tracks multiline lexical
+# states (`text` blocks, `role` blocks, and quoted literals) through convergence.
+#
+# Emits minimal `textDocument/semanticTokens/full/delta` edits when a localized
+# subset of lines changed, and falls back cleanly to full tokens when the client's
+# `previousResultId` misses, the token legend changes, or a structural multi-line
+# edit alters the document layout.
+load @term/base/list
+  find list
+  find get
+  find join
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find split
+  find trim
+  find starts-with
+  find ends-with
+
+load @term/compiler/fixing
+  find units-of
+
+load @term/compiler/compile/main-entry
+  find whitespace-code
+
+load @term/compiler/parser/diagnostic
+  find span
+
+load @term/compiler/term/hash
+  find hash-key
+
+load ./geometry
+  find mapping
+  find lsp-position
+  find outer-position
+  find has-verbatim-line
+
+load ./symbol-index
+  find symbol-index
+  find definition
+  find reference
+  find scope-local
+  find property-candidate
+  find find-name
+  find signature-has-param
+
+load ./language-server
+  find summary
+
+load ./semantic-coloring
+  find token-edit
+  find token-edits
+
+# Lexical state entering or leaving a single source line.
+form line-lexical-state
+  # `normal`, `text-block`, `role-block`, or `quote`
+  link mode, like text
+  link block-indent, like number
+
+# One resolved, non-overlapping semantic token on a single source line.
+form line-token
+  link character, like number
+  link length, like number
+  link token-type, like number
+  link modifier, like number
+
+# Cached semantic token row for one line together with its lexical boundaries.
+form cached-line-tokens
+  link line-hash, like text
+  link incoming-state, like line-lexical-state
+  link outgoing-state, like line-lexical-state
+  link tokens, like list, like line-token
+
+# Observability counters for per-line semantic token caching and delta delivery.
+form semantic-token-cache-metrics
+  mark shared
+  link line-hits, like number
+  link line-recomputes, like number
+  link delta-responses, like number
+  link full-fallbacks, like number
+
+# Cached semantic token state for one open document URI.
+form document-token-cache
+  mark shared
+  link uri, like text
+  link result-id, like text
+  link legend-fingerprint, like text
+  link structural-fingerprint, like text
+  link lines, like list, like cached-line-tokens
+  link flat-data, like list, like number
+  link line-count, like number
+
+# Per-server store holding cached per-line semantic tokens across open URIs.
+form semantic-token-store
+  mark shared
+  link by-uri
+    like hash
+      like text
+      like document-token-cache
+  link counter, like number
+  link metrics, like semantic-token-cache-metrics
+
+# Outcome of computing semantic tokens with per-line cache + delta emission.
+form semantic-tokens-outcome
+  case full
+    link result-id, like text
+    link data, like list, like number
+    link changed-lines, like number
+    link cached-lines, like number
+    link fallback-reason, like text
+  case delta
+    link result-id, like text
+    link edits, like list, like token-edit
+    link data, like list, like number
+    link changed-lines, like number
+    link cached-lines, like number
+
+# Buckets of raw symbol-index items grouped by 0-based line number so cached lines
+# never scan the full symbol index or run name searches.
+form line-work-bucket
+  mark shared
+  link definitions, like list, like definition
+  link locals, like list, like scope-local
+  link properties, like list, like span
+  link candidates, like list, like property-candidate
+  link references, like list, like reference
+
+# Default canonical semantic token legend fingerprint matching `request-loop.term`.
+task default-token-legend-fingerprint
+  like text
+
+  back 'function,type,interface,inputVariable,variable,globalVariable,property|declaration'
+
+# Create a fresh per-line semantic token cache store.
+task make-semantic-token-store
+  like semantic-token-store
+
+  firm metrics
+    make semantic-token-cache-metrics
+      bind line-hits, 0
+      bind line-recomputes, 0
+      bind delta-responses, 0
+      bind full-fallbacks, 0
+
+  back
+    make semantic-token-store
+      bind by-uri, make hash
+      bind counter, 0
+      bind metrics, metrics
+
+# Drop cached semantic tokens for one document URI (for example on `didClose`).
+task forget-semantic-tokens
+  take store, like semantic-token-store
+  take uri, like text
+
+  like void
+
+  store.by-uri.remove(uri)
+
+# Read observability counters for per-line semantic token caching.
+task read-semantic-token-metrics
+  take store, like semantic-token-store
+
+  like semantic-token-cache-metrics
+
+  back store.metrics
+
+# ---- lexical state tracking (multiline strings, text/role blocks) ----
+task initial-lexical-state
+  like line-lexical-state
+
+  back
+    make line-lexical-state
+      bind mode, 'normal'
+      bind block-indent, -1
+
+task same-lexical-state
+  take left, like line-lexical-state
+  take right, like line-lexical-state
+
+  like boolean
+
+  back
+    and is-equal(left.mode, right.mode)
+      is-equal(left.block-indent, right.block-indent)
+
+task line-indent-width
+  take units, like list, like number
+
+  like number
+
+  mark private
+
+  flex cursor, 0
+
+  walk test
+    hook test, and(is-below(cursor, units.length), whitespace-code(get(units, cursor)))
+    hook hold
+      save cursor, add(cursor, 1)
+  back cursor
+
+task is-blank-units
+  take units, like list, like number
+
+  like boolean
+
+  mark private
+
+  back is-equal(line-indent-width(units), units.length)
+
+task scan-quote-mode
+  take units, like list, like number
+  take start-in-quote, like boolean
+
+  like boolean
+
+  mark private
+
+  flex in-quote, start-in-quote
+  flex escaped, false
+  flex cursor, 0
+
+  walk test
+    hook test, is-below(cursor, units.length)
+    hook hold
+      firm unit, get(units, cursor)
+      fork test, in-quote
+        hold
+          fork test, escaped
+            hold
+              save escaped, false
+            miss
+              fork test, is-equal(unit, 92)
+                hold
+                  save escaped, true
+                miss
+                  fork test, is-equal(unit, 39)
+                    hold
+                      save in-quote, false
+        miss
+          fork test, is-equal(unit, 35)
+            hold
+              back false
+          fork test, is-equal(unit, 39)
+            hold
+              save in-quote, true
+      save cursor, add(cursor, 1)
+  back in-quote
+
+# Advance the multiline lexical state across one source line.
+task advance-lexical-state
+  take line-text, like text
+  take incoming, like line-lexical-state
+
+  like line-lexical-state
+
+  firm units, units-of(line-text)
+  firm blank, is-blank-units(units)
+  firm indent, line-indent-width(units)
+
+  fork test, or(is-equal(incoming.mode, 'text-block'), is-equal(incoming.mode, 'role-block'))
+    hold
+      fork test, or(blank, is-above(indent, incoming.block-indent))
+        hold
+          back incoming
+
+  fork test, is-equal(incoming.mode, 'quote')
+    hold
+      fork test, scan-quote-mode(units, true)
+        hold
+          back
+            make line-lexical-state
+              bind mode, 'quote'
+              bind block-indent, -1
+      back initial-lexical-state()
+
+  fork test, blank
+    hold
+      back initial-lexical-state()
+
+  firm trimmed, trim(line-text)
+
+  fork test, starts-with(trimmed, '#')
+    hold
+      back initial-lexical-state()
+  fork test, starts-with(trimmed, 'role ')
+    hold
+      back
+        make line-lexical-state
+          bind mode, 'role-block'
+          bind block-indent, indent
+  fork test
+    or is-equal(trimmed, 'text')
+      or(ends-with(trimmed, ', text'), ends-with(trimmed, ' text'))
+    hold
+      back
+        make line-lexical-state
+          bind mode, 'text-block'
+          bind block-indent, indent
+  fork test, scan-quote-mode(units, false)
+    hold
+      back
+        make line-lexical-state
+          bind mode, 'quote'
+          bind block-indent, -1
+  back initial-lexical-state()
+
+# ---- token kind resolution (exact parity with semantic-coloring.term) ----
+task definition-kind-token
+  take kind, like text
+
+  like number
+
+  mark private
+
+  fork test
+    or is-equal(kind, 'function')
+      or(is-equal(kind, 'type'), is-equal(kind, 'variant'))
+    hold
+      back 0
+  fork test, is-equal(kind, 'trait')
+    hold
+      back 2
+  fork test, is-equal(kind, 'parameter')
+    hold
+      back 3
+  fork test, is-equal(kind, 'global')
+    hold
+      back 5
+  back 4
+
+task reference-kind-token
+  take kind, like text
+
+  like number
+
+  mark private
+
+  fork test, is-equal(kind, 'function')
+    hold
+      back 0
+  fork test, is-equal(kind, 'trait')
+    hold
+      back 2
+  fork test, is-equal(kind, 'parameter')
+    hold
+      back 3
+  fork test, is-equal(kind, 'global')
+    hold
+      back 5
+  back 4
+
+task scope-contains-position
+  take where, like span
+  take line, like number
+  take column, like number
+
+  like boolean
+
+  mark private
+
+  firm after
+    or is-below(where.start.line, line)
+      and(is-equal(where.start.line, line), is-maximum(where.start.column, column))
+
+  fork test, not(after)
+    hold
+      back false
+  back
+    or is-above(where.end.line, line)
+      and(is-equal(where.end.line, line), is-minimum(where.end.column, column))
+
+task empty-line-bucket
+  like line-work-bucket
+
+  mark private
+
+  back
+    make line-work-bucket
+      bind definitions, make list
+      bind locals, make list
+      bind properties, make list
+      bind candidates, make list
+      bind references, make list
+
+task ensure-line-bucket
+  take buckets
+    like hash
+      like number
+      like line-work-bucket
+  take line, like number
+
+  like line-work-bucket
+
+  mark private
+
+  fork test, buckets.has(line)
+    hold
+      back buckets.get(line)
+  firm created, empty-line-bucket()
+  buckets.set(line, created)
+  back created
+
+task outer-line-of-span
+  take map, like mapping
+  take where, like span
+
+  like number
+
+  mark private
+
+  fork test, map.identity
+    hold
+      back where.start.line
+  firm position
+    make lsp-position
+      bind line, where.start.line
+      bind character, where.start.column
+  back outer-position(map, position, 'start').line
+
+task bucket-index-by-line
+  take index, like symbol-index
+  take map, like mapping
+
+  like hash
+    like number
+    like line-work-bucket
+
+  mark private
+
+  firm buckets
+    like hash
+      like number
+      like line-work-bucket
+    make hash
+
+  walk index.definitions.values()
+    take entry
+    flex line-number, outer-line-of-span(map, entry.span)
+    sift entry.at
+      case some
+        link written
+        save line-number, outer-line-of-span(map, written)
+      case none
+        flex unchanged, true
+    firm bucket, ensure-line-bucket(buckets, line-number)
+    bucket.definitions.push(entry)
+
+  walk index.scopes
+    take scope
+    walk scope.locals
+      take local
+      sift local.at
+        case some
+          link written
+          firm line-number, outer-line-of-span(map, written)
+          firm bucket, ensure-line-bucket(buckets, line-number)
+          bucket.locals.push(local)
+        case none
+          flex skipped, true
+
+  walk index.properties
+    take prop-span
+    firm line-number, outer-line-of-span(map, prop-span)
+    firm bucket, ensure-line-bucket(buckets, line-number)
+    bucket.properties.push(prop-span)
+
+  walk index.property-candidates
+    take candidate
+    firm line-number, outer-line-of-span(map, candidate.span)
+    firm bucket, ensure-line-bucket(buckets, line-number)
+    bucket.candidates.push(candidate)
+
+  walk index.references
+    take ref
+    flex line-number, outer-line-of-span(map, ref.span)
+    sift ref.at
+      case some
+        link written
+        save line-number, outer-line-of-span(map, written)
+      case none
+        flex unchanged, true
+    firm bucket, ensure-line-bucket(buckets, line-number)
+    bucket.references.push(ref)
+
+  back buckets
+
+task sort-line-tokens
+  take tokens, like list, like line-token
+
+  like list, like line-token
+
+  mark private
+  mark roam
+
+  fork test, is-below(tokens.length, 2)
+    hold
+      back tokens
+  firm middle, divide(tokens.length, 2)
+  firm left, like list, like line-token
+    make list
+  firm right, like list, like line-token
+    make list
+  flex index, 0
+
+  walk tokens
+    take one
+    fork test, is-below(index, middle)
+      hold
+        left.push(one)
+      miss
+        right.push(one)
+    save index, add(index, 1)
+
+  firm sorted-left, sort-line-tokens(left)
+  firm sorted-right, sort-line-tokens(right)
+  firm merged, like list, like line-token
+    make list
+  flex left-index, 0
+  flex right-index, 0
+
+  walk test
+    hook test, and(is-below(left-index, sorted-left.length), is-below(right-index, sorted-right.length))
+    hook hold
+      fork test
+        is-below(get(sorted-right, right-index).character, get(sorted-left, left-index).character)
+        hold
+          merged.push(get(sorted-right, right-index))
+          save right-index, add(right-index, 1)
+        miss
+          merged.push(get(sorted-left, left-index))
+          save left-index, add(left-index, 1)
+  walk test
+    hook test, is-below(left-index, sorted-left.length)
+    hook hold
+      merged.push(get(sorted-left, left-index))
+      save left-index, add(left-index, 1)
+  walk test
+    hook test, is-below(right-index, sorted-right.length)
+    hook hold
+      merged.push(get(sorted-right, right-index))
+      save right-index, add(right-index, 1)
+  back merged
+
+task push-line-token
+  take output, like list, like line-token
+  take map, like mapping
+  take target-line, like number
+  take where, like maybe, like span
+  take token-type, like number
+  take modifier, like number
+
+  like void
+
+  mark private
+
+  sift where
+    case some
+      link found
+      fork test
+        or is-unequal(found.start.line, found.end.line)
+          not(has-verbatim-line(map, found.start.line))
+        hold
+          back
+      firm start-position
+        make lsp-position
+          bind line, found.start.line
+          bind character, found.start.column
+      firm end-position
+        make lsp-position
+          bind line, found.end.line
+          bind character, found.end.column
+      firm start, outer-position(map, start-position, 'start')
+      firm end, outer-position(map, end-position, 'end')
+      fork test
+        or is-unequal(start.line, target-line)
+          or(is-unequal(start.line, end.line), is-maximum(end.character, start.character))
+        hold
+          back
+      firm token
+        make line-token
+          bind character, start.character
+          bind length, subtract(end.character, start.character)
+          bind token-type, token-type
+          bind modifier, modifier
+      output.push(token)
+    case none
+      flex skipped, true
+
+task resolve-name-span
+  take lines, like list, like text
+  take at, like maybe, like span
+  take where, like span
+  take name, like text
+
+  like maybe, like span
+
+  mark private
+
+  sift at
+    case some
+      back at
+    case none
+      back find-name(lines, where, name)
+
+task compute-tokens-for-line
+  take line-number, like number
+  take source-lines, like list, like text
+  take bucket, like line-work-bucket
+  take index, like symbol-index
+  take map, like mapping
+  take closed, like maybe, like summary
+
+  like list, like line-token
+
+  mark private
+
+  firm raw, like list, like line-token
+    make list
+
+  walk bucket.definitions
+    take entry
+    push-line-token raw
+      map
+      line-number
+      resolve-name-span(source-lines, entry.at, entry.span, entry.name)
+      definition-kind-token(entry.kind)
+      1
+
+  walk bucket.locals
+    take local
+    push-line-token(raw, map, line-number, local.at, definition-kind-token(local.kind), 1)
+
+  walk bucket.properties
+    take prop-span
+    firm some-prop, make some, prop-span
+    push-line-token(raw, map, line-number, some-prop, 6, 0)
+
+  walk bucket.candidates
+    take candidate
+    flex matched-property, false
+    fork test, index.signatures.has(candidate.callee)
+      hold
+        save matched-property
+          signature-has-param(index.signatures.get(candidate.callee), candidate.name)
+      miss
+        sift closed
+          case some
+            link sum
+            fork test, sum.signatures.has(candidate.callee)
+              hold
+                save matched-property
+                  signature-has-param(sum.signatures.get(candidate.callee), candidate.name)
+          case none
+            flex skipped, true
+    fork test, matched-property
+      hold
+        firm some-cand, make some, candidate.span
+        push-line-token(raw, map, line-number, some-cand, 6, 0)
+
+  walk bucket.references
+    take ref
+    flex kind, 4
+    flex known, false
+    flex holder, make none
+    walk index.scopes
+      take scope
+      fork test, scope-contains-position(scope.span, ref.span.start.line, ref.span.start.column)
+        hold
+          save holder, make some, scope
+          halt
+    sift holder
+      case some
+        link scope
+        walk scope.locals
+          take local
+          fork test, is-equal(local.name, ref.name)
+            hold
+              save kind, definition-kind-token(local.kind)
+              save known, true
+              halt
+      case none
+        flex skipped, true
+    fork test, not(known)
+      hold
+        fork test, index.definitions.has(ref.name)
+          hold
+            save kind, reference-kind-token(index.definitions.get(ref.name).kind)
+            save known, true
+    fork test, not(known)
+      hold
+        sift closed
+          case some
+            link sum
+            fork test, sum.signatures.has(ref.name)
+              hold
+                save kind, 0
+                save known, true
+              miss
+                walk sum.top-level
+                  take entry
+                  fork test, is-equal(entry.name, ref.name)
+                    hold
+                      fork test, is-equal(entry.kind, 3)
+                        hold
+                          save kind, 0
+                        miss
+                          fork test, is-equal(entry.kind, 8)
+                            hold
+                              save kind, 2
+                            miss
+                              fork test, is-equal(entry.kind, 6)
+                                hold
+                                  save kind, 5
+                                miss
+                                  save kind, 4
+                      save known, true
+                      halt
+          case none
+            flex skipped, true
+    fork test, known
+      hold
+        push-line-token raw
+          map
+          line-number
+          resolve-name-span(source-lines, ref.at, ref.span, ref.name)
+          kind
+          0
+
+  # Sort by character and drop overlapping spans on this line.
+  firm deduplicated, like list, like line-token
+    make list
+  flex previous-end, -1
+
+  walk sort-line-tokens(raw)
+    take token
+    fork test, is-below(token.character, previous-end)
+      hold
+        turn next
+    deduplicated.push(token)
+    save previous-end, add(token.character, token.length)
+  back deduplicated
+
+# Compact structural fingerprint of top-level declarations and closure summary so
+# structural edits that recolor distant references invalidate cached lines safely.
+task structural-fingerprint-of
+  take index, like symbol-index
+  take closed, like maybe, like summary
+  take map, like mapping
+
+  like text
+
+  mark private
+
+  firm parts, like list, like text
+    make list
+
+  fork test, map.identity
+    hold
+      parts.push('id:1')
+    miss
+      parts.push('id:0')
+  walk index.definitions.values()
+    take entry
+    parts.push('d:{entry.name}:{entry.kind}')
+  sift closed
+    case some
+      link sum
+      walk sum.top-level
+        take entry
+        parts.push('s:{entry.name}:{entry.kind}')
+      walk sum.signatures.keys()
+        take signature-name
+        parts.push('g:{signature-name}')
+    case none
+      parts.push('s:none')
+  back hash-key(join(parts, '|'))
+
+# Per-line local scope fingerprint so editing locals inside one task invalidates
+# only lines inside that task's scope rather than the entire document.
+task line-scope-fingerprint
+  take index, like symbol-index
+  take line-number, like number
+
+  like text
+
+  mark private
+
+  walk index.scopes
+    take scope
+    fork test
+      and is-minimum(line-number, scope.span.start.line)
+        is-maximum(line-number, scope.span.end.line)
+      hold
+        firm parts, like list, like text
+          make list
+        parts.push(scope.name)
+        walk scope.locals
+          take local
+          parts.push('{local.name}:{local.kind}')
+        back join(parts, ',')
+  back ''
+
+# Encode cached per-line tokens into the flat LSP 5-integer relative delta array.
+task encode-cached-lines
+  take cached-lines, like list, like cached-line-tokens
+
+  like list, like number
+
+  mark private
+
+  firm data, like list, like number
+    make list
+  flex previous-line, 0
+  flex previous-character, 0
+  flex first, true
+  flex line-number, 0
+
+  walk cached-lines
+    take row
+    walk row.tokens
+      take token
+      flex delta-line, subtract(line-number, previous-line)
+      fork test, first
+        hold
+          save delta-line, line-number
+      flex delta-character, subtract(token.character, previous-character)
+      fork test, or(first, is-above(delta-line, 0))
+        hold
+          save delta-character, token.character
+      data.push(delta-line)
+      data.push(delta-character)
+      data.push(token.length)
+      data.push(token.token-type)
+      data.push(token.modifier)
+      save previous-line, line-number
+      save previous-character, token.character
+      save first, false
+    save line-number, add(line-number, 1)
+  back data
+
+# Compute semantic tokens with per-line caching and LSP delta emission.
+# Falls back cleanly to full tokens when `previous-result-id` mismatches, the
+# legend fingerprint changed, or a structural multi-line edit occurred.
+task compute-semantic-tokens-cached
+  take store, like semantic-token-store
+  take uri, like text
+  take source-text, like text
+  take index, like symbol-index
+  take map, like mapping
+  take closed, like maybe, like summary
+  take previous-result-id, like text, fall ''
+  take legend-fingerprint, like text, fall 'function,type,interface,inputVariable,variable,globalVariable,property|declaration'
+
+  like semantic-tokens-outcome
+
+  firm source-lines, split(source-text, '\n')
+  firm structural, structural-fingerprint-of(index, closed, map)
+  firm buckets, bucket-index-by-line(index, map)
+  firm has-previous, store.by-uri.has(uri)
+  flex legend-changed, false
+  flex structural-changed, false
+  flex previous-line-count, 0
+  flex previous-id-matches, false
+  flex previous-lines, like list, like cached-line-tokens
+    make list
+  flex previous-flat, like list, like number
+    make list
+
+  fork test, has-previous
+    hold
+      firm previous, store.by-uri.get(uri)
+      save legend-changed, is-unequal(previous.legend-fingerprint, legend-fingerprint)
+      save structural-changed, is-unequal(previous.structural-fingerprint, structural)
+      save previous-line-count, previous.line-count
+      save previous-lines, previous.lines
+      save previous-flat, previous.flat-data
+      save previous-id-matches
+        and is-unequal(previous-result-id, '')
+          is-equal(previous.result-id, previous-result-id)
+
+  firm can-reuse-lines
+    and has-previous
+      and(not(legend-changed), and(not(structural-changed), map.identity))
+
+  firm next-lines, like list, like cached-line-tokens
+    make list
+  flex incoming, initial-lexical-state()
+  flex changed-lines, 0
+  flex cached-lines, 0
+  flex line-index, 0
+
+  walk source-lines
+    take line-text
+    firm outgoing, advance-lexical-state(line-text, incoming)
+    firm scope-tag, line-scope-fingerprint(index, line-index)
+    firm line-hash
+      hash-key('{line-text}|{incoming.mode}:{incoming.block-indent}|{scope-tag}')
+    flex reused, false
+
+    fork test
+      and can-reuse-lines
+        is-below(line-index, previous-lines.length)
+      hold
+        firm prior-row, get(previous-lines, line-index)
+        fork test
+          and is-equal(prior-row.line-hash, line-hash)
+            same-lexical-state(prior-row.incoming-state, incoming)
+          hold
+            next-lines.push(prior-row)
+            save cached-lines, add(cached-lines, 1)
+            save reused, true
+    fork test, not(reused)
+      hold
+        flex computed, like list, like line-token
+          make list
+        fork test, buckets.has(line-index)
+          hold
+            save computed
+              compute-tokens-for-line
+                line-index
+                source-lines
+                buckets.get(line-index)
+                index
+                map
+                closed
+        firm row
+          make cached-line-tokens
+            bind line-hash, line-hash
+            bind incoming-state, incoming
+            bind outgoing-state, outgoing
+            bind tokens, computed
+        next-lines.push(row)
+        save changed-lines, add(changed-lines, 1)
+    save incoming, outgoing
+    save line-index, add(line-index, 1)
+
+  save store.metrics.line-hits, add(store.metrics.line-hits, cached-lines)
+  save store.metrics.line-recomputes, add(store.metrics.line-recomputes, changed-lines)
+  firm flat-data, encode-cached-lines(next-lines)
+  save store.counter, add(store.counter, 1)
+  firm result-id, '{store.counter}'
+
+  firm updated-cache
+    make document-token-cache
+      bind uri, uri
+      bind result-id, result-id
+      bind legend-fingerprint, legend-fingerprint
+      bind structural-fingerprint, structural
+      bind lines, next-lines
+      bind flat-data, flat-data
+      bind line-count, source-lines.length
+  store.by-uri.set(uri, updated-cache)
+
+  flex line-count-delta, subtract(source-lines.length, previous-line-count)
+  fork test, is-below(line-count-delta, 0)
+    hold
+      save line-count-delta, subtract(0, line-count-delta)
+
+  firm structural-multi-line
+    or legend-changed
+      or
+        and(structural-changed, is-minimum(line-count-delta, 3))
+        and(structural-changed, and(is-minimum(source-lines.length, 4), is-above(multiply(changed-lines, 2), source-lines.length)))
+
+  fork test, and(previous-id-matches, not(structural-multi-line))
+    hold
+      firm edits, token-edits(previous-flat, flat-data)
+      save store.metrics.delta-responses, add(store.metrics.delta-responses, 1)
+      back
+        make semantic-tokens-outcome.delta
+          bind result-id, result-id
+          bind edits, edits
+          bind data, flat-data
+          bind changed-lines, changed-lines
+          bind cached-lines, cached-lines
+
+  flex reason, 'cold-cache'
+  fork test, legend-changed
+    hold
+      save reason, 'legend-changed'
+    miss
+      fork test, not(previous-id-matches)
+        hold
+          save reason, 'result-id-mismatch'
+        miss
+          save reason, 'structural-multiline-edit'
+
+  save store.metrics.full-fallbacks, add(store.metrics.full-fallbacks, 1)
+  back
+    make semantic-tokens-outcome.full
+      bind result-id, result-id
+      bind data, flat-data
+      bind changed-lines, changed-lines
+      bind cached-lines, cached-lines
+      bind fallback-reason, reason
+
+# Apply LSP `SemanticTokensEdit` list sequentially to `before` so callers and
+# tests can verify exact equivalence between delta edits and full token arrays.
+task apply-token-edits
+  take before, like list, like number
+  take edits, like list, like token-edit
+
+  like list, like number
+
+  flex current, like list, like number
+    make list
+
+  walk before
+    take value
+    current.push(value)
+
+  walk edits
+    take edit
+    firm next, like list, like number
+      make list
+    flex cursor, 0
+    walk test
+      hook test, and(is-below(cursor, edit.start), is-below(cursor, current.length))
+      hook hold
+        next.push(get(current, cursor))
+        save cursor, add(cursor, 1)
+    walk edit.data
+      take inserted
+      next.push(inserted)
+    save cursor, add(edit.start, edit.delete-count)
+    walk test
+      hook test, is-below(cursor, current.length)
+      hook hold
+        next.push(get(current, cursor))
+        save cursor, add(cursor, 1)
+    save current, next
+  back current

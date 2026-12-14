@@ -1,0 +1,516 @@
+# Adaptive multi-window, tablet, and foldable platform contracts (Wave D4).
+#
+# Covers:
+#
+# - iPadOS multi-scene presentation owners, popovers, split-view columns,
+#   keyboard shortcuts, pointer/pencil hover, external displays, and cross-scene
+#   drag-and-drop with strict per-scene callback isolation.
+# - Android tablet and foldable window size classes (`compact`, `medium`,
+#   `expanded`) and hinge/folding posture state (`flat`, `tabletop`, `book`,
+#   `half-opened`, `closed`).
+# - Multi-window desktop focus routing and scene-local modal dialogs across
+#   macOS, Windows, and Linux.
+load @term/base/list
+  find list
+  find get
+
+load @term/base/hash
+  find hash
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find trim
+
+load @term/base/device
+  find native-problem
+
+# ---------------------------------------------------------------------------
+# 1. iPadOS multi-scene presentation owners, popovers, split-view, input, DnD
+# ---------------------------------------------------------------------------
+form split-view-column
+  mark text
+  case primary
+  case supplementary
+  case secondary
+  case compact-column
+    text 'compact-column'
+
+form pointer-kind
+  mark text
+  case touch
+  case trackpad
+  case mouse
+  case pencil
+
+form popover-anchor
+  link source-identifier, like text
+  link origin-x, like number
+  link origin-y, like number
+  link width, like number
+  link height, like number
+  link preferred-edge, like text
+
+form pointer-hover-state
+  link active, like boolean
+  link kind, like pointer-kind
+  link position-x, like number
+  link position-y, like number
+  link pressure, like float
+
+form keyboard-shortcut-binding
+  link identifier, like text
+  link accelerator, like text
+  link title, like text
+  link scene-scoped, like boolean
+
+form drag-drop-session
+  link session-identifier, like text
+  link source-scene-identifier, like text
+  link target-scene-identifier, like text
+  link media-type, like text
+  link payload-handle, like text
+  link accepted, like boolean
+
+form scene-presentation
+  mark shared
+  link presentation-identifier, like text
+  link scene-identifier, like text
+  link kind, like text
+  link popover, like maybe, like popover-anchor
+  link completed, like boolean
+  link cancelled, like boolean
+  link delivered-payload, like text
+
+form scene-owner
+  mark shared
+  link scene-identifier, like text
+  link title, like text
+  link active-column, like split-view-column
+  link focused, like boolean
+  link open, like boolean
+  link orientation-degrees, like number
+  link external-display, like boolean
+  link shortcuts, like list, like keyboard-shortcut-binding
+  link hover-state, like pointer-hover-state
+  link presentations
+    like hash
+      like text
+      like scene-presentation
+  link delivered-count, like number
+  link cancelled-count, like number
+
+form multi-scene-coordinator
+  mark shared
+  link scenes
+    like hash
+      like text
+      like scene-owner
+  link focused-scene-identifier, like text
+  link next-presentation-sequence, like number
+  link active-drag, like maybe, like drag-drop-session
+
+task make-popover-anchor
+  take source-identifier, like text
+  take origin-x, like number
+  take origin-y, like number
+  take width, like number
+  take height, like number
+  take preferred-edge, like text
+  like popover-anchor
+
+  back
+    make popover-anchor
+      bind source-identifier, source-identifier
+      bind origin-x, origin-x
+      bind origin-y, origin-y
+      bind width, width
+      bind height, height
+      bind preferred-edge, preferred-edge
+
+task make-multi-scene-coordinator
+  like multi-scene-coordinator
+
+  back
+    make multi-scene-coordinator
+      bind scenes, make hash
+      bind focused-scene-identifier, ''
+      bind next-presentation-sequence, 1
+      bind active-drag, make none
+
+# Open an isolated scene with its own independent presentation owner.
+task open-adaptive-scene
+  take coordinator, like multi-scene-coordinator
+  take scene-identifier, like text
+  take title, like text
+  take external-display, like boolean
+  like scene-owner
+
+  firm initial-hover
+    make pointer-hover-state
+      bind active, false
+      bind kind, make pointer-kind.touch
+      bind position-x, 0
+      bind position-y, 0
+      bind pressure, 0.0
+  firm owner
+    make scene-owner
+      bind scene-identifier, scene-identifier
+      bind title, title
+      bind active-column, make split-view-column.primary
+      bind focused, true
+      bind open, true
+      bind orientation-degrees, 0
+      bind external-display, external-display
+      bind shortcuts, make list
+      bind hover-state, initial-hover
+      bind presentations, make hash
+      bind delivered-count, 0
+      bind cancelled-count, 0
+
+  walk coordinator.scenes.keys()
+    take existing-identifier
+    firm existing, coordinator.scenes.get(existing-identifier)
+    save existing.focused, false
+
+  coordinator.scenes.set(scene-identifier, owner)
+  save coordinator.focused-scene-identifier, scene-identifier
+  back owner
+
+# Start a scene-scoped picker, popover, or prompt. Multiple scenes may run
+# presentations simultaneously with zero cross-owner interference.
+task begin-scene-presentation
+  take coordinator, like multi-scene-coordinator
+  take scene-identifier, like text
+  take kind, like text
+  take popover, like maybe, like popover-anchor
+  like result
+    like scene-presentation
+    like native-problem
+
+  fork test, not(coordinator.scenes.has(scene-identifier))
+    hold
+      back
+        make error
+          bind value
+            make native-problem.unavailable
+              bind operation, 'begin-scene-presentation'
+
+  firm owner, coordinator.scenes.get(scene-identifier)
+  fork test, not(owner.open)
+    hold
+      back
+        make error
+          bind value
+            make native-problem.unavailable
+              bind operation, 'begin-scene-presentation'
+
+  firm sequence, coordinator.next-presentation-sequence
+  save coordinator.next-presentation-sequence, add(sequence, 1)
+  firm presentation-identifier, '{scene-identifier}:present:{sequence}'
+  firm presentation
+    make scene-presentation
+      bind presentation-identifier, presentation-identifier
+      bind scene-identifier, scene-identifier
+      bind kind, kind
+      bind popover, popover
+      bind completed, false
+      bind cancelled, false
+      bind delivered-payload, ''
+  owner.presentations.set(presentation-identifier, presentation)
+  back make okay, bind value, presentation
+
+# Complete a presentation strictly on its owning scene; rejects mismatched
+# scene owners so callbacks can never leak between side-by-side windows.
+task complete-scene-presentation
+  take coordinator, like multi-scene-coordinator
+  take scene-identifier, like text
+  take presentation-identifier, like text
+  take payload, like text
+  like result
+    like boolean
+    like native-problem
+
+  fork test, not(coordinator.scenes.has(scene-identifier))
+    hold
+      back
+        make error
+          bind value
+            make native-problem.unavailable
+              bind operation, 'complete-scene-presentation'
+
+  firm owner, coordinator.scenes.get(scene-identifier)
+  fork test, not(owner.open)
+    hold
+      back
+        make error
+          bind value
+            make native-problem.interrupted
+
+  fork test, not(owner.presentations.has(presentation-identifier))
+    hold
+      back
+        make error
+          bind value
+            make native-problem.restricted
+              bind reason, 'presentation "{presentation-identifier}" does not belong to scene "{scene-identifier}"'
+
+  firm presentation, owner.presentations.get(presentation-identifier)
+  save presentation.completed, true
+  save presentation.cancelled, false
+  save presentation.delivered-payload, payload
+  owner.presentations.delete(presentation-identifier)
+  save owner.delivered-count, add(owner.delivered-count, 1)
+  back make okay, bind value, true
+
+# Rotate a scene while preserving every in-flight presentation owner.
+task rotate-adaptive-scene
+  take coordinator, like multi-scene-coordinator
+  take scene-identifier, like text
+  take orientation-degrees, like number
+  like boolean
+
+  fork test, not(coordinator.scenes.has(scene-identifier))
+    hold
+      back false
+
+  firm owner, coordinator.scenes.get(scene-identifier)
+  save owner.orientation-degrees, orientation-degrees
+  back true
+
+# Close one scene and cancel ONLY its own pending presentations, leaving all
+# sibling scenes and their in-flight prompts untouched.
+task close-adaptive-scene
+  take coordinator, like multi-scene-coordinator
+  take scene-identifier, like text
+  like number
+
+  fork test, not(coordinator.scenes.has(scene-identifier))
+    hold
+      back 0
+
+  firm owner, coordinator.scenes.get(scene-identifier)
+  save owner.open, false
+  save owner.focused, false
+  flex cancelled, 0
+  walk owner.presentations.keys()
+    take key
+    firm presentation, owner.presentations.get(key)
+    save presentation.completed, true
+    save presentation.cancelled, true
+    save cancelled, add(cancelled, 1)
+  save owner.presentations, make hash
+  save owner.cancelled-count, add(owner.cancelled-count, cancelled)
+
+  fork test, is-equal(coordinator.focused-scene-identifier, scene-identifier)
+    hold
+      save coordinator.focused-scene-identifier, ''
+      walk coordinator.scenes.keys()
+        take candidate-identifier
+        firm candidate, coordinator.scenes.get(candidate-identifier)
+        fork test, and(candidate.open, is-equal(coordinator.focused-scene-identifier, ''))
+          hold
+            save candidate.focused, true
+            save coordinator.focused-scene-identifier, candidate-identifier
+
+  back cancelled
+
+# Route keyboard focus explicitly to one open scene or desktop window.
+task focus-adaptive-scene
+  take coordinator, like multi-scene-coordinator
+  take scene-identifier, like text
+  like boolean
+
+  fork test, not(coordinator.scenes.has(scene-identifier))
+    hold
+      back false
+
+  firm chosen, coordinator.scenes.get(scene-identifier)
+  fork test, not(chosen.open)
+    hold
+      back false
+
+  walk coordinator.scenes.keys()
+    take other-identifier
+    firm other, coordinator.scenes.get(other-identifier)
+    save other.focused, is-equal(other-identifier, scene-identifier)
+
+  save coordinator.focused-scene-identifier, scene-identifier
+  back true
+
+# Register a scene-scoped keyboard shortcut or update pointer/pencil hover.
+task register-scene-shortcut
+  take coordinator, like multi-scene-coordinator
+  take scene-identifier, like text
+  take binding, like keyboard-shortcut-binding
+  like boolean
+
+  fork test, not(coordinator.scenes.has(scene-identifier))
+    hold
+      back false
+
+  firm owner, coordinator.scenes.get(scene-identifier)
+  owner.shortcuts.push(binding)
+  back true
+
+task update-scene-pointer-hover
+  take coordinator, like multi-scene-coordinator
+  take scene-identifier, like text
+  take hover, like pointer-hover-state
+  like boolean
+
+  fork test, not(coordinator.scenes.has(scene-identifier))
+    hold
+      back false
+
+  firm owner, coordinator.scenes.get(scene-identifier)
+  save owner.hover-state, hover
+  back true
+
+# Transfer a drag-and-drop payload cleanly between two open scenes.
+task complete-cross-scene-drop
+  take coordinator, like multi-scene-coordinator
+  take session-identifier, like text
+  take source-scene-identifier, like text
+  take target-scene-identifier, like text
+  take media-type, like text
+  take payload-handle, like text
+  like result
+    like drag-drop-session
+    like native-problem
+
+  fork test
+    or not(coordinator.scenes.has(source-scene-identifier))
+      not(coordinator.scenes.has(target-scene-identifier))
+    hold
+      back
+        make error
+          bind value
+            make native-problem.unavailable
+              bind operation, 'drag-drop'
+
+  firm source-owner, coordinator.scenes.get(source-scene-identifier)
+  firm target-owner, coordinator.scenes.get(target-scene-identifier)
+  fork test, or(not(source-owner.open), not(target-owner.open))
+    hold
+      back make error, bind value, make native-problem.interrupted
+
+  firm session
+    make drag-drop-session
+      bind session-identifier, session-identifier
+      bind source-scene-identifier, source-scene-identifier
+      bind target-scene-identifier, target-scene-identifier
+      bind media-type, media-type
+      bind payload-handle, payload-handle
+      bind accepted, true
+  save coordinator.active-drag, make some, bind value, session
+  back make okay, bind value, session
+
+# ---------------------------------------------------------------------------
+# 2. Android window size classes and foldable hinge posture
+# ---------------------------------------------------------------------------
+form window-size-class
+  mark text
+  case compact
+  case medium
+  case expanded
+
+form hinge-orientation
+  mark text
+  case none
+  case vertical
+  case horizontal
+
+form folding-posture
+  mark text
+  case flat
+  case tabletop
+  case book
+  case half-opened
+    text 'half-opened'
+  case closed
+
+form adaptive-window-metrics
+  link width-dp, like number
+  link height-dp, like number
+  link width-class, like window-size-class
+  link height-class, like window-size-class
+  link hinge-orientation, like hinge-orientation
+  link hinge-separating, like boolean
+  link hinge-occluding, like boolean
+  link posture, like folding-posture
+  link multi-window-active, like boolean
+
+task classify-width-class
+  take width-dp, like number
+  like window-size-class
+
+  fork test, is-below(width-dp, 600)
+    hold
+      back make window-size-class.compact
+  fork test, is-below(width-dp, 840)
+    hold
+      back make window-size-class.medium
+  back make window-size-class.expanded
+
+task classify-height-class
+  take height-dp, like number
+  like window-size-class
+
+  fork test, is-below(height-dp, 480)
+    hold
+      back make window-size-class.compact
+  fork test, is-below(height-dp, 900)
+    hold
+      back make window-size-class.medium
+  back make window-size-class.expanded
+
+# Derive canonical Material/Android window size classes and foldable hinge
+# posture (`tabletop`, `book`, `half-opened`, `flat`, `closed`).
+task compute-adaptive-window-metrics
+  take width-dp, like number
+  take height-dp, like number
+  take hinge-orientation, like hinge-orientation
+  take hinge-angle-degrees, like number
+  take hinge-separating, like boolean
+  take hinge-occluding, like boolean
+  take multi-window-active, like boolean
+  like adaptive-window-metrics
+
+  flex posture, make folding-posture.flat
+  fork test, is-maximum(hinge-angle-degrees, 15)
+    hold
+      save posture, make folding-posture.closed
+    hook test, and(is-above(hinge-angle-degrees, 15), is-below(hinge-angle-degrees, 165))
+    hold
+      sift hinge-orientation
+        case horizontal
+          fork test, hinge-separating
+            hold
+              save posture, make folding-posture.tabletop
+            miss
+              save posture, make folding-posture.half-opened
+        case vertical
+          fork test, hinge-separating
+            hold
+              save posture, make folding-posture.book
+            miss
+              save posture, make folding-posture.half-opened
+        case none
+          save posture, make folding-posture.flat
+
+  back
+    make adaptive-window-metrics
+      bind width-dp, width-dp
+      bind height-dp, height-dp
+      bind width-class, classify-width-class(width-dp)
+      bind height-class, classify-height-class(height-dp)
+      bind hinge-orientation, hinge-orientation
+      bind hinge-separating, hinge-separating
+      bind hinge-occluding, hinge-occluding
+      bind posture, posture
+      bind multi-window-active, multi-window-active

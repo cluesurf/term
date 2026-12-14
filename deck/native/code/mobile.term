@@ -1,0 +1,325 @@
+# Mobile main-thread dispatch (`MainActor` on Apple Swift, `Dispatchers.Main` /
+# main Looper on Android Kotlin) and first-class `save-state` / `restore-state`
+# lifecycle persistence hooks surviving Android Activity recreation and iOS
+# background suspension.
+load @term/base/list
+  find list
+  find get
+
+load @term/base/hash
+  find hash
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find trim
+
+load @term/base/device
+  find native-problem
+
+# ---------------------------------------------------------------------------
+# 1. Explicit thread affinity (`MainActor` / `Dispatchers.Main`)
+# ---------------------------------------------------------------------------
+form dispatch-lane
+  mark text
+  case main-actor
+    text 'main-actor'
+  case dispatchers-main
+    text 'dispatchers-main'
+  case background-worker
+    text 'background-worker'
+
+form dispatch-ticket
+  link sequence, like number
+  link lane, like dispatch-lane
+  link label, like text
+  link executed, like boolean
+
+form mobile-main-dispatcher
+  mark shared
+  link platform-lane, like dispatch-lane
+  link currently-on-main-thread, like boolean
+  link next-sequence, like number
+  link queued-actions
+    like list
+      like task, like void
+  link completed-labels, like list, like text
+
+task make-mobile-main-dispatcher
+  take platform-lane, like dispatch-lane
+  take start-on-main-thread, like boolean
+  like mobile-main-dispatcher
+
+  back
+    make mobile-main-dispatcher
+      bind platform-lane, platform-lane
+      bind currently-on-main-thread, start-on-main-thread
+      bind next-sequence, 1
+      bind queued-actions, make list
+      bind completed-labels, make list
+
+# Dispatch a UI mutation onto the host main thread (`MainActor` on Swift or
+# `Dispatchers.Main` on Kotlin). Runs immediately when already on the main
+# thread; otherwise queues deterministically for main-thread drain.
+task run-on-main-thread
+  take dispatcher, like mobile-main-dispatcher
+  take label, like text
+  take action, like task, like void
+  like dispatch-ticket
+
+  firm sequence, dispatcher.next-sequence
+  save dispatcher.next-sequence, add(sequence, 1)
+
+  fork test, dispatcher.currently-on-main-thread
+    hold
+      action()
+      dispatcher.completed-labels.push(label)
+      back
+        make dispatch-ticket
+          bind sequence, sequence
+          bind lane, dispatcher.platform-lane
+          bind label, label
+          bind executed, true
+
+  dispatcher.queued-actions.push(action)
+  dispatcher.completed-labels.push('queued:{label}')
+  back
+    make dispatch-ticket
+      bind sequence, sequence
+      bind lane, dispatcher.platform-lane
+      bind label, label
+      bind executed, false
+
+# Enter the main thread context and drain every pending main-thread action in
+# FIFO order.
+task drain-main-thread-queue
+  take dispatcher, like mobile-main-dispatcher
+  like number
+
+  firm previous, dispatcher.currently-on-main-thread
+  save dispatcher.currently-on-main-thread, true
+  firm actions, dispatcher.queued-actions
+  save dispatcher.queued-actions, make list
+  flex executed-count, 0
+
+  walk actions
+    take work
+    work()
+    save executed-count, add(executed-count, 1)
+
+  save dispatcher.currently-on-main-thread, previous
+  back executed-count
+
+# Assert that a UI mutation executes strictly on the main thread; fails closed
+# with `native-problem.restricted` if invoked off-main-thread.
+task assert-main-thread-affinity
+  take dispatcher, like mobile-main-dispatcher
+  take operation, like text
+  like result
+    like boolean
+    like native-problem
+
+  fork test, dispatcher.currently-on-main-thread
+    hold
+      back make okay, bind value, true
+
+  back
+    make error
+      bind value
+        make native-problem.restricted
+          bind reason, 'UI operation "{operation}" requires {to-text(dispatcher.platform-lane)} main-thread affinity'
+
+# Native host main-thread hop binding for Swift (`MainActor.run`) and Kotlin
+# (`Handler(Looper.getMainLooper()).post`) when running on real mobile toolkits.
+bind native-hop-main-thread
+  take work, like task, like void
+  like void
+  case swift
+    role swift
+      Task { @MainActor in {work}() }
+  case kotlin
+    role kotlin
+      android.os.Handler(android.os.Looper.getMainLooper()).post { {work}() }
+  case node
+    role typescript
+      ({work})()
+  case browser
+    role typescript
+      ({work})()
+  case rust
+    role rust
+      ({work})()
+
+# ---------------------------------------------------------------------------
+# 2. First-class `save-state` / `restore-state` lifecycle hooks
+# ---------------------------------------------------------------------------
+form lifecycle-phase
+  mark text
+  case foreground
+  case inactive
+  case background
+  case suspended
+  case recreating
+  case terminated
+
+form saved-state-snapshot
+  link scene-identifier, like text
+  link schema-version, like number
+  link generation, like number
+  link entries
+    like hash
+      like text
+      like text
+
+form lifecycle-state-store
+  mark shared
+  link scene-identifier, like text
+  link schema-version, like number
+  link phase, like lifecycle-phase
+  link save-generation, like number
+  link restore-count, like number
+  link persisted
+    like hash
+      like text
+      like text
+  link save-hooks
+    like list
+      like task
+        take target
+          like hash
+            like text
+            like text
+        like void
+  link restore-hooks
+    like list
+      like task
+        take source
+          like hash
+            like text
+            like text
+        like void
+
+task make-lifecycle-state-store
+  take scene-identifier, like text
+  take schema-version, like number
+  like lifecycle-state-store
+
+  back
+    make lifecycle-state-store
+      bind scene-identifier, scene-identifier
+      bind schema-version, schema-version
+      bind phase, make lifecycle-phase.foreground
+      bind save-generation, 0
+      bind restore-count, 0
+      bind persisted, make hash
+      bind save-hooks, make list
+      bind restore-hooks, make list
+
+# Register a `save-state` hook invoked whenever the OS backgrounds, suspends, or
+# recreates the mobile scene/Activity.
+task on-save-state
+  take store, like lifecycle-state-store
+  take hook
+    like task
+      take target
+        like hash
+          like text
+          like text
+      like void
+  like void
+
+  store.save-hooks.push(hook)
+
+# Register a `restore-state` hook invoked when the scene/Activity re-enters
+# foreground after recreation or cold restore.
+task on-restore-state
+  take store, like lifecycle-state-store
+  take hook
+    like task
+      take source
+        like hash
+          like text
+          like text
+      like void
+  like void
+
+  store.restore-hooks.push(hook)
+
+# Execute every `save-state` hook and capture an immutable snapshot.
+task save-state
+  take store, like lifecycle-state-store
+  like saved-state-snapshot
+
+  flex fresh
+    like hash
+      like text
+      like text
+    make hash
+
+  walk store.save-hooks
+    take hook
+    hook(fresh)
+
+  save store.persisted, fresh
+  save store.save-generation, add(store.save-generation, 1)
+  back
+    make saved-state-snapshot
+      bind scene-identifier, store.scene-identifier
+      bind schema-version, store.schema-version
+      bind generation, store.save-generation
+      bind entries, fresh
+
+# Restore previously persisted state into every registered `restore-state` hook.
+# Refuses snapshots from a mismatched scene or incompatible schema version.
+task restore-state
+  take store, like lifecycle-state-store
+  take snapshot, like saved-state-snapshot
+  like result
+    like boolean
+    like native-problem
+
+  fork test, is-unequal(snapshot.scene-identifier, store.scene-identifier)
+    hold
+      back
+        make error
+          bind value
+            make native-problem.restricted
+              bind reason, 'saved state belongs to scene "{snapshot.scene-identifier}", not "{store.scene-identifier}"'
+
+  fork test, is-unequal(snapshot.schema-version, store.schema-version)
+    hold
+      back
+        make error
+          bind value
+            make native-problem.failed
+              bind code, 'state-schema-mismatch'
+              bind message, 'saved state schema version does not match store schema'
+
+  save store.persisted, snapshot.entries
+  walk store.restore-hooks
+    take hook
+    hook(snapshot.entries)
+  save store.restore-count, add(store.restore-count, 1)
+  back make okay, bind value, true
+
+# Transition the mobile lifecycle phase, triggering automatic `save-state` on
+# `background`, `suspended`, or `recreating` transitions.
+task transition-lifecycle-phase
+  take store, like lifecycle-state-store
+  take next-phase, like lifecycle-phase
+  like maybe, like saved-state-snapshot
+
+  save store.phase, next-phase
+  sift next-phase
+    case background
+      back make some, bind value, save-state(store)
+    case suspended
+      back make some, bind value, save-state(store)
+    case recreating
+      back make some, bind value, save-state(store)
+    miss
+      back make none

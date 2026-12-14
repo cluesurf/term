@@ -11,14 +11,21 @@ import UIKit
 #endif
 
 enum nativeClipboard {
+    // Tagged clipboard read distinguishing empty clipboard (`value:`) from
+    // non-empty text (`value:<payload>`).
+    static func readTagged() async -> String {
+        #if canImport(AppKit)
+        return "value:\(NSPasteboard.general.string(forType: .string) ?? "")"
+        #else
+        return "value:\(UIPasteboard.general.string ?? "")"
+        #endif
+    }
+
     // the text on the clipboard now, or empty text when it holds none. Async in shape only, as the host tree awaits it
     // (Android's read waits for focus): a synchronous one drew swiftc's "no async operations occur within await"
     static func read() async -> String {
-        #if canImport(AppKit)
-        return NSPasteboard.general.string(forType: .string) ?? ""
-        #else
-        return UIPasteboard.general.string ?? ""
-        #endif
+        let tagged = await readTagged()
+        return tagged.hasPrefix("value:") ? String(tagged.dropFirst(6)) : ""
     }
 
     // `written`, or `denied` when the pasteboard refused it

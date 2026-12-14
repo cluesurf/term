@@ -44,6 +44,10 @@ enum octets {
         return String(data: value, encoding: .utf8) != nil
     }
 
+    static func tryDecodeUtf8(_ value: Data) -> String? {
+        return String(data: value, encoding: .utf8)
+    }
+
     static func toHex(_ value: Data) -> String {
         if value.isEmpty {
             return ""
@@ -70,11 +74,19 @@ enum octets {
         return true
     }
 
-    static func fromHex(_ text: String) -> Data {
+    static func tryFromHex(_ text: String) -> Data? {
         let utf8 = text.utf8
         let count = utf8.count
-        if count == 0 || (count & 1) != 0 {
+        if count == 0 {
             return Data()
+        }
+        if (count & 1) != 0 {
+            return nil
+        }
+        for byte in utf8 {
+            if hexDecodeTable[Int(byte)] == 255 {
+                return nil
+            }
         }
         var out = [UInt8]()
         out.reserveCapacity(count >> 1)
@@ -82,12 +94,13 @@ enum octets {
         while let first = iterator.next(), let second = iterator.next() {
             let high = hexDecodeTable[Int(first)]
             let low = hexDecodeTable[Int(second)]
-            if (high | low) >= 16 {
-                return Data()
-            }
             out.append((high << 4) | low)
         }
         return Data(out)
+    }
+
+    static func fromHex(_ text: String) -> Data {
+        return tryFromHex(text) ?? Data()
     }
 
     static func toBase64(_ value: Data) -> String {
@@ -137,11 +150,18 @@ enum octets {
         return bytes.withUnsafeBufferPointer { isValidBase64Buffer($0) }
     }
 
-    static func fromBase64(_ text: String) -> Data {
-        if text.isEmpty || !isValidBase64(text) {
+    static func tryFromBase64(_ text: String) -> Data? {
+        if text.isEmpty {
             return Data()
         }
-        return Data(base64Encoded: text) ?? Data()
+        if !isValidBase64(text) {
+            return nil
+        }
+        return Data(base64Encoded: text)
+    }
+
+    static func fromBase64(_ text: String) -> Data {
+        return tryFromBase64(text) ?? Data()
     }
 
     static func length(_ value: Data) -> Int {

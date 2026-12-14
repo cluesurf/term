@@ -19,13 +19,21 @@ load @term/base/hash
 load @term/base/maybe
   find maybe
 
+load @term/base/result
+  find result
+
 load @term/base/text
+  find replace-all
+  find rune-count
   find split
   find trim
   find to-lower-case
   find rune-code-at
   find substring
   find starts-with
+
+load @term/base/device
+  find native-problem
 
 load @term/base/exception
   find failure
@@ -248,6 +256,9 @@ form desktop-host-state
   mark shared
   link test-host-enabled, like boolean
   link driver, like maybe, like desktop-driver
+  link startup-platform, like text
+  link startup-session, like text
+  link startup-registered, like boolean
   link app-menu, like maybe, like menu-bar
   link next-tray-id, like number
   link trays
@@ -266,6 +277,9 @@ firm desktop-state
   make desktop-host-state
     bind test-host-enabled, false
     bind driver, make none
+    bind startup-platform, 'headless-none'
+    bind startup-session, 'uninitialized'
+    bind startup-registered, false
     bind app-menu, make none
     bind next-tray-id, 1
     bind trays, make hash
@@ -283,11 +297,15 @@ task install-desktop-driver
 # clear the platform bridge; shell operations fail closed until a driver is installed
 task clear-desktop-driver
   save desktop-state.driver, make none
+  save desktop-state.startup-registered, false
 
 # reset host state and disable any test driver
 task reset-desktop-host
   save desktop-state.test-host-enabled, false
   save desktop-state.driver, make none
+  save desktop-state.startup-platform, 'headless-none'
+  save desktop-state.startup-session, 'uninitialized'
+  save desktop-state.startup-registered, false
   save desktop-state.app-menu, make none
   save desktop-state.next-tray-id, 1
   save desktop-state.trays, make hash
@@ -864,3 +882,296 @@ task registered-hotkeys
   like list, like text
 
   back desktop-state.hotkeys.keys()
+
+# ---------------------------------------------------------------------------
+# Headless profile honesty & tagged clipboard decoding
+# ---------------------------------------------------------------------------
+form desktop-session-profile
+  mark text
+  case gui-session
+    text 'gui-session'
+  case headless-session
+    text 'headless-session'
+  case ssh-headless
+    text 'ssh-headless'
+
+form clipboard-read-outcome
+  case text-value
+    link payload, like text
+  case empty
+  case headless-unavailable
+  case denied
+
+# Decode a tagged native clipboard envelope (`value:<payload>`, `value:`,
+# `unavailable`, `denied`) so headless unavailability NEVER masquerades as an
+# empty clipboard.
+task parse-clipboard-wire
+  take raw, like text
+  like clipboard-read-outcome
+
+  fork test, is-equal(raw, 'unavailable')
+    hold
+      back make clipboard-read-outcome.headless-unavailable
+  fork test, is-equal(raw, 'denied')
+    hold
+      back make clipboard-read-outcome.denied
+  fork test, is-equal(raw, 'value:')
+    hold
+      back make clipboard-read-outcome.empty
+  fork test, starts-with(raw, 'value:')
+    hold
+      firm payload, substring(raw, 6, rune-count(raw))
+      back
+        make clipboard-read-outcome.text-value
+          bind payload, payload
+
+  back make clipboard-read-outcome.headless-unavailable
+
+# ---------------------------------------------------------------------------
+# Wave D3: Native desktop OS services & startup driver registration
+# ---------------------------------------------------------------------------
+form desktop-platform-family
+  mark text
+  case macos-appkit
+    text 'macos-appkit'
+  case linux-xdg-portal
+    text 'linux-xdg-portal'
+  case windows-win32-appsdk
+    text 'windows-win32-appsdk'
+  case headless-none
+    text 'headless-none'
+
+form linux-portal-outcome
+  mark text
+  case completed
+  case user-cancelled
+    text 'user-cancelled'
+  case missing-helper
+    text 'missing-helper'
+  case headless-ssh-session
+    text 'headless-ssh-session'
+  case portal-denied
+    text 'portal-denied'
+
+# Structured OS service capability table for Linux XDG Desktop Portals,
+# Windows Win32 / Windows App SDK, and the unified macOS AppKit Swift bridge.
+form desktop-service-profile
+  link platform, like desktop-platform-family
+  link file-dialog-provider, like text
+  link notification-provider, like text
+  link credential-provider, like text
+  link tray-provider, like text
+  link uri-open-provider, like text
+  link display-protocols, like list, like text
+  link supports-dpi-and-ime, like boolean
+  link supports-long-unicode-paths, like boolean
+  link supports-packaged-and-unpackaged, like boolean
+  link shared-swift-bridge-for-rust, like boolean
+
+form desktop-startup-registration
+  link registered, like boolean
+  link platform, like desktop-platform-family
+  link session-profile, like desktop-session-profile
+  link service-profile, like desktop-service-profile
+  link failure-reason, like text
+
+# Return the structured OS service profile for each desktop family.
+task desktop-service-profile-for
+  take platform, like desktop-platform-family
+  like desktop-service-profile
+
+  flex protocols, like list, like text
+    make list
+
+  sift platform
+    case linux-xdg-portal
+      protocols.push('wayland')
+      protocols.push('x11')
+      back
+        make desktop-service-profile
+          bind platform, platform
+          bind file-dialog-provider, 'org.freedesktop.portal.FileChooser'
+          bind notification-provider, 'org.freedesktop.portal.Notification'
+          bind credential-provider, 'org.freedesktop.secrets'
+          bind tray-provider, 'org.kde.StatusNotifierItem'
+          bind uri-open-provider, 'org.freedesktop.portal.OpenURI'
+          bind display-protocols, protocols
+          bind supports-dpi-and-ime, true
+          bind supports-long-unicode-paths, true
+          bind supports-packaged-and-unpackaged, true
+          bind shared-swift-bridge-for-rust, false
+    case windows-win32-appsdk
+      protocols.push('win32')
+      protocols.push('windows-app-sdk')
+      protocols.push('msix')
+      protocols.push('unpackaged')
+      back
+        make desktop-service-profile
+          bind platform, platform
+          bind file-dialog-provider, 'IFileOpenDialog/IFileSaveDialog'
+          bind notification-provider, 'Windows.UI.Notifications.ToastNotificationManager'
+          bind credential-provider, 'Win32.CredentialManager'
+          bind tray-provider, 'Win32.Shell_NotifyIconW'
+          bind uri-open-provider, 'Win32.ShellExecuteW'
+          bind display-protocols, protocols
+          bind supports-dpi-and-ime, true
+          bind supports-long-unicode-paths, true
+          bind supports-packaged-and-unpackaged, true
+          bind shared-swift-bridge-for-rust, false
+    case macos-appkit
+      protocols.push('appkit')
+      protocols.push('swift-service-bridge')
+      protocols.push('sandboxed-bundle')
+      protocols.push('standalone-bundle')
+      back
+        make desktop-service-profile
+          bind platform, platform
+          bind file-dialog-provider, 'AppKit.NSOpenPanel/NSSavePanel'
+          bind notification-provider, 'UserNotifications.UNUserNotificationCenter'
+          bind credential-provider, 'Security.Keychain'
+          bind tray-provider, 'AppKit.NSStatusItem'
+          bind uri-open-provider, 'AppKit.NSWorkspace'
+          bind display-protocols, protocols
+          bind supports-dpi-and-ime, true
+          bind supports-long-unicode-paths, true
+          bind supports-packaged-and-unpackaged, true
+          bind shared-swift-bridge-for-rust, true
+    case headless-none
+      back
+        make desktop-service-profile
+          bind platform, platform
+          bind file-dialog-provider, 'unavailable'
+          bind notification-provider, 'unavailable'
+          bind credential-provider, 'unavailable'
+          bind tray-provider, 'unavailable'
+          bind uri-open-provider, 'unavailable'
+          bind display-protocols, protocols
+          bind supports-dpi-and-ime, false
+          bind supports-long-unicode-paths, false
+          bind supports-packaged-and-unpackaged, false
+          bind shared-swift-bridge-for-rust, false
+
+# Distinguish Linux portal missing helper tool, headless/SSH session, user
+# cancellation, denial, and successful completion.
+task classify-linux-portal-outcome
+  take session-profile, like desktop-session-profile
+  take helper-present, like boolean
+  take portal-response-code, like number
+  like linux-portal-outcome
+
+  sift session-profile
+    case headless-session
+      back make linux-portal-outcome.headless-ssh-session
+    case ssh-headless
+      back make linux-portal-outcome.headless-ssh-session
+    case gui-session
+      fork test, not(helper-present)
+        hold
+          back make linux-portal-outcome.missing-helper
+      fork test, is-equal(portal-response-code, 0)
+        hold
+          back make linux-portal-outcome.completed
+      fork test, is-equal(portal-response-code, 1)
+        hold
+          back make linux-portal-outcome.user-cancelled
+      back make linux-portal-outcome.portal-denied
+
+# Normalize long or Unicode Windows paths (> 260 UTF-16 code units / MAX_PATH)
+# to extended-length `\\?\` prefix syntax while preserving existing `\\?\` and
+# UNC `\\server\share` forms cleanly.
+task normalize-windows-long-path
+  take raw-path, like text
+  like text
+
+  firm backslash-path, replace-all(trim(raw-path), '/', '\\')
+
+  fork test, starts-with(backslash-path, '\\\\?\\')
+    hold
+      back backslash-path
+  fork test, is-maximum(rune-count(backslash-path), 248)
+    hold
+      back backslash-path
+  fork test, starts-with(backslash-path, '\\\\')
+    hold
+      firm tail, substring(backslash-path, 2, rune-count(backslash-path))
+      back '\\\\?\\UNC\\{tail}'
+
+  back '\\\\?\\{backslash-path}'
+
+# Automatic production startup driver registration wired by Cask and native
+# desktop app entry points. Refuses headless sessions honestly without ever
+# enabling the in-memory test host.
+task bootstrap-desktop-driver
+  take platform, like desktop-platform-family
+  take session-profile, like desktop-session-profile
+  take native-driver, like desktop-driver
+  like desktop-startup-registration
+
+  firm profile, desktop-service-profile-for(platform)
+  flex headless, false
+
+  sift session-profile
+    case headless-session
+      save headless, true
+    case ssh-headless
+      save headless, true
+    case gui-session
+      save headless, false
+
+  sift platform
+    case headless-none
+      save headless, true
+    miss
+      save headless, headless
+
+  fork test, headless
+    hold
+      reset-desktop-host()
+      save desktop-state.startup-platform, to-text(platform)
+      save desktop-state.startup-session, to-text(session-profile)
+      save desktop-state.startup-registered, false
+      back
+        make desktop-startup-registration
+          bind registered, false
+          bind platform, platform
+          bind session-profile, session-profile
+          bind service-profile, profile
+          bind failure-reason, 'headless desktop session has no GUI shell driver'
+
+  reset-desktop-host()
+  install-desktop-driver(native-driver)
+  save desktop-state.startup-platform, to-text(platform)
+  save desktop-state.startup-session, to-text(session-profile)
+  save desktop-state.startup-registered, true
+  back
+    make desktop-startup-registration
+      bind registered, true
+      bind platform, platform
+      bind session-profile, session-profile
+      bind service-profile, profile
+      bind failure-reason, ''
+
+# True strictly when a real startup/production desktop driver is installed and
+# the in-memory test host is NOT active.
+task is-production-desktop-driver-active
+  like boolean
+
+  fork test, desktop-state.test-host-enabled
+    hold
+      back false
+  fork test, not(desktop-state.startup-registered)
+    hold
+      back false
+
+  sift desktop-state.driver
+    case some
+      link active
+      read active
+      back true
+    case none
+      back false
+
+task active-desktop-startup-platform
+  like text
+
+  back desktop-state.startup-platform
