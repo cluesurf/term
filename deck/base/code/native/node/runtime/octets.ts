@@ -8,8 +8,8 @@ type SeedByteBuilder = {
 
 const octets = (() => {
   const utf8Encoder = new TextEncoder()
-  const utf8Decoder = new TextDecoder('utf-8', { fatal: false })
-  const utf8StrictDecoder = new TextDecoder('utf-8', { fatal: true })
+  const utf8Decoder = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true })
+  const utf8StrictDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 
   const base64Table = new Uint8Array(128).fill(255)
   const base64Alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
@@ -71,13 +71,36 @@ const octets = (() => {
     return true
   }
 
-  const isValidText = (value: Uint8Array): boolean => {
+  const tryDecodeUtf8 = (value: Uint8Array): string | null => {
     try {
-      utf8StrictDecoder.decode(value)
-      return true
+      return utf8StrictDecoder.decode(value)
     } catch {
-      return false
+      return null
     }
+  }
+
+  const isValidText = (value: Uint8Array): boolean => tryDecodeUtf8(value) !== null
+
+  const tryFromHex = (text: string): Uint8Array | null => {
+    if (text.length === 0) {
+      return new Uint8Array(0)
+    }
+    if (!isValidHex(text)) {
+      return null
+    }
+    const buf = Buffer.from(text, 'hex')
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+  }
+
+  const tryFromBase64 = (text: string): Uint8Array | null => {
+    if (text.length === 0) {
+      return new Uint8Array(0)
+    }
+    if (!isValidBase64(text)) {
+      return null
+    }
+    const buf = Buffer.from(text, 'base64')
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
   }
 
   const ensureCapacity = (handle: SeedByteBuilder, additional: number): void => {
@@ -104,29 +127,23 @@ const octets = (() => {
 
     isValidText,
 
+    tryDecodeUtf8,
+
     toHex: (value: Uint8Array): string =>
       Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('hex'),
 
-    fromHex: (text: string): Uint8Array => {
-      if (text.length === 0 || !isValidHex(text)) {
-        return new Uint8Array(0)
-      }
-      const buf = Buffer.from(text, 'hex')
-      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
-    },
+    fromHex: (text: string): Uint8Array => tryFromHex(text) ?? new Uint8Array(0),
+
+    tryFromHex,
 
     isValidHex,
 
     toBase64: (value: Uint8Array): string =>
       Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('base64'),
 
-    fromBase64: (text: string): Uint8Array => {
-      if (text.length === 0 || !isValidBase64(text)) {
-        return new Uint8Array(0)
-      }
-      const buf = Buffer.from(text, 'base64')
-      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
-    },
+    fromBase64: (text: string): Uint8Array => tryFromBase64(text) ?? new Uint8Array(0),
+
+    tryFromBase64,
 
     isValidBase64,
 

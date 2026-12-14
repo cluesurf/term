@@ -1,0 +1,1443 @@
+# Time-travel and causal debugger with DAP-compatible response payloads.
+#
+# Records a deterministic execution event log (`step-event`) capturing:
+#
+# - Sequence indices and parent causal links
+# - Task names, source spans, and variable binding snapshots
+# - Effect and async message send/receive causal edges
+# - Explicit state deltas for every variable mutation
+#
+# Supports forward stepping, reverse stepping (`step-back`), checkpoint and
+# sequence seeking (`jump-to-sequence`), backward data-origin queries
+# (`why-value`), cross-hop causal ancestry (`causal-ancestors`), reverse
+# continuation to breakpoints/halts (`reverse-continue`), and structured
+# Microsoft DAP payloads (`stack-frames`, `scopes`, `variables`, `step-back`,
+# `reverse-continue`) ready for editor integration.
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/boolean
+  find not
+
+load @term/base/float
+  find to-decimal
+
+load @term/base/text
+  find trim
+  find ends-with
+
+load @term/base/path
+  find file-name, name path-file-name
+  find normalize-path
+
+load @term/base/json
+  find format, name format-json
+  find make-object
+  find make-array
+  find set-field
+  find push-item
+  find from-text
+  find from-number
+  find from-boolean
+
+# ---- Public Forms ----
+
+# Source span associated with a recorded execution step.
+form step-span
+  link file, like text
+  link start-line, like number
+  link start-column, like number
+  link end-line, like number
+  link end-column, like number
+
+# Snapshot of one variable binding visible at a step.
+form variable-binding
+  link name, like text
+  link value, like text
+  link type-name, like text
+
+# Causal link connecting async spawns, channel sends, and message receives.
+form effect-link
+  link direction, like text
+  link channel, like text
+  link message-id, like text
+  link peer-sequence, like number
+
+# Explicit state mutation produced by an execution step.
+form state-delta
+  link variable, like text
+  link previous-value, like text
+  link next-value, like text
+  link operation, like text
+
+# One deterministic execution event in the time-travel log.
+form step-event
+  link sequence, like number
+  link parent-causal-id, like number
+  link kind, like text
+  link frame-id, like number
+  link task-name, like text
+  link span, like step-span
+  link bindings, like list, like variable-binding
+  link effect, like effect-link
+  link deltas, like list, like state-delta
+
+# Named checkpoint anchored to a specific sequence index.
+form step-checkpoint
+  link checkpoint-id, like number
+  link label, like text
+  link sequence, like number
+
+# Source breakpoint for reverse-continue navigation.
+form debugger-breakpoint
+  link file, like text
+  link line, like number
+
+# Shared deterministic time-travel execution log and cursor state.
+form time-travel-log
+  mark shared
+  link events, like list, like step-event
+  link current-index, like number
+  link next-sequence, like number
+  link next-checkpoint-id, like number
+  link checkpoints, like list, like step-checkpoint
+  link maximum-events, like number
+
+# Outcome of stepping, reverse-continuing, or seeking inside a `time-travel-log`.
+form step-navigation-result
+  link moved, like boolean
+  link sequence, like number
+  link reason, like text
+  link event, like maybe, like step-event
+
+# Result of a backward data-origin query (`why-value`).
+form value-origin-result
+  link found, like boolean
+  link variable, like text
+  link value, like text
+  link writing-sequence, like number
+  link writing-event, like maybe, like step-event
+  link causal-path, like list, like step-event
+
+# Structured DAP `StackFrame` entry derived from the trace cursor.
+form dap-stack-frame-item
+  link id, like number
+  link name, like text
+  link source-path, like text
+  link line, like number
+  link column, like number
+  link end-line, like number
+  link end-column, like number
+
+# Structured DAP `Scope` entry for one active stack frame.
+form dap-scope-item
+  link name, like text
+  link frame-id, like number
+  link variables-reference, like number
+  link expensive, like boolean
+
+# Structured DAP `Variable` entry reconstructed at the current trace cursor.
+form dap-variable-item
+  link name, like text
+  link value, like text
+  link type-name, like text
+  link variables-reference, like number
+
+# Structured DAP response payload ready for JSON transport to an editor bridge.
+form dap-structured-response
+  link request-sequence, like number
+  link command, like text
+  link success, like boolean
+  link message, like text
+  link body-json, like text
+  link frames, like list, like dap-stack-frame-item
+  link scopes, like list, like dap-scope-item
+  link variables, like list, like dap-variable-item
+  link navigation, like maybe, like step-navigation-result
+
+# ---- Internal Helpers ----
+
+task copy-bindings
+  mark private
+  take items, like list, like variable-binding
+  like list, like variable-binding
+
+  flex copied, like list, like variable-binding
+    make list
+
+  walk items
+    take item
+    copied.push(item)
+
+  back copied
+
+task copy-deltas
+  mark private
+  take items, like list, like state-delta
+  like list, like state-delta
+
+  flex copied, like list, like state-delta
+    make list
+
+  walk items
+    take item
+    copied.push(item)
+
+  back copied
+
+task find-index-by-sequence
+  mark private
+  take log-store, like time-travel-log
+  take target-sequence, like number
+  like number
+
+  flex index, 0
+  firm total, log-store.events.length
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm entry, log-store.events.get(index)
+      fork test, is-equal(entry.sequence, target-sequence)
+        hold
+          back index
+      save index, add(index, 1)
+
+  back -1
+
+task find-matching-send-sequence
+  mark private
+  take log-store, like time-travel-log
+  take channel, like text
+  take message-id, like text
+  take before-sequence, like number
+  like number
+
+  fork test, or(is-equal(channel, ''), is-equal(message-id, ''))
+    hold
+      back -1
+
+  flex index, subtract(log-store.events.length, 1)
+
+  walk test
+    hook test, is-minimum(index, 0)
+    hook hold
+      firm entry, log-store.events.get(index)
+      firm is-earlier, or(is-below(before-sequence, 1), is-below(entry.sequence, before-sequence))
+      firm is-send, or(is-equal(entry.effect.direction, 'send'), is-equal(entry.effect.direction, 'spawn'))
+      firm matches-message, and(is-equal(entry.effect.channel, channel), is-equal(entry.effect.message-id, message-id))
+      fork test, and(is-earlier, and(is-send, matches-message))
+        hold
+          back entry.sequence
+      save index, subtract(index, 1)
+
+  back -1
+
+task paths-match
+  mark private
+  take left-path, like text
+  take right-path, like text
+  like boolean
+
+  fork test, or(is-equal(left-path, ''), is-equal(right-path, ''))
+    hold
+      back false
+
+  firm clean-left, normalize-path(left-path)
+  firm clean-right, normalize-path(right-path)
+
+  fork test, is-equal(clean-left, clean-right)
+    hold
+      back true
+
+  fork test, ends-with(clean-right, '/{clean-left}')
+    hold
+      back true
+
+  fork test, ends-with(clean-left, '/{clean-right}')
+    hold
+      back true
+
+  back is-equal(path-file-name(clean-left), path-file-name(clean-right))
+
+task event-hits-breakpoint
+  mark private
+  take entry, like step-event
+  take breakpoints, like list, like debugger-breakpoint
+  like boolean
+
+  walk breakpoints
+    take breakpoint
+    fork test, and(is-equal(entry.span.start-line, breakpoint.line), paths-match(entry.span.file, breakpoint.file))
+      hold
+        back true
+
+  back false
+
+task find-delta-for-variable
+  mark private
+  take deltas, like list, like state-delta
+  take variable-name, like text
+  like maybe, like state-delta
+
+  flex index, subtract(deltas.length, 1)
+
+  walk test
+    hook test, is-minimum(index, 0)
+    hook hold
+      firm delta, deltas.get(index)
+      fork test, is-equal(delta.variable, variable-name)
+        hold
+          back make some, bind value, delta
+      save index, subtract(index, 1)
+
+  back make none
+
+task find-binding-value
+  mark private
+  take bindings, like list, like variable-binding
+  take variable-name, like text
+  like maybe, like variable-binding
+
+  walk bindings
+    take binding
+    fork test, is-equal(binding.name, variable-name)
+      hold
+        back make some, bind value, binding
+
+  back make none
+
+task project-active-frames
+  mark private
+  take log-store, like time-travel-log
+  like list, like dap-stack-frame-item
+
+  flex stack, like list, like dap-stack-frame-item
+    make list
+
+  fork test, or(is-equal(log-store.events.length, 0), is-below(log-store.current-index, 0))
+    hold
+      back stack
+
+  flex limit, log-store.current-index
+
+  fork test, not(is-below(limit, log-store.events.length))
+    hold
+      save limit, subtract(log-store.events.length, 1)
+
+  flex index, 0
+
+  walk test
+    hook test, is-maximum(index, limit)
+    hook hold
+      firm entry, log-store.events.get(index)
+
+      fork test, is-equal(entry.kind, 'enter')
+        hold
+          firm frame-item
+            make dap-stack-frame-item
+              bind id, entry.frame-id
+              bind name, entry.task-name
+              bind source-path, entry.span.file
+              bind line, entry.span.start-line
+              bind column, entry.span.start-column
+              bind end-line, entry.span.end-line
+              bind end-column, entry.span.end-column
+          stack.push(frame-item)
+        miss
+          fork test, is-equal(entry.kind, 'exit')
+            hold
+              flex remaining, like list, like dap-stack-frame-item
+                make list
+              flex removed, false
+
+              walk stack
+                take existing
+                fork test, and(not(removed), is-equal(existing.id, entry.frame-id))
+                  hold
+                    save removed, true
+                  miss
+                    remaining.push(existing)
+
+              save stack, remaining
+            miss
+              flex updated, like list, like dap-stack-frame-item
+                make list
+              flex touched, false
+
+              walk stack
+                take existing
+                fork test, is-equal(existing.id, entry.frame-id)
+                  hold
+                    save touched, true
+                    flex chosen-name, existing.name
+                    fork test, is-unequal(entry.task-name, '')
+                      hold
+                        save chosen-name, entry.task-name
+                    firm refreshed
+                      make dap-stack-frame-item
+                        bind id, existing.id
+                        bind name, chosen-name
+                        bind source-path, entry.span.file
+                        bind line, entry.span.start-line
+                        bind column, entry.span.start-column
+                        bind end-line, entry.span.end-line
+                        bind end-column, entry.span.end-column
+                    updated.push(refreshed)
+                  miss
+                    updated.push(existing)
+
+              fork test, not(touched)
+                hold
+                  flex fallback-name, entry.task-name
+                  fork test, is-equal(fallback-name, '')
+                    hold
+                      save fallback-name, 'main'
+                  firm created
+                    make dap-stack-frame-item
+                      bind id, entry.frame-id
+                      bind name, fallback-name
+                      bind source-path, entry.span.file
+                      bind line, entry.span.start-line
+                      bind column, entry.span.start-column
+                      bind end-line, entry.span.end-line
+                      bind end-column, entry.span.end-column
+                  updated.push(created)
+
+              save stack, updated
+
+      save index, add(index, 1)
+
+  # Return innermost frame first (standard Microsoft DAP stack order).
+  flex ordered, like list, like dap-stack-frame-item
+    make list
+  flex reverse-index, subtract(stack.length, 1)
+
+  walk test
+    hook test, is-minimum(reverse-index, 0)
+    hook hold
+      ordered.push(stack.get(reverse-index))
+      save reverse-index, subtract(reverse-index, 1)
+
+  back ordered
+
+task upsert-dap-variable
+  mark private
+  take variables, like list, like dap-variable-item
+  take variable-name, like text
+  take variable-value, like text
+  take type-name, like text
+  like list, like dap-variable-item
+
+  flex updated, like list, like dap-variable-item
+    make list
+  flex replaced, false
+
+  walk variables
+    take existing
+    fork test, is-equal(existing.name, variable-name)
+      hold
+        save replaced, true
+        flex resolved-type, type-name
+        fork test, is-equal(resolved-type, '')
+          hold
+            save resolved-type, existing.type-name
+        firm replacement
+          make dap-variable-item
+            bind name, variable-name
+            bind value, variable-value
+            bind type-name, resolved-type
+            bind variables-reference, 0
+        updated.push(replacement)
+      miss
+        updated.push(existing)
+
+  fork test, not(replaced)
+    hold
+      flex resolved-type, type-name
+      fork test, is-equal(resolved-type, '')
+        hold
+          save resolved-type, 'text'
+      firm created
+        make dap-variable-item
+          bind name, variable-name
+          bind value, variable-value
+          bind type-name, resolved-type
+          bind variables-reference, 0
+      updated.push(created)
+
+  back updated
+
+task remove-dap-variable
+  mark private
+  take variables, like list, like dap-variable-item
+  take variable-name, like text
+  like list, like dap-variable-item
+
+  flex remaining, like list, like dap-variable-item
+    make list
+
+  walk variables
+    take existing
+    fork test, is-unequal(existing.name, variable-name)
+      hold
+        remaining.push(existing)
+
+  back remaining
+
+task project-frame-variables
+  mark private
+  take log-store, like time-travel-log
+  take frame-id, like number
+  like list, like dap-variable-item
+
+  flex variables, like list, like dap-variable-item
+    make list
+
+  fork test, or(is-equal(log-store.events.length, 0), is-below(log-store.current-index, 0))
+    hold
+      back variables
+
+  flex limit, log-store.current-index
+
+  fork test, not(is-below(limit, log-store.events.length))
+    hold
+      save limit, subtract(log-store.events.length, 1)
+
+  flex index, 0
+
+  walk test
+    hook test, is-maximum(index, limit)
+    hook hold
+      firm entry, log-store.events.get(index)
+      firm matches-frame, or(is-equal(frame-id, 0), is-equal(entry.frame-id, frame-id))
+
+      fork test, and(is-equal(entry.kind, 'exit'), matches-frame)
+        hold
+          flex cleared, like list, like dap-variable-item
+            make list
+          save variables, cleared
+          save index, add(index, 1)
+          turn next
+
+      fork test, matches-frame
+        hold
+          walk entry.bindings
+            take binding
+            save variables
+              upsert-dap-variable
+                bind variables, variables
+                bind variable-name, binding.name
+                bind variable-value, binding.value
+                bind type-name, binding.type-name
+
+          walk entry.deltas
+            take delta
+            fork test, is-equal(delta.operation, 'delete')
+              hold
+                save variables, remove-dap-variable(variables, delta.variable)
+              miss
+                save variables
+                  upsert-dap-variable
+                    bind variables, variables
+                    bind variable-name, delta.variable
+                    bind variable-value, delta.next-value
+                    bind type-name, ''
+
+      save index, add(index, 1)
+
+  back variables
+
+# ---- Public Constructors ----
+
+# Construct a `step-span` in 1-based line and column coordinates.
+task make-step-span
+  take file, like text
+  take start-line, like number
+  take start-column, like number
+  take end-line, like number
+  take end-column, like number
+  like step-span
+
+  back
+    make step-span
+      bind file, file
+      bind start-line, start-line
+      bind start-column, start-column
+      bind end-line, end-line
+      bind end-column, end-column
+
+# Construct one snapshot `variable-binding`.
+task make-variable-binding
+  take variable-name, like text
+  take variable-value, like text
+  take type-name, like text
+    fall 'text'
+  like variable-binding
+
+  back
+    make variable-binding
+      bind name, variable-name
+      bind value, variable-value
+      bind type-name, type-name
+
+# Construct an empty `effect-link` for synchronous local steps.
+task make-no-effect
+  like effect-link
+
+  back
+    make effect-link
+      bind direction, 'none'
+      bind channel, ''
+      bind message-id, ''
+      bind peer-sequence, -1
+
+# Construct a causal `effect-link` for async/message send, receive, spawn, or resume steps.
+task make-effect-link
+  take direction, like text
+  take channel, like text
+  take message-id, like text
+  take peer-sequence, like number
+    fall -1
+  like effect-link
+
+  back
+    make effect-link
+      bind direction, direction
+      bind channel, channel
+      bind message-id, message-id
+      bind peer-sequence, peer-sequence
+
+# Construct one explicit `state-delta` (`create`, `update`, or `delete`).
+task make-state-delta
+  take variable-name, like text
+  take previous-value, like text
+  take next-value, like text
+  take operation, like text
+    fall 'update'
+  like state-delta
+
+  back
+    make state-delta
+      bind variable, variable-name
+      bind previous-value, previous-value
+      bind next-value, next-value
+      bind operation, operation
+
+# Create a fresh bounded deterministic `time-travel-log`.
+task make-time-travel-log
+  take maximum-events, like number
+    fall 50000
+  like time-travel-log
+
+  flex capacity, maximum-events
+
+  fork test, is-below(capacity, 1)
+    hold
+      save capacity, 1
+
+  flex empty-events, like list, like step-event
+    make list
+  flex empty-checkpoints, like list, like step-checkpoint
+    make list
+
+  back
+    make time-travel-log
+      bind events, empty-events
+      bind current-index, -1
+      bind next-sequence, 1
+      bind next-checkpoint-id, 1
+      bind checkpoints, empty-checkpoints
+      bind maximum-events, capacity
+
+# ---- Event Recording & Queries ----
+
+# Return the `step-event` at the current cursor, or `none` when the log is empty.
+task current-step-event
+  take log-store, like time-travel-log
+  like maybe, like step-event
+
+  fork test
+    or(is-below(log-store.current-index, 0), not(is-below(log-store.current-index, log-store.events.length)))
+    hold
+      back make none
+
+  firm entry, log-store.events.get(log-store.current-index)
+  back make some, bind value, entry
+
+# Look up one `step-event` by its exact monotonic `sequence` index.
+task event-at-sequence
+  take log-store, like time-travel-log
+  take target-sequence, like number
+  like maybe, like step-event
+
+  firm located, find-index-by-sequence(log-store, target-sequence)
+
+  fork test, is-below(located, 0)
+    hold
+      back make none
+
+  firm entry, log-store.events.get(located)
+  back make some, bind value, entry
+
+# Append one deterministic `step-event` and advance the cursor to it.
+# When recording an async `receive` or `resume` with `peer-sequence <= 0`,
+# automatically links `peer-sequence` to the matching prior `send` or `spawn`
+# event on the same channel and message identifier.
+task record-step-event
+  take log-store, like time-travel-log
+  take parent-causal-id, like number
+  take kind, like text
+  take frame-id, like number
+  take task-name, like text
+  take span, like step-span
+  take bindings, like list, like variable-binding
+  take effect, like effect-link
+  take deltas, like list, like state-delta
+  like step-event
+
+  firm assigned-sequence, log-store.next-sequence
+  save log-store.next-sequence, add(assigned-sequence, 1)
+
+  flex resolved-peer, effect.peer-sequence
+  firm is-receiver, or(is-equal(effect.direction, 'receive'), is-equal(effect.direction, 'resume'))
+
+  fork test, and(is-receiver, is-maximum(resolved-peer, 0))
+    hold
+      firm matched-send
+        find-matching-send-sequence
+          bind log-store, log-store
+          bind channel, effect.channel
+          bind message-id, effect.message-id
+          bind before-sequence, assigned-sequence
+      fork test, is-above(matched-send, 0)
+        hold
+          save resolved-peer, matched-send
+
+  firm resolved-effect
+    make effect-link
+      bind direction, effect.direction
+      bind channel, effect.channel
+      bind message-id, effect.message-id
+      bind peer-sequence, resolved-peer
+
+  firm created
+    make step-event
+      bind sequence, assigned-sequence
+      bind parent-causal-id, parent-causal-id
+      bind kind, kind
+      bind frame-id, frame-id
+      bind task-name, task-name
+      bind span, span
+      bind bindings, copy-bindings(bindings)
+      bind effect, resolved-effect
+      bind deltas, copy-deltas(deltas)
+
+  log-store.events.push(created)
+
+  # Enforce deterministic bounded ring capacity.
+  fork test, is-above(log-store.events.length, log-store.maximum-events)
+    hold
+      firm overflow, subtract(log-store.events.length, log-store.maximum-events)
+      flex trimmed, like list, like step-event
+        make list
+      flex trim-index, overflow
+      firm total-events, log-store.events.length
+
+      walk test
+        hook test, is-below(trim-index, total-events)
+        hook hold
+          trimmed.push(log-store.events.get(trim-index))
+          save trim-index, add(trim-index, 1)
+
+      save log-store.events, trimmed
+
+  save log-store.current-index, subtract(log-store.events.length, 1)
+  back created
+
+# ---- Forward Step, Reverse Step, Checkpoints & Seeking ----
+
+# Step forward along the deterministic execution log by `steps` events.
+task step-forward
+  take log-store, like time-travel-log
+  take steps, like number
+    fall 1
+  like step-navigation-result
+
+  fork test, is-equal(log-store.events.length, 0)
+    hold
+      back
+        make step-navigation-result
+          bind moved, false
+          bind sequence, 0
+          bind reason, 'boundary'
+          bind event, make none
+
+  flex stride, steps
+
+  fork test, is-below(stride, 1)
+    hold
+      save stride, 1
+
+  firm last-index, subtract(log-store.events.length, 1)
+  flex target-index, add(log-store.current-index, stride)
+
+  fork test, is-above(target-index, last-index)
+    hold
+      save target-index, last-index
+
+  firm did-move, is-unequal(target-index, log-store.current-index)
+  save log-store.current-index, target-index
+  firm active, log-store.events.get(target-index)
+  flex reason, 'boundary'
+
+  fork test, did-move
+    hold
+      save reason, 'step'
+
+  back
+    make step-navigation-result
+      bind moved, did-move
+      bind sequence, active.sequence
+      bind reason, reason
+      bind event, make some, bind value, active
+
+# Step backward along the deterministic execution log by `steps` events.
+task step-back
+  take log-store, like time-travel-log
+  take steps, like number
+    fall 1
+  like step-navigation-result
+
+  fork test, is-equal(log-store.events.length, 0)
+    hold
+      back
+        make step-navigation-result
+          bind moved, false
+          bind sequence, 0
+          bind reason, 'boundary'
+          bind event, make none
+
+  flex stride, steps
+
+  fork test, is-below(stride, 1)
+    hold
+      save stride, 1
+
+  flex target-index, subtract(log-store.current-index, stride)
+
+  fork test, is-below(target-index, 0)
+    hold
+      save target-index, 0
+
+  firm did-move, is-unequal(target-index, log-store.current-index)
+  save log-store.current-index, target-index
+  firm active, log-store.events.get(target-index)
+  flex reason, 'boundary'
+
+  fork test, did-move
+    hold
+      save reason, 'step-back'
+
+  back
+    make step-navigation-result
+      bind moved, did-move
+      bind sequence, active.sequence
+      bind reason, reason
+      bind event, make some, bind value, active
+
+# Seek directly to the event carrying `target-sequence`.
+task jump-to-sequence
+  take log-store, like time-travel-log
+  take target-sequence, like number
+  like step-navigation-result
+
+  firm located, find-index-by-sequence(log-store, target-sequence)
+
+  fork test, is-below(located, 0)
+    hold
+      flex current-sequence, 0
+      sift current-step-event(log-store)
+        case some
+          link value, name active
+          save current-sequence, active.sequence
+        case none
+          save current-sequence, 0
+      back
+        make step-navigation-result
+          bind moved, false
+          bind sequence, current-sequence
+          bind reason, 'missing'
+          bind event, current-step-event(log-store)
+
+  save log-store.current-index, located
+  firm target-event, log-store.events.get(located)
+
+  back
+    make step-navigation-result
+      bind moved, true
+      bind sequence, target-event.sequence
+      bind reason, 'jump'
+      bind event, make some, bind value, target-event
+
+# Record a named checkpoint anchored to the current cursor sequence.
+task record-checkpoint
+  take log-store, like time-travel-log
+  take label, like text
+  like step-checkpoint
+
+  firm assigned-id, log-store.next-checkpoint-id
+  save log-store.next-checkpoint-id, add(assigned-id, 1)
+  flex chosen-label, trim(label)
+
+  fork test, is-equal(chosen-label, '')
+    hold
+      save chosen-label, 'checkpoint-{assigned-id}'
+
+  flex anchor-sequence, 0
+
+  sift current-step-event(log-store)
+    case some
+      link value, name active
+      save anchor-sequence, active.sequence
+    case none
+      save anchor-sequence, 0
+
+  firm checkpoint
+    make step-checkpoint
+      bind checkpoint-id, assigned-id
+      bind label, chosen-label
+      bind sequence, anchor-sequence
+
+  log-store.checkpoints.push(checkpoint)
+  back checkpoint
+
+# Seek the cursor directly to a previously recorded checkpoint by identifier.
+task jump-to-checkpoint
+  take log-store, like time-travel-log
+  take checkpoint-id, like number
+  like step-navigation-result
+
+  walk log-store.checkpoints
+    take checkpoint
+    fork test, is-equal(checkpoint.checkpoint-id, checkpoint-id)
+      hold
+        firm sought, jump-to-sequence(log-store, checkpoint.sequence)
+        fork test, sought.moved
+          hold
+            back
+              make step-navigation-result
+                bind moved, true
+                bind sequence, sought.sequence
+                bind reason, 'checkpoint'
+                bind event, sought.event
+        back sought
+
+  flex current-sequence, 0
+
+  sift current-step-event(log-store)
+    case some
+      link value, name active
+      save current-sequence, active.sequence
+    case none
+      save current-sequence, 0
+
+  back
+    make step-navigation-result
+      bind moved, false
+      bind sequence, current-sequence
+      bind reason, 'missing'
+      bind event, current-step-event(log-store)
+
+# Reverse-continue backward from the cursor to the nearest prior breakpoint or halt event.
+task reverse-continue
+  take log-store, like time-travel-log
+  take breakpoints, like list, like debugger-breakpoint
+  like step-navigation-result
+
+  fork test, or(is-equal(log-store.events.length, 0), is-maximum(log-store.current-index, 0))
+    hold
+      flex current-sequence, 0
+      sift current-step-event(log-store)
+        case some
+          link value, name active
+          save current-sequence, active.sequence
+        case none
+          save current-sequence, 0
+      back
+        make step-navigation-result
+          bind moved, false
+          bind sequence, current-sequence
+          bind reason, 'boundary'
+          bind event, current-step-event(log-store)
+
+  flex candidate-index, subtract(log-store.current-index, 1)
+
+  walk test
+    hook test, is-minimum(candidate-index, 0)
+    hook hold
+      firm entry, log-store.events.get(candidate-index)
+
+      fork test, event-hits-breakpoint(entry, breakpoints)
+        hold
+          save log-store.current-index, candidate-index
+          back
+            make step-navigation-result
+              bind moved, true
+              bind sequence, entry.sequence
+              bind reason, 'breakpoint'
+              bind event, make some, bind value, entry
+
+      fork test, is-equal(entry.kind, 'halt')
+        hold
+          save log-store.current-index, candidate-index
+          back
+            make step-navigation-result
+              bind moved, true
+              bind sequence, entry.sequence
+              bind reason, 'halt'
+              bind event, make some, bind value, entry
+
+      save candidate-index, subtract(candidate-index, 1)
+
+  save log-store.current-index, 0
+  firm first-entry, log-store.events.get(0)
+
+  back
+    make step-navigation-result
+      bind moved, true
+      bind sequence, first-entry.sequence
+      bind reason, 'entry'
+      bind event, make some, bind value, first-entry
+
+# ---- Causal Ancestry & Data-Origin Queries ----
+
+# Compute the chronological causal ancestor chain leading to `target-sequence`,
+# traversing both synchronous `parent-causal-id` edges and async/message
+# `effect.peer-sequence` send/receive hops without cycles.
+task causal-ancestors
+  take log-store, like time-travel-log
+  take target-sequence, like number
+  like list, like step-event
+
+  flex empty, like list, like step-event
+    make list
+
+  firm start-index, find-index-by-sequence(log-store, target-sequence)
+
+  fork test, is-below(start-index, 0)
+    hold
+      back empty
+
+  flex visited
+    like hash
+      like text
+      like boolean
+    make hash
+  flex frontier, like list, like number
+    make list
+  frontier.push(target-sequence)
+  visited.set('{target-sequence}', true)
+
+  flex head-index, 0
+
+  walk test
+    hook test, is-below(head-index, frontier.length)
+    hook hold
+      firm current-sequence, frontier.get(head-index)
+      save head-index, add(head-index, 1)
+
+      firm located, find-index-by-sequence(log-store, current-sequence)
+
+      fork test, is-below(located, 0)
+        hold
+          turn next
+
+      firm entry, log-store.events.get(located)
+
+      # Follow synchronous causal parent link.
+      fork test, is-above(entry.parent-causal-id, 0)
+        hold
+          firm parent-key, '{entry.parent-causal-id}'
+          fork test, not(visited.has(parent-key))
+            hold
+              visited.set(parent-key, true)
+              frontier.push(entry.parent-causal-id)
+
+      # Follow explicit async/message peer causal hop.
+      fork test, is-above(entry.effect.peer-sequence, 0)
+        hold
+          firm peer-key, '{entry.effect.peer-sequence}'
+          fork test, not(visited.has(peer-key))
+            hold
+              visited.set(peer-key, true)
+              frontier.push(entry.effect.peer-sequence)
+
+      # Fallback channel + message-id resolution if peer-sequence was not set explicitly.
+      firm is-receiver, or(is-equal(entry.effect.direction, 'receive'), is-equal(entry.effect.direction, 'resume'))
+
+      fork test, and(is-receiver, is-maximum(entry.effect.peer-sequence, 0))
+        hold
+          firm matched-send
+            find-matching-send-sequence
+              bind log-store, log-store
+              bind channel, entry.effect.channel
+              bind message-id, entry.effect.message-id
+              bind before-sequence, entry.sequence
+          fork test, is-above(matched-send, 0)
+            hold
+              firm send-key, '{matched-send}'
+              fork test, not(visited.has(send-key))
+                hold
+                  visited.set(send-key, true)
+                  frontier.push(matched-send)
+
+  # Collect every visited event in deterministic ascending sequence order.
+  flex ordered, like list, like step-event
+    make list
+
+  walk log-store.events
+    take entry
+    fork test, visited.has('{entry.sequence}')
+      hold
+        ordered.push(entry)
+
+  back ordered
+
+# Answer `why-value(log-store, variable-name, target-sequence)` by walking
+# backward from `target-sequence` (or the current cursor when `<= 0`) to the
+# exact writing event and returning its full cross-hop causal ancestry.
+task why-value
+  take log-store, like time-travel-log
+  take variable-name, like text
+  take target-sequence, like number
+    fall 0
+  like value-origin-result
+
+  flex empty-chain, like list, like step-event
+    make list
+  firm missing
+    make value-origin-result
+      bind found, false
+      bind variable, variable-name
+      bind value, ''
+      bind writing-sequence, 0
+      bind writing-event, make none
+      bind causal-path, empty-chain
+
+  fork test, or(is-equal(log-store.events.length, 0), is-equal(trim(variable-name), ''))
+    hold
+      back missing
+
+  flex limit-index, log-store.current-index
+
+  fork test, is-above(target-sequence, 0)
+    hold
+      save limit-index, find-index-by-sequence(log-store, target-sequence)
+
+  fork test, or(is-below(limit-index, 0), not(is-below(limit-index, log-store.events.length)))
+    hold
+      back missing
+
+  # First pass: walk backward for the exact explicit `state-delta` writing `variable-name`.
+  flex scan-index, limit-index
+
+  walk test
+    hook test, is-minimum(scan-index, 0)
+    hook hold
+      firm entry, log-store.events.get(scan-index)
+      firm maybe-delta, find-delta-for-variable(entry.deltas, variable-name)
+
+      sift maybe-delta
+        case some
+          link value, name delta
+          firm chain, causal-ancestors(log-store, entry.sequence)
+          back
+            make value-origin-result
+              bind found, true
+              bind variable, variable-name
+              bind value, delta.next-value
+              bind writing-sequence, entry.sequence
+              bind writing-event, make some, bind value, entry
+              bind causal-path, chain
+        case none
+          save scan-index, subtract(scan-index, 1)
+
+  # Second pass fallback: locate the earliest snapshot introducing the observed value.
+  flex observed-value, ''
+  flex has-observed, false
+  flex fallback-index, -1
+  flex snapshot-scan, limit-index
+  flex scanning, true
+
+  walk test
+    hook test, and(scanning, is-minimum(snapshot-scan, 0))
+    hook hold
+      firm entry, log-store.events.get(snapshot-scan)
+      firm maybe-binding, find-binding-value(entry.bindings, variable-name)
+
+      sift maybe-binding
+        case some
+          link value, name binding
+          fork test, not(has-observed)
+            hold
+              save has-observed, true
+              save observed-value, binding.value
+              save fallback-index, snapshot-scan
+            miss
+              fork test, is-equal(binding.value, observed-value)
+                hold
+                  save fallback-index, snapshot-scan
+                miss
+                  save scanning, false
+        case none
+          fork test, has-observed
+            hold
+              save scanning, false
+
+      save snapshot-scan, subtract(snapshot-scan, 1)
+
+  fork test, and(has-observed, is-minimum(fallback-index, 0))
+    hold
+      firm origin-entry, log-store.events.get(fallback-index)
+      firm chain, causal-ancestors(log-store, origin-entry.sequence)
+      back
+        make value-origin-result
+          bind found, true
+          bind variable, variable-name
+          bind value, observed-value
+          bind writing-sequence, origin-entry.sequence
+          bind writing-event, make some, bind value, origin-entry
+          bind causal-path, chain
+
+  back missing
+
+# ---- DAP-Compatible Structured Response Builders ----
+
+# Build a DAP `stackTrace` response payload reflecting the active call stack at the cursor.
+task dap-stack-frames-response
+  take log-store, like time-travel-log
+  take request-sequence, like number
+  like dap-structured-response
+
+  firm frames, project-active-frames(log-store)
+  flex frames-json, make-array()
+
+  walk frames
+    take frame
+    flex source-object, make-object()
+    save source-object, set-field(source-object, 'name', from-text(path-file-name(frame.source-path)))
+    save source-object, set-field(source-object, 'path', from-text(frame.source-path))
+
+    flex frame-object, make-object()
+    save frame-object, set-field(frame-object, 'id', from-number(to-decimal(frame.id)))
+    save frame-object, set-field(frame-object, 'name', from-text(frame.name))
+    save frame-object, set-field(frame-object, 'source', source-object)
+    save frame-object, set-field(frame-object, 'line', from-number(to-decimal(frame.line)))
+    save frame-object, set-field(frame-object, 'column', from-number(to-decimal(frame.column)))
+    save frame-object, set-field(frame-object, 'endLine', from-number(to-decimal(frame.end-line)))
+    save frame-object, set-field(frame-object, 'endColumn', from-number(to-decimal(frame.end-column)))
+    save frames-json, push-item(frames-json, frame-object)
+
+  flex body, make-object()
+  save body, set-field(body, 'stackFrames', frames-json)
+  save body, set-field(body, 'totalFrames', from-number(to-decimal(frames.length)))
+
+  flex empty-scopes, like list, like dap-scope-item
+    make list
+  flex empty-variables, like list, like dap-variable-item
+    make list
+
+  back
+    make dap-structured-response
+      bind request-sequence, request-sequence
+      bind command, 'stackTrace'
+      bind success, true
+      bind message, ''
+      bind body-json, format-json(body)
+      bind frames, frames
+      bind scopes, empty-scopes
+      bind variables, empty-variables
+      bind navigation, make none
+
+task has-active-effect
+  mark private
+  take log-store, like time-travel-log
+  like boolean
+
+  sift current-step-event(log-store)
+    case some
+      link value, name active
+      back is-unequal(active.effect.direction, 'none')
+    case none
+      back false
+
+# Build a DAP `scopes` response payload for `frame-id` at the current cursor.
+task dap-scopes-response
+  take log-store, like time-travel-log
+  take request-sequence, like number
+  take frame-id, like number
+  like dap-structured-response
+
+  flex scopes, like list, like dap-scope-item
+    make list
+  firm locals-reference, add(multiply(frame-id, 10), 1)
+  firm locals-scope
+    make dap-scope-item
+      bind name, 'Locals'
+      bind frame-id, frame-id
+      bind variables-reference, locals-reference
+      bind expensive, false
+  scopes.push(locals-scope)
+
+  fork test, has-active-effect(log-store)
+    hold
+      firm effects-scope
+        make dap-scope-item
+          bind name, 'Effects'
+          bind frame-id, frame-id
+          bind variables-reference, add(multiply(frame-id, 10), 2)
+          bind expensive, false
+      scopes.push(effects-scope)
+
+  flex scopes-json, make-array()
+
+  walk scopes
+    take scope
+    flex scope-object, make-object()
+    save scope-object, set-field(scope-object, 'name', from-text(scope.name))
+    save scope-object, set-field(scope-object, 'variablesReference', from-number(to-decimal(scope.variables-reference)))
+    save scope-object, set-field(scope-object, 'expensive', from-boolean(scope.expensive))
+    save scopes-json, push-item(scopes-json, scope-object)
+
+  flex body, make-object()
+  save body, set-field(body, 'scopes', scopes-json)
+
+  flex empty-frames, like list, like dap-stack-frame-item
+    make list
+  flex empty-variables, like list, like dap-variable-item
+    make list
+
+  back
+    make dap-structured-response
+      bind request-sequence, request-sequence
+      bind command, 'scopes'
+      bind success, true
+      bind message, ''
+      bind body-json, format-json(body)
+      bind frames, empty-frames
+      bind scopes, scopes
+      bind variables, empty-variables
+      bind navigation, make none
+
+# Build a DAP `variables` response payload reconstructing all live bindings for `frame-id`.
+task dap-variables-response
+  take log-store, like time-travel-log
+  take request-sequence, like number
+  take frame-id, like number
+  like dap-structured-response
+
+  firm variables, project-frame-variables(log-store, frame-id)
+  flex variables-json, make-array()
+
+  walk variables
+    take item
+    flex variable-object, make-object()
+    save variable-object, set-field(variable-object, 'name', from-text(item.name))
+    save variable-object, set-field(variable-object, 'value', from-text(item.value))
+    save variable-object, set-field(variable-object, 'type', from-text(item.type-name))
+    save variable-object, set-field(variable-object, 'variablesReference', from-number(to-decimal(item.variables-reference)))
+    save variables-json, push-item(variables-json, variable-object)
+
+  flex body, make-object()
+  save body, set-field(body, 'variables', variables-json)
+
+  flex empty-frames, like list, like dap-stack-frame-item
+    make list
+  flex empty-scopes, like list, like dap-scope-item
+    make list
+
+  back
+    make dap-structured-response
+      bind request-sequence, request-sequence
+      bind command, 'variables'
+      bind success, true
+      bind message, ''
+      bind body-json, format-json(body)
+      bind frames, empty-frames
+      bind scopes, empty-scopes
+      bind variables, variables
+      bind navigation, make none
+
+# Execute `step-back` and return a DAP-compatible `stepBack` response payload.
+task dap-step-back-response
+  take log-store, like time-travel-log
+  take request-sequence, like number
+  take steps, like number
+    fall 1
+  like dap-structured-response
+
+  firm outcome, step-back(log-store, steps)
+  flex body, make-object()
+  save body, set-field(body, 'moved', from-boolean(outcome.moved))
+  save body, set-field(body, 'sequence', from-number(to-decimal(outcome.sequence)))
+  save body, set-field(body, 'reason', from-text(outcome.reason))
+
+  flex empty-frames, like list, like dap-stack-frame-item
+    make list
+  flex empty-scopes, like list, like dap-scope-item
+    make list
+  flex empty-variables, like list, like dap-variable-item
+    make list
+
+  back
+    make dap-structured-response
+      bind request-sequence, request-sequence
+      bind command, 'stepBack'
+      bind success, true
+      bind message, ''
+      bind body-json, format-json(body)
+      bind frames, empty-frames
+      bind scopes, empty-scopes
+      bind variables, empty-variables
+      bind navigation, make some, bind value, outcome
+
+# Execute `reverse-continue` and return a DAP-compatible `reverseContinue` response payload.
+task dap-reverse-continue-response
+  take log-store, like time-travel-log
+  take request-sequence, like number
+  take breakpoints, like list, like debugger-breakpoint
+  like dap-structured-response
+
+  firm outcome, reverse-continue(log-store, breakpoints)
+  flex body, make-object()
+  save body, set-field(body, 'allThreadsContinued', from-boolean(true))
+  save body, set-field(body, 'moved', from-boolean(outcome.moved))
+  save body, set-field(body, 'sequence', from-number(to-decimal(outcome.sequence)))
+  save body, set-field(body, 'reason', from-text(outcome.reason))
+
+  flex empty-frames, like list, like dap-stack-frame-item
+    make list
+  flex empty-scopes, like list, like dap-scope-item
+    make list
+  flex empty-variables, like list, like dap-variable-item
+    make list
+
+  back
+    make dap-structured-response
+      bind request-sequence, request-sequence
+      bind command, 'reverseContinue'
+      bind success, true
+      bind message, ''
+      bind body-json, format-json(body)
+      bind frames, empty-frames
+      bind scopes, empty-scopes
+      bind variables, empty-variables
+      bind navigation, make some, bind value, outcome

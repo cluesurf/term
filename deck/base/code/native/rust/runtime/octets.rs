@@ -57,6 +57,10 @@ mod octets {
         std::str::from_utf8(value.as_ref()).is_ok()
     }
 
+    pub fn try_decode_utf8(value: impl AsRef<[u8]>) -> Option<String> {
+        std::str::from_utf8(value.as_ref()).ok().map(|text| text.to_owned())
+    }
+
     pub fn to_hex(value: impl AsRef<[u8]>) -> String {
         let bytes = value.as_ref();
         let mut out = Vec::with_capacity(bytes.len() * 2);
@@ -68,8 +72,7 @@ mod octets {
         String::from_utf8(out).unwrap()
     }
 
-    pub fn is_valid_hex(text: impl AsRef<str>) -> bool {
-        let bytes = text.as_ref().as_bytes();
+    fn is_valid_hex_bytes(bytes: &[u8]) -> bool {
         if (bytes.len() & 1) != 0 {
             return false;
         }
@@ -81,23 +84,31 @@ mod octets {
         true
     }
 
-    pub fn from_hex(text: impl AsRef<str>) -> Vec<u8> {
+    pub fn is_valid_hex(text: impl AsRef<str>) -> bool {
+        is_valid_hex_bytes(text.as_ref().as_bytes())
+    }
+
+    pub fn try_from_hex(text: impl AsRef<str>) -> Option<Vec<u8>> {
         let bytes = text.as_ref().as_bytes();
-        if bytes.is_empty() || (bytes.len() & 1) != 0 {
-            return Vec::new();
+        if bytes.is_empty() {
+            return Some(Vec::new());
+        }
+        if !is_valid_hex_bytes(bytes) {
+            return None;
         }
         let mut out = Vec::with_capacity(bytes.len() / 2);
         let mut i = 0usize;
         while i < bytes.len() {
             let hi = HEX_DECODE[bytes[i] as usize];
             let lo = HEX_DECODE[bytes[i + 1] as usize];
-            if (hi | lo) >= 16 {
-                return Vec::new();
-            }
             out.push((hi << 4) | lo);
             i += 2;
         }
-        out
+        Some(out)
+    }
+
+    pub fn from_hex(text: impl AsRef<str>) -> Vec<u8> {
+        try_from_hex(text).unwrap_or_default()
     }
 
     pub fn to_base64(value: impl AsRef<[u8]>) -> String {
@@ -124,8 +135,7 @@ mod octets {
         String::from_utf8(out).unwrap()
     }
 
-    pub fn is_valid_base64(text: impl AsRef<str>) -> bool {
-        let bytes = text.as_ref().as_bytes();
+    fn is_valid_base64_bytes(bytes: &[u8]) -> bool {
         let len = bytes.len();
         if len == 0 {
             return true;
@@ -159,11 +169,18 @@ mod octets {
         true
     }
 
-    pub fn from_base64(text: impl AsRef<str>) -> Vec<u8> {
+    pub fn is_valid_base64(text: impl AsRef<str>) -> bool {
+        is_valid_base64_bytes(text.as_ref().as_bytes())
+    }
+
+    pub fn try_from_base64(text: impl AsRef<str>) -> Option<Vec<u8>> {
         let bytes = text.as_ref().as_bytes();
         let len = bytes.len();
-        if len == 0 || (len & 3) != 0 {
-            return Vec::new();
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        if !is_valid_base64_bytes(bytes) {
+            return None;
         }
         let pad = if bytes[len - 1] == b'=' {
             if bytes[len - 2] == b'=' { 2 } else { 1 }
@@ -174,44 +191,33 @@ mod octets {
         let full_groups = (len / 4) - if pad > 0 { 1 } else { 0 };
         for group in 0..full_groups {
             let base = group * 4;
-            let v0 = BASE64_DECODE[bytes[base] as usize];
-            let v1 = BASE64_DECODE[bytes[base + 1] as usize];
-            let v2 = BASE64_DECODE[bytes[base + 2] as usize];
-            let v3 = BASE64_DECODE[bytes[base + 3] as usize];
-            if (v0 | v1 | v2 | v3) >= 64 {
-                return Vec::new();
-            }
-            let joined = ((v0 as u32) << 18)
-                | ((v1 as u32) << 12)
-                | ((v2 as u32) << 6)
-                | (v3 as u32);
+            let v0 = BASE64_DECODE[bytes[base] as usize] as u32;
+            let v1 = BASE64_DECODE[bytes[base + 1] as usize] as u32;
+            let v2 = BASE64_DECODE[bytes[base + 2] as usize] as u32;
+            let v3 = BASE64_DECODE[bytes[base + 3] as usize] as u32;
+            let joined = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
             out.push((joined >> 16) as u8);
             out.push(((joined >> 8) & 0xff) as u8);
             out.push((joined & 0xff) as u8);
         }
         if pad > 0 {
             let base = len - 4;
-            let v0 = BASE64_DECODE[bytes[base] as usize];
-            let v1 = BASE64_DECODE[bytes[base + 1] as usize];
-            if v0 >= 64 || v1 >= 64 {
-                return Vec::new();
-            }
+            let v0 = BASE64_DECODE[bytes[base] as usize] as u32;
+            let v1 = BASE64_DECODE[bytes[base + 1] as usize] as u32;
             if pad == 2 {
-                if (v1 & 0x0f) != 0 {
-                    return Vec::new();
-                }
-                out.push(((v0 as u32) << 2 | ((v1 as u32) >> 4)) as u8);
+                out.push(((v0 << 2) | (v1 >> 4)) as u8);
             } else {
-                let v2 = BASE64_DECODE[bytes[base + 2] as usize];
-                if v2 >= 64 || (v2 & 0x03) != 0 {
-                    return Vec::new();
-                }
-                let joined = ((v0 as u32) << 12) | ((v1 as u32) << 6) | (v2 as u32);
+                let v2 = BASE64_DECODE[bytes[base + 2] as usize] as u32;
+                let joined = (v0 << 12) | (v1 << 6) | v2;
                 out.push(((joined >> 10) & 0xff) as u8);
                 out.push(((joined >> 2) & 0xff) as u8);
             }
         }
-        out
+        Some(out)
+    }
+
+    pub fn from_base64(text: impl AsRef<str>) -> Vec<u8> {
+        try_from_base64(text).unwrap_or_default()
     }
 
     pub fn length(value: impl AsRef<[u8]>) -> i64 {

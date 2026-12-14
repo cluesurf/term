@@ -67,7 +67,6 @@ load ./document-params
   find closed-params
 
 load ./geometry
-  find apply-change
   find content-change
   find lsp-range
   find lsp-position
@@ -96,6 +95,16 @@ load ./document-analysis
   find schedule
   find settled
   find is-deferred-server
+
+load ./server-state
+  find sync-opened-document
+  find sync-changed-document
+  find sync-closed-document
+  find sync-watched-files
+  find sync-configuration-change
+  find active-revision-token
+  find record-settled-snapshot
+  find shared-analysis-snapshot
 
 load ./server-reply
   find respond
@@ -300,6 +309,7 @@ task did-open
   flex body, item-text(item)
   flex version, item-version(item)
   flex doc, open-document(server, uri, body, version)
+  firm token, sync-opened-document(server, doc)
 
   # the overlay holds only a text unlike the disk's (decision 098 rule 3): one read
   # per open
@@ -317,7 +327,9 @@ task did-open
     hold
       schedule(server, doc, true)
       back make list
-  back run-document(server, doc, true)
+  firm notes, run-document(server, doc, true)
+  record-settled-snapshot(server, doc, token)
+  back notes
 
 task did-change
   take server, like language-server
@@ -331,12 +343,14 @@ task did-change
     miss
       back make list
   flex doc, server.documents.get(uri)
+  firm changes, like list, like content-change
+    make list
 
   walk content-changes(params)
     take each
-    save doc.text, apply-change(doc.text, content-change-of(each))
+    changes.push(content-change-of(each))
   save doc.version, next-version(params, doc.version)
-  save doc.revision, add(doc.revision, 1)
+  firm token, sync-changed-document(server, doc, changes)
 
   # every keystroke's text over the disk, with no read (rule 3)
   fork test, is-unequal(doc.path, '')
@@ -346,7 +360,9 @@ task did-change
     hold
       schedule(server, doc, true)
       back make list
-  back run-document(server, doc, true)
+  firm notes, run-document(server, doc, true)
+  record-settled-snapshot(server, doc, token)
+  back notes
 
 # a document saved: the disk holds its text, so the graphs drop it from their
 # overlays (decision 098 rule 3). No turn:
@@ -379,10 +395,16 @@ task did-close
 
   flex uri, uri-of(params)
   flex had, server.documents.has(uri)
+  flex closed-file, ''
+  flex closed-path, ''
 
   fork test, had
     hold
-      drop-unsaved(server, server.documents.get(uri).file)
+      firm closing, server.documents.get(uri)
+      save closed-file, closing.file
+      save closed-path, closing.path
+      drop-unsaved(server, closing.file)
+  sync-closed-document(server, uri, closed-file, closed-path)
   close-document(server, uri)
   flex out, make list
 
@@ -431,16 +453,23 @@ task did-change-watched-files
   fork test, is-equal(changes.length, 0)
     hold
       back out
-  flex files, make list
+  flex files, like list, like text
+    make list
+  firm deleted-files, like list, like text
+    make list
   flex seen, make hash
 
   walk changes
     take change
+    fork test, is-type(change.type, 3)
+      hold
+        deleted-files.push(change.file)
     fork test, seen.has(change.file)
       miss
         seen.set(change.file, true)
         push(files, change.file)
   server.exporting.clear()
+  sync-watched-files(server, files, deleted-files)
 
   # the packages whose role or deck file changed: a document reading any file of one
   # is analyzed again
@@ -501,9 +530,11 @@ task did-change-watched-files
           hold
             schedule(server, doc, false)
           miss
+            firm token, active-revision-token(server, doc)
             walk run-document(server, doc, false)
               take note
               push(out, note)
+            record-settled-snapshot(server, doc, token)
   back out
 
 task pull-diagnostics
@@ -514,12 +545,33 @@ task pull-diagnostics
 
   like dynamic
 
-  flex found, settled(server, params, outbox)
   flex previous, previous-result(params)
+  firm requested-uri, uri-of(params)
+
+  fork test, server.documents.has(requested-uri)
+    hold
+      firm open-document, server.documents.get(requested-uri)
+      fork test
+        and not(open-document.stale)
+          is-equal(open-document.analyzed, open-document.revision)
+        hold
+          sift shared-analysis-snapshot(server, open-document)
+            case some
+              link snapshot
+              firm cached-id, '{open-document.result-id}'
+              fork test, is-previous-result(previous, cached-id)
+                hold
+                  back respond(message, unchanged-report(cached-id))
+              back respond(message, items-report(cached-id, snapshot.view.diagnostics))
+            case none
+              flex missed, true
+
+  flex found, settled(server, params, outbox)
 
   sift found
     case some
       link doc
+      record-settled-snapshot(server, doc, active-revision-token(server, doc))
       sift doc.view
         case some
           link seen
@@ -576,6 +628,7 @@ task did-change-configuration
       save cfg.lint-layout, bool-setting(lint, 'layout', cfg.lint-layout)
       save cfg.code-lens-enable, bool-setting(lens, 'enable', cfg.code-lens-enable)
       save cfg.format-enable, bool-setting(fmt, 'enable', cfg.format-enable)
+  sync-configuration-change(server)
   flex out, make list
 
   walk server.documents.values()
@@ -585,7 +638,9 @@ task did-change-configuration
       hold
         schedule(server, doc, false)
       miss
+        firm token, active-revision-token(server, doc)
         walk run-document(server, doc, false)
           take note
           push(out, note)
+        record-settled-snapshot(server, doc, token)
   back out
