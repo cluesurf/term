@@ -475,6 +475,31 @@ task check-call-expression
                       'pass a static SQL string literal with `?` or `$1` placeholders and bind dynamic values through `params`, or mark the task `mark unsafe`'
             case none
               flex nothing, 0
+      # 1b. Direct `query(...)` sink (flags dynamically interpolated/concatenated SQL)
+      fork test, is-equal(strip-suffix-name(direct-name), 'query')
+        hold
+          flex query-fallback, 0
+          fork test, is-minimum(arguments.length, 2)
+            hold
+              flex first-origin, classify-expression(get(arguments, 0), tracker)
+              fork test, is-equal(first-origin, 'variable')
+                hold
+                  save query-fallback, 1
+          sift find-call-argument(arguments, argument-names, 'sql', query-fallback)
+            case some
+              link sql-argument
+              flex sql-origin, classify-expression(sql-argument, tracker)
+              fork test, is-equal(sql-origin, 'dynamic')
+                hold
+                  tracker.diagnostics.push
+                    make-injection-diagnostic
+                      'injection/sql-dynamic'
+                      'SQL query passed to "{direct-name}" is dynamically constructed (potential SQL injection)'
+                      file-name
+                      call-span
+                      'pass a static SQL string literal with `?` or `$1` placeholders and bind dynamic values through `params`, or mark the task `mark unsafe`'
+            case none
+              flex nothing, 0
       # 2. Direct process / shell sinks
       fork test, is-process-sink(direct-name)
         hold
@@ -815,3 +840,100 @@ task check-literal-origin
         walk-statements(function-body, function-file, false, tracker)
       miss turn next
   back diagnostics
+
+# Create an empty `origin-tracker` for reuse by companion security passes.
+task make-origin-tracker
+  like origin-tracker
+
+  flex diagnostics, like list, like diagnostic
+    make list
+
+  back
+    make origin-tracker
+      bind origins, make hash
+      bind list-has-shell-flag, make hash
+      bind list-has-dynamic, make hash
+      bind diagnostics, diagnostics
+
+# Report whether `name` is a recognized direct SQL query sink (including `query`).
+task is-sql-sink-name
+  take name, like text
+
+  like boolean
+
+  firm bare, strip-suffix-name(name)
+  back or(is-sql-direct-sink(name), is-equal(bare, 'query'))
+
+# Report whether `member-name` is a recognized member SQL query sink.
+task is-sql-member-name
+  take member-name, like text
+
+  like boolean
+
+  back is-sql-member-sink(member-name)
+
+# Classify an expression's origin as `'literal'`, `'dynamic'`, or `'variable'`.
+task classify-expression-origin
+  take value-expression, like expression
+  take tracker, like origin-tracker
+
+  like text
+
+  back classify-expression(value-expression, tracker)
+
+# Extract the static compile-time SQL literal text from `value-expression`,
+# resolving literal concatenations and local static string bindings.
+task extract-static-literal-text
+  take value-expression, like expression
+  take literal-bindings
+    like hash
+      like text
+      like text
+
+  like maybe, like text
+
+  mark roam
+
+  sift value-expression
+    case string
+      link value, name literal-value
+      back make some, literal-value
+    case template
+      link parts, name template-parts
+      flex joined, ''
+      walk template-parts
+        take part
+        sift part
+          case chunk
+            link value, name chunk-text
+            save joined, '{joined}{chunk-text}'
+          case value
+            back make none
+      back make some, joined
+    case variable
+      link name, name variable-name
+      fork test, literal-bindings.has(variable-name)
+        hold
+          firm found-text, literal-bindings.get(variable-name)
+          back make some, found-text
+      back make none
+    case binary
+      link op, name operator
+      link left, name left-expression
+      link right, name right-expression
+      fork test, is-plus-operator(operator)
+        hold
+          sift extract-static-literal-text(left-expression, literal-bindings)
+            case some
+              link value, name left-text
+              sift extract-static-literal-text(right-expression, literal-bindings)
+                case some
+                  link value, name right-text
+                  firm combined, '{left-text}{right-text}'
+                  back make some, combined
+                case none
+                  back make none
+            case none
+              back make none
+      back make none
+    miss back make none

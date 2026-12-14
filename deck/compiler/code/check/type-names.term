@@ -59,6 +59,9 @@ load ../base/collection-helpers
 load ../parser/span-files
   find file-of-span, name file-of
 
+load ./type-relations
+  find split-associated-projection
+
 # the names the seeder reads specially, and the language's own: the same list as
 # `PRIMITIVE_TYPE_NAMES` in
 # check/infer.ts, whose warning this refusal hardens. A type argument (`like hash`
@@ -73,7 +76,7 @@ task given-names
   mark private
 
   back
-    split-words 'u8 u16 u32 u64 u128 i8 i16 i32 i64 i128 integer number float f32 f64 dynamic json bytes buffer text boolean void unknown any unit list hash task string natural self type hold rank sort size _'
+    split-words 'u8 u16 u32 u64 u128 i8 i16 i32 i64 i128 integer number float f32 f64 dynamic json bytes buffer text boolean void unknown any unit never byte-index rune-index grapheme-index utf16-index list hash task string natural self type hold rank sort size _'
 
 task split-words
   take words, like text
@@ -356,6 +359,34 @@ task refusal
   flex kind, make unknown-name
   back diagnose(kind, input)
 
+task is-valid-associated-projection
+  take name, like text
+  take known, like list, like text
+  take generics, like list, like text
+  take associated-members
+    like hash
+      like text
+      like boolean
+
+  like boolean
+
+  mark private
+
+  sift split-associated-projection(name)
+    case some
+      link projection
+      firm owner-known
+        or
+          is-equal(projection.owner, 'self')
+          or(has-text(generics, projection.owner), has-text(known, projection.owner))
+      firm member-known
+        or
+          associated-members.has(projection.member)
+          has-text(generics, projection.member)
+      back and(owner-known, member-known)
+    case none
+      back false
+
 task check-type
   take out, like refusals
   take file, like text
@@ -364,6 +395,10 @@ task check-type
   take generics, like list, like text
   take at, like span
   take where, like text
+  take associated-members
+    like hash
+      like text
+      like boolean
 
   like void
 
@@ -374,7 +409,12 @@ task check-type
 
   walk names
     take name
-    fork test, and(not(has-text(known, name)), not(has-text(generics, name)))
+    fork test
+      and
+        not(has-text(known, name))
+        and
+          not(has-text(generics, name))
+          not(is-valid-associated-projection(name, known, generics, associated-members))
       hold
         refuse(out, file, name, at, where, known)
 
@@ -399,6 +439,10 @@ task check-body-type-names
   take stmts, like list, like statement
   take type-params, like list, like text
   take where, like text
+  take associated-members
+    like hash
+      like text
+      like boolean
 
   mark private
 
@@ -413,6 +457,7 @@ task check-body-type-names
           type-params
           inner-stmt.span
           where
+          associated-members
       miss turn next
   walk expressions-in(stmts)
     take inner-expr
@@ -427,6 +472,7 @@ task check-body-type-names
             type-params
             inner-expr.span
             where
+            associated-members
         check-type out
           file
           known
@@ -434,6 +480,7 @@ task check-body-type-names
           type-params
           inner-expr.span
           where
+          associated-members
       miss turn next
 
 task check-type-names-in
@@ -446,6 +493,11 @@ task check-type-names-in
   like list, like diagnostic
 
   flex known, given-names()
+  flex associated-members
+    like hash
+      like text
+      like boolean
+    make hash
 
   walk program
     take one
@@ -457,6 +509,19 @@ task check-type-names-in
           push(known, variant.name)
       case mask
         push(known, name)
+        walk fields
+          take field
+          firm field-type-maybe, make some, field.type
+          fork test, is-named-type(field-type-maybe)
+            hold
+              save associated-members.{field.name}, true
+              push(known, '{name}.{field.name}')
+        walk heads
+          take head-item
+          fork test, or(is-equal(head-item.mode, 'out'), is-equal(head-item.mode, 'semi-out'))
+            hold
+              save associated-members.{head-item.name}, true
+              push(known, '{name}.{head-item.name}')
       # a task to `type` is a type family, and `like pos / head / read s` names it
       # (test/check/container.ts)
       case function
@@ -613,7 +678,7 @@ task check-type-names-in
                   save at, given
                 case none
                   save at, task-span
-          check-type(out, stmt-file, known, param-type, type-params, at, where)
+          check-type(out, stmt-file, known, param-type, type-params, at, where, associated-members)
         check-type out
           stmt-file
           known
@@ -621,9 +686,10 @@ task check-type-names-in
           type-params
           task-span
           where
+          associated-members
         # also check declared type annotations on `let` bindings and closure
         # parameters/results inside the body
-        check-body-type-names(out, stmt-file, known, body, type-params, where)
+        check-body-type-names(out, stmt-file, known, body, type-params, where, associated-members)
       # top-level `host`/`save` binding and any closure inside its initializer
       case let
         flex stmt-file, file-of(span)
@@ -632,11 +698,11 @@ task check-type-names-in
             turn next
         flex no-params, make list
         flex let-where, 'in `{name}`'
-        check-type(out, stmt-file, known, type, no-params, span, let-where)
+        check-type(out, stmt-file, known, type, no-params, span, let-where, associated-members)
         flex single, make list
         push(single, one)
-        check-body-type-names(out, stmt-file, known, single, no-params, let-where)
-      # `mask` task signatures and fields
+        check-body-type-names(out, stmt-file, known, single, no-params, let-where, associated-members)
+      # `mask` task signatures and fields (including associated type members and projections)
       case mask
         flex stmt-file, file-of(span)
         fork test, not(target-files.has(stmt-file))
@@ -644,18 +710,25 @@ task check-type-names-in
             turn next
         flex mask-params, make list
         walk heads
-          take h
-          push(mask-params, h.name)
+          take head-item
+          mask-params.push(head-item.name)
+          mask-params.push('self.{head-item.name}')
         flex mask-where, 'in the mask `{name}`'
         walk fields
           take field
+          firm mask-field-type, make some, field.type
           check-type out
             stmt-file
             known
-            make some, field.type
+            mask-field-type
             mask-params
             field-span(field.span, span)
             mask-where
+            associated-members
+          fork test, is-named-type(mask-field-type)
+            hold
+              mask-params.push(field.name)
+              mask-params.push('self.{field.name}')
         walk tasks
           take mtask
           walk mtask.signature.params
@@ -667,6 +740,7 @@ task check-type-names-in
               mask-params
               span
               mask-where
+              associated-members
           check-type out
             stmt-file
             known
@@ -674,6 +748,7 @@ task check-type-names-in
             mask-params
             span
             mask-where
+            associated-members
       # native `bind` declaration parameter and result types
       case
         bind
@@ -695,7 +770,8 @@ task check-type-names-in
             bind-params
             span
             bind-where
-        check-type(out, stmt-file, known, result, bind-params, span, bind-where)
+            associated-members
+        check-type(out, stmt-file, known, result, bind-params, span, bind-where, associated-members)
       # `view` component parameters
       case view
         flex stmt-file, file-of(span)
@@ -706,16 +782,44 @@ task check-type-names-in
         flex view-where, 'in `{name}`'
         walk params
           take vparam
-          check-type out, stmt-file, known, vparam.type, no-params, span, view-where
+          check-type out, stmt-file, known, vparam.type, no-params, span, view-where, associated-members
       # `suit <form>` wears a mask for a form declared apart from it, so the form
       # must exist somewhere in the build
       case instance
         flex stmt-file, file-of(span)
-        fork test, or(not(target-files.has(stmt-file)), has-text(known, target))
+        fork test, not(target-files.has(stmt-file))
           hold
             turn next
-        push out.found
-          refusal(stmt-file, span, '`suit {target}` wears "{mask}" for the form "{target}", which this build does not have', 'declare `form {target}`, or load the file that does')
+        fork test, not(has-text(known, target))
+          hold
+            push out.found
+              refusal(stmt-file, span, '`suit {target}` wears "{mask}" for the form "{target}", which this build does not have', 'declare `form {target}`, or load the file that does')
+            turn next
+        flex instance-params, make list
+        walk generics
+          take generic-item
+          instance-params.push(generic-item.name)
+        firm instance-where, 'in `suit {target}` wearing `{mask}`'
+        walk target-args
+          take target-argument
+          check-type out
+            stmt-file
+            known
+            make some, target-argument
+            instance-params
+            span
+            instance-where
+            associated-members
+        walk mask-args
+          take mask-argument
+          check-type out
+            stmt-file
+            known
+            make some, mask-argument
+            instance-params
+            span
+            instance-where
+            associated-members
       case record-type
         flex stmt-file, file-of(span)
         fork test, not(target-files.has(stmt-file))
@@ -763,6 +867,7 @@ task check-type-names-in
             form-type-params
             field-span(field.span, form-span)
             where
+            associated-members
           flex f-type, make some, field.type
           fork test, or(is-named-type(f-type), is-family-type(f-type))
             hold
@@ -785,6 +890,7 @@ task check-type-names-in
               var-type-params
               field-span(field.span, form-span)
               where
+              associated-members
             flex f-type, make some, field.type
             fork test, or(is-named-type(f-type), is-family-type(f-type))
               hold

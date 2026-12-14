@@ -784,10 +784,26 @@ task is-channel-conduit-name
         or is-equal(name, 'receiver')
           or(is-equal(name, 'bounded-channel'), is-equal(name, 'channel-pair'))
 
+task is-session-endpoint-capture-name
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or is-equal(name, 'session')
+      or is-equal(name, 'session-send')
+        or is-equal(name, 'session-receive')
+          or is-equal(name, 'session-offer')
+            or is-equal(name, 'session-select')
+              or is-equal(name, 'session-end')
+                or(is-equal(name, 'endpoint'), is-equal(name, 'mpst-role'))
+
 # whether a type is a `mark sole` form, a QTT linear carrier (`once<T>`,
-# `linear<T>`, `mult-one<T>`), or a container holding one (cannot be captured and
-# shared/consumed across parallel turns; only per-element owned moves or
-# synchronized channel transfers are safe)
+# `linear<T>`, `mult-one<T>`), a Grade-1 session endpoint, or a container holding
+# one (cannot be captured and shared/consumed across parallel turns; only
+# per-element owned moves or synchronized channel transfers are safe)
 task is-sole-capture-raw
   take scan, like parallel-scan
   take given, like type
@@ -803,6 +819,9 @@ task is-sole-capture-raw
       fork test, is-channel-conduit-name(named-name)
         hold
           back false
+      fork test, is-session-endpoint-capture-name(named-name)
+        hold
+          back true
       fork test
         and is-above(named-args.length, 0)
           or is-equal(named-name, 'once')
@@ -5108,3 +5127,177 @@ task check-parallel-walks
     hold
       check-concurrent-tasks(scan, own)
   back scan.out
+
+# ---- Pass 1 Send/Sync Escape Summary for Two-Pass `sole` Typestate ----
+# Summarizes which outer bindings inside each task escape across a concurrent
+# boundary (`walk ... mark parallel`, `spawn`, `group-spawn`, `tick`, or
+# `mark worker`), together with their capture count and send/sync classification.
+form escaped-binding-summary
+  link binding-name, like text
+  link capture-count, like number
+  link is-sole, like boolean
+  link is-shared, like boolean
+  link is-loan, like boolean
+  link mutated-concurrently, like boolean
+
+form task-escape-summary
+  link task-name, like text
+  link escaped-bindings, like list, like escaped-binding-summary
+  link sole-escape-counts
+    like hash
+      like text
+      like number
+  link loan-escapes
+    like hash
+      like text
+      like boolean
+  link shared-escapes
+    like hash
+      like text
+      like boolean
+
+form parallel-escape-summary
+  link tasks
+    like hash
+      like text
+      like task-escape-summary
+  link has-concurrency, like boolean
+
+task collect-parallel-escape-summary
+  take program, like list, like statement
+  take file, like text
+
+  like parallel-escape-summary
+
+  flex task-summaries, make hash
+  flex own, make list
+  walk program
+    take top
+    fork test, is-own-statement(top, file)
+      hold
+        own.push(top)
+
+  flex has-parallel-walk, false
+  walk statements-in(own)
+    take one
+    sift one
+      case for-each
+        fork test, parallel
+          hold
+            save has-parallel-walk, true
+            halt
+      miss turn next
+
+  flex has-concurrent-task, has-concurrent-in-statements(own)
+  fork test, and(not(has-parallel-walk), not(has-concurrent-task))
+    hold
+      back
+        make parallel-escape-summary
+          bind tasks, task-summaries
+          bind has-concurrency, false
+
+  flex scan, new-scan(program, file)
+  save scan.writes, purity(program).writes
+  populate-module-mutation-tables(scan, own)
+
+  walk own
+    take top-statement
+    sift top-statement
+      case function
+        fork test, stub
+          hold
+            turn next
+        flex scope
+          make concurrent-scope
+            bind outer-locals, make hash
+            bind local-types, make hash
+            bind local-closures, make hash
+            bind outer-mutated, make hash
+            bind task-collection-writes, make hash
+            bind task-sole-reads, make hash
+        walk params
+          take parameter
+          save scope.outer-locals.{parameter.name}, true
+          save scope.local-types.{parameter.name}, parameter.type
+        scan-enclosing-statements(scan, scope, body, false)
+
+        flex escaped-list, make list
+        flex sole-counts, make hash
+        flex loan-flags, make hash
+        flex shared-flags, make hash
+
+        walk scope.outer-locals.keys()
+          take binding-name
+          flex binding-type, make none
+          fork test, scope.local-types.has(binding-name)
+            hold
+              save binding-type, scope.local-types.get(binding-name)
+          flex sole-count, count-of(scope.task-sole-reads, binding-name)
+          flex write-count, count-of(scope.task-collection-writes, binding-name)
+          flex is-sole-binding, is-sole-capture-type(scan, binding-type)
+          flex is-shared-binding, is-shared-capture-type(scan, binding-type)
+          flex is-loan-binding, is-loan-capture-type(binding-type)
+          flex touched-concurrently
+            or
+              is-above(sole-count, 0)
+              is-above(write-count, 0)
+          fork test, touched-concurrently
+            hold
+              flex record-entry
+                make escaped-binding-summary
+                  bind binding-name, binding-name
+                  bind capture-count, sole-count
+                  bind is-sole, is-sole-binding
+                  bind is-shared, is-shared-binding
+                  bind is-loan, is-loan-binding
+                  bind mutated-concurrently, is-above(write-count, 0)
+              escaped-list.push(record-entry)
+              fork test, is-above(sole-count, 0)
+                hold
+                  save sole-counts.{binding-name}, sole-count
+              fork test, is-loan-binding
+                hold
+                  save loan-flags.{binding-name}, true
+              fork test, is-shared-binding
+                hold
+                  save shared-flags.{binding-name}, true
+
+        flex summary
+          make task-escape-summary
+            bind task-name, name
+            bind escaped-bindings, escaped-list
+            bind sole-escape-counts, sole-counts
+            bind loan-escapes, loan-flags
+            bind shared-escapes, shared-flags
+        save task-summaries.{name}, summary
+      miss turn next
+
+  back
+    make parallel-escape-summary
+      bind tasks, task-summaries
+      bind has-concurrency, true
+
+task binding-concurrent-escape-count
+  take summary, like parallel-escape-summary
+  take task-name, like text
+  take binding-name, like text
+
+  like number
+
+  fork test, not(summary.tasks.has(task-name))
+    hold
+      back 0
+  flex task-entry, summary.tasks.get(task-name)
+  fork test, task-entry.sole-escape-counts.has(binding-name)
+    hold
+      back task-entry.sole-escape-counts.get(binding-name)
+  back 0
+
+task binding-escapes-concurrently
+  take summary, like parallel-escape-summary
+  take task-name, like text
+  take binding-name, like text
+
+  like boolean
+
+  back is-above(binding-concurrent-escape-count(summary, task-name, binding-name), 0)

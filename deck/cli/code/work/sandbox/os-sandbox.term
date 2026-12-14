@@ -83,6 +83,15 @@ load ./wasm-runner
   find run-wasm-sandboxed
   find build-wasmtime-args
 
+load @term/compiler/check/sandbox
+  find capability-audit-diff
+  find compile-capabilities-to-os-sandbox
+  find compile-seccomp-bpf-policy
+  find compiled-os-sandbox
+  find diff-capability-rows
+  find normalize-capability-name
+  find seccomp-bpf-policy
+
 # ---- public forms ----
 # Uniform runtime confinement policy shared across Seatbelt, bubblewrap, and
 # wasmtime.
@@ -332,7 +341,7 @@ task os-sandbox-policy-with-capabilities
       hold
         turn next
     save granted, add-unique-text(granted, grant.raw)
-    fork test, is-equal(grant.token, 'file/read')
+    fork test, or(is-equal(grant.token, 'file/read'), is-equal(grant.token, 'file-read'))
       hold
         fork test, is-unequal(grant.scope, '')
           hold
@@ -342,7 +351,7 @@ task os-sandbox-policy-with-capabilities
               hold
                 save reads, add-unique-text(reads, root)
         turn next
-    fork test, is-equal(grant.token, 'file/write')
+    fork test, or(is-equal(grant.token, 'file/write'), is-equal(grant.token, 'file-write'))
       hold
         fork test, is-unequal(grant.scope, '')
           hold
@@ -353,15 +362,17 @@ task os-sandbox-policy-with-capabilities
                 save writes, add-unique-text(writes, root)
         turn next
     fork test
-      or is-equal(grant.token, 'net')
-        or is-equal(grant.token, 'net/*')
-          or is-equal(grant.token, 'net/http')
-            or is-equal(grant.token, 'net/tcp')
-              or(is-equal(grant.token, 'net/udp'), is-equal(grant.token, 'net/dns'))
+      or is-equal(grant.token, 'network')
+        or is-equal(grant.token, 'net')
+          or is-equal(grant.token, 'net/*')
+            or is-equal(grant.token, 'net/http')
+              or is-equal(grant.token, 'net/tcp')
+                or(is-equal(grant.token, 'net/udp'), is-equal(grant.token, 'net/dns'))
       hold
         save allow-net, true
         turn next
-    fork test, and(is-equal(grant.token, 'env'), is-unequal(grant.scope, ''))
+    fork test
+      and(or(is-equal(grant.token, 'env'), or(is-equal(grant.token, 'host/env'), is-equal(grant.token, 'environment'))), is-unequal(grant.scope, ''))
       hold
         save environment-entries, add-unique-text(environment-entries, grant.scope)
         turn next
@@ -1213,3 +1224,101 @@ task run-os-sandboxed-attached
             bind backend, cmd.backend
             bind code, 'sandbox/runtime-error'
             bind error, 'sandboxed execution failed'
+
+# ---- automatic `need <capability>` -> Seatbelt and `seccomp-bpf` CLI bridge ----
+# Compile a resolved `need <capability>` row set into deterministic macOS Seatbelt
+# and Linux `seccomp-bpf` OS confinement profiles, rejecting unsafe control characters
+# in scoped paths.
+task compile-need-rows-to-os-sandbox
+  take capabilities, like list, like text
+  take work-directory, like text
+    fall ''
+  take architecture, like text
+    fall 'x86_64'
+
+  like compiled-os-sandbox
+
+  flex sanitized, like list, like text
+    make list
+
+  walk capabilities
+    take raw
+    firm grant, parse-capability-allow-spec(raw)
+    firm normalized, normalize-capability-name(grant.token)
+    fork test, is-equal(normalized, '')
+      hold
+        turn next
+    fork test, is-unequal(grant.scope, '')
+      hold
+        fork test, is-safe-sandbox-path(grant.scope)
+          hold
+            fork test, or(is-equal(normalized, 'file-read'), is-equal(normalized, 'file-write'))
+              hold
+                firm resolved-scope, resolve-path(work-directory, grant.scope)
+                sanitized.push('{normalized}:{resolved-scope}')
+              miss
+                sanitized.push('{normalized}:{grant.scope}')
+      miss
+        sanitized.push(normalized)
+
+  back compile-capabilities-to-os-sandbox(sanitized, work-directory, architecture)
+
+# Translate resolved `need <capability>` rows directly into a runtime `os-sandbox-policy`.
+task os-sandbox-policy-from-need-rows
+  take capabilities, like list, like text
+  take work-directory, like text
+    fall ''
+  take mode, like text
+    fall 'auto'
+
+  like os-sandbox-policy
+
+  flex base-policy, default-os-sandbox-policy(mode)
+  flex populated, os-sandbox-policy-with-capabilities(base-policy, capabilities, work-directory)
+
+  back
+    make os-sandbox-policy
+      bind mode, populated.mode
+      bind read-roots, copy-texts(populated.read-roots)
+      bind write-roots, copy-texts(populated.write-roots)
+      bind allow-net, populated.allow-net
+      bind allow-env, copy-texts(populated.allow-env)
+      bind timeout-ms, populated.timeout-ms
+      bind max-memory-mb, populated.max-memory-mb
+      bind work-dir, work-directory
+      bind max-output-bytes, populated.max-output-bytes
+
+# Derive a deterministic Linux `seccomp-bpf` policy directly from an `os-sandbox-policy`.
+task build-seccomp-policy-for-os-policy
+  take policy, like os-sandbox-policy
+  take architecture, like text
+    fall 'x86_64'
+
+  like seccomp-bpf-policy
+
+  flex derived-capabilities, like list, like text
+    make list
+
+  fork test, is-above(policy.read-roots.length, 0)
+    hold
+      derived-capabilities.push('file-read')
+  fork test, is-above(policy.write-roots.length, 0)
+    hold
+      derived-capabilities.push('file-write')
+  fork test, policy.allow-net
+    hold
+      derived-capabilities.push('network')
+  fork test, is-above(policy.allow-env.length, 0)
+    hold
+      derived-capabilities.push('environment')
+
+  back compile-seccomp-bpf-policy(derived-capabilities, architecture)
+
+# Compute a deterministic capability widening audit diff for CLI reporting.
+task audit-need-row-widening
+  take previous-rows, like list, like text
+  take current-rows, like list, like text
+
+  like capability-audit-diff
+
+  back diff-capability-rows(previous-rows, current-rows)

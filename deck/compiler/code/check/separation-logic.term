@@ -1,0 +1,1155 @@
+# Fractional-permission separation logic checker.
+#
+# Verifies heap and resource ownership with exact rational permissions in
+# `(0, 1]` where `1` grants exclusive read/write permission and any rational
+# `0 < p < 1` grants shared read-only permission:
+#
+# - Exact integer rational arithmetic (`permission-fraction`) reduced via
+#   greatest common divisor so splitting (`p -> p/2 * p/2`) and combining
+#   (`p1 * p2 -> p1 + p2`) never suffer floating-point drift.
+# - Separating conjunction assertions (`heap-empty`, `points-to`, `star`,
+#   `pure-fact`) with disjointness, value-agreement, and `<= 1` consistency.
+# - Read/write permission rules, ghost permission tracking and erasure,
+#   and frame-rule soundness (`{P} c {Q} ==> {P * R} c {Q * R}`).
+# - Program AST gate (`check-separation-logic`) callable from `program-gate`.
+load @term/base/list
+  find list
+  find get
+
+load @term/base/math
+  find absolute
+  find greatest-common-divisor
+
+load @term/base/maybe
+  find maybe
+
+load ../parser/diagnostic
+  find diagnostic
+  find diagnose
+  find diagnostic-input
+  find diagnostic-name
+  find position
+  find span
+
+load ../compile/node
+  find statement
+  find expression
+  find expression-span
+  find type
+
+load ../compile/node-reach
+  find reach-statements
+
+# ---- diagnostic helpers ----
+task zero-span
+  take file, like text
+
+  like span
+
+  mark private
+
+  firm origin
+    make position
+      bind line, 0
+      bind column, 0
+  back
+    make span
+      bind start, origin
+      bind end, origin
+      bind file, make some, bind value, file
+
+task report-separation-error
+  take kind, like diagnostic-name
+  take file, like text
+  take at, like span
+  take message, like text
+  take hint, like text
+
+  like diagnostic
+
+  mark private
+
+  back
+    diagnose kind
+      make diagnostic-input
+        bind file, file
+        bind span, at
+        bind message, make some, bind value, message
+        bind hint, make some, bind value, hint
+
+# ---- exact rational fractional permissions ----
+# Exact rational fraction `numerator / denominator` kept in lowest terms with
+# positive `denominator`. Valid resource permissions satisfy `0 < p <= 1`.
+form permission-fraction
+  link numerator, like number
+  link denominator, like number
+
+task make-fraction
+  take numerator, like number
+  take denominator, like number
+
+  like permission-fraction
+
+  fork test, is-equal(denominator, 0)
+    hold
+      back
+        make permission-fraction
+          bind numerator, 0
+          bind denominator, 1
+
+  flex signed-numerator, numerator
+  flex signed-denominator, denominator
+  fork test, is-below(signed-denominator, 0)
+    hold
+      save signed-numerator, subtract(0, signed-numerator)
+      save signed-denominator, subtract(0, signed-denominator)
+
+  fork test, is-equal(signed-numerator, 0)
+    hold
+      back
+        make permission-fraction
+          bind numerator, 0
+          bind denominator, 1
+
+  flex divisor, greatest-common-divisor(absolute(signed-numerator), signed-denominator)
+  fork test, is-below(divisor, 1)
+    hold
+      save divisor, 1
+
+  back
+    make permission-fraction
+      bind numerator, divide(signed-numerator, divisor)
+      bind denominator, divide(signed-denominator, divisor)
+
+task full-permission
+  like permission-fraction
+
+  back make-fraction(1, 1)
+
+task half-permission
+  like permission-fraction
+
+  back make-fraction(1, 2)
+
+task quarter-permission
+  like permission-fraction
+
+  back make-fraction(1, 4)
+
+task fraction-add
+  take left, like permission-fraction
+  take right, like permission-fraction
+
+  like permission-fraction
+
+  flex top
+    add
+      multiply(left.numerator, right.denominator)
+      multiply(right.numerator, left.denominator)
+  flex bottom, multiply(left.denominator, right.denominator)
+  back make-fraction(top, bottom)
+
+task fraction-subtract
+  take left, like permission-fraction
+  take right, like permission-fraction
+
+  like permission-fraction
+
+  flex top
+    subtract
+      multiply(left.numerator, right.denominator)
+      multiply(right.numerator, left.denominator)
+  flex bottom, multiply(left.denominator, right.denominator)
+  back make-fraction(top, bottom)
+
+task fraction-halve
+  take fraction, like permission-fraction
+
+  like permission-fraction
+
+  back make-fraction(fraction.numerator, multiply(fraction.denominator, 2))
+
+task fraction-equal
+  take left, like permission-fraction
+  take right, like permission-fraction
+
+  like boolean
+
+  back
+    is-equal
+      multiply(left.numerator, right.denominator)
+      multiply(right.numerator, left.denominator)
+
+task fraction-is-positive
+  take fraction, like permission-fraction
+
+  like boolean
+
+  back and(is-above(fraction.numerator, 0), is-above(fraction.denominator, 0))
+
+task fraction-less-or-equal
+  take left, like permission-fraction
+  take right, like permission-fraction
+
+  like boolean
+
+  back
+    is-maximum
+      multiply(left.numerator, right.denominator)
+      multiply(right.numerator, left.denominator)
+
+task fraction-strictly-less
+  take left, like permission-fraction
+  take right, like permission-fraction
+
+  like boolean
+
+  back
+    is-below
+      multiply(left.numerator, right.denominator)
+      multiply(right.numerator, left.denominator)
+
+task fraction-exceeds-one
+  take fraction, like permission-fraction
+
+  like boolean
+
+  back is-above(fraction.numerator, fraction.denominator)
+
+# True iff `0 < fraction <= 1` (valid for shared or exclusive read access).
+task is-valid-read-fraction
+  take fraction, like permission-fraction
+
+  like boolean
+
+  back and(fraction-is-positive(fraction), not(fraction-exceeds-one(fraction)))
+
+# True iff `fraction == 1/1` (exclusive read/write ownership).
+task is-full-permission
+  take fraction, like permission-fraction
+
+  like boolean
+
+  back and(is-above(fraction.denominator, 0), is-equal(fraction.numerator, fraction.denominator))
+
+# True iff `0 < fraction < 1` (read-only shared permission).
+task is-shared-permission
+  take fraction, like permission-fraction
+
+  like boolean
+
+  back and(is-valid-read-fraction(fraction), not(is-full-permission(fraction)))
+
+task show-fraction
+  take fraction, like permission-fraction
+
+  like text
+
+  fork test, is-full-permission(fraction)
+    hold
+      back '1'
+  back '{fraction.numerator}/{fraction.denominator}'
+
+# ---- heap and resource assertions ----
+form heap-assertion
+  case heap-empty
+  case points-to
+    link location, like text
+    link permission, like permission-fraction
+    link value, like text
+    link ghost, like boolean
+  case star
+    link left, like heap-assertion
+    link right, like heap-assertion
+  case pure-fact
+    link predicate, like text
+    link holds, like boolean
+
+form resource-chunk
+  link location, like text
+  link permission, like permission-fraction
+  link value, like text
+  link ghost, like boolean
+
+form separation-result
+  link ok, like boolean
+  link heap, like heap-assertion
+  link diagnostics, like list, like diagnostic
+
+form frame-check-result
+  link ok, like boolean
+  link composed-precondition, like heap-assertion
+  link composed-postcondition, like heap-assertion
+  link diagnostics, like list, like diagnostic
+
+task collect-chunks-inner
+  take assertion, like heap-assertion
+  take chunks, like list, like resource-chunk
+
+  like void
+
+  mark private
+
+  sift assertion
+    case heap-empty
+      back
+    case points-to
+      chunks.push
+        make resource-chunk
+          bind location, location
+          bind permission, permission
+          bind value, value
+          bind ghost, ghost
+    case star
+      collect-chunks-inner(left, chunks)
+      collect-chunks-inner(right, chunks)
+    case pure-fact
+      back
+
+task flatten-chunks
+  take assertion, like heap-assertion
+
+  like list, like resource-chunk
+
+  flex chunks, make list
+  collect-chunks-inner(assertion, chunks)
+  back chunks
+
+task collect-failed-facts-inner
+  take assertion, like heap-assertion
+  take failed, like list, like text
+
+  like void
+
+  mark private
+
+  sift assertion
+    case heap-empty
+      back
+    case points-to
+      back
+    case star
+      collect-failed-facts-inner(left, failed)
+      collect-failed-facts-inner(right, failed)
+    case pure-fact
+      fork test, not(holds)
+        hold
+          failed.push(predicate)
+
+task rebuild-star
+  take chunks, like list, like resource-chunk
+
+  like heap-assertion
+
+  fork test, is-equal(chunks.length, 0)
+    hold
+      back make heap-empty
+
+  flex first, get(chunks, 0)
+  flex result
+    make points-to
+      bind location, first.location
+      bind permission, first.permission
+      bind value, first.value
+      bind ghost, first.ghost
+  flex position, 1
+  walk test
+    hook test, is-below(position, chunks.length)
+    hook hold
+      flex current, get(chunks, position)
+      flex next-node
+        make points-to
+          bind location, current.location
+          bind permission, current.permission
+          bind value, current.value
+          bind ghost, current.ghost
+      save result
+        make star
+          bind left, result
+          bind right, next-node
+      save position, add(position, 1)
+  back result
+
+# Sum all fractional permissions currently held at `location` across a heap assertion.
+task total-permission-at
+  take assertion, like heap-assertion
+  take target-location, like text
+
+  like permission-fraction
+
+  flex total, make-fraction(0, 1)
+  walk flatten-chunks(assertion)
+    take chunk
+    fork test, is-equal(chunk.location, target-location)
+      hold
+        save total, fraction-add(total, chunk.permission)
+  back total
+
+# Verify global consistency of a separating conjunction assertion:
+#
+# - Every `pure-fact` must hold.
+# - Every `points-to` chunk must carry a valid fraction in `(0, 1]`.
+# - Total fractional permission summed per location must not exceed `1`.
+# - Distinct fractional shares of the same location must agree on its value.
+task check-heap-consistency
+  take assertion, like heap-assertion
+  take file, like text
+
+  like list, like diagnostic
+
+  flex diagnostics, make list
+  firm fallback, zero-span(file)
+
+  flex failed-facts, make list
+  collect-failed-facts-inner(assertion, failed-facts)
+  walk failed-facts
+    take predicate
+    diagnostics.push
+      report-separation-error
+        make unproven
+        file
+        fallback
+        'separation-logic pure fact "{predicate}" does not hold'
+        'establish "{predicate}" before applying this heap assertion'
+
+  flex chunks, flatten-chunks(assertion)
+  flex totals, make hash
+  flex values, make hash
+  flex reported-overflow, make hash
+
+  walk chunks
+    take chunk
+    fork test, not(is-valid-read-fraction(chunk.permission))
+      hold
+        diagnostics.push
+          report-separation-error
+            make type-mismatch
+            file
+            fallback
+            'invalid fractional permission "{show-fraction(chunk.permission)}" for location "{chunk.location}" (must satisfy 0 < p <= 1)'
+            'use a positive rational permission fraction at most 1'
+        turn next
+
+    fork test, values.has(chunk.location)
+      hold
+        flex prior-value, values.get(chunk.location)
+        fork test, is-unequal(prior-value, chunk.value)
+          hold
+            diagnostics.push
+              report-separation-error
+                make type-mismatch
+                file
+                fallback
+                'inconsistent heap shares for "{chunk.location}": value "{prior-value}" conflicts with "{chunk.value}"'
+                'fractional shares of the same location must agree on its stored value'
+        flex sum, fraction-add(totals.get(chunk.location), chunk.permission)
+        save totals.{chunk.location}, sum
+        fork test, and(fraction-exceeds-one(sum), not(reported-overflow.has(chunk.location)))
+          hold
+            save reported-overflow.{chunk.location}, true
+            diagnostics.push
+              report-separation-error
+                make sole-reused
+                file
+                fallback
+                'fractional permission overflow at "{chunk.location}": combined permission {show-fraction(sum)} exceeds exclusive 1'
+                'ensure separating conjunction `*` shares for "{chunk.location}" sum to at most 1'
+      miss
+        save values.{chunk.location}, chunk.value
+        save totals.{chunk.location}, chunk.permission
+
+  back diagnostics
+
+# Split a permission chunk at `location` in half: `p -> p/2 * p/2`.
+task split-permission
+  take assertion, like heap-assertion
+  take target-location, like text
+  take file, like text
+
+  like separation-result
+
+  flex diagnostics, check-heap-consistency(assertion, file)
+  firm fallback, zero-span(file)
+
+  fork test, is-above(diagnostics.length, 0)
+    hold
+      back
+        make separation-result
+          bind ok, false
+          bind heap, assertion
+          bind diagnostics, diagnostics
+
+  flex chunks, flatten-chunks(assertion)
+  flex updated, make list
+  flex found, false
+
+  walk chunks
+    take chunk
+    fork test, and(not(found), is-equal(chunk.location, target-location))
+      hold
+        save found, true
+        flex half, fraction-halve(chunk.permission)
+        updated.push
+          make resource-chunk
+            bind location, chunk.location
+            bind permission, half
+            bind value, chunk.value
+            bind ghost, chunk.ghost
+        updated.push
+          make resource-chunk
+            bind location, chunk.location
+            bind permission, half
+            bind value, chunk.value
+            bind ghost, chunk.ghost
+      miss
+        updated.push(chunk)
+
+  fork test, not(found)
+    hold
+      diagnostics.push
+        report-separation-error
+          make type-mismatch
+          file
+          fallback
+          'cannot split permission for "{target-location}": location is not owned in the current heap'
+          'acquire a positive fractional permission for "{target-location}" before splitting it'
+      back
+        make separation-result
+          bind ok, false
+          bind heap, assertion
+          bind diagnostics, diagnostics
+
+  back
+    make separation-result
+      bind ok, true
+      bind heap, rebuild-star(updated)
+      bind diagnostics, diagnostics
+
+# Split a permission chunk at `location` into `left-fraction * (p - left-fraction)`.
+task split-permission-by
+  take assertion, like heap-assertion
+  take target-location, like text
+  take left-fraction, like permission-fraction
+  take file, like text
+
+  like separation-result
+
+  flex diagnostics, check-heap-consistency(assertion, file)
+  firm fallback, zero-span(file)
+
+  fork test, is-above(diagnostics.length, 0)
+    hold
+      back
+        make separation-result
+          bind ok, false
+          bind heap, assertion
+          bind diagnostics, diagnostics
+
+  fork test, not(fraction-is-positive(left-fraction))
+    hold
+      diagnostics.push
+        report-separation-error
+          make type-mismatch
+          file
+          fallback
+          'split fraction "{show-fraction(left-fraction)}" for "{target-location}" must be strictly positive'
+          'provide a positive split fraction strictly smaller than the held permission'
+      back
+        make separation-result
+          bind ok, false
+          bind heap, assertion
+          bind diagnostics, diagnostics
+
+  flex chunks, flatten-chunks(assertion)
+  flex updated, make list
+  flex found, false
+
+  walk chunks
+    take chunk
+    fork test, and(not(found), is-equal(chunk.location, target-location))
+      hold
+        save found, true
+        fork test, not(fraction-strictly-less(left-fraction, chunk.permission))
+          hold
+            diagnostics.push
+              report-separation-error
+                make type-mismatch
+                file
+                fallback
+                'cannot split "{show-fraction(left-fraction)}" from "{target-location}" holding only {show-fraction(chunk.permission)}'
+                'choose a split fraction strictly less than {show-fraction(chunk.permission)}'
+            updated.push(chunk)
+          miss
+            flex right-fraction, fraction-subtract(chunk.permission, left-fraction)
+            updated.push
+              make resource-chunk
+                bind location, chunk.location
+                bind permission, left-fraction
+                bind value, chunk.value
+                bind ghost, chunk.ghost
+            updated.push
+              make resource-chunk
+                bind location, chunk.location
+                bind permission, right-fraction
+                bind value, chunk.value
+                bind ghost, chunk.ghost
+      miss
+        updated.push(chunk)
+
+  fork test, not(found)
+    hold
+      diagnostics.push
+        report-separation-error
+          make type-mismatch
+          file
+          fallback
+          'cannot split permission for "{target-location}": location is not owned in the current heap'
+          'acquire permission for "{target-location}" before splitting'
+
+  back
+    make separation-result
+      bind ok, is-equal(diagnostics.length, 0)
+      bind heap, rebuild-star(updated)
+      bind diagnostics, diagnostics
+
+# Combine two fractional chunks at `location`: `p1 * p2 -> p1 + p2` when `p1 + p2 <= 1`.
+task combine-permission
+  take assertion, like heap-assertion
+  take target-location, like text
+  take file, like text
+
+  like separation-result
+
+  flex diagnostics, make list
+  firm fallback, zero-span(file)
+
+  flex chunks, flatten-chunks(assertion)
+  flex matching, make list
+  flex remaining, make list
+
+  walk chunks
+    take chunk
+    fork test, and(is-equal(chunk.location, target-location), is-below(matching.length, 2))
+      hold
+        matching.push(chunk)
+      miss
+        remaining.push(chunk)
+
+  fork test, is-below(matching.length, 2)
+    hold
+      diagnostics.push
+        report-separation-error
+          make type-mismatch
+          file
+          fallback
+          'cannot combine permissions at "{target-location}": need two fractional chunks, found {matching.length}'
+          'split or receive a second fractional share before combining'
+      back
+        make separation-result
+          bind ok, false
+          bind heap, assertion
+          bind diagnostics, diagnostics
+
+  flex first, get(matching, 0)
+  flex second, get(matching, 1)
+
+  fork test, is-unequal(first.value, second.value)
+    hold
+      diagnostics.push
+        report-separation-error
+          make type-mismatch
+          file
+          fallback
+          'cannot combine shares of "{target-location}" with conflicting values "{first.value}" and "{second.value}"'
+          'fractional shares can only be combined when they agree on the stored value'
+      back
+        make separation-result
+          bind ok, false
+          bind heap, assertion
+          bind diagnostics, diagnostics
+
+  flex combined-fraction, fraction-add(first.permission, second.permission)
+  fork test, fraction-exceeds-one(combined-fraction)
+    hold
+      diagnostics.push
+        report-separation-error
+          make sole-reused
+          file
+          fallback
+          'combining shares of "{target-location}" produces {show-fraction(combined-fraction)} which exceeds exclusive permission 1'
+          'verify that combined fractional permissions never exceed 1'
+      back
+        make separation-result
+          bind ok, false
+          bind heap, assertion
+          bind diagnostics, diagnostics
+
+  flex merged-chunk
+    make resource-chunk
+      bind location, target-location
+      bind permission, combined-fraction
+      bind value, first.value
+      bind ghost, and(first.ghost, second.ghost)
+  remaining.push(merged-chunk)
+
+  flex rebuilt, rebuild-star(remaining)
+  flex consistency, check-heap-consistency(rebuilt, file)
+  walk consistency
+    take item
+    diagnostics.push(item)
+
+  back
+    make separation-result
+      bind ok, is-equal(diagnostics.length, 0)
+      bind heap, rebuilt
+      bind diagnostics, diagnostics
+
+# Verify read access to `location`: requires any positive valid fraction `0 < p <= 1`
+# and forbids reading ghost-only permissions from runtime (`is-ghost-context = false`) code.
+task check-read-permission
+  take assertion, like heap-assertion
+  take target-location, like text
+  take is-ghost-context, like boolean
+  take file, like text
+
+  like separation-result
+
+  flex diagnostics, check-heap-consistency(assertion, file)
+  firm fallback, zero-span(file)
+
+  flex chunks, flatten-chunks(assertion)
+  flex found-readable, false
+  flex found-ghost-only, false
+
+  walk chunks
+    take chunk
+    fork test, and(is-equal(chunk.location, target-location), is-valid-read-fraction(chunk.permission))
+      hold
+        fork test, and(chunk.ghost, not(is-ghost-context))
+          hold
+            save found-ghost-only, true
+          miss
+            save found-readable, true
+
+  fork test, not(found-readable)
+    hold
+      fork test, found-ghost-only
+        hold
+          diagnostics.push
+            report-separation-error
+              make effect-error
+              file
+              fallback
+              'runtime code cannot read ghost permission chunk at "{target-location}"'
+              'access ghost permissions only inside `spec` or `evidence` verification steps'
+        miss
+          diagnostics.push
+            report-separation-error
+              make type-mismatch
+              file
+              fallback
+              'cannot read "{target-location}": no positive fractional permission is held in the current heap'
+              'obtain at least a shared fractional permission (0 < p <= 1) for "{target-location}"'
+
+  back
+    make separation-result
+      bind ok, is-equal(diagnostics.length, 0)
+      bind heap, assertion
+      bind diagnostics, diagnostics
+
+# Verify write access to `location`: requires exclusive full permission `1/1`
+# held as a single unsplit chunk (shared `< 1` permissions are read-only) and
+# updates the location's tracked value to `new-value`.
+task check-write-permission
+  take assertion, like heap-assertion
+  take target-location, like text
+  take new-value, like text
+  take is-ghost-context, like boolean
+  take file, like text
+
+  like separation-result
+
+  flex diagnostics, check-heap-consistency(assertion, file)
+  firm fallback, zero-span(file)
+
+  flex chunks, flatten-chunks(assertion)
+  flex updated, make list
+  flex wrote, false
+  flex saw-shared, false
+  flex saw-ghost-only, false
+  flex shared-fraction, make-fraction(0, 1)
+
+  walk chunks
+    take chunk
+    fork test, is-equal(chunk.location, target-location)
+      hold
+        fork test, and(chunk.ghost, not(is-ghost-context))
+          hold
+            save saw-ghost-only, true
+            updated.push(chunk)
+          miss
+            fork test, is-full-permission(chunk.permission)
+              hold
+                save wrote, true
+                updated.push
+                  make resource-chunk
+                    bind location, chunk.location
+                    bind permission, chunk.permission
+                    bind value, new-value
+                    bind ghost, chunk.ghost
+              miss
+                save saw-shared, true
+                save shared-fraction, fraction-add(shared-fraction, chunk.permission)
+                updated.push(chunk)
+      miss
+        updated.push(chunk)
+
+  fork test, not(wrote)
+    hold
+      fork test, saw-ghost-only
+        hold
+          diagnostics.push
+            report-separation-error
+              make effect-error
+              file
+              fallback
+              'runtime code cannot mutate ghost permission location "{target-location}"'
+              'update ghost permissions only inside ghost proof steps'
+        miss
+          fork test, saw-shared
+            hold
+              fork test, is-full-permission(shared-fraction)
+                hold
+                  diagnostics.push
+                    report-separation-error
+                      make sole-reused
+                      file
+                      fallback
+                      'cannot write "{target-location}" while its permission is still split across shared chunks'
+                      'combine the split shares back into exclusive permission 1 before writing'
+                miss
+                  diagnostics.push
+                    report-separation-error
+                      make sole-reused
+                      file
+                      fallback
+                      'cannot write "{target-location}" with shared read-only permission {show-fraction(shared-fraction)} (exclusive write requires 1)'
+                      'reclaim all outstanding shares and combine to permission 1 before writing'
+            miss
+              diagnostics.push
+                report-separation-error
+                  make type-mismatch
+                  file
+                  fallback
+                  'cannot write "{target-location}": no exclusive permission is held in the current heap'
+                  'acquire exclusive permission 1 for "{target-location}" before writing'
+
+  back
+    make separation-result
+      bind ok, is-equal(diagnostics.length, 0)
+      bind heap, rebuild-star(updated)
+      bind diagnostics, diagnostics
+
+# Erase all ghost permission chunks from a heap assertion (zero runtime cost).
+task strip-ghost-permissions
+  take assertion, like heap-assertion
+
+  like heap-assertion
+
+  sift assertion
+    case heap-empty
+      back make heap-empty
+    case points-to
+      fork test, ghost
+        hold
+          back make heap-empty
+      back assertion
+    case star
+      flex clean-left, strip-ghost-permissions(left)
+      flex clean-right, strip-ghost-permissions(right)
+      sift clean-left
+        case heap-empty
+          back clean-right
+        miss
+          sift clean-right
+            case heap-empty
+              back clean-left
+            miss
+              back
+                make star
+                  bind left, clean-left
+                  bind right, clean-right
+    case pure-fact
+      back assertion
+
+# Separation logic frame rule soundness check:
+#
+#   {local-precondition} command {local-postcondition}
+#   ==> {local-precondition * frame} command {local-postcondition * frame}
+#
+# Verifies:
+#
+# - `local-precondition * frame` is consistent (no fractional overflow or value conflict).
+# - Every location in `modified-locations` is exclusively owned (`1`) in `local-precondition`
+#   and carries zero permission in `frame` so the frame cannot be invalidated.
+# - `local-postcondition * frame` remains consistent after the local transition.
+task apply-frame-rule
+  take local-precondition, like heap-assertion
+  take local-postcondition, like heap-assertion
+  take frame, like heap-assertion
+  take modified-locations, like list, like text
+  take file, like text
+
+  like frame-check-result
+
+  flex diagnostics, make list
+  firm fallback, zero-span(file)
+
+  flex composed-precondition
+    make star
+      bind left, local-precondition
+      bind right, frame
+  flex composed-postcondition
+    make star
+      bind left, local-postcondition
+      bind right, frame
+
+  walk check-heap-consistency(composed-precondition, file)
+    take item
+    diagnostics.push(item)
+
+  walk modified-locations
+    take location
+    flex local-owned, total-permission-at(local-precondition, location)
+    flex frame-owned, total-permission-at(frame, location)
+    fork test, not(is-full-permission(local-owned))
+      hold
+        diagnostics.push
+          report-separation-error
+            make sole-reused
+            file
+            fallback
+            'frame rule violation: modified location "{location}" only holds {show-fraction(local-owned)} in local precondition (requires exclusive 1)'
+            'require exclusive permission 1 in the local footprint for every modified location'
+    fork test, fraction-is-positive(frame-owned)
+      hold
+        diagnostics.push
+          report-separation-error
+            make sole-reused
+            file
+            fallback
+            'frame rule violation: modified location "{location}" overlaps framed heap holding {show-fraction(frame-owned)}'
+            'keep modified locations strictly disjoint from the preserved frame assertion'
+
+  walk check-heap-consistency(composed-postcondition, file)
+    take item
+    diagnostics.push(item)
+
+  back
+    make frame-check-result
+      bind ok, is-equal(diagnostics.length, 0)
+      bind composed-precondition, composed-precondition
+      bind composed-postcondition, composed-postcondition
+      bind diagnostics, diagnostics
+
+# ---- program AST gate entry point for program-gate.term ----
+task ast-call-name
+  take callee, like expression
+
+  like text
+
+  mark private
+
+  sift callee
+    case variable
+      back name
+    case member
+      back name
+    miss back ''
+
+task ast-identifier-name
+  take node, like expression
+
+  like text
+
+  mark private
+
+  sift node
+    case variable
+      back name
+    miss back ''
+
+task is-ghost-task
+  take twin-sort, like text
+  take capabilities, like list, like text
+
+  like boolean
+
+  mark private
+
+  fork test, or(is-equal(twin-sort, 'spec'), or(is-equal(twin-sort, 'ghost'), is-equal(twin-sort, 'hold')))
+    hold
+      back true
+  walk capabilities
+    take capability
+    fork test, or(is-equal(capability, 'spec'), or(is-equal(capability, 'ghost'), is-equal(capability, 'evidence')))
+      hold
+        back true
+  back false
+
+# Gate-callable AST audit for explicit fractional-permission operations in Term tasks.
+# Rejects writes through split/shared permissions, over-1 combines, and runtime reads/writes
+# of ghost permissions, with zero overhead on tasks that do not use fractional permissions.
+task check-separation-logic
+  take program, like list, like statement
+  take file, like text
+
+  like list, like diagnostic
+
+  flex diagnostics, make list
+  flex empty-skips, make list
+
+  walk program
+    take top-statement
+    sift top-statement
+      case function
+        link body, name task-body
+        link stub, name is-stub
+        link span, name task-span
+        link twin-sort, name task-twin-sort
+        link declared-capabilities, name task-capabilities
+        fork test, is-stub
+          hold
+            turn next
+
+        flex from, file
+        sift task-span.file
+          case some
+            link written
+            save from, written
+          case none
+            flex nothing, 0
+
+        flex ghost-context, is-ghost-task(task-twin-sort, task-capabilities)
+        flex permissions, make hash
+        flex ghost-bindings, make hash
+
+        flex reached, reach-statements(task-body, empty-skips)
+
+        # pass 1: locate bindings created via permission constructors
+        walk reached.statements
+          take inner-statement
+          sift inner-statement
+            case let
+              sift init
+                case call
+                  link callee
+                  link args, name init-arguments
+                  flex called, ast-call-name(callee)
+                  fork test, or(is-equal(called, 'full-permission'), is-equal(called, 'exclusive-permission'))
+                    hold
+                      save permissions.{name}, full-permission()
+                  fork test, is-equal(called, 'half-permission')
+                    hold
+                      save permissions.{name}, half-permission()
+                  fork test, is-equal(called, 'ghost-permission')
+                    hold
+                      save permissions.{name}, full-permission()
+                      save ghost-bindings.{name}, true
+                  fork test, is-equal(called, 'split-permission')
+                    hold
+                      fork test, is-above(init-arguments.length, 0)
+                        hold
+                          flex source-name, ast-identifier-name(get(init-arguments, 0))
+                          fork test, permissions.has(source-name)
+                            hold
+                              flex halved, fraction-halve(permissions.get(source-name))
+                              save permissions.{source-name}, halved
+                              save permissions.{name}, halved
+                              fork test, ghost-bindings.has(source-name)
+                                hold
+                                  save ghost-bindings.{name}, true
+                            miss
+                              save permissions.{name}, half-permission()
+                        miss
+                          save permissions.{name}, half-permission()
+                  fork test, is-equal(called, 'combine-permission')
+                    hold
+                      fork test, is-minimum(init-arguments.length, 2)
+                        hold
+                          flex first-name, ast-identifier-name(get(init-arguments, 0))
+                          flex second-name, ast-identifier-name(get(init-arguments, 1))
+                          fork test, and(permissions.has(first-name), permissions.has(second-name))
+                            hold
+                              flex summed, fraction-add(permissions.get(first-name), permissions.get(second-name))
+                              fork test, fraction-exceeds-one(summed)
+                                hold
+                                  diagnostics.push
+                                    report-separation-error
+                                      make sole-reused
+                                      from
+                                      span
+                                      'combining "{first-name}" and "{second-name}" yields {show-fraction(summed)} which exceeds exclusive permission 1'
+                                      'only combine disjoint fractional shares whose sum is at most 1'
+                                miss
+                                  save permissions.{name}, summed
+                miss turn next
+            miss turn next
+
+        fork test, is-equal(permissions.keys().length, 0)
+          hold
+            turn next
+
+        # pass 2: audit read/write permission checks on tracked handles
+        walk reached.expressions
+          take inner-expression
+          sift inner-expression
+            case call
+              link callee
+              link args, name call-arguments
+              link span, name call-span
+              flex called, ast-call-name(callee)
+              fork test, is-equal(called, 'write-permission')
+                hold
+                  fork test, is-above(call-arguments.length, 0)
+                    hold
+                      flex handle-name, ast-identifier-name(get(call-arguments, 0))
+                      fork test, permissions.has(handle-name)
+                        hold
+                          fork test, and(ghost-bindings.has(handle-name), not(ghost-context))
+                            hold
+                              diagnostics.push
+                                report-separation-error
+                                  make effect-error
+                                  from
+                                  call-span
+                                  'runtime code cannot write through ghost permission "{handle-name}"'
+                                  'restrict ghost permission updates to `spec` or `evidence` contexts'
+                          flex held, permissions.get(handle-name)
+                          fork test, not(is-full-permission(held))
+                            hold
+                              diagnostics.push
+                                report-separation-error
+                                  make sole-reused
+                                  from
+                                  call-span
+                                  'cannot write through "{handle-name}" holding shared permission {show-fraction(held)} (exclusive write requires 1)'
+                                  'combine split shares of "{handle-name}" back to permission 1 before writing'
+              fork test, is-equal(called, 'read-permission')
+                hold
+                  fork test, is-above(call-arguments.length, 0)
+                    hold
+                      flex handle-name, ast-identifier-name(get(call-arguments, 0))
+                      fork test, and(ghost-bindings.has(handle-name), not(ghost-context))
+                        hold
+                          diagnostics.push
+                            report-separation-error
+                              make effect-error
+                              from
+                              call-span
+                              'runtime code cannot read through ghost permission "{handle-name}"'
+                              'restrict ghost permission reads to `spec` or `evidence` contexts'
+            miss turn next
+      miss turn next
+
+  back diagnostics

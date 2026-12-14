@@ -30,6 +30,8 @@ load ../parser/diagnostic
   find diagnostic-name
 
 load ../compile/node
+  find expression
+  find form-field
   find statement
   find type
   find mask-task
@@ -56,6 +58,8 @@ load ./type-relations
   find normalize-type
   find effects-compatible
   find value-args-compare
+  find resolve-associated-projection
+  find split-associated-projection
 
 load ./instance-search
   find build-search-table
@@ -1152,6 +1156,492 @@ task collect-outer-method-effects
             push(out, effect-name)
   back out
 
+# ---- associated types on `mask` and `wear` ----
+# One associated type member declared on a `mask` via `link <name>, like type`
+# (optionally with `fall <default-type>`) or via an `out`/`semi-out` `head`.
+form associated-type-declaration
+  link mask-name, like text
+  link member-name, like text
+  link default-type, like maybe, like type
+  link from-head, like boolean
+
+# Program-wide table of mask associated type declarations and resolved `wear` bindings.
+form associated-type-table
+  link declarations
+    like hash
+      like text
+      like list, like associated-type-declaration
+  link bindings
+    like hash
+      like text
+      like type
+  link target-bindings
+    like hash
+      like text
+      like type
+
+task is-type-universe
+  take given, like type
+
+  like boolean
+
+  mark private
+
+  sift given
+    case named
+      link name
+      link args
+      back
+        and
+          is-equal(args.length, 0)
+          or
+            is-equal(name, 'type')
+            or(is-equal(name, 'hold'), is-equal(name, 'sort'))
+    miss back false
+
+# Converts a type-level fallback expression (`fall number`, `fall list(text)`) into a `type`.
+task associated-expression-to-type
+  take value-expression, like expression
+
+  like maybe, like type
+
+  mark private
+  mark roam
+
+  sift value-expression
+    case variable
+      link name
+      fork test
+        or(is-equal(name, 'number'), or(is-equal(name, 'integer'), is-equal(name, 'size')))
+        hold
+          back make some, make type.number
+      fork test
+        or(is-equal(name, 'float'), or(is-equal(name, 'f32'), is-equal(name, 'f64')))
+        hold
+          back make some, make type.float
+      fork test, or(is-equal(name, 'text'), is-equal(name, 'string'))
+        hold
+          back make some, make type.string
+      fork test, is-equal(name, 'boolean')
+        hold
+          back make some, make type.boolean
+      fork test, or(is-equal(name, 'unit'), is-equal(name, 'void'))
+        hold
+          back make some, make type.unit
+      fork test, is-equal(name, 'bytes')
+        hold
+          back make some, make type.bytes
+      back
+        make some
+          make type.named
+            bind name, name
+            bind args, make list
+    case call
+      link callee
+      link args
+      sift callee
+        case variable
+          link name
+          flex converted, make list
+          walk args
+            take argument-expression
+            sift associated-expression-to-type(argument-expression)
+              case some
+                link argument-type
+                converted.push(argument-type)
+              case none
+                back make none
+          fork test, and(is-equal(name, 'list'), is-equal(converted.length, 1))
+            hold
+              back make some, make type.array, bind element, get(converted, 0)
+          fork test, and(is-equal(name, 'hash'), is-equal(converted.length, 2))
+            hold
+              back
+                make some
+                  make type.map
+                    bind key, get(converted, 0)
+                    bind value, get(converted, 1)
+          back
+            make some
+              make type.named
+                bind name, name
+                bind args, converted
+        miss back make none
+    miss back make none
+
+# Extracts a returned type expression from a type-level method (`task item / like type / back ...`).
+task extract-method-associated-type
+  take method-fn, like statement
+
+  like maybe, like type
+
+  mark private
+
+  sift method-fn
+    case function
+      link result, name method-result
+      link body, name method-body
+      sift method-result
+        case some
+          link declared-result
+          fork test, not(is-type-universe(declared-result))
+            hold
+              back make none
+        case none
+          back make none
+      walk method-body
+        take body-statement
+        sift body-statement
+          case return
+            link value
+            sift value
+              case some
+                link returned-expression
+                back associated-expression-to-type(returned-expression)
+              case none
+                back make none
+          miss turn next
+      back make none
+    miss back make none
+
+# Collects every associated type declared on `mask`s and resolves concrete `wear`
+# bindings from `mask-args`, type-level methods, or `mask` defaults.
+task collect-mask-associated-types
+  take program, like list, like statement
+
+  like associated-type-table
+
+  flex declarations
+    like hash
+      like text
+      like list, like associated-type-declaration
+    make hash
+  flex bindings
+    like hash
+      like text
+      like type
+    make hash
+  flex target-bindings
+    like hash
+      like text
+      like type
+    make hash
+  flex mask-head-counts
+    like hash
+      like text
+      like number
+    make hash
+  flex mask-head-lists
+    like hash
+      like text
+      like list, like generic-param
+    make hash
+  flex method-type-bindings
+    like hash
+      like text
+      like type
+    make hash
+
+  walk program
+    take one
+    sift one
+      case mask
+        link name, name mask-name
+        link heads, name mask-heads
+        link fields, name mask-fields
+        flex declared-list, make list
+        flex head-copy, make list
+        walk mask-heads
+          take head-item
+          head-copy.push(head-item)
+          fork test, or(is-equal(head-item.mode, 'out'), is-equal(head-item.mode, 'semi-out'))
+            hold
+              declared-list.push
+                make associated-type-declaration
+                  bind mask-name, mask-name
+                  bind member-name, head-item.name
+                  bind default-type, make none
+                  bind from-head, true
+        walk mask-fields
+          take field-item
+          fork test, is-type-universe(field-item.type)
+            hold
+              flex default-value, make none
+              sift field-item.fallback
+                case some
+                  link fallback-expression
+                  save default-value, associated-expression-to-type(fallback-expression)
+                case none
+                  save default-value, make none
+              declared-list.push
+                make associated-type-declaration
+                  bind mask-name, mask-name
+                  bind member-name, field-item.name
+                  bind default-type, default-value
+                  bind from-head, false
+        save declarations.{mask-name}, declared-list
+        save mask-head-counts.{mask-name}, head-copy.length
+        save mask-head-lists.{mask-name}, head-copy
+      case function
+        sift method
+          case some
+            link method-owner
+            sift extract-method-associated-type(one)
+              case some
+                link resolved-member-type
+                firm method-key, '{method-owner.form}:{method-owner.name}'
+                save method-type-bindings.{method-key}, resolved-member-type
+              case none
+                flex not-type-method, 0
+          case none
+            flex not-method, 0
+      miss turn next
+
+  walk program
+    take one
+    sift one
+      case instance
+        link mask, name instance-mask
+        link target, name instance-target
+        link mask-args, name instance-mask-args
+        fork test, not(declarations.has(instance-mask))
+          hold
+            turn next
+        firm mask-declarations, declarations.get(instance-mask)
+        flex safe-arguments, make list
+        walk instance-mask-args
+          take argument-type
+          safe-arguments.push(argument-type)
+        flex head-list, make list
+        fork test, mask-head-lists.has(instance-mask)
+          hold
+            walk mask-head-lists.get(instance-mask)
+              take head-item
+              head-list.push(head-item)
+        # Match `head` associated params by head position, then `link ..., like type`
+        # associated fields from any remaining `mask-args` (or directly from `mask-args`
+        # when the mask has no explicit non-field heads).
+        flex field-offset, 0
+        fork test, is-above(head-list.length, 0)
+          hold
+            fork test, is-minimum(safe-arguments.length, head-list.length)
+              hold
+                save field-offset, head-list.length
+              miss
+                save field-offset, subtract(head-list.length, 1)
+        flex field-index, 0
+        walk mask-declarations
+          take declaration
+          flex bound-type, make none
+          fork test, declaration.from-head
+            hold
+              flex head-position, 0
+              walk head-list
+                take head-item
+                fork test, is-equal(head-item.name, declaration.member-name)
+                  hold
+                    fork test
+                      and
+                        is-above(safe-arguments.length, 0)
+                        is-equal(head-list.length, safe-arguments.length)
+                      hold
+                        save bound-type, make some, bind value, get(safe-arguments, head-position)
+                      miss
+                        firm shifted, subtract(head-position, 1)
+                        fork test, and(is-minimum(shifted, 0), is-below(shifted, safe-arguments.length))
+                          hold
+                            save bound-type, make some, bind value, get(safe-arguments, shifted)
+                save head-position, add(head-position, 1)
+            miss
+              firm argument-position, add(field-offset, field-index)
+              fork test, is-below(argument-position, safe-arguments.length)
+                hold
+                  save bound-type, make some, bind value, get(safe-arguments, argument-position)
+              save field-index, add(field-index, 1)
+          sift bound-type
+            case none
+              firm method-key, '{instance-target}:{declaration.member-name}'
+              fork test, method-type-bindings.has(method-key)
+                hold
+                  save bound-type, make some, method-type-bindings.get(method-key)
+            case some
+              save bound-type, bound-type
+          sift bound-type
+            case none
+              save bound-type, declaration.default-type
+            case some
+              save bound-type, bound-type
+          sift bound-type
+            case some
+              link resolved-type
+              firm full-key, '{instance-mask}:{instance-target}:{declaration.member-name}'
+              firm target-key, '{instance-target}:{declaration.member-name}'
+              save bindings.{full-key}, resolved-type
+              save target-bindings.{target-key}, resolved-type
+            case none
+              flex unresolved-member, 0
+      miss turn next
+
+  back
+    make associated-type-table
+      bind declarations, declarations
+      bind bindings, bindings
+      bind target-bindings, target-bindings
+
+# Resolves one associated type projection `<mask>.<member>` for `<target>`,
+# falling back to the mask's declared default type when present.
+task resolve-associated-type
+  take table, like associated-type-table
+  take mask-name, like text
+  take target-name, like text
+  take member-name, like text
+
+  like maybe, like type
+
+  fork test, is-unequal(mask-name, '')
+    hold
+      firm full-key, '{mask-name}:{target-name}:{member-name}'
+      fork test, table.bindings.has(full-key)
+        hold
+          back make some, table.bindings.get(full-key)
+  firm target-key, '{target-name}:{member-name}'
+  fork test, table.target-bindings.has(target-key)
+    hold
+      back make some, table.target-bindings.get(target-key)
+  fork test, and(is-unequal(mask-name, ''), table.declarations.has(mask-name))
+    hold
+      walk table.declarations.get(mask-name)
+        take declaration
+        fork test, is-equal(declaration.member-name, member-name)
+          hold
+            back declaration.default-type
+  back make none
+
+# Builds a projection substitution map for one `(mask, target)` wear covering
+# bare member names (`item`), `self.item`, `<mask>.item`, and `<target>.item`.
+task associated-bindings-for-instance
+  take table, like associated-type-table
+  take mask-name, like text
+  take target-name, like text
+  take self-type, like type
+  take aliases
+    like hash
+      like text
+      like type
+
+  like hash
+    like text
+    like type
+
+  flex out, make hash
+  fork test, not(table.declarations.has(mask-name))
+    hold
+      back out
+  flex self-only, make hash
+  firm self-key, 'self'
+  save self-only.{self-key}, self-type
+  walk table.declarations.get(mask-name)
+    take declaration
+    sift resolve-associated-type(table, mask-name, target-name, declaration.member-name)
+      case some
+        link bound-type
+        firm instantiated, normalize-trait-type(instantiate-pattern(bound-type, self-only), aliases)
+        firm bare-key, declaration.member-name
+        firm self-projection, 'self.{declaration.member-name}'
+        firm mask-projection, '{mask-name}.{declaration.member-name}'
+        firm target-projection, '{target-name}.{declaration.member-name}'
+        save out.{bare-key}, instantiated
+        save out.{self-projection}, instantiated
+        save out.{mask-projection}, instantiated
+        save out.{target-projection}, instantiated
+      case none
+        flex leave-unbound, 0
+  back out
+
+# Normalizes `self.<member>` and `<mask>.<member>` projections to bare `<member>`
+# for unbound associated types so sibling methods share one existential variable.
+task normalize-unbound-projections
+  take given, like type
+  take mask-name, like text
+  take unbound-members
+    like hash
+      like text
+      like boolean
+
+  like type
+
+  mark private
+
+  flex projection-map, make hash
+  walk unbound-members.keys()
+    take member-name
+    firm member-type
+      make type.named
+        bind name, member-name
+        bind args, make list
+    firm self-key, 'self.{member-name}'
+    firm mask-key, '{mask-name}.{member-name}'
+    save projection-map.{self-key}, member-type
+    save projection-map.{mask-key}, member-type
+  back resolve-associated-projection(given, projection-map)
+
+# Standalone associated type consistency check for a program: verifies `wear`
+# argument counts and flags masks with conflicting associated type bindings.
+task check-associated-type-consistency
+  take program, like list, like statement
+  take file, like text
+
+  like list, like diagnostic
+
+  flex out, make list
+  firm table, collect-mask-associated-types(program)
+  flex mask-head-counts, make hash
+  walk program
+    take one
+    sift one
+      case mask
+        flex head-count, 0
+        walk heads
+          take head-item
+          save head-count, add(head-count, 1)
+        save mask-head-counts.{name}, head-count
+      miss turn next
+
+  walk program
+    take one
+    sift one
+      case instance
+        fork test, not(table.declarations.has(mask))
+          hold
+            turn next
+        firm declarations-list, table.declarations.get(mask)
+        flex field-associated-count, 0
+        walk declarations-list
+          take declaration
+          fork test, not(declaration.from-head)
+            hold
+              save field-associated-count, add(field-associated-count, 1)
+        flex head-count, 0
+        fork test, mask-head-counts.has(mask)
+          hold
+            save head-count, mask-head-counts.get(mask)
+        flex actual-argument-count, 0
+        walk mask-args
+          take argument-item
+          save actual-argument-count, add(actual-argument-count, 1)
+        firm maximum-allowed, add(head-count, field-associated-count)
+        fork test, and(is-above(actual-argument-count, 0), is-above(actual-argument-count, maximum-allowed))
+          hold
+            out.push
+              refusal
+                make type-mismatch
+                file-or(span, file)
+                span
+                '"{target}" passes {actual-argument-count} type arguments to "{mask}", which declares at most {maximum-allowed}'
+                make none
+      miss turn next
+  back out
+
 task check-mask-task-signature
   take target, like text
   take mask-name, like text
@@ -1178,6 +1668,7 @@ task check-mask-task-signature
       like text
       like type
   take use-inferred, like boolean
+  take associated-table, like associated-type-table
   take file, like text
   take inst-span, like span
 
@@ -1288,17 +1779,42 @@ task check-mask-task-signature
                 flex mh, get(mask-heads, hpos)
                 save subst.{mh.name}, ma
             save mi, add(mi, 1)
-      # A5: Separate mask-level unbound heads (existential pattern variables bound
-      # consistently across sibling methods of a `wear`) from method-level universal
-      # generics (instantiated as rigid Skolem constants `$skolem:<method>:<name>`
-      # so concrete `(number) -> number` cannot satisfy `∀a. a -> a`).
+      # Populate resolved associated type bindings (from `mask-args`, type methods,
+      # or mask defaults) for bare names and `self.<member>` projections.
+      firm associated-subst
+        associated-bindings-for-instance
+          associated-table
+          mask-name
+          target
+          self-ty
+          aliases
+      walk associated-subst.keys()
+        take associated-key
+        fork test, not(subst.has(associated-key))
+          hold
+            save subst.{associated-key}, associated-subst.get(associated-key)
+      # A5: Separate mask-level unbound heads and unbound associated type members
+      # (existential pattern variables bound consistently across sibling methods
+      # of a `wear`) from method-level universal generics (instantiated as rigid
+      # Skolem constants `$skolem:<method>:<name>` so concrete `(number) -> number`
+      # cannot satisfy `∀a. a -> a`).
       flex mask-head-names, make hash
+      flex unbound-associated, make hash
       walk mask-heads
         take mh
         fork test, not(subst.has(mh.name))
           hold
             save pattern-variable-set.names.{mh.name}, true
             save mask-head-names.{mh.name}, true
+      fork test, associated-table.declarations.has(mask-name)
+        hold
+          walk associated-table.declarations.get(mask-name)
+            take declaration
+            fork test, not(subst.has(declaration.member-name))
+              hold
+                save pattern-variable-set.names.{declaration.member-name}, true
+                save mask-head-names.{declaration.member-name}, true
+                save unbound-associated.{declaration.member-name}, true
       flex method-universal-set
         make trait-name-set
           bind names, make hash
@@ -1307,8 +1823,9 @@ task check-mask-task-signature
         sift dp.type
           case some
             link dt
+            firm normalized-param, normalize-unbound-projections(dt, mask-name, unbound-associated)
             collect-method-pattern-variables
-              dt
+              normalized-param
               known-types
               subst
               method-universal-set
@@ -1317,8 +1834,9 @@ task check-mask-task-signature
       sift mask-decl.signature.result
         case some
           link dr
+          firm normalized-result, normalize-unbound-projections(dr, mask-name, unbound-associated)
           collect-method-pattern-variables
-            dr
+            normalized-result
             known-types
             subst
             method-universal-set
@@ -1368,7 +1886,8 @@ task check-mask-task-signature
             sift actual-parameter-type
               case some
                 link ot
-                flex expected, instantiate-pattern(dt, subst)
+                firm projected-param, normalize-unbound-projections(dt, mask-name, unbound-associated)
+                flex expected, resolve-associated-projection(instantiate-pattern(projected-param, subst), subst)
                 # callback parameters require invariant effect matching
                 flex param-verdict
                   trait-types-compatible expected
@@ -1417,7 +1936,8 @@ task check-mask-task-signature
           sift actual-result-type
             case some
               link or-ty
-              flex expected-ret, instantiate-pattern(dr, subst)
+              firm projected-result, normalize-unbound-projections(dr, mask-name, unbound-associated)
+              flex expected-ret, resolve-associated-projection(instantiate-pattern(projected-result, subst), subst)
               flex result-verdict
                 trait-types-compatible expected-ret
                   or-ty
@@ -1613,6 +2133,10 @@ task check-traits
   flex known-types, collect-known-type-names(program)
   flex form-params-map, collect-form-params(program)
   flex empty-inferred, make hash
+  firm associated-table, collect-mask-associated-types(program)
+  walk check-associated-type-consistency(program, file)
+    take associated-diagnostic
+    out.push(associated-diagnostic)
 
   walk program
     take one
@@ -1925,6 +2449,7 @@ task check-traits
                         wear-bindings
                         empty-inferred
                         false
+                        associated-table
                         file
                         span
                       take diag
@@ -1992,6 +2517,7 @@ task check-inferred-trait-signatures
   flex has-pair, make hash
   flex known-types, collect-known-type-names(program)
   flex form-params-map, collect-form-params(program)
+  firm associated-table, collect-mask-associated-types(program)
 
   walk program
     take statement-node
@@ -2103,6 +2629,7 @@ task check-inferred-trait-signatures
                             wear-bindings
                             inferred-signatures
                             true
+                            associated-table
                             file
                             span
                           take diagnostic-item

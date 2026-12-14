@@ -48,6 +48,22 @@ load @term/base/text
   find index-of
   find rune-count
   find rune-code-at
+  find replace-all
+  find to-lower-case
+  find trim
+
+load @term/base/float
+  find to-decimal
+
+load @term/base/json
+  find format, name json-format
+  find make-object, name json-make-object
+  find make-array, name json-make-array
+  find set-field, name json-set-field
+  find push-item, name json-push-item
+  find from-text, name json-from-text
+  find from-number, name json-from-number
+  find from-boolean, name json-from-boolean
 
 load ../parser/diagnostic
   find diagnostic
@@ -776,22 +792,48 @@ task is-known-capability-token
         or
           is-equal(base, 'file/read')
           or
-            is-equal(base, 'file/write')
+            is-equal(base, 'file-read')
             or
-              is-equal(base, 'net/http')
+              is-equal(base, 'file/write')
               or
-                is-equal(base, 'net/tcp')
+                is-equal(base, 'file-write')
                 or
-                  is-equal(base, 'host/env')
+                  is-equal(base, 'network')
                   or
-                    is-equal(base, 'host/process')
+                    is-equal(base, 'net/http')
                     or
-                      is-equal(base, 'host/native')
+                      is-equal(base, 'net/tcp')
                       or
-                        is-equal(base, 'time/clock')
+                        is-equal(base, 'net/udp')
                         or
-                          is-equal(base, 'math/random')
-                          or(is-equal(base, 'view/dom'), is-equal(base, 'model'))
+                          is-equal(base, 'net/dns')
+                          or
+                            is-equal(base, 'host/env')
+                            or
+                              is-equal(base, 'environment')
+                              or
+                                is-equal(base, 'host/process')
+                                or
+                                  is-equal(base, 'process')
+                                  or
+                                    is-equal(base, 'host/native')
+                                    or
+                                      is-equal(base, 'time/clock')
+                                      or
+                                        is-equal(base, 'clock')
+                                        or
+                                          is-equal(base, 'math/random')
+                                          or
+                                            is-equal(base, 'random')
+                                            or
+                                              is-equal(base, 'gpu')
+                                              or
+                                                is-equal(base, 'gpu/compute')
+                                                or
+                                                  is-equal(base, 'view/dom')
+                                                  or
+                                                    is-equal(base, 'model')
+                                                    or(is-equal(base, 'arithmetic'), is-equal(base, 'deterministic'))
 
 task push-policy-error
   take bag, like finding-bag
@@ -3753,6 +3795,52 @@ task capability-base-token
       back substring(token, 0, colon)
   back token
 
+# Normalize a capability token base (`file/read` -> `file-read`, `net/http` -> `network`,
+# `host/process` -> `process`, `host/env` -> `environment`, `time/clock` -> `clock`,
+# `math/random` -> `random`, `gpu/compute` -> `gpu`).
+task normalize-capability-name
+  take token, like text
+
+  like text
+
+  firm lowered, to-lower-case(trim(capability-base-token(token)))
+
+  fork test, or(is-equal(lowered, 'file/read'), is-equal(lowered, 'file-read'))
+    hold
+      back 'file-read'
+  fork test, or(is-equal(lowered, 'file/write'), is-equal(lowered, 'file-write'))
+    hold
+      back 'file-write'
+  fork test
+    or is-equal(lowered, 'network')
+      or
+        is-equal(lowered, 'net')
+        or
+          is-equal(lowered, 'net/*')
+          or
+            is-equal(lowered, 'net/http')
+            or
+              is-equal(lowered, 'net/tcp')
+              or(is-equal(lowered, 'net/udp'), or(is-equal(lowered, 'net/dns'), is-equal(lowered, 'model')))
+    hold
+      back 'network'
+  fork test, or(is-equal(lowered, 'process'), is-equal(lowered, 'host/process'))
+    hold
+      back 'process'
+  fork test, or(is-equal(lowered, 'environment'), or(is-equal(lowered, 'env'), is-equal(lowered, 'host/env')))
+    hold
+      back 'environment'
+  fork test, or(is-equal(lowered, 'clock'), is-equal(lowered, 'time/clock'))
+    hold
+      back 'clock'
+  fork test, or(is-equal(lowered, 'random'), is-equal(lowered, 'math/random'))
+    hold
+      back 'random'
+  fork test, or(is-equal(lowered, 'gpu'), or(is-equal(lowered, 'gpu/compute'), is-equal(lowered, 'view/dom')))
+    hold
+      back 'gpu'
+  back lowered
+
 task capability-row-allows
   take declared, like list, like text
   take required, like text
@@ -3761,14 +3849,18 @@ task capability-row-allows
 
   mark private
 
-  flex required-base, capability-base-token(required)
+  firm required-base, capability-base-token(required)
+  firm required-normalized, normalize-capability-name(required)
 
   walk declared
     take entry
-    flex entry-base, capability-base-token(entry)
+    firm entry-base, capability-base-token(entry)
+    firm entry-normalized, normalize-capability-name(entry)
     fork test
       or is-equal(entry, required)
-        or(is-equal(entry-base, required), is-equal(entry, required-base))
+        or
+          is-equal(entry-base, required)
+          or(is-equal(entry, required-base), is-equal(entry-normalized, required-normalized))
       hold
         back true
   back false
@@ -4177,3 +4269,1177 @@ task check-task-capability-rows
                           'add `need {required}` to task "{name}" or remove the call requiring "{required}"'
       miss turn next
   back diagnostics
+
+# ---- automatic `need <capability>` -> Linux `seccomp-bpf` and macOS Seatbelt compiler ----
+# One classic BPF (`sock_filter`) instruction in a generated Linux `seccomp-bpf` program.
+form seccomp-bpf-instruction
+  link opcode, like text
+  link jump-true, like number
+  link jump-false, like number
+  link constant, like number
+  link comment, like text
+
+# Deterministic Linux `seccomp-bpf` syscall allowlist, BPF instruction sequence,
+# and OCI seccomp JSON policy derived from resolved `need <capability>` rows.
+form seccomp-bpf-policy
+  link architecture, like text
+  link default-action, like text
+  link allowed-syscalls, like list, like text
+  link denied-syscalls, like list, like text
+  link write-openat-allowed, like boolean
+  link instructions, like list, like seccomp-bpf-instruction
+  link json-policy, like text
+
+# Combined OS confinement artifact compiled from a program's resolved `need` rows.
+form compiled-os-sandbox
+  link capabilities, like list, like text
+  link seatbelt-profile, like text
+  link seccomp-policy, like seccomp-bpf-policy
+  link read-subpaths, like list, like text
+  link write-subpaths, like list, like text
+  link network-hosts, like list, like text
+  link environment-keys, like list, like text
+
+# Deterministic audit diff reporting whether a program's capabilities widened.
+form capability-audit-diff
+  link added, like list, like text
+  link removed, like list, like text
+  link unchanged, like list, like text
+  link widened, like boolean
+  link risk-escalation, like boolean
+  link summary, like text
+
+task capability-scope-text
+  take token, like text
+
+  like text
+
+  mark private
+
+  firm cleaned, trim(token)
+  firm colon, index-of(cleaned, ':')
+
+  fork test, is-above(colon, 0)
+    hold
+      back trim(substring(cleaned, add(colon, 1), rune-count(cleaned)))
+  back ''
+
+task escape-seatbelt-literal
+  take raw, like text
+
+  like text
+
+  mark private
+
+  firm slash-escaped, replace-all(raw, '\\', '\\\\')
+  back replace-all(slash-escaped, '"', '\\"')
+
+task is-clean-sandbox-text
+  take raw, like text
+
+  like boolean
+
+  mark private
+
+  firm cleaned, trim(raw)
+
+  fork test, is-equal(cleaned, '')
+    hold
+      back false
+  firm total, rune-count(cleaned)
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm code, rune-code-at(cleaned, index)
+      fork test, or(is-below(code, 32), is-equal(code, 127))
+        hold
+          back false
+      save index, add(index, 1)
+  back true
+
+task resolve-scoped-subpath
+  take scope, like text
+  take base-directory, like text
+
+  like text
+
+  mark private
+
+  firm cleaned, trim(scope)
+
+  fork test, is-equal(cleaned, '')
+    hold
+      back ''
+  fork test, starts-with(cleaned, '/')
+    hold
+      back normalize-path(cleaned)
+  fork test, is-unequal(trim(base-directory), '')
+    hold
+      back normalize-path(join-two(trim(base-directory), cleaned))
+  back normalize-path(cleaned)
+
+task linux-syscall-number
+  take syscall-name, like text
+  take architecture, like text
+
+  like number
+
+  mark private
+
+  firm lowered-architecture, to-lower-case(trim(architecture))
+
+  fork test, or(is-equal(lowered-architecture, 'aarch64'), is-equal(lowered-architecture, 'arm64'))
+    hold
+      fork test, is-equal(syscall-name, 'openat')
+        hold
+          back 56
+      fork test, is-equal(syscall-name, 'close')
+        hold
+          back 57
+      fork test, is-equal(syscall-name, 'pipe2')
+        hold
+          back 59
+      fork test, is-equal(syscall-name, 'getdents64')
+        hold
+          back 61
+      fork test, is-equal(syscall-name, 'lseek')
+        hold
+          back 62
+      fork test, is-equal(syscall-name, 'read')
+        hold
+          back 63
+      fork test, is-equal(syscall-name, 'write')
+        hold
+          back 64
+      fork test, is-equal(syscall-name, 'pread64')
+        hold
+          back 67
+      fork test, is-equal(syscall-name, 'pwrite64')
+        hold
+          back 68
+      fork test, is-equal(syscall-name, 'readlinkat')
+        hold
+          back 78
+      fork test, is-equal(syscall-name, 'newfstatat')
+        hold
+          back 79
+      fork test, is-equal(syscall-name, 'fstat')
+        hold
+          back 80
+      fork test, is-equal(syscall-name, 'fsync')
+        hold
+          back 82
+      fork test, is-equal(syscall-name, 'fdatasync')
+        hold
+          back 83
+      fork test, is-equal(syscall-name, 'ftruncate')
+        hold
+          back 46
+      fork test, is-equal(syscall-name, 'mkdirat')
+        hold
+          back 34
+      fork test, is-equal(syscall-name, 'unlinkat')
+        hold
+          back 35
+      fork test, is-equal(syscall-name, 'fchmodat')
+        hold
+          back 53
+      fork test, is-equal(syscall-name, 'ioctl')
+        hold
+          back 29
+      fork test, is-equal(syscall-name, 'dup3')
+        hold
+          back 24
+      fork test, is-equal(syscall-name, 'eventfd2')
+        hold
+          back 19
+      fork test, is-equal(syscall-name, 'epoll_create1')
+        hold
+          back 20
+      fork test, is-equal(syscall-name, 'epoll_ctl')
+        hold
+          back 21
+      fork test, is-equal(syscall-name, 'epoll_pwait')
+        hold
+          back 22
+      fork test, is-equal(syscall-name, 'exit')
+        hold
+          back 93
+      fork test, is-equal(syscall-name, 'exit_group')
+        hold
+          back 94
+      fork test, is-equal(syscall-name, 'waitid')
+        hold
+          back 95
+      fork test, is-equal(syscall-name, 'futex')
+        hold
+          back 98
+      fork test, is-equal(syscall-name, 'nanosleep')
+        hold
+          back 101
+      fork test, is-equal(syscall-name, 'clock_gettime')
+        hold
+          back 113
+      fork test, is-equal(syscall-name, 'clock_getres')
+        hold
+          back 114
+      fork test, is-equal(syscall-name, 'clock_nanosleep')
+        hold
+          back 115
+      fork test, is-equal(syscall-name, 'sched_yield')
+        hold
+          back 124
+      fork test, is-equal(syscall-name, 'kill')
+        hold
+          back 129
+      fork test, is-equal(syscall-name, 'rt_sigaction')
+        hold
+          back 134
+      fork test, is-equal(syscall-name, 'rt_sigprocmask')
+        hold
+          back 135
+      fork test, is-equal(syscall-name, 'rt_sigreturn')
+        hold
+          back 139
+      fork test, is-equal(syscall-name, 'gettimeofday')
+        hold
+          back 169
+      fork test, is-equal(syscall-name, 'socket')
+        hold
+          back 198
+      fork test, is-equal(syscall-name, 'bind')
+        hold
+          back 200
+      fork test, is-equal(syscall-name, 'listen')
+        hold
+          back 201
+      fork test, is-equal(syscall-name, 'accept')
+        hold
+          back 202
+      fork test, is-equal(syscall-name, 'connect')
+        hold
+          back 203
+      fork test, is-equal(syscall-name, 'getsockname')
+        hold
+          back 204
+      fork test, is-equal(syscall-name, 'getpeername')
+        hold
+          back 205
+      fork test, is-equal(syscall-name, 'sendto')
+        hold
+          back 206
+      fork test, is-equal(syscall-name, 'recvfrom')
+        hold
+          back 207
+      fork test, is-equal(syscall-name, 'setsockopt')
+        hold
+          back 208
+      fork test, is-equal(syscall-name, 'getsockopt')
+        hold
+          back 209
+      fork test, is-equal(syscall-name, 'shutdown')
+        hold
+          back 210
+      fork test, is-equal(syscall-name, 'sendmsg')
+        hold
+          back 211
+      fork test, is-equal(syscall-name, 'recvmsg')
+        hold
+          back 212
+      fork test, is-equal(syscall-name, 'brk')
+        hold
+          back 214
+      fork test, is-equal(syscall-name, 'munmap')
+        hold
+          back 215
+      fork test, is-equal(syscall-name, 'clone')
+        hold
+          back 220
+      fork test, is-equal(syscall-name, 'execve')
+        hold
+          back 221
+      fork test, is-equal(syscall-name, 'mmap')
+        hold
+          back 222
+      fork test, is-equal(syscall-name, 'mprotect')
+        hold
+          back 226
+      fork test, is-equal(syscall-name, 'accept4')
+        hold
+          back 242
+      fork test, is-equal(syscall-name, 'wait4')
+        hold
+          back 260
+      fork test, is-equal(syscall-name, 'renameat2')
+        hold
+          back 276
+      fork test, is-equal(syscall-name, 'getrandom')
+        hold
+          back 278
+      fork test, is-equal(syscall-name, 'memfd_create')
+        hold
+          back 279
+      fork test, is-equal(syscall-name, 'execveat')
+        hold
+          back 281
+      fork test, is-equal(syscall-name, 'statx')
+        hold
+          back 291
+      back -1
+
+  # Linux `x86_64` syscall table
+  fork test, is-equal(syscall-name, 'read')
+    hold
+      back 0
+  fork test, is-equal(syscall-name, 'write')
+    hold
+      back 1
+  fork test, is-equal(syscall-name, 'close')
+    hold
+      back 3
+  fork test, is-equal(syscall-name, 'fstat')
+    hold
+      back 5
+  fork test, is-equal(syscall-name, 'poll')
+    hold
+      back 7
+  fork test, is-equal(syscall-name, 'lseek')
+    hold
+      back 8
+  fork test, is-equal(syscall-name, 'mmap')
+    hold
+      back 9
+  fork test, is-equal(syscall-name, 'mprotect')
+    hold
+      back 10
+  fork test, is-equal(syscall-name, 'munmap')
+    hold
+      back 11
+  fork test, is-equal(syscall-name, 'brk')
+    hold
+      back 12
+  fork test, is-equal(syscall-name, 'rt_sigaction')
+    hold
+      back 13
+  fork test, is-equal(syscall-name, 'rt_sigprocmask')
+    hold
+      back 14
+  fork test, is-equal(syscall-name, 'rt_sigreturn')
+    hold
+      back 15
+  fork test, is-equal(syscall-name, 'ioctl')
+    hold
+      back 16
+  fork test, is-equal(syscall-name, 'pread64')
+    hold
+      back 17
+  fork test, is-equal(syscall-name, 'pwrite64')
+    hold
+      back 18
+  fork test, is-equal(syscall-name, 'sched_yield')
+    hold
+      back 24
+  fork test, is-equal(syscall-name, 'nanosleep')
+    hold
+      back 35
+  fork test, is-equal(syscall-name, 'socket')
+    hold
+      back 41
+  fork test, is-equal(syscall-name, 'connect')
+    hold
+      back 42
+  fork test, is-equal(syscall-name, 'accept')
+    hold
+      back 43
+  fork test, is-equal(syscall-name, 'sendto')
+    hold
+      back 44
+  fork test, is-equal(syscall-name, 'recvfrom')
+    hold
+      back 45
+  fork test, is-equal(syscall-name, 'sendmsg')
+    hold
+      back 46
+  fork test, is-equal(syscall-name, 'recvmsg')
+    hold
+      back 47
+  fork test, is-equal(syscall-name, 'shutdown')
+    hold
+      back 48
+  fork test, is-equal(syscall-name, 'bind')
+    hold
+      back 49
+  fork test, is-equal(syscall-name, 'listen')
+    hold
+      back 50
+  fork test, is-equal(syscall-name, 'getsockname')
+    hold
+      back 51
+  fork test, is-equal(syscall-name, 'getpeername')
+    hold
+      back 52
+  fork test, is-equal(syscall-name, 'setsockopt')
+    hold
+      back 54
+  fork test, is-equal(syscall-name, 'getsockopt')
+    hold
+      back 55
+  fork test, is-equal(syscall-name, 'clone')
+    hold
+      back 56
+  fork test, is-equal(syscall-name, 'fork')
+    hold
+      back 57
+  fork test, is-equal(syscall-name, 'vfork')
+    hold
+      back 58
+  fork test, is-equal(syscall-name, 'execve')
+    hold
+      back 59
+  fork test, is-equal(syscall-name, 'exit')
+    hold
+      back 60
+  fork test, is-equal(syscall-name, 'wait4')
+    hold
+      back 61
+  fork test, is-equal(syscall-name, 'kill')
+    hold
+      back 62
+  fork test, is-equal(syscall-name, 'fsync')
+    hold
+      back 74
+  fork test, is-equal(syscall-name, 'fdatasync')
+    hold
+      back 75
+  fork test, is-equal(syscall-name, 'ftruncate')
+    hold
+      back 77
+  fork test, is-equal(syscall-name, 'gettimeofday')
+    hold
+      back 96
+  fork test, is-equal(syscall-name, 'futex')
+    hold
+      back 202
+  fork test, is-equal(syscall-name, 'getdents64')
+    hold
+      back 217
+  fork test, is-equal(syscall-name, 'clock_gettime')
+    hold
+      back 228
+  fork test, is-equal(syscall-name, 'clock_getres')
+    hold
+      back 229
+  fork test, is-equal(syscall-name, 'clock_nanosleep')
+    hold
+      back 230
+  fork test, is-equal(syscall-name, 'exit_group')
+    hold
+      back 231
+  fork test, is-equal(syscall-name, 'epoll_wait')
+    hold
+      back 232
+  fork test, is-equal(syscall-name, 'epoll_ctl')
+    hold
+      back 233
+  fork test, is-equal(syscall-name, 'waitid')
+    hold
+      back 247
+  fork test, is-equal(syscall-name, 'openat')
+    hold
+      back 257
+  fork test, is-equal(syscall-name, 'mkdirat')
+    hold
+      back 258
+  fork test, is-equal(syscall-name, 'newfstatat')
+    hold
+      back 262
+  fork test, is-equal(syscall-name, 'unlinkat')
+    hold
+      back 263
+  fork test, is-equal(syscall-name, 'readlinkat')
+    hold
+      back 267
+  fork test, is-equal(syscall-name, 'fchmodat')
+    hold
+      back 268
+  fork test, is-equal(syscall-name, 'accept4')
+    hold
+      back 288
+  fork test, is-equal(syscall-name, 'eventfd2')
+    hold
+      back 290
+  fork test, is-equal(syscall-name, 'epoll_create1')
+    hold
+      back 291
+  fork test, is-equal(syscall-name, 'dup3')
+    hold
+      back 292
+  fork test, is-equal(syscall-name, 'pipe2')
+    hold
+      back 293
+  fork test, is-equal(syscall-name, 'renameat2')
+    hold
+      back 316
+  fork test, is-equal(syscall-name, 'getrandom')
+    hold
+      back 318
+  fork test, is-equal(syscall-name, 'memfd_create')
+    hold
+      back 319
+  fork test, is-equal(syscall-name, 'execveat')
+    hold
+      back 322
+  fork test, is-equal(syscall-name, 'statx')
+    hold
+      back 332
+  back -1
+
+task make-bpf-instruction
+  take opcode, like text
+  take jump-true, like number
+  take jump-false, like number
+  take constant, like number
+  take comment, like text
+
+  like seccomp-bpf-instruction
+
+  mark private
+
+  back
+    make seccomp-bpf-instruction
+      bind opcode, opcode
+      bind jump-true, jump-true
+      bind jump-false, jump-false
+      bind constant, constant
+      bind comment, comment
+
+# Compile resolved `need <capability>` rows into a strict deny-default Linux
+# `seccomp-bpf` syscall allowlist, classic BPF instruction sequence, and OCI JSON policy.
+task compile-seccomp-bpf-policy
+  take capabilities, like list, like text
+  take architecture, like text
+    fall 'x86_64'
+
+  like seccomp-bpf-policy
+
+  flex resolved-architecture, 'x86_64'
+  flex audit-architecture-constant, 3221225534
+  flex oci-architecture, 'SCMP_ARCH_X86_64'
+  firm lowered-architecture, to-lower-case(trim(architecture))
+
+  fork test, or(is-equal(lowered-architecture, 'aarch64'), is-equal(lowered-architecture, 'arm64'))
+    hold
+      save resolved-architecture, 'aarch64'
+      save audit-architecture-constant, 3221225655
+      save oci-architecture, 'SCMP_ARCH_AARCH64'
+
+  flex has-file-read, false
+  flex has-file-write, false
+  flex has-network, false
+  flex has-process, false
+  flex has-clock, false
+  flex has-random, false
+  flex has-gpu, false
+
+  walk capabilities
+    take raw
+    firm normalized, normalize-capability-name(raw)
+    fork test, is-equal(normalized, 'file-read')
+      hold
+        save has-file-read, true
+    fork test, is-equal(normalized, 'file-write')
+      hold
+        save has-file-write, true
+        save has-file-read, true
+    fork test, is-equal(normalized, 'network')
+      hold
+        save has-network, true
+    fork test, is-equal(normalized, 'process')
+      hold
+        save has-process, true
+    fork test, is-equal(normalized, 'clock')
+      hold
+        save has-clock, true
+    fork test, is-equal(normalized, 'random')
+      hold
+        save has-random, true
+    fork test, is-equal(normalized, 'gpu')
+      hold
+        save has-gpu, true
+
+  # Minimal pure-compute syscall baseline (strictly denies socket, execve, openat writes)
+  flex allowed, like list, like text
+    make list
+  save allowed, add-unique(allowed, 'read')
+  save allowed, add-unique(allowed, 'write')
+  save allowed, add-unique(allowed, 'close')
+  save allowed, add-unique(allowed, 'fstat')
+  save allowed, add-unique(allowed, 'mmap')
+  save allowed, add-unique(allowed, 'mprotect')
+  save allowed, add-unique(allowed, 'munmap')
+  save allowed, add-unique(allowed, 'brk')
+  save allowed, add-unique(allowed, 'rt_sigaction')
+  save allowed, add-unique(allowed, 'rt_sigprocmask')
+  save allowed, add-unique(allowed, 'rt_sigreturn')
+  save allowed, add-unique(allowed, 'exit')
+  save allowed, add-unique(allowed, 'exit_group')
+  save allowed, add-unique(allowed, 'futex')
+  save allowed, add-unique(allowed, 'sched_yield')
+
+  fork test, has-file-read
+    hold
+      save allowed, add-unique(allowed, 'openat')
+      save allowed, add-unique(allowed, 'newfstatat')
+      save allowed, add-unique(allowed, 'statx')
+      save allowed, add-unique(allowed, 'lseek')
+      save allowed, add-unique(allowed, 'pread64')
+      save allowed, add-unique(allowed, 'getdents64')
+      save allowed, add-unique(allowed, 'readlinkat')
+
+  fork test, has-file-write
+    hold
+      save allowed, add-unique(allowed, 'pwrite64')
+      save allowed, add-unique(allowed, 'ftruncate')
+      save allowed, add-unique(allowed, 'fsync')
+      save allowed, add-unique(allowed, 'fdatasync')
+      save allowed, add-unique(allowed, 'mkdirat')
+      save allowed, add-unique(allowed, 'unlinkat')
+      save allowed, add-unique(allowed, 'renameat2')
+      save allowed, add-unique(allowed, 'fchmodat')
+
+  fork test, has-network
+    hold
+      save allowed, add-unique(allowed, 'socket')
+      save allowed, add-unique(allowed, 'connect')
+      save allowed, add-unique(allowed, 'bind')
+      save allowed, add-unique(allowed, 'listen')
+      save allowed, add-unique(allowed, 'accept4')
+      save allowed, add-unique(allowed, 'sendto')
+      save allowed, add-unique(allowed, 'recvfrom')
+      save allowed, add-unique(allowed, 'sendmsg')
+      save allowed, add-unique(allowed, 'recvmsg')
+      save allowed, add-unique(allowed, 'getsockopt')
+      save allowed, add-unique(allowed, 'setsockopt')
+      save allowed, add-unique(allowed, 'getsockname')
+      save allowed, add-unique(allowed, 'getpeername')
+      save allowed, add-unique(allowed, 'shutdown')
+      save allowed, add-unique(allowed, 'epoll_create1')
+      save allowed, add-unique(allowed, 'epoll_ctl')
+      fork test, is-equal(resolved-architecture, 'aarch64')
+        hold
+          save allowed, add-unique(allowed, 'epoll_pwait')
+        miss
+          save allowed, add-unique(allowed, 'epoll_wait')
+          save allowed, add-unique(allowed, 'poll')
+
+  fork test, has-process
+    hold
+      save allowed, add-unique(allowed, 'execve')
+      save allowed, add-unique(allowed, 'execveat')
+      save allowed, add-unique(allowed, 'clone')
+      save allowed, add-unique(allowed, 'wait4')
+      save allowed, add-unique(allowed, 'waitid')
+      save allowed, add-unique(allowed, 'kill')
+      save allowed, add-unique(allowed, 'pipe2')
+      save allowed, add-unique(allowed, 'dup3')
+      fork test, is-equal(resolved-architecture, 'x86_64')
+        hold
+          save allowed, add-unique(allowed, 'fork')
+          save allowed, add-unique(allowed, 'vfork')
+
+  fork test, has-clock
+    hold
+      save allowed, add-unique(allowed, 'clock_gettime')
+      save allowed, add-unique(allowed, 'clock_getres')
+      save allowed, add-unique(allowed, 'gettimeofday')
+      save allowed, add-unique(allowed, 'nanosleep')
+      save allowed, add-unique(allowed, 'clock_nanosleep')
+
+  fork test, has-random
+    hold
+      save allowed, add-unique(allowed, 'getrandom')
+
+  fork test, has-gpu
+    hold
+      save allowed, add-unique(allowed, 'ioctl')
+      save allowed, add-unique(allowed, 'memfd_create')
+      save allowed, add-unique(allowed, 'eventfd2')
+
+  firm sorted-allowed, sort-texts(allowed)
+
+  # Build explicit audited list of high-risk denied syscalls
+  flex sensitive-watchlist, like list, like text
+    make list
+  sensitive-watchlist.push('execve')
+  sensitive-watchlist.push('execveat')
+  sensitive-watchlist.push('fork')
+  sensitive-watchlist.push('vfork')
+  sensitive-watchlist.push('clone')
+  sensitive-watchlist.push('socket')
+  sensitive-watchlist.push('connect')
+  sensitive-watchlist.push('bind')
+  sensitive-watchlist.push('listen')
+  sensitive-watchlist.push('accept4')
+  sensitive-watchlist.push('openat')
+  sensitive-watchlist.push('unlinkat')
+  sensitive-watchlist.push('renameat2')
+  sensitive-watchlist.push('mkdirat')
+  sensitive-watchlist.push('ioctl')
+  sensitive-watchlist.push('clock_gettime')
+  sensitive-watchlist.push('getrandom')
+
+  flex denied, like list, like text
+    make list
+  walk sensitive-watchlist
+    take candidate
+    fork test, not(has-text(sorted-allowed, candidate))
+      hold
+        save denied, add-unique(denied, candidate)
+  fork test, and(has-file-read, not(has-file-write))
+    hold
+      save denied, add-unique(denied, 'openat(write)')
+  firm sorted-denied, sort-texts(denied)
+
+  # Emit deterministic classic BPF (`sock_filter`) instruction sequence
+  flex instructions, like list, like seccomp-bpf-instruction
+    make list
+  # 0: load seccomp_data.arch (offset 4)
+  instructions.push(make-bpf-instruction('BPF_LD|BPF_W|BPF_ABS', 0, 0, 4, 'load seccomp_data.arch'))
+  # 1: check architecture matches target
+  instructions.push(make-bpf-instruction('BPF_JMP|BPF_JEQ|BPF_K', 1, 0, audit-architecture-constant, 'verify architecture {resolved-architecture}'))
+  # 2: kill process on architecture mismatch (SECCOMP_RET_KILL_PROCESS = 0x80000000)
+  instructions.push(make-bpf-instruction('BPF_RET|BPF_K', 0, 0, 2147483648, 'kill on foreign arch'))
+  # 3: load seccomp_data.nr (offset 0)
+  instructions.push(make-bpf-instruction('BPF_LD|BPF_W|BPF_ABS', 0, 0, 0, 'load seccomp_data.nr'))
+
+  # Read-only `openat` guard when `file-read` is granted without `file-write`:
+  # reject O_WRONLY(1) | O_RDWR(2) | O_CREAT(64) | O_TRUNC(512) = 579
+  fork test, and(has-file-read, not(has-file-write))
+    hold
+      firm openat-number, linux-syscall-number('openat', resolved-architecture)
+      instructions.push(make-bpf-instruction('BPF_JMP|BPF_JEQ|BPF_K', 0, 5, openat-number, 'match openat for read-only flag check'))
+      instructions.push(make-bpf-instruction('BPF_LD|BPF_W|BPF_ABS', 0, 0, 32, 'load openat flags (seccomp_data.args[2])'))
+      instructions.push(make-bpf-instruction('BPF_ALU|BPF_AND|BPF_K', 0, 0, 579, 'mask O_WRONLY|O_RDWR|O_CREAT|O_TRUNC'))
+      instructions.push(make-bpf-instruction('BPF_JMP|BPF_JEQ|BPF_K', 0, 1, 0, 'allow read-only openat when write mask is zero'))
+      instructions.push(make-bpf-instruction('BPF_RET|BPF_K', 0, 0, 2147418112, 'SECCOMP_RET_ALLOW (read-only openat)'))
+      instructions.push(make-bpf-instruction('BPF_RET|BPF_K', 0, 0, 327681, 'SECCOMP_RET_ERRNO|EPERM (deny openat write)'))
+
+  walk sorted-allowed
+    take syscall-name
+    fork test, and(is-equal(syscall-name, 'openat'), not(has-file-write))
+      hold
+        turn next
+    firm syscall-number, linux-syscall-number(syscall-name, resolved-architecture)
+    fork test, is-minimum(syscall-number, 0)
+      hold
+        instructions.push(make-bpf-instruction('BPF_JMP|BPF_JEQ|BPF_K', 0, 1, syscall-number, 'allow {syscall-name} ({syscall-number})'))
+        instructions.push(make-bpf-instruction('BPF_RET|BPF_K', 0, 0, 2147418112, 'SECCOMP_RET_ALLOW'))
+
+  # Terminal fail-closed rule: SECCOMP_RET_ERRNO | EPERM (0x00050001 = 327681)
+  instructions.push(make-bpf-instruction('BPF_RET|BPF_K', 0, 0, 327681, 'SECCOMP_RET_ERRNO|EPERM (default deny)'))
+
+  # Emit deterministic OCI seccomp JSON policy
+  flex architectures-json, json-make-array()
+  save architectures-json, json-push-item(architectures-json, json-from-text(oci-architecture))
+
+  flex unconditional-names, json-make-array()
+  walk sorted-allowed
+    take syscall-name
+    fork test, and(is-equal(syscall-name, 'openat'), not(has-file-write))
+      hold
+        turn next
+    save unconditional-names, json-push-item(unconditional-names, json-from-text(syscall-name))
+
+  flex allow-entry, json-make-object()
+  save allow-entry, json-set-field(allow-entry, 'names', unconditional-names)
+  save allow-entry, json-set-field(allow-entry, 'action', json-from-text('SCMP_ACT_ALLOW'))
+
+  flex syscalls-json, json-make-array()
+  save syscalls-json, json-push-item(syscalls-json, allow-entry)
+
+  fork test, and(has-file-read, not(has-file-write))
+    hold
+      flex openat-names, json-make-array()
+      save openat-names, json-push-item(openat-names, json-from-text('openat'))
+      flex flag-argument, json-make-object()
+      save flag-argument, json-set-field(flag-argument, 'index', json-from-number(to-decimal(2)))
+      save flag-argument, json-set-field(flag-argument, 'value', json-from-number(to-decimal(579)))
+      save flag-argument, json-set-field(flag-argument, 'valueTwo', json-from-number(to-decimal(0)))
+      save flag-argument, json-set-field(flag-argument, 'op', json-from-text('SCMP_CMP_MASKED_EQ'))
+      flex openat-arguments, json-make-array()
+      save openat-arguments, json-push-item(openat-arguments, flag-argument)
+      flex openat-entry, json-make-object()
+      save openat-entry, json-set-field(openat-entry, 'names', openat-names)
+      save openat-entry, json-set-field(openat-entry, 'action', json-from-text('SCMP_ACT_ALLOW'))
+      save openat-entry, json-set-field(openat-entry, 'args', openat-arguments)
+      save syscalls-json, json-push-item(syscalls-json, openat-entry)
+
+  flex denied-json, json-make-array()
+  walk sorted-denied
+    take denied-name
+    save denied-json, json-push-item(denied-json, json-from-text(denied-name))
+
+  flex document, json-make-object()
+  save document, json-set-field(document, 'defaultAction', json-from-text('SCMP_ACT_ERRNO'))
+  save document, json-set-field(document, 'defaultErrnoRet', json-from-number(to-decimal(1)))
+  save document, json-set-field(document, 'architectures', architectures-json)
+  save document, json-set-field(document, 'writeOpenatAllowed', json-from-boolean(has-file-write))
+  save document, json-set-field(document, 'syscalls', syscalls-json)
+  save document, json-set-field(document, 'deniedSyscalls', denied-json)
+
+  back
+    make seccomp-bpf-policy
+      bind architecture, resolved-architecture
+      bind default-action, 'SCMP_ACT_ERRNO(1)'
+      bind allowed-syscalls, sorted-allowed
+      bind denied-syscalls, sorted-denied
+      bind write-openat-allowed, has-file-write
+      bind instructions, instructions
+      bind json-policy, json-format(document)
+
+# Compile resolved `need <capability>` rows into a strict deny-default macOS Seatbelt (`.sb`) profile.
+task compile-capability-seatbelt-profile
+  take capabilities, like list, like text
+  take base-directory, like text
+    fall ''
+
+  like text
+
+  flex has-file-read, false
+  flex has-file-write, false
+  flex has-network, false
+  flex has-process, false
+  flex has-environment, false
+  flex has-random, false
+  flex has-gpu, false
+  flex read-subpaths, like list, like text
+    make list
+  flex write-subpaths, like list, like text
+    make list
+  flex network-hosts, like list, like text
+    make list
+
+  walk capabilities
+    take raw
+    firm normalized, normalize-capability-name(raw)
+    firm scope, capability-scope-text(raw)
+    fork test, is-equal(normalized, 'file-read')
+      hold
+        save has-file-read, true
+        fork test, is-clean-sandbox-text(scope)
+          hold
+            firm resolved, resolve-scoped-subpath(scope, base-directory)
+            save read-subpaths, add-unique(read-subpaths, resolved)
+    fork test, is-equal(normalized, 'file-write')
+      hold
+        save has-file-write, true
+        save has-file-read, true
+        fork test, is-clean-sandbox-text(scope)
+          hold
+            firm resolved, resolve-scoped-subpath(scope, base-directory)
+            save write-subpaths, add-unique(write-subpaths, resolved)
+            save read-subpaths, add-unique(read-subpaths, resolved)
+    fork test, is-equal(normalized, 'network')
+      hold
+        save has-network, true
+        fork test, is-clean-sandbox-text(scope)
+          hold
+            save network-hosts, add-unique(network-hosts, scope)
+    fork test, is-equal(normalized, 'process')
+      hold
+        save has-process, true
+    fork test, is-equal(normalized, 'environment')
+      hold
+        save has-environment, true
+    fork test, is-equal(normalized, 'random')
+      hold
+        save has-random, true
+    fork test, is-equal(normalized, 'gpu')
+      hold
+        save has-gpu, true
+
+  flex lines, like list, like text
+    make list
+  lines.push('(version 1)')
+  lines.push('(deny default)')
+  lines.push('(allow process-info* (target self))')
+  lines.push('(allow signal (target self))')
+  lines.push('(allow file-read-metadata)')
+  lines.push('(allow file-map-executable)')
+  lines.push('(allow file-read*')
+  lines.push('  (literal "/")')
+  lines.push('  (subpath "/usr/lib")')
+  lines.push('  (subpath "/System/Library")')
+  lines.push('  (literal "/dev/null"))')
+  lines.push('(allow file-write* (literal "/dev/null"))')
+
+  fork test, has-process
+    hold
+      lines.push('(allow process-exec)')
+      lines.push('(allow process-fork)')
+    miss
+      lines.push('(deny process-exec*)')
+      lines.push('(deny process-fork)')
+
+  fork test, has-environment
+    hold
+      lines.push('(allow sysctl-read)')
+
+  fork test, has-random
+    hold
+      lines.push('(allow file-read* (literal "/dev/urandom") (literal "/dev/random"))')
+
+  fork test, has-gpu
+    hold
+      lines.push('(allow iokit-open)')
+
+  fork test, has-file-read
+    hold
+      firm sorted-reads, sort-texts(read-subpaths)
+      fork test, is-above(sorted-reads.length, 0)
+        hold
+          walk sorted-reads
+            take subpath
+            firm escaped, escape-seatbelt-literal(subpath)
+            lines.push('(allow file-read* (subpath "{escaped}"))')
+        miss
+          fork test, is-clean-sandbox-text(base-directory)
+            hold
+              firm escaped-base, escape-seatbelt-literal(normalize-path(base-directory))
+              lines.push('(allow file-read* (subpath "{escaped-base}"))')
+            miss
+              lines.push('(allow file-read*)')
+
+  fork test, has-file-write
+    hold
+      firm sorted-writes, sort-texts(write-subpaths)
+      fork test, is-above(sorted-writes.length, 0)
+        hold
+          walk sorted-writes
+            take subpath
+            firm escaped, escape-seatbelt-literal(subpath)
+            lines.push('(allow file-write* (subpath "{escaped}"))')
+        miss
+          fork test, is-clean-sandbox-text(base-directory)
+            hold
+              firm escaped-base, escape-seatbelt-literal(normalize-path(base-directory))
+              lines.push('(allow file-write* (subpath "{escaped-base}"))')
+            miss
+              lines.push('(allow file-write*)')
+    miss
+      lines.push('(deny file-write*)')
+
+  fork test, has-network
+    hold
+      firm sorted-hosts, sort-texts(network-hosts)
+      fork test, is-above(sorted-hosts.length, 0)
+        hold
+          walk sorted-hosts
+            take host-scope
+            firm escaped-host, escape-seatbelt-literal(host-scope)
+            lines.push('(allow network-outbound (remote tcp "{escaped-host}"))')
+        miss
+          lines.push('(allow network*)')
+    miss
+      lines.push('(deny network*)')
+
+  back join(lines, '\n')
+
+# Compile a resolved `need <capability>` row set into both macOS Seatbelt and
+# Linux `seccomp-bpf` OS confinement artifacts.
+task compile-capabilities-to-os-sandbox
+  take capabilities, like list, like text
+  take base-directory, like text
+    fall ''
+  take architecture, like text
+    fall 'x86_64'
+
+  like compiled-os-sandbox
+
+  flex normalized-rows, like list, like text
+    make list
+  flex read-subpaths, like list, like text
+    make list
+  flex write-subpaths, like list, like text
+    make list
+  flex network-hosts, like list, like text
+    make list
+  flex environment-keys, like list, like text
+    make list
+
+  walk capabilities
+    take raw
+    firm base-name, normalize-capability-name(raw)
+    firm scope, capability-scope-text(raw)
+    fork test, and(is-unequal(base-name, ''), is-unequal(base-name, 'pure'))
+      hold
+        fork test, is-unequal(scope, '')
+          hold
+            save normalized-rows, add-unique(normalized-rows, '{base-name}:{scope}')
+          miss
+            save normalized-rows, add-unique(normalized-rows, base-name)
+    fork test, and(is-equal(base-name, 'file-read'), is-clean-sandbox-text(scope))
+      hold
+        save read-subpaths, add-unique(read-subpaths, resolve-scoped-subpath(scope, base-directory))
+    fork test, and(is-equal(base-name, 'file-write'), is-clean-sandbox-text(scope))
+      hold
+        firm resolved, resolve-scoped-subpath(scope, base-directory)
+        save write-subpaths, add-unique(write-subpaths, resolved)
+        save read-subpaths, add-unique(read-subpaths, resolved)
+    fork test, and(is-equal(base-name, 'network'), is-clean-sandbox-text(scope))
+      hold
+        save network-hosts, add-unique(network-hosts, scope)
+    fork test, and(is-equal(base-name, 'environment'), is-clean-sandbox-text(scope))
+      hold
+        save environment-keys, add-unique(environment-keys, scope)
+
+  firm sorted-capabilities, sort-texts(normalized-rows)
+  firm seatbelt, compile-capability-seatbelt-profile(sorted-capabilities, base-directory)
+  firm seccomp, compile-seccomp-bpf-policy(sorted-capabilities, architecture)
+
+  back
+    make compiled-os-sandbox
+      bind capabilities, sorted-capabilities
+      bind seatbelt-profile, seatbelt
+      bind seccomp-policy, seccomp
+      bind read-subpaths, sort-texts(read-subpaths)
+      bind write-subpaths, sort-texts(write-subpaths)
+      bind network-hosts, sort-texts(network-hosts)
+      bind environment-keys, sort-texts(environment-keys)
+
+# Collect the sorted resolved union of declared `need <capability>` rows and
+# inferred capabilities across all non-stub functions in `program`.
+task collect-program-capability-rows
+  take program, like list, like statement
+  take module-caps
+    like hash
+      like text
+      like list, like text
+
+  like list, like text
+
+  firm inferred, task-capabilities-map(program, module-caps)
+  flex collected, like list, like text
+    make list
+
+  walk program
+    take statement-item
+    sift statement-item
+      case function
+        fork test, is-equal(stub, true)
+          hold
+            turn next
+        walk declared-capabilities
+          take declared-row
+          fork test, is-unequal(normalize-capability-name(declared-row), 'pure')
+            hold
+              save collected, add-unique(collected, declared-row)
+        fork test, inferred.has(name)
+          hold
+            walk inferred.get(name)
+              take inferred-row
+              fork test, is-unequal(normalize-capability-name(inferred-row), 'pure')
+                hold
+                  save collected, add-unique(collected, inferred-row)
+      miss turn next
+  back sort-texts(collected)
+
+task is-high-risk-capability
+  take row, like text
+
+  like boolean
+
+  mark private
+
+  firm base-name, normalize-capability-name(row)
+
+  back
+    or is-equal(base-name, 'process')
+      or
+        is-equal(base-name, 'network')
+        or(is-equal(base-name, 'file-write'), or(is-equal(base-name, 'host/native'), is-equal(base-name, 'gpu')))
+
+# Compute a deterministic capability audit diff between two resolved capability sets,
+# flagging any widening and high-risk capability escalations.
+task diff-capability-rows
+  take previous-rows, like list, like text
+  take current-rows, like list, like text
+
+  like capability-audit-diff
+
+  flex previous-normalized, like list, like text
+    make list
+  flex current-normalized, like list, like text
+    make list
+
+  walk previous-rows
+    take row
+    firm base-name, normalize-capability-name(row)
+    firm scope, capability-scope-text(row)
+    fork test, and(is-unequal(base-name, ''), is-unequal(base-name, 'pure'))
+      hold
+        fork test, is-unequal(scope, '')
+          hold
+            save previous-normalized, add-unique(previous-normalized, '{base-name}:{scope}')
+          miss
+            save previous-normalized, add-unique(previous-normalized, base-name)
+
+  walk current-rows
+    take row
+    firm base-name, normalize-capability-name(row)
+    firm scope, capability-scope-text(row)
+    fork test, and(is-unequal(base-name, ''), is-unequal(base-name, 'pure'))
+      hold
+        fork test, is-unequal(scope, '')
+          hold
+            save current-normalized, add-unique(current-normalized, '{base-name}:{scope}')
+          miss
+            save current-normalized, add-unique(current-normalized, base-name)
+
+  flex added, like list, like text
+    make list
+  flex removed, like list, like text
+    make list
+  flex unchanged, like list, like text
+    make list
+  flex risk-escalation, false
+
+  walk sort-texts(current-normalized)
+    take entry
+    fork test, has-text(previous-normalized, entry)
+      hold
+        unchanged.push(entry)
+      miss
+        added.push(entry)
+        fork test, is-high-risk-capability(entry)
+          hold
+            save risk-escalation, true
+
+  walk sort-texts(previous-normalized)
+    take entry
+    fork test, not(has-text(current-normalized, entry))
+      hold
+        removed.push(entry)
+
+  flex summary-lines, like list, like text
+    make list
+  walk added
+    take entry
+    summary-lines.push('+ {entry}')
+  walk removed
+    take entry
+    summary-lines.push('- {entry}')
+  fork test, is-equal(summary-lines.length, 0)
+    hold
+      summary-lines.push('unchanged')
+
+  back
+    make capability-audit-diff
+      bind added, added
+      bind removed, removed
+      bind unchanged, unchanged
+      bind widened, is-above(added.length, 0)
+      bind risk-escalation, risk-escalation
+      bind summary, join(summary-lines, '\n')

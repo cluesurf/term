@@ -1570,6 +1570,14 @@ form lean-export-state
     like hash
       like text
       like list, like text
+  link down-measures
+    like hash
+      like text
+      like expression
+  link task-param-names
+    like hash
+      like text
+      like list, like text
   link spelling, like lean-spelling
   link blocks
     like hash
@@ -2444,27 +2452,307 @@ task emit-projection
   xs.blocks.set name
     'def {head-name}{head-binders} : {result-text} :=\n  {body-text}'
 
-# pick a parameter whose type is an exported inductive form (for well-founded
-# `termination_by` fallback when structural `T.rec` cannot represent a self-call)
-task find-wf-measure
+# well-founded recursion termination clause and tactic block emitted for Lean 4 (K-06)
+form lean-wf-clause
+  link measure, like text
+  link decreasing, like text
+
+task default-decreasing-tactic
+  like text
+
+  back 'all_goals (simp_wf; first | omega | decreasing_tactic)'
+
+# format a complete zero-sorry, zero-axiom Lean 4 `termination_by` + `decreasing_by` footer
+task render-well-founded-termination
+  take measure-text, like text
+  take indent, like text, fall ''
+
+  like text
+
+  firm tactic, default-decreasing-tactic()
+  back '{indent}termination_by {measure-text}\n{indent}decreasing_by\n{indent}  {tactic}'
+
+task wf-binder-kind
   take xs, like lean-export-state
-  take outer, like list, like lean-binder
+  take binder, like lean-binder
 
   like text
 
   mark private
 
+  flex head, const-name-of(spine(binder.domain).head)
+
+  fork test, xs.cases.has(head)
+    hold
+      back 'inductive'
+  fork test, or(is-equal(head, 'Nat'), is-equal(head, 'natural-number'))
+    hold
+      back 'nat'
+  fork test, or(is-equal(head, 'Int'), or(is-equal(head, 'Number'), is-equal(head, 'number')))
+    hold
+      back 'int'
+  back 'other'
+
+task wf-integer-expr-to-lean
+  take expr, like expression
+  take param-map
+    like hash
+      like text
+      like text
+
+  like text
+
+  mark private
+
+  sift expr
+    case integer
+      link value
+      link digits
+      fork test, is-unequal(digits, '')
+        hold
+          back '({digits} : Int)'
+      back '({value} : Int)'
+    case variable
+      link name
+      fork test, param-map.has(name)
+        hold
+          back param-map.get(name)
+      back ''
+    case unary
+      link op
+      link operand
+      flex inner, wf-integer-expr-to-lean(operand, param-map)
+      fork test, is-equal(inner, '')
+        hold
+          back ''
+      sift op
+        case negate
+          back '(- {inner})'
+        miss
+          back ''
+    case binary
+      link op
+      link left
+      link right
+      flex left-text, wf-integer-expr-to-lean(left, param-map)
+      flex right-text, wf-integer-expr-to-lean(right, param-map)
+      fork test, or(is-equal(left-text, ''), is-equal(right-text, ''))
+        hold
+          back ''
+      sift op
+        case plus
+          back '({left-text} + {right-text})'
+        case minus
+          back '({left-text} - {right-text})'
+        case times
+          back '({left-text} * {right-text})'
+        case divide
+          back '(Int.tdiv {left-text} {right-text})'
+        case remainder
+          back '(Int.tmod {left-text} {right-text})'
+        miss
+          back ''
+    case call
+      link callee
+      link args
+      flex callee-name, ''
+      sift callee
+        case variable
+          link name, name fn-name
+          save callee-name, fn-name
+        miss
+          back ''
+      fork test, and(is-equal(callee-name, 'subtract'), is-equal(args.length, 2))
+        hold
+          flex left-text, wf-integer-expr-to-lean(get(args, 0), param-map)
+          flex right-text, wf-integer-expr-to-lean(get(args, 1), param-map)
+          fork test, or(is-equal(left-text, ''), is-equal(right-text, ''))
+            hold
+              back ''
+          back '({left-text} - {right-text})'
+      fork test, and(is-equal(callee-name, 'add'), is-equal(args.length, 2))
+        hold
+          flex left-text, wf-integer-expr-to-lean(get(args, 0), param-map)
+          flex right-text, wf-integer-expr-to-lean(get(args, 1), param-map)
+          fork test, or(is-equal(left-text, ''), is-equal(right-text, ''))
+            hold
+              back ''
+          back '({left-text} + {right-text})'
+      fork test, and(or(is-equal(callee-name, 'absolute'), is-equal(callee-name, 'abs')), is-equal(args.length, 1))
+        hold
+          flex inner, wf-integer-expr-to-lean(get(args, 0), param-map)
+          fork test, is-equal(inner, '')
+            hold
+              back ''
+          back '(Int.natAbs {inner})'
+      back ''
+    miss
+      back ''
+
+task wf-measure-component-to-lean
+  take expr, like expression
+  take param-map
+    like hash
+      like text
+      like text
+  take binder-kinds
+    like hash
+      like text
+      like text
+
+  like text
+
+  mark private
+
+  sift expr
+    case variable
+      link name
+      fork test, not(param-map.has(name))
+        hold
+          back ''
+      flex mapped, param-map.get(name)
+      flex kind, 'other'
+      fork test, binder-kinds.has(mapped)
+        hold
+          save kind, binder-kinds.get(mapped)
+      fork test, is-equal(kind, 'nat')
+        hold
+          back mapped
+      fork test, is-equal(kind, 'inductive')
+        hold
+          back 'sizeOf {mapped}'
+      fork test, is-equal(kind, 'int')
+        hold
+          back '(Int.toNat {mapped})'
+      back mapped
+    miss
+      flex arithmetic, wf-integer-expr-to-lean(expr, param-map)
+      fork test, is-equal(arithmetic, '')
+        hold
+          back ''
+      fork test, starts-with(arithmetic, '(Int.natAbs ')
+        hold
+          back arithmetic
+      back '(Int.toNat {arithmetic})'
+
+task wf-down-expr-to-lean
+  take expr, like expression
+  take param-map
+    like hash
+      like text
+      like text
+  take binder-kinds
+    like hash
+      like text
+      like text
+
+  like text
+
+  mark private
+
+  sift expr
+    case array
+      link items
+      fork test, is-equal(items.length, 0)
+        hold
+          back ''
+      flex parts, make list
+      walk items
+        take item
+        flex rendered, wf-measure-component-to-lean(item, param-map, binder-kinds)
+        fork test, is-equal(rendered, '')
+          hold
+            back ''
+        push(parts, rendered)
+      fork test, is-equal(parts.length, 1)
+        hold
+          back get(parts, 0)
+      back '({join(parts, ', ')})'
+    miss
+      back wf-measure-component-to-lean(expr, param-map, binder-kinds)
+
+# resolve a well-founded Lean 4 `termination_by` measure and `decreasing_by` tactic
+# from an explicit Term `down <measure>` clause (including lexicographic tuples and
+# signed `Int` expressions via `Int.toNat`) or, failing that, from inductive, `Nat`,
+# or `Int` outer parameters.
+task find-wf-clause
+  take xs, like lean-export-state
+  take name, like text
+  take outer, like list, like lean-binder
+
+  like lean-wf-clause
+
+  mark private
+
+  flex binder-kinds, make hash
+
   walk outer
     take binder
-    flex head, const-name-of(spine(binder.domain).head)
-    fork test, xs.cases.has(head)
+    binder-kinds.set(binder.name, wf-binder-kind(xs, binder))
+  flex param-map, make hash
+
+  fork test, xs.task-param-names.has(name)
+    hold
+      flex declared-params, xs.task-param-names.get(name)
+      flex offset, subtract(outer.length, declared-params.length)
+      fork test, is-minimum(offset, 0)
+        hold
+          flex index, 0
+          walk test
+            hook test, is-below(index, declared-params.length)
+            hook hold
+              param-map.set(get(declared-params, index), get(outer, add(offset, index)).name)
+              save index, add(index, 1)
+  walk outer
+    take binder
+    fork test, not(param-map.has(binder.name))
       hold
-        back binder.name
-  back ''
+        param-map.set(binder.name, binder.name)
+  # 1. Explicit Term `down <measure>` clause
+  fork test, xs.down-measures.has(name)
+    hold
+      flex rendered, wf-down-expr-to-lean(xs.down-measures.get(name), param-map, binder-kinds)
+      fork test, is-unequal(rendered, '')
+        hold
+          back
+            make lean-wf-clause
+              bind measure, rendered
+              bind decreasing, default-decreasing-tactic()
+  # 2. Automatic measure selection across inductive, `Nat`, and `Int` parameters
+  flex measures, make list
+
+  walk outer
+    take binder
+    flex kind, binder-kinds.get(binder.name)
+    fork test, is-equal(kind, 'inductive')
+      hold
+        push(measures, 'sizeOf {binder.name}')
+    fork test, is-equal(kind, 'nat')
+      hold
+        push(measures, binder.name)
+    fork test, is-equal(kind, 'int')
+      hold
+        push(measures, '(Int.toNat {binder.name})')
+  fork test, is-equal(measures.length, 1)
+    hold
+      back
+        make lean-wf-clause
+          bind measure, get(measures, 0)
+          bind decreasing, default-decreasing-tactic()
+  fork test, is-above(measures.length, 1)
+    hold
+      back
+        make lean-wf-clause
+          bind measure, '({join(measures, ', ')})'
+          bind decreasing, default-decreasing-tactic()
+  back
+    make lean-wf-clause
+      bind measure, ''
+      bind decreasing, ''
 
 # a task the kernel proved: its type, its value, and when it calls itself, the call
-# turned into `T.rec` (or `termination_by` only when structural `T.rec` declines
-# well-founded recursion on an inductive measure)
+# turned into `T.rec` (or `termination_by` + `decreasing_by` when structural `T.rec`
+# declines well-founded recursion)
 task emit-task
   take xs, like lean-export-state
   take name, like text
@@ -2500,7 +2788,10 @@ task emit-task
       flex binder, get(peeled.binders, k)
       save result, pi-term(binder.name, binder.domain, result)
   flex written, named(lams.body, lams.bound, xs.counter)
-  flex wf-measure, ''
+  flex wf-clause
+    make lean-wf-clause
+      bind measure, ''
+      bind decreasing, ''
 
   fork test, names-constant(written, name)
     hold
@@ -2515,10 +2806,10 @@ task emit-task
         hold
           fork test, starts-with(rec-err, 'lean-refuse:')
             hold
-              flex candidate, find-wf-measure(xs, outer)
-              fork test, is-unequal(candidate, '')
+              flex candidate, find-wf-clause(xs, name, outer)
+              fork test, is-unequal(candidate.measure, '')
                 hold
-                  save wf-measure, candidate
+                  save wf-clause, candidate
                 miss
                   halt '{rec-err}'
             miss
@@ -2550,10 +2841,11 @@ task emit-task
   flex result-text, print-in(xs, result)
   flex body-text, print-in(xs, written)
 
-  fork test, is-unequal(wf-measure, '')
+  fork test, is-unequal(wf-clause.measure, '')
     hold
+      flex wf-footer, render-well-founded-termination(wf-clause.measure, '')
       xs.blocks.set name
-        'def {head-name}{head-binders} : {result-text} :=\n  {body-text}\ntermination_by {wf-measure}'
+        'def {head-name}{head-binders} : {result-text} :=\n  {body-text}\n{wf-footer}'
     miss
       xs.blocks.set name
         'def {head-name}{head-binders} : {result-text} :=\n  {body-text}'
@@ -2619,10 +2911,11 @@ task emit-mutual-group
     flex head-binders, binder-text(xs, outer)
     flex result-text, print-in(xs, result)
     flex body-text, print-in(xs, written)
-    flex wf, find-wf-measure(xs, outer)
-    fork test, is-unequal(wf, '')
+    flex wf, find-wf-clause(xs, m, outer)
+    fork test, is-unequal(wf.measure, '')
       hold
-        push(pieces, '  def {head-name}{head-binders} : {result-text} :=\n    {body-text}\n  termination_by {wf}')
+        flex wf-footer, render-well-founded-termination(wf.measure, '  ')
+        push(pieces, '  def {head-name}{head-binders} : {result-text} :=\n    {body-text}\n{wf-footer}')
       miss
         push(pieces, '  def {head-name}{head-binders} : {result-text} :=\n    {body-text}')
   need-all(xs, lead, all-used)
@@ -6244,6 +6537,8 @@ task export-lean
   flex theorems, make hash
   flex theorem-names, make hash
   flex param-hints, make hash
+  flex down-measures, make hash
+  flex task-param-names, make hash
 
   walk front.program
     take statement
@@ -6254,6 +6549,7 @@ task export-lean
         link generics
         link axiom
         link theorem
+        link down
         fork test, is-equal(axiom, true)
           hold
             declared-axioms.set(name, true)
@@ -6261,14 +6557,23 @@ task export-lean
           hold
             theorems.set(name, statement)
             theorem-names.set(name, true)
+        sift down
+          case some
+            link measure
+            down-measures.set(name, measure)
+          case none
+            firm no-measure, true
         flex hints, make list
+        flex declared-names, make list
         walk generics
           take generic
           push(hints, generic.name)
         walk params
           take param
           push(hints, param.name)
+          push(declared-names, param.name)
         param-hints.set(name, hints)
+        task-param-names.set(name, declared-names)
       miss flex nothing, 0
   flex discharged-map, make hash
 
@@ -6294,6 +6599,8 @@ task export-lean
       bind counter, new-names()
       bind terms, make hash
       bind param-hints, param-hints
+      bind down-measures, down-measures
+      bind task-param-names, task-param-names
       bind spelling, spelling
       bind blocks, make hash
       bind order, make list
