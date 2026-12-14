@@ -1807,6 +1807,64 @@ bind verify-candidate-record, take candidate-input, like text
             error: `candidate_digest mismatch: expected ${parsed.candidate_digest}, got ${computedCandidateDigest}`,
           }
         }
+        const verifyEd25519Hex = (label, messageBytes, publicKeyHex, signatureHex) => {
+          const cleanPublic = String(publicKeyHex ?? "").trim()
+          const cleanSignature = String(signatureHex ?? "").trim()
+          if (cleanPublic === "" && cleanSignature === "") {
+            return { ok: true, verified: false }
+          }
+          if (!/^[0-9a-fA-F]{64}$/.test(cleanPublic)) {
+            return { ok: false, error: `${label}: invalid Ed25519 public key hex` }
+          }
+          if (!/^[0-9a-fA-F]{128}$/.test(cleanSignature)) {
+            return { ok: false, error: `${label}: invalid Ed25519 signature hex` }
+          }
+          try {
+            // Wrap raw 32-byte Ed25519 public key in standard RFC 8410 SPKI DER prefix
+            const spkiPrefix = Buffer.from("302a300506032b6570032100", "hex")
+            const keyObject = crypto.createPublicKey({
+              key: Buffer.concat([spkiPrefix, Buffer.from(cleanPublic, "hex")]),
+              format: "der",
+              type: "spki",
+            })
+            const valid = crypto.verify(null, messageBytes, keyObject, Buffer.from(cleanSignature, "hex"))
+            if (!valid) {
+              return { ok: false, error: `${label}: Ed25519 signature verification failed` }
+            }
+            return { ok: true, verified: true }
+          } catch (error) {
+            return {
+              ok: false,
+              error: `${label}: Ed25519 verification error: ${error instanceof Error ? error.message : String(error)}`,
+            }
+          }
+        }
+        const candidateSig = verifyEd25519Hex(
+          "candidate.json",
+          Buffer.from(computedCandidateDigest, "utf8"),
+          parsed.ed25519_public_key ?? parsed.public_key ?? "",
+          parsed.ed25519_signature ?? parsed.signature ?? "",
+        )
+        if (!candidateSig.ok) {
+          return candidateSig
+        }
+        const topPublicKey = parsed.ed25519_public_key ?? parsed.public_key ?? ""
+        for (let index = 0; index < parsed.built.length; index += 1) {
+          const entry = parsed.built[index]
+          const verifiedEntry = verifiedBuilt[index]
+          const entrySig = entry.ed25519_signature ?? entry.signature ?? ""
+          if (String(entrySig).trim() !== "") {
+            const sigCheck = verifyEd25519Hex(
+              entry.platform,
+              fs.readFileSync(verifiedEntry.file),
+              entry.ed25519_public_key ?? entry.public_key ?? topPublicKey,
+              entrySig,
+            )
+            if (!sigCheck.ok) {
+              return sigCheck
+            }
+          }
+        }
         return {
           ok: true,
           error: "",
@@ -1818,6 +1876,7 @@ bind verify-candidate-record, take candidate-input, like text
           built: verifiedBuilt,
           sources: verifiedSources,
           cleanProofDigest: String(cleanProof.digest ?? ""),
+          ed25519Verified: candidateSig.verified,
           cleanProofStatus: String(cleanProof.status ?? ""),
           candidateDigest: computedCandidateDigest,
         }
@@ -2195,7 +2254,7 @@ task bundle-one
 
 # Only dock.mjs (for user `term run --output` Node apps) and stage0's compile.mjs
 # (for `pnpm term:boot`) are bundled
-# once: the CLI itself is the native Rust binary (`bin/term` or `bin/term.exe`)
+# once: the CLI itself is the native Rust binary (`call/term` or `call/term.exe`)
 task bundle
   mark async
   take term, like text
@@ -2507,7 +2566,7 @@ task warm-stdlib-cache
     hold
       back 0
 
-  flex bin, node-path.join(root, 'bin', 'term')
+  flex bin, node-path.join(root, 'call', 'term')
 
   fork test
     hook test, not(node-fs.exists-sync(bin))
@@ -2726,7 +2785,7 @@ task smoke-local-darwin
   untar-args.push(run-dir)
   node-child.exec-file-sync('tar', untar-args, tar-options())
 
-  flex bin, node-path.join(run-dir, 'term', 'bin', 'term')
+  flex bin, node-path.join(run-dir, 'term', 'call', 'term')
   flex ver-args, make list
   ver-args.push('--version')
 
@@ -2787,7 +2846,7 @@ task payload-leaks
   take name, like text
   like gate-answer
 
-  flex gate, node-path.join(read(term), 'task', 'term', 'self-contained.ts')
+  flex gate, node-path.join(read(term), 'task', 'self-contained.term')
 
   fork test
     hook test, not(node-fs.exists-sync(gate))
@@ -2798,16 +2857,19 @@ task payload-leaks
           bind lines
             one-text 'the payload gate {node-path.relative(term, gate)} is not there, so nothing can be released'
 
+  flex runner, node-path.join(read(term), 'task', 'run.sh')
   flex arguments, make list
-  arguments.push('--experimental-strip-types')
+  arguments.push(runner)
   arguments.push(gate)
+  arguments.push('--')
+  arguments.push('self-contained')
   arguments.push('--payload')
   arguments.push(stage)
   arguments.push('--name')
   arguments.push(read name)
 
   flex ran
-    node-child.spawn-sync(node-program(), arguments, gate-options(read term))
+    node-child.spawn-sync('sh', arguments, gate-options(read term))
   flex lines, make list
 
   walk split(ran-output(ran), '\n')
@@ -4101,7 +4163,7 @@ task build-and-release
     node-fs.cp-sync node-path.join(read(term), 'NOTICE')
       node-path.join(root, 'NOTICE')
 
-    node-fs.mkdir-sync(node-path.join(root, 'bin'), recursive-options())
+    node-fs.mkdir-sync(node-path.join(root, 'call'), recursive-options())
 
   record-trace(trace, 'stage_common', 'end', trace-elapsed-ms(stage-common-mark), 'ok', empty-details())
 
@@ -4123,7 +4185,7 @@ task build-and-release
 
         flex stage, node-path.join(out-dir, one.name)
         flex root, node-path.join(stage, 'term')
-        flex out-bin, node-path.join(root, 'bin', 'term')
+        flex out-bin, node-path.join(root, 'call', 'term')
         flex private-crate, node-path.join(out-dir, 'crate-{one.name}')
         flex target-partition
           node-path.join(read(term), '.base', '@term', 'code', 'native', 'target-{one.name}')
@@ -4225,7 +4287,7 @@ task build-and-release
             make next-close
               bind verdict, 'Nothing released'
               bind next
-                'node --experimental-strip-types task/term/self-contained.ts --payload {stage} --name oci'
+                'sh task/run.sh task/self-contained.term -- self-contained --payload {stage} --name oci'
         exit(read code)
 
   # Phase 4: Non-blocking fan-out: signal `go` to ALL remote EC2 workers BEFORE

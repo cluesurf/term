@@ -20,7 +20,11 @@ language server of the Term language, compiled to a standalone native binary.
 %install
 mkdir -p %{buildroot}/usr/lib %{buildroot}/usr/bin
 cp -a %{_sourcedir}/term %{buildroot}/usr/lib/term
-ln -s ../lib/term/bin/term %{buildroot}/usr/bin/term
+if [ -x %{buildroot}/usr/lib/term/call/term ]; then
+  ln -s ../lib/term/call/term %{buildroot}/usr/bin/term
+else
+  ln -s ../lib/term/bin/term %{buildroot}/usr/bin/term
+fi
 
 %files
 /usr/lib/term

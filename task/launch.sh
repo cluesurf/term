@@ -1,0 +1,201 @@
+#!/bin/sh
+# Pure POSIX native-first Term task launcher (zero Node on the native path).
+# Boots `task/<name>.term` via:
+#   1. Verified host/native/term(.exe) (skipped for `port-build` to preserve stage0 isolation)
+#   2. Pinned native stage0 binary (~/.base/@term/code/stage0/<id>/term(.exe)) from task/stage0.json
+#   3. Installed native `term` on PATH (when non-strict and not `port-build`)
+#   4. Optional last-resort bootstrap fallback to `node task/launch.mjs` ONLY if no native binary exists yet
+# Usage: sh task/launch.sh [--no-cache] [--native|--node] [--cpu-prof] <name> [args...]
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT=$(dirname -- "$SCRIPT_DIR")
+
+export TERM_ROOT="${TERM_ROOT:-$ROOT}"
+export TERM_STDLIB="${TERM_STDLIB:-$ROOT/deck/base}"
+
+FORCE_NODE=0
+if [ "${TERM_LAUNCH_ENGINE:-}" = "node" ]; then
+  FORCE_NODE=1
+fi
+STRICT="${TERM_VERIFY_STRICT:-0}"
+REQUIRE_NATIVE="${TERM_REQUIRE_NATIVE:-0}"
+
+# Save original arguments for optional last-resort fallback to task/launch.mjs
+ORIG_COUNT=$#
+NAME=""
+SKIP_FLAGS=0
+
+# Parse leading launcher flags without mutating remaining task args
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --no-cache|--native|--cpu-prof)
+      SKIP_FLAGS=$((SKIP_FLAGS + 1))
+      shift
+      ;;
+    --node)
+      FORCE_NODE=1
+      SKIP_FLAGS=$((SKIP_FLAGS + 1))
+      shift
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+if [ $# -lt 1 ]; then
+  echo "usage: sh task/launch.sh [--no-cache] [--native|--node] [--cpu-prof] <task name under task/> [argument ...]" >&2
+  exit 2
+fi
+
+NAME=$1
+shift
+
+TARGET="$ROOT/task/$NAME.term"
+if [ ! -f "$TARGET" ] && [ -f "$ROOT/task/$NAME.tree" ]; then
+  TARGET="$ROOT/task/$NAME.tree"
+fi
+
+sha256_file() {
+  if [ ! -f "$1" ]; then
+    printf ''
+    return 0
+  fi
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 -- "$1" 2>/dev/null | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -- "$1" 2>/dev/null | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$1" 2>/dev/null | awk '{print $NF}'
+  else
+    printf ''
+  fi
+}
+
+host_platform_key() {
+  os_raw=$(uname -s 2>/dev/null || printf 'unknown')
+  arch_raw=$(uname -m 2>/dev/null || printf 'unknown')
+  case "$os_raw" in
+    Darwin) os_key="darwin" ;;
+    Linux) os_key="linux" ;;
+    MINGW*|MSYS*|CYGWIN*) os_key="win32" ;;
+    *) os_key=$(printf '%s' "$os_raw" | tr '[:upper:]' '[:lower:]') ;;
+  esac
+  case "$arch_raw" in
+    arm64|aarch64) arch_key="arm64" ;;
+    x86_64|amd64) arch_key="x64" ;;
+    *) arch_key="$arch_raw" ;;
+  esac
+  printf '%s-%s' "$os_key" "$arch_key"
+}
+
+resolve_native_stage0() {
+  stage0_json="$ROOT/task/stage0.json"
+  if [ ! -f "$stage0_json" ]; then
+    return 1
+  fi
+  plat=$(host_platform_key)
+  bin_name="term"
+  case "$plat" in
+    win32-*) bin_name="term.exe" ;;
+  esac
+
+  # Extract native stage0 id: supports kind="native" (platforms[plat].id or top-level id)
+  # and hybrid pins (native_platforms[plat].id or native_id).
+  stage0_id=$(awk -v plat="$plat" '
+    BEGIN { buf = "" }
+    { buf = buf $0 " " }
+    END {
+      # 1. Look inside platforms / native_platforms for "<plat>": { ... "id": "<hex>" ... }
+      for (s = 1; s <= 2; s++) {
+        sec = (s == 1 ? "platforms" : "native_platforms")
+        pat = "\"" sec "\"[[:space:]]*:[[:space:]]*\\{"
+        if (match(buf, pat)) {
+          rest = substr(buf, RSTART + RLENGTH)
+          ppat = "\"" plat "\"[[:space:]]*:[[:space:]]*\\{[^\\}]*\\}"
+          if (match(rest, ppat)) {
+            entry = substr(rest, RSTART, RLENGTH)
+            if (match(entry, /"id"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]+"/)) {
+              v = substr(entry, RSTART, RLENGTH)
+              sub(/^"id"[[:space:]]*:[[:space:]]*"/, "", v)
+              sub(/"$/, "", v)
+              print v
+              exit 0
+            }
+          }
+        }
+      }
+      # 2. Check top-level native_id
+      if (match(buf, /"native_id"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]+"/)) {
+        v = substr(buf, RSTART, RLENGTH)
+        sub(/^"native_id"[[:space:]]*:[[:space:]]*"/, "", v)
+        sub(/"$/, "", v)
+        print v
+        exit 0
+      }
+      # 3. Check kind == "native" with top-level id
+      if (match(buf, /"kind"[[:space:]]*:[[:space:]]*"native"/)) {
+        if (match(buf, /"id"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]+"/)) {
+          v = substr(buf, RSTART, RLENGTH)
+          sub(/^"id"[[:space:]]*:[[:space:]]*"/, "", v)
+          sub(/"$/, "", v)
+          print v
+          exit 0
+        }
+      }
+    }
+  ' "$stage0_json" 2>/dev/null)
+
+  if [ -z "$stage0_id" ]; then
+    return 1
+  fi
+
+  candidate="${HOME:-}/.base/@term/code/stage0/$stage0_id/$bin_name"
+  if [ -x "$candidate" ]; then
+    actual=$(sha256_file "$candidate")
+    if [ "$actual" = "$stage0_id" ]; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+if [ "$FORCE_NODE" != "1" ]; then
+  # 1. Workspace native binary (for non-port-build tasks)
+  if [ "$NAME" != "port-build" ] && [ -f "$TARGET" ]; then
+    if [ -x "$ROOT/host/native/term" ]; then
+      export TERM_STAGE0="$ROOT/host/native/term"
+      exec "$ROOT/host/native/term" run "$TARGET" -- "$@"
+    elif [ -x "$ROOT/host/native/term.exe" ]; then
+      export TERM_STAGE0="$ROOT/host/native/term.exe"
+      exec "$ROOT/host/native/term.exe" run "$TARGET" -- "$@"
+    fi
+  fi
+
+  # 2. Verified pinned native stage0 binary
+  NATIVE_STAGE0=""
+  if NATIVE_STAGE0=$(resolve_native_stage0) && [ -n "$NATIVE_STAGE0" ] && [ -f "$TARGET" ]; then
+    export TERM_STAGE0="$NATIVE_STAGE0"
+    exec "$NATIVE_STAGE0" run "$TARGET" -- "$@"
+  fi
+
+  # 3. Native `term` on PATH (for non-port-build tasks when non-strict)
+  if [ "$REQUIRE_NATIVE" != "1" ] && [ "$STRICT" != "1" ] && [ "$NAME" != "port-build" ] && [ -f "$TARGET" ] && command -v term >/dev/null 2>&1; then
+    exec term run "$TARGET" -- "$@"
+  fi
+fi
+
+if [ "$REQUIRE_NATIVE" = "1" ]; then
+  echo "task/launch.sh: TERM_REQUIRE_NATIVE=1 requires a native host/native/term or pinned native stage0 binary." >&2
+  exit 3
+fi
+
+# 4. Optional last-resort bootstrap fallback (only when no native binary exists on the machine yet)
+if [ -f "$ROOT/task/launch.mjs" ] && command -v node >/dev/null 2>&1; then
+  exec node "$ROOT/task/launch.mjs" "$NAME" "$@"
+fi
+
+echo "task/launch.sh: no native term binary, native stage0 pin, or bootstrap node runtime found for task/$NAME.term" >&2
+exit 1

@@ -38,6 +38,7 @@ const SOFT_KEYWORDS = [
   'save',
   'firm',
   'flex',
+  'rest',
   'host',
   'bind',
   'case',
@@ -160,6 +161,7 @@ module.exports = grammar({
     [$.must_clause, $.inline_clause],
     [$.want_statement, $.inline_clause],
     [$.mark_clause, $.inline_clause],
+    [$.rest_clause, $.inline_clause],
     [$.fork_statement, $.inline_clause],
     [$.walk_statement, $.inline_clause],
     [$.sift_statement, $.inline_clause],
@@ -256,6 +258,7 @@ module.exports = grammar({
       $.must_clause,
       $.want_statement,
       $.mark_clause,
+      $.rest_clause,
       $.allow_clause,
       $.fork_statement,
       $.hold_statement,
@@ -599,6 +602,15 @@ module.exports = grammar({
       optional(field('body', $.block)),
     )),
 
+    rest_clause: $ => prec(1, seq(
+      'rest',
+      field('value', $._expression),
+      repeat($._expression),
+      optional($._comma_tail),
+      $._newline,
+      optional(field('body', $.block)),
+    )),
+
     allow_clause: $ => prec(1, seq(
       'allow',
       repeat1($._expression),
@@ -705,6 +717,7 @@ module.exports = grammar({
       alias($.inline_like_clause, $.like_clause),
       alias($.inline_bind_clause, $.bind_clause),
       alias($.inline_mark_clause, $.mark_clause),
+      alias($.inline_rest_clause, $.rest_clause),
       alias($._inline_text_value, $.inline_expression),
       $.inline_clause,
       $.inline_expression,
@@ -714,6 +727,7 @@ module.exports = grammar({
       alias($.inline_like_clause, $.like_clause),
       alias($.inline_bind_clause, $.bind_clause),
       alias($.inline_mark_clause, $.mark_clause),
+      alias($.inline_rest_clause, $.rest_clause),
       $.inline_clause,
       $.inline_expression,
     ),
@@ -735,6 +749,12 @@ module.exports = grammar({
     inline_mark_clause: $ => prec(2, seq(
       'mark',
       repeat1($._expression),
+    )),
+
+    inline_rest_clause: $ => prec(2, seq(
+      'rest',
+      field('value', $._expression),
+      repeat($._expression),
     )),
 
     inline_clause: $ => prec.left(seq(

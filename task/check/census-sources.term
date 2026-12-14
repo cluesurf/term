@@ -28,12 +28,20 @@ load @term/base/path
   find directory, name path-directory
   find file-name
   find relative-path
+  find resolve-path
 
 load @term/base/file/blocking
   find read, name read-file
   find exists, name path-exists
   find list, name list-dir
   find entry-kind
+  find write-path
+
+load @term/base/file/create
+  find make-folder
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
 
 load @term/base/bytes
   find to-text, name bytes-to-text
@@ -46,6 +54,7 @@ load @term/base/text
   find substring
   find rune-count
   find trim
+  find replace-all
 
 load @term/base/pattern
   find pattern
@@ -54,6 +63,11 @@ load @term/base/pattern
 load @term/base/list
   find list
   find join, name list-join
+  find sort, name list-sort
+
+load @term/base/ordering
+  find ordering
+  find from-texts
 
 load @term/base/hash
   find hash
@@ -70,6 +84,10 @@ form census-row
   link how, like text
   link code, like number
   link output, like text
+
+form census-source-file
+  link path, like text
+  link text, like text
 
 # ---- helpers ----
 task noop
@@ -194,6 +212,164 @@ task in-any-project
         back true
   back false
 
+# ---- inlined corpus-keeping helpers (replaces task/term/census-keep.cjs) ----
+
+task is-inside-decks
+  take root, like text
+  take target-path, like text
+  like boolean
+
+  flex packages-directory, path-join(root, 'deck')
+  flex resolved, resolve-path(root, target-path)
+  flex rel, replace-all(relative-path(packages-directory, resolved), '\\', '/')
+  fork test, is-equal(rel, '')
+    hold
+      back true
+  fork test, or(starts-with(rel, '..'), starts-with(rel, '/'))
+    hold
+      back false
+  back true
+
+task compare-census-files
+  take left, like census-source-file
+  take right, like census-source-file
+  like ordering
+  mark private
+
+  back from-texts(left.path, right.path)
+
+task save-census-program
+  take keep-directory, like text
+  take suite-name, like text
+  take files, like list, like census-source-file
+  take origin, like text
+  like text
+
+  fork test, or(is-equal(trim(keep-directory), ''), is-equal(files.length, 0))
+    hold
+      back ''
+
+  flex sorted, list-sort(files, compare-census-files)
+  flex payload-parts, make list
+  walk sorted
+    take item
+    payload-parts.push '{item.path}\n---\n{item.text}\n==='
+  flex digest, digest-sha256-text(list-join(payload-parts, '\n'))
+  flex home, path-join(keep-directory, substring(digest, 0, 32))
+  flex origin-path, path-join(home, 'origin.txt')
+
+  fork test, not(path-exists(origin-path))
+    hold
+      walk sorted
+        take item
+        flex destination, path-join(path-join(home, 'tree'), item.path)
+        flex parent-directory, path-directory(destination)
+        fork test, not(path-exists(parent-directory))
+          hold
+            make-folder parent-directory
+        write-path destination, item.text
+      write-path origin-path, '{origin}\n'
+
+  flex effective-suite, trim(suite-name)
+  fork test, is-equal(effective-suite, '')
+    hold
+      save effective-suite, '(no suite)'
+  flex suite-file, path-join(home, 'suite.txt')
+  flex existing-lines, make list
+  flex already-recorded, false
+  fork test, path-exists(suite-file)
+    hold
+      walk split(read-file(suite-file), '\n')
+        take line
+        flex cleaned, trim(line)
+        fork test, is-unequal(cleaned, '')
+          hold
+            existing-lines.push cleaned
+            fork test, is-equal(cleaned, effective-suite)
+              hold
+                save already-recorded, true
+  fork test, not(already-recorded)
+    hold
+      existing-lines.push effective-suite
+      write-path suite-file, '{list-join(existing-lines, '\n')}\n'
+  back home
+
+task keep-census-project
+  take root, like text
+  take keep-directory, like text
+  take suite-name, like text
+  take project-root, like text
+  like text
+
+  fork test, or(is-equal(trim(keep-directory), ''), not(path-exists(project-root)))
+    hold
+      back ''
+  flex resolved, resolve-path(root, project-root)
+  fork test, is-inside-decks(root, resolved)
+    hold
+      back ''
+
+  flex top, resolved
+  sift entry-kind(resolved)
+    case directory
+      noop()
+    case file
+      save top, path-directory(resolved)
+    case link
+      save top, path-directory(resolved)
+    case other
+      back ''
+
+  flex collected, make list
+  flex stack, make list
+  stack.push top
+  flex budget, 0
+  flex exceeded, false
+
+  walk test
+    hook test, and(is-above(stack.length, 0), is-below(budget, 5000))
+    hook hold
+      flex current, stack.pop()
+      save budget, add(budget, 1)
+      walk list-dir(current)
+        take entry
+        flex skip-entry
+          or is-equal(entry.name, 'node_modules')
+            or is-equal(entry.name, 'host')
+              or is-equal(entry.name, '.base')
+                is-equal(entry.name, '.git')
+        fork test, skip-entry
+          hold
+            turn next
+        flex full, path-join(current, entry.name)
+        sift entry.kind
+          case directory
+            stack.push full
+          case file
+            fork test, or(ends-with(entry.name, '.term'), ends-with(entry.name, '.tree'))
+              hold
+                flex rel, replace-all(relative-path(top, full), '\\', '/')
+                collected.push
+                  make census-source-file
+                    bind path, rel
+                    bind text, read-file(full)
+                fork test, is-above(collected.length, 400)
+                  hold
+                    save exceeded, true
+                    halt
+          case link
+            noop()
+          case other
+            noop()
+      fork test, exceeded
+        hold
+          halt
+
+  fork test, or(exceeded, is-equal(collected.length, 0))
+    hold
+      back ''
+  back save-census-program(keep-directory, suite-name, collected, 'make {top}')
+
 # ---- main command ----
 task census-sources-command
   take codes-arg, like text
@@ -201,7 +377,7 @@ task census-sources-command
 
   like void
 
-  flex term, term-root()
+  flex repository-root, term-root()
   flex term-bin, host-native-term()
   flex codes-raw, codes-arg
 
@@ -218,10 +394,10 @@ task census-sources-command
         codes.push tc
   flex files, make list
 
-  walk walk-tree-under(term, path-join(term, 'test'))
+  walk walk-tree-under(repository-root, path-join(repository-root, 'test'))
     take f
     files.push f
-  walk walk-tree-under(term, path-join(term, 'task'))
+  walk walk-tree-under(repository-root, path-join(repository-root, 'task'))
     take f
     files.push f
   flex projects, make list
@@ -242,7 +418,7 @@ task census-sources-command
 
   walk projects
     take dir
-    flex at, relative-path(term, dir)
+    flex at, relative-path(repository-root, dir)
     fork test, or is-equal(only, ''), text-contains(at, only)
       hold
         flex bargs, make list
@@ -257,7 +433,7 @@ task census-sources-command
             bind output, r.output
   walk loose
     take file
-    flex at, relative-path(term, file)
+    flex at, relative-path(repository-root, file)
     fork test, or is-equal(only, ''), text-contains(at, only)
       hold
         flex source-text, read-file(file)
@@ -266,7 +442,7 @@ task census-sources-command
             flex bargs, make list
             bargs.push 'check'
             bargs.push file
-            flex r, run-term(term-bin, term, bargs)
+            flex r, run-term(term-bin, repository-root, bargs)
             rows.push
               make census-row
                 bind at, at

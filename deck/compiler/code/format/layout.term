@@ -2607,6 +2607,45 @@ task holds-multiple-named-binds
         back true
   back false
 
+# a flat variadic boolean block (`or` or `and` with 3+ operands) stacks cleanly
+# so every operand aligns vertically under `or` / `and`
+task is-variadic-boolean
+  mark private
+  take group, like node
+  take options, like layout-options
+
+  like boolean
+
+  fork test, or(is-true(options.dialect), is-false(options.calls))
+    hold
+      back false
+  fork test, not(is-group-node(group))
+    hold
+      back false
+  firm head, head-name(group)
+
+  fork test, not(or(is-equal(head, 'or'), is-equal(head, 'and')))
+    hold
+      back false
+  back is-minimum(kids-of(group).length, 3)
+
+task holds-variadic-boolean
+  mark private
+  take group, like node
+  take options, like layout-options
+
+  like boolean
+
+  fork test, is-variadic-boolean(group, options)
+    hold
+      back true
+  walk kids-of(group)
+    take kid
+    fork test, and(is-group-node(kid), holds-variadic-boolean(kid, options))
+      hold
+        back true
+  back false
+
 # a `hold` or `miss` arm whose only child is a single unannotated terminal statement
 # (`back`, `turn`, or `halt`), eligible for compact rendering within 64 units
 task is-compact-terminal-arm
@@ -2666,6 +2705,9 @@ task fits-one-line
   mark private
 
   fork test, holds-multiple-named-binds(group, options)
+    hold
+      back false
+  fork test, holds-variadic-boolean(group, options)
     hold
       back false
   flex compact-arm, is-compact-terminal-arm(group, parent, options)
@@ -4138,6 +4180,146 @@ task verify-format-preserves-ast
       bind before-signature, before-signature
       bind after-signature, after-signature
 
+# ---- Mandatory parse-round-trip comment-attachment preservation guard ----
+task comment-words-from
+  mark private
+  take items, like list, like comment
+
+  like list, like text
+
+  flex words, like list, like text
+    make list
+
+  walk items
+    take item
+    firm stripped, without-hashes(trim(item.text))
+    walk split-spaces(stripped)
+      take piece
+      fork test, is-unequal(piece, '')
+        hold
+          push(words, piece)
+  back words
+
+task collect-comment-attachments
+  mark private
+  take current, like node
+  take path, like text
+  take entries, like list, like text
+
+  like void
+
+  sift current
+    case group
+      link nodes
+      flex words, comment-words-from(comments-of(current))
+      flex skip-first, false
+      fork test, is-above(nodes.length, 0)
+        hold
+          firm first-node, get(nodes, 0)
+          fork test, not(is-group-node(first-node))
+            hold
+              save skip-first, true
+              walk comment-words-from(comments-of(first-node))
+                take word
+                push(words, word)
+      fork test, is-above(words.length, 0)
+        hold
+          push(entries, '{path}={join(words, ' ')}')
+      flex index, 0
+      walk nodes
+        take child
+        fork test, not(and(is-equal(index, 0), skip-first))
+          hold
+            collect-comment-attachments(child, '{path}.{index}', entries)
+        save index, add(index, 1)
+    miss
+      firm words, comment-words-from(comments-of(current))
+      fork test, is-above(words.length, 0)
+        hold
+          push(entries, '{path}={join(words, ' ')}')
+
+# Compute a path-keyed signature of every comment attached to a parsed CST.
+# Wrapping prose or inserting blank `#` lines preserves every word at the exact
+# same AST node path, while dropping, reordering, or shifting a comment onto a
+# neighbor changes the signature.
+task comment-attachment-signature
+  take tree, like root-node
+
+  like text
+
+  flex entries, like list, like text
+    make list
+
+  sift tree
+    case root
+      link nodes
+      flex index, 0
+      walk nodes
+        take child
+        collect-comment-attachments(child, '{index}', entries)
+        save index, add(index, 1)
+  back 'comments({join(entries, ';')})'
+
+# Verify that `after` re-parses cleanly and preserves exact comment words and
+# node-attachment ownership from `before`.
+task verify-format-preserves-comments
+  take before, like text
+  take after, like text
+
+  like format-comment-verification
+
+  firm before-source
+    make token-source
+      bind file, 'format-verify.term'
+      bind text, before
+  firm before-parsed, parse(before-source)
+
+  fork test, not(before-parsed.ok)
+    hold
+      back
+        make format-comment-verification
+          bind equivalent, false
+          bind warning
+            make some
+              'format comment verification refused: original source failed to parse'
+          bind before-signature, ''
+          bind after-signature, ''
+  firm after-source
+    make token-source
+      bind file, 'format-verify.term'
+      bind text, after
+  firm after-parsed, parse(after-source)
+
+  fork test, not(after-parsed.ok)
+    hold
+      back
+        make format-comment-verification
+          bind equivalent, false
+          bind warning
+            make some
+              'format comment verification refused: formatted output failed to re-parse'
+          bind before-signature, comment-attachment-signature(before-parsed.tree)
+          bind after-signature, ''
+  firm before-signature, comment-attachment-signature(before-parsed.tree)
+  firm after-signature, comment-attachment-signature(after-parsed.tree)
+
+  fork test, is-equal(before-signature, after-signature)
+    hold
+      back
+        make format-comment-verification
+          bind equivalent, true
+          bind warning, make none
+          bind before-signature, before-signature
+          bind after-signature, after-signature
+  back
+    make format-comment-verification
+      bind equivalent, false
+      bind warning
+        make some
+          'format comment verification refused: comment attachment or words diverged from original source'
+      bind before-signature, before-signature
+      bind after-signature, after-signature
+
 # Guard any candidate formatted text against `before`. If parse-round-trip AST
 # equivalence fails, refuse the corrupted output and return original `before`
 # together with a structured warning.
@@ -4218,6 +4400,15 @@ task format-report
         make layout-report
           bind text, text
           bind refused, ast-verification.warning
+
+  firm comment-verification, verify-format-preserves-comments(text, laid-text)
+
+  fork test, not(comment-verification.equivalent)
+    hold
+      back
+        make layout-report
+          bind text, text
+          bind refused, comment-verification.warning
 
   flex laid-out
     make layout-report

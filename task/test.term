@@ -2151,6 +2151,7 @@ bind run-suite-pool, take options, like run-options
             suite.kind === "build-all" ||
             suite.kind === "cli-coverage" ||
             suite.kind === "one-parser" ||
+            suite.kind === "no-node-in-task" ||
             isProcessSensitive
           ) {
             return {
@@ -2200,6 +2201,29 @@ bind run-suite-pool, take options, like run-options
         const dispatchSuite = async (suite, environment, scratchDirectory) => {
           const limit = suite.timeout || 600
           const noCacheFlags = effectiveFresh ? ["--no-cache"] : []
+
+          const runTermTask = (taskPath, verb, extraArgs, cwd, timeoutSeconds, extraEnvironment) => {
+            const cliExecutable = verifiedNativeCli || process.execPath
+            const cliPrefix = verifiedNativeCli ? [] : [LINE]
+            const verbArgs = verb ? ["--", verb, ...extraArgs] : extraArgs
+            return runChild(
+              cliExecutable,
+              [...cliPrefix, "run", taskPath, ...verbArgs],
+              cwd,
+              timeoutSeconds,
+              extraEnvironment,
+            )
+          }
+
+          const detectTaskHookVerb = (taskPath) => {
+            try {
+              const source = fs.readFileSync(taskPath, "utf8")
+              const hit = /^hook\s+([a-z0-9-]+)/m.exec(source)
+              return hit ? hit[1] : ""
+            } catch {
+              return ""
+            }
+          }
 
           if (suite.kind === "tree") {
             const reportPath =
@@ -2290,8 +2314,9 @@ bind run-suite-pool, take options, like run-options
           }
 
           if (suite.kind === "build-all") {
-            const run = await runTsxScript(
-              path.join(ROOT, "task/term/build-all.ts"),
+            const run = await runTermTask(
+              path.join(ROOT, "task/build-all.term"),
+              "build-all",
               ["--only", suite.target],
               ROOT,
               limit,
@@ -2327,8 +2352,10 @@ bind run-suite-pool, take options, like run-options
           }
 
           if (suite.kind === "closure" || suite.kind === "emit-types") {
-            if (!fs.existsSync(LINE)) {
-              return { ok: false, pass: 0, fail: 1, note: "host/line.js is not built" }
+            const cliExecutable = verifiedNativeCli || process.execPath
+            const cliPrefix = verifiedNativeCli ? [] : [LINE]
+            if (!verifiedNativeCli && !fs.existsSync(LINE)) {
+              return { ok: false, pass: 0, fail: 1, note: "neither host/native/term nor host/line.js is built" }
             }
             const probeDirectory = fs.mkdtempSync(
               path.join(environment.TMPDIR ?? os.tmpdir(), suite.kind === "closure" ? "term-probe-" : "term-emit-"),
@@ -2343,7 +2370,7 @@ bind run-suite-pool, take options, like run-options
               "load @term/base/code/hive\n  find hive-wake\n\nload @term/data/code/base\n  find read\n\ntask probe\n  like number\n  send back, code 1\n",
             )
             if (suite.kind === "closure") {
-              const run = await runChild("node", [LINE, "build"], probeDirectory, 900, environment).finally(() =>
+              const run = await runChild(cliExecutable, [...cliPrefix, "build"], probeDirectory, 900, environment).finally(() =>
                 removeTree(probeDirectory),
               )
               const output = `${run.stdout}\n${run.stderr}`
@@ -2362,7 +2389,7 @@ bind run-suite-pool, take options, like run-options
                   : "",
               }
             }
-            const buildRun = await runChild("node", [LINE, "build"], probeDirectory, 600, environment)
+            const buildRun = await runChild(cliExecutable, [...cliPrefix, "build"], probeDirectory, 600, environment)
             if (buildRun.status !== 0 || /failed/.test(`${buildRun.stdout}${buildRun.stderr}`)) {
               removeTree(probeDirectory)
               return {
@@ -2376,8 +2403,9 @@ bind run-suite-pool, take options, like run-options
                   .join(" | ")}`,
               }
             }
-            const checkRun = await runTsxScript(
-              path.join(ROOT, "task/term/check-emitted-types.ts"),
+            const checkRun = await runTermTask(
+              path.join(ROOT, "task/check/emitted-types.term"),
+              "emitted-types",
               [path.join(probeDirectory, "host")],
               ROOT,
               600,
@@ -2403,16 +2431,11 @@ bind run-suite-pool, take options, like run-options
           }
 
           if (suite.kind === "self-contained") {
-            if (!fs.existsSync(path.join(ROOT, "task/term/self-contained.ts"))) {
-              return { ok: true, pass: 0, fail: 0, note: "", skipped: "task/term/self-contained.ts is not landed" }
+            const taskFile = path.join(ROOT, "task/self-contained.term")
+            if (!fs.existsSync(taskFile)) {
+              return { ok: true, pass: 0, fail: 0, note: "", skipped: "task/self-contained.term is not landed" }
             }
-            const run = await runChild(
-              "node",
-              ["--experimental-strip-types", "--no-warnings", "task/term/self-contained.ts"],
-              ROOT,
-              limit,
-              environment,
-            )
+            const run = await runTermTask(taskFile, "self-contained", [], ROOT, limit, environment)
             const lines = `${run.stdout}\n${run.stderr}`.split("\n").filter((line) => line.trim() !== "")
             return {
               ok: run.status === 0,
@@ -2423,9 +2446,11 @@ bind run-suite-pool, take options, like run-options
           }
 
           if (suite.kind === "asset-declarations") {
+            const cliExecutable = verifiedNativeCli || process.execPath
+            const cliPrefix = verifiedNativeCli ? [] : [LINE]
             const buildRun = await runChild(
-              "node",
-              [LINE, "build"],
+              cliExecutable,
+              [...cliPrefix, "build"],
               path.join(ROOT, "deck", "application"),
               1800,
               environment,
@@ -2442,9 +2467,10 @@ bind run-suite-pool, take options, like run-options
                   .join(" | ")}`.slice(0, 200),
               }
             }
-            const run = await runChild(
-              "node",
-              ["--experimental-strip-types", "--no-warnings", "task/term/asset-declarations.ts"],
+            const run = await runTermTask(
+              path.join(ROOT, "task/check/asset-declarations.term"),
+              "asset-declarations",
+              [],
               ROOT,
               300,
               environment,
@@ -2459,7 +2485,14 @@ bind run-suite-pool, take options, like run-options
           }
 
           if (suite.kind === "cli-coverage") {
-            const run = await runTsxScript(path.join(ROOT, "task/term/cli-coverage.ts"), [], ROOT, 300, environment)
+            const run = await runTermTask(
+              path.join(ROOT, "task/check/cli-coverage.term"),
+              "cli-coverage",
+              [],
+              ROOT,
+              300,
+              environment,
+            )
             const output = `${run.stdout}\n${run.stderr}`
             const match = /term cli-coverage: (\d+) verbs, (\d+) with a test, (\d+) without/.exec(output)
             return {
@@ -2478,7 +2511,14 @@ bind run-suite-pool, take options, like run-options
           }
 
           if (suite.kind === "one-parser") {
-            const run = await runTsxScript(path.join(ROOT, "task/term/one-parser.ts"), [], ROOT, 300, environment)
+            const run = await runTermTask(
+              path.join(ROOT, "task/check/one-parser.term"),
+              "one-parser",
+              [],
+              ROOT,
+              300,
+              environment,
+            )
             const output = `${run.stdout}\n${run.stderr}`
             const match = /term one-parser: (\d+) files match, (\d+) allowed with a reason, (\d+) unexplained/.exec(output)
             return {
@@ -2493,6 +2533,42 @@ bind run-suite-pool, take options, like run-options
                       .filter((line) => /^(NEW|GONE)/.test(line))
                       .slice(0, 3)
                       .join(" | "),
+            }
+          }
+
+          if (suite.kind === "release-user") {
+            const run = await runTermTask(
+              path.join(ROOT, "task/check/release-user.term"),
+              "release-user",
+              [],
+              ROOT,
+              limit,
+              environment,
+            )
+            const lines = `${run.stdout}\n${run.stderr}`.split("\n").filter((line) => line.trim() !== "")
+            return {
+              ok: run.status === 0,
+              pass: run.status === 0 ? 1 : 0,
+              fail: run.status === 0 ? 0 : 1,
+              note: run.status === 0 ? "" : lines.slice(-3).join(" | ").slice(0, 200),
+            }
+          }
+
+          if (suite.kind === "no-node-in-task") {
+            const run = await runTermTask(
+              path.join(ROOT, "task/check/no-node-in-task.term"),
+              "no-node-in-task",
+              [],
+              ROOT,
+              limit,
+              environment,
+            )
+            const lines = `${run.stdout}\n${run.stderr}`.split("\n").filter((line) => line.trim() !== "")
+            return {
+              ok: run.status === 0,
+              pass: run.status === 0 ? 1 : 0,
+              fail: run.status === 0 ? 0 : 1,
+              note: run.status === 0 ? "" : lines.slice(-3).join(" | ").slice(0, 200),
             }
           }
 
@@ -2555,7 +2631,18 @@ bind run-suite-pool, take options, like run-options
             }
           }
 
-          const run = await runTsxScript(path.resolve(ROOT, suite.target), [], ROOT, limit, environment)
+          const resolvedTarget = path.resolve(ROOT, suite.target)
+          if (resolvedTarget.endsWith(".term") || resolvedTarget.endsWith(".tree")) {
+            const hookVerb = detectTaskHookVerb(resolvedTarget)
+            const extraArgs =
+              environment.CASK_GENERATE_ARGS && resolvedTarget.endsWith(path.join("task", "native", "generate.term"))
+                ? String(environment.CASK_GENERATE_ARGS).trim().split(/\s+/).filter(Boolean)
+                : []
+            const run = await runTermTask(resolvedTarget, hookVerb, extraArgs, ROOT, limit, environment)
+            return parseScriptOutput(run, limit)
+          }
+
+          const run = await runTsxScript(resolvedTarget, [], ROOT, limit, environment)
           return parseScriptOutput(run, limit)
         }
 
@@ -2833,7 +2920,8 @@ bind run-suite-pool, take options, like run-options
             return
           }
           const ownEnvironment = suite.envJson ? JSON.parse(suite.envJson) : {}
-          const trackDirectory = cacheable(suite) ? poolCache.trackDir(suite.name) : undefined
+          const useNativeStaticClosure = Boolean(verifiedNativeCli) && suite.kind === "tree"
+          const trackDirectory = !useNativeStaticClosure && cacheable(suite) ? poolCache.trackDir(suite.name) : undefined
           const heldHere = suite.holds
             ? {
                 TERM_HELD: [
@@ -2862,13 +2950,34 @@ bind run-suite-pool, take options, like run-options
           }
           if (process.env.TERM_CENSUS_KEEP) {
             childEnvironment.TERM_SUITE = suite.name
-            childEnvironment.NODE_OPTIONS =
-              `${childEnvironment.NODE_OPTIONS ?? process.env.NODE_OPTIONS ?? ""} --require ${path.join(ROOT, "task/term/census-keep.cjs")}`.trim()
+            // Record pure-Term suite source in-process without injecting task/term/census-keep.cjs
+            try {
+              const targetAbs = path.resolve(ROOT, suite.target)
+              const decksRoot = path.resolve(ROOT, "deck")
+              const fromDecks = path.relative(decksRoot, targetAbs)
+              const insideDecks = fromDecks === "" || (!fromDecks.startsWith("..") && !path.isAbsolute(fromDecks))
+              if (!insideDecks && fs.existsSync(targetAbs) && (targetAbs.endsWith(".term") || targetAbs.endsWith(".tree"))) {
+                const text = fs.readFileSync(targetAbs, "utf8")
+                const relName = path.basename(targetAbs)
+                const digest = process.getBuiltinModule("node:crypto").createHash("sha256").update(`${relName}\0${text}\0`).digest("hex").slice(0, 32)
+                const homeDir = path.join(process.env.TERM_CENSUS_KEEP, digest)
+                if (!fs.existsSync(path.join(homeDir, "origin.txt"))) {
+                  fs.mkdirSync(path.join(homeDir, "tree"), { recursive: true })
+                  fs.writeFileSync(path.join(homeDir, "tree", relName), text)
+                  fs.writeFileSync(path.join(homeDir, "origin.txt"), `test ${targetAbs}\n`)
+                }
+                const suiteFile = path.join(homeDir, "suite.txt")
+                const existing = fs.existsSync(suiteFile) ? fs.readFileSync(suiteFile, "utf8").split("\n") : []
+                if (!existing.includes(suite.name)) {
+                  fs.appendFileSync(suiteFile, `${suite.name}\n`)
+                }
+              }
+            } catch {}
           }
           const startedSuite = Date.now()
           const ran = await dispatchSuite(suite, childEnvironment, scratch)
           const elapsed = (Date.now() - startedSuite) / 1000
-          recordSuiteResult(suite, ran, scratch, elapsed, trackDirectory)
+          recordSuiteResult(suite, ran, scratch, elapsed, trackDirectory, useNativeStaticClosure)
           if (trackDirectory) {
             try {
               fs.rmSync(trackDirectory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
@@ -3655,8 +3764,8 @@ task build-suite-catalog
       ''
   out.push
     make-suite 'release-user'
-      'script'
-      'task/term/release-user.ts'
+      'release-user'
+      'task/check/release-user.term'
       false
       180
       1800
@@ -3664,6 +3773,22 @@ task build-suite-catalog
       empty-texts()
       ''
       ''
+  out.push
+    make-suite 'no-node-in-task'
+      'no-node-in-task'
+      'task/check/no-node-in-task.term'
+      true
+      3
+      300
+      empty-texts()
+      empty-texts()
+      ''
+      ''
+  out.push tree-suite('harness/batched-test-runner', 'test/harness/batched-test-runner.term', 20, 900)
+  out.push tree-suite('harness/build-pipeline-speed', 'test/harness/build-pipeline-speed.term', 20, 900)
+  out.push tree-suite('harness/release-driver-speed', 'test/harness/release-driver-speed.term', 20, 900)
+  out.push tree-suite('harness/release-emit-and-dag', 'test/harness/release-emit-and-dag.term', 20, 900)
+  out.push tree-suite('harness/soundness', 'test/harness/soundness.term', 30, 900)
   out.push file-suite('parser', 'test/parser/run.ts', 0, 600)
   out.push file-suite('parser-fixture', 'test/parser/fixture.ts', 0, 600)
   out.push file-suite('parser-raw-text', 'test/parser/raw-text.ts', 0, 600)
@@ -3950,7 +4075,7 @@ task build-suite-catalog
         env-one('TERMINAL_ONLY', 'kotlin')
   out.push
     file-suite 'compile/shake-differential'
-      'task/term/shake-differential.ts'
+      'task/bench/shake-differential.term'
       0
       600
 
@@ -4387,35 +4512,35 @@ task build-suite-catalog
       ''
       ''
   out.push file-suite('native surface', 'task/term/native-surface.ts', 2, 600)
-  out.push file-suite('cache hit', 'task/term/cache-hit.ts', 3, 600)
-  out.push file-suite('cache scope', 'task/term/cache-scope.ts', 2, 600)
-  out.push file-suite('mill coverage', 'task/term/mill-coverage.ts', 30, 600)
-  out.push file-suite('mint parity', 'task/term/mint-parity.ts', 90, 900)
+  out.push file-suite('cache hit', 'task/bench/cache-hit.term', 3, 600)
+  out.push file-suite('cache scope', 'task/cache-scope.term', 2, 600)
+  out.push file-suite('mill coverage', 'task/check/mill-coverage.term', 30, 600)
+  out.push file-suite('mint parity', 'task/check/mint-parity.term', 90, 900)
 
   save out
     add-compile-legs out
       root
       parent-root
       'separate-diff'
-      'task/term/separate-diff.ts'
+      'task/check/separate-diff.term'
       'SEPARATE_DIFF_PACKAGE'
       'SEPARATE_DIFF_SHARD'
-  out.push file-suite('edit-replay', 'task/term/edit-replay.ts', 700, 3600)
+  out.push file-suite('edit-replay', 'task/check/edit-replay.term', 700, 3600)
 
   out.push
-    file-suite('incremental-bench', 'task/term/incremental-bench.ts', 900, 3600)
+    file-suite('incremental-bench', 'task/bench/incremental.term', 900, 3600)
   save out
     add-compile-legs out
       root
       parent-root
       'roll-fast'
-      'task/term/roll-fast.ts'
+      'task/check/roll-fast.term'
       'ROLL_FAST_PACKAGE'
       'ROLL_FAST_SHARD'
   out.push
     make-suite 'roll-cover'
       'script'
-      'task/term/roll-cover.ts'
+      'task/check/roll-cover.term'
       true
       120
       900
@@ -4423,9 +4548,9 @@ task build-suite-catalog
       empty-texts()
       ''
       env-one('ROLL_COVER_DIR', 'deck/grammar')
-  out.push file-suite('roll-units', 'task/term/roll-units.ts', 300, 1800)
-  out.push file-suite('cache budget', 'task/term/cache.ts', 60, 600)
-  out.push file-suite('cli drift', 'task/term/cli-drift.ts', 30, 600)
+  out.push file-suite('roll-units', 'task/check/roll-units.term', 300, 1800)
+  out.push file-suite('cache budget', 'task/cache.term', 60, 600)
+  out.push file-suite('cli drift', 'task/check/cli-drift.term', 30, 600)
   out.push file-suite('cli port', 'task/term/cli-port.ts', 20, 600)
 
   out.push
@@ -4532,7 +4657,7 @@ task build-suite-catalog
   out.push
     make-suite 'cask/generate'
       'script'
-      'task/term/cask/generate.ts'
+      'task/native/generate.term'
       true
       0
       300
@@ -4566,7 +4691,7 @@ task build-suite-catalog
   out.push
     make-suite 'cask/generate-route'
       'script'
-      'task/term/cask/generate.ts'
+      'task/native/generate.term'
       true
       0
       300
@@ -4622,7 +4747,7 @@ task build-suite-catalog
   out.push
     make-suite 'cask/generate-data'
       'script'
-      'task/term/cask/generate.ts'
+      'task/native/generate.term'
       true
       0
       300
@@ -4666,7 +4791,7 @@ task build-suite-catalog
   out.push
     make-suite 'cask/generate-device'
       'script'
-      'task/term/cask/generate.ts'
+      'task/native/generate.term'
       true
       0
       300
@@ -4689,7 +4814,7 @@ task build-suite-catalog
   out.push
     make-suite 'cask/generate-windows'
       'script'
-      'task/term/cask/generate.ts'
+      'task/native/generate.term'
       true
       0
       300
@@ -4701,7 +4826,7 @@ task build-suite-catalog
   out.push
     make-suite 'cask/generate-blog'
       'script'
-      'task/term/cask/generate.ts'
+      'task/native/generate.term'
       true
       0
       300
@@ -4953,7 +5078,7 @@ task build-suite-catalog
   out.push
     make-suite 'view/conformance'
       'script'
-      'task/term/view-conformance.ts'
+      'task/check/view-conformance.term'
       true
       0
       120
