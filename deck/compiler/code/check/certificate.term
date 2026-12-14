@@ -978,6 +978,12 @@ form omega-split-choice
       like big-integer
   link bound, like big-integer
 
+form omega-equality-elimination
+  link kind, like text
+  link variable, like text
+  link projected, like list, like omega-tracked
+  link contradiction, like cutting-plane-step
+
 task default-omega-budget
   like omega-budget
 
@@ -1870,6 +1876,99 @@ task omega-choose-grey-split
       bind terms, make hash
       bind bound, omega-zero()
 
+# exact unit-equality elimination: if `rows` contains opposite normalized rows
+# `F + c_1 <= 0` and `-F + c_2 <= 0`:
+# - if `c_1 + c_2 > 0`, return an immediate cutting-plane contradiction (`combine-rows` 1, 1);
+# - if `c_1 + c_2 == 0` and some variable `v` has `|coeff(v)| == 1`, substitute `v`
+#   out of every other row with exact `combine-rows` steps (zero shadow loss).
+task omega-try-unit-equality
+  take rows, like list, like omega-tracked
+
+  like omega-equality-elimination
+
+  mark private
+
+  firm missing-step, make cutting-plane-step.load-input, bind row-index, -1
+  flex by-key, make hash
+
+  walk rows
+    take item
+    flex key, omega-terms-key(item.terms)
+    by-key.set(key, item)
+  walk sort(by-key.keys(), compare-names)
+    take key
+    flex first-row, by-key.get(key)
+    flex negated, omega-negated-terms(first-row.terms)
+    flex neg-key, omega-terms-key(negated)
+    fork test, not(by-key.has(neg-key))
+      hold
+        turn next
+    flex second-row, by-key.get(neg-key)
+    flex constant-sum, big-add(first-row.constant, second-row.constant)
+    flex sum-sign, big-compare(constant-sum, omega-zero())
+    fork test, is-above(sum-sign, 0)
+      hold
+        flex combined, omega-combine-tracked(first-row, second-row, omega-one(), omega-one())
+        back
+          make omega-equality-elimination
+            bind kind, 'contradiction'
+            bind variable, ''
+            bind projected, make list
+            bind contradiction, combined.derivation
+    fork test, is-unequal(sum-sign, 0)
+      hold
+        turn next
+    # Exact equality `first-row == 0` and `second-row == 0`: pick first variable with |coeff| == 1
+    flex chosen-variable, ''
+    flex positive-row, first-row
+    flex negative-row, second-row
+    walk sort(first-row.terms.keys(), compare-names)
+      take candidate
+      flex coefficient, first-row.terms.get(candidate)
+      fork test, is-equal(big-compare(coefficient, omega-one()), 0)
+        hold
+          save chosen-variable, candidate
+          save positive-row, first-row
+          save negative-row, second-row
+          halt
+      fork test, is-equal(big-compare(coefficient, big-from-number(-1)), 0)
+        hold
+          save chosen-variable, candidate
+          save positive-row, second-row
+          save negative-row, first-row
+          halt
+    fork test, is-unequal(chosen-variable, '')
+      hold
+        flex projected, make list
+        walk rows
+          take item
+          flex item-key, omega-terms-key(item.terms)
+          fork test, or(is-equal(item-key, key), is-equal(item-key, neg-key))
+            hold
+              turn next
+          fork test, not(item.terms.has(chosen-variable))
+            hold
+              push(projected, item)
+              turn next
+          flex coefficient, item.terms.get(chosen-variable)
+          fork test, is-above(big-compare(coefficient, omega-zero()), 0)
+            hold
+              push(projected, omega-combine-tracked(item, negative-row, omega-one(), coefficient))
+            miss
+              push(projected, omega-combine-tracked(item, positive-row, omega-one(), big-negate(coefficient)))
+        back
+          make omega-equality-elimination
+            bind kind, 'substituted'
+            bind variable, chosen-variable
+            bind projected, omega-prune-rows(projected)
+            bind contradiction, missing-step
+  back
+    make omega-equality-elimination
+      bind kind, 'none'
+      bind variable, ''
+      bind projected, make list
+      bind contradiction, missing-step
+
 task omega-solve-node
   take origin-inputs, like list, like sparse-row
   take active-rows, like list, like omega-tracked
@@ -1935,6 +2034,35 @@ task omega-solve-node
         make omega-status.unknown
           bind reason, counter.reason
           bind nodes-explored, counter.nodes
+  # 0. Exact unit-equality substitution (zero shadow loss, preserves cutting-plane proof)
+  flex eq-elim, omega-try-unit-equality(pruned)
+
+  fork test, is-equal(eq-elim.kind, 'contradiction')
+    hold
+      back
+        make omega-status.unsat
+          bind certificate, eq-elim.contradiction
+          bind nodes-explored, counter.nodes
+  fork test, is-equal(eq-elim.kind, 'substituted')
+    hold
+      flex eq-sub, omega-solve-node(origin-inputs, eq-elim.projected, add(depth, 1), budget, counter)
+      sift eq-sub
+        case unsat
+          back eq-sub
+        case unknown
+          back eq-sub
+        case sat
+          fork test, omega-back-substitute-variable(pruned, eq-elim.variable, witness)
+            hold
+              back
+                make omega-status.sat
+                  bind witness, witness
+                  bind verified, verified
+                  bind nodes-explored, nodes-explored
+          back
+            make omega-status.unknown
+              bind reason, 'omega equality witness back-substitution failed'
+              bind nodes-explored, nodes-explored
   # 1. Exact unit-variable elimination (zero shadow loss: real shadow == dark shadow)
   flex chosen-unit, ''
 
