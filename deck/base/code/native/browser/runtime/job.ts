@@ -18,18 +18,38 @@ type SeedJob = {
   // any Term value: the public `handle` form is what types it
   result: unknown
   error: unknown
-  // resolvers of every `settle` waiting on this job, released by settling OR by cancel
-  waiting: (() => void)[]
+  // removable waiter callbacks waiting on this job, released by settling OR by cancel
+  waiting: Set<() => void>
 }
 
 const release = (self: SeedJob): void => {
-  const waiting = self.waiting
-
-  self.waiting = []
-
-  for (const resolve of waiting) {
-    resolve()
+  if (self.waiting.size === 0) {
+    return
   }
+
+  const waiting = [...self.waiting]
+
+  self.waiting.clear()
+
+  for (let i = 0; i < waiting.length; i++) {
+    waiting[i]!()
+  }
+}
+
+const snapshotUnique = (jobs: SeedJob[]): SeedJob[] => {
+  const unique: SeedJob[] = []
+  const seen = new Set<SeedJob>()
+
+  for (let i = 0; i < jobs.length; i++) {
+    const one = jobs[i]!
+
+    if (!seen.has(one)) {
+      seen.add(one)
+      unique.push(one)
+    }
+  }
+
+  return unique
 }
 
 const job = {
@@ -40,7 +60,7 @@ const job = {
       state: 'running',
       result: undefined,
       error: undefined,
-      waiting: [],
+      waiting: new Set(),
     }
 
     self.promise = Promise.resolve()
@@ -70,7 +90,14 @@ const job = {
   // resolve once the job is no longer running: settled, or cancelled
   settle: async (self: SeedJob): Promise<void> => {
     if (self.state === 'running') {
-      await new Promise<void>(resolve => self.waiting.push(resolve))
+      await new Promise<void>(resolve => {
+        const wake = (): void => {
+          self.waiting.delete(wake)
+          resolve()
+        }
+
+        self.waiting.add(wake)
+      })
     }
   },
 
@@ -81,66 +108,146 @@ const job = {
     }
 
     return new Promise<boolean>(resolve => {
-      const timer = setTimeout(() => resolve(false), Math.max(0, ms))
+      let over = false
+      let timer: ReturnType<typeof setTimeout> | undefined = undefined
+      const detach = (): void => {
+        self.waiting.delete(wake)
 
-      self.waiting.push(() => {
-        clearTimeout(timer)
+        if (timer !== undefined) {
+          clearTimeout(timer)
+          timer = undefined
+        }
+      }
+      const wake = (): void => {
+        if (over) {
+          return
+        }
+
+        over = true
+        detach()
         resolve(true)
-      })
+      }
+
+      timer = setTimeout(() => {
+        if (over) {
+          return
+        }
+
+        over = true
+        detach()
+        resolve(false)
+      }, Math.max(0, ms))
+      self.waiting.add(wake)
     })
   },
 
   // resolve once every job has stopped running, or as soon as ONE has failed or been cancelled
   settleGroup: (jobs: SeedJob[]): Promise<void> =>
     new Promise<void>(resolve => {
-      let left = jobs.length
-      let over = false
-      const finish = (): void => {
-        if (!over) {
-          over = true
-          resolve()
-        }
-      }
+      const unique = snapshotUnique(jobs)
 
-      if (left === 0) {
-        finish()
+      if (unique.length === 0) {
+        resolve()
 
         return
       }
 
-      for (const one of jobs) {
-        void job.settle(one).then(() => {
+      const pending: SeedJob[] = []
+
+      for (let i = 0; i < unique.length; i++) {
+        const one = unique[i]!
+
+        if (one.state === 'failed' || one.state === 'cancelled') {
+          resolve()
+
+          return
+        }
+
+        if (one.state === 'running') {
+          pending.push(one)
+        }
+      }
+
+      if (pending.length === 0) {
+        resolve()
+
+        return
+      }
+
+      let left = pending.length
+      let over = false
+      const entries: Array<[SeedJob, () => void]> = []
+      const detachAll = (): void => {
+        for (let i = 0; i < entries.length; i++) {
+          const entry = entries[i]!
+
+          entry[0].waiting.delete(entry[1])
+        }
+
+        entries.length = 0
+      }
+      const finish = (): void => {
+        if (over) {
+          return
+        }
+
+        over = true
+        detachAll()
+        void Promise.resolve().then(resolve)
+      }
+
+      for (let i = 0; i < pending.length; i++) {
+        const one = pending[i]!
+        const onDone = (): void => {
+          if (over) {
+            return
+          }
+
+          one.waiting.delete(onDone)
           left--
 
           if (one.state !== 'done' || left === 0) {
             finish()
           }
-        })
+        }
+
+        entries.push([one, onDone])
+        one.waiting.add(onDone)
       }
     }),
 
   // resolve as soon as ANY job has stopped running, for any reason
   settleAny: (jobs: SeedJob[]): Promise<void> =>
     new Promise<void>(resolve => {
-      let over = false
-      const finish = (): void => {
-        if (!over) {
-          over = true
-          resolve()
-        }
-      }
+      const unique = snapshotUnique(jobs)
 
       if (
-        jobs.length === 0 ||
-        jobs.some(one => one.state !== 'running')
+        unique.length === 0 ||
+        unique.some(one => one.state !== 'running')
       ) {
-        finish()
+        resolve()
 
         return
       }
 
-      for (const one of jobs) {
-        void job.settle(one).then(finish)
+      let over = false
+      const detachAll = (): void => {
+        for (let i = 0; i < unique.length; i++) {
+          unique[i]!.waiting.delete(wake)
+        }
+      }
+      const wake = (): void => {
+        if (over) {
+          return
+        }
+
+        over = true
+        detachAll()
+        void Promise.resolve().then(resolve)
+      }
+
+      for (let i = 0; i < unique.length; i++) {
+        unique[i]!.waiting.add(wake)
       }
     }),
 

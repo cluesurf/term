@@ -16,7 +16,8 @@ final class SeedJob: @unchecked Sendable {
     private var current = "running"
     private var answer: Any = ()
     private var raised: Error? = nil
-    private var watchers: [() -> Void] = []
+    private var nextWatcherId: UInt64 = 0
+    private var watchers: [UInt64: () -> Void] = [:]
     fileprivate var task: Task<Void, Never>? = nil
 
     var state: String { lock.lock(); defer { lock.unlock() }; return current }
@@ -30,39 +31,75 @@ final class SeedJob: @unchecked Sendable {
         current = state
         answer = result
         raised = error
-        let woken = watchers
-        watchers = []
+        let woken = Array(watchers.values)
+        watchers.removeAll(keepingCapacity: false)
         lock.unlock()
         woken.forEach { $0() }
     }
 
-    // run `watch` once the job is no longer running: now, if it already is not
-    fileprivate func onSettled(_ watch: @escaping () -> Void) {
+    // register `watch` to run once the job is no longer running: now if already settled,
+    // otherwise returns a removable watcher token
+    @discardableResult
+    fileprivate func onSettled(_ watch: @escaping () -> Void) -> UInt64? {
         lock.lock()
-        if current != "running" { lock.unlock(); watch(); return }
-        watchers.append(watch)
+        if current != "running" {
+            lock.unlock()
+            watch()
+            return nil
+        }
+        nextWatcherId &+= 1
+        let token = nextWatcherId
+        watchers[token] = watch
+        lock.unlock()
+        return token
+    }
+
+    // detach a previously registered watcher token in O(1)
+    fileprivate func removeWatcher(_ token: UInt64) {
+        lock.lock()
+        watchers.removeValue(forKey: token)
         lock.unlock()
     }
 }
 
-// one wake for a wait several things may end: the first to fire resumes it, the rest find it already resumed
+// one wake for a wait several things may end: the first to fire detaches all registered watchers and resumes it
 final class SeedJobOnce: @unchecked Sendable {
     private let lock = NSLock()
     private var waiting: CheckedContinuation<Void, Never>?
     // whether the loop counts the waiter, so the one resume wakes it there: a wait with a timer passes false and
     // releases its timer itself
     private let counted: Bool
+    private var fired = false
+    private var cleanups: [() -> Void] = []
 
     init(_ waiting: CheckedContinuation<Void, Never>, counted: Bool) {
         self.waiting = waiting
         self.counted = counted
     }
 
+    func addCleanup(_ cleanup: @escaping () -> Void) {
+        lock.lock()
+        if fired {
+            lock.unlock()
+            cleanup()
+            return
+        }
+        cleanups.append(cleanup)
+        lock.unlock()
+    }
+
     func fire() {
         lock.lock()
+        guard !fired else { lock.unlock(); return }
+        fired = true
         let resumed = waiting
         waiting = nil
+        let toRun = cleanups
+        cleanups = []
         lock.unlock()
+        for cleanup in toRun {
+            cleanup()
+        }
         if let resumed {
             termLoop.wake(counted)
             resumed.resume()
@@ -70,7 +107,68 @@ final class SeedJobOnce: @unchecked Sendable {
     }
 }
 
+// race-free bridge so parent task cancellation detaches registered watchers immediately
+final class SeedJobCancelBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var target: SeedJobOnce? = nil
+
+    func bind(_ once: SeedJobOnce) {
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            once.fire()
+            return
+        }
+        target = once
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let once = target
+        target = nil
+        lock.unlock()
+        once?.fire()
+    }
+}
+
+// coordinates `settleGroup`: fires once all running jobs succeed or as soon as any fails or is cancelled
+final class SeedJobGroupGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var remaining: Int
+    private let once: SeedJobOnce
+
+    init(remaining: Int, once: SeedJobOnce) {
+        self.remaining = remaining
+        self.once = once
+    }
+
+    func onSettled(_ item: SeedJob) {
+        lock.lock()
+        remaining -= 1
+        let done = item.state != "done" || remaining <= 0
+        lock.unlock()
+        if done {
+            once.fire()
+        }
+    }
+}
+
 enum job {
+    private static func snapshotUnique(_ jobs: SeedList<SeedJob>) -> [SeedJob] {
+        var seen = Set<ObjectIdentifier>()
+        var unique: [SeedJob] = []
+        unique.reserveCapacity(jobs.data.count)
+        for item in jobs.data {
+            if seen.insert(ObjectIdentifier(item)).inserted {
+                unique.append(item)
+            }
+        }
+        return unique
+    }
+
     static func spawn(_ work: @escaping () async throws -> Any) -> SeedJob {
         let started = SeedJob()
         let counted = termLoop.start()
@@ -100,24 +198,47 @@ enum job {
     }
 
     static func settle(_ job: SeedJob) async {
-        await withCheckedContinuation { (waiting: CheckedContinuation<Void, Never>) in
-            let once = SeedJobOnce(waiting, counted: termLoop.counted)
-            job.onSettled { once.fire() }
-            _ = termLoop.leave()
+        if job.state == "running" {
+            let cancelBox = SeedJobCancelBox()
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (waiting: CheckedContinuation<Void, Never>) in
+                    let once = SeedJobOnce(waiting, counted: termLoop.counted)
+                    cancelBox.bind(once)
+                    if let token = job.onSettled({ once.fire() }) {
+                        once.addCleanup { job.removeWatcher(token) }
+                    }
+                    _ = termLoop.leave()
+                }
+            } onCancel: {
+                cancelBox.cancel()
+            }
         }
         await stopIfCancelled()
     }
 
     // true when the job stopped running before `milliseconds` passed
     static func settleWithin(_ job: SeedJob, _ milliseconds: Int) async -> Bool {
+        if job.state != "running" {
+            await stopIfCancelled()
+            return true
+        }
         let held = termLoop.hold()
-        await withCheckedContinuation { (waiting: CheckedContinuation<Void, Never>) in
-            let once = SeedJobOnce(waiting, counted: false)
-            job.onSettled { once.fire() }
-            Task {
-                try? await Task.sleep(nanoseconds: UInt64(max(milliseconds, 0)) * 1_000_000)
-                once.fire()
+        let cancelBox = SeedJobCancelBox()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (waiting: CheckedContinuation<Void, Never>) in
+                let once = SeedJobOnce(waiting, counted: false)
+                cancelBox.bind(once)
+                if let token = job.onSettled({ once.fire() }) {
+                    once.addCleanup { job.removeWatcher(token) }
+                }
+                let timerTask = Task {
+                    try? await Task.sleep(nanoseconds: UInt64(max(milliseconds, 0)) * 1_000_000)
+                    once.fire()
+                }
+                once.addCleanup { timerTask.cancel() }
             }
+        } onCancel: {
+            cancelBox.cancel()
         }
         termLoop.release(held)
         await stopIfCancelled()
@@ -126,20 +247,56 @@ enum job {
 
     // every job stopped, or the first one failed or was cancelled
     static func settleGroup(_ jobs: SeedList<SeedJob>) async {
-        while true {
-            let running = jobs.data.filter { $0.state == "running" }
-            if running.isEmpty || jobs.data.contains(where: { $0.state == "failed" || $0.state == "cancelled" }) { return }
-            await settleAny(SeedList(running))
+        let unique = snapshotUnique(jobs)
+        if unique.isEmpty || unique.contains(where: { $0.state == "failed" || $0.state == "cancelled" }) {
+            await stopIfCancelled()
+            return
         }
+        let running = unique.filter { $0.state == "running" }
+        if running.isEmpty {
+            await stopIfCancelled()
+            return
+        }
+        let cancelBox = SeedJobCancelBox()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (waiting: CheckedContinuation<Void, Never>) in
+                let once = SeedJobOnce(waiting, counted: termLoop.counted)
+                let gate = SeedJobGroupGate(remaining: running.count, once: once)
+                cancelBox.bind(once)
+                for item in running {
+                    if let token = item.onSettled({ gate.onSettled(item) }) {
+                        once.addCleanup { item.removeWatcher(token) }
+                    }
+                }
+                _ = termLoop.leave()
+            }
+        } onCancel: {
+            cancelBox.cancel()
+        }
+        await stopIfCancelled()
     }
 
     // any one job stopped, for any reason
     static func settleAny(_ jobs: SeedList<SeedJob>) async {
-        await withCheckedContinuation { (waiting: CheckedContinuation<Void, Never>) in
-            let once = SeedJobOnce(waiting, counted: termLoop.counted)
-            if jobs.data.isEmpty { once.fire() }
-            jobs.data.forEach { $0.onSettled { once.fire() } }
-            _ = termLoop.leave()
+        let unique = snapshotUnique(jobs)
+        if unique.isEmpty || unique.contains(where: { $0.state != "running" }) {
+            await stopIfCancelled()
+            return
+        }
+        let cancelBox = SeedJobCancelBox()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (waiting: CheckedContinuation<Void, Never>) in
+                let once = SeedJobOnce(waiting, counted: termLoop.counted)
+                cancelBox.bind(once)
+                for item in unique {
+                    if let token = item.onSettled({ once.fire() }) {
+                        once.addCleanup { item.removeWatcher(token) }
+                    }
+                }
+                _ = termLoop.leave()
+            }
+        } onCancel: {
+            cancelBox.cancel()
         }
         await stopIfCancelled()
     }

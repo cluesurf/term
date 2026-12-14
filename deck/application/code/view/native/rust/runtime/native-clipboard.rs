@@ -1,13 +1,23 @@
-// The clipboard for a Rust program (device-layer-0014), docked by ../clipboard.tree as `<global:native-clipboard>`.
-// No crate: the platform's own clipboard tools, through std::process. On Linux the Wayland pair (`wl-copy`,
-// `wl-paste`) when a Wayland display is set, else `xclip` or `xsel` on X11; on Windows PowerShell's clipboard; on a Mac
-// `pbcopy` and `pbpaste`. A machine with none of them answers `unavailable` and reads empty text, which in a cask sends
-// the page to its WebView (../../../hosted.tree).
+// The clipboard for a Rust program (device-layer-0014), docked by ../clipboard.term as `<global:native-clipboard>`.
+// Explicitly distinguishes headless/SSH unavailability (`unavailable`) from an
+// empty desktop clipboard (`value:`) and non-empty text (`value:<payload>`).
 mod native_clipboard {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    // each tool that can write the clipboard here, with its arguments, in the order they are tried
+    pub fn is_headless() -> bool {
+        if cfg!(target_os = "linux") {
+            let has_wayland = std::env::var_os("WAYLAND_DISPLAY").map(|v| !v.is_empty()).unwrap_or(false);
+            let has_x11 = std::env::var_os("DISPLAY").map(|v| !v.is_empty()).unwrap_or(false);
+            return !has_wayland && !has_x11;
+        }
+        false
+    }
+
+    pub fn profile() -> String {
+        if is_headless() { "headless".to_string() } else { "desktop-gui".to_string() }
+    }
+
     fn writers() -> Vec<(&'static str, Vec<&'static str>)> {
         if cfg!(windows) {
             vec![("powershell", vec!["-NoProfile", "-NonInteractive", "-Command", "[Console]::InputEncoding = [Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())"])]
@@ -32,22 +42,43 @@ mod native_clipboard {
         }
     }
 
-    // the text on the clipboard now, or empty text when it holds none or nothing here can read it
-    pub fn read() -> String {
+    // Tagged read distinguishing headless/missing tool (`unavailable`) from
+    // empty clipboard (`value:`) and non-empty text (`value:<payload>`).
+    pub fn read_tagged() -> String {
+        if is_headless() {
+            return "unavailable".to_string();
+        }
         for (tool, args) in readers() {
             if let Ok(out) = Command::new(tool).args(&args).stderr(Stdio::null()).output() {
                 if out.status.success() {
                     let text = String::from_utf8_lossy(&out.stdout).into_owned();
-                    // PowerShell ends its output with a line break the clipboard does not hold
-                    return if cfg!(windows) { text.trim_end_matches(['\r', '\n']).to_string() } else { text };
+                    let cleaned = if cfg!(windows) {
+                        text.trim_end_matches(['\r', '\n']).to_string()
+                    } else {
+                        text
+                    };
+                    return format!("value:{}", cleaned);
                 }
             }
         }
-        String::new()
+        "unavailable".to_string()
     }
 
-    // `written`, or `unavailable` when no tool here could take it
+    // Legacy plain-text read preserved for existing callers.
+    pub fn read() -> String {
+        let tagged = read_tagged();
+        if let Some(payload) = tagged.strip_prefix("value:") {
+            payload.to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    // `written`, or `unavailable` when headless or no clipboard tool is present.
     pub fn write(text: String) -> String {
+        if is_headless() {
+            return "unavailable".to_string();
+        }
         for (tool, args) in writers() {
             let child = Command::new(tool).args(&args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
             if let Ok(mut child) = child {
