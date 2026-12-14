@@ -1,0 +1,785 @@
+# Cross-backend regression suite for runtime parity, waiter detachment, UTF-8 BOM
+# preservation, single-pass strict codecs, zero-widening gzip and tar archives,
+# and checked 64-bit atomic precision.
+
+load @term/base/supervisor
+  find make-supervisor
+  find supervise
+  find child
+  find strategy
+  find restart
+
+load @term/base/task
+  find spawn
+  find gather
+
+load @term/base/native/{platform}/job
+  find job-handle
+  find job-settle-any
+  find job-settle-within
+  find job-settle-group
+  find job-cancel
+
+load @term/base/clock
+  find sleep
+
+load @term/base/exception
+  find conflict
+
+load @term/base/bytes
+  find from-text
+  find to-text
+  find decode-utf8
+  find decode-utf8-lossy
+  find to-hex
+  find from-hex
+  find parse-hex
+  find to-base64
+  find from-base64
+  find parse-base64
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find byte-at-or
+  find allocate
+  find to-byte-list
+
+load @term/base/gzip
+  find gzip
+  find gzip-chunks
+  find deflate-fixed-bytes
+  find gunzip
+  find crc-32
+  find crc-32-bytes
+
+load @term/package/oci/archive
+  find archive-entry
+  find write-archive
+  find read-archive
+  find pack-archive
+  find unpack-archive
+
+load @term/base/atomic
+  find atomic
+  find make-atomic
+  find atomic-i64
+  find make-atomic-i64
+  find make-atomic-i64-from-number
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/text
+  find rune-count
+
+# ---------------------------------------------------------------- host probes
+
+bind inspect-waiter-count
+  mark private
+  take dock, like job-handle
+  like number
+  case node
+    role typescript
+      ({dock} && {dock}.waiting ? {dock}.waiting.size : -1)
+  case browser
+    role typescript
+      ({dock} && {dock}.waiting ? {dock}.waiting.size : -1)
+  case rust
+    role rust
+      0_i64
+  case swift
+    role swift
+      0
+  case kotlin
+    role kotlin
+      0L
+
+bind is-javascript-backend
+  mark private
+  like boolean
+  case node
+    role typescript
+      true
+  case browser
+    role typescript
+      true
+  case rust
+    role rust
+      false
+  case swift
+    role swift
+      false
+  case kotlin
+    role kotlin
+      false
+
+# ---------------------------------------------------------------- supervisor tests
+
+form run-counter
+  mark shared
+  link count, like number
+
+task make-counter
+  mark private
+  like run-counter
+
+  back make run-counter, bind count, 0
+
+task run-supervisor-retired-one-for-one
+  mark async
+  mark private
+  like text
+
+  flex retired-runs, make-counter()
+  flex flaky-runs, make-counter()
+  flex steady-runs, make-counter()
+
+  flex children, make list
+  firm temporary-mode, make temporary
+  firm transient-mode, make transient
+
+  firm retired-child
+    make worker
+      bind name, 'retired'
+      bind restart, temporary-mode
+      bind work
+        task retired-work
+          mark async
+          like text
+
+          save retired-runs.count, add(retired-runs.count, 1)
+          back 'retired'
+
+  firm flaky-child
+    make worker
+      bind name, 'flaky'
+      bind restart, transient-mode
+      bind work
+        task flaky-work
+          mark async
+          like text
+
+          save flaky-runs.count, add(flaky-runs.count, 1)
+
+          fork test
+            hook test, is-maximum(flaky-runs.count, 2)
+            hold
+              sleep 5, wait true
+
+              halt conflict
+                bind thing, 'flaky'
+
+          back 'recovered'
+
+  firm steady-child
+    make worker
+      bind name, 'steady'
+      bind restart, temporary-mode
+      bind work
+        task steady-work
+          mark async
+          like text
+
+          save steady-runs.count, add(steady-runs.count, 1)
+          sleep 40, wait true
+          back 'steady'
+
+  children.push(retired-child)
+  children.push(flaky-child)
+  children.push(steady-child)
+
+  firm chosen-strategy, make one-for-one
+  firm tree, make-supervisor('retired-one-for-one', chosen-strategy, 4, 10000, children)
+  firm ended, supervise(tree, wait true)
+
+  back '{ended}|{retired-runs.count}|{flaky-runs.count}|{steady-runs.count}'
+
+task run-supervisor-retired-rest-for-one
+  mark async
+  mark private
+  like text
+
+  flex retired-runs, make-counter()
+  flex middle-runs, make-counter()
+  flex tail-runs, make-counter()
+
+  flex children, make list
+  firm temporary-mode, make temporary
+  firm transient-mode, make transient
+
+  firm retired-child
+    make worker
+      bind name, 'retired'
+      bind restart, temporary-mode
+      bind work
+        task retired-work
+          mark async
+          like text
+
+          save retired-runs.count, add(retired-runs.count, 1)
+          back 'retired'
+
+  firm middle-child
+    make worker
+      bind name, 'middle'
+      bind restart, transient-mode
+      bind work
+        task middle-work
+          mark async
+          like text
+
+          save middle-runs.count, add(middle-runs.count, 1)
+          sleep 10, wait true
+
+          fork test
+            hook test, is-equal(middle-runs.count, 1)
+            hold
+              halt conflict
+                bind thing, 'middle'
+
+          back 'middle-ok'
+
+  firm tail-child
+    make worker
+      bind name, 'tail'
+      bind restart, temporary-mode
+      bind work
+        task tail-work
+          mark async
+          like text
+
+          save tail-runs.count, add(tail-runs.count, 1)
+          sleep 30, wait true
+          back 'tail-ok'
+
+  children.push(retired-child)
+  children.push(middle-child)
+  children.push(tail-child)
+
+  firm chosen-strategy, make rest-for-one
+  firm tree, make-supervisor('retired-rest-for-one', chosen-strategy, 3, 10000, children)
+  firm ended, supervise(tree, wait true)
+
+  back '{ended}|{retired-runs.count}|{middle-runs.count}|{tail-runs.count}'
+
+task run-supervisor-one-for-all
+  mark async
+  mark private
+  like text
+
+  flex first-runs, make-counter()
+  flex second-runs, make-counter()
+
+  flex children, make list
+  firm temporary-mode, make temporary
+  firm transient-mode, make transient
+
+  firm first-child
+    make worker
+      bind name, 'first'
+      bind restart, temporary-mode
+      bind work
+        task first-work
+          mark async
+          like text
+
+          save first-runs.count, add(first-runs.count, 1)
+          sleep 25, wait true
+          back 'first'
+
+  firm second-child
+    make worker
+      bind name, 'second'
+      bind restart, transient-mode
+      bind work
+        task second-work
+          mark async
+          like text
+
+          save second-runs.count, add(second-runs.count, 1)
+          sleep 5, wait true
+
+          fork test
+            hook test, is-equal(second-runs.count, 1)
+            hold
+              halt conflict
+                bind thing, 'second'
+
+          back 'second'
+
+  children.push(first-child)
+  children.push(second-child)
+
+  firm chosen-strategy, make one-for-all
+  firm tree, make-supervisor('all-strategy', chosen-strategy, 3, 10000, children)
+  firm ended, supervise(tree, wait true)
+
+  back '{ended}|{first-runs.count}|{second-runs.count}'
+
+task run-empty-supervisor
+  mark async
+  mark private
+  like text
+
+  flex children, make list
+  firm chosen-strategy, make one-for-one
+  firm tree, make-supervisor('empty-tree', chosen-strategy, 1, 1000, children)
+  back supervise(tree, wait true)
+
+test 'supervisor retires dead children without busy-looping and preserves indices across strategies'
+  want hold, is-equal(run-supervisor-retired-one-for-one(), 'retired-one-for-one|1|3|1')
+  want hold, is-equal(run-supervisor-retired-rest-for-one(), 'retired-rest-for-one|1|2|2')
+  want hold, is-equal(run-supervisor-one-for-all(), 'all-strategy|2|2')
+  want hold, is-equal(run-empty-supervisor(), 'empty-tree')
+
+# ---------------------------------------------------------------- job waiter detachment tests
+
+task long-sleep-worker
+  mark async
+  mark private
+  like text
+
+  sleep 60000, wait true
+  back 'never'
+
+task immediate-worker
+  mark async
+  mark private
+  like text
+
+  back 'done'
+
+task quick-fail-worker
+  mark async
+  mark private
+  like text
+
+  sleep 5, wait true
+
+  halt conflict
+    bind thing, 'quick-fail'
+
+task spawn-settle-any-waiter
+  mark private
+  take target, like job-handle
+  like task
+    mark async
+    like text
+
+  back
+    task wait-for-target
+      mark async
+      like text
+
+      flex watched, make list
+      watched.push(target)
+      job-settle-any watched, wait true
+      back 'woke'
+
+task run-settle-any-detachment-check
+  mark async
+  mark private
+  like text
+
+  # Empty settle-any and settle-group must return immediately without hanging.
+  flex empty-docks, make list
+  job-settle-any empty-docks, wait true
+  job-settle-group empty-docks, wait true
+
+  firm long-job, spawn(long-sleep-worker)
+  flex round, 0
+
+  walk test
+    hook test, is-below(round, 1000)
+    hook step
+      firm short-job, spawn(immediate-worker)
+      flex pair, make list
+      pair.push(short-job.dock)
+      pair.push(long-job.dock)
+      job-settle-any pair, wait true
+      save round, add(round, 1)
+
+  firm after-races, inspect-waiter-count(long-job.dock)
+
+  # Duplicate entries in settle-any must register once and detach cleanly.
+  firm duplicate-loser, spawn(long-sleep-worker)
+  flex duplicated, make list
+  duplicated.push(long-job.dock)
+  duplicated.push(duplicate-loser.dock)
+  duplicated.push(long-job.dock)
+  job-cancel(duplicate-loser.dock)
+  job-settle-any duplicated, wait true
+
+  firm after-duplicates, inspect-waiter-count(long-job.dock)
+
+  # Repeated settle-within timeouts must detach their waiter on timeout.
+  flex timeout-round, 0
+
+  walk test
+    hook test, is-below(timeout-round, 50)
+    hook step
+      firm settled, job-settle-within(long-job.dock, 0, wait true)
+
+      fork test
+        hook test, settled
+        hold
+          job-cancel(long-job.dock)
+          back 'unexpected-settle'
+
+      save timeout-round, add(timeout-round, 1)
+
+  firm after-timeouts, inspect-waiter-count(long-job.dock)
+
+  # settle-group must detach surviving siblings when one job fails.
+  firm failing-job, spawn(quick-fail-worker)
+  flex group-docks, make list
+  group-docks.push(long-job.dock)
+  group-docks.push(failing-job.dock)
+  job-settle-group group-docks, wait true
+
+  firm after-group-fail, inspect-waiter-count(long-job.dock)
+
+  # Parent job cancelled while awaiting settle-any must detach its waiters on surviving children.
+  firm waiter-parent, spawn(spawn-settle-any-waiter(long-job.dock))
+  sleep 10, wait true
+  waiter-parent.cancel()
+  sleep 5, wait true
+
+  firm after-parent-cancel, inspect-waiter-count(long-job.dock)
+  long-job.cancel()
+  firm final-count, inspect-waiter-count(long-job.dock)
+
+  back '{after-races}|{after-duplicates}|{after-timeouts}|{after-group-fail}|{after-parent-cancel}|{final-count}'
+
+task run-settle-group-all-succeed
+  mark async
+  mark private
+  like text
+
+  flex works, make list
+  works.push
+    task first-ok
+      mark async
+      like text
+
+      sleep 15, wait true
+      back 'alpha'
+
+  works.push
+    task second-ok
+      mark async
+      like text
+
+      sleep 5, wait true
+      back 'beta'
+
+  firm answers, gather(works, wait true)
+  back '{get(answers, 0)},{get(answers, 1)}'
+
+test 'repeated settle-any, settle-within, settle-group, and parent cancel leave zero leaked waiters'
+  want hold, is-equal(run-settle-any-detachment-check(), '0|0|0|0|0|0')
+  want hold, is-equal(run-settle-group-all-succeed(), 'alpha,beta')
+
+# ---------------------------------------------------------------- UTF-8 BOM & strict codec tests
+
+task unwrap-text-maybe
+  mark private
+  take value, like maybe, head text
+  like text
+
+  fork case, value
+    case some
+      back value.value
+    case none
+      back '<none>'
+
+task unwrap-bytes-hex-maybe
+  mark private
+  take value, like maybe, head bytes
+  like text
+
+  fork case, value
+    case some
+      back 'some:{to-hex(value.value)}'
+    case none
+      back 'none'
+
+task repeat-text
+  mark private
+  take piece, like text
+  take count, like number
+  like text
+
+  flex out, ''
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook step
+      save out, '{out}{piece}'
+      save index, add(index, 1)
+
+  back out
+
+test 'UTF-8 BOM is preserved identically by both lossy and strict UTF-8 decoding'
+  firm bom-term-bytes, from-hex('efbbbf5465726d')
+  firm lossy-text, to-text(bom-term-bytes)
+  firm lossy-explicit, decode-utf8-lossy(bom-term-bytes)
+  firm strict-text, unwrap-text-maybe(decode-utf8(bom-term-bytes))
+
+  want hold, is-equal(to-hex(from-text(lossy-text)), 'efbbbf5465726d')
+  want hold, is-equal(to-hex(from-text(lossy-explicit)), 'efbbbf5465726d')
+  want hold, is-equal(to-hex(from-text(strict-text)), 'efbbbf5465726d')
+  want hold, is-equal(rune-count(strict-text), 5)
+
+  # Repeated leading BOMs and BOM-only inputs also round-trip without stripping.
+  firm double-bom, from-hex('efbbbfefbbbf61')
+  want hold, is-equal(to-hex(from-text(to-text(double-bom))), 'efbbbfefbbbf61')
+  want hold, is-equal(to-hex(from-text(unwrap-text-maybe(decode-utf8(double-bom)))), 'efbbbfefbbbf61')
+
+  firm only-bom, from-hex('efbbbf')
+  want hold, is-equal(to-hex(from-text(unwrap-text-maybe(decode-utf8(only-bom)))), 'efbbbf')
+
+test 'single-pass decode-utf8, parse-hex, and parse-base64 handle valid, empty, early-invalid, and late-invalid inputs'
+  # UTF-8 strict decode
+  want hold, is-equal(unwrap-text-maybe(decode-utf8(from-text(''))), '')
+  want hold, is-equal(unwrap-text-maybe(decode-utf8(from-text('hello λ 😀 𝄞'))), 'hello λ 😀 𝄞')
+  want hold, is-equal(unwrap-text-maybe(decode-utf8(from-hex('ff6162'))), '<none>')
+  want hold, is-equal(unwrap-text-maybe(decode-utf8(from-hex('6162806364'))), '<none>')
+  want hold, is-equal(unwrap-text-maybe(decode-utf8(from-hex('616263e282'))), '<none>')
+  want hold, is-equal(unwrap-text-maybe(decode-utf8(from-hex('c0af'))), '<none>')
+  want hold, is-equal(unwrap-text-maybe(decode-utf8(from-hex('eda080'))), '<none>')
+
+  # Strict hex parsing
+  want hold, is-equal(unwrap-bytes-hex-maybe(parse-hex('')), 'some:')
+  want hold, is-equal(unwrap-bytes-hex-maybe(parse-hex('00ffAbCd')), 'some:00ffabcd')
+  want hold, is-equal(unwrap-bytes-hex-maybe(parse-hex('abc')), 'none')
+  want hold, is-equal(unwrap-bytes-hex-maybe(parse-hex('!01234')), 'none')
+  want hold, is-equal(unwrap-bytes-hex-maybe(parse-hex('0123zz45')), 'none')
+  want hold, is-equal(unwrap-bytes-hex-maybe(parse-hex('00é0')), 'none')
+
+  firm hex-prefix, repeat-text('deadbeef01234567', 255)
+  firm long-valid-hex, '{hex-prefix}deadbeef01234567'
+  firm long-bad-end-hex, '{hex-prefix}deadbeef0123456!'
+  want hold, is-equal(bytes-length(from-hex(long-valid-hex)), 2048)
+  want hold, is-equal(unwrap-bytes-hex-maybe(parse-hex(long-bad-end-hex)), 'none')
+  want hold, is-equal(bytes-length(from-hex(long-bad-end-hex)), 0)
+
+  # Strict base64 parsing (including trailing-bit canonicality and padding rules)
+  want hold, is-equal(unwrap-bytes-hex-maybe(parse-base64('')), 'some:')
+  want hold, is-equal(unwrap-bytes-hex-maybe(parse-base64('YWJj')), 'some:616263')
+  want hold, is-equal(unwrap-bytes-hex-maybe(parse-base64('YWI=')), 'some:6162')
+  want hold, is-equal(unwrap-bytes-hex-maybe(parse-base64('YQ==')), 'some:61')
+  want hold, is-equal(unwrap-bytes-hex-maybe(parse-base64('AA==')), 'some:00')
+  want hold, is-equal(unwrap-bytes-hex-maybe(parse-base64('AAA=')), 'some:0000')
+  want hold, is-equal(unwrap-bytes-hex-maybe(parse-base64('AA')), 'none')
+  want hold, is-equal(unwrap-bytes-hex-maybe(parse-base64('!Q==')), 'none')
+  want hold, is-equal(unwrap-bytes-hex-maybe(parse-base64('AA=A')), 'none')
+  want hold, is-equal(unwrap-bytes-hex-maybe(parse-base64('AB==')), 'none')
+  want hold, is-equal(unwrap-bytes-hex-maybe(parse-base64('YR==')), 'none')
+  want hold, is-equal(unwrap-bytes-hex-maybe(parse-base64('AAB=')), 'none')
+
+  firm long-valid-base64, to-base64(from-hex(long-valid-hex))
+  firm base64-prefix, repeat-text('AAAA', 511)
+  firm long-bad-end-base64, '{base64-prefix}AAA!'
+  want hold, is-equal(bytes-length(from-base64(long-valid-base64)), 2048)
+  want hold, is-equal(unwrap-bytes-hex-maybe(parse-base64(long-bad-end-base64)), 'none')
+  want hold, is-equal(bytes-length(from-base64(long-bad-end-base64)), 0)
+
+# ---------------------------------------------------------------- zero-widening gzip & archive tests
+
+firm sample-source-snippet
+  text
+    task greet
+      back 'hello world'
+
+task split-into-chunks
+  mark private
+  take data, like bytes
+  take chunk-size, like number
+  like list, like bytes
+
+  flex chunks, make list
+  firm total, bytes-length(data)
+  flex offset, 0
+
+  walk test
+    hook test, is-below(offset, total)
+    hook step
+      flex next-offset, add(offset, chunk-size)
+
+      fork test
+        hook test, is-above(next-offset, total)
+        hold
+          save next-offset, total
+
+      chunks.push(bytes-slice(data, offset, next-offset))
+      save offset, next-offset
+
+  back chunks
+
+task make-archive-entry
+  mark private
+  take path, like text
+  take kind, like text
+  take executable, like boolean
+  take payload, like bytes
+  like archive-entry
+
+  back
+    make archive-entry
+      bind path, path
+      bind kind, kind
+      bind executable, executable
+      bind bytes, payload
+
+task make-sample-entries
+  mark private
+  like list, like archive-entry
+
+  flex entries, make list
+  entries.push(make-archive-entry('code', 'directory', false, allocate(0)))
+  entries.push(make-archive-entry('code/main.term', 'file', false, from-text(repeat-text(sample-source-snippet, 400))))
+  entries.push(make-archive-entry('bin/run', 'file', true, from-text(repeat-text('0123456789abcdef-payload-chunk-', 1200))))
+  entries.push(make-archive-entry('empty.txt', 'file', false, allocate(0)))
+  entries.push(make-archive-entry('utf8/note.txt', 'file', false, from-text('héllo λ 😀 𝄞')))
+  back entries
+
+test 'zero-widening gzip, gzip-chunks, crc-32-bytes, and write-archive are bit-identical across chunk boundaries'
+  # Direct bytes CRC-32 matches legacy list CRC-32.
+  firm sample-digits, from-text('123456789')
+  want hold, is-equal(crc-32-bytes(sample-digits, 0, bytes-length(sample-digits)), 3421780262)
+  want hold, is-equal(crc-32-bytes(sample-digits, 2, 5), crc-32(to-byte-list(sample-digits), 2, 5))
+  want hold, is-equal(crc-32-bytes(sample-digits, 0, 0), 0)
+
+  # Direct bytes archive + gzip round-trip and bit-identity between pack-archive and gzip(write-archive).
+  firm entries, make-sample-entries()
+  firm tar-bytes, write-archive(entries)
+  firm direct-gzip, gzip(tar-bytes)
+  firm packed-gzip, pack-archive(entries)
+
+  want hold, is-above(bytes-length(tar-bytes), 40000)
+  want hold, is-equal(to-hex(packed-gzip), to-hex(direct-gzip))
+  want hold, is-equal(to-hex(gunzip(direct-gzip)), to-hex(tar-bytes))
+  want hold, is-above(bytes-length(deflate-fixed-bytes(tar-bytes)), 0)
+
+  # Chunked gzip must produce bit-identical output across every boundary size
+  # including 1, 2, 3, 257, 258, 511, 512, and 32768.
+  firm target-hex, to-hex(direct-gzip)
+  flex chunk-sizes, make list
+  chunk-sizes.push(1)
+  chunk-sizes.push(2)
+  chunk-sizes.push(3)
+  chunk-sizes.push(257)
+  chunk-sizes.push(258)
+  chunk-sizes.push(511)
+  chunk-sizes.push(512)
+  chunk-sizes.push(32768)
+
+  # Use a 36 KiB slice crossing the 32 KiB LZ77 window across every edge chunk size.
+  firm boundary-payload, bytes-slice(tar-bytes, 0, 36864)
+  firm boundary-hex, to-hex(gzip(boundary-payload))
+
+  walk chunk-sizes
+    take chunk-size, like number
+    firm chunks, split-into-chunks(boundary-payload, chunk-size)
+    want hold, is-equal(to-hex(gzip-chunks(chunks)), boundary-hex)
+
+  # Interspersed empty chunks also produce bit-identical output.
+  flex with-empties, make list
+  with-empties.push(allocate(0))
+  with-empties.push(bytes-slice(tar-bytes, 0, 513))
+  with-empties.push(allocate(0))
+  with-empties.push(bytes-slice(tar-bytes, 513, bytes-length(tar-bytes)))
+  with-empties.push(allocate(0))
+  want hold, is-equal(to-hex(gzip-chunks(with-empties)), target-hex)
+
+  # Unpacking and reading back verifies every entry path, kind, executable flag, and payload.
+  firm unpacked, unpack-archive(packed-gzip, 1048576)
+  want hold, is-equal(unpacked.length, 5)
+  want hold, is-equal(get(unpacked, 0).path, 'bin/run')
+  want hold, is-equal(get(unpacked, 0).executable, true)
+  want hold, is-equal(get(unpacked, 1).path, 'code')
+  want hold, is-equal(get(unpacked, 1).kind, 'directory')
+  want hold, is-equal(get(unpacked, 4).path, 'utf8/note.txt')
+  want hold, is-equal(to-text(get(unpacked, 4).bytes), 'héllo λ 😀 𝄞')
+  want hold, is-equal(read-archive(tar-bytes, 1048576).length, 5)
+  want hold, is-equal(byte-at-or(tar-bytes, -1, 999), 999)
+  want hold, is-equal(byte-at-or(tar-bytes, bytes-length(tar-bytes), 999), 999)
+
+# ---------------------------------------------------------------- atomic 64-bit precision tests
+
+task try-atomic-increase-fails
+  mark private
+  take cell, like atomic
+  take delta, like number
+  like boolean
+
+  fork
+    mark unsafe
+    cell.increase(delta)
+    back false
+  halt take
+    take problem
+    back true
+
+task try-atomic-i64-increase-fails
+  mark private
+  take cell, like atomic-i64
+  take delta, like text
+  like boolean
+
+  fork
+    mark unsafe
+    cell.increase-i64(delta)
+    back false
+  halt take
+    take problem
+    back true
+
+test 'atomic enforces safe-integer bounds pre-mutation on JavaScript and atomic-i64 preserves lossless 64-bit precision'
+  # Backwards-compatible number atomic behavior.
+  flex basic, make-atomic(10)
+  want hold, is-equal(basic.increase(5), 15)
+  basic.store(-4)
+  want hold, is-equal(basic.load(), -4)
+  want hold, is-equal(basic.increase(4), 0)
+
+  # Lossless 64-bit atomic-i64 works identically across all 5 backends past 2^53.
+  flex high-cell, make-atomic-i64('9007199254740991')
+  want hold, is-equal(high-cell.increase-i64('1'), '9007199254740992')
+  want hold, is-equal(high-cell.increase-i64('1'), '9007199254740993')
+  want hold, is-equal(high-cell.load-i64(), '9007199254740993')
+
+  flex maximum-cell, make-atomic-i64('9223372036854775806')
+  want hold, is-equal(maximum-cell.increase-i64('1'), '9223372036854775807')
+  want hold, is-equal(maximum-cell.load-i64(), '9223372036854775807')
+
+  flex minimum-cell, make-atomic-i64('-9223372036854775807')
+  want hold, is-equal(minimum-cell.increase-i64('-1'), '-9223372036854775808')
+  want hold, is-equal(minimum-cell.load-i64(), '-9223372036854775808')
+
+  flex from-number, make-atomic-i64-from-number(42)
+  from-number.store-i64('9007199254740995')
+  want hold, is-equal(from-number.load-i64(), '9007199254740995')
+
+  # On JavaScript, checked number-typed atomic rejects past 2^53 - 1 BEFORE mutating the cell.
+  fork test
+    hook test, is-javascript-backend()
+    hold
+      flex edge-high, make-atomic(9007199254740991)
+      want hold, try-atomic-increase-fails(edge-high, 1)
+      want hold, is-equal(edge-high.load(), 9007199254740991)
+      want hold, is-equal(edge-high.increase(-1), 9007199254740990)
+
+      flex edge-low, make-atomic(-9007199254740991)
+      want hold, try-atomic-increase-fails(edge-low, -1)
+      want hold, is-equal(edge-low.load(), -9007199254740991)
+
+      want hold, try-atomic-i64-increase-fails(maximum-cell, '1')
+      want hold, is-equal(maximum-cell.load-i64(), '9223372036854775807')
+      want hold, try-atomic-i64-increase-fails(minimum-cell, '-1')
+      want hold, is-equal(minimum-cell.load-i64(), '-9223372036854775808')

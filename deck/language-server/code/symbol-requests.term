@@ -65,14 +65,29 @@ load ./symbol-index
   find symbol-at
   find occurrences-of
   find call-at
+  find query-symbol-postings
+  find update-file-postings-from-text
 
 load ./package-index
   find find-symbols
   find outer-span
+  find canonical
 
 load ./language-server
   find language-server
+  find document
   find uri-for
+
+load ./schema-info
+  find form-schema
+
+load ./server-state
+  find schema-revision-snapshot
+  find server-state-for
+  find shared-analysis-snapshot
+  find cached-schema-snapshot
+  find cached-known-form-names
+  find cached-form-schema
 
 load ./document-analysis
   find settled
@@ -265,6 +280,42 @@ task is-term-name
     save at, add(at, 1)
   back true
 
+# Reuse the shared immutable revision analysis snapshot when the open document
+# is already settled for the current revision and workspace epoch.
+task settled-document
+  take server, like language-server
+  take params, like dynamic
+  take outbox, like list, like dynamic
+
+  like maybe, like document
+
+  mark private
+
+  firm requested-uri, uri-of(params)
+
+  fork test, server.documents.has(requested-uri)
+    hold
+      firm open-document, server.documents.get(requested-uri)
+      fork test
+        and not(open-document.stale)
+          is-equal(open-document.analyzed, open-document.revision)
+        hold
+          sift shared-analysis-snapshot(server, open-document)
+            case some
+              back make some, open-document
+            case none
+              flex missed, true
+
+  firm found, settled(server, params, outbox)
+
+  sift found
+    case some
+      link settled-doc
+      shared-analysis-snapshot(server, settled-doc)
+      back found
+    case none
+      back found
+
 # ---- the handlers ----
 task prepare-rename
   take server, like language-server
@@ -274,7 +325,7 @@ task prepare-rename
 
   like dynamic
 
-  flex found, settled(server, params, outbox)
+  flex found, settled-document(server, params, outbox)
   flex position, position-of(params)
 
   sift found
@@ -313,7 +364,7 @@ task rename
 
   like dynamic
 
-  flex found, settled(server, params, outbox)
+  flex found, settled-document(server, params, outbox)
   flex position, position-of(params)
   flex asked, new-name-of(params)
   flex valid, false
@@ -367,7 +418,7 @@ task document-highlight
 
   like dynamic
 
-  flex found, settled(server, params, outbox)
+  flex found, settled-document(server, params, outbox)
   flex position, position-of(params)
   flex out, make list
 
@@ -647,7 +698,7 @@ task document-symbols
 
   flex out, like list, like outline-symbol
     make list
-  sift settled(server, params, outbox)
+  sift settled-document(server, params, outbox)
     case some
       link doc
       sift doc.view
@@ -870,10 +921,71 @@ task workspace-symbols
 
   flex query, query-of(params)
   flex roots, search-roots(server, '')
-  flex out, make list
+  firm state, server-state-for(server)
+  firm out, like list, like found-symbol
+    make list
+  firm emitted
+    like hash
+      like text
+      like boolean
+    make hash
+
+  # Ensure open buffers are reflected in the per-file-ID inverted symbol postings
+  # (O(1) hash fast path when unchanged, O(symbols-in-file) on edit).
+  walk server.documents.values()
+    take open-document
+    update-file-postings-from-text(state.symbol-postings, open-document.file, open-document.text)
+
+  walk query-symbol-postings(state.symbol-postings, query, 100)
+    take posting
+    fork test, is-minimum(out.length, 100)
+      hold
+        halt
+    firm dedupe-key, '{canonical(posting.file)}|{posting.name}|{posting.line}|{posting.column}'
+    fork test, emitted.has(dedupe-key)
+      hold
+        turn next
+    emitted.set(dedupe-key, true)
+    firm width, units-of(posting.name).length
+    firm start
+      make lsp-position
+        bind line, posting.line
+        bind character, posting.column
+    firm end
+      make lsp-position
+        bind line, posting.line
+        bind character, add(posting.column, width)
+    firm range
+      make lsp-range
+        bind start, start
+        bind end, end
+    firm place
+      make location
+        bind uri, uri-for(posting.file)
+        bind range, range
+    firm item
+      make found-symbol
+        bind name, posting.name
+        bind kind, head-symbol-kind(posting.kind)
+        bind location, place
+    out.push(item)
 
   walk find-symbols(server.workspace, roots, query)
     take one
+    fork test, is-minimum(out.length, 100)
+      hold
+        halt
+    firm normalized, canonical(one.file)
+    # Open files are served authoritatively from incremental file-ID postings so
+    # unsaved edits, renames, and deleted exports reflect immediately.
+    fork test, server.by-file.has(normalized)
+      hold
+        turn next
+    firm dedupe-key, '{normalized}|{one.name}|{one.line}|{one.column}'
+    fork test, emitted.has(dedupe-key)
+      hold
+        turn next
+    emitted.set(dedupe-key, true)
     flex width, units-of(one.name).length
     flex start
       make lsp-position
@@ -883,15 +995,20 @@ task workspace-symbols
       make lsp-position
         bind line, one.line
         bind character, add(one.column, width)
+    flex range
+      make lsp-range
+        bind start, start
+        bind end, end
     flex place
       make location
         bind uri, uri-for(one.file)
-        bind range
-          make lsp-range
-            bind start, start
-            bind end, end
-    push out
-      make(found-symbol, bind(name, one.name), bind(kind, head-symbol-kind(one.kind)), bind location, place)
+        bind range, range
+    firm item
+      make found-symbol
+        bind name, one.name
+        bind kind, head-symbol-kind(one.kind)
+        bind location, place
+    out.push(item)
   back respond(message, out)
 
 task folding-range-request
@@ -939,7 +1056,7 @@ task signature-help
 
   like dynamic
 
-  flex found, settled(server, params, outbox)
+  flex found, settled-document(server, params, outbox)
   flex position, position-of(params)
 
   sift found
@@ -1010,7 +1127,7 @@ task code-lenses
           not(text-contains(open-doc.text, 'rule '))
         hold
           back respond(message, out)
-  flex found, settled(server, params, outbox)
+  flex found, settled-document(server, params, outbox)
   sift found
     case some
       link doc
@@ -1089,7 +1206,7 @@ task implementation
 
   like dynamic
 
-  flex found, settled(server, params, outbox)
+  flex found, settled-document(server, params, outbox)
   flex position, position-of(params)
 
   sift found
@@ -1141,3 +1258,52 @@ task implementation
           back respond(message, null-value())
     case none
       back respond(message, null-value())
+
+# ---- per-revision schema-info reuse across sibling requests ----
+# Return the cached `schema-revision-snapshot` for `uri`, reusing the parsed
+# form-name map and merged field schemas across hover, completion, inlay hints,
+# and signature help on the same `(uri, revision, workspace-epoch)`.
+task schema-snapshot-for
+  take server, like language-server
+  take uri, like text
+
+  like maybe, like schema-revision-snapshot
+
+  fork test, server.documents.has(uri)
+    miss
+      back make none
+  firm state, server-state-for(server)
+  firm open-document, server.documents.get(uri)
+  firm snapshot, cached-schema-snapshot(state, open-document)
+  back make some, snapshot
+
+# Return the revision-cached set of known `form` / `role` / `find` names in `uri`.
+task known-forms-for
+  take server, like language-server
+  take uri, like text
+
+  like hash
+    like text
+    like boolean
+
+  fork test, server.documents.has(uri)
+    miss
+      back make hash
+  firm state, server-state-for(server)
+  firm open-document, server.documents.get(uri)
+  back cached-known-form-names(state, open-document)
+
+# Return the revision-cached merged `form-schema` for `form-name` in `uri`.
+task form-schema-for
+  take server, like language-server
+  take uri, like text
+  take form-name, like text
+
+  like maybe, like form-schema
+
+  fork test, server.documents.has(uri)
+    miss
+      back make none
+  firm state, server-state-for(server)
+  firm open-document, server.documents.get(uri)
+  back cached-form-schema(state, open-document, form-name)

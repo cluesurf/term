@@ -1,0 +1,876 @@
+# End-to-end pure-Term verification suite for ecosystem CLI tools and external mill registry:
+#
+# - `term refactor` (`receiver-calls`, `strengthen-rule`, `flatten-boolean`, dry-run vs apply)
+# - AST-aware `term diff --allow-symbols` (additive vs breaking, allowlist, package trees)
+# - `term bind cargo|swift|maven` FFI facade generation with explicit capabilities
+# - `term convert` (TypeScript, Rust, Swift, Kotlin -> Term with explicit unsupported provenance)
+# - Generated stdlib/package docs (`note/stdlib.md`, `/@scope/name/guides/*` JSON, `llms.txt` + `case/verified-eval`)
+# - External user `mine`/`mint` mill registry (isolation, duplicate refusal, cycle refusal, deterministic dispatch)
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains
+
+load @term/base/path
+  find join, name path-join
+
+load @term/base/test/temp
+  find temp-folder
+
+load @term/base/file/directory
+  find make, name make-directory
+
+load @term/base/file/blocking
+  find write-path
+  find read, name read-whole
+
+load ../../deck/cli/code/work/refactor/refactor
+  find refactor-request
+  find refactor-source
+  find run-refactor
+  find format-refactor-json
+  find format-refactor-line
+
+load ../../deck/cli/code/work/diff/ast-diff
+  find parse-allow-symbols
+  find diff-module-sources
+  find diff-package-trees
+  find format-ast-diff-json
+  find format-ast-diff-line
+
+load ../../deck/cli/code/work/bind/ffi-bind
+  find bind-cargo-source
+  find bind-swift-source
+  find bind-maven-source
+  find format-foreign-bind-json
+
+load ../../deck/cli/code/work/convert/convert
+  find source-language
+  find detect-source-language
+  find convert-source
+  find format-convert-json
+
+load ../../deck/cli/code/work/docs/stdlib-docs
+  find extract-module-documentation
+  find build-documentation-bundle
+
+load ../../deck/grammar/code/external-mill
+  find external-mill-descriptor
+  find mill-error-kind
+  find make-external-mill-registry
+  find register-external-mill
+  find validate-mill-graph
+  find resolve-mill-dispatch
+
+task detected-language-label
+  take found, like maybe, like source-language
+  like text
+
+  sift found
+    case some
+      link value, name chosen
+      sift chosen
+        case typescript
+          back 'typescript'
+        case rust
+          back 'rust'
+        case swift
+          back 'swift'
+        case kotlin
+          back 'kotlin'
+    case none
+      back 'none'
+
+task mill-error-kind-label
+  take error-kind, like mill-error-kind
+  like text
+
+  sift error-kind
+    case invalid-namespace
+      back 'invalid-namespace'
+    case reserved-namespace
+      back 'reserved-namespace'
+    case invalid-dialect
+      back 'invalid-dialect'
+    case invalid-grammar
+      back 'invalid-grammar'
+    case duplicate-mill
+      back 'duplicate-mill'
+    case duplicate-trigger
+      back 'duplicate-trigger'
+    case cycle-detected
+      back 'cycle-detected'
+    case missing-dependency
+      back 'missing-dependency'
+    case unknown-mill
+      back 'unknown-mill'
+    case ambiguous-dispatch
+      back 'ambiguous-dispatch'
+
+# ---- 1. term refactor fixtures and tests ----
+firm refactor-receiver-sample
+  role term
+    load @term/base/list
+      find list
+      find contains, name list-contains
+      find push
+
+    load @term/base/text
+      find trim, name text-trim
+
+    task collect-label
+      take items, like list, like text
+      take label, like text
+      like boolean
+
+      firm cleaned, text-trim(label)
+      firm untouched, 'list-contains(items, cleaned)'
+      push(items, cleaned)
+      fork test, list-contains(items, untouched)
+        hold
+          back true
+      back list-contains(items, cleaned)
+
+firm refactor-strengthen-sample
+  role term
+    task safe-quotient
+      take numerator, like number
+      take denominator, like number
+      like number
+
+      back divide(numerator, denominator)
+
+    task guarded-delta
+      take left-value, like number
+      take right-value, like number
+      like number
+      have not(is-equal(left-value, right-value))
+
+      back subtract(left-value, right-value)
+
+firm refactor-boolean-sample
+  role term
+    task gate-value
+      take ready, like boolean
+      take active, like boolean
+      like number
+
+      firm cleaned, not(not(ready))
+      fork test, is-equal(cleaned, true)
+        hold
+          fork test, is-equal(active, true)
+            hold
+              back 1
+      back 0
+
+test 'refactor receiver-calls rewrites wrappers safely, preserves literals, and honors dry-run vs apply'
+  firm folder, temp-folder('term-refactor-suite-')
+  firm target-file, path-join(folder, 'sample.term')
+  want hold, write-path(target-file, refactor-receiver-sample)
+
+  flex target-paths, make list
+  target-paths.push(target-file)
+
+  # Dry-run produces unified diff and safe AST verdict without modifying disk.
+  firm dry-request
+    make refactor-request
+      bind project-root, folder
+      bind paths, target-paths
+      bind rule-name, 'receiver-calls'
+      bind dry-run, true
+      bind apply, false
+      bind output-format, 'line'
+
+  firm dry-run-outcome, run-refactor(dry-request)
+  want hold, dry-run-outcome.ok
+  want hold, dry-run-outcome.dry-run
+  want hold, is-equal(dry-run-outcome.changed-count, 1)
+  want hold, is-equal(dry-run-outcome.applied-count, 0)
+  want hold, is-equal(dry-run-outcome.refused-count, 0)
+
+  firm first-file, get(dry-run-outcome.files, 0)
+  want hold, first-file.changed
+  want hold, not(first-file.applied)
+  want hold, first-file.verdict.safe
+  want hold, first-file.verdict.parse-preserved
+  want hold, first-file.verdict.imports-preserved
+  want hold, first-file.verdict.ast-verified
+  want hold, contains(first-file.updated-source, 'label.trim()')
+  want hold, contains(first-file.updated-source, 'items.push(cleaned)')
+  want hold, contains(first-file.updated-source, 'items.contains(cleaned)')
+  want hold, contains(first-file.updated-source, 'firm untouched, \'list-contains(items, cleaned)\'')
+  want hold, contains(first-file.unified-diff, '--- a/')
+  want hold, contains(first-file.unified-diff, '+++ b/')
+  want hold, is-equal(read-whole(target-file), refactor-receiver-sample)
+
+  firm json-rendered, format-refactor-json(dry-run-outcome)
+  want hold, contains(json-rendered, '"rule":"receiver-calls"')
+  want hold, contains(json-rendered, '"ast_verified":true')
+  want hold, contains(format-refactor-line(dry-run-outcome), 'planned ')
+
+  # Apply mode writes verified refactored source to disk.
+  firm apply-request
+    make refactor-request
+      bind project-root, folder
+      bind paths, target-paths
+      bind rule-name, 'receiver-calls'
+      bind dry-run, false
+      bind apply, true
+      bind output-format, 'json'
+
+  firm apply-outcome, run-refactor(apply-request)
+  want hold, apply-outcome.ok
+  want hold, is-equal(apply-outcome.applied-count, 1)
+  firm disk-after, read-whole(target-file)
+  want hold, contains(disk-after, 'items.contains(cleaned)')
+  want hold, contains(disk-after, 'items.push(cleaned)')
+
+test 'refactor strengthen-rule and flatten-boolean produce AST-verified rewrites'
+  firm strengthened, refactor-source('math.term', refactor-strengthen-sample, 'strengthen-rule')
+  want hold, strengthened.changed
+  want hold, strengthened.verdict.safe
+  want hold, strengthened.verdict.ast-verified
+  want hold, contains(strengthened.updated-source, 'have is-unequal(denominator, 0)')
+  want hold, contains(strengthened.updated-source, 'have is-unequal(left-value, right-value)')
+
+  firm flattened, refactor-source('gate.term', refactor-boolean-sample, 'flatten-boolean')
+  want hold, flattened.changed
+  want hold, flattened.verdict.safe
+  want hold, flattened.verdict.ast-verified
+  want hold, contains(flattened.updated-source, 'firm cleaned, ready')
+  want hold, contains(flattened.updated-source, 'fork test, and(cleaned, active)')
+
+# ---- 2. AST-aware term diff --allow-symbols fixtures and tests ----
+firm diff-before-module
+  role term
+    form user-record
+      link identifier, like number
+      link label, like text
+
+    task greet
+      take target, like text
+      like text
+
+      back 'hello {target}'
+
+    task calculate-total
+      take count, like number
+      like number
+      mark pure
+
+      back multiply(count, 2)
+
+firm diff-additive-module
+  role term
+    form user-record
+      link identifier, like number
+      link label, like text
+
+    task greet
+      take target, like text
+      like text
+
+      back 'hello {target}'
+
+    task calculate-total
+      take count, like number
+      like number
+      mark pure
+
+      back multiply(count, 2)
+
+    task format-badge
+      take target, like text
+      like text
+
+      back '[{target}]'
+
+firm diff-breaking-module
+  role term
+    form user-record
+      link identifier, like number
+      link label, like text
+
+    task greet
+      take target, like text
+      like number
+      need net/http
+
+      back 1
+
+    task calculate-total
+      mark private
+      take count, like number
+      like number
+
+      back multiply(count, 2)
+
+test 'ast-diff classifies additive vs breaking changes and enforces --allow-symbols fail-closed'
+  flex empty-allowlist, make list
+
+  # Additive change passes with no allowlist.
+  firm additive-result, diff-module-sources('code/user.term', diff-before-module, diff-additive-module, empty-allowlist)
+  want hold, additive-result.ok
+  want hold, additive-result.passed
+  want hold, is-equal(additive-result.additive-count, 1)
+  want hold, is-equal(additive-result.breaking-count, 0)
+  want hold, is-equal(additive-result.unexpected-count, 0)
+
+  # Breaking changes (return type, added capability, narrowed visibility, dropped mark pure) fail closed.
+  firm breaking-result, diff-module-sources('code/user.term', diff-before-module, diff-breaking-module, empty-allowlist)
+  want hold, breaking-result.ok
+  want hold, not(breaking-result.passed)
+  want hold, is-minimum(breaking-result.breaking-count, 4)
+  want hold, is-minimum(breaking-result.unexpected-count, 4)
+
+  # Allowlisting only `greet` permits greet's breaking changes while failing closed on `calculate-total`.
+  firm partial-allowlist, parse-allow-symbols('greet')
+  firm partial-result, diff-module-sources('code/user.term', diff-before-module, diff-breaking-module, partial-allowlist)
+  want hold, not(partial-result.passed)
+  want hold, is-above(partial-result.allowed-count, 0)
+  want hold, is-above(partial-result.unexpected-count, 0)
+
+  # Allowlisting both intentional symbols passes cleanly.
+  firm full-allowlist, parse-allow-symbols('greet, task:calculate-total')
+  firm allowed-result, diff-module-sources('code/user.term', diff-before-module, diff-breaking-module, full-allowlist)
+  want hold, allowed-result.passed
+  want hold, is-equal(allowed-result.unexpected-count, 0)
+  want hold, contains(format-ast-diff-json(allowed-result), '"passed":true')
+  want hold, contains(format-ast-diff-line(allowed-result), 'diff status=pass')
+
+test 'ast-diff compares package directory trees structurally'
+  firm folder, temp-folder('term-ast-diff-tree-')
+  firm before-tree, path-join(folder, 'before')
+  firm after-tree, path-join(folder, 'after')
+  make-directory(before-tree)
+  make-directory(after-tree)
+  want hold, write-path(path-join(before-tree, 'user.term'), diff-before-module)
+  want hold, write-path(path-join(after-tree, 'user.term'), diff-additive-module)
+
+  flex empty-allowlist, make list
+  firm tree-result, diff-package-trees(before-tree, after-tree, empty-allowlist)
+  want hold, tree-result.passed
+  want hold, is-equal(tree-result.additive-count, 1)
+  want hold, is-equal(tree-result.breaking-count, 0)
+
+# ---- 3. term bind cargo|swift|maven fixtures and tests ----
+firm sample-cargo-toml
+  role code
+    [package]
+    name = "http-client"
+    version = "0.4.2"
+    edition = "2021"
+
+    [dependencies]
+    reqwest = "0.12"
+
+firm sample-rust-ffi
+  role rust
+    pub struct RequestOptions {
+      pub endpoint: String,
+      pub timeout_ms: u64,
+    }
+
+    pub enum FetchMode {
+      Direct,
+      Cached(String),
+    }
+
+    pub async fn send_request(endpoint: String, retries: u32) -> Result<String, String> {
+      Ok(endpoint)
+    }
+
+firm sample-package-swift
+  role swift
+    let package = Package(
+      name: "VaultKit",
+      products: [.library(name: "VaultKit", targets: ["VaultKit"])]
+    )
+
+firm sample-swift-ffi
+  role swift
+    public struct VaultItem {
+      public let keyName: String
+      public let byteCount: Int
+    }
+
+    public enum VaultState {
+      case ready
+      case locked(reason: String)
+    }
+
+    public func readSecret(for keyName: String) async -> String? {
+      return nil
+    }
+
+firm sample-maven-pom
+  role code
+    <project>
+      <groupId>com.acme</groupId>
+      <artifactId>ledger-client</artifactId>
+      <version>2.1.0</version>
+    </project>
+
+firm sample-kotlin-ffi
+  role kotlin
+    data class LedgerRow(val accountId: String, val balanceCents: Long)
+
+    enum class LedgerStatus {
+      OPEN,
+      SETTLED
+    }
+
+    suspend fun fetchBalance(accountId: String): Long {
+      return 0L
+    }
+
+test 'ffi-bind generates typed Term facades with need capabilities for Cargo, Swift, and Maven'
+  flex extra-empty, make list
+
+  firm cargo-result, bind-cargo-source(sample-cargo-toml, sample-rust-ffi, extra-empty)
+  want hold, is-equal(cargo-result.ecosystem, 'cargo')
+  want hold, is-equal(cargo-result.package-name, 'http-client')
+  want hold, is-equal(cargo-result.package-version, '0.4.2')
+  want hold, is-equal(cargo-result.form-count, 2)
+  want hold, is-equal(cargo-result.bind-count, 1)
+  want hold, cargo-result.capabilities.contains('ffi/cargo')
+  want hold, cargo-result.capabilities.contains('net/http')
+  want hold, contains(cargo-result.generated-source, 'form request-options')
+  want hold, contains(cargo-result.generated-source, 'form fetch-mode')
+  want hold, contains(cargo-result.generated-source, 'case rust')
+  want hold, contains(cargo-result.generated-source, 'need net/http')
+  want hold, contains(cargo-result.generated-source, 'http_client::send_request(')
+  want hold, contains(format-foreign-bind-json(cargo-result), '"ecosystem":"cargo"')
+
+  firm swift-result, bind-swift-source(sample-package-swift, sample-swift-ffi, extra-empty)
+  want hold, is-equal(swift-result.ecosystem, 'swift')
+  want hold, is-equal(swift-result.package-name, 'VaultKit')
+  want hold, is-equal(swift-result.form-count, 2)
+  want hold, is-equal(swift-result.bind-count, 1)
+  want hold, swift-result.capabilities.contains('ffi/swift')
+  want hold, contains(swift-result.generated-source, 'form vault-item')
+  want hold, contains(swift-result.generated-source, 'form vault-state')
+  want hold, contains(swift-result.generated-source, 'case swift')
+  want hold, contains(swift-result.generated-source, 'like maybe, like text')
+  want hold, contains(swift-result.generated-source, 'VaultKit.readSecret(')
+
+  flex extra-maven-capabilities, make list
+  extra-maven-capabilities.push('net/http')
+  firm maven-result, bind-maven-source(sample-maven-pom, sample-kotlin-ffi, extra-maven-capabilities)
+  want hold, is-equal(maven-result.ecosystem, 'maven')
+  want hold, is-equal(maven-result.package-name, 'com.acme:ledger-client')
+  want hold, is-equal(maven-result.package-version, '2.1.0')
+  want hold, is-equal(maven-result.form-count, 2)
+  want hold, is-equal(maven-result.bind-count, 1)
+  want hold, maven-result.capabilities.contains('ffi/maven')
+  want hold, maven-result.capabilities.contains('net/http')
+  want hold, contains(maven-result.generated-source, 'form ledger-row')
+  want hold, contains(maven-result.generated-source, 'form ledger-status')
+  want hold, contains(maven-result.generated-source, 'case kotlin')
+  want hold, contains(maven-result.generated-source, 'com.acme.ledger_client.fetchBalance(')
+
+# ---- 4. term convert fixtures and tests ----
+firm sample-typescript-source
+  role typescript
+    export interface Account {
+      userId: number;
+      displayName: string;
+    }
+
+    export type AccountRole = 'admin' | 'member';
+
+    export const DEFAULT_BONUS = 10;
+
+    export async function computeScore(baseScore: number, bonus: number): Promise<number> {
+      let total = baseScore + bonus;
+      if (total > 100) {
+        total = 100;
+      } else {
+        total = total + 1;
+      }
+      eval("unsafe-snippet");
+      return total;
+    }
+
+firm sample-rust-convert-source
+  role rust
+    pub struct CounterPoint {
+      pub x_axis: i64,
+      pub y_axis: i64,
+    }
+
+    pub enum StepKind {
+      Forward,
+      Backward,
+    }
+
+    macro_rules! skip_me {
+      () => {};
+    }
+
+    pub fn sum_scores(scores: Vec<i64>) -> i64 {
+      let mut total = 0;
+      for value in scores {
+        total += value;
+      }
+      unsafe {
+        let raw_flag = 1;
+      }
+      return total;
+    }
+
+test 'convert translates TypeScript and Rust into idiomatic Term and preserves unsupported provenance'
+  want hold, is-equal(detected-language-label(detect-source-language('src/account.ts')), 'typescript')
+  want hold, is-equal(detected-language-label(detect-source-language('src/counter.rs')), 'rust')
+  want hold, is-equal(detected-language-label(detect-source-language('src/vault.swift')), 'swift')
+  want hold, is-equal(detected-language-label(detect-source-language('src/ledger.kt')), 'kotlin')
+
+  firm typescript-language, make typescript
+  firm typescript-result, convert-source(typescript-language, sample-typescript-source, 'src/account.ts')
+  want hold, is-equal(typescript-result.form-count, 2)
+  want hold, is-equal(typescript-result.task-count, 1)
+  want hold, is-equal(typescript-result.constant-count, 1)
+  want hold, is-equal(typescript-result.unsupported.length, 1)
+  want hold, contains(typescript-result.converted-source, 'form account')
+  want hold, contains(typescript-result.converted-source, 'form account-role')
+  want hold, contains(typescript-result.converted-source, 'firm default-bonus, 10')
+  want hold, contains(typescript-result.converted-source, 'task compute-score')
+  want hold, contains(typescript-result.converted-source, 'mark async')
+  want hold, contains(typescript-result.converted-source, 'flex total, add(base-score, bonus)')
+  want hold, contains(typescript-result.converted-source, 'fork test, is-above(total, 100)')
+  want hold, contains(typescript-result.converted-source, 'save total, 100')
+  want hold, contains(typescript-result.converted-source, 'back total')
+  want hold, contains(typescript-result.converted-source, '[term convert: unsupported typescript construct `dynamic-eval`')
+  want hold, contains(format-convert-json(typescript-result), '"unsupported_count":1')
+
+  firm rust-language, make rust
+  firm rust-result, convert-source(rust-language, sample-rust-convert-source, 'src/counter.rs')
+  want hold, is-equal(rust-result.form-count, 2)
+  want hold, is-equal(rust-result.task-count, 1)
+  want hold, is-equal(rust-result.unsupported.length, 2)
+  want hold, contains(rust-result.converted-source, 'form counter-point')
+  want hold, contains(rust-result.converted-source, 'form step-kind')
+  want hold, contains(rust-result.converted-source, 'task sum-scores')
+  want hold, contains(rust-result.converted-source, 'flex total, 0')
+  want hold, contains(rust-result.converted-source, 'walk scores')
+  want hold, contains(rust-result.converted-source, 'save total, add(total, value)')
+  want hold, contains(rust-result.converted-source, '[term convert: unsupported rust construct `macro-rules`')
+  want hold, contains(rust-result.converted-source, '[term convert: unsupported rust construct `unsafe-block`')
+
+# ---- 5. generated stdlib docs fixtures and tests ----
+firm sample-docs-module
+  role term
+    # Running tally counter.
+    form counter
+      link total, like number
+
+      # Increment counter by delta.
+      task increment
+        take self
+        take delta, like number
+        like number
+
+        back add(self.total, delta)
+
+    # Fetch remote counter total.
+    task fetch-counter
+      take endpoint, like text
+      like number
+      need net/http
+
+      back 42
+
+    # Internal helper that must stay private.
+    task secret-internal-helper
+      mark private
+      take value, like number
+      like number
+
+      back add(value, 1)
+
+    mask countable
+      task count
+        take self
+        like number
+
+test 'stdlib-docs filters mark private, groups receiver methods, and emits Markdown, guides JSON, and llms.txt'
+  firm no-ledger, make none
+  firm documented-module, extract-module-documentation('@acme', 'metrics', 'code/counter.term', sample-docs-module, no-ledger)
+
+  want hold, documented-module.ok
+  want hold, is-equal(documented-module.route, '/@acme/metrics/guides/counter')
+  want hold, is-equal(documented-module.filtered-private-count, 1)
+  want hold, is-equal(documented-module.forms.length, 1)
+  want hold, is-equal(documented-module.tasks.length, 1)
+  want hold, is-equal(documented-module.masks.length, 1)
+
+  firm counter-form, get(documented-module.forms, 0)
+  want hold, is-equal(counter-form.name, 'counter')
+  want hold, is-equal(counter-form.methods.length, 1)
+  firm increment-method, get(counter-form.methods, 0)
+  want hold, is-equal(increment-method.name, 'increment')
+  want hold, is-equal(increment-method.owner-form, 'counter')
+
+  flex modules, make list
+  modules.push(documented-module)
+  firm bundle, build-documentation-bundle('@acme', 'metrics', '1.0.0', modules)
+
+  want hold, is-equal(bundle.total-forms, 1)
+  want hold, is-equal(bundle.total-tasks, 2)
+  want hold, is-equal(bundle.total-private-filtered, 1)
+
+  # Markdown checks.
+  want hold, contains(bundle.markdown, '# @acme/metrics Reference (1.0.0)')
+  want hold, contains(bundle.markdown, 'form counter')
+  want hold, contains(bundle.markdown, 'counter.increment(')
+  want hold, contains(bundle.markdown, 'fetch-counter(')
+  want hold, contains(bundle.markdown, 'need net/http')
+  want hold, not(contains(bundle.markdown, 'secret-internal-helper'))
+
+  # Guides JSON checks.
+  want hold, contains(bundle.guides-json, '/@acme/metrics/guides/counter')
+  want hold, contains(bundle.guides-json, '"verified_eval_path":"case/verified-eval"')
+  want hold, contains(bundle.guides-json, '"filtered_private_count":1')
+  want hold, not(contains(bundle.guides-json, 'secret-internal-helper'))
+
+  # llms.txt checks including required `case/verified-eval` link.
+  want hold, contains(bundle.llms-text, 'case/verified-eval')
+  want hold, contains(bundle.llms-text, 'https://term.surf/@acme/metrics/guides/counter')
+  want hold, not(contains(bundle.llms-text, 'secret-internal-helper'))
+
+# ---- 6. external user mine/mint mill registry tests ----
+firm sample-mine-source
+  role term
+    mine sql-query
+      mine term, term select
+
+firm sample-mint-source
+  role term
+    mint sql-query
+      hook make
+        make sql-node
+
+task build-descriptor
+  take namespace, like text
+  take dialect-name, like text
+  take trigger-head, like text
+  take dependencies, like list, like text
+  like external-mill-descriptor
+
+  back
+    make external-mill-descriptor
+      bind namespace, namespace
+      bind dialect-name, dialect-name
+      bind version, '1.0.0'
+      bind trigger-head, trigger-head
+      bind mine-source, sample-mine-source
+      bind mint-source, sample-mint-source
+      bind depends-on, dependencies
+      bind capabilities, make list
+
+test 'external-mill registers isolated dialects, dispatches deterministically, and refuses duplicates and cycles'
+  firm registry, make-external-mill-registry()
+  flex empty-dependencies, make list
+
+  # Reserved built-in `@term` namespace is refused.
+  firm reserved-attempt
+    register-external-mill registry
+      build-descriptor('@term/custom', 'sql', 'sql', empty-dependencies)
+  flex reserved-error-kind, ''
+  sift reserved-attempt
+    case error
+      link value, name failure
+      save reserved-error-kind, mill-error-kind-label(failure.kind)
+    case okay
+      save reserved-error-kind, 'unexpected-okay'
+  want hold, is-equal(reserved-error-kind, 'reserved-namespace')
+
+  # Register base `@acme/query/sql` mill.
+  firm base-registration
+    register-external-mill registry
+      build-descriptor('@acme/query', 'sql', 'sql', empty-dependencies)
+  flex base-registered-key, ''
+  sift base-registration
+    case okay
+      link value, name registered-key
+      save base-registered-key, registered-key
+    case error
+      save base-registered-key, ''
+  want hold, is-equal(base-registered-key, '@acme/query/sql')
+
+  # Duplicate canonical key is refused.
+  firm duplicate-registration
+    register-external-mill registry
+      build-descriptor('@acme/query', 'sql', 'sql', empty-dependencies)
+  flex duplicate-error-kind, ''
+  sift duplicate-registration
+    case error
+      link value, name failure
+      save duplicate-error-kind, mill-error-kind-label(failure.kind)
+    case okay
+      save duplicate-error-kind, 'unexpected-okay'
+  want hold, is-equal(duplicate-error-kind, 'duplicate-mill')
+
+  # Same-namespace duplicate trigger head is refused.
+  firm duplicate-trigger-registration
+    register-external-mill registry
+      build-descriptor('@acme/query', 'sql-alt', 'sql', empty-dependencies)
+  flex duplicate-trigger-kind, ''
+  sift duplicate-trigger-registration
+    case error
+      link value, name failure
+      save duplicate-trigger-kind, mill-error-kind-label(failure.kind)
+    case okay
+      save duplicate-trigger-kind, 'unexpected-okay'
+  want hold, is-equal(duplicate-trigger-kind, 'duplicate-trigger')
+
+  # Register child mill `@acme/query/report` depending on `@acme/query/sql`.
+  flex report-dependencies, make list
+  report-dependencies.push('@acme/query/sql')
+  firm report-registration
+    register-external-mill registry
+      build-descriptor('@acme/query', 'report', 'report', report-dependencies)
+  flex report-registered-key, ''
+  sift report-registration
+    case okay
+      link value, name registered-key
+      save report-registered-key, registered-key
+    case error
+      save report-registered-key, ''
+  want hold, is-equal(report-registered-key, '@acme/query/report')
+
+  # Register `@beta/db/sql` in an isolated namespace with the same trigger head `sql`.
+  firm isolated-registration
+    register-external-mill registry
+      build-descriptor('@beta/db', 'sql', 'sql', empty-dependencies)
+  flex isolated-registered-key, ''
+  sift isolated-registration
+    case okay
+      link value, name registered-key
+      save isolated-registered-key, registered-key
+    case error
+      save isolated-registered-key, ''
+  want hold, is-equal(isolated-registered-key, '@beta/db/sql')
+
+  # Unqualified ambiguous trigger `sql` fails closed across namespaces.
+  firm no-namespace, make none
+  firm ambiguous-dispatch-result, resolve-mill-dispatch(registry, 'sql', no-namespace)
+  flex ambiguous-error-kind, ''
+  sift ambiguous-dispatch-result
+    case error
+      link value, name failure
+      save ambiguous-error-kind, mill-error-kind-label(failure.kind)
+    case okay
+      save ambiguous-error-kind, 'unexpected-okay'
+  want hold, is-equal(ambiguous-error-kind, 'ambiguous-dispatch')
+
+  # Scoped dispatch under `@acme/query` resolves deterministically to `@acme/query/sql`.
+  firm acme-namespace, make some, bind value, '@acme/query'
+  firm scoped-dispatch-result, resolve-mill-dispatch(registry, 'sql', acme-namespace)
+  flex scoped-key, ''
+  flex scoped-order-length, 0
+  sift scoped-dispatch-result
+    case okay
+      link value, name plan
+      save scoped-key, plan.mill-key
+      save scoped-order-length, plan.resolution-order.length
+    case error
+      save scoped-key, ''
+  want hold, is-equal(scoped-key, '@acme/query/sql')
+  want hold, is-equal(scoped-order-length, 1)
+
+  # Dispatching `@acme/query/report` orders its dependency `@acme/query/sql` first.
+  firm report-dispatch-result, resolve-mill-dispatch(registry, 'report', no-namespace)
+  flex report-dispatch-key, ''
+  flex report-first-loaded, ''
+  flex report-second-loaded, ''
+  sift report-dispatch-result
+    case okay
+      link value, name plan
+      save report-dispatch-key, plan.mill-key
+      fork test, is-equal(plan.resolution-order.length, 2)
+        hold
+          save report-first-loaded, get(plan.resolution-order, 0)
+          save report-second-loaded, get(plan.resolution-order, 1)
+    case error
+      save report-dispatch-key, ''
+  want hold, is-equal(report-dispatch-key, '@acme/query/report')
+  want hold, is-equal(report-first-loaded, '@acme/query/sql')
+  want hold, is-equal(report-second-loaded, '@acme/query/report')
+
+  # Direct self-cycle is refused before mutating registry state.
+  flex self-cycle-dependencies, make list
+  self-cycle-dependencies.push('@acme/cycle/self')
+  firm self-cycle-result
+    register-external-mill registry
+      build-descriptor('@acme/cycle', 'self', 'self-cycle', self-cycle-dependencies)
+  flex self-cycle-kind, ''
+  flex self-cycle-length, 0
+  sift self-cycle-result
+    case error
+      link value, name failure
+      save self-cycle-kind, mill-error-kind-label(failure.kind)
+      save self-cycle-length, failure.cycle-path.length
+    case okay
+      save self-cycle-kind, 'unexpected-okay'
+  want hold, is-equal(self-cycle-kind, 'cycle-detected')
+  want hold, is-above(self-cycle-length, 1)
+
+  # Indirect two-hop cycle (`cycle-alpha -> cycle-beta -> cycle-alpha`) is refused.
+  flex alpha-dependencies, make list
+  alpha-dependencies.push('@acme/cycle/beta')
+  firm alpha-registration
+    register-external-mill registry
+      build-descriptor('@acme/cycle', 'alpha', 'cycle-alpha', alpha-dependencies)
+  flex alpha-registered-key, ''
+  sift alpha-registration
+    case okay
+      link value, name alpha-key
+      save alpha-registered-key, alpha-key
+    case error
+      save alpha-registered-key, ''
+  want hold, is-equal(alpha-registered-key, '@acme/cycle/alpha')
+
+  flex beta-dependencies, make list
+  beta-dependencies.push('@acme/cycle/alpha')
+  firm beta-cycle-result
+    register-external-mill registry
+      build-descriptor('@acme/cycle', 'beta', 'cycle-beta', beta-dependencies)
+  flex beta-cycle-kind, ''
+  flex beta-cycle-length, 0
+  sift beta-cycle-result
+    case error
+      link value, name failure
+      save beta-cycle-kind, mill-error-kind-label(failure.kind)
+      save beta-cycle-length, failure.cycle-path.length
+    case okay
+      save beta-cycle-kind, 'unexpected-okay'
+  want hold, is-equal(beta-cycle-kind, 'cycle-detected')
+  want hold, is-minimum(beta-cycle-length, 3)
+
+  # Validate deterministic topological ordering on an acyclic registry.
+  firm clean-registry, make-external-mill-registry()
+  register-external-mill(clean-registry, build-descriptor('@acme/query', 'sql', 'sql', empty-dependencies))
+  register-external-mill(clean-registry, build-descriptor('@acme/query', 'report', 'report', report-dependencies))
+  firm graph-result, validate-mill-graph(clean-registry)
+  flex topological-count, 0
+  flex topological-first, ''
+  flex topological-second, ''
+  sift graph-result
+    case okay
+      link value, name topological-order
+      save topological-count, topological-order.length
+      fork test, is-equal(topological-order.length, 2)
+        hold
+          save topological-first, get(topological-order, 0)
+          save topological-second, get(topological-order, 1)
+    case error
+      save topological-count, 0
+  want hold, is-equal(topological-count, 2)
+  want hold, is-equal(topological-first, '@acme/query/sql')
+  want hold, is-equal(topological-second, '@acme/query/report')

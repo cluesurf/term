@@ -52,16 +52,22 @@ load ./oci-failure
   find oci-failure
 
 load @term/base/gzip
-  find gzip
+  find gzip-chunks
   find gunzip-within
 
 load @term/base/bytes
+  find allocate, name zero-bytes
+  find byte-at-or
   find to-byte-list
   find from-byte-list
   find from-text, name bytes-of-text
   find to-text, name text-of-bytes
   find length, name bytes-length
   find slice, name bytes-slice
+
+load @term/base/byte-builder
+  find byte-builder
+  find make-byte-builder
 
 load @term/base/list
   find list
@@ -103,9 +109,9 @@ task check-archive-path
   fork test, is-equal(path, '')
     hold
       halt oci-failure, bind thing, 'archive entry has an empty path'
-  flex raw, utf8-numbers(path)
+  firm raw-length, utf8-byte-count(path)
 
-  fork test, is-above(raw.length, 255)
+  fork test, is-above(raw-length, 255)
     hold
       halt oci-failure, bind thing, 'archive path {path} is longer than 255 bytes'
   fork test, starts-with(path, '/')
@@ -133,7 +139,24 @@ task check-archive-path
 # there they can raise failure (decision 014 of term/compiler), which no task here
 # carries: each guard turns it into
 # oci-failure, as pack-archive's guard does for gzip (item term-self-host-001-1443)
-# the UTF-8 bytes of a text, as numbers
+# the UTF-8 byte length of a text without widening to list<number>
+task utf8-byte-count
+  mark private
+  take value, like text
+
+  like number
+
+  halt oci-failure
+
+  fork
+    mark unsafe
+    back bytes-length(bytes-of-text(value))
+  halt take
+    take problem
+    halt oci-failure
+      bind thing, 'archive text {value} could not be encoded as UTF-8'
+
+# the UTF-8 bytes of a text, as numbers (used only for <=255-byte header paths)
 task utf8-numbers
   take value, like text
 
@@ -200,8 +223,25 @@ task byte-range
 task no-bytes
   like bytes
 
-  flex none, make list
-  back from-byte-list(none)
+  back zero-bytes(0)
+
+# read one 512-byte ustar header block directly from `bytes` without widening the full archive
+task header-block-from-bytes
+  mark private
+  take data, like bytes
+  take offset, like number
+
+  like list, like number
+
+  flex block, make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, 512)
+    hook hold
+      block.push(byte-at-or(data, add(offset, index), 0))
+      save index, add(index, 1)
+  back block
 
 # the numbers `from` up to `to` of a list, as a new list
 task numbers-between
@@ -643,21 +683,43 @@ task archive-header
   block.set(155, 32)
   back block
 
-# the entries as ustar bytes, in path order, refusing any path the rules refuse and
-# any path given twice
-task write-archive
-  take entries, like list, like archive-entry
+# one 512-byte ustar header materialized directly as `bytes` via `byte-builder`
+task archive-header-bytes
+  mark private
+  take path, like text
+  take kind, like text
+  take executable, like boolean
+  take size, like number
 
   like bytes
 
   halt oci-failure
+  firm block, archive-header(path, kind, executable, size)
+  flex out, make-byte-builder()
+  out.reserve(512)
+
+  walk block
+    take one, like number
+    out.append-byte(one)
+
+  back out.finish()
+
+# the ordered zero-widening ustar byte spans (headers, raw file payloads, padding,
+# and 1024-byte trailer), refusing any invalid or duplicate path
+task write-archive-chunks
+  mark private
+  take entries, like list, like archive-entry
+
+  like list, like bytes
+
+  halt oci-failure
   flex seen, make hash
-  flex out, make list
+  flex spans, make list
 
   walk sort(entries, by-entry-path)
     take entry, like archive-entry
-    flex path, entry.path
-    flex kind, entry.kind
+    firm path, entry.path
+    firm kind, entry.kind
     check-archive-path(path)
     fork test, seen.has(path)
       hold
@@ -665,21 +727,49 @@ task write-archive
     save seen.{path}, true
     fork test, is-equal(kind, 'directory')
       hold
-        push-numbers(out, archive-header(path, kind, false, 0))
+        spans.push(archive-header-bytes(path, kind, false, 0))
       miss
         fork test, not(is-equal(kind, 'file'))
           hold
             halt oci-failure
               bind thing
                 'archive entry {path} is a {kind}, not a file or a directory'
-        flex data, to-byte-list(entry.bytes)
-        flex size, data.length
-        push-numbers out
-          archive-header(path, kind, is-equal(entry.executable, true), size)
-        push-numbers(out, data)
-        push-numbers(out, zeros(archive-padding(size)))
-  push-numbers(out, zeros(1024))
-  back from-byte-list(out)
+        firm size, byte-count(entry.bytes)
+        spans.push
+          archive-header-bytes(path, kind, is-equal(entry.executable, true), size)
+        fork test, is-above(size, 0)
+          hold
+            spans.push(entry.bytes)
+        firm pad, archive-padding(size)
+        fork test, is-above(pad, 0)
+          hold
+            spans.push(zero-bytes(pad))
+  spans.push(zero-bytes(1024))
+  back spans
+
+# the entries as ustar bytes, in path order, refusing any path the rules refuse and
+# any path given twice, written directly through `byte-builder` without widening
+task write-archive
+  take entries, like list, like archive-entry
+
+  like bytes
+
+  halt oci-failure
+  firm spans, write-archive-chunks(entries)
+  flex total, 0
+
+  walk spans
+    take span, like bytes
+    save total, add(total, byte-count(span))
+
+  flex out, make-byte-builder()
+  out.reserve(total)
+
+  walk spans
+    take span, like bytes
+    out.append(span)
+
+  back out.finish()
 
 # POSIX ustar's magic and version: `ustar` and a NUL, then `00`
 task archive-is-ustar
@@ -716,8 +806,7 @@ task read-archive
   like list, like archive-entry
 
   halt oci-failure
-  flex numbers, to-byte-list(bytes)
-  flex size, numbers.length
+  firm size, byte-count(bytes)
   flex entries, make list
   flex seen, make hash
   flex total, 0
@@ -730,7 +819,7 @@ task read-archive
       fork test, is-above(add(at, 512), size)
         hold
           halt oci-failure, bind thing, 'archive ends inside a header at byte {at}'
-      flex block, numbers-between(numbers, at, add(at, 512))
+      flex block, header-block-from-bytes(bytes, at)
       fork test, is-zero-between(block, 0, 512)
         hold
           save going, false
@@ -833,23 +922,23 @@ task archive-stated-size
   like number
 
   halt oci-failure
-  flex size, byte-count(bytes)
+  firm size, byte-count(bytes)
 
   fork test, is-below(size, 18)
     hold
       back -1
-  flex tail, to-byte-list(byte-range(bytes, subtract(size, 4), size))
+  firm b0, byte-at-or(bytes, subtract(size, 4), 0)
+  firm b1, byte-at-or(bytes, subtract(size, 3), 0)
+  firm b2, byte-at-or(bytes, subtract(size, 2), 0)
+  firm b3, byte-at-or(bytes, subtract(size, 1), 0)
 
   back
-    add add(tail.get(0), multiply(tail.get(1), 256))
-      add(multiply(tail.get(2), 65536), multiply(tail.get(3), 16777216))
+    add add(b0, multiply(b1, 256))
+      add(multiply(b2, 65536), multiply(b3, 16777216))
 
 # the entries as the artifact's one layer: ustar, gzipped the same on every backend.
-# gzip calls @term/base/bit, a dock
-# of the bit shim on rust, swift and kotlin, so there it can raise failure (decision
-# 014 of term/compiler), which this
-# signature does not carry: the guard turns it into oci-failure. Only gzip is
-# guarded, so write-archive's own path
+# Streams header and payload spans directly into `gzip-chunks` without widening or
+# duplicating payload buffers. Only gzip is guarded, so write-archive's own path
 # refusals pass through as they are (item term-self-host-001-1443)
 task pack-archive
   take entries, like list, like archive-entry
@@ -857,12 +946,12 @@ task pack-archive
   like bytes
 
   halt oci-failure
-  flex tar, write-archive(entries)
+  firm spans, write-archive-chunks(entries)
   flex packed, no-bytes()
 
   fork
     mark unsafe
-    save packed, gzip(tar)
+    save packed, gzip-chunks(spans)
   halt take
     take problem
     halt oci-failure, bind thing, 'archive layer could not be gzipped'
