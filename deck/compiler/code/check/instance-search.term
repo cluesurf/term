@@ -20,6 +20,9 @@ load @term/base/list
 load @term/base/maybe
   find maybe
 
+load @term/base/text
+  find substring
+
 load ../compile/node
   find statement
   find type
@@ -94,6 +97,22 @@ form instance-solution
     link sub-solutions, like list, like instance-solution
     link solved-args, like list, like type
 
+# one preorder token in a multi-level discrimination tree path
+form discr-key
+  link label, like text
+  link arity, like number
+
+# one node in the multi-level instance discrimination tree
+form instance-discr-node
+  mark shared
+  link edge-arity, like number
+  link children
+    like hash
+      like text
+      like instance-discr-node
+  link wildcard, like maybe, like instance-discr-node
+  link entries, like list, like number
+
 # program-wide tabled search state
 form search-table
   mark shared
@@ -110,6 +129,10 @@ form search-table
     like hash
       like text
       like list, like number
+  link instances-discr-tree
+    like hash
+      like text
+      like instance-discr-node
   link children-of
     like hash
       like text
@@ -347,6 +370,390 @@ task merge-ascending-indices
       save right-index, add(right-index, 1)
   back merged
 
+task make-discr-key
+  take label, like text
+  take arity, like number
+
+  like discr-key
+
+  mark private
+
+  back
+    make discr-key
+      bind label, label
+      bind arity, arity
+
+task make-instance-discr-node
+  take edge-arity, like number
+
+  like instance-discr-node
+
+  mark private
+
+  firm no-wildcard, make none
+  back
+    make instance-discr-node
+      bind edge-arity, edge-arity
+      bind children, make hash
+      bind wildcard, no-wildcard
+      bind entries, make list
+
+task canonical-discr-head
+  take raw-name, like text
+
+  like text
+
+  mark private
+
+  fork test, or(is-equal(raw-name, 'integer'), is-equal(raw-name, 'size'))
+    hold
+      back 'number'
+  fork test, is-equal(raw-name, 'string')
+    hold
+      back 'text'
+  fork test, is-equal(raw-name, 'void')
+    hold
+      back 'unit'
+  back raw-name
+
+task append-type-discr-keys
+  take given-type, like type
+  take generic-names
+    like hash
+      like text
+      like boolean
+  take is-pattern, like boolean
+  take out, like list, like discr-key
+
+  mark private
+
+  fork test, is-poisoned-error(given-type)
+    hold
+      out.push(make-discr-key('*', 0))
+      back
+  sift given-type
+    case variable
+      out.push(make-discr-key('*', 0))
+    case unknown
+      out.push(make-discr-key('*', 0))
+    case number
+      link width
+      fork test, is-unequal(width, '')
+        hold
+          out.push(make-discr-key('prim:{width}#0', 0))
+        miss
+          out.push(make-discr-key('prim:number#0', 0))
+    case float
+      out.push(make-discr-key('prim:float#0', 0))
+    case string
+      out.push(make-discr-key('prim:text#0', 0))
+    case boolean
+      out.push(make-discr-key('prim:boolean#0', 0))
+    case unit
+      out.push(make-discr-key('prim:unit#0', 0))
+    case bytes
+      out.push(make-discr-key('prim:bytes#0', 0))
+    case array
+      link element
+      out.push(make-discr-key('ctor:list#1', 1))
+      append-type-discr-keys(element, generic-names, is-pattern, out)
+    case map
+      link key
+      link value
+      out.push(make-discr-key('ctor:hash#2', 2))
+      append-type-discr-keys(key, generic-names, is-pattern, out)
+      append-type-discr-keys(value, generic-names, is-pattern, out)
+    case function
+      link params
+      link result
+      firm total-arity, add(params.length, 1)
+      out.push(make-discr-key('fn#{total-arity}', total-arity))
+      walk params
+        take parameter
+        append-type-discr-keys(parameter, generic-names, is-pattern, out)
+      append-type-discr-keys(result, generic-names, is-pattern, out)
+    case named
+      link name
+      link args
+      link value-args
+      fork test
+        and is-pattern
+          and(is-equal(args.length, 0), and(is-equal(value-args.length, 0), generic-names.has(name)))
+        hold
+          out.push(make-discr-key('*', 0))
+          back
+      firm head, canonical-discr-head(name)
+      fork test
+        and is-equal(args.length, 0)
+          or
+            or(is-equal(head, 'number'), or(is-equal(head, 'float'), is-equal(head, 'text')))
+            or
+              or(is-equal(head, 'boolean'), or(is-equal(head, 'unit'), is-equal(head, 'bytes')))
+              or
+                or(is-equal(head, 'i8'), or(is-equal(head, 'i16'), or(is-equal(head, 'i32'), is-equal(head, 'i64'))))
+                or(is-equal(head, 'u8'), or(is-equal(head, 'u16'), or(is-equal(head, 'u32'), is-equal(head, 'u64'))))
+        hold
+          out.push(make-discr-key('prim:{head}#0', 0))
+          back
+      out.push(make-discr-key('ctor:{head}#{args.length}', args.length))
+      walk args
+        take argument
+        append-type-discr-keys(argument, generic-names, is-pattern, out)
+    miss
+      out.push(make-discr-key('*', 0))
+
+task encode-instance-discr-path
+  take masks
+    like hash
+      like text
+      like mask-meta
+  take entry, like instance-meta
+
+  like list, like discr-key
+
+  mark private
+
+  flex generic-names, make hash
+  walk entry.generics
+    take parameter
+    generic-names.set(parameter.name, true)
+  flex path, make list
+  firm mode-zero, param-mode-from-masks(masks, entry.mask, 0)
+
+  fork test, is-equal(mode-zero, 'out')
+    hold
+      path.push(make-discr-key('*', 0))
+    miss
+      firm target-type
+        make type.named
+          bind name, entry.target
+          bind args, entry.target-args
+      append-type-discr-keys(target-type, generic-names, true, path)
+  flex mask-arg-index, 0
+  walk entry.mask-args
+    take argument
+    firm arg-mode, param-mode-from-masks(masks, entry.mask, add(mask-arg-index, 1))
+    fork test, is-equal(arg-mode, 'out')
+      hold
+        path.push(make-discr-key('*', 0))
+      miss
+        append-type-discr-keys(argument, generic-names, true, path)
+    save mask-arg-index, add(mask-arg-index, 1)
+  back path
+
+task encode-goal-discr-path
+  take table, like search-table
+  take goal, like instance-goal
+
+  like list, like discr-key
+
+  mark private
+
+  firm empty-generics, make hash
+  flex path, make list
+  flex index, 0
+
+  walk goal.args
+    take argument
+    firm mode, param-mode-at(table, goal.mask, index)
+    fork test
+      or is-equal(mode, 'out')
+        and(is-equal(mode, 'semi-out'), is-open-type(argument))
+      hold
+        path.push(make-discr-key('*', 0))
+      miss
+        append-type-discr-keys(argument, empty-generics, false, path)
+    save index, add(index, 1)
+  back path
+
+task insert-instance-discr-path
+  take top, like instance-discr-node
+  take path, like list, like discr-key
+  take sorted-index, like number
+
+  mark private
+
+  flex cursor, top
+  walk path
+    take token
+    fork test, is-equal(token.label, '*')
+      hold
+        sift cursor.wildcard
+          case some
+            link existing-wildcard
+            save cursor, existing-wildcard
+          case none
+            firm fresh-wildcard, make-instance-discr-node(0)
+            save cursor.wildcard, make some, fresh-wildcard
+            save cursor, fresh-wildcard
+      miss
+        fork test, not(cursor.children.has(token.label))
+          hold
+            cursor.children.set(token.label, make-instance-discr-node(token.arity))
+        save cursor, cursor.children.get(token.label)
+  cursor.entries.push(sorted-index)
+
+task skip-discr-subterm
+  take path, like list, like discr-key
+  take start, like number
+
+  like number
+
+  mark private
+
+  flex remaining, 1
+  flex cursor, start
+
+  walk test
+    hook test, and(is-above(remaining, 0), is-below(cursor, path.length))
+    hook hold
+      firm token, get(path, cursor)
+      save remaining, add(subtract(remaining, 1), token.arity)
+      save cursor, add(cursor, 1)
+  back cursor
+
+task strip-arity-suffix
+  take label, like text
+
+  like text
+
+  mark private
+
+  flex index, subtract(label.length, 1)
+  walk test
+    hook test, is-minimum(index, 0)
+    hook hold
+      fork test, is-equal(substring(label, index, add(index, 1)), '#')
+        hold
+          back substring(label, 0, index)
+      save index, subtract(index, 1)
+  back label
+
+task query-instance-discr-skip-trie
+  take node, like instance-discr-node
+  take remaining-slots, like number
+  take path, like list, like discr-key
+  take next-position, like number
+  take seen
+    like hash
+      like number
+      like boolean
+  take out, like list, like number
+
+  mark private
+
+  fork test, is-equal(remaining-slots, 0)
+    hold
+      query-instance-discr(node, path, next-position, seen, out)
+      back
+  sift node.wildcard
+    case some
+      link wild-child
+      query-instance-discr-skip-trie(wild-child, subtract(remaining-slots, 1), path, next-position, seen, out)
+    case none
+      flex skip-none, 0
+  walk node.children.keys()
+    take child-label
+    firm child, node.children.get(child-label)
+    firm next-slots, add(subtract(remaining-slots, 1), child.edge-arity)
+    query-instance-discr-skip-trie(child, next-slots, path, next-position, seen, out)
+
+task query-instance-discr
+  take node, like instance-discr-node
+  take path, like list, like discr-key
+  take position, like number
+  take seen
+    like hash
+      like number
+      like boolean
+  take out, like list, like number
+
+  mark private
+
+  fork test, is-minimum(position, path.length)
+    hold
+      walk node.entries
+        take entry-index
+        fork test, not(seen.has(entry-index))
+          hold
+            seen.set(entry-index, true)
+            out.push(entry-index)
+      back
+  firm token, get(path, position)
+  # wildcard pattern matches any subterm in the query (arity-aware skip)
+  sift node.wildcard
+    case some
+      link wild-child
+      firm skipped, skip-discr-subterm(path, position)
+      query-instance-discr(wild-child, path, skipped, seen, out)
+    case none
+      flex no-wild, 0
+  # open query token (`*`) matches any single subterm stored in the trie
+  fork test, is-equal(token.label, '*')
+    hold
+      walk node.children.keys()
+        take child-label
+        firm child, node.children.get(child-label)
+        query-instance-discr-skip-trie(child, child.edge-arity, path, add(position, 1), seen, out)
+      back
+  # exact key match at this level
+  fork test, node.children.has(token.label)
+    hold
+      query-instance-discr(node.children.get(token.label), path, add(position, 1), seen, out)
+  # unparameterized container fallback (`ctor:name#0` matches `ctor:name#k`)
+  fork test, is-above(token.arity, 0)
+    hold
+      firm zero-label, '{strip-arity-suffix(token.label)}#0'
+      fork test, node.children.has(zero-label)
+        hold
+          firm skipped, skip-discr-subterm(path, position)
+          query-instance-discr(node.children.get(zero-label), path, skipped, seen, out)
+
+task sort-ascending-numbers
+  take values, like list, like number
+
+  like list, like number
+
+  mark private
+
+  flex sorted, make list
+  walk values
+    take item
+    flex inserted, false
+    flex next-list, make list
+    walk sorted
+      take existing
+      fork test, and(not(inserted), is-below(item, existing))
+        hold
+          next-list.push(item)
+          save inserted, true
+      next-list.push(existing)
+    fork test, not(inserted)
+      hold
+        next-list.push(item)
+    save sorted, next-list
+  back sorted
+
+# public multi-level DiscrTree candidate lookup returning sorted instance indices
+# in exact descending priority + specificity + declaration order
+task instance-discr-candidates
+  take table, like search-table
+  take goal, like instance-goal
+
+  like list, like number
+
+  flex empty, make list
+
+  fork test, or(is-equal(goal.args.length, 0), not(table.instances-discr-tree.has(goal.mask)))
+    hold
+      back empty
+  firm mask-tree, table.instances-discr-tree.get(goal.mask)
+  firm goal-path, encode-goal-discr-path(table, goal)
+  flex seen, make hash
+  flex collected, make list
+  query-instance-discr(mask-tree, goal-path, 0, seen, collected)
+  back sort-ascending-numbers(collected)
+
 task candidate-instance-indices
   take table, like search-table
   take goal, like instance-goal
@@ -355,35 +762,7 @@ task candidate-instance-indices
 
   mark private
 
-  flex empty, make list
-
-  fork test, or(is-equal(goal.args.length, 0), not(table.instances-by-mask.has(goal.mask)))
-    hold
-      back empty
-  flex mode-zero, param-mode-at(table, goal.mask, 0)
-  flex first-argument, get(goal.args, 0)
-
-  fork test
-    or is-equal(mode-zero, 'out')
-      and(is-equal(mode-zero, 'semi-out'), is-open-type(first-argument))
-    hold
-      back table.instances-by-mask.get(goal.mask)
-  flex wildcard-key, '{goal.mask}|*'
-  flex wildcard-indices, empty
-
-  fork test, table.instances-by-head.has(wildcard-key)
-    hold
-      save wildcard-indices, table.instances-by-head.get(wildcard-key)
-  sift canonical-goal-head(first-argument)
-    case some
-      link head-name
-      flex head-key, '{goal.mask}|{head-name}'
-      fork test, table.instances-by-head.has(head-key)
-        hold
-          back merge-ascending-indices(table.instances-by-head.get(head-key), wildcard-indices)
-      back wildcard-indices
-    case none
-      back wildcard-indices
+  back instance-discr-candidates(table, goal)
 
 # ---- table construction ----
 task build-search-table
@@ -505,6 +884,7 @@ task build-search-table
     save sorted, next-list
   flex instances-by-mask, make hash
   flex instances-by-head, make hash
+  flex instances-discr-tree, make hash
 
   walk sorted
     take entry
@@ -514,6 +894,11 @@ task build-search-table
         flex mask-bucket, make list
         save instances-by-mask.{entry.mask}, mask-bucket
     push(instances-by-mask.get(entry.mask), sorted-index)
+    fork test, not(instances-discr-tree.has(entry.mask))
+      hold
+        instances-discr-tree.set(entry.mask, make-instance-discr-node(0))
+    firm entry-path, encode-instance-discr-path(masks, entry)
+    insert-instance-discr-path(instances-discr-tree.get(entry.mask), entry-path, sorted-index)
     flex head-key, '{entry.mask}|{canonical-target-head(entry.target)}'
     fork test, instance-is-head-wildcard(masks, entry)
       hold
@@ -529,6 +914,7 @@ task build-search-table
       bind instances, sorted
       bind instances-by-mask, instances-by-mask
       bind instances-by-head, instances-by-head
+      bind instances-discr-tree, instances-discr-tree
       bind children-of, children-of
       bind cache, make hash
       bind active, make hash

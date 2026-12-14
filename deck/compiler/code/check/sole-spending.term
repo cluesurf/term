@@ -87,7 +87,45 @@ load ../compile/node-reach
 load ./effects
   find raise-sets-of
 
+load ./sole-holding
+  find sole-field-inventory
+  find collect-sole-field-inventory
+  find form-sole-fields
+  find form-linear-fields
+  find field-is-sole-in
+
+load ./parallel
+  find parallel-escape-summary
+  find collect-parallel-escape-summary
+  find binding-concurrent-escape-count
+
+# Pass 1 per-task ownership/move/loan/capture summary for the two-pass `sole`
+# typestate engine.
+form task-ownership-summary
+  link task-name, like text
+  link consumed-parameters, like list, like number
+  link loaned-parameters, like list, like number
+  link mutably-loaned-parameters, like list, like number
+  link partial-moved-fields, like list, like text
+  link closure-capture-count, like number
+  link loop-count, like number
+  link concurrent-escapes, like list, like text
+
+form program-typestate-summary
+  link field-inventory, like sole-field-inventory
+  link parallel-escapes, like parallel-escape-summary
+  link tasks
+    like hash
+      like text
+      like task-ownership-summary
+
+form typestate-analysis-result
+  link ok, like boolean
+  link summary, like program-typestate-summary
+  link diagnostics, like list, like diagnostic
+
 # the ownership and borrow state of one name on one path:
+#
 # - count: consuming uses so far (0 or >= 1)
 # - first: span of the first consuming use
 # - depth: loop depth the name was bound at
@@ -102,6 +140,8 @@ load ./effects
 # - loan-span: where a loan was taken (for active-loan conflict diagnostics)
 # - decl-span: where a linear binding was declared (for unused-drop diagnostics)
 # - sort: human-readable type name for diagnostics
+# - moved-fields: record fields moved out individually by partial field moves
+# - field-first: span where each partially-moved field was first moved out
 form sole-slot
   link count, like number
   link first, like maybe, like span
@@ -115,6 +155,11 @@ form sole-slot
   link loan-span, like maybe, like span
   link decl-span, like maybe, like span
   link sort, like text
+  link moved-fields, like list, like text
+  link field-first
+    like hash
+      like text
+      like span
 
 form sole-var
   link name, like text
@@ -178,6 +223,8 @@ form sole-forms
     like hash
       like text
       like boolean
+  link field-inventory, like sole-field-inventory
+  link parallel-escapes, like parallel-escape-summary
 
 # the refusals so far, in order, and the keys already told
 form sole-found
@@ -197,6 +244,7 @@ form sole-walk
   link forms, like sole-forms
   link found, like sole-found
   link from, like text
+  link task-name, like text
   link parallel-depth, like number
   link loop-depths
     like hash
@@ -331,6 +379,77 @@ task local-loan-owners
             push(result, owner)
   back result
 
+task clone-span-hash
+  take source
+    like hash
+      like text
+      like span
+
+  like hash
+    like text
+    like span
+
+  mark private
+
+  flex copied, make hash
+  walk source.keys()
+    take key
+    save copied.{key}, source.get(key)
+  back copied
+
+task merge-span-hashes
+  take left
+    like hash
+      like text
+      like span
+  take right
+    like hash
+      like text
+      like span
+
+  like hash
+    like text
+    like span
+
+  mark private
+
+  flex merged, clone-span-hash(left)
+  walk right.keys()
+    take key
+    fork test, not(merged.has(key))
+      hold
+        save merged.{key}, right.get(key)
+  back merged
+
+task copy-text-list
+  take source, like list, like text
+
+  like list, like text
+
+  mark private
+
+  flex copied, make list
+  walk source
+    take item
+    copied.push(item)
+  back copied
+
+task remove-text-item
+  take source, like list, like text
+  take unwanted, like text
+
+  like list, like text
+
+  mark private
+
+  flex filtered, make list
+  walk source
+    take item
+    fork test, is-unequal(item, unwanted)
+      hold
+        filtered.push(item)
+  back filtered
+
 task make-slot-with-owners
   take depth, like number
   take linear, like boolean
@@ -359,6 +478,8 @@ task make-slot-with-owners
       bind loan-span, loan-span
       bind decl-span, decl-span
       bind sort, sort
+      bind moved-fields, make list
+      bind field-first, make hash
 
 task make-slot
   take depth, like number
@@ -651,25 +772,39 @@ task check-linear-exit
       and and(slot.linear, is-minimum(slot.depth, min-depth))
         and(is-equal(slot.count, 0), is-equal(slot.loan-of, ''))
       hold
-        flex at, exit-span
-        sift slot.decl-span
-          case some
-            link declared
-            save at, declared
-          case none
-            flex nothing, 0
-        flex here, with-file(at, from)
-        flex message
-          'linear value "{entry.name}" (mult 1 {slot.sort}) must be used exactly once and was dropped unused'
-        flex hint
-          'consume "{entry.name}" before leaving scope on every path'
-        flex kind, make sole-reused
-        tell-once walk-in.found
-          entry.name
-          'unused-linear'
-          from
-          here
-          single-refusal(kind, from, here, message, hint)
+        flex all-linear-fields-moved, false
+        fork test, is-above(slot.moved-fields.length, 0)
+          hold
+            flex required-fields, form-linear-fields(walk-in.forms.field-inventory, slot.sort)
+            fork test, is-above(required-fields.length, 0)
+              hold
+                save all-linear-fields-moved, true
+                walk required-fields
+                  take required-field
+                  fork test, not(slot.moved-fields.contains(required-field))
+                    hold
+                      save all-linear-fields-moved, false
+        fork test, not(all-linear-fields-moved)
+          hold
+            flex at, exit-span
+            sift slot.decl-span
+              case some
+                link declared
+                save at, declared
+              case none
+                flex nothing, 0
+            flex here, with-file(at, from)
+            flex message
+              'linear value "{entry.name}" (mult 1 {slot.sort}) must be used exactly once and was dropped unused'
+            flex hint
+              'consume "{entry.name}" before leaving scope on every path'
+            flex kind, make sole-reused
+            tell-once walk-in.found
+              entry.name
+              'unused-linear'
+              from
+              here
+              single-refusal(kind, from, here, message, hint)
 
 # merge two live branch slots for the same binding:
 # - count takes the maximum across branches (affine max, never sum)
@@ -745,6 +880,8 @@ task merge-slots
       fork test, is-unequal(right.sort, '')
         hold
           save merged-sort, right.sort
+  flex merged-moved-fields, union-text-lists(left.moved-fields, right.moved-fields)
+  flex merged-field-first, merge-span-hashes(left.field-first, right.field-first)
   back
     make sole-slot
       bind count, merged-count
@@ -759,6 +896,8 @@ task merge-slots
       bind loan-span, merged-loan-span
       bind decl-span, left.decl-span
       bind sort, merged-sort
+      bind moved-fields, merged-moved-fields
+      bind field-first, merged-field-first
 
 # the paths meet:
 # - for affine (`mark sole`) bindings: each name carries the maximum uses of any
@@ -853,6 +992,42 @@ task join-paths-checked
                   from
                   here
                   single-refusal(kind, from, here, message, hint)
+              miss
+                # check field-level linear agreement when individual linear fields are moved in branches
+                flex linear-fields, form-linear-fields(walk-in.forms.field-inventory, pre.sort)
+                walk linear-fields
+                  take linear-field
+                  fork test, not(pre.moved-fields.contains(linear-field))
+                    hold
+                      flex field-moved-arm, false
+                      flex field-kept-arm, false
+                      walk live-arms
+                        take arm
+                        sift slot-on(arm, entry.name)
+                          case some
+                            link after-slot
+                            fork test, or(is-above(after-slot.count, 0), after-slot.moved-fields.contains(linear-field))
+                              hold
+                                save field-moved-arm, true
+                              miss
+                                save field-kept-arm, true
+                          case none
+                            save field-kept-arm, true
+                      fork test, and(field-moved-arm, field-kept-arm)
+                        hold
+                          flex from, walk-in.from
+                          flex here, with-file(branch-span, from)
+                          flex message
+                            'linear field "{entry.name}.{linear-field}" is moved in one branch but left unmoved in another branch'
+                          flex hint
+                            'move "{entry.name}.{linear-field}" in every live branch, or move it after the branch completes'
+                          flex kind, make sole-reused
+                          tell-once walk-in.found
+                            '{entry.name}.{linear-field}'
+                            'linear-field-branch'
+                            from
+                            here
+                            single-refusal(kind, from, here, message, hint)
   flex vars, make list
 
   walk order
@@ -930,6 +1105,21 @@ task is-loan-mut-type
     case none
       back false
 
+task is-session-endpoint-name
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or is-equal(name, 'session-send')
+      or is-equal(name, 'session-receive')
+        or is-equal(name, 'session-offer')
+          or is-equal(name, 'session-select')
+            or is-equal(name, 'session-end')
+              or(is-equal(name, 'session-endpoint'), is-equal(name, 'mpst-role'))
+
 task is-linear-carrier
   take name, like text
   take arg-count, like number
@@ -938,6 +1128,9 @@ task is-linear-carrier
 
   mark private
 
+  fork test, is-session-endpoint-name(name)
+    hold
+      back true
   fork test, is-equal(arg-count, 0)
     hold
       back false
@@ -1597,6 +1790,8 @@ task release-dead-loans
             bind loan-span, slot.loan-span
             bind decl-span, slot.decl-span
             bind sort, slot.sort
+            bind moved-fields, slot.moved-fields
+            bind field-first, slot.field-first
         push(vars, make sole-var, bind(name, entry.name), bind(slot, freed))
       miss
         push(vars, entry)
@@ -1632,6 +1827,25 @@ task check-take-loan
   touch-variable(walk-in, path, owner, at, given)
   flex from, walk-in.from
   flex here, with-file(at, from)
+  sift slot-on(path, owner)
+    case some
+      link owner-slot
+      fork test, is-above(owner-slot.moved-fields.length, 0)
+        hold
+          flex first-moved, get(owner-slot.moved-fields, 0)
+          flex kind, make sole-reused
+          flex message
+            '"{owner}" is partially moved (field "{first-moved}" was already moved) and cannot be loaned as a whole'
+          flex hint
+            're-initialize "{owner}.{first-moved}" or borrow an unmoved field instead'
+          tell-once walk-in.found
+            owner
+            'partial-move-loan'
+            from
+            here
+            single-refusal(kind, from, here, message, hint)
+    case none
+      flex no-owner-slot, 0
   # a mutable loan conflicts with ANY active loan (shared or mutable);
   # a shared loan conflicts with an active mutable loan
   flex conflict, active-loan-of(path, owner, not(is-mut))
@@ -1937,6 +2151,23 @@ task spend-variable
         here
         reused-refusal(name, from, here, earlier, message, hint)
     case none
+      fork test, is-above(slot.moved-fields.length, 0)
+        hold
+          flex first-moved, get(slot.moved-fields, 0)
+          flex moved-span, at
+          fork test, slot.field-first.has(first-moved)
+            hold
+              save moved-span, slot.field-first.get(first-moved)
+          flex message
+            '"{name}" is partially moved (field "{first-moved}" was moved at line {add(moved-span.start.line, 1)}) and cannot be handed on as a whole'
+          flex hint
+            'move remaining fields individually or re-initialize "{name}.{first-moved}" before moving "{name}"'
+          tell-once walk-in.found
+            name
+            'partial-move-whole'
+            from
+            here
+            reused-refusal(name, from, here, moved-span, message, hint)
       fork test, is-above(depth, slot.depth)
         hold
           flex message
@@ -1975,6 +2206,8 @@ task spend-variable
       bind loan-span, slot.loan-span
       bind decl-span, slot.decl-span
       bind sort, sort
+      bind moved-fields, slot.moved-fields
+      bind field-first, slot.field-first
   flex updated, with-slot(path, name, spent)
   back
     with-last
@@ -1985,6 +2218,238 @@ task spend-variable
       false
       make none
       sort
+
+# Pass 2 field-level partial move: moving a sole field `owner.field` marks only
+# that field as moved on `owner` so sibling unmoved fields (both copyable fields
+# and other still-initialized sole fields) remain accessible, while a second read
+# or move of the moved field or a whole move of `owner` is refused unless
+# `owner.field` is cleanly re-initialized.
+task record-partial-field-move
+  take walk-in, like sole-walk
+  take path, like sole-path
+  take owner, like text
+  take field-name, like text
+  take at, like span
+  take given, like maybe, like type
+  take depth, like number
+
+  like sole-path
+
+  mark private
+
+  fork test, path.dead
+    hold
+      back path
+  flex slot, fresh-slot(0)
+  sift slot-on(path, owner)
+    case some
+      link bound
+      save slot, bound
+    case none
+      flex no-slot, 0
+  flex from, walk-in.from
+  flex here, with-file(at, from)
+  flex sort, sole-type-name(given)
+
+  # cannot partially move out of a borrowed loan
+  fork test, is-unequal(slot.loan-of, '')
+    hold
+      flex message
+        'cannot move sole field "{field-name}" out of borrowed `loan` "{owner}"'
+      flex hint
+        'read copyable fields or borrow the field instead of moving out of a `loan`'
+      flex kind, make sole-reused
+      tell-once walk-in.found
+        owner
+        'loan-field-move'
+        from
+        here
+        single-refusal(kind, from, here, message, hint)
+      back path
+
+  # cannot move a field while a scoped loan of the owner is active
+  flex lender, active-loan-of(path, owner, false)
+  fork test, is-unequal(lender, '')
+    hold
+      flex message
+        'field "{field-name}" of "{owner}" cannot be moved while scoped loan "{lender}" is still active'
+      flex hint
+        'finish using "{lender}" before moving fields out of "{owner}"'
+      flex kind, make sole-reused
+      tell-once walk-in.found
+        owner
+        'active-loan-field-move'
+        from
+        here
+        single-refusal(kind, from, here, message, hint)
+
+  # whole owner already moved
+  sift slot.first
+    case some
+      link earlier
+      flex message
+        'field "{field-name}" of "{owner}" cannot be moved after "{owner}" was already handed on at line {add(earlier.start.line, 1)}'
+      flex hint
+        'move individual fields before handing "{owner}" on as a whole'
+      tell-once walk-in.found
+        '{owner}.{field-name}'
+        'reused-after-whole-move'
+        from
+        here
+        reused-refusal(owner, from, here, earlier, message, hint)
+      back path
+    case none
+      flex owner-alive, 0
+
+  # field already moved
+  fork test, slot.moved-fields.contains(field-name)
+    hold
+      flex earlier, at
+      fork test, slot.field-first.has(field-name)
+        hold
+          save earlier, slot.field-first.get(field-name)
+      flex message
+        'field "{field-name}" of "{owner}" ({sort}) was already moved at line {add(earlier.start.line, 1)}'
+      flex hint
+        're-initialize "{owner}.{field-name}" before using it again, or move another still-initialized field'
+      tell-once walk-in.found
+        '{owner}.{field-name}'
+        'field-reused'
+        from
+        here
+        reused-refusal('{owner}.{field-name}', from, here, earlier, message, hint)
+      back path
+
+  # moving a field of an outer owner inside a loop would double-move on the second turn
+  fork test, is-above(depth, slot.depth)
+    hold
+      flex message
+        'field "{field-name}" of "{owner}" bound outside this walk cannot be moved inside a loop that may run twice'
+      flex hint
+        'create "{owner}" inside the loop, or re-initialize "{owner}.{field-name}" before the next iteration'
+      flex kind, make sole-reused
+      tell-once walk-in.found
+        '{owner}.{field-name}'
+        'field-loop-move'
+        from
+        here
+        single-refusal(kind, from, here, message, hint)
+
+  flex next-moved, copy-text-list(slot.moved-fields)
+  next-moved.push(field-name)
+  flex next-first, clone-span-hash(slot.field-first)
+  save next-first.{field-name}, at
+  flex updated-slot
+    make sole-slot
+      bind count, slot.count
+      bind first, slot.first
+      bind depth, slot.depth
+      bind linear, slot.linear
+      bind oneshot, slot.oneshot
+      bind loan-of, slot.loan-of
+      bind loan-owners, slot.loan-owners
+      bind loan-mut, slot.loan-mut
+      bind loan-released, slot.loan-released
+      bind loan-span, slot.loan-span
+      bind decl-span, slot.decl-span
+      bind sort, slot.sort
+      bind moved-fields, next-moved
+      bind field-first, next-first
+  back
+    with-last
+      with-slot(path, owner, updated-slot)
+      false
+      is-linear-type(given, walk-in.forms)
+      ''
+      false
+      make none
+      sort
+
+# Pass 2 field-level read check: reading a still-initialized sibling field on a
+# partially moved record is allowed, while reading an already-moved field or a
+# wholly moved record is refused.
+task touch-field-read
+  take walk-in, like sole-walk
+  take path, like sole-path
+  take owner, like text
+  take field-name, like text
+  take at, like span
+  take given, like maybe, like type
+
+  like void
+
+  mark private
+
+  fork test, path.dead
+    hold
+      back
+  touch-variable(walk-in, path, owner, at, given)
+  sift slot-on(path, owner)
+    case some
+      link bound
+      fork test, bound.moved-fields.contains(field-name)
+        hold
+          flex from, walk-in.from
+          flex here, with-file(at, from)
+          flex earlier, at
+          fork test, bound.field-first.has(field-name)
+            hold
+              save earlier, bound.field-first.get(field-name)
+          flex message
+            'field "{field-name}" of "{owner}" cannot be read after it was moved at line {add(earlier.start.line, 1)}'
+          flex hint
+            'read "{owner}.{field-name}" before moving it, or re-initialize it first'
+          tell-once walk-in.found
+            '{owner}.{field-name}'
+            'field-read-after-move'
+            from
+            here
+            reused-refusal('{owner}.{field-name}', from, here, earlier, message, hint)
+    case none
+      back
+
+# Pass 2 clean re-initialization: assigning a fresh value to `owner.field`
+# restores `field` from `moved-fields`, allowing it (and `owner` once all moved
+# fields are restored) to be used again.
+task reinitialize-moved-field
+  take path, like sole-path
+  take owner, like text
+  take field-name, like text
+
+  like sole-path
+
+  mark private
+
+  sift slot-on(path, owner)
+    case some
+      link bound
+      fork test, and(is-equal(bound.count, 0), bound.moved-fields.contains(field-name))
+        hold
+          flex next-moved, remove-text-item(bound.moved-fields, field-name)
+          flex next-first, clone-span-hash(bound.field-first)
+          fork test, next-first.has(field-name)
+            hold
+              next-first.remove(field-name)
+          flex restored
+            make sole-slot
+              bind count, bound.count
+              bind first, bound.first
+              bind depth, bound.depth
+              bind linear, bound.linear
+              bind oneshot, bound.oneshot
+              bind loan-of, bound.loan-of
+              bind loan-owners, bound.loan-owners
+              bind loan-mut, bound.loan-mut
+              bind loan-released, bound.loan-released
+              bind loan-span, bound.loan-span
+              bind decl-span, bound.decl-span
+              bind sort, bound.sort
+              bind moved-fields, next-moved
+              bind field-first, next-first
+          back with-slot(path, owner, restored)
+    case none
+      back path
+  back path
 
 # a read that hands nothing on (a plain field, a match, a loan borrow) is still a
 # use of a value already handed on: what was moved is gone, as on Rust
@@ -3309,6 +3774,41 @@ task spend-expression
             single-refusal(kind, from, here, message, hint)
           back at
       flex target-is-carrier, is-linear-carrier-type(expression-type(target))
+      flex direct-owner, direct-variable-name(target)
+      flex has-dynamic-index, false
+      sift index
+        case some
+          save has-dynamic-index, true
+        case none
+          flex no-dynamic-index, 0
+      # Field-level partial move on a direct owned record variable (`bundle.first`):
+      # moves only `member-name` while keeping sibling unmoved fields usable.
+      fork test
+        and
+          and(is-unequal(direct-owner, ''), not(has-dynamic-index))
+          and(not(target-is-loan), not(target-is-carrier))
+        hold
+          flex field-is-sole-move, and(consuming, is-sole-type(given, forms))
+          fork test, field-is-sole-move
+            hold
+              flex moved-after
+                record-partial-field-move walk-in
+                  at
+                  direct-owner
+                  member-name
+                  expression-span(node)
+                  given
+                  depth
+              fork test, is-loan-type(given)
+                hold
+                  back moved-after
+              back clear-last(moved-after)
+            miss
+              touch-field-read(walk-in, at, direct-owner, member-name, expression-span(node), given)
+              fork test, is-loan-type(given)
+                hold
+                  back at
+              back clear-last(at)
       flex member-after
         spend-expression walk-in
           at
@@ -3936,11 +4436,11 @@ task spend-statement
           sort
       back bind-let-slot(walk-in, clear-last(at), bound, slot, let-span)
     case assign
-      link target
+      link target, name assign-target
       link op
       link value
       link span, name assign-span
-      sift target
+      sift assign-target
         case variable
           link name, name assigned
           save at, spend-expression(walk-in, at, value, true, depth)
@@ -4008,10 +4508,13 @@ task spend-statement
               sole-type-name(val-type)
           back with-slot(clear-last(at), assigned, slot)
         case member
+          link target, name field-owner-expression
+          link name, name assigned-field-name
+          link index, name assigned-field-index
           save at, spend-container-element(walk-in, at, value, 'container', depth)
-          save at, spend-member-indices(walk-in, at, target, depth)
-          flex root, root-var-name(target)
-          flex root-type, root-var-type(target)
+          save at, spend-member-indices(walk-in, at, assign-target, depth)
+          flex root, root-var-name(assign-target)
+          flex root-type, root-var-type(assign-target)
 
           fork test, is-unequal(root, '')
             hold
@@ -4077,6 +4580,17 @@ task spend-statement
                         from
                         here
                         single-refusal(kind, from, here, message, hint)
+
+          flex is-direct-field, true
+          sift assigned-field-index
+            case some
+              save is-direct-field, false
+            case none
+              flex no-assigned-index, 0
+          flex direct-field-owner, direct-variable-name(field-owner-expression)
+          fork test, and(is-direct-field, is-unequal(direct-field-owner, ''))
+            hold
+              save at, reinitialize-moved-field(at, direct-field-owner, assigned-field-name)
 
           back clear-last(at)
         miss
@@ -4240,6 +4754,7 @@ task spend-statement
               bind forms, walk-in.forms
               bind found, walk-in.found
               bind from, walk-in.from
+              bind task-name, walk-in.task-name
               bind parallel-depth, walk-in.parallel-depth
               bind loop-depths, next-depths
               bind result-type, walk-in.result-type
@@ -4318,6 +4833,7 @@ task spend-statement
               bind forms, walk-in.forms
               bind found, walk-in.found
               bind from, walk-in.from
+              bind task-name, walk-in.task-name
               bind parallel-depth, next-parallel
               bind loop-depths, next-depths
               bind result-type, walk-in.result-type
@@ -4458,6 +4974,7 @@ task spend-statement
           bind forms, walk-in.forms
           bind found, walk-in.found
           bind from, walk-in.from
+          bind task-name, walk-in.task-name
           bind parallel-depth, walk-in.parallel-depth
           bind loop-depths, walk-in.loop-depths
           bind result-type, walk-in.result-type
@@ -4961,6 +5478,8 @@ task spend-closure
           bind loan-span, make none
           bind decl-span, make some, closure-span
           bind sort, 'one-shot task'
+          bind moved-fields, make list
+          bind field-first, make hash
       save inner-start, with-slot(inner-start, self-name, self-slot)
   flex inner-walk
     make sole-walk
@@ -4972,6 +5491,7 @@ task spend-closure
       bind result-type, closure-result
       bind guard-throws, make none
       bind guard-outer-names, make hash
+      bind task-name, walk-in.task-name
   spend-body-with(inner-walk, body, inner-start, closure-span)
 
   fork test, any-captured
@@ -5188,10 +5708,203 @@ task body-uses-tracked
 
   back false
 
-task check-sole-uses
+task append-unique-number
+  take items, like list, like number
+  take value, like number
+
+  like void
+
+  mark private
+
+  walk items
+    take existing
+    fork test, is-equal(existing, value)
+      hold
+        back
+  items.push(value)
+
+task append-unique-text
+  take items, like list, like text
+  take value, like text
+
+  like void
+
+  mark private
+
+  fork test, not(items.contains(value))
+    hold
+      items.push(value)
+
+# Pass 1: collect per-task ownership, partial field-move, closure-capture, loop,
+# and parallel send/sync escape summaries before Pass 2 flow-sensitive checking.
+task collect-typestate-summary
   take program, like list, like statement
   take file, like text
-  like list, like diagnostic
+  take forms, like sole-forms
+
+  like program-typestate-summary
+
+  flex task-summaries, make hash
+  flex escapes, forms.parallel-escapes
+
+  walk program
+    take top-statement
+    sift top-statement
+      case function
+        link name, name task-name
+        link params, name task-parameters
+        link body, name task-body
+        link stub, name is-stub
+        fork test, is-stub
+          hold
+            turn next
+
+        flex parameter-index, make hash
+        flex parameter-types, make hash
+        flex consumed-parameters, make list
+        flex loaned-parameters, make list
+        flex mutably-loaned-parameters, make list
+        flex partial-moved-fields, make list
+        flex closure-capture-count, 0
+        flex loop-count, 0
+        flex concurrent-escapes, make list
+
+        flex position, 0
+        walk task-parameters
+          take parameter
+          save parameter-index.{parameter.name}, position
+          save parameter-types.{parameter.name}, parameter.type
+          fork test, is-loan-mut-type(parameter.type)
+            hold
+              append-unique-number(mutably-loaned-parameters, position)
+            miss
+              fork test, is-loan-type(parameter.type)
+                hold
+                  append-unique-number(loaned-parameters, position)
+          save position, add(position, 1)
+
+        flex reached, reach-statements(task-body, skipped-keys())
+
+        walk reached.statements
+          take inner-statement
+          sift inner-statement
+            case while
+              save loop-count, add(loop-count, 1)
+            case for-each
+              save loop-count, add(loop-count, 1)
+            case function
+              save closure-capture-count, add(closure-capture-count, 1)
+            miss turn next
+
+        walk reached.expressions
+          take inner-expression
+          sift inner-expression
+            case closure
+              save closure-capture-count, add(closure-capture-count, 1)
+            case member
+              link target, name member-target
+              link name, name member-field
+              link type, name member-type
+              sift member-target
+                case variable
+                  link name, name owner-name
+                  link type, name owner-type
+                  flex owner-sort, sole-type-name(owner-type)
+                  flex field-moves
+                    or is-sole-type(member-type, forms)
+                      field-is-sole-in(forms.field-inventory, owner-sort, member-field)
+                  fork test, field-moves
+                    hold
+                      append-unique-text(partial-moved-fields, '{owner-name}.{member-field}')
+                miss turn next
+            case call
+              link callee, name call-callee
+              link args, name call-arguments
+              flex called-name, callee-name(call-callee)
+              flex is-loan-call, or(is-equal(called-name, 'loan'), is-equal(called-name, 'borrow'))
+              flex is-loan-mut-call, or(is-equal(called-name, 'loan-mut'), is-equal(called-name, 'borrow-mut'))
+              walk call-arguments
+                take argument
+                sift argument
+                  case variable
+                    link name, name argument-name
+                    fork test, parameter-index.has(argument-name)
+                      hold
+                        flex index-value, parameter-index.get(argument-name)
+                        fork test, is-loan-mut-call
+                          hold
+                            append-unique-number(mutably-loaned-parameters, index-value)
+                          miss
+                            fork test, is-loan-call
+                              hold
+                                append-unique-number(loaned-parameters, index-value)
+                              miss
+                                fork test, is-sole-type(parameter-types.get(argument-name), forms)
+                                  hold
+                                    append-unique-number(consumed-parameters, index-value)
+                  miss turn next
+            miss turn next
+
+        walk reached.statements
+          take inner-statement
+          sift inner-statement
+            case return
+              link value, name return-maybe
+              sift return-maybe
+                case some
+                  link returned-expression
+                  sift returned-expression
+                    case variable
+                      link name, name returned-name
+                      fork test, parameter-index.has(returned-name)
+                        hold
+                          fork test, is-sole-type(parameter-types.get(returned-name), forms)
+                            hold
+                              append-unique-number(consumed-parameters, parameter-index.get(returned-name))
+                    miss turn next
+                case none
+                  turn next
+            miss turn next
+
+        fork test, escapes.tasks.has(task-name)
+          hold
+            flex escape-entry, escapes.tasks.get(task-name)
+            walk escape-entry.escaped-bindings
+              take escaped
+              append-unique-text(concurrent-escapes, escaped.binding-name)
+
+        flex task-summary
+          make task-ownership-summary
+            bind task-name, task-name
+            bind consumed-parameters, consumed-parameters
+            bind loaned-parameters, loaned-parameters
+            bind mutably-loaned-parameters, mutably-loaned-parameters
+            bind partial-moved-fields, partial-moved-fields
+            bind closure-capture-count, closure-capture-count
+            bind loop-count, loop-count
+            bind concurrent-escapes, concurrent-escapes
+        save task-summaries.{task-name}, task-summary
+      miss turn next
+
+  back
+    make program-typestate-summary
+      bind field-inventory, forms.field-inventory
+      bind parallel-escapes, escapes
+      bind tasks, task-summaries
+
+# Two-pass `sole` typestate engine:
+#
+# - Pass 1 builds the field-ownership inventory, parallel send/sync escape
+#   summary, and per-task ownership/partial-move/closure/loop summaries.
+# - Pass 2 verifies flow-sensitive moves, loans, branches, loops, closures, and
+#   field-level partial moves/re-initializations across every task.
+task analyze-sole-typestate
+  take program, like list, like statement
+  take file, like text
+  like typestate-analysis-result
+
+  flex field-inventory, collect-sole-field-inventory(program)
+  flex parallel-escapes, collect-parallel-escape-summary(program, file)
 
   flex sole-names, make hash
   flex linear-names, make hash
@@ -5306,6 +6019,19 @@ task check-sole-uses
       miss
         flex nothing, 0
 
+  # incorporate order-independent sole/linear field ownership from Pass 1 inventory
+  walk field-inventory.forms.keys()
+    take tracked-form
+    fork test, is-above(form-sole-fields(field-inventory, tracked-form).length, 0)
+      hold
+        save sole-names.{tracked-form}, true
+        save any-tracked, true
+    fork test, is-above(form-linear-fields(field-inventory, tracked-form).length, 0)
+      hold
+        save sole-names.{tracked-form}, true
+        save linear-names.{tracked-form}, true
+        save any-tracked, true
+
   flex found
     make sole-found
       bind diagnostics, make list
@@ -5313,7 +6039,16 @@ task check-sole-uses
 
   fork test, not(any-tracked)
     hold
-      back found.diagnostics
+      flex empty-summary
+        make program-typestate-summary
+          bind field-inventory, field-inventory
+          bind parallel-escapes, parallel-escapes
+          bind tasks, make hash
+      back
+        make typestate-analysis-result
+          bind ok, true
+          bind summary, empty-summary
+          bind diagnostics, found.diagnostics
 
   # propagate async transitively so implicit await-by-default calls to tasks
   # whose body awaits are recognized as suspension points even before resolve-async
@@ -5383,11 +6118,18 @@ task check-sole-uses
       bind async-tasks, async-task-names
       bind async-docks, async-docks
       bind raising-tasks, raising-task-names
+      bind field-inventory, field-inventory
+      bind parallel-escapes, parallel-escapes
 
+  # Pass 1: collect per-task ownership, move, loan, closure, and escape summaries
+  flex summary, collect-typestate-summary(program, file, forms)
+
+  # Pass 2: verify flow-sensitive transitions across branches, loops, closures, and fields
   walk program
     take top
     sift top
       case function
+        link name, name current-task-name
         link params
         link body
         link result
@@ -5414,6 +6156,7 @@ task check-sole-uses
                 bind result-type, result
                 bind guard-throws, make none
                 bind guard-outer-names, make hash
+                bind task-name, current-task-name
             flex start, empty-path()
 
             walk params
@@ -5440,7 +6183,18 @@ task check-sole-uses
       miss
         flex nothing, 0
 
-  back found.diagnostics
+  back
+    make typestate-analysis-result
+      bind ok, is-equal(found.diagnostics.length, 0)
+      bind summary, summary
+      bind diagnostics, found.diagnostics
+
+task check-sole-uses
+  take program, like list, like statement
+  take file, like text
+  like list, like diagnostic
+
+  back analyze-sole-typestate(program, file).diagnostics
 
 # ---- generics ----
 # Composition by meet: `list<sole>`, `maybe<sole>`, `hash<K, sole>`,

@@ -146,32 +146,130 @@ form exact-val
     link flag, like boolean
   case exact-unread
 
-# optional cross-target Z3 subprocess hook, invoked ONLY when TERM_ORACLE_Z3=1
-# and strictly outside the TCB (every returned model is independently re-evaluated)
+# Optional cross-target Z3 subprocess hook, invoked ONLY when `TERM_ORACLE_Z3=1`
+# and strictly outside the TCB (every returned model is independently re-evaluated).
+# Returns `'unavailable'` cleanly when `z3` is missing or disabled (never hangs CI).
 bind run-z3-oracle, take script, like text
   like text
   case node
     role typescript
       (() => {
         try {
-          const cp = (process as any).getBuiltinModule ? (process as any).getBuiltinModule('node:child_process') : null;
-          if (!cp) return '';
-          const bin = process.env.TERM_Z3 || 'z3';
-          const r = cp.spawnSync(bin, ['-in'], { input: {script} + '\n(exit)\n', encoding: 'utf8', timeout: 500 });
-          return (r && typeof r.stdout === 'string') ? r.stdout : '';
+          if (process.env.TERM_Z3_DISABLED === '1') {
+            return 'unavailable'
+          }
+          const cp = (process as any).getBuiltinModule
+            ? (process as any).getBuiltinModule('node:child_process')
+            : null
+          if (!cp) {
+            return 'unavailable'
+          }
+          const bin = process.env.TERM_Z3 || 'z3'
+          const payload = '(push 1)\n' + {script} + '\n(pop 1)\n(exit)\n'
+          const result = cp.spawnSync(bin, ['-in', '-memory:512'], {
+            input: payload,
+            encoding: 'utf8',
+            timeout: 500,
+          })
+          if (result && result.error && result.error.code === 'ENOENT') {
+            return 'unavailable'
+          }
+          return result && typeof result.stdout === 'string'
+            ? result.stdout
+            : 'unavailable'
         } catch {
-          return '';
+          return 'unavailable'
         }
       })()
   case browser
-    text '\'\''
+    text '\'unavailable\''
   case rust
     role rust
-      { use std::io::Write; let bin = std::env::var("TERM_Z3").unwrap_or_else(|_| "z3".to_string()); match std::process::Command::new(bin).arg("-in").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn() { Ok(mut child) => { if let Some(mut inp) = child.stdin.take() { let _ = inp.write_all(({script}).as_bytes()); let _ = inp.write_all(b"\n(exit)\n"); } match child.wait_with_output() { Ok(done) => String::from_utf8_lossy(&done.stdout).into_owned(), Err(_) => String::new() } } Err(_) => String::new() } }
+      {
+        use std::io::Write;
+        if std::env::var("TERM_Z3_DISABLED").ok().as_deref() == Some("1") {
+          "unavailable".to_string()
+        } else {
+          let binary = std::env::var("TERM_Z3").unwrap_or_else(|_| "z3".to_string());
+          match std::process::Command::new(&binary)
+            .arg("-in")
+            .arg("-memory:512")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+          {
+            Ok(mut child) => {
+              if let Some(mut input) = child.stdin.take() {
+                let _ = input.write_all(b"(push 1)\n");
+                let _ = input.write_all(({script}).as_bytes());
+                let _ = input.write_all(b"\n(pop 1)\n(exit)\n");
+              }
+              match child.wait_with_output() {
+                Ok(done) => String::from_utf8_lossy(&done.stdout).into_owned(),
+                Err(_) => "unknown".to_string(),
+              }
+            }
+            Err(_) => "unavailable".to_string(),
+          }
+        }
+      }
   case swift
-    text '""'
+    role swift
+      ({ () -> String in
+        if ProcessInfo.processInfo.environment["TERM_Z3_DISABLED"] == "1" {
+          return "unavailable"
+        }
+        let binary = ProcessInfo.processInfo.environment["TERM_Z3"] ?? "z3"
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = [binary, "-in", "-memory:512"]
+        let inputPipe = Pipe()
+        let outputPipe = Pipe()
+        process.standardInput = inputPipe
+        process.standardOutput = outputPipe
+        process.standardError = FileHandle.nullDevice
+        do {
+          try process.run()
+        } catch {
+          return "unavailable"
+        }
+        let payload = "(push 1)\n" + ({script}) + "\n(pop 1)\n(exit)\n"
+        if let bytes = payload.data(using: .utf8) {
+          inputPipe.fileHandleForWriting.write(bytes)
+        }
+        try? inputPipe.fileHandleForWriting.close()
+        let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        if process.terminationStatus == 127 {
+          return "unavailable"
+        }
+        return String(decoding: outputData, as: UTF8.self)
+      })()
   case kotlin
-    text '""'
+    role kotlin
+      kotlin.run {
+        if (System.getenv("TERM_Z3_DISABLED") == "1") {
+          "unavailable"
+        } else {
+          val binary = System.getenv("TERM_Z3") ?: "z3"
+          try {
+            val process = ProcessBuilder(binary, "-in", "-memory:512")
+              .redirectError(ProcessBuilder.Redirect.DISCARD)
+              .start()
+            process.outputStream.bufferedWriter().use { writer ->
+              writer.write("(push 1)\n")
+              writer.write({script})
+              writer.write("\n(pop 1)\n(exit)\n")
+            }
+            val answer = process.inputStream.bufferedReader().readText()
+            process.waitFor()
+            answer
+          } catch (_: Exception) {
+            "unavailable"
+          }
+        }
+      }
 
 # ---- makers & tiny helpers ----
 task empty-number-map
@@ -1907,10 +2005,10 @@ task suggest-loop-invariant
       # 3c. constant sum/difference conservation from entry values
       sift exact-value(calls, pre-facts, a)
         case some
-          link va
+          link value, name va
           sift exact-value(calls, pre-facts, b)
             case some
-              link vb
+              link value, name vb
               flex sum-ab, add-linear(la, lb)
               flex sum-c, constant-linear(add(va, vb))
               push-candidate bag
@@ -1939,4 +2037,492 @@ task suggest-loop-invariant
               hold
                 push-candidate bag
                   make-candidate('{a} + {b} == {c}', two-ineqs(sum-le, sum-ge), 'cegis-sum')
+  back bag.items
+
+# ---- Role 3: Unified Untrusted Oracle Dispatch & SyGuS Hole Synthesis ----
+# Every external or search engine (`smt-query`, `cegis-search`, `proof-hammer`,
+# `model-check`, `inductive-reach`, `bounded-proof`, `lasso-check`, `sygus-hole`)
+# plugs through this boundary while staying strictly outside the TCB:
+#
+# - Positive verdicts are NEVER elevated to kernel proofs here (`verified-by-kernel`
+#   is ALWAYS false for raw oracle answers; replay must run through `certificate.term`).
+# - Counterexamples MUST pass exact `big-integer` verification (`verify-counterexample`)
+#   before being reported as verified counterexamples.
+
+form hole-example
+  link inputs
+    like hash
+      like text
+      like number
+  link expected, like number
+
+form oracle-dispatch-request
+  # 'smt-query', 'cegis-search', 'proof-hammer', 'model-check', 'inductive-reach',
+  # 'bounded-proof', 'lasso-check', or 'sygus-hole'
+  link engine, like text
+  link assumptions, like list, like inequality
+  link goal, like maybe, like expression
+  link small-tasks
+    like hash
+      like text
+      like small-task
+  link hole-variables, like list, like text
+  link hole-examples, like list, like hole-example
+  link maximum-size, like number
+
+form oracle-dispatch-verdict
+  link untrusted, like boolean
+  link verified-by-kernel, like boolean
+  link engine, like text
+  # 'counterexample-verified', 'candidate-ready', 'unavailable', or 'unknown'
+  link status, like text
+  link counterexample, like counterexample-report
+  link candidates, like list, like invariant-candidate
+  link synthesized-expression, like text
+  link reason, like text
+
+form oracle-adapter-registry
+  mark shared
+  link counterexample-adapters
+    like hash
+      like text
+      like task
+        take assumptions, like list, like inequality
+        take goal, like expression
+        like counterexample-report
+
+task make-oracle-adapter-registry
+  like oracle-adapter-registry
+
+  back
+    make oracle-adapter-registry
+      bind counterexample-adapters, make hash
+
+task register-counterexample-adapter
+  take registry, like oracle-adapter-registry
+  take engine, like text
+  take adapter
+    like task
+      take assumptions, like list, like inequality
+      take goal, like expression
+      like counterexample-report
+
+  like void
+
+  registry.counterexample-adapters.set(engine, adapter)
+
+# ---- SyGuS / CEGIS Expression Synthesis for Typed Holes (Strictly Untrusted) ----
+form hole-term
+  case hole-var
+    link name, like text
+  case hole-const
+    link value, like number
+  case hole-add
+    link left, like hole-term
+    link right, like hole-term
+  case hole-sub
+    link left, like hole-term
+    link right, like hole-term
+  case hole-min
+    link left, like hole-term
+    link right, like hole-term
+  case hole-max
+    link left, like hole-term
+    link right, like hole-term
+
+task eval-hole-term
+  take expr, like hole-term
+  take inputs
+    like hash
+      like text
+      like number
+
+  like number
+
+  mark private
+
+  sift expr
+    case hole-var
+      fork test, inputs.has(name)
+        hold
+          back inputs.get(name)
+      back 0
+    case hole-const
+      back value
+    case hole-add
+      back add(eval-hole-term(left, inputs), eval-hole-term(right, inputs))
+    case hole-sub
+      back subtract(eval-hole-term(left, inputs), eval-hole-term(right, inputs))
+    case hole-min
+      flex lv, eval-hole-term(left, inputs)
+      flex rv, eval-hole-term(right, inputs)
+      fork test, is-below(rv, lv)
+        hold
+          back rv
+      back lv
+    case hole-max
+      flex lv, eval-hole-term(left, inputs)
+      flex rv, eval-hole-term(right, inputs)
+      fork test, is-above(rv, lv)
+        hold
+          back rv
+      back lv
+
+task print-hole-term
+  take expr, like hole-term
+
+  like text
+
+  sift expr
+    case hole-var
+      back name
+    case hole-const
+      back '{value}'
+    case hole-add
+      back 'add({print-hole-term(left)}, {print-hole-term(right)})'
+    case hole-sub
+      back 'subtract({print-hole-term(left)}, {print-hole-term(right)})'
+    case hole-min
+      back 'minimum({print-hole-term(left)}, {print-hole-term(right)})'
+    case hole-max
+      back 'maximum({print-hole-term(left)}, {print-hole-term(right)})'
+
+task hole-signature
+  take expr, like hole-term
+  take examples, like list, like hole-example
+
+  like text
+
+  mark private
+
+  flex parts, empty-texts()
+
+  walk examples
+    take example
+    flex actual, eval-hole-term(expr, example.inputs)
+    parts.push('{actual}')
+  back join(parts, ',')
+
+task hole-matches-examples
+  take expr, like hole-term
+  take examples, like list, like hole-example
+
+  like boolean
+
+  mark private
+
+  walk examples
+    take example
+    fork test, is-unequal(eval-hole-term(expr, example.inputs), example.expected)
+      hold
+        back false
+  back true
+
+# Synthesize a minimal Term expression matching `examples` via bottom-up SyGuS
+# enumeration with observational-equivalence pruning. Returns an untrusted
+# `oracle-hint` whose predicate holds the candidate Term expression.
+task synthesize-typed-hole-hint
+  take variable-names, like list, like text
+  take examples, like list, like hole-example
+  take maximum-size, like number, fall 4
+
+  like oracle-hint
+
+  fork test, is-equal(examples.length, 0)
+    hold
+      back
+        make oracle-hint
+          bind kind, 'unknown'
+          bind assignments, empty-number-map()
+          bind predicate, ''
+          bind inequalities, empty-ineqs()
+          bind reason, 'no input-output examples provided for hole synthesis'
+  flex by-size
+    like list, like list, like hole-term
+    make list
+  flex seen-signatures, make hash
+  flex size-zero, like list, like hole-term
+    make list
+  by-size.push(size-zero)
+
+  flex size-one, like list, like hole-term
+    make list
+
+  walk variable-names
+    take variable-name
+    flex atom, make hole-var, bind name, variable-name
+    fork test, hole-matches-examples(atom, examples)
+      hold
+        back
+          make oracle-hint
+            bind kind, 'synthesized-candidate'
+            bind assignments, empty-number-map()
+            bind predicate, print-hole-term(atom)
+            bind inequalities, empty-ineqs()
+            bind reason, 'sygus-hole-size-1'
+    flex sig, hole-signature(atom, examples)
+    fork test, not(seen-signatures.has(sig))
+      hold
+        seen-signatures.set(sig, true)
+        size-one.push(atom)
+  flex seed-constants, make list, 0, 1, -1, 2
+
+  walk seed-constants
+    take value
+    flex atom, make hole-const, bind value, value
+    fork test, hole-matches-examples(atom, examples)
+      hold
+        back
+          make oracle-hint
+            bind kind, 'synthesized-candidate'
+            bind assignments, empty-number-map()
+            bind predicate, print-hole-term(atom)
+            bind inequalities, empty-ineqs()
+            bind reason, 'sygus-hole-size-1'
+    flex sig, hole-signature(atom, examples)
+    fork test, not(seen-signatures.has(sig))
+      hold
+        seen-signatures.set(sig, true)
+        size-one.push(atom)
+  by-size.push(size-one)
+
+  flex current-size, 2
+
+  walk test
+    hook test, is-maximum(current-size, maximum-size)
+    hook hold
+      flex level, like list, like hole-term
+        make list
+      flex left-size, 1
+      walk test
+        hook test, is-below(left-size, current-size)
+        hook hold
+          flex right-size, subtract(subtract(current-size, 1), left-size)
+          fork test, is-minimum(right-size, 1)
+            hold
+              flex left-pool, get(by-size, left-size)
+              flex right-pool, get(by-size, right-size)
+              walk left-pool
+                take left-term
+                walk right-pool
+                  take right-term
+                  flex candidates, like list, like hole-term
+                    make list
+                  candidates.push
+                    make hole-add
+                      bind left, left-term
+                      bind right, right-term
+                  candidates.push
+                    make hole-sub
+                      bind left, left-term
+                      bind right, right-term
+                  candidates.push
+                    make hole-min
+                      bind left, left-term
+                      bind right, right-term
+                  candidates.push
+                    make hole-max
+                      bind left, left-term
+                      bind right, right-term
+                  walk candidates
+                    take cand
+                    fork test, hole-matches-examples(cand, examples)
+                      hold
+                        back
+                          make oracle-hint
+                            bind kind, 'synthesized-candidate'
+                            bind assignments, empty-number-map()
+                            bind predicate, print-hole-term(cand)
+                            bind inequalities, empty-ineqs()
+                            bind reason, 'sygus-hole-size-{current-size}'
+                    flex sig, hole-signature(cand, examples)
+                    fork test, and(not(seen-signatures.has(sig)), is-below(level.length, 64))
+                      hold
+                        seen-signatures.set(sig, true)
+                        level.push(cand)
+          save left-size, add(left-size, 1)
+      by-size.push(level)
+      save current-size, add(current-size, 1)
+  back
+    make oracle-hint
+      bind kind, 'unknown'
+      bind assignments, empty-number-map()
+      bind predicate, ''
+      bind inequalities, empty-ineqs()
+      bind reason, 'no grammar expression up to size {maximum-size} matched all examples'
+
+# Unified untrusted oracle dispatcher: enforces the TCB boundary across every
+# registered or built-in oracle engine (`smt-query`, `cegis-search`, `proof-hammer`,
+# `model-check`, `inductive-reach`, `bounded-proof`, `lasso-check`, `sygus-hole`).
+task dispatch-untrusted-oracle
+  take request, like oracle-dispatch-request
+  take registry, like oracle-adapter-registry
+
+  like oracle-dispatch-verdict
+
+  fork test, is-equal(request.engine, 'sygus-hole')
+    hold
+      flex hole-hint
+        synthesize-typed-hole-hint
+          request.hole-variables
+          request.hole-examples
+          request.maximum-size
+      fork test, is-equal(hole-hint.kind, 'synthesized-candidate')
+        hold
+          back
+            make oracle-dispatch-verdict
+              bind untrusted, true
+              bind verified-by-kernel, false
+              bind engine, request.engine
+              bind status, 'candidate-ready'
+              bind counterexample, no-counterexample()
+              bind candidates, empty-candidates()
+              bind synthesized-expression, hole-hint.predicate
+              bind reason, hole-hint.reason
+      back
+        make oracle-dispatch-verdict
+          bind untrusted, true
+          bind verified-by-kernel, false
+          bind engine, request.engine
+          bind status, 'unknown'
+          bind counterexample, no-counterexample()
+          bind candidates, empty-candidates()
+          bind synthesized-expression, ''
+          bind reason, hole-hint.reason
+
+  sift request.goal
+    case none
+      back
+        make oracle-dispatch-verdict
+          bind untrusted, true
+          bind verified-by-kernel, false
+          bind engine, request.engine
+          bind status, 'unknown'
+          bind counterexample, no-counterexample()
+          bind candidates, empty-candidates()
+          bind synthesized-expression, ''
+          bind reason, 'no goal supplied for untrusted oracle dispatch'
+    case some
+      link value, name goal-expr
+      # 1. If a specialized untrusted adapter is registered for `request.engine`,
+      #    consult it, but STILL independently verify any returned counterexample!
+      fork test, registry.counterexample-adapters.has(request.engine)
+        hold
+          flex adapter, registry.counterexample-adapters.get(request.engine)
+          flex raw-report, adapter(request.assumptions, goal-expr)
+          fork test, raw-report.found
+            hold
+              # MANDATORY TCB GATE: NEVER trust adapter's `verified` flag!
+              flex independent-ok
+                verify-counterexample
+                  request.assumptions
+                  goal-expr
+                  raw-report.assignments
+                  request.small-tasks
+              fork test, independent-ok
+                hold
+                  flex verified-report
+                    make counterexample-report
+                      bind found, true
+                      bind verified, true
+                      bind assignments, raw-report.assignments
+                      bind printed, format-counterexample(raw-report.assignments)
+                      bind source, '{request.engine}-verified'
+                  back
+                    make oracle-dispatch-verdict
+                      bind untrusted, true
+                      bind verified-by-kernel, false
+                      bind engine, request.engine
+                      bind status, 'counterexample-verified'
+                      bind counterexample, verified-report
+                      bind candidates, empty-candidates()
+                      bind synthesized-expression, ''
+                      bind reason, 'counterexample independently verified with exact big-integer evaluation'
+      # 2. Fall back to built-in pure-Term + optional incremental Z3 counterexample search
+      flex fallback-report, find-counterexample(request.assumptions, goal-expr, request.small-tasks)
+      fork test, and(fallback-report.found, fallback-report.verified)
+        hold
+          back
+            make oracle-dispatch-verdict
+              bind untrusted, true
+              bind verified-by-kernel, false
+              bind engine, request.engine
+              bind status, 'counterexample-verified'
+              bind counterexample, fallback-report
+              bind candidates, empty-candidates()
+              bind synthesized-expression, ''
+              bind reason, fallback-report.source
+      back
+        make oracle-dispatch-verdict
+          bind untrusted, true
+          bind verified-by-kernel, false
+          bind engine, request.engine
+          bind status, 'unknown'
+          bind counterexample, no-counterexample()
+          bind candidates, empty-candidates()
+          bind synthesized-expression, ''
+          bind reason, 'no verified counterexample found; positive proof requires certified kernel replay'
+
+# Extended untrusted CEGIS loop-invariant candidate synthesizer adding difference
+# bounds (`a - b <= c`) and stride relations over loop variables. Every returned
+# candidate MUST still be replayed via `hold-loops.term` `certify-loop-invariant`.
+task suggest-cegis-loop-invariants
+  take state, like hold-state
+  take calls, like hold-calls
+  take pre-facts, like list, like inequality
+  take loop-cond, like expression
+  take loop-body, like list, like statement
+  take post-hints, like list, like expression
+  take walk, like hold-walk
+
+  like list, like invariant-candidate
+
+  flex bag, make-candidate-bag()
+  flex base-candidates
+    suggest-loop-invariant state
+      calls
+      pre-facts
+      loop-cond
+      loop-body
+      post-hints
+      walk
+
+  walk base-candidates
+    take cand
+    push-candidate(bag, cand)
+  # Add difference-bound templates (`a - b <= entry-diff`, `a - b >= entry-diff`)
+  flex written, written-in-block(loop-body)
+  flex all-vars, collect-plain-loop-vars(pre-facts, written, walk)
+  flex vars, empty-texts()
+
+  walk all-vars
+    take v
+    fork test, is-below(vars.length, 6)
+      hold
+        vars.push(v)
+  walk vars
+    take a
+    take i
+    walk vars
+      take b
+      take j
+      fork test, is-maximum(j, i)
+        hold
+          turn next
+      sift exact-value(calls, pre-facts, a)
+        case some
+          link value, name va
+          sift exact-value(calls, pre-facts, b)
+            case some
+              link value, name vb
+              flex diff-ab, add-linear(atom-linear(a), scale-linear(atom-linear(b), -1.0))
+              flex diff-c, constant-linear(subtract(va, vb))
+              push-candidate bag
+                make-candidate('{a} - {b} <= {subtract(va, vb)}', one-ineq(at-most(diff-ab, diff-c)), 'cegis-diff-ub')
+              push-candidate bag
+                make-candidate('{a} - {b} >= {subtract(va, vb)}', one-ineq(at-least(diff-ab, diff-c)), 'cegis-diff-lb')
+            case none
+              flex ignored-none, 0
+        case none
+          flex ignored-none, 0
   back bag.items

@@ -1,0 +1,749 @@
+# Regression suite for indexed `raise-sets-of` (T010), failure-atom subtraction,
+# unified effect rows, row-polymorphic algebraic effects, constraint-based overload
+# specificity, call-order-independent generic inference, nominal text index types,
+# canonical numeric modes, and strict checker switch graduation.
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+  find compile-outcome
+  find refused-as
+
+load @term/base/list
+  find list
+  find get
+  find contains
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains, name text-contains
+
+load @term/base/environment
+  find variable
+  find has-variable
+  find set-variable
+  find remove-variable
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find parse, name parse-tree
+
+load @term/compiler/parser/diagnostic
+  find position
+  find span
+
+load @term/compiler/compile/minting
+  find mill, name mill-tree
+
+load @term/compiler/compile/node
+  find statement
+  find type
+
+load @term/compiler/check/effects
+  find effect-row
+  find effect-rows
+  find unified-effect-rows
+  find subtract-failure-atoms
+  find instantiate-effect-row
+  find check-algebraic-effects
+  find raise-sets-of
+
+load @term/compiler/check/literals
+  find numeric-mode-options
+  find default-numeric-mode-options
+  find check-arithmetic-mode
+  find check-deterministic-mode
+  find check-numeric-modes-with
+
+load @term/compiler/check/checker-switches
+  find checker-switches
+  find switches-from-env
+  find strict-switches
+  find switches-with-strict-module
+  find strict-unknown-for-file
+  find refuses-unknown-seam
+
+load @term/compiler/check/seam
+  find unknown-seam-with-switches
+  find collect-unknown-seam-census
+  find summarize-seam-census
+
+load @term/compiler/check/substitution
+  find new-substitution
+
+load @term/compiler/check/alias
+  find type-alias
+
+load @term/compiler/check/type-relations
+  find is-text-index-name
+  find is-text-index-mismatch
+
+task compile-probe
+  take source, like text
+
+  like compile-outcome
+
+  back
+    compile-text source
+      make compile-choice
+        bind file, 'type-system-effects-overloads-probe.term'
+        bind stdlib, 'node'
+        bind env, 'node'
+        bind lean, true
+
+task mill-source
+  take source, like text
+  take file-name, like text
+
+  like list, like statement
+
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, file-name
+        bind text, source
+  firm no-role, make none
+  firm milled, mill-tree(parsed.tree, file-name, no-role, false)
+  flex stamped
+    like list, like statement
+    make list
+  walk milled.program
+    take item
+    sift item
+      case let
+        save item.span.file, make some, file-name
+      case function
+        save item.span.file, make some, file-name
+      case record-type
+        save item.span.file, make some, file-name
+      case mask
+        save item.span.file, make some, file-name
+      case instance
+        save item.span.file, make some, file-name
+      miss flex ignored-statement, 0
+    stamped.push(item)
+  back stamped
+
+task has-note-containing
+  take outcome, like compile-outcome
+  take needle, like text
+
+  like boolean
+
+  walk outcome.notes
+    take item
+    fork test, text-contains(item.message, needle)
+      hold
+        back true
+  back false
+
+task has-marker-containing
+  take outcome, like compile-outcome
+  take needle, like text
+
+  like boolean
+
+  walk outcome.notes
+    take item
+    walk item.markers
+      take marker-item
+      fork test, text-contains(marker-item.label, needle)
+        hold
+          back true
+  back false
+
+task sample-span
+  like span
+
+  firm point
+    make position
+      bind line, 1
+      bind column, 1
+  back
+    make span
+      bind start, point
+      bind end, point
+
+# ---- 1. Failure-atom subtraction on `halt take` and unified effect rows ----
+
+firm guard-subtraction-source
+  role term
+    form exception
+      link message, like text
+
+    form timeout
+      like exception
+
+    form network-down
+      like exception
+
+    task risky
+      take mode, like number
+      like number
+      fork test, is-equal(mode, 1)
+        hold
+          halt timeout
+      fork test, is-equal(mode, 2)
+        hold
+          halt network-down
+      back mode
+
+    task handle-timeout-only
+      take mode, like number
+      like number
+      fork
+        mark unsafe
+        back risky(mode)
+      halt take
+        take problem
+        sift problem
+          case timeout
+            back 0
+          miss
+            halt kink, problem
+
+    task handle-both
+      take mode, like number
+      like number
+      fork
+        mark unsafe
+        back risky(mode)
+      halt take
+        take problem
+        sift problem
+          case timeout
+            back 0
+          case network-down
+            back -1
+          miss
+            halt kink, problem
+
+test 'halt take guard subtracts handled timeout while preserving unhandled network-down'
+  firm program, mill-source(guard-subtraction-source, 'guard-sub.term')
+  flex exception-forms, make list
+  exception-forms.push('exception')
+  exception-forms.push('timeout')
+  exception-forms.push('network-down')
+  firm sets, raise-sets-of(program, exception-forms)
+  firm risky-raises, sets.raises.get('risky')
+  firm partial-raises, sets.raises.get('handle-timeout-only')
+  firm full-raises, sets.raises.get('handle-both')
+  want hold, contains(risky-raises, 'timeout')
+  want hold, contains(risky-raises, 'network-down')
+  want hold, not(contains(partial-raises, 'timeout'))
+  want hold, contains(partial-raises, 'network-down')
+  want hold, not(contains(full-raises, 'timeout'))
+  want hold, not(contains(full-raises, 'network-down'))
+
+test 'subtract-failure-atoms drops throw once all concrete failure atoms are handled'
+  flex atoms, make list
+  atoms.push('throw')
+  atoms.push('halt timeout')
+  atoms.push('halt network-down')
+  atoms.push('io')
+  firm row
+    make effect-row
+      bind atoms, atoms
+      bind tails, make list
+  flex handle-one, make list
+  handle-one.push('timeout')
+  firm after-one, subtract-failure-atoms(row, handle-one)
+  want hold, not(contains(after-one.atoms, 'halt timeout'))
+  want hold, contains(after-one.atoms, 'halt network-down')
+  want hold, contains(after-one.atoms, 'throw')
+  want hold, contains(after-one.atoms, 'io')
+  flex handle-two, make list
+  handle-two.push('network-down')
+  firm after-two, subtract-failure-atoms(after-one, handle-two)
+  want hold, not(contains(after-two.atoms, 'halt network-down'))
+  want hold, not(contains(after-two.atoms, 'throw'))
+  want hold, contains(after-two.atoms, 'io')
+
+# ---- 2. Unified effect rows and row-polymorphic algebraic effects ----
+
+firm algebraic-effect-source
+  role term
+    mask logger-effect
+      task write
+        take self
+        take message, like text
+        like unit
+
+    task perform-write
+      take message, like text
+      like number
+      perform('logger-effect.write', message)
+      back 1
+
+    task handled-write
+      take message, like text
+      like number
+      handle 'logger-effect'
+        task
+          back perform-write(message)
+      back 1
+
+    task pure-violator
+      mark pure
+      take message, like text
+      like number
+      back perform-write(message)
+
+    task local-flex-stays-pure
+      mark pure
+      take value, like number
+      like number
+      flex total, value
+      save total, add(total, 1)
+      back total
+
+    task higher-order-apply
+      take callback
+        like task
+          take item, like number
+          like number
+      take value, like number
+      like number
+      back callback(value)
+
+test 'unified effect rows track algebraic performs, handle discharge, local vs nonlocal mutation, and row tails'
+  firm program, mill-source(algebraic-effect-source, 'algebraic.term')
+  firm rows, unified-effect-rows(program)
+  firm perform-row, rows.get('perform-write')
+  firm handled-row, rows.get('handled-write')
+  firm local-row, rows.get('local-flex-stays-pure')
+  firm higher-order-row, rows.get('higher-order-apply')
+  want hold, contains(perform-row.atoms, 'perform:logger-effect.write')
+  want hold, not(contains(handled-row.atoms, 'perform:logger-effect.write'))
+  want hold, not(contains(local-row.atoms, 'mutate'))
+  want hold, contains(higher-order-row.tails, 'callback')
+
+test 'check-algebraic-effects rejects unhandled algebraic effect in mark pure task'
+  firm program, mill-source(algebraic-effect-source, 'algebraic.term')
+  firm diagnostics, check-algebraic-effects(program, 'algebraic.term')
+  flex saw-pure-error, false
+  walk diagnostics
+    take item
+    fork test, text-contains(item.message, 'pure-violator')
+      hold
+        save saw-pure-error, true
+  want hold, saw-pure-error
+
+test 'instantiate-effect-row merges concrete callback atoms into open row tail'
+  flex base-atoms, make list
+  base-atoms.push('mutate')
+  flex base-tails, make list
+  base-tails.push('callback')
+  firm open-row
+    make effect-row
+      bind atoms, base-atoms
+      bind tails, base-tails
+  flex callback-atoms, make list
+  callback-atoms.push('io')
+  callback-atoms.push('throw')
+  flex bindings
+    like hash
+      like text
+      like effect-row
+    make hash
+  firm callback-key, 'callback'
+  save bindings.{callback-key}
+    make effect-row
+      bind atoms, callback-atoms
+      bind tails, make list
+  firm instantiated, instantiate-effect-row(open-row, bindings)
+  want hold, contains(instantiated.atoms, 'mutate')
+  want hold, contains(instantiated.atoms, 'io')
+  want hold, contains(instantiated.atoms, 'throw')
+  want hold, is-equal(instantiated.tails.length, 0)
+
+# ---- 3. Pathological large call-graph / multi-exception stress test (T010) ----
+
+test 'indexed raise-sets-of handles 60-function transitive chain with 12 exceptions accurately'
+  flex lines, make list
+  lines.push('form exception')
+  lines.push('  link message, like text')
+  flex exception-names, make list
+  exception-names.push('exception')
+  flex exception-index, 0
+  walk test
+    hook test, is-below(exception-index, 12)
+    hook hold
+      firm form-name, 'fault-{exception-index}'
+      exception-names.push(form-name)
+      lines.push('form {form-name}')
+      lines.push('  like exception')
+      save exception-index, add(exception-index, 1)
+  lines.push('task step-0')
+  lines.push('  take selector, like number')
+  lines.push('  like number')
+  flex branch-index, 0
+  walk test
+    hook test, is-below(branch-index, 12)
+    hook hold
+      lines.push('  fork test, is-equal(selector, {branch-index})')
+      lines.push('    hold')
+      lines.push('      halt fault-{branch-index}')
+      save branch-index, add(branch-index, 1)
+  lines.push('  back selector')
+  flex step-index, 1
+  walk test
+    hook test, is-below(step-index, 60)
+    hook hold
+      firm previous, subtract(step-index, 1)
+      lines.push('task step-{step-index}')
+      lines.push('  take selector, like number')
+      lines.push('  like number')
+      lines.push('  back step-{previous}(selector)')
+      save step-index, add(step-index, 1)
+  firm generated-source, lines.join('\n')
+  firm program, mill-source(generated-source, 'stress.term')
+  firm sets, raise-sets-of(program, exception-names)
+  firm top-raises, sets.raises.get('step-59')
+  want hold, is-equal(top-raises.length, 12)
+  want hold, contains(top-raises, 'fault-0')
+  want hold, contains(top-raises, 'fault-11')
+
+# ---- 4. Constraint-based overload specificity and ambiguity markers ----
+
+firm overload-specificity-source
+  role term
+    task format-value
+      take value, like number
+      like text
+      back 'number'
+
+    task format-value
+      head item
+      take value, like item
+      like text
+      back 'generic'
+
+    task run-exact
+      like text
+      back format-value(42)
+
+    task run-generic
+      like text
+      back format-value('hello')
+
+test 'exact concrete overload strictly beats unconstrained generic overload'
+  firm outcome, compile-probe(overload-specificity-source)
+  want hold, outcome.ok
+
+firm overload-structured-source
+  role term
+    task summarize
+      head element
+      take items, like list, like element
+      like text
+      back 'list'
+
+    task summarize
+      head item
+      take value, like item
+      like text
+      back 'any'
+
+    task run-list
+      take numbers, like list, like number
+      like text
+      back summarize(numbers)
+
+test 'structured generic overload list(t) strictly beats unconstrained generic t'
+  firm outcome, compile-probe(overload-structured-source)
+  want hold, outcome.ok
+
+firm overload-ambiguity-source
+  role term
+    task choose-one
+      take value, like number
+      like number
+      back value
+
+    task choose-one
+      take value, like text
+      like number
+      back 0
+
+    task call-ambiguous
+      take mystery, like unknown
+      like number
+      back choose-one(mystery)
+
+test 'ambiguous overload reports candidate signatures and attaches candidate definition markers'
+  firm outcome, compile-probe(overload-ambiguity-source)
+  want hold, not(outcome.ok)
+  want hold, has-note-containing(outcome, 'ambiguous call: 2 definitions of "choose-one"')
+  want hold, has-marker-containing(outcome, 'candidate 1:')
+  want hold, has-marker-containing(outcome, 'candidate 2:')
+
+# ---- 5. Call-order-independent bidirectional generic inference ----
+
+firm bidirectional-order-source
+  role term
+    task apply-closure-first
+      head input
+      head output
+      take transform
+        like task
+          take value, like input
+          like output
+      take seed, like input
+      like output
+      back transform(seed)
+
+    task apply-two-stage
+      head alpha
+      head beta
+      head gamma
+      take second
+        like task
+          take middle, like beta
+          like gamma
+      take first
+        like task
+          take initial, like alpha
+          like beta
+      take seed, like alpha
+      like gamma
+      back second(first(seed))
+
+    task test-order-independence
+      like number
+      firm one
+        apply-closure-first
+          task
+            take x
+            back add(x, 1)
+          10
+      firm two
+        apply-two-stage
+          task
+            take y
+            back multiply(y, 2)
+          task
+            take x
+            back add(x, 3)
+          5
+      back add(one, two)
+
+test 'generic closure inference works regardless of argument order across multi-closure calls'
+  firm outcome, compile-probe(bidirectional-order-source)
+  want hold, outcome.ok
+
+# ---- 6. Nominal text index types ----
+
+firm text-index-valid-source
+  role term
+    task compare-bytes
+      take left, like byte-index
+      take right, like byte-index
+      like boolean
+      back is-below(left, right)
+
+    task keep-rune
+      take position, like rune-index
+      like rune-index
+      back position
+
+firm text-index-cross-mix-source
+  role term
+    task expect-rune
+      take position, like rune-index
+      like rune-index
+      back position
+
+    task bad-mix
+      take byte-position, like byte-index
+      like rune-index
+      back expect-rune(byte-position)
+
+firm text-index-number-mix-source
+  role term
+    task expect-grapheme
+      take position, like grapheme-index
+      like grapheme-index
+      back position
+
+    task bad-number
+      like grapheme-index
+      back expect-grapheme(0)
+
+test 'nominal text index types accept matching index kinds and refuse cross-index or raw number mixing'
+  want hold, is-text-index-name('byte-index')
+  want hold, is-text-index-name('rune-index')
+  want hold, is-text-index-name('grapheme-index')
+  want hold, is-text-index-name('utf16-index')
+  want hold, not(is-text-index-name('number'))
+  firm valid-outcome, compile-probe(text-index-valid-source)
+  want hold, valid-outcome.ok
+  firm cross-outcome, compile-probe(text-index-cross-mix-source)
+  want hold, not(cross-outcome.ok)
+  want hold, has-note-containing(cross-outcome, 'cannot mix text index')
+  firm number-outcome, compile-probe(text-index-number-mix-source)
+  want hold, not(number-outcome.ok)
+  want hold, has-note-containing(number-outcome, 'cannot mix text index')
+
+# ---- 7. Canonical numeric modes (`mark arithmetic` and `mark deterministic`) ----
+
+firm numeric-modes-source
+  role term
+    task exact-good
+      take left, like number
+      take right, like number
+      like number
+      back add(left, right)
+
+    task exact-bad-float
+      take value, like float
+      like float
+      back add(value, 1.5)
+
+    task helper-clock
+      like number
+      back now()
+
+    task det-direct-random
+      like text
+      back random-uuid()
+
+    task det-transitive-clock
+      like number
+      back helper-clock()
+
+    task det-pure
+      take left, like number
+      take right, like number
+      like number
+      back multiply(left, right)
+
+test 'check-arithmetic-mode refuses floats and check-deterministic-mode refuses direct and transitive nondeterminism'
+  firm program, mill-source(numeric-modes-source, 'modes.term')
+  flex arithmetic-names, make list
+  arithmetic-names.push('exact-good')
+  arithmetic-names.push('exact-bad-float')
+  flex deterministic-names, make list
+  deterministic-names.push('det-direct-random')
+  deterministic-names.push('det-transitive-clock')
+  deterministic-names.push('det-pure')
+  firm options
+    make numeric-mode-options
+      bind arithmetic-tasks, arithmetic-names
+      bind deterministic-tasks, deterministic-names
+      bind target, 'node'
+  firm arithmetic-errors, check-arithmetic-mode(program, 'modes.term', options)
+  flex saw-float-error, false
+  flex saw-good-error, false
+  walk arithmetic-errors
+    take item
+    fork test, text-contains(item.message, 'exact-bad-float')
+      hold
+        save saw-float-error, true
+    fork test, text-contains(item.message, 'exact-good')
+      hold
+        save saw-good-error, true
+  want hold, saw-float-error
+  want hold, not(saw-good-error)
+
+  firm deterministic-errors, check-deterministic-mode(program, 'modes.term', options)
+  flex saw-random, false
+  flex saw-transitive, false
+  flex saw-pure-det, false
+  walk deterministic-errors
+    take item
+    fork test, text-contains(item.message, 'det-direct-random')
+      hold
+        save saw-random, true
+    fork test, text-contains(item.message, 'det-transitive-clock')
+      hold
+        save saw-transitive, true
+    fork test, text-contains(item.message, 'det-pure')
+      hold
+        save saw-pure-det, true
+  want hold, saw-random
+  want hold, saw-transitive
+  want hold, not(saw-pure-det)
+
+# ---- 8. Strict checker switch graduation and seam census ----
+
+test 'strict switches support TERM_STRICT umbrella, per-module opt-in, and structured seam census'
+  firm had-strict, has-variable('TERM_STRICT')
+  flex saved-strict, ''
+  fork test, had-strict
+    hold
+      save saved-strict, variable('TERM_STRICT')
+  set-variable('TERM_STRICT', '1')
+  firm umbrella, switches-from-env()
+  fork test, had-strict
+    hold
+      set-variable('TERM_STRICT', saved-strict)
+    miss
+      remove-variable('TERM_STRICT')
+  want hold, umbrella.seam
+  want hold, umbrella.strict
+  want hold, umbrella.strict-unknown
+  want hold, umbrella.strict-termination
+
+  firm strict-only
+    make checker-switches
+      bind await-outside, true
+      bind seam, false
+      bind strict, false
+      bind ambiguous, true
+      bind widths, true
+      bind strict-termination, false
+      bind strict-unknown, true
+  want hold, refuses-unknown-seam(strict-only)
+  firm substitution-state, new-substitution()
+  flex empty-aliases
+    like hash
+      like text
+      like type-alias
+    make hash
+  firm seam-diagnostics
+    unknown-seam-with-switches
+      strict-only
+      substitution-state
+      empty-aliases
+      make type.unknown
+      make type.number
+      sample-span()
+      'strict-unknown test'
+      'seam.term'
+  want hold, is-above(seam-diagnostics.length, 0)
+
+  firm census-entries
+    collect-unknown-seam-census
+      substitution-state
+      empty-aliases
+      make type.unknown
+      make type.number
+      sample-span()
+      'census site'
+      'seam.term'
+  firm report, summarize-seam-census(census-entries)
+  want hold, is-equal(report.total-crossings, 1)
+
+  flex strict-files, make list
+  strict-files.push('module/strict.term')
+  firm base-switches
+    make checker-switches
+      bind await-outside, true
+      bind seam, false
+      bind strict, false
+      bind ambiguous, true
+      bind widths, true
+      bind strict-termination, false
+      bind strict-unknown, false
+  want hold, strict-unknown-for-file(base-switches, strict-files, 'module/strict.term')
+  want hold, not(strict-unknown-for-file(base-switches, strict-files, 'module/legacy.term'))
+  firm upgraded, switches-with-strict-module(base-switches, true)
+  want hold, upgraded.seam
+  want hold, upgraded.strict
+  want hold, upgraded.strict-unknown
+  want hold, strict-switches().strict-unknown

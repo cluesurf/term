@@ -5979,7 +5979,7 @@ task verdict-of
   # direct recursion that does not descend: not verified
   back false
 
-# ---- Phase 2D: well-founded `down <measure>` and guarded codata (`mark flow`) ----
+# ---- Well-founded `down <measure>` (scalar, accumulator/helper, and lexicographic tuples) ----
 task subst-measure-expr
   take e, like expression
   take sub
@@ -6018,7 +6018,288 @@ task subst-measure-expr
           bind left, subst-measure-expr(left, sub)
           bind right, subst-measure-expr(right, sub)
           bind span, span
+    case call
+      link callee
+      link args
+      link span
+      flex next-args, make list
+      walk args
+        take item
+        push(next-args, subst-measure-expr(item, sub))
+      back
+        make expression.call
+          bind callee, callee
+          bind args, next-args
+          bind span, span
+    case array
+      link items
+      link span
+      flex next-items, make list
+      walk items
+        take item
+        push(next-items, subst-measure-expr(item, sub))
+      back
+        make expression.array
+          bind items, next-items
+          bind span, span
     miss back e
+
+# collect immutable local helper definitions (`firm next, add(i, 1)`) so accumulator
+# and helper measures normalize back to parameters before linear/Omega decrease checks
+task collect-helper-bindings
+  take statements, like list, like statement
+  take bindings
+    like hash
+      like text
+      like expression
+
+  mark private
+
+  walk statements
+    take current
+    sift current
+      case let
+        link name, name let-name
+        link init
+        link mutable
+        fork test, not(mutable)
+          hold
+            bindings.set(let-name, subst-measure-expr(init, bindings))
+      case if
+        link branches
+        link otherwise
+        walk branches
+          take branch
+          collect-helper-bindings(branch.body, bindings)
+        sift otherwise
+          case some
+            link else-body
+            collect-helper-bindings(else-body, bindings)
+          case none
+            firm skip-else, true
+      miss
+        firm skip-stmt, true
+
+# normalize Term call-style arithmetic (`add`, `subtract`, `multiply`, `divide`, `remainder`)
+# into binary expressions so `down subtract(hi, lo)` and `down [m, subtract(hi, lo)]`
+# participate directly in exact linear and Omega termination proofs
+task normalize-measure-arithmetic
+  take expr, like expression
+
+  like expression
+
+  mark private
+
+  sift expr
+    case unary
+      link op
+      link operand
+      link span
+      back
+        make expression.unary
+          bind op, op
+          bind operand, normalize-measure-arithmetic(operand)
+          bind span, span
+    case binary
+      link op
+      link left
+      link right
+      link span
+      back
+        make expression.binary
+          bind op, op
+          bind left, normalize-measure-arithmetic(left)
+          bind right, normalize-measure-arithmetic(right)
+          bind span, span
+    case call
+      link callee
+      link args
+      link span
+      flex callee-name, ''
+      sift callee
+        case variable
+          link name, name fn-name
+          save callee-name, fn-name
+        miss
+          back expr
+      fork test, is-equal(args.length, 2)
+        hold
+          flex left-norm, normalize-measure-arithmetic(get(args, 0))
+          flex right-norm, normalize-measure-arithmetic(get(args, 1))
+          fork test, is-equal(callee-name, 'add')
+            hold
+              back
+                make expression.binary
+                  bind op, make binary-op.plus
+                  bind left, left-norm
+                  bind right, right-norm
+                  bind span, span
+          fork test, is-equal(callee-name, 'subtract')
+            hold
+              back
+                make expression.binary
+                  bind op, make binary-op.minus
+                  bind left, left-norm
+                  bind right, right-norm
+                  bind span, span
+          fork test, is-equal(callee-name, 'multiply')
+            hold
+              back
+                make expression.binary
+                  bind op, make binary-op.times
+                  bind left, left-norm
+                  bind right, right-norm
+                  bind span, span
+          fork test, is-equal(callee-name, 'divide')
+            hold
+              back
+                make expression.binary
+                  bind op, make binary-op.divide
+                  bind left, left-norm
+                  bind right, right-norm
+                  bind span, span
+          fork test, or(is-equal(callee-name, 'remainder'), is-equal(callee-name, 'modulo'))
+            hold
+              back
+                make expression.binary
+                  bind op, make binary-op.remainder
+                  bind left, left-norm
+                  bind right, right-norm
+                  bind span, span
+      back expr
+    miss
+      back expr
+
+task measure-components-of
+  take measure, like expression
+
+  like list, like expression
+
+  mark private
+
+  sift measure
+    case array
+      link items
+      flex components, make list
+      walk items
+        take item
+        push(components, normalize-measure-arithmetic(item))
+      back components
+    miss
+      flex single, make list
+      push(single, normalize-measure-arithmetic(measure))
+      back single
+
+task component-non-increasing
+  take m-lin, like linear
+  take call-measure, like expression
+  take facts, like list, like inequality
+  take proves
+    like task
+      take assumptions, like list, like inequality
+      take goal, like inequality
+      like boolean
+
+  like boolean
+
+  mark private
+
+  flex minus-op, make binary-op.minus
+  sift linear-of(call-measure)
+    case some
+      link cm-lin
+      sift linear-binary(minus-op, m-lin, cm-lin)
+        case some
+          link diff
+          back
+            and proves(facts, at-least(cm-lin, constant-only(0.0)))
+              proves(facts, at-least(diff, constant-only(0.0)))
+        case none
+          back false
+    case none
+      back false
+
+task component-strictly-decreases
+  take m-lin, like linear
+  take call-measure, like expression
+  take facts, like list, like inequality
+  take proves
+    like task
+      take assumptions, like list, like inequality
+      take goal, like inequality
+      like boolean
+
+  like boolean
+
+  mark private
+
+  flex minus-op, make binary-op.minus
+  sift linear-of(call-measure)
+    case some
+      link cm-lin
+      sift linear-binary(minus-op, m-lin, cm-lin)
+        case some
+          link diff
+          back
+            and proves(facts, at-least(cm-lin, constant-only(0.0)))
+              proves(facts, at-least(diff, constant-only(1.0)))
+        case none
+          back false
+    case none
+      sift call-measure
+        case binary
+          link op, name cop
+          link left, name cleft
+          link right, name cright
+          sift cop
+            case remainder
+              sift linear-of(cleft)
+                case some
+                  link l-lin
+                  sift linear-of(cright)
+                    case some
+                      link d-lin
+                      sift linear-binary(minus-op, m-lin, d-lin)
+                        case some
+                          link diff
+                          back
+                            and proves(facts, at-least(l-lin, constant-only(0.0)))
+                              and
+                                proves(facts, at-least(d-lin, constant-only(1.0)))
+                                proves(facts, at-least(diff, constant-only(0.0)))
+                        case none
+                          back false
+                    case none
+                      back false
+                case none
+                  back false
+            case divide
+              sift linear-of(cleft)
+                case some
+                  link l-lin
+                  sift cright
+                    case integer
+                      link value, name k-val
+                      fork test, is-above(to-decimal(k-val), 1.0)
+                        hold
+                          sift linear-binary(minus-op, m-lin, l-lin)
+                            case some
+                              link diff
+                              back
+                                and
+                                  proves(facts, at-least(l-lin, constant-only(1.0)))
+                                  proves(facts, at-least(diff, constant-only(0.0)))
+                            case none
+                              back false
+                      back false
+                    miss
+                      back false
+                case none
+                  back false
+            miss
+              back false
+        miss
+          back false
 
 task is-false-condition
   take expr, like expression
@@ -6052,7 +6333,8 @@ task is-false-condition
         miss back false
     miss back false
 
-# verify that a direct recursive task's `down <measure>` stays >= 0 and strictly
+# verify that a direct recursive task's `down <measure>` (scalar, accumulator/helper
+# expression, or lexicographic tuple `[m_0, m_1, ...]`) stays >= 0 and strictly
 # decreases on every self-call
 task down-descends
   take one, like statement
@@ -6073,130 +6355,88 @@ task down-descends
     case function
       link down
       link have
+      link body
       sift down
         case none
           back false
         case some
           link measure
-          sift linear-of(measure)
-            case none
+          flex components, measure-components-of(measure)
+          fork test, is-equal(components.length, 0)
+            hold
               back false
-            case some
-              link m-lin
-              walk have
-                take precondition
-                fork test, is-false-condition(precondition)
-                  hold
-                    back false
-              flex base-guards, joined(bounds, have)
-              flex contradiction, at-least(constant-only(0.0), constant-only(1.0))
-              flex base-facts, sharpened(guard-facts(base-guards), base-guards, proves)
-              # never let contradictory `have` preconditions discharge termination
-              # unconditionally via ex falso
-              fork test, proves(base-facts, contradiction)
+          flex linear-components, make list
+          walk components
+            take component
+            sift linear-of(component)
+              case none
+                back false
+              case some
+                link comp-lin
+                push(linear-components, comp-lin)
+          walk have
+            take precondition
+            fork test, is-false-condition(precondition)
+              hold
+                back false
+          flex helper-bindings, make hash
+          collect-helper-bindings(body, helper-bindings)
+          flex base-guards, joined(bounds, have)
+          flex contradiction, at-least(constant-only(0.0), constant-only(1.0))
+          flex base-facts, sharpened(guard-facts(base-guards), base-guards, proves)
+          # never let contradictory `have` preconditions discharge termination
+          # unconditionally via ex falso
+          fork test, proves(base-facts, contradiction)
+            hold
+              back false
+          walk self
+            take call
+            fork test, is-below(call.args.length, param-names.length)
+              hold
+                back false
+            flex sub, make hash
+            flex pi, 0
+            walk param-names
+              take pname
+              flex expanded-arg, normalize-measure-arithmetic(subst-measure-expr(get(call.args, pi), helper-bindings))
+              sub.set(pname, expanded-arg)
+              save pi, add(pi, 1)
+            flex all-guards, joined(base-guards, call.guards)
+            flex facts, sharpened(guard-facts(all-guards), all-guards, proves)
+            # refuse calls discharged only by contradiction between `have` and
+            # branch guards (since `have` is erased in the kernel)
+            fork test, proves(facts, contradiction)
+              hold
+                back false
+            # every measure component must be bounded below by 0 (well-founded on N^k)
+            walk linear-components
+              take comp-lin
+              fork test, not(proves(facts, at-least(comp-lin, constant-only(0.0))))
                 hold
                   back false
-              walk self
-                take call
-                fork test, is-below(call.args.length, param-names.length)
+            # lexicographic decrease across components: there exists index p where
+            # components[0..p-1] are non-increasing and components[p] strictly decreases
+            flex call-decreased, false
+            flex prefix-held, true
+            flex comp-index, 0
+            walk test
+              hook test, and(is-below(comp-index, components.length), and(prefix-held, not(call-decreased)))
+              hook hold
+                flex m-lin, get(linear-components, comp-index)
+                flex raw-call-measure, subst-measure-expr(get(components, comp-index), sub)
+                flex call-measure, normalize-measure-arithmetic(raw-call-measure)
+                fork test, component-strictly-decreases(m-lin, call-measure, facts, proves)
                   hold
-                    back false
-                flex sub, make hash
-                flex pi, 0
-                walk param-names
-                  take pname
-                  sub.set(pname, get(call.args, pi))
-                  save pi, add(pi, 1)
-                flex all-guards, joined(base-guards, call.guards)
-                flex facts, sharpened(guard-facts(all-guards), all-guards, proves)
-                # refuse calls discharged only by contradiction between `have` and
-                # branch guards (since `have` is erased in the kernel)
-                fork test, proves(facts, contradiction)
-                  hold
-                    back false
-                # measure must be bounded below by 0 (well-founded on naturals)
-                fork test, not(proves(facts, at-least(m-lin, constant-only(0.0))))
-                  hold
-                    back false
-                flex call-measure, subst-measure-expr(measure, sub)
-                flex decreased, false
-                # linear decrease: 0 <= call-measure <= measure - 1
-                flex minus-op, make binary-op.minus
-                sift linear-of(call-measure)
-                  case some
-                    link cm-lin
-                    sift linear-binary(minus-op, m-lin, cm-lin)
-                      case some
-                        link diff
-                        fork test
-                          and proves(facts, at-least(cm-lin, constant-only(0.0)))
-                            proves(facts, at-least(diff, constant-only(1.0)))
-                          hold
-                            save decreased, true
-                      case none
-                        flex nothing, 0
-                  case none
-                    # remainder decrease (e.g. `gcd(b, a % b)` with `down b`):
-                    # requires dividend >= 0 AND 1 <= divisor <= measure so truncated
-                    # remainder stays in [0, measure - 1]
-                    sift call-measure
-                      case binary
-                        link op, name cop
-                        link left, name cleft
-                        link right, name cright
-                        sift cop
-                          case remainder
-                            sift linear-of(cleft)
-                              case some
-                                link l-lin
-                                sift linear-of(cright)
-                                  case some
-                                    link d-lin
-                                    sift linear-binary(minus-op, m-lin, d-lin)
-                                      case some
-                                        link diff
-                                        fork test
-                                          and proves(facts, at-least(l-lin, constant-only(0.0)))
-                                            and
-                                              proves(facts, at-least(d-lin, constant-only(1.0)))
-                                              proves(facts, at-least(diff, constant-only(0.0)))
-                                          hold
-                                            save decreased, true
-                                      case none
-                                        flex nothing, 0
-                                  case none
-                                    flex nothing, 0
-                              case none
-                                flex nothing, 0
-                          case divide
-                            sift linear-of(cleft)
-                              case some
-                                link l-lin
-                                sift cright
-                                  case integer
-                                    link value, name k-val
-                                    fork test, is-above(to-decimal(k-val), 1.0)
-                                      hold
-                                        sift linear-binary(minus-op, m-lin, l-lin)
-                                          case some
-                                            link diff
-                                            fork test
-                                              and
-                                                proves(facts, at-least(l-lin, constant-only(1.0)))
-                                                proves(facts, at-least(diff, constant-only(0.0)))
-                                              hold
-                                                save decreased, true
-                                          case none
-                                            flex nothing, 0
-                                  miss flex nothing, 0
-                              case none
-                                flex nothing, 0
-                          miss flex nothing, 0
-                      miss flex nothing, 0
-                fork test, not(decreased)
-                  hold
-                    back false
-              back true
+                    save call-decreased, true
+                  miss
+                    fork test, not(component-non-increasing(m-lin, call-measure, facts, proves))
+                      hold
+                        save prefix-held, false
+                save comp-index, add(comp-index, 1)
+            fork test, not(call-decreased)
+              hold
+                back false
+          back true
     miss back false
 
 task is-flow-returning
@@ -7156,6 +7396,45 @@ task is-roam-function
       back is-equal(roam, true)
     miss back false
 
+task suggest-down-clause
+  take one, like statement
+
+  like text
+
+  mark private
+
+  sift one
+    case function
+      link params
+      flex names, make list
+      walk params
+        take param
+        push(names, param.name)
+      fork test, and(names.contains('lo'), names.contains('hi'))
+        hold
+          back 'down subtract(hi, lo)'
+      fork test, and(names.contains('low'), names.contains('high'))
+        hold
+          back 'down subtract(high, low)'
+      fork test, and(names.contains('start'), names.contains('end'))
+        hold
+          back 'down subtract(end, start)'
+      fork test, and(names.contains('index'), names.contains('limit'))
+        hold
+          back 'down subtract(limit, index)'
+      fork test, and(names.contains('left'), names.contains('right'))
+        hold
+          back 'down subtract(right, left)'
+      fork test, is-equal(names.length, 1)
+        hold
+          back 'down {get(names, 0)}'
+      fork test, is-minimum(names.length, 2)
+        hold
+          back 'down [{get(names, 0)}, {get(names, 1)}]'
+      back 'down <measure>'
+    miss
+      back 'down <measure>'
+
 task termination-warnings
   take program, like list, like statement
   take file, like text
@@ -7213,8 +7492,9 @@ task termination-warnings
           case none
             flex nothing, 0
     flex reason, '"{name}" calls itself without an argument that provably decreases'
+    flex suggested-down, suggest-down-clause(one)
     flex hint
-      'pass a structurally smaller value or decreasing counter (e.g. `subtract(n, 1)` with a base case), or add `mark roam` if unbounded recursion is intended'
+      'add an explicit well-founded measure (`{suggested-down}`) with a non-negative base case, pass a structurally smaller argument, or add `mark roam` if unbounded recursion is intended'
     fork test, verdict.calls-non-terminating.has(name)
       hold
         flex bad-callee, verdict.calls-non-terminating.get(name)

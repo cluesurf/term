@@ -1,0 +1,1566 @@
+# EverParse-style static verifier for Term `mine` / `mint` grammar definitions.
+#
+# Analyzes declarative `mine` (parser) and `mint` (printer/unparser) rule tables
+# for four formal properties before code generation:
+#
+# - Left-recursion and non-termination freedom (left-corner dependency cycle check)
+# - Unambiguity (disjoint FIRST/FOLLOW prediction sets across `any`, `maybe`, `list`)
+# - Linear-time predictability (no nullable repetition loops, nested ambiguous `list`,
+#   or overlapping-prefix backtracking)
+# - Structural round-trip bijection between paired `mine` and `mint` rules
+#   (complete capture site coverage, no missing source sites, tag consistency,
+#   and invertible literal delimiters between adjacent unconstrained captures)
+load @term/base/list
+  find list
+  find get
+  find join
+  find sort
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/hash
+  find hash
+
+load @term/base/ordering
+  find from-texts
+
+load @term/base/text
+  find starts-with
+
+load ../parser/diagnostic
+  find diagnostic
+  find marker
+  find position
+  find severity
+  find span
+
+load ../parser/token
+  find token-source
+
+load ../parser/tree
+  find parse
+
+load ../compile/mill-running
+  find mine-rule
+  find mint-make
+  find mint-rule
+  find read-mine-grammar
+  find read-mint-grammar
+
+# ---- public verification forms ----
+# One formal finding emitted by the `mine` / `mint` grammar verifier.
+form grammar-finding
+  link code, like text
+  link rule-name, like text
+  link message, like text
+  link witness, like text
+  link hint, like text
+
+# Full outcome of verifying a `mine` / `mint` grammar pair.
+form grammar-verification-result
+  link ok, like boolean
+  link unambiguous, like boolean
+  link left-recursion-free, like boolean
+  link linear-time, like boolean
+  link round-trip-bijective, like boolean
+  link findings, like list, like grammar-finding
+  link diagnostics, like list, like diagnostic
+
+# ---- helpers ----
+task add-unique-entry
+  take items, like list, like text
+  take value, like text
+
+  like boolean
+
+  mark private
+
+  fork test, and(is-unequal(value, ''), not(items.contains(value)))
+    hold
+      items.push(value)
+      back true
+  back false
+
+task sorted-rule-names
+  take table
+    like hash
+      like text
+      like list, like mine-rule
+
+  like list, like text
+
+  mark private
+
+  flex names, like list, like text
+    make list
+
+  walk table.keys()
+    take key
+    names.push(key)
+  back sort(names, from-texts)
+
+task zero-grammar-span
+  take file-name, like text
+
+  like span
+
+  mark private
+
+  firm origin
+    make position
+      bind line, 0
+      bind column, 0
+  back
+    make span
+      bind start, origin
+      bind end, origin
+      bind file, make some, file-name
+
+task grammar-finding-to-diagnostic
+  take finding, like grammar-finding
+  take file-name, like text
+
+  like diagnostic
+
+  mark private
+
+  firm location, zero-grammar-span(file-name)
+  flex markers, like list, like marker
+    make list
+  firm one-marker, make marker, bind span, location
+  markers.push(one-marker)
+  flex full-message, finding.message
+
+  fork test, is-unequal(finding.witness, '')
+    hold
+      save full-message, '{finding.message} (witness: {finding.witness})'
+
+  back
+    make diagnostic
+      bind code, 9007
+      bind rule, make none
+      bind name, finding.code
+      bind message, full-message
+      bind file, file-name
+      bind span, location
+      bind markers, markers
+      bind hint, finding.hint
+      bind severity, make error
+
+task push-grammar-finding
+  take findings, like list, like grammar-finding
+  take code, like text
+  take rule-name, like text
+  take message, like text
+  take witness, like text
+  take hint, like text
+
+  like void
+
+  mark private
+
+  findings.push
+    make grammar-finding
+      bind code, code
+      bind rule-name, rule-name
+      bind message, message
+      bind witness, witness
+      bind hint, hint
+
+# ---- token overlap logic ----
+task tokens-conflict
+  take left-token, like text
+  take right-token, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(left-token, right-token)
+    hold
+      back true
+  fork test, or(is-equal(left-token, 'node:*'), is-equal(right-token, 'node:*'))
+    hold
+      back true
+  fork test, and(is-equal(left-token, 'term:*'), starts-with(right-token, 'term:'))
+    hold
+      back true
+  fork test, and(is-equal(right-token, 'term:*'), starts-with(left-token, 'term:'))
+    hold
+      back true
+  back false
+
+task first-token-overlap
+  take left-set, like list, like text
+  take right-set, like list, like text
+
+  like text
+
+  mark private
+
+  walk left-set
+    take left-token
+    walk right-set
+      take right-token
+      fork test, tokens-conflict(left-token, right-token)
+        hold
+          fork test, is-equal(left-token, right-token)
+            hold
+              back left-token
+          back '{left-token} / {right-token}'
+  back ''
+
+# ---- nullability fixed point ----
+task rule-is-nullable
+  take rule, like mine-rule
+  take nullable-rules
+    like hash
+      like text
+      like boolean
+
+  like boolean
+
+  mark private
+  mark roam
+
+  sift rule
+    case term
+      back false
+    case text
+      back false
+    case code
+      back false
+    case path
+      back false
+    case node
+      back false
+    case word
+      back false
+    case open
+      back false
+    case maybe
+      back true
+    case list
+      back true
+    case any
+      link children, name alternatives
+      walk alternatives
+        take alternative
+        fork test, rule-is-nullable(alternative, nullable-rules)
+          hold
+            back true
+      back false
+    case form
+      link like, name target-name
+      fork test, nullable-rules.has(target-name)
+        hold
+          back nullable-rules.get(target-name)
+      back false
+
+task sequence-is-nullable
+  take rules, like list, like mine-rule
+  take nullable-rules
+    like hash
+      like text
+      like boolean
+
+  like boolean
+
+  mark private
+  mark roam
+
+  walk rules
+    take item
+    fork test, not(rule-is-nullable(item, nullable-rules))
+      hold
+        back false
+  back true
+
+task compute-nullable-rules
+  take mine-table
+    like hash
+      like text
+      like list, like mine-rule
+  take rule-names, like list, like text
+
+  like hash
+    like text
+    like boolean
+
+  mark private
+
+  flex nullable
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk rule-names
+    take rule-name
+    nullable.set(rule-name, false)
+
+  flex changed, true
+
+  walk test
+    hook test, changed
+    hook hold
+      save changed, false
+      walk rule-names
+        take rule-name
+        fork test, not(nullable.get(rule-name))
+          hold
+            fork test, sequence-is-nullable(mine-table.get(rule-name), nullable)
+              hold
+                nullable.set(rule-name, true)
+                save changed, true
+  back nullable
+
+# ---- FIRST set fixed point ----
+task rule-first-set
+  take rule, like mine-rule
+  take first-sets
+    like hash
+      like text
+      like list, like text
+  take nullable-rules
+    like hash
+      like text
+      like boolean
+
+  like list, like text
+
+  mark private
+  mark roam
+
+  flex tokens, like list, like text
+    make list
+
+  sift rule
+    case term
+      link word, name maybe-word
+      sift maybe-word
+        case some
+          link value, name word-text
+          tokens.push('term:{word-text}')
+        case none
+          tokens.push('term:*')
+      back tokens
+    case text
+      tokens.push('literal:text')
+      back tokens
+    case code
+      tokens.push('literal:code')
+      back tokens
+    case path
+      tokens.push('literal:path')
+      back tokens
+    case node
+      tokens.push('node:*')
+      back tokens
+    case word
+      tokens.push('literal:word')
+      back tokens
+    case open
+      tokens.push('open:group')
+      back tokens
+    case maybe
+      link children, name body
+      back sequence-first-set(body, first-sets, nullable-rules)
+    case list
+      link children, name body
+      back sequence-first-set(body, first-sets, nullable-rules)
+    case any
+      link children, name alternatives
+      walk alternatives
+        take alternative
+        walk rule-first-set(alternative, first-sets, nullable-rules)
+          take token
+          add-unique-entry(tokens, token)
+      back sort(tokens, from-texts)
+    case form
+      link like, name target-name
+      fork test, first-sets.has(target-name)
+        hold
+          walk first-sets.get(target-name)
+            take token
+            add-unique-entry(tokens, token)
+      back sort(tokens, from-texts)
+
+task sequence-first-set
+  take rules, like list, like mine-rule
+  take first-sets
+    like hash
+      like text
+      like list, like text
+  take nullable-rules
+    like hash
+      like text
+      like boolean
+
+  like list, like text
+
+  mark private
+  mark roam
+
+  flex tokens, like list, like text
+    make list
+
+  walk rules
+    take item
+    walk rule-first-set(item, first-sets, nullable-rules)
+      take token
+      add-unique-entry(tokens, token)
+    fork test, not(rule-is-nullable(item, nullable-rules))
+      hold
+        halt
+  back sort(tokens, from-texts)
+
+task compute-first-sets
+  take mine-table
+    like hash
+      like text
+      like list, like mine-rule
+  take rule-names, like list, like text
+  take nullable-rules
+    like hash
+      like text
+      like boolean
+
+  like hash
+    like text
+    like list, like text
+
+  mark private
+
+  flex first-sets
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  walk rule-names
+    take rule-name
+    flex empty, like list, like text
+      make list
+    first-sets.set(rule-name, empty)
+
+  flex changed, true
+
+  walk test
+    hook test, changed
+    hook hold
+      save changed, false
+      walk rule-names
+        take rule-name
+        firm existing, first-sets.get(rule-name)
+        firm computed, sequence-first-set(mine-table.get(rule-name), first-sets, nullable-rules)
+        walk computed
+          take token
+          fork test, add-unique-entry(existing, token)
+            hold
+              save changed, true
+        first-sets.set(rule-name, sort(existing, from-texts))
+  back first-sets
+
+# ---- FOLLOW set fixed point ----
+task slice-rule-list
+  take rules, like list, like mine-rule
+  take start-index, like number
+
+  like list, like mine-rule
+
+  mark private
+
+  flex tail, like list, like mine-rule
+    make list
+  flex index, start-index
+
+  walk test
+    hook test, is-below(index, rules.length)
+    hook hold
+      tail.push(get(rules, index))
+      save index, add(index, 1)
+  back tail
+
+task propagate-follow-in-sequence
+  take owner-rule, like text
+  take rules, like list, like mine-rule
+  take first-sets
+    like hash
+      like text
+      like list, like text
+  take follow-sets
+    like hash
+      like text
+      like list, like text
+  take nullable-rules
+    like hash
+      like text
+      like boolean
+
+  like boolean
+
+  mark private
+  mark roam
+
+  flex changed, false
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, rules.length)
+    hook hold
+      firm item, get(rules, index)
+      firm suffix, slice-rule-list(rules, add(index, 1))
+      firm suffix-first, sequence-first-set(suffix, first-sets, nullable-rules)
+      firm suffix-nullable, sequence-is-nullable(suffix, nullable-rules)
+      sift item
+        case form
+          link like, name target-name
+          fork test, follow-sets.has(target-name)
+            hold
+              firm target-follow, follow-sets.get(target-name)
+              walk suffix-first
+                take token
+                fork test, add-unique-entry(target-follow, token)
+                  hold
+                    save changed, true
+              fork test, and(suffix-nullable, follow-sets.has(owner-rule))
+                hold
+                  walk follow-sets.get(owner-rule)
+                    take token
+                    fork test, add-unique-entry(target-follow, token)
+                      hold
+                        save changed, true
+              follow-sets.set(target-name, sort(target-follow, from-texts))
+        case term
+          link children, name nested
+          fork test, propagate-follow-in-sequence(owner-rule, nested, first-sets, follow-sets, nullable-rules)
+            hold
+              save changed, true
+        case open
+          link children, name nested
+          fork test, propagate-follow-in-sequence(owner-rule, nested, first-sets, follow-sets, nullable-rules)
+            hold
+              save changed, true
+        case maybe
+          link children, name nested
+          fork test, propagate-follow-in-sequence(owner-rule, nested, first-sets, follow-sets, nullable-rules)
+            hold
+              save changed, true
+        case list
+          link children, name nested
+          fork test, propagate-follow-in-sequence(owner-rule, nested, first-sets, follow-sets, nullable-rules)
+            hold
+              save changed, true
+        case any
+          link children, name alternatives
+          walk alternatives
+            take alternative
+            flex wrapped, like list, like mine-rule
+              make list
+            wrapped.push(alternative)
+            fork test, propagate-follow-in-sequence(owner-rule, wrapped, first-sets, follow-sets, nullable-rules)
+              hold
+                save changed, true
+        miss flex nothing, 0
+      save index, add(index, 1)
+  back changed
+
+task compute-follow-sets
+  take mine-table
+    like hash
+      like text
+      like list, like mine-rule
+  take rule-names, like list, like text
+  take first-sets
+    like hash
+      like text
+      like list, like text
+  take nullable-rules
+    like hash
+      like text
+      like boolean
+
+  like hash
+    like text
+    like list, like text
+
+  mark private
+
+  flex follow-sets
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  walk rule-names
+    take rule-name
+    flex initial, like list, like text
+      make list
+    initial.push('eof')
+    follow-sets.set(rule-name, initial)
+
+  flex changed, true
+
+  walk test
+    hook test, changed
+    hook hold
+      save changed, false
+      walk rule-names
+        take rule-name
+        fork test
+          call propagate-follow-in-sequence
+            bind owner-rule, rule-name
+            bind rules, mine-table.get(rule-name)
+            bind first-sets, first-sets
+            bind follow-sets, follow-sets
+            bind nullable-rules, nullable-rules
+          hold
+            save changed, true
+  back follow-sets
+
+# ---- undefined rule references ----
+task check-undefined-rule-sequence
+  take owner-rule, like text
+  take rules, like list, like mine-rule
+  take mine-table
+    like hash
+      like text
+      like list, like mine-rule
+  take findings, like list, like grammar-finding
+
+  like void
+
+  mark private
+  mark roam
+
+  walk rules
+    take item
+    sift item
+      case form
+        link like, name target-name
+        fork test, not(mine-table.has(target-name))
+          hold
+            call push-grammar-finding
+              bind findings, findings
+              bind code, 'grammar/undefined-rule'
+              bind rule-name, owner-rule
+              bind message, 'mine rule "{owner-rule}" references undefined sub-rule "{target-name}"'
+              bind witness, target-name
+              bind hint, 'define `mine {target-name}` or fix the referenced rule name'
+      case term
+        link children, name nested
+        check-undefined-rule-sequence(owner-rule, nested, mine-table, findings)
+      case open
+        link children, name nested
+        check-undefined-rule-sequence(owner-rule, nested, mine-table, findings)
+      case maybe
+        link children, name nested
+        check-undefined-rule-sequence(owner-rule, nested, mine-table, findings)
+      case list
+        link children, name nested
+        check-undefined-rule-sequence(owner-rule, nested, mine-table, findings)
+      case any
+        link children, name alternatives
+        check-undefined-rule-sequence(owner-rule, alternatives, mine-table, findings)
+      miss flex nothing, 0
+
+# ---- left-recursion / non-termination detection (left-corner graph cycles) ----
+task collect-leading-rule-calls
+  take rule, like mine-rule
+  take nullable-rules
+    like hash
+      like text
+      like boolean
+  take edges, like list, like text
+
+  like void
+
+  mark private
+  mark roam
+
+  sift rule
+    case form
+      link like, name target-name
+      add-unique-entry(edges, target-name)
+    case any
+      link children, name alternatives
+      walk alternatives
+        take alternative
+        collect-leading-rule-calls(alternative, nullable-rules, edges)
+    case maybe
+      link children, name body
+      collect-leading-sequence-calls(body, nullable-rules, edges)
+    case list
+      link children, name body
+      collect-leading-sequence-calls(body, nullable-rules, edges)
+    miss
+      # `term`, `open`, and literals consume an input node before descending
+      flex nothing, 0
+
+task collect-leading-sequence-calls
+  take rules, like list, like mine-rule
+  take nullable-rules
+    like hash
+      like text
+      like boolean
+  take edges, like list, like text
+
+  like void
+
+  mark private
+  mark roam
+
+  walk rules
+    take item
+    collect-leading-rule-calls(item, nullable-rules, edges)
+    fork test, not(rule-is-nullable(item, nullable-rules))
+      hold
+        halt
+
+task find-cycle-from
+  take start-node, like text
+  take current-node, like text
+  take graph
+    like hash
+      like text
+      like list, like text
+  take visited
+    like hash
+      like text
+      like boolean
+  take path, like list, like text
+
+  like list, like text
+
+  mark private
+  mark roam
+
+  fork test, not(graph.has(current-node))
+    hold
+      flex empty, like list, like text
+        make list
+      back empty
+
+  walk graph.get(current-node)
+    take neighbor
+    fork test, is-equal(neighbor, start-node)
+      hold
+        flex cycle, like list, like text
+          make list
+        walk path
+          take entry
+          cycle.push(entry)
+        cycle.push(start-node)
+        back cycle
+    fork test, not(visited.has(neighbor))
+      hold
+        visited.set(neighbor, true)
+        flex next-path, like list, like text
+          make list
+        walk path
+          take entry
+          next-path.push(entry)
+        next-path.push(neighbor)
+        firm found, find-cycle-from(start-node, neighbor, graph, visited, next-path)
+        fork test, is-above(found.length, 0)
+          hold
+            back found
+
+  flex none-found, like list, like text
+    make list
+  back none-found
+
+task detect-left-recursion
+  take mine-table
+    like hash
+      like text
+      like list, like mine-rule
+  take rule-names, like list, like text
+  take nullable-rules
+    like hash
+      like text
+      like boolean
+  take findings, like list, like grammar-finding
+
+  like boolean
+
+  mark private
+
+  flex left-corner
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  walk rule-names
+    take rule-name
+    flex edges, like list, like text
+      make list
+    collect-leading-sequence-calls(mine-table.get(rule-name), nullable-rules, edges)
+    left-corner.set(rule-name, sort(edges, from-texts))
+
+  flex clean, true
+
+  walk rule-names
+    take rule-name
+    flex visited
+      like hash
+        like text
+        like boolean
+      make hash
+    flex initial-path, like list, like text
+      make list
+    initial-path.push(rule-name)
+    firm cycle, find-cycle-from(rule-name, rule-name, left-corner, visited, initial-path)
+    fork test, is-above(cycle.length, 0)
+      hold
+        save clean, false
+        firm witness, join(cycle, ' -> ')
+        call push-grammar-finding
+          bind findings, findings
+          bind code, 'grammar/left-recursion'
+          bind rule-name, rule-name
+          bind message, 'mine rule "{rule-name}" has non-terminating left recursion without consuming input'
+          bind witness, witness
+          bind hint, 'refactor "{rule-name}" to consume a leading literal term or right-recursive tail before recursing'
+  back clean
+
+# ---- unambiguity and linear-time backtracking checks ----
+task rule-contains-list-without-delimiter
+  take rules, like list, like mine-rule
+
+  like boolean
+
+  mark private
+  mark roam
+
+  flex saw-consuming-term, false
+
+  walk rules
+    take item
+    sift item
+      case term
+        save saw-consuming-term, true
+      case list
+        fork test, not(saw-consuming-term)
+          hold
+            back true
+      case maybe
+        link children, name nested
+        fork test, rule-contains-list-without-delimiter(nested)
+          hold
+            back true
+      case any
+        link children, name alternatives
+        walk alternatives
+          take alternative
+          flex wrapped, like list, like mine-rule
+            make list
+          wrapped.push(alternative)
+          fork test, rule-contains-list-without-delimiter(wrapped)
+            hold
+              back true
+      miss flex nothing, 0
+  back false
+
+task check-sequence-ambiguity-and-linear
+  take owner-rule, like text
+  take rules, like list, like mine-rule
+  take first-sets
+    like hash
+      like text
+      like list, like text
+  take follow-sets
+    like hash
+      like text
+      like list, like text
+  take nullable-rules
+    like hash
+      like text
+      like boolean
+  take findings, like list, like grammar-finding
+
+  like void
+
+  mark private
+  mark roam
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, rules.length)
+    hook hold
+      firm item, get(rules, index)
+      firm suffix, slice-rule-list(rules, add(index, 1))
+      firm suffix-first, sequence-first-set(suffix, first-sets, nullable-rules)
+      firm suffix-nullable, sequence-is-nullable(suffix, nullable-rules)
+      sift item
+        case any
+          link children, name alternatives
+          flex first-index, 0
+          walk test
+            hook test, is-below(first-index, alternatives.length)
+            hook hold
+              firm left-alternative, get(alternatives, first-index)
+              flex left-predict, rule-first-set(left-alternative, first-sets, nullable-rules)
+              fork test, rule-is-nullable(left-alternative, nullable-rules)
+                hold
+                  walk suffix-first
+                    take token
+                    add-unique-entry(left-predict, token)
+                  fork test, and(suffix-nullable, follow-sets.has(owner-rule))
+                    hold
+                      walk follow-sets.get(owner-rule)
+                        take token
+                        add-unique-entry(left-predict, token)
+              flex second-index, add(first-index, 1)
+              walk test
+                hook test, is-below(second-index, alternatives.length)
+                hook hold
+                  firm right-alternative, get(alternatives, second-index)
+                  flex right-predict, rule-first-set(right-alternative, first-sets, nullable-rules)
+                  fork test, rule-is-nullable(right-alternative, nullable-rules)
+                    hold
+                      walk suffix-first
+                        take token
+                        add-unique-entry(right-predict, token)
+                      fork test, and(suffix-nullable, follow-sets.has(owner-rule))
+                        hold
+                          walk follow-sets.get(owner-rule)
+                            take token
+                            add-unique-entry(right-predict, token)
+                  firm conflict, first-token-overlap(left-predict, right-predict)
+                  fork test, is-unequal(conflict, '')
+                    hold
+                      call push-grammar-finding
+                        bind findings, findings
+                        bind code, 'grammar/ambiguity'
+                        bind rule-name, owner-rule
+                        bind message, 'ambiguous `any` alternatives {first-index} and {second-index} in mine rule "{owner-rule}" share FIRST/FOLLOW prefix'
+                        bind witness, conflict
+                        bind hint, 'left-factor the shared prefix or distinguish alternatives with distinct leading literal terms'
+                      call push-grammar-finding
+                        bind findings, findings
+                        bind code, 'grammar/backtracking'
+                        bind rule-name, owner-rule
+                        bind message, 'overlapping `any` prefix in mine rule "{owner-rule}" requires unbounded backtracking'
+                        bind witness, conflict
+                        bind hint, 'factor the shared prefix so LL(1) dispatch runs in strict linear time'
+                  save second-index, add(second-index, 1)
+              save first-index, add(first-index, 1)
+          walk alternatives
+            take alternative
+            flex wrapped, like list, like mine-rule
+              make list
+            wrapped.push(alternative)
+            call check-sequence-ambiguity-and-linear
+              bind owner-rule, owner-rule
+              bind rules, wrapped
+              bind first-sets, first-sets
+              bind follow-sets, follow-sets
+              bind nullable-rules, nullable-rules
+              bind findings, findings
+        case list
+          link children, name body
+          # Nullable `list` body matches zero input infinitely -> catastrophic backtracking / non-termination
+          fork test, sequence-is-nullable(body, nullable-rules)
+            hold
+              call push-grammar-finding
+                bind findings, findings
+                bind code, 'grammar/backtracking'
+                bind rule-name, owner-rule
+                bind message, '`list` repetition in mine rule "{owner-rule}" wraps a nullable body (unbounded empty-match loop)'
+                bind witness, 'list(nullable)'
+                bind hint, 'require each repetition of `list` to consume at least one mandatory node'
+          # Nested `list` without a separating literal term delimiter -> polynomial/exponential backtracking
+          fork test, rule-contains-list-without-delimiter(body)
+            hold
+              call push-grammar-finding
+                bind findings, findings
+                bind code, 'grammar/backtracking'
+                bind rule-name, owner-rule
+                bind message, 'nested `list` in mine rule "{owner-rule}" lacks a separating literal delimiter (catastrophic backtracking risk)'
+                bind witness, 'list(... list ...)'
+                bind hint, 'separate nested repetitions with an explicit leading `term` keyword'
+          # Check FIRST(list) vs suffix FIRST for linear-time predictability
+          firm list-first, sequence-first-set(body, first-sets, nullable-rules)
+          firm suffix-conflict, first-token-overlap(list-first, suffix-first)
+          fork test, is-unequal(suffix-conflict, '')
+            hold
+              call push-grammar-finding
+                bind findings, findings
+                bind code, 'grammar/ambiguity'
+                bind rule-name, owner-rule
+                bind message, '`list` body in mine rule "{owner-rule}" overlaps the following element prefix'
+                bind witness, suffix-conflict
+                bind hint, 'disambiguate the trailing element from `list` items with a distinct keyword'
+          call check-sequence-ambiguity-and-linear
+            bind owner-rule, owner-rule
+            bind rules, body
+            bind first-sets, first-sets
+            bind follow-sets, follow-sets
+            bind nullable-rules, nullable-rules
+            bind findings, findings
+        case maybe
+          link children, name body
+          firm maybe-first, sequence-first-set(body, first-sets, nullable-rules)
+          firm maybe-conflict, first-token-overlap(maybe-first, suffix-first)
+          fork test, is-unequal(maybe-conflict, '')
+            hold
+              call push-grammar-finding
+                bind findings, findings
+                bind code, 'grammar/ambiguity'
+                bind rule-name, owner-rule
+                bind message, 'optional `maybe` clause in mine rule "{owner-rule}" overlaps the following element prefix'
+                bind witness, maybe-conflict
+                bind hint, 'make the optional clause start with a token disjoint from the trailing sequence'
+          call check-sequence-ambiguity-and-linear
+            bind owner-rule, owner-rule
+            bind rules, body
+            bind first-sets, first-sets
+            bind follow-sets, follow-sets
+            bind nullable-rules, nullable-rules
+            bind findings, findings
+        case term
+          link children, name nested
+          call check-sequence-ambiguity-and-linear
+            bind owner-rule, owner-rule
+            bind rules, nested
+            bind first-sets, first-sets
+            bind follow-sets, follow-sets
+            bind nullable-rules, nullable-rules
+            bind findings, findings
+        case open
+          link children, name nested
+          call check-sequence-ambiguity-and-linear
+            bind owner-rule, owner-rule
+            bind rules, nested
+            bind first-sets, first-sets
+            bind follow-sets, follow-sets
+            bind nullable-rules, nullable-rules
+            bind findings, findings
+        miss flex nothing, 0
+      save index, add(index, 1)
+
+# ---- structural round-trip bijection check between `mine` and `mint` ----
+task record-maybe-site
+  take maybe-site, like maybe, like text
+  take output, like list, like text
+
+  like void
+
+  mark private
+
+  sift maybe-site
+    case some
+      link value, name site-name
+      add-unique-entry(output, site-name)
+    case none
+      flex nothing, 0
+
+task collect-mine-capture-sites
+  take rules, like list, like mine-rule
+  take output, like list, like text
+
+  like void
+
+  mark private
+  mark roam
+
+  walk rules
+    take item
+    sift item
+      case term
+        link children, name nested
+        link site, name maybe-site
+        record-maybe-site(maybe-site, output)
+        collect-mine-capture-sites(nested, output)
+      case text
+        link site, name maybe-site
+        record-maybe-site(maybe-site, output)
+      case code
+        link site, name maybe-site
+        record-maybe-site(maybe-site, output)
+      case path
+        link site, name maybe-site
+        record-maybe-site(maybe-site, output)
+      case word
+        link site, name maybe-site
+        record-maybe-site(maybe-site, output)
+      case open
+        link children, name nested
+        link site, name maybe-site
+        record-maybe-site(maybe-site, output)
+        collect-mine-capture-sites(nested, output)
+      case maybe
+        link children, name nested
+        collect-mine-capture-sites(nested, output)
+      case list
+        link children, name nested
+        collect-mine-capture-sites(nested, output)
+      case any
+        link children, name alternatives
+        collect-mine-capture-sites(alternatives, output)
+      case form
+        link site, name maybe-site
+        record-maybe-site(maybe-site, output)
+      case node
+        flex nothing, 0
+
+task collect-mine-form-targets
+  take rules, like list, like mine-rule
+  take output, like list, like text
+
+  like void
+
+  mark private
+  mark roam
+
+  walk rules
+    take item
+    sift item
+      case form
+        link like, name target-name
+        add-unique-entry(output, target-name)
+      case term
+        link children, name nested
+        collect-mine-form-targets(nested, output)
+      case open
+        link children, name nested
+        collect-mine-form-targets(nested, output)
+      case maybe
+        link children, name nested
+        collect-mine-form-targets(nested, output)
+      case list
+        link children, name nested
+        collect-mine-form-targets(nested, output)
+      case any
+        link children, name alternatives
+        collect-mine-form-targets(alternatives, output)
+      miss flex nothing, 0
+
+task collect-mint-make-reads
+  take made, like mint-make
+  take output, like list, like text
+
+  like void
+
+  mark private
+  mark roam
+
+  walk made.binds
+    take binding
+    add-unique-entry(output, binding.read)
+    sift binding.nested
+      case some
+        link value, name nested-make
+        collect-mint-make-reads(nested-make, output)
+      case none
+        flex nothing, 0
+
+task collect-mint-rule-reads
+  take rule, like mint-rule
+
+  like list, like text
+
+  mark private
+
+  flex output, like list, like text
+    make list
+
+  sift rule.make
+    case some
+      link value, name made
+      collect-mint-make-reads(made, output)
+    case none
+      flex nothing, 0
+
+  walk rule.cases
+    take branch
+    sift branch.site
+      case some
+        link value, name site-name
+        add-unique-entry(output, site-name)
+      case none
+        add-unique-entry(output, branch.name)
+
+  back sort(output, from-texts)
+
+task unconstrained-capture-kind
+  take rule, like mine-rule
+
+  like text
+
+  mark private
+
+  sift rule
+    case text
+      back 'text'
+    case word
+      back 'word'
+    case code
+      back 'code'
+    case path
+      back 'path'
+    case list
+      back 'list'
+    miss back ''
+
+task check-non-invertible-separators
+  take owner-rule, like text
+  take rules, like list, like mine-rule
+  take first-sets
+    like hash
+      like text
+      like list, like text
+  take nullable-rules
+    like hash
+      like text
+      like boolean
+  take findings, like list, like grammar-finding
+
+  like void
+
+  mark private
+  mark roam
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, rules.length)
+    hook hold
+      firm current, get(rules, index)
+      fork test, is-below(add(index, 1), rules.length)
+        hold
+          firm next-item, get(rules, add(index, 1))
+          firm left-kind, unconstrained-capture-kind(current)
+          firm right-kind, unconstrained-capture-kind(next-item)
+          fork test, and(is-unequal(left-kind, ''), is-unequal(right-kind, ''))
+            hold
+              firm left-first, rule-first-set(current, first-sets, nullable-rules)
+              firm right-first, rule-first-set(next-item, first-sets, nullable-rules)
+              firm overlap, first-token-overlap(left-first, right-first)
+              fork test, is-unequal(overlap, '')
+                hold
+                  call push-grammar-finding
+                    bind findings, findings
+                    bind code, 'grammar/round-trip-non-invertible'
+                    bind rule-name, owner-rule
+                    bind message, 'adjacent "{left-kind}" and "{right-kind}" captures in mine rule "{owner-rule}" have overlapping tokens with no separating literal delimiter'
+                    bind witness, '{left-kind} / {right-kind} ({overlap})'
+                    bind hint, 'insert an explicit `term <keyword>` delimiter between adjacent captures so printing and re-parsing remain invertible'
+      sift current
+        case term
+          link children, name nested
+          check-non-invertible-separators(owner-rule, nested, first-sets, nullable-rules, findings)
+        case open
+          link children, name nested
+          check-non-invertible-separators(owner-rule, nested, first-sets, nullable-rules, findings)
+        case maybe
+          link children, name nested
+          check-non-invertible-separators(owner-rule, nested, first-sets, nullable-rules, findings)
+        case list
+          link children, name nested
+          check-non-invertible-separators(owner-rule, nested, first-sets, nullable-rules, findings)
+        case any
+          link children, name alternatives
+          walk alternatives
+            take alternative
+            flex wrapped, like list, like mine-rule
+              make list
+            wrapped.push(alternative)
+            check-non-invertible-separators(owner-rule, wrapped, first-sets, nullable-rules, findings)
+        miss flex nothing, 0
+      save index, add(index, 1)
+
+task check-round-trip-bijection
+  take mine-table
+    like hash
+      like text
+      like list, like mine-rule
+  take mint-table
+    like hash
+      like text
+      like mint-rule
+  take rule-names, like list, like text
+  take first-sets
+    like hash
+      like text
+      like list, like text
+  take nullable-rules
+    like hash
+      like text
+      like boolean
+  take findings, like list, like grammar-finding
+
+  like void
+
+  mark private
+
+  # 1. Check non-invertible adjacent captures in every `mine` rule
+  walk rule-names
+    take rule-name
+    check-non-invertible-separators(rule-name, mine-table.get(rule-name), first-sets, nullable-rules, findings)
+
+  # 2. Check paired `mint` rule coverage, missing sources, and tag consistency
+  walk rule-names
+    take rule-name
+    firm mine-body, mine-table.get(rule-name)
+    flex captured-sites, like list, like text
+      make list
+    collect-mine-capture-sites(mine-body, captured-sites)
+    firm sorted-captured, sort(captured-sites, from-texts)
+
+    fork test, mint-table.has(rule-name)
+      hold
+        firm paired-mint, mint-table.get(rule-name)
+        firm mint-reads, collect-mint-rule-reads(paired-mint)
+        flex mine-targets, like list, like text
+          make list
+        collect-mine-form-targets(mine-body, mine-targets)
+
+        # Verify `mint.like` target exists in `mine` when specified
+        sift paired-mint.like
+          case some
+            link value, name target-like
+            fork test, not(mine-table.has(target-like))
+              hold
+                call push-grammar-finding
+                  bind findings, findings
+                  bind code, 'grammar/round-trip-tag-mismatch'
+                  bind rule-name, rule-name
+                  bind message, 'mint rule "{rule-name}" references unknown mine rule "{target-like}" in `like`'
+                  bind witness, target-like
+                  bind hint, 'align `mint {rule-name}, like {target-like}` with a defined `mine` rule'
+          case none
+            flex nothing, 0
+
+        # Verify mint produces a form or dispatches cases when `mine` captures fields
+        flex has-make, false
+        sift paired-mint.make
+          case some
+            link value, name ignored-make
+            fork test, is-unequal(ignored-make.form, '')
+              hold
+                save has-make, true
+          case none
+            flex nothing, 0
+        fork test
+          and(is-above(sorted-captured.length, 0), and(not(has-make), is-equal(paired-mint.cases.length, 0)))
+          hold
+            call push-grammar-finding
+              bind findings, findings
+              bind code, 'grammar/round-trip-tag-mismatch'
+              bind rule-name, rule-name
+              bind message, 'mint rule "{rule-name}" has neither `make` nor `case` arms despite mine capturing {sorted-captured.length} site(s)'
+              bind witness, join(sorted-captured, ', ')
+              bind hint, 'add `make <form>` bindings or `case` arms covering every captured site'
+
+        # Verify every `mine` capture site is consumed by `mint` (no dropped fields)
+        walk sorted-captured
+          take site-name
+          fork test, not(mint-reads.contains(site-name))
+            hold
+              call push-grammar-finding
+                bind findings, findings
+                bind code, 'grammar/round-trip-dropped-field'
+                bind rule-name, rule-name
+                bind message, 'mine rule "{rule-name}" captures site "{site-name}" which is dropped by paired mint rule "{rule-name}"'
+                bind witness, site-name
+                bind hint, 'bind `read {site-name}` in `mint {rule-name}` so round-trip printing preserves the field'
+
+        # Verify every site read by `mint` is actually captured by `mine`
+        walk mint-reads
+          take read-site
+          fork test, and(not(sorted-captured.contains(read-site)), not(mine-targets.contains(read-site)))
+            hold
+              call push-grammar-finding
+                bind findings, findings
+                bind code, 'grammar/round-trip-missing-source'
+                bind rule-name, rule-name
+                bind message, 'mint rule "{rule-name}" reads site "{read-site}" which is never captured by mine rule "{rule-name}"'
+                bind witness, read-site
+                bind hint, 'add `take {read-site}` in `mine {rule-name}` or remove the stale bind in `mint {rule-name}`'
+
+        # Verify `mint` case tags match rules/sites present in the grammar
+        walk paired-mint.cases
+          take branch
+          fork test
+            and not(sorted-captured.contains(branch.name))
+              and(not(mine-targets.contains(branch.name)), not(mine-table.has(branch.name)))
+            hold
+              call push-grammar-finding
+                bind findings, findings
+                bind code, 'grammar/round-trip-tag-mismatch'
+                bind rule-name, rule-name
+                bind message, 'mint case tag "{branch.name}" in rule "{rule-name}" does not match any site or sub-rule in `mine`'
+                bind witness, branch.name
+                bind hint, 'align `case {branch.name}` with a captured site or referenced `mine` rule'
+
+  # 3. Orphan `mint` rules referencing non-existent `mine` rules
+  flex mint-names, like list, like text
+    make list
+  walk mint-table.keys()
+    take key
+    mint-names.push(key)
+  walk sort(mint-names, from-texts)
+    take mint-name
+    fork test, not(mine-table.has(mint-name))
+      hold
+        call push-grammar-finding
+          bind findings, findings
+          bind code, 'grammar/round-trip-tag-mismatch'
+          bind rule-name, mint-name
+          bind message, 'mint rule "{mint-name}" has no paired `mine {mint-name}` parser rule'
+          bind witness, mint-name
+          bind hint, 'define `mine {mint-name}` or remove the orphaned `mint` rule'
+
+# ---- public verification entry points ----
+# Verify a paired `mine` / `mint` grammar table for left-recursion freedom,
+# unambiguity, linear-time predictability, and structural round-trip bijection.
+task verify-mine-mint-grammar
+  take mine-table
+    like hash
+      like text
+      like list, like mine-rule
+  take mint-table
+    like hash
+      like text
+      like mint-rule
+  take file-name, like text
+    fall 'grammar.term'
+
+  like grammar-verification-result
+
+  flex findings, like list, like grammar-finding
+    make list
+  firm rule-names, sorted-rule-names(mine-table)
+
+  walk rule-names
+    take rule-name
+    check-undefined-rule-sequence(rule-name, mine-table.get(rule-name), mine-table, findings)
+
+  firm nullable-rules, compute-nullable-rules(mine-table, rule-names)
+  firm first-sets, compute-first-sets(mine-table, rule-names, nullable-rules)
+  firm follow-sets, compute-follow-sets(mine-table, rule-names, first-sets, nullable-rules)
+
+  firm left-recursion-free, detect-left-recursion(mine-table, rule-names, nullable-rules, findings)
+
+  walk rule-names
+    take rule-name
+    call check-sequence-ambiguity-and-linear
+      bind owner-rule, rule-name
+      bind rules, mine-table.get(rule-name)
+      bind first-sets, first-sets
+      bind follow-sets, follow-sets
+      bind nullable-rules, nullable-rules
+      bind findings, findings
+
+  call check-round-trip-bijection
+    bind mine-table, mine-table
+    bind mint-table, mint-table
+    bind rule-names, rule-names
+    bind first-sets, first-sets
+    bind nullable-rules, nullable-rules
+    bind findings, findings
+
+  flex unambiguous, true
+  flex linear-time, true
+  flex round-trip-bijective, true
+  flex diagnostics, like list, like diagnostic
+    make list
+
+  walk findings
+    take finding
+    diagnostics.push(grammar-finding-to-diagnostic(finding, file-name))
+    fork test, is-equal(finding.code, 'grammar/ambiguity')
+      hold
+        save unambiguous, false
+    fork test, is-equal(finding.code, 'grammar/backtracking')
+      hold
+        save linear-time, false
+    fork test, starts-with(finding.code, 'grammar/round-trip-')
+      hold
+        save round-trip-bijective, false
+
+  back
+    make grammar-verification-result
+      bind ok, is-equal(findings.length, 0)
+      bind unambiguous, unambiguous
+      bind left-recursion-free, left-recursion-free
+      bind linear-time, linear-time
+      bind round-trip-bijective, round-trip-bijective
+      bind findings, findings
+      bind diagnostics, diagnostics
+
+# Parse raw Term `mine` and `mint` grammar source text and run full verification.
+task verify-grammar-source
+  take mine-source, like text
+  take mint-source, like text
+  take file-name, like text
+    fall 'grammar.term'
+
+  like grammar-verification-result
+
+  firm mine-parsed
+    parse
+      make token-source
+        bind file, file-name
+        bind text, mine-source
+  firm mint-parsed
+    parse
+      make token-source
+        bind file, file-name
+        bind text, mint-source
+
+  fork test, or(not(mine-parsed.ok), not(mint-parsed.ok))
+    hold
+      flex findings, like list, like grammar-finding
+        make list
+      call push-grammar-finding
+        bind findings, findings
+        bind code, 'grammar/parse-error'
+        bind rule-name, ''
+        bind message, 'failed to parse mine/mint grammar source text'
+        bind witness, file-name
+        bind hint, 'fix syntax errors in the `mine` and `mint` grammar definitions'
+      flex diagnostics, like list, like diagnostic
+        make list
+      walk mine-parsed.diagnostics
+        take item
+        diagnostics.push(item)
+      walk mint-parsed.diagnostics
+        take item
+        diagnostics.push(item)
+      back
+        make grammar-verification-result
+          bind ok, false
+          bind unambiguous, false
+          bind left-recursion-free, false
+          bind linear-time, false
+          bind round-trip-bijective, false
+          bind findings, findings
+          bind diagnostics, diagnostics
+
+  firm mine-table, read-mine-grammar(mine-parsed.tree)
+  firm mint-table, read-mint-grammar(mint-parsed.tree)
+  back verify-mine-mint-grammar(mine-table, mint-table, file-name)
+
+# Convenience entry point returning diagnostics directly for `program-gate.term`.
+task check-grammar-verification
+  take mine-table
+    like hash
+      like text
+      like list, like mine-rule
+  take mint-table
+    like hash
+      like text
+      like mint-rule
+  take file-name, like text
+
+  like list, like diagnostic
+
+  firm result, verify-mine-mint-grammar(mine-table, mint-table, file-name)
+  back result.diagnostics

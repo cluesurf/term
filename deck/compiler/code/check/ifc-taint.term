@@ -1,0 +1,1422 @@
+# Static Information-Flow Control (IFC) taint lattice and non-interference checker.
+#
+# Enforces compile-time non-interference over a finite security lattice:
+#
+# - Confidentiality hierarchy: `public < internal < confidential < secret`
+# - Customizable sorted compartment sets (for example `pii`, `credential`, `billing`)
+# - Partial order (`label-flows-to`), join (`label-join`), and meet (`label-meet`)
+# - Explicit data-flow propagation across locals, expressions, calls, and returns
+# - Implicit control-flow (`program-counter`) propagation through `fork`/`if`, `sift`/`match`,
+#   and loops into every assignment and sink inside branches
+# - Audited `declassify(value, target-label, reason)` boundaries emitting immutable
+#   `declassification-record` ledger entries instead of silently dropping taint
+load @term/base/list
+  find list
+  find get
+  find join
+  find sort
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/hash
+  find hash
+
+load @term/base/ordering
+  find from-texts
+
+load @term/base/text
+  find index-of
+  find rune-count
+  find split
+  find substring
+  find to-lower-case
+  find trim
+
+load ../parser/diagnostic
+  find diagnostic
+  find marker
+  find severity
+  find span
+
+load ../parser/span-files
+  find file-of-span, name span-file-text
+
+load ../compile/node
+  find expression
+  find statement
+  find type
+
+load ../compile/node-query
+  find variable-name-of
+
+# ---- security lattice forms ----
+# Element of the product security lattice: confidentiality level (0..3) and
+# sorted unique compartment tags.
+form security-label
+  link level, like number
+  link compartments, like list, like text
+
+# One audited declassification boundary crossed in source code.
+form declassification-record
+  link file, like text
+  link task-name, like text
+  link source-label, like security-label
+  link target-label, like security-label
+  link reason, like text
+  link span, like span
+
+# Policy mapping taint sources, sink ceilings, and declassification rules.
+form ifc-policy
+  link source-labels
+    like hash
+      like text
+      like security-label
+  link sink-ceilings
+    like hash
+      like text
+      like security-label
+  link task-return-ceilings
+    like hash
+      like text
+      like security-label
+  link allow-declassify, like boolean
+
+# Complete static IFC verification report including diagnostics and audit ledger.
+form ifc-result
+  link ok, like boolean
+  link diagnostics, like list, like diagnostic
+  link audit-ledger, like list, like declassification-record
+  link task-return-labels
+    like hash
+      like text
+      like security-label
+
+# ---- internal analysis records ----
+form label-evaluation
+  link label, like security-label
+  link from-implicit, like boolean
+
+form ifc-task-state
+  mark shared
+  link policy, like ifc-policy
+  link task-name, like text
+  link file-name, like text
+  link variable-labels
+    like hash
+      like text
+      like security-label
+  link variable-implicit
+    like hash
+      like text
+      like boolean
+  link task-summaries
+    like hash
+      like text
+      like security-label
+  link return-label, like security-label
+  link return-implicit, like boolean
+  link diagnostics, like list, like diagnostic
+  link audit-ledger, like list, like declassification-record
+
+# ---- lattice helpers and public constructors ----
+task copy-text-list
+  take items, like list, like text
+
+  like list, like text
+
+  mark private
+
+  flex output, like list, like text
+    make list
+
+  walk items
+    take item
+    output.push(item)
+  back output
+
+task normalize-compartments
+  take items, like list, like text
+
+  like list, like text
+
+  mark private
+
+  flex unique, like list, like text
+    make list
+
+  walk items
+    take raw
+    firm cleaned, to-lower-case(trim(raw))
+    fork test, and(is-unequal(cleaned, ''), not(unique.contains(cleaned)))
+      hold
+        unique.push(cleaned)
+  back sort(unique, from-texts)
+
+task level-number-for-name
+  take level-name, like text
+
+  like number
+
+  mark private
+
+  firm lowered, to-lower-case(trim(level-name))
+
+  fork test, is-equal(lowered, 'public')
+    hold
+      back 0
+  fork test, is-equal(lowered, 'internal')
+    hold
+      back 1
+  fork test, is-equal(lowered, 'confidential')
+    hold
+      back 2
+  fork test, is-equal(lowered, 'secret')
+    hold
+      back 3
+  back -1
+
+task level-name-for-number
+  take level-number, like number
+
+  like text
+
+  mark private
+
+  fork test, is-equal(level-number, 0)
+    hold
+      back 'public'
+  fork test, is-equal(level-number, 1)
+    hold
+      back 'internal'
+  fork test, is-equal(level-number, 2)
+    hold
+      back 'confidential'
+  back 'secret'
+
+# Construct the bottom element `public` with empty compartments.
+task public-label
+  like security-label
+
+  flex empty, like list, like text
+    make list
+  back
+    make security-label
+      bind level, 0
+      bind compartments, empty
+
+# Construct `internal` with empty compartments.
+task internal-label
+  like security-label
+
+  flex empty, like list, like text
+    make list
+  back
+    make security-label
+      bind level, 1
+      bind compartments, empty
+
+# Construct `confidential` with empty compartments.
+task confidential-label
+  like security-label
+
+  flex empty, like list, like text
+    make list
+  back
+    make security-label
+      bind level, 2
+      bind compartments, empty
+
+# Construct the top confidentiality level `secret` with empty compartments.
+task secret-label
+  like security-label
+
+  flex empty, like list, like text
+    make list
+  back
+    make security-label
+      bind level, 3
+      bind compartments, empty
+
+# Construct a security label from a level name (`public`, `internal`,
+# `confidential`, `secret`) and optional compartment tags.
+task make-security-label
+  take level-name, like text
+  take compartments, like list, like text
+
+  like security-label
+
+  flex numeric-level, level-number-for-name(level-name)
+
+  fork test, is-below(numeric-level, 0)
+    hold
+      save numeric-level, 3
+  back
+    make security-label
+      bind level, numeric-level
+      bind compartments, normalize-compartments(compartments)
+
+# Parse a written label such as `'public'`, `'secret'`, `'confidential:pii'`,
+# or `'secret{credential, billing}'`.
+task parse-security-label
+  take written, like text
+
+  like maybe, like security-label
+
+  firm cleaned, to-lower-case(trim(written))
+
+  fork test, is-equal(cleaned, '')
+    hold
+      back make none
+  flex level-part, cleaned
+  flex compartment-part, ''
+  firm brace-index, index-of(cleaned, '\{')
+  firm colon-index, index-of(cleaned, ':')
+
+  fork test, is-above(brace-index, 0)
+    hold
+      save level-part, trim(substring(cleaned, 0, brace-index))
+      firm close-index, index-of(cleaned, '\}')
+      fork test, is-above(close-index, brace-index)
+        hold
+          save compartment-part, substring(cleaned, add(brace-index, 1), close-index)
+        miss
+          back make none
+    miss
+      fork test, is-above(colon-index, 0)
+        hold
+          save level-part, trim(substring(cleaned, 0, colon-index))
+          save compartment-part, substring(cleaned, add(colon-index, 1), rune-count(cleaned))
+
+  firm numeric-level, level-number-for-name(level-part)
+
+  fork test, is-below(numeric-level, 0)
+    hold
+      back make none
+  flex compartments, like list, like text
+    make list
+  fork test, is-unequal(trim(compartment-part), '')
+    hold
+      walk split(compartment-part, ',')
+        take part
+        firm item, trim(part)
+        fork test, is-unequal(item, '')
+          hold
+            compartments.push(item)
+  firm built
+    make security-label
+      bind level, numeric-level
+      bind compartments, normalize-compartments(compartments)
+  back make some, built
+
+# Format a `security-label` for diagnostics and audit logs.
+task label-text
+  take label, like security-label
+
+  like text
+
+  firm base-name, level-name-for-number(label.level)
+
+  fork test, is-equal(label.compartments.length, 0)
+    hold
+      back base-name
+  firm joined, join(label.compartments, ', ')
+  back '{base-name}\{{joined}\}'
+
+# Lattice partial order: report whether information at `source` may flow to `target`.
+task label-flows-to
+  take source, like security-label
+  take target, like security-label
+
+  like boolean
+
+  fork test, is-above(source.level, target.level)
+    hold
+      back false
+  walk source.compartments
+    take compartment
+    fork test, not(target.compartments.contains(compartment))
+      hold
+        back false
+  back true
+
+# Lattice least upper bound (join): maximum level and union of compartments.
+task label-join
+  take left, like security-label
+  take right, like security-label
+
+  like security-label
+
+  flex highest-level, left.level
+
+  fork test, is-above(right.level, highest-level)
+    hold
+      save highest-level, right.level
+  flex combined, copy-text-list(left.compartments)
+
+  walk right.compartments
+    take compartment
+    combined.push(compartment)
+  back
+    make security-label
+      bind level, highest-level
+      bind compartments, normalize-compartments(combined)
+
+# Lattice greatest lower bound (meet): minimum level and intersection of compartments.
+task label-meet
+  take left, like security-label
+  take right, like security-label
+
+  like security-label
+
+  flex lowest-level, left.level
+
+  fork test, is-below(right.level, lowest-level)
+    hold
+      save lowest-level, right.level
+  flex shared, like list, like text
+    make list
+
+  walk left.compartments
+    take compartment
+    fork test, right.compartments.contains(compartment)
+      hold
+        shared.push(compartment)
+  back
+    make security-label
+      bind level, lowest-level
+      bind compartments, normalize-compartments(shared)
+
+# Lattice equality: `left` flows to `right` and `right` flows to `left`.
+task label-equal
+  take left, like security-label
+  take right, like security-label
+
+  like boolean
+
+  back and(label-flows-to(left, right), label-flows-to(right, left))
+
+# ---- policy construction ----
+task clone-label-hash
+  take original
+    like hash
+      like text
+      like security-label
+
+  like hash
+    like text
+    like security-label
+
+  mark private
+
+  flex copy
+    like hash
+      like text
+      like security-label
+    make hash
+
+  walk original.keys()
+    take key
+    copy.set(key, original.get(key))
+  back copy
+
+# Construct the default IFC policy with standard secret/PII sources and public sinks.
+task default-ifc-policy
+  like ifc-policy
+
+  flex sources
+    like hash
+      like text
+      like security-label
+    make hash
+  flex sinks
+    like hash
+      like text
+      like security-label
+    make hash
+  flex return-ceilings
+    like hash
+      like text
+      like security-label
+    make hash
+
+  flex credential-tags, like list, like text
+    make list
+  credential-tags.push('credential')
+  firm credential-secret, make-security-label('secret', credential-tags)
+
+  flex pii-tags, like list, like text
+    make list
+  pii-tags.push('pii')
+  firm pii-confidential, make-security-label('confidential', pii-tags)
+
+  # Built-in sensitive sources
+  sources.set('zone-secret', credential-secret)
+  sources.set('read-secret', credential-secret)
+  sources.set('load-secret', credential-secret)
+  sources.set('api-key', credential-secret)
+  sources.set('auth-token', credential-secret)
+  sources.set('password', credential-secret)
+  sources.set('secret', secret-label())
+  sources.set('credential', credential-secret)
+  sources.set('pii', pii-confidential)
+  sources.set('user-email', pii-confidential)
+  sources.set('tenant-data', confidential-label())
+  sources.set('confidential', confidential-label())
+  sources.set('internal', internal-label())
+
+  # Built-in public sinks
+  firm public-ceiling, public-label()
+  firm internal-ceiling, internal-label()
+
+  sinks.set('log', public-ceiling)
+  sinks.set('print', public-ceiling)
+  sinks.set('console-log', public-ceiling)
+  sinks.set('write-log', public-ceiling)
+  sinks.set('info', public-ceiling)
+  sinks.set('warn', public-ceiling)
+  sinks.set('error', public-ceiling)
+  sinks.set('trace', public-ceiling)
+  sinks.set('metric', public-ceiling)
+  sinks.set('analytics', public-ceiling)
+  sinks.set('http-respond', public-ceiling)
+  sinks.set('send-response', public-ceiling)
+  sinks.set('respond', public-ceiling)
+  sinks.set('set-header', public-ceiling)
+  sinks.set('build-url', public-ceiling)
+  sinks.set('redirect', public-ceiling)
+  sinks.set('public-write', public-ceiling)
+  sinks.set('cache-set', public-ceiling)
+  sinks.set('set-initial-data', public-ceiling)
+  sinks.set('query', public-ceiling)
+  sinks.set('exec-sql', public-ceiling)
+  sinks.set('query-all', public-ceiling)
+  sinks.set('query-one', public-ceiling)
+  sinks.set('pg-query-all', public-ceiling)
+  sinks.set('pg-query-one', public-ceiling)
+  sinks.set('pg-execute', public-ceiling)
+  sinks.set('internal-log', internal-ceiling)
+  sinks.set('audit-log', internal-ceiling)
+
+  back
+    make ifc-policy
+      bind source-labels, sources
+      bind sink-ceilings, sinks
+      bind task-return-ceilings, return-ceilings
+      bind allow-declassify, true
+
+# Return a copy of `policy` with an additional source label mapping.
+task policy-with-source-label
+  take policy, like ifc-policy
+  take source-name, like text
+  take label, like security-label
+
+  like ifc-policy
+
+  flex next-sources, clone-label-hash(policy.source-labels)
+  next-sources.set(to-lower-case(trim(source-name)), label)
+  back
+    make ifc-policy
+      bind source-labels, next-sources
+      bind sink-ceilings, clone-label-hash(policy.sink-ceilings)
+      bind task-return-ceilings, clone-label-hash(policy.task-return-ceilings)
+      bind allow-declassify, policy.allow-declassify
+
+# Return a copy of `policy` with an additional sink ceiling mapping.
+task policy-with-sink-ceiling
+  take policy, like ifc-policy
+  take sink-name, like text
+  take ceiling, like security-label
+
+  like ifc-policy
+
+  flex next-sinks, clone-label-hash(policy.sink-ceilings)
+  next-sinks.set(to-lower-case(trim(sink-name)), ceiling)
+  back
+    make ifc-policy
+      bind source-labels, clone-label-hash(policy.source-labels)
+      bind sink-ceilings, next-sinks
+      bind task-return-ceilings, clone-label-hash(policy.task-return-ceilings)
+      bind allow-declassify, policy.allow-declassify
+
+# Return a copy of `policy` enforcing a return ceiling on a specific task.
+task policy-with-return-ceiling
+  take policy, like ifc-policy
+  take task-name, like text
+  take ceiling, like security-label
+
+  like ifc-policy
+
+  flex next-returns, clone-label-hash(policy.task-return-ceilings)
+  next-returns.set(task-name, ceiling)
+  back
+    make ifc-policy
+      bind source-labels, clone-label-hash(policy.source-labels)
+      bind sink-ceilings, clone-label-hash(policy.sink-ceilings)
+      bind task-return-ceilings, next-returns
+      bind allow-declassify, policy.allow-declassify
+
+# ---- diagnostic and AST helpers ----
+task make-ifc-diagnostic
+  take diagnostic-name, like text
+  take message, like text
+  take file-name, like text
+  take location, like span
+  take hint, like text
+
+  like diagnostic
+
+  mark private
+
+  flex markers, like list, like marker
+    make list
+  firm one-marker, make marker, bind span, location
+  markers.push(one-marker)
+
+  back
+    make diagnostic
+      bind code, 9005
+      bind rule, make none
+      bind name, diagnostic-name
+      bind message, message
+      bind file, file-name
+      bind span, location
+      bind markers, markers
+      bind hint, hint
+      bind severity, make error
+
+task strip-disambiguated-name
+  take name, like text
+
+  like text
+
+  mark private
+
+  firm split-at, index-of(name, '__')
+
+  fork test, is-above(split-at, 0)
+    hold
+      back substring(name, 0, split-at)
+  back name
+
+task static-string-literal-of
+  take value-expression, like expression
+
+  like maybe, like text
+
+  mark private
+
+  sift value-expression
+    case string
+      link value, name literal-value
+      back make some, literal-value
+    case template
+      link parts, name template-parts
+      flex joined, ''
+      walk template-parts
+        take part
+        sift part
+          case chunk
+            link value, name chunk-text
+            save joined, '{joined}{chunk-text}'
+          case value
+            back make none
+      back make some, joined
+    miss back make none
+
+task type-source-label
+  take declared, like type
+  take policy, like ifc-policy
+
+  like maybe, like security-label
+
+  mark private
+
+  sift declared
+    case named
+      link name, name type-name
+      firm lowered, to-lower-case(type-name)
+      fork test, policy.source-labels.has(lowered)
+        hold
+          firm found, policy.source-labels.get(lowered)
+          back make some, found
+      back make none
+    miss back make none
+
+task lookup-sink-ceiling
+  take callee, like expression
+  take policy, like ifc-policy
+
+  like maybe, like security-label
+
+  mark private
+
+  firm direct-name, variable-name-of(callee)
+
+  fork test, is-unequal(direct-name, '')
+    hold
+      firm bare, to-lower-case(strip-disambiguated-name(direct-name))
+      fork test, policy.sink-ceilings.has(bare)
+        hold
+          firm ceiling, policy.sink-ceilings.get(bare)
+          back make some, ceiling
+      back make none
+
+  sift callee
+    case member
+      link name, name member-name
+      firm lowered, to-lower-case(member-name)
+      fork test, policy.sink-ceilings.has(lowered)
+        hold
+          firm ceiling, policy.sink-ceilings.get(lowered)
+          back make some, ceiling
+      back make none
+    miss back make none
+
+task sink-display-name
+  take callee, like expression
+
+  like text
+
+  mark private
+
+  firm direct-name, variable-name-of(callee)
+
+  fork test, is-unequal(direct-name, '')
+    hold
+      back strip-disambiguated-name(direct-name)
+  sift callee
+    case member
+      link name, name member-name
+      back '.{member-name}'
+    miss back 'sink'
+
+task combine-evaluation
+  take left, like label-evaluation
+  take right, like label-evaluation
+
+  like label-evaluation
+
+  mark private
+
+  firm joined, label-join(left.label, right.label)
+  # Preserve implicit flag only when taint originates purely from control flow
+  flex implicit-only, false
+
+  fork test, and(left.from-implicit, right.from-implicit)
+    hold
+      save implicit-only, true
+    miss
+      fork test, and(left.from-implicit, label-equal(right.label, public-label()))
+        hold
+          save implicit-only, true
+        miss
+          fork test, and(right.from-implicit, label-equal(left.label, public-label()))
+            hold
+              save implicit-only, true
+  back
+    make label-evaluation
+      bind label, joined
+      bind from-implicit, implicit-only
+
+task evaluate-expression-label
+  take value-expression, like expression
+  take program-counter, like security-label
+  take state, like ifc-task-state
+
+  like label-evaluation
+
+  mark private
+  mark roam
+
+  sift value-expression
+    case integer
+      back
+        make label-evaluation
+          bind label, public-label()
+          bind from-implicit, false
+    case float
+      back
+        make label-evaluation
+          bind label, public-label()
+          bind from-implicit, false
+    case boolean
+      back
+        make label-evaluation
+          bind label, public-label()
+          bind from-implicit, false
+    case string
+      back
+        make label-evaluation
+          bind label, public-label()
+          bind from-implicit, false
+    case unit
+      back
+        make label-evaluation
+          bind label, public-label()
+          bind from-implicit, false
+    case null
+      back
+        make label-evaluation
+          bind label, public-label()
+          bind from-implicit, false
+    case variable
+      link name, name variable-name
+      fork test, state.variable-labels.has(variable-name)
+        hold
+          flex is-implicit, false
+          fork test, state.variable-implicit.has(variable-name)
+            hold
+              save is-implicit, state.variable-implicit.get(variable-name)
+          back
+            make label-evaluation
+              bind label, state.variable-labels.get(variable-name)
+              bind from-implicit, is-implicit
+      firm lowered, to-lower-case(variable-name)
+      fork test, state.policy.source-labels.has(lowered)
+        hold
+          back
+            make label-evaluation
+              bind label, state.policy.source-labels.get(lowered)
+              bind from-implicit, false
+      back
+        make label-evaluation
+          bind label, public-label()
+          bind from-implicit, false
+    case binary
+      link left, name left-expression
+      link right, name right-expression
+      firm left-eval, evaluate-expression-label(left-expression, program-counter, state)
+      firm right-eval, evaluate-expression-label(right-expression, program-counter, state)
+      back combine-evaluation(left-eval, right-eval)
+    case unary
+      link operand, name operand-expression
+      back evaluate-expression-label(operand-expression, program-counter, state)
+    case template
+      link parts, name template-parts
+      flex result
+        make label-evaluation
+          bind label, public-label()
+          bind from-implicit, false
+      walk template-parts
+        take part
+        sift part
+          case value
+            link value, name inner-expression
+            firm inner-eval, evaluate-expression-label(inner-expression, program-counter, state)
+            save result, combine-evaluation(result, inner-eval)
+          case chunk
+            flex nothing, 0
+      back result
+    case array
+      link items, name array-items
+      flex result
+        make label-evaluation
+          bind label, public-label()
+          bind from-implicit, false
+      walk array-items
+        take item
+        firm item-eval, evaluate-expression-label(item, program-counter, state)
+        save result, combine-evaluation(result, item-eval)
+      back result
+    case map
+      link entries, name map-entries
+      flex result
+        make label-evaluation
+          bind label, public-label()
+          bind from-implicit, false
+      walk map-entries
+        take entry
+        firm key-eval, evaluate-expression-label(entry.key, program-counter, state)
+        firm value-eval, evaluate-expression-label(entry.value, program-counter, state)
+        save result, combine-evaluation(result, combine-evaluation(key-eval, value-eval))
+      back result
+    case record
+      link fields, name record-fields
+      link positional, name record-positional
+      flex result
+        make label-evaluation
+          bind label, public-label()
+          bind from-implicit, false
+      walk record-fields
+        take field
+        firm field-eval, evaluate-expression-label(field.value, program-counter, state)
+        save result, combine-evaluation(result, field-eval)
+      walk record-positional
+        take item
+        firm item-eval, evaluate-expression-label(item, program-counter, state)
+        save result, combine-evaluation(result, item-eval)
+      back result
+    case member
+      link target, name member-target
+      link index, name member-index
+      flex result, evaluate-expression-label(member-target, program-counter, state)
+      sift member-index
+        case some
+          link value, name index-expression
+          firm index-eval, evaluate-expression-label(index-expression, program-counter, state)
+          save result, combine-evaluation(result, index-eval)
+        case none
+          flex nothing, 0
+      back result
+    case await
+      link expr, name awaited-expression
+      back evaluate-expression-label(awaited-expression, program-counter, state)
+    case conditional
+      link branches, name value-branches
+      link otherwise, name value-otherwise
+      flex result
+        make label-evaluation
+          bind label, public-label()
+          bind from-implicit, false
+      flex branch-counter, program-counter
+      walk value-branches
+        take branch
+        firm condition-eval, evaluate-expression-label(branch.cond, program-counter, state)
+        save branch-counter, label-join(branch-counter, condition-eval.label)
+        firm value-eval, evaluate-expression-label(branch.value, branch-counter, state)
+        firm effective-label, label-join(value-eval.label, condition-eval.label)
+        flex implicit-branch
+          and(label-equal(value-eval.label, public-label()), not(label-equal(condition-eval.label, public-label())))
+        firm branch-eval
+          make label-evaluation
+            bind label, effective-label
+            bind from-implicit, or(value-eval.from-implicit, implicit-branch)
+        save result, combine-evaluation(result, branch-eval)
+      sift value-otherwise
+        case some
+          link value, name miss-expression
+          firm miss-eval, evaluate-expression-label(miss-expression, branch-counter, state)
+          firm effective-miss, label-join(miss-eval.label, branch-counter)
+          flex implicit-miss
+            and(label-equal(miss-eval.label, public-label()), not(label-equal(branch-counter, public-label())))
+          firm combined-miss
+            make label-evaluation
+              bind label, effective-miss
+              bind from-implicit, or(miss-eval.from-implicit, implicit-miss)
+          save result, combine-evaluation(result, combined-miss)
+        case none
+          flex nothing, 0
+      back result
+    case call
+      link callee, name call-callee
+      link args, name call-arguments
+      link span, name call-span
+      firm direct-name, variable-name-of(call-callee)
+      firm bare-name, to-lower-case(strip-disambiguated-name(direct-name))
+
+      # 1. Explicit audited `declassify(value, target-label, reason)` boundary
+      fork test, is-equal(bare-name, 'declassify')
+        hold
+          fork test, is-below(call-arguments.length, 3)
+            hold
+              state.diagnostics.push
+                call make-ifc-diagnostic
+                  bind diagnostic-name, 'ifc/declassify-missing-reason'
+                  bind message, '`declassify` requires three arguments: value, target label, and non-empty audit reason'
+                  bind file-name, state.file-name
+                  bind location, call-span
+                  bind hint, 'call `declassify(value, \'public\', \'explicit justification\')`'
+              back
+                make label-evaluation
+                  bind label, secret-label()
+                  bind from-implicit, false
+          firm value-eval, evaluate-expression-label(get(call-arguments, 0), program-counter, state)
+          firm full-source-label, label-join(value-eval.label, program-counter)
+          fork test, not(state.policy.allow-declassify)
+            hold
+              state.diagnostics.push
+                call make-ifc-diagnostic
+                  bind diagnostic-name, 'ifc/declassify-forbidden'
+                  bind message, '`declassify` is forbidden by the active IFC policy in task "{state.task-name}"'
+                  bind file-name, state.file-name
+                  bind location, call-span
+                  bind hint, 'remove `declassify` or enable audited declassification in `ifc-policy`'
+              back
+                make label-evaluation
+                  bind label, full-source-label
+                  bind from-implicit, value-eval.from-implicit
+          flex parsed-target, like maybe, like security-label
+            make none
+          sift static-string-literal-of(get(call-arguments, 1))
+            case some
+              link value, name target-written
+              save parsed-target, parse-security-label(target-written)
+            case none
+              flex nothing, 0
+          flex audit-reason, ''
+          sift static-string-literal-of(get(call-arguments, 2))
+            case some
+              link value, name reason-written
+              save audit-reason, trim(reason-written)
+            case none
+              flex nothing, 0
+          fork test, is-equal(audit-reason, '')
+            hold
+              state.diagnostics.push
+                call make-ifc-diagnostic
+                  bind diagnostic-name, 'ifc/declassify-missing-reason'
+                  bind message, '`declassify` in task "{state.task-name}" requires a non-empty static literal audit reason'
+                  bind file-name, state.file-name
+                  bind location, call-span
+                  bind hint, 'pass a descriptive static string explaining why this release is safe'
+              back
+                make label-evaluation
+                  bind label, full-source-label
+                  bind from-implicit, value-eval.from-implicit
+          sift parsed-target
+            case some
+              link value, name target-label
+              state.audit-ledger.push
+                make declassification-record
+                  bind file, state.file-name
+                  bind task-name, state.task-name
+                  bind source-label, full-source-label
+                  bind target-label, target-label
+                  bind reason, audit-reason
+                  bind span, call-span
+              back
+                make label-evaluation
+                  bind label, target-label
+                  bind from-implicit, false
+            case none
+              state.diagnostics.push
+                call make-ifc-diagnostic
+                  bind diagnostic-name, 'ifc/declassify-invalid-target'
+                  bind message, '`declassify` target label must be a valid static security label (`public`, `internal`, `confidential`, `secret`)'
+                  bind file-name, state.file-name
+                  bind location, call-span
+                  bind hint, 'use a canonical label such as `public`, `internal`, or `confidential:pii`'
+              back
+                make label-evaluation
+                  bind label, full-source-label
+                  bind from-implicit, value-eval.from-implicit
+
+      # 2. Evaluate arguments and check sink ceilings
+      flex argument-eval
+        make label-evaluation
+          bind label, public-label()
+          bind from-implicit, false
+      walk call-arguments
+        take argument
+        firm one-eval, evaluate-expression-label(argument, program-counter, state)
+        save argument-eval, combine-evaluation(argument-eval, one-eval)
+
+      sift lookup-sink-ceiling(call-callee, state.policy)
+        case some
+          link value, name ceiling
+          firm effective, label-join(argument-eval.label, program-counter)
+          fork test, not(label-flows-to(effective, ceiling))
+            hold
+              firm sink-name, sink-display-name(call-callee)
+              firm effective-text, label-text(effective)
+              firm ceiling-text, label-text(ceiling)
+              flex is-implicit-leak, false
+              fork test, label-flows-to(argument-eval.label, ceiling)
+                hold
+                  save is-implicit-leak, true
+                miss
+                  fork test, argument-eval.from-implicit
+                    hold
+                      save is-implicit-leak, true
+              fork test, is-implicit-leak
+                hold
+                  state.diagnostics.push
+                    call make-ifc-diagnostic
+                      bind diagnostic-name, 'ifc/implicit-flow-leak'
+                      bind message, 'implicit control-flow leak to sink "{sink-name}": effective label "{effective-text}" exceeds sink ceiling "{ceiling-text}"'
+                      bind file-name, state.file-name
+                      bind location, call-span
+                      bind hint, 'avoid branching on sensitive data before writing to "{sink-name}", or pass an explicit audited `declassify(...)` boundary'
+                miss
+                  state.diagnostics.push
+                    call make-ifc-diagnostic
+                      bind diagnostic-name, 'ifc/explicit-flow-leak'
+                      bind message, 'information-flow leak to sink "{sink-name}": value label "{effective-text}" exceeds sink ceiling "{ceiling-text}"'
+                      bind file-name, state.file-name
+                      bind location, call-span
+                      bind hint, 'remove sensitive data from "{sink-name}" or route through an audited `declassify(value, \'{ceiling-text}\', \'reason\')`'
+        case none
+          flex nothing, 0
+
+      # 3. Built-in or configured taint source call
+      fork test, and(is-unequal(bare-name, ''), state.policy.source-labels.has(bare-name))
+        hold
+          firm source-label, state.policy.source-labels.get(bare-name)
+          back
+            make label-evaluation
+              bind label, label-join(source-label, argument-eval.label)
+              bind from-implicit, false
+
+      # 4. Intra-program callee summary propagation
+      fork test, and(is-unequal(direct-name, ''), state.task-summaries.has(direct-name))
+        hold
+          firm summary-label, state.task-summaries.get(direct-name)
+          back
+            make label-evaluation
+              bind label, label-join(summary-label, argument-eval.label)
+              bind from-implicit, argument-eval.from-implicit
+
+      back argument-eval
+    miss
+      back
+        make label-evaluation
+          bind label, public-label()
+          bind from-implicit, false
+
+task walk-ifc-statements
+  take statements, like list, like statement
+  take program-counter, like security-label
+  take state, like ifc-task-state
+
+  like void
+
+  mark private
+  mark roam
+
+  walk statements
+    take one
+    sift one
+      case let
+        link name, name binding-name
+        link init, name initial-expression
+        link type, name binding-type
+        firm init-eval, evaluate-expression-label(initial-expression, program-counter, state)
+        flex final-label, label-join(init-eval.label, program-counter)
+        flex from-implicit, init-eval.from-implicit
+        fork test
+          and(label-equal(init-eval.label, public-label()), not(label-equal(program-counter, public-label())))
+          hold
+            save from-implicit, true
+        sift binding-type
+          case some
+            link value, name declared-type
+            sift type-source-label(declared-type, state.policy)
+              case some
+                link value, name declared-label
+                save final-label, label-join(final-label, declared-label)
+                save from-implicit, false
+              case none
+                flex nothing, 0
+          case none
+            flex nothing, 0
+        state.variable-labels.set(binding-name, final-label)
+        state.variable-implicit.set(binding-name, from-implicit)
+      case assign
+        link target, name target-expression
+        link value, name value-expression
+        firm value-eval, evaluate-expression-label(value-expression, program-counter, state)
+        firm target-name, variable-name-of(target-expression)
+        fork test, is-unequal(target-name, '')
+          hold
+            flex existing-label, public-label()
+            flex existing-implicit, false
+            fork test, state.variable-labels.has(target-name)
+              hold
+                save existing-label, state.variable-labels.get(target-name)
+            fork test, state.variable-implicit.has(target-name)
+              hold
+                save existing-implicit, state.variable-implicit.get(target-name)
+            firm joined-write, label-join(value-eval.label, program-counter)
+            firm merged-label, label-join(existing-label, joined-write)
+            flex implicit-write, false
+            fork test
+              and(label-equal(value-eval.label, public-label()), not(label-equal(program-counter, public-label())))
+              hold
+                save implicit-write, true
+              miss
+                fork test, or(value-eval.from-implicit, and(existing-implicit, label-equal(value-eval.label, public-label())))
+                  hold
+                    save implicit-write, true
+            state.variable-labels.set(target-name, merged-label)
+            state.variable-implicit.set(target-name, implicit-write)
+      case expression
+        link expr, name body-expression
+        evaluate-expression-label(body-expression, program-counter, state)
+      case return
+        link value, name return-value
+        link span, name return-span
+        flex returned-eval
+          make label-evaluation
+            bind label, public-label()
+            bind from-implicit, false
+        sift return-value
+          case some
+            link value, name inner-expression
+            save returned-eval, evaluate-expression-label(inner-expression, program-counter, state)
+          case none
+            flex nothing, 0
+        firm effective-return, label-join(returned-eval.label, program-counter)
+        flex return-is-implicit, returned-eval.from-implicit
+        fork test
+          and(label-equal(returned-eval.label, public-label()), not(label-equal(program-counter, public-label())))
+          hold
+            save return-is-implicit, true
+        save state.return-label, label-join(state.return-label, effective-return)
+        fork test, return-is-implicit
+          hold
+            save state.return-implicit, true
+        fork test, state.policy.task-return-ceilings.has(state.task-name)
+          hold
+            firm ceiling, state.policy.task-return-ceilings.get(state.task-name)
+            fork test, not(label-flows-to(effective-return, ceiling))
+              hold
+                firm effective-text, label-text(effective-return)
+                firm ceiling-text, label-text(ceiling)
+                fork test, or(return-is-implicit, label-flows-to(returned-eval.label, ceiling))
+                  hold
+                    state.diagnostics.push
+                      call make-ifc-diagnostic
+                        bind diagnostic-name, 'ifc/implicit-flow-leak'
+                        bind message, 'task "{state.task-name}" implicitly leaks "{effective-text}" through return value (ceiling "{ceiling-text}")'
+                        bind file-name, state.file-name
+                        bind location, return-span
+                        bind hint, 'avoid returning branch-dependent values from secret conditions or use `declassify`'
+                  miss
+                    state.diagnostics.push
+                      call make-ifc-diagnostic
+                        bind diagnostic-name, 'ifc/explicit-flow-leak'
+                        bind message, 'task "{state.task-name}" returns "{effective-text}" exceeding return ceiling "{ceiling-text}"'
+                        bind file-name, state.file-name
+                        bind location, return-span
+                        bind hint, 'sanitize or `declassify` the returned value before leaving "{state.task-name}"'
+      case if
+        link branches, name statement-branches
+        link otherwise, name statement-otherwise
+        flex branch-counter, program-counter
+        walk statement-branches
+          take branch
+          firm condition-eval, evaluate-expression-label(branch.cond, program-counter, state)
+          save branch-counter, label-join(branch-counter, condition-eval.label)
+          walk-ifc-statements(branch.body, branch-counter, state)
+        sift statement-otherwise
+          case some
+            link value, name miss-body
+            walk-ifc-statements(miss-body, branch-counter, state)
+          case none
+            flex nothing, 0
+      case while
+        link cond, name loop-condition
+        link body, name loop-body
+        firm condition-eval, evaluate-expression-label(loop-condition, program-counter, state)
+        firm loop-counter, label-join(program-counter, condition-eval.label)
+        # Two passes ensure loop-carried taint propagates cleanly
+        walk-ifc-statements(loop-body, loop-counter, state)
+        firm second-condition, evaluate-expression-label(loop-condition, program-counter, state)
+        walk-ifc-statements(loop-body, label-join(loop-counter, second-condition.label), state)
+      case for-each
+        link item, name item-name
+        link iterable, name loop-iterable
+        link body, name loop-body
+        firm iterable-eval, evaluate-expression-label(loop-iterable, program-counter, state)
+        firm loop-counter, label-join(program-counter, iterable-eval.label)
+        state.variable-labels.set(item-name, loop-counter)
+        state.variable-implicit.set(item-name, iterable-eval.from-implicit)
+        walk-ifc-statements(loop-body, loop-counter, state)
+      case match
+        link subject, name match-subject
+        link cases, name match-cases
+        link otherwise, name match-otherwise
+        firm subject-eval, evaluate-expression-label(match-subject, program-counter, state)
+        firm arm-counter, label-join(program-counter, subject-eval.label)
+        walk match-cases
+          take arm
+          walk arm.binds
+            take bind-name
+            state.variable-labels.set(bind-name, arm-counter)
+            state.variable-implicit.set(bind-name, subject-eval.from-implicit)
+          walk-ifc-statements(arm.body, arm-counter, state)
+        sift match-otherwise
+          case some
+            link value, name miss-body
+            walk-ifc-statements(miss-body, arm-counter, state)
+          case none
+            flex nothing, 0
+      case guard
+        link body, name guard-body
+        link catch, name guard-catch
+        walk-ifc-statements(guard-body, program-counter, state)
+        sift guard-catch
+          case some
+            link value, name clause
+            walk-ifc-statements(clause.body, program-counter, state)
+          case none
+            flex nothing, 0
+      miss flex nothing, 0
+
+# Run static IFC taint analysis over every non-stub, non-`mark unsafe` function in `program`.
+task check-ifc-taint
+  take program, like list, like statement
+  take policy, like ifc-policy
+  take file, like text
+
+  like ifc-result
+
+  flex summaries
+    like hash
+      like text
+      like security-label
+    make hash
+
+  # Pass 1: seed task return summaries over two iterations for intra-program calls
+  flex pass-index, 0
+
+  walk test
+    hook test, is-below(pass-index, 2)
+    hook hold
+      walk program
+        take one
+        sift one
+          case function
+            link name, name function-name
+            link params, name function-parameters
+            link body, name function-body
+            link span, name function-span
+            link stub, name function-stub
+            link declared-unsafe, name function-unsafe
+            fork test, or(is-equal(function-stub, true), is-equal(function-unsafe, true))
+              hold
+                turn next
+            flex function-file, span-file-text(function-span)
+            fork test, is-equal(function-file, '')
+              hold
+                save function-file, file
+            flex scratch-diagnostics, like list, like diagnostic
+              make list
+            flex scratch-ledger, like list, like declassification-record
+              make list
+            flex variable-labels
+              like hash
+                like text
+                like security-label
+              make hash
+            flex variable-implicit
+              like hash
+                like text
+                like boolean
+              make hash
+            walk function-parameters
+              take parameter
+              flex initial-label, public-label()
+              firm lowered-name, to-lower-case(parameter.name)
+              fork test, policy.source-labels.has(lowered-name)
+                hold
+                  save initial-label, label-join(initial-label, policy.source-labels.get(lowered-name))
+              sift parameter.type
+                case some
+                  link value, name parameter-type
+                  sift type-source-label(parameter-type, policy)
+                    case some
+                      link value, name typed-label
+                      save initial-label, label-join(initial-label, typed-label)
+                    case none
+                      flex nothing, 0
+                case none
+                  flex nothing, 0
+              variable-labels.set(parameter.name, initial-label)
+              variable-implicit.set(parameter.name, false)
+            firm scratch-state
+              make ifc-task-state
+                bind policy, policy
+                bind task-name, function-name
+                bind file-name, function-file
+                bind variable-labels, variable-labels
+                bind variable-implicit, variable-implicit
+                bind task-summaries, summaries
+                bind return-label, public-label()
+                bind return-implicit, false
+                bind diagnostics, scratch-diagnostics
+                bind audit-ledger, scratch-ledger
+            walk-ifc-statements(function-body, public-label(), scratch-state)
+            summaries.set(function-name, scratch-state.return-label)
+          miss turn next
+      save pass-index, add(pass-index, 1)
+
+  # Pass 2: final diagnostic and audit ledger collection
+  flex diagnostics, like list, like diagnostic
+    make list
+  flex audit-ledger, like list, like declassification-record
+    make list
+
+  walk program
+    take one
+    sift one
+      case function
+        link name, name function-name
+        link params, name function-parameters
+        link body, name function-body
+        link span, name function-span
+        link stub, name function-stub
+        link declared-unsafe, name function-unsafe
+        fork test, or(is-equal(function-stub, true), is-equal(function-unsafe, true))
+          hold
+            turn next
+        flex function-file, span-file-text(function-span)
+        fork test, is-equal(function-file, '')
+          hold
+            save function-file, file
+        fork test, and(is-unequal(file, ''), is-unequal(function-file, file))
+          hold
+            turn next
+        flex variable-labels
+          like hash
+            like text
+            like security-label
+          make hash
+        flex variable-implicit
+          like hash
+            like text
+            like boolean
+          make hash
+        walk function-parameters
+          take parameter
+          flex initial-label, public-label()
+          firm lowered-name, to-lower-case(parameter.name)
+          fork test, policy.source-labels.has(lowered-name)
+            hold
+              save initial-label, label-join(initial-label, policy.source-labels.get(lowered-name))
+          sift parameter.type
+            case some
+              link value, name parameter-type
+              sift type-source-label(parameter-type, policy)
+                case some
+                  link value, name typed-label
+                  save initial-label, label-join(initial-label, typed-label)
+                case none
+                  flex nothing, 0
+            case none
+              flex nothing, 0
+          variable-labels.set(parameter.name, initial-label)
+          variable-implicit.set(parameter.name, false)
+        firm state
+          make ifc-task-state
+            bind policy, policy
+            bind task-name, function-name
+            bind file-name, function-file
+            bind variable-labels, variable-labels
+            bind variable-implicit, variable-implicit
+            bind task-summaries, summaries
+            bind return-label, public-label()
+            bind return-implicit, false
+            bind diagnostics, diagnostics
+            bind audit-ledger, audit-ledger
+        walk-ifc-statements(function-body, public-label(), state)
+        summaries.set(function-name, state.return-label)
+      miss turn next
+
+  back
+    make ifc-result
+      bind ok, is-equal(diagnostics.length, 0)
+      bind diagnostics, diagnostics
+      bind audit-ledger, audit-ledger
+      bind task-return-labels, summaries
+
+# Convenience entry point returning diagnostics directly for `program-gate.term`.
+task check-ifc-taint-default
+  take program, like list, like statement
+  take file, like text
+
+  like list, like diagnostic
+
+  firm result, check-ifc-taint(program, default-ifc-policy(), file)
+  back result.diagnostics
