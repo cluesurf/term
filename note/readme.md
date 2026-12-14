@@ -41,7 +41,7 @@ Canonical URL:
 | Concept               | Term syntax                                    | Notes                                      |
 | --------------------- | ---------------------------------------------- | ------------------------------------------ |
 | Function & return     | `task`, `take`, `like`, `back`                 | Bare `like T` is the return type           |
-| Binding & constant    | `save`, `host`                                 | Second `save` mutates outer binding        |
+| Binding & mutation    | `firm`, `flex`, `save`                         | `firm` immutable, `flex` mutable, `save` reassigns `flex` |
 | Record / tagged union | `form` with `link` / `case`                    | Construct with `make`, `bind`, `slot`      |
 | Pattern match         | `sift`, `case`, `link`, `miss`                 | Exhaustive on `form` and caught errors     |
 | Branching             | `fork test`, `hold`, `hook test`, `miss`       | Conditions must be `boolean`               |
@@ -70,7 +70,7 @@ Read only the spec needed for the task at hand:
 | File                                 | Covers                                                                                                                    |
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
 | [readme.md](./readme.md)             | 30-second mental model, declarative-first rules, starter skeleton, 6-step agent loop                                      |
-| [syntax.md](./syntax.md)             | `.term` layout rules, `mark concise` vs base, all constructs, `tree`/`fuse` templates, top 15 gotchas                     |
+| [syntax.md](./syntax.md)             | `.term` layout rules, concise default vs `mark base`, all constructs, `tree`/`fuse` templates, top 15 gotchas             |
 | [types.md](./types.md)               | Inference, generics, `form`, `mask`/`suit`, `maybe`/`result`, `unknown`, `mark sole`/`hide`, numeric bounds, kernel       |
 | [proofs.md](./proofs.md)             | `term prove`, tier-0 obligations, accessor lifting, contracts, `rule`, `hold.json`, `mark roam`, `--lean`, trust boundary |
 | [stdlib.md](./stdlib.md)             | Standard library (`@term/base`) modules, collections, math, text, files, time, concurrency                                |
@@ -80,7 +80,7 @@ Read only the spec needed for the task at hand:
 | [testing.md](./testing.md)           | `test` blocks, `want hold`/`miss`/`snapshot`, property laws, controls, `term fuzz`, `term benchmark`                      |
 | [style-guide.md](./style-guide.md)   | Idiomatic Term style: declarative DSLs, project layout, whitespace grouping, focused tests, clear human naming            |
 | [practices/security.md](./practices/security.md) | Security engineering rules, reference Rust/TS oracles, and mandatory differential permutation matrices |
-| [cli.md](./cli.md)                   | Term 3.6.0 commands, hidden aliases, global flags, exit codes, manifests, `term teach`                                    |
+| [cli.md](./cli.md)                   | Term 4.0.0 commands, hidden aliases, global flags, exit codes, manifests, `term teach`                                    |
 
 Complete runnable reference apps in this repository ([case/](../case/readme.md)):
 - [case/note](../case/note) (like TodoMVC / Todoist plus a full REST API, declarative views and `style` DSL, proofs, multi-target)
@@ -99,11 +99,10 @@ deck hello
   boot ./code/boot
 ```
 
-`base/role.term`
+`base/role.term` (optional, since concise `role code` is the default everywhere)
 
 ```term
 role code
-  mark concise
   take @/code/**/*.term
   take @/test/**/*.term
 ```
@@ -134,7 +133,7 @@ load ../code/boot
   find greet
 
 test 'greet formats a name'
-  want hold, is-equal greet('ada'), 'hello, ada'
+  want hold, is-equal(greet('ada'), 'hello, ada')
 ```
 
 Run `term run` to execute `boot`, `term test` to run tests, `term build`

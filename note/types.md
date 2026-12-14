@@ -24,7 +24,7 @@ take headers
     like text
 ```
 
-Under `mark concise` in `role.term`, `list T` shortens `like list, like T`.
+Under concise default syntax, `list T` shortens `like list, like T` and `hash K, V` shortens `like hash` with indented `like K` and `like V`.
 
 ### Numeric types and ranges
 

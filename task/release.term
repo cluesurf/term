@@ -178,7 +178,7 @@ task source-site
 
   back 'https://github.com/cluesurf/term'
 
-# The 5 platforms a Term 3.0.0 release carries, each named the way 09 names them,
+# The 6 platforms a Term 4.0.0 release carries, each named the way 09 names them,
 # with its Rust target triple
 form platform-entry
   link name, like text
@@ -203,6 +203,7 @@ task platforms
   all.push(platform-of('linux-x64', 'x86_64-unknown-linux-gnu'))
   all.push(platform-of('linux-arm64', 'aarch64-unknown-linux-gnu'))
   all.push(platform-of('windows-x64', 'x86_64-pc-windows-msvc'))
+  all.push(platform-of('windows-arm64', 'aarch64-pc-windows-msvc'))
 
   back all
 
@@ -1057,6 +1058,14 @@ bind run-native-build-async, take term-root-path, like text
         for (const strippedName of ["TERM_LINE_NAME", "TERM_DEPTH"]) {
           delete childEnvironment[strippedName]
         }
+        const cargoLto = (childEnvironment.TERM_CARGO_LTO ?? childEnvironment.CARGO_PROFILE_RELEASE_LTO ?? "").trim() || "thin"
+        const cargoOptLevel = (childEnvironment.TERM_CARGO_OPT_LEVEL ?? childEnvironment.CARGO_PROFILE_RELEASE_OPT_LEVEL ?? "").trim() || "3"
+        const cargoCodegenUnits = (childEnvironment.TERM_CARGO_CODEGEN_UNITS ?? childEnvironment.CARGO_PROFILE_RELEASE_CODEGEN_UNITS ?? "").trim() || "1"
+        const cargoStrip = (childEnvironment.TERM_CARGO_STRIP ?? childEnvironment.CARGO_PROFILE_RELEASE_STRIP ?? "").trim() || "symbols"
+        childEnvironment.CARGO_PROFILE_RELEASE_LTO = cargoLto
+        childEnvironment.CARGO_PROFILE_RELEASE_OPT_LEVEL = cargoOptLevel
+        childEnvironment.CARGO_PROFILE_RELEASE_CODEGEN_UNITS = cargoCodegenUnits
+        childEnvironment.CARGO_PROFILE_RELEASE_STRIP = cargoStrip
         if (targetDirectory !== "") {
           childEnvironment.CARGO_TARGET_DIR = targetDirectory
         }
@@ -1503,7 +1512,15 @@ bind seal-candidate-json, take term-root-path, like text
         const rootDirectory = {term-root-path}
         const outputDirectory = {out-dir}
         const releaseVersion = {version}
-        const canonicalPlatforms = [
+        const canonicalSixPlatforms = [
+          "darwin-arm64",
+          "darwin-x64",
+          "linux-x64",
+          "linux-arm64",
+          "windows-x64",
+          "windows-arm64",
+        ]
+        const canonicalFivePlatforms = [
           "darwin-arm64",
           "darwin-x64",
           "linux-x64",
@@ -1544,10 +1561,13 @@ bind seal-candidate-json, take term-root-path, like text
           bytes: Number(entry.bytes),
         }))
         const builtPlatformNames = builtRecords.map((entry) => entry.platform)
-        const complete =
-          builtPlatformNames.length === canonicalPlatforms.length &&
-          canonicalPlatforms.every((name, index) => builtPlatformNames[index] === name) &&
-          sourceRecords.length === 2
+        const matchesSix =
+          builtPlatformNames.length === canonicalSixPlatforms.length &&
+          canonicalSixPlatforms.every((name, index) => builtPlatformNames[index] === name)
+        const matchesFive =
+          builtPlatformNames.length === canonicalFivePlatforms.length &&
+          canonicalFivePlatforms.every((name, index) => builtPlatformNames[index] === name)
+        const complete = (matchesSix || matchesFive) && sourceRecords.length === 2
         const cleanProofDigest = (process.env.TERM_CLEAN_PROOF_DIGEST ?? "").trim()
         const cleanProofStatus =
           (process.env.TERM_CLEAN_PROOF_STATUS ?? "").trim() ||
@@ -1656,15 +1676,27 @@ bind verify-candidate-record, take candidate-input, like text
           return { ok: false, error: `candidate.json has invalid version: ${String(parsed.version)}` }
         }
         if (parsed.complete !== true) {
-          return { ok: false, error: "candidate.json is not complete (all 5 platforms and 2 source tarballs are required for promotion)" }
+          return { ok: false, error: "candidate.json is not complete (all 6 canonical platforms and 2 source tarballs are required for promotion)" }
         }
-        const canonicalPlatforms = [
+        const canonicalSixPlatforms = [
+          "darwin-arm64",
+          "darwin-x64",
+          "linux-x64",
+          "linux-arm64",
+          "windows-x64",
+          "windows-arm64",
+        ]
+        const canonicalFivePlatforms = [
           "darwin-arm64",
           "darwin-x64",
           "linux-x64",
           "linux-arm64",
           "windows-x64",
         ]
+        const canonicalPlatforms =
+          Array.isArray(parsed.built) && parsed.built.length === canonicalFivePlatforms.length
+            ? canonicalFivePlatforms
+            : canonicalSixPlatforms
         if (!Array.isArray(parsed.built) || parsed.built.length !== canonicalPlatforms.length) {
           return { ok: false, error: `candidate.json must list exactly ${canonicalPlatforms.length} platforms` }
         }
@@ -3045,9 +3077,11 @@ task remote-start
   arguments.push(program-file())
 
   fork test
-    hook test, is-equal(platform, 'windows-x64')
+    hook test, starts-with(platform, 'windows-')
     hold
       arguments.push('windows')
+      arguments.push('--platform')
+      arguments.push(platform)
     miss
       arguments.push('linux')
       arguments.push('--platform')
@@ -3125,9 +3159,11 @@ task find-remote-job
 
   halt 'no EC2 build job was started for {platform}'
 
-# the `windows` command: the Windows EC2 step, in a child of the release
+# the `windows` command: the Windows EC2 step (`windows-x64` or `windows-arm64`),
+# in a child of the release
 task windows-command
   mark async
+  take platform, like text
   take crate, like text
   take stage, like text
   take out, like text
@@ -3136,7 +3172,7 @@ task windows-command
   take early, like boolean
   like void
 
-  release-on-windows(term-root(), crate, stage, out, hours, fail-at, early)
+  release-on-windows(term-root(), platform, crate, stage, out, hours, fail-at, early)
 
 # the `linux` command: the Linux EC2 step, in a child of the release
 task linux-command
@@ -3701,7 +3737,7 @@ task promote-candidate
     make fields-item
       bind glyph, 'done'
       bind verb, 'verify'
-      bind subject, '{package-name()}@{version} (5 platforms, 2 sources, 0 compiles)'
+      bind subject, '{package-name()}@{version} ({list-size(verified.built)} platforms, 2 sources, 0 compiles)'
       bind fields, verify-fields
 
   fork test
@@ -3808,7 +3844,7 @@ task build-and-release
   fork test
     hook test, and(local-only, not(dry))
     hold
-      raise-error('--local-only is for a dry run: a release builds all 5 platforms')
+      raise-error('--local-only is for a dry run: a release builds all 6 platforms')
   # `--platform <name>`: a dry run of one platform's payload only, asking the
   # registry nothing (task/term/release-user.ts installs it as a person does).
   # `--out <dir>` puts the build there instead of tmp/release-runs/<request-id>
@@ -4541,13 +4577,16 @@ hook push
     bind ''
   task push-command
 
-# Build and smoke-run windows-x64 on a rented Windows machine, saying each step as a
-# JSON line: the release's own child
+# Build and verify windows-x64 or windows-arm64 on a rented Windows machine, saying
+# each step as a JSON line: the release's own child
 hook windows
+  # windows-x64 or windows-arm64
+  take platform, like text
+    bind 'windows-x64'
   # the emitted Rust crate folder, holding Cargo.toml
   take crate, like text
     bind ''
-  # the staged windows-x64 folder, holding term/
+  # the staged windows folder, holding term/
   take stage, like text
     bind ''
   # the tarball to write

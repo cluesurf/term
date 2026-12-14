@@ -1,16 +1,25 @@
 # Term Authoring Specification
 
-Single-file reference for Term. One `.term` source compiles to TypeScript (`node`), Rust (`rust`), Swift (`swift`), and Kotlin (`kotlin`) with build-time proofs and optional Lean 4 checking. Concise syntax is the default everywhere. Add `mark base` inside `role code` only for explicit verbose base spelling (`read`, `call`, `code`, `text`, `send back`).
+Single-file reference for Term 4.0.0. One `.term` source compiles to TypeScript (`node`), Rust (`rust`), Swift (`swift`), and Kotlin (`kotlin`) with build-time proofs and optional Lean 4 checking. Concise syntax is the default everywhere. Add `mark base` inside `role code` only for explicit verbose spelling (`read`, `call`, `code`, `text`, `send back`).
+
+## Built-ins and idioms quick table
+
+| Need | Canonical Term 4.0.0 |
+| --- | --- |
+| Bindings | `firm x, 1` (immutable), `flex x, 1` (mutable), `save x, 2` (reassign existing `flex` only) |
+| Operators (no `load`) | `add`, `subtract`, `multiply`, `divide`, `modulo`, `is-equal`, `is-unequal`, `is-below`, `is-above`, `is-minimum`, `is-maximum`, `and`, `or`, `not` (`or`/`and` accept 2+ args) |
+| Lists and hashes | `flex xs, make list`, `xs.push(v)`, `xs.pop()`, `xs.length`, `flex m, make hash`, `m.has(k)`, `m.set(k, v)`, `mark rest` + `rest xs` |
+| Branch and match | `fork test, <cond>` / `hold` / `miss`, `sift <val>` / `case <tag>` / `miss` |
+| Loops and return | `walk <list>` / `take <item>`, `walk test` / `hook test, <cond>` / `hook hold`, `walk size` (`bind base`, `bind head`, `hook next`), `back <expr>` |
+| Execution | Native `term` (`~/.base/@term/code/call/term`), native-default `term run` and `term test` |
 
 ## Project layout
 
 - Place only `deck.term` at a project root. Put source modules under `code/` and tests under `test/`.
-- Use `kebab-case` for paths and identifiers. Never abbreviate names (`argument`, `configuration`, `directory`, `environment`, `maximum`, `minimum`, `notice`, `position`, `sequence`).
-- Use `rune` instead of `char` (`rune-count`, `rune-at`, `rune-code-at`), `get-or`, `json.format`, `now-instant`, `now-monotonic`, and receiver methods (`xs.contains(v)`).
+- Use `kebab-case` for paths and identifiers. Never abbreviate (`argument`, `configuration`, `directory`, `environment`, `maximum`, `minimum`, `notice`, `position`, `sequence`).
+- Use `rune` over `char` (`rune-count`, `rune-at`, `rune-code-at`), `get-or`, `json.format`, `now-instant`, `now-monotonic`, and receiver methods (`xs.contains(v)`).
 
 ## Three-rule indentation tree
-
-Every `.term` file parses into one generic tree before dialect lowering:
 
 1. A space nests the next word under the previous word.
 2. A comma pops one level to a sibling (never past the line head or outside parentheses).
@@ -21,49 +30,30 @@ Literals (`'...'`, `42`) and closed calls `f(a, b)` open no depth level. Always 
 ## Values, bindings, and types
 
 - Strings use single quotes with `{expr}` interpolation (`'hello {name}'`). Concatenate text with interpolation, never `add`.
-- Multi-line text uses an indented `text` block, never `\n`-escaped strings. Verbatim host code uses indented `role <language>` (`typescript`, `rust`, `swift`, `kotlin`, `code`) with zero escaping and zero interpolation.
-- `firm <name>, <value>` declares an immutable binding (module or local). `flex <name>, <value>` declares a mutable local, and `save <name>, <value>` reassigns an existing `flex` binding (`save` never shadows inside inner blocks).
-- Dot reads fields and dynamic indices (`user.name`, `items.{index}`). Slash `/` stays for imports, file paths, globs, URL routes, and math division (never `user/name`).
-- Scalars: `text`, `number` (checked integer), `float` (IEEE-754 f64), `boolean`, `void`, `bytes`, `natural-number`.
+- Multi-line text uses indented `text` blocks (never `\n`-escaped strings). Verbatim host code uses indented `role <language>` (`typescript`, `rust`, `swift`, `kotlin`, `code`).
+- `firm <name>, <value>` declares an immutable binding. `flex <name>, <value>` declares a mutable local, and `save <name>, <value>` reassigns an existing `flex` binding (`save` never shadows inside inner blocks).
+- Dot reads fields and dynamic indices (`user.name`, `items.{index}`). Slash `/` stays for imports, paths, globs, URL routes, and math division (never `user/name`).
+- Scalars: `text`, `number` (checked integer), `float` (f64), `boolean`, `void`, `bytes`, `natural-number`.
 - Generics: single-arg inline (`like list, like text` or `like list text`). Multi-arg uses comma siblings (`like hash text, number`) or indented sibling `like` lines.
 - Hash literals use `make hash` with indented `save <key>, <value>` entries, never `bind`.
 
 ## Forms, tasks, masks, and control flow
 
-- `form <name>` defines a record (`link` fields, `slot` positional fields) or tagged union (`case <variant>` arms), with optional `suit <param>` generics. Construct records with `make <form>` + `bind <field>, <value>`, and variants by `case` name (`make ok, bind value, 42` or `make ok(42)`).
-- `task <name>` takes optional `suit <param>` generics, `take` parameters, bare `like <type>` return type, and returns with `back <value>`.
-- Use positional calls `foo(a, b)` for 1 or 2 clear arguments and named `bind` for 3+ arguments or flags. A bare task name `foo` is the function value, while `foo()` calls it.
-- Async: mark async tasks `mark async`. Calling a `mark async` Term task awaits automatically (never add redundant `wait`). A higher-order parameter accepting an async callback must put `mark async` inside its `like task` type. Only unmarked host promises (`dock load`) need `wait <call>`. Spawn without waiting via `tick f(x)`.
+- `form <name>` defines records (`link` named, `slot` positional) or tagged unions (`case <variant>`), with optional `suit <param>` generics. Construct records with `make <form>` + `bind <field>, <value>` and variants by case name (`make ok, bind value, 42`).
+- `task <name>` takes optional `suit <param>`, `take` parameters, bare `like <type>` return type, and returns with `back <value>`.
+- Use `foo(a, b)` for 1 or 2 clear arguments and `bind` for 3+ arguments or flags. A bare task name `foo` is the function value, while `foo()` calls it.
+- Async: mark async tasks `mark async`. Calling a `mark async` Term task awaits automatically. A higher-order parameter accepting an async callback must put `mark async` inside its `like task` type. Only unmarked host promises (`dock load`) need `wait <call>`. Spawn without waiting via `tick f(x)`.
 - `mask <name>` defines a nominal trait and inline `wear <mask>` inside `form <name>` implements it.
-- `fork test, <bool>` branches with `hold`, optional `hook test, <bool>`, and `miss`.
-- `sift <value>` matches every `case` exhaustively (or finishes with `miss`). Unpack fields with exact names (`link value`, or `link <field>, name <local>`).
-- Loops: `walk <list>` (`take item`, optional `take index`), `walk size` (`take index`, `bind base, 0`, `bind head, count`, `hook next`), or `walk test` (`hook test, <cond>`, `hook hold`). Use `turn next` to continue and `halt` to break.
+- `fork test, <bool>` branches with `hold`, optional `hook test, <bool>`, and `miss`. `sift <value>` matches every `case` exhaustively (or finishes with `miss`) and unpacks fields with `link value` or `link <field>, name <local>`.
+- Loops: `walk <list>` (`take item`, optional `take index`), `walk size` (`take index`, `bind base, 0`, `bind head, count`, `hook next`), or `walk test` (`hook test, <cond>`, `hook hold`). `turn next` continues and `halt` breaks.
 - Exceptions: raise with `halt <form>` or `halt 'message'`, catch with `fork` + `mark unsafe` + `halt take` + `take problem`.
 - Built-in value heads (`text`, `code`, `read`, `make`, `bind`, `link`, `wait`, `hook`, `term`) match before locals, so reference a colliding local as `read <name>` or `bind <name>, <value>`.
 
-## Declarative DSLs and grammar literals
+## Declarative DSLs, proofs, and agent loop
 
-Prefer Term's declarative DSLs over imperative boilerplate:
-
-- CLI apps: `hook <verb>` with `slot`, `take`, `#` doc comments, and `task <handler>`.
-- HTTP servers: `hook /path` with `task get`, `post`, `patch`, `delete`.
-- UI and CSS: `view` for markup and `style` for typed CSS rules.
-- Templates and grammars: `tree`/`fuse` templates and `mine`/`mint` mills.
-- Grammar literals: `math(x^2 + 1)` or `$x^2 + 1$`, `glob(**/*.(term|md))`, `pattern([0-9]{2,4})`, `query(...)`, `schedule(0 9 * * 1-5)`.
-
-## Build-time proofs and contracts
-
-- `have <pred>` states a precondition checked at call sites. `must <pred>` states a postcondition (`back`) or loop invariant. `down <expr>` states a decreasing termination measure.
-- `rule <name>` declares a theorem with `seat`, `have`, `find`, and `show`.
-- Verify with `term prove` (`--lean`, `--emit-proof`, `--replay-only`, `--lock-specs`). All contracts and rules erase before codegen.
-
-## Capabilities, replay, and agent loop
-
-- Declare effects with `mark pure` or `need <capability>` (`file/read`, `net/http`, `model`). Constrain runs with `--sandbox <pure|script|plugin|local>`, `--allow <cap>`, `--dry-run`, `--record <dir>`, and `term replay <dir>`. Deterministic tests: `term test --deterministic`.
-- Run `term check <file> --format json --fix` for verified `sure` fixes and structured diagnostics (`name`, `code`, `span`, `hint`, `fixes`). Write `hole` where a type or name is unknown.
-- Audit drift with `term list --json > before.json` and `term list --diff before.json --strict`. Export grammar with `term show grammar [--format gbnf|ebnf|json]`.
-- Start stdio MCP with `term serve mcp` (`term_check`, `term_fix`, `term_patch`, `term_speculate`, `term_context`, `term_run`, `term_test`, `term_prove`, `term_inspect`, `term_diff`, `term_format`).
-- Print specs with `term teach [syntax|proofs|dsl|stdlib|mcp|cli] --print`.
+- DSLs: `hook <verb>` (`slot`, `take`, `#` docs) for CLIs, `hook /path` (`task get`/`post`/`patch`/`delete`) for HTTP, `view` and `style` for UI/CSS, `tree`/`fuse` for templates, `mine`/`mint` for grammars, literals `math(...)`/`$...$`, `glob(...)`, `pattern(...)`, `query(...)`, `schedule(...)`.
+- Proofs: `have <pred>` preconditions, `must <pred>` postconditions (`back`) or loop invariants, `down <expr>` termination, `rule <name>` (`seat`, `have`, `find`, `show`). Run `term prove` (`--lean`, `--emit-proof`, `--replay-only`, `--lock-specs`).
+- Capabilities and loop: `mark pure`, `need <capability>`, `--sandbox <pure|script|plugin|local>`, `--allow <cap>`, `--record <dir>`, `term replay <dir>`, `term test --deterministic`. Run `term check <file> --format json --fix` (write `hole` when uncertain), `term list --diff before.json --strict`, `term show grammar --format gbnf`, `term serve mcp` (`term_check`, `term_fix`, `term_patch`, `term_speculate`, `term_context`, `term_run`, `term_test`, `term_prove`, `term_inspect`, `term_diff`, `term_format`), and `term teach [syntax|proofs|dsl|stdlib|mcp|cli] --print`.
 
 ## Common mistakes
 

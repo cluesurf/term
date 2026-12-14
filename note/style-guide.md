@@ -20,7 +20,7 @@ Term provides built-in declarative dialects for CLIs, HTTP routes, HTML and nati
 Keep every package layout uniform so tools and readers find files in one place:
 
 - `deck.term` is the only top-level `.term` file in a project.
-- `base/role.term` holds the default role configuration with `mark concise` (loaded automatically without a `role` entry in `deck.term`).
+- `base/role.term` holds any optional custom role configuration (loaded automatically without a `role` entry in `deck.term`, since concise `role code` is active by default).
 - `code/` holds application modules, with `code/boot.term` as the entry point.
 - `code/style/` holds Look stylesheets such as `code/style/look.term` (excluded from `role code` via `miss @/code/style/**/*.term`).
 - `test/` holds `test '...'` suites mirroring the modules under `code/`.
