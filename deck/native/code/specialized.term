@@ -1,0 +1,465 @@
+# Specialized device and constrained platform extension contracts (Wave D5).
+#
+# Covers:
+#
+# - Living-room TV (`tvOS`, `Android TV`): remote and D-pad focus graphs, media
+#   playback controls, captions, artwork, and state restoration with zero touch
+#   or phone assumptions.
+# - Wearables (`watchOS`, `Wear OS`): offline-first lifecycle, Digital Crown /
+#   rotary input, ambient display budgets, complications/tiles, and interrupted
+#   companion sync queues.
+# - Constrained app extensions (`WidgetKit`, `App Intents`, share extensions,
+#   Android widgets/shortcuts) that reject full-app APIs cleanly.
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find trim
+
+load @term/base/device
+  find native-problem
+
+# ---------------------------------------------------------------------------
+# 1. Living-room TV D-pad focus graph and media playback
+# ---------------------------------------------------------------------------
+form focus-direction
+  mark text
+  case up
+  case down
+  case left
+  case right
+  case select
+  case back-action
+    text 'back'
+  case menu
+
+form tv-focus-node
+  link identifier, like text
+  link row, like number
+  link column, like number
+  link focusable, like boolean
+  link up-target, like text
+  link down-target, like text
+  link left-target, like text
+  link right-target, like text
+
+form tv-focus-graph
+  mark shared
+  link nodes
+    like hash
+      like text
+      like tv-focus-node
+  link focused-identifier, like text
+  link last-activated-identifier, like text
+
+task make-tv-focus-node
+  take identifier, like text
+  take row, like number
+  take column, like number
+  take focusable, like boolean
+  take up-target, like text
+  take down-target, like text
+  take left-target, like text
+  take right-target, like text
+  like tv-focus-node
+
+  back
+    make tv-focus-node
+      bind identifier, identifier
+      bind row, row
+      bind column, column
+      bind focusable, focusable
+      bind up-target, up-target
+      bind down-target, down-target
+      bind left-target, left-target
+      bind right-target, right-target
+
+task make-tv-focus-graph
+  take initial-focus, like text
+  like tv-focus-graph
+
+  back
+    make tv-focus-graph
+      bind nodes, make hash
+      bind focused-identifier, initial-focus
+      bind last-activated-identifier, ''
+
+task add-tv-focus-node
+  take graph, like tv-focus-graph
+  take node, like tv-focus-node
+  like void
+
+  graph.nodes.set(node.identifier, node)
+
+# Move TV remote / D-pad focus deterministically across explicit focusable
+# neighbors without touch coordinates.
+task move-tv-focus
+  take graph, like tv-focus-graph
+  take direction, like focus-direction
+  like text
+
+  fork test, not(graph.nodes.has(graph.focused-identifier))
+    hold
+      back graph.focused-identifier
+
+  firm current, graph.nodes.get(graph.focused-identifier)
+  flex next-identifier, ''
+
+  sift direction
+    case up
+      save next-identifier, current.up-target
+    case down
+      save next-identifier, current.down-target
+    case left
+      save next-identifier, current.left-target
+    case right
+      save next-identifier, current.right-target
+    case select
+      save graph.last-activated-identifier, current.identifier
+      back graph.focused-identifier
+    case back-action
+      back graph.focused-identifier
+    case menu
+      back graph.focused-identifier
+
+  fork test, and(is-unequal(next-identifier, ''), graph.nodes.has(next-identifier))
+    hold
+      firm candidate, graph.nodes.get(next-identifier)
+      fork test, candidate.focusable
+        hold
+          save graph.focused-identifier, candidate.identifier
+
+  back graph.focused-identifier
+
+form tv-playback-state
+  mark text
+  case idle
+  case buffering
+  case playing
+  case paused
+  case ended
+
+form tv-media-session
+  mark shared
+  link media-identifier, like text
+  link title, like text
+  link artwork-uri, like text
+  link caption-language, like text
+  link captions-enabled, like boolean
+  link position-milliseconds, like number
+  link duration-milliseconds, like number
+  link state, like tv-playback-state
+
+task make-tv-media-session
+  take media-identifier, like text
+  take title, like text
+  take artwork-uri, like text
+  take duration-milliseconds, like number
+  like tv-media-session
+
+  back
+    make tv-media-session
+      bind media-identifier, media-identifier
+      bind title, title
+      bind artwork-uri, artwork-uri
+      bind caption-language, ''
+      bind captions-enabled, false
+      bind position-milliseconds, 0
+      bind duration-milliseconds, duration-milliseconds
+      bind state, make tv-playback-state.idle
+
+task set-tv-captions
+  take session, like tv-media-session
+  take enabled, like boolean
+  take language-code, like text
+  like void
+
+  save session.captions-enabled, enabled
+  save session.caption-language, language-code
+
+task seek-tv-media
+  take session, like tv-media-session
+  take position-milliseconds, like number
+  like number
+
+  flex clamped, position-milliseconds
+  fork test, is-below(clamped, 0)
+    hold
+      save clamped, 0
+  fork test, is-above(clamped, session.duration-milliseconds)
+    hold
+      save clamped, session.duration-milliseconds
+  save session.position-milliseconds, clamped
+  back clamped
+
+task restore-tv-media-state
+  take session, like tv-media-session
+  take position-milliseconds, like number
+  take should-play, like boolean
+  like tv-playback-state
+
+  seek-tv-media(session, position-milliseconds)
+  fork test, should-play
+    hold
+      save session.state, make tv-playback-state.playing
+    miss
+      save session.state, make tv-playback-state.paused
+  back session.state
+
+# ---------------------------------------------------------------------------
+# 2. Wear OS / watchOS rotary input, ambient mode, complications, companion sync
+# ---------------------------------------------------------------------------
+form rotary-source
+  mark text
+  case digital-crown
+    text 'digital-crown'
+  case rotating-bezel
+    text 'rotating-bezel'
+  case side-button-wheel
+    text 'side-button-wheel'
+
+form rotary-detent-event
+  link source, like rotary-source
+  link delta-steps, like number
+  link velocity, like float
+
+form ambient-display-mode
+  mark text
+  case interactive
+  case ambient-always-on
+    text 'ambient-always-on'
+  case low-bit-ambient
+    text 'low-bit-ambient'
+  case screen-off
+    text 'screen-off'
+
+form complication-snapshot
+  link slot-identifier, like text
+  link title, like text
+  link short-value, like text
+  link stale-after-seconds, like number
+  link offline-safe, like boolean
+
+form companion-sync-item
+  link sequence, like number
+  link topic, like text
+  link payload, like text
+
+form companion-sync-queue
+  mark shared
+  link companion-reachable, like boolean
+  link next-sequence, like number
+  link pending, like list, like companion-sync-item
+  link delivered-count, like number
+  link interrupted-attempts, like number
+
+# Apply a bounded rotary / Digital Crown scroll detent step.
+task apply-rotary-scroll
+  take current-value, like number
+  take minimum-value, like number
+  take maximum-value, like number
+  take event, like rotary-detent-event
+  like number
+
+  flex updated, add(current-value, event.delta-steps)
+  fork test, is-below(updated, minimum-value)
+    hold
+      save updated, minimum-value
+  fork test, is-above(updated, maximum-value)
+    hold
+      save updated, maximum-value
+  back updated
+
+# Minimum honest UI refresh interval in milliseconds for each wearable display
+# mode (throttling updates in ambient modes to respect battery budgets).
+task wearable-refresh-interval-milliseconds
+  take mode, like ambient-display-mode
+  like number
+
+  sift mode
+    case interactive
+      back 16
+    case ambient-always-on
+      back 60000
+    case low-bit-ambient
+      back 60000
+    case screen-off
+      back 0
+
+task make-complication-snapshot
+  take slot-identifier, like text
+  take title, like text
+  take short-value, like text
+  take stale-after-seconds, like number
+  like complication-snapshot
+
+  back
+    make complication-snapshot
+      bind slot-identifier, slot-identifier
+      bind title, title
+      bind short-value, short-value
+      bind stale-after-seconds, stale-after-seconds
+      bind offline-safe, true
+
+task make-companion-sync-queue
+  take companion-reachable, like boolean
+  like companion-sync-queue
+
+  back
+    make companion-sync-queue
+      bind companion-reachable, companion-reachable
+      bind next-sequence, 1
+      bind pending, make list
+      bind delivered-count, 0
+      bind interrupted-attempts, 0
+
+# Enqueue a wearable payload offline-first so interrupted companion connections
+# never drop user data.
+task enqueue-companion-sync
+  take queue, like companion-sync-queue
+  take topic, like text
+  take payload, like text
+  like number
+
+  firm sequence, queue.next-sequence
+  save queue.next-sequence, add(sequence, 1)
+  firm entry
+    make companion-sync-item
+      bind sequence, sequence
+      bind topic, topic
+      bind payload, payload
+  queue.pending.push(entry)
+  back sequence
+
+# Attempt to drain queued companion sync items. When the companion link is
+# interrupted (`companion-reachable == false`), preserves all items intact.
+task drain-companion-sync
+  take queue, like companion-sync-queue
+  like result
+    like number
+    like native-problem
+
+  fork test, not(queue.companion-reachable)
+    hold
+      save queue.interrupted-attempts, add(queue.interrupted-attempts, 1)
+      back make error, bind value, make native-problem.interrupted
+
+  firm flushed, queue.pending.length
+  save queue.delivered-count, add(queue.delivered-count, flushed)
+  save queue.pending, make list
+  back make okay, bind value, flushed
+
+# ---------------------------------------------------------------------------
+# 3. Constrained app extensions (WidgetKit, App Intents, Android widgets)
+# ---------------------------------------------------------------------------
+form app-extension-kind
+  mark text
+  case widgetkit
+  case app-intents
+    text 'app-intents'
+  case share-extension
+    text 'share-extension'
+  case android-widget
+    text 'android-widget'
+  case android-shortcut
+    text 'android-shortcut'
+
+form extension-budget
+  link kind, like app-extension-kind
+  link memory-limit-megabytes, like number
+  link execution-timeout-seconds, like number
+  link allows-interactive-ui, like boolean
+  link allows-background-network, like boolean
+
+form widget-timeline-entry
+  link offset-seconds, like number
+  link label, like text
+  link summary, like text
+
+task extension-budget-for
+  take kind, like app-extension-kind
+  like extension-budget
+
+  sift kind
+    case widgetkit
+      back
+        make extension-budget
+          bind kind, kind
+          bind memory-limit-megabytes, 30
+          bind execution-timeout-seconds, 15
+          bind allows-interactive-ui, false
+          bind allows-background-network, true
+    case app-intents
+      back
+        make extension-budget
+          bind kind, kind
+          bind memory-limit-megabytes, 50
+          bind execution-timeout-seconds, 30
+          bind allows-interactive-ui, false
+          bind allows-background-network, true
+    case share-extension
+      back
+        make extension-budget
+          bind kind, kind
+          bind memory-limit-megabytes, 120
+          bind execution-timeout-seconds, 30
+          bind allows-interactive-ui, true
+          bind allows-background-network, true
+    case android-widget
+      back
+        make extension-budget
+          bind kind, kind
+          bind memory-limit-megabytes, 48
+          bind execution-timeout-seconds, 10
+          bind allows-interactive-ui, false
+          bind allows-background-network, false
+    case android-shortcut
+      back
+        make extension-budget
+          bind kind, kind
+          bind memory-limit-megabytes, 32
+          bind execution-timeout-seconds, 10
+          bind allows-interactive-ui, false
+          bind allows-background-network, false
+
+# Enforce constrained app extension boundaries: strictly rejects full-app APIs
+# (`open-window`, `ui-application-shared`, `background-audio-loop`,
+# `camera-capture`, `full-webview`, `process-spawn`, `unbounded-socket`).
+task validate-extension-capability
+  take kind, like app-extension-kind
+  take capability, like text
+  like result
+    like boolean
+    like native-problem
+
+  firm cleaned, trim(capability)
+  fork test
+    or
+      or(is-equal(cleaned, 'open-window'), is-equal(cleaned, 'ui-application-shared'))
+      or
+        or(is-equal(cleaned, 'background-audio-loop'), is-equal(cleaned, 'camera-capture'))
+        or(is-equal(cleaned, 'full-webview'), or(is-equal(cleaned, 'process-spawn'), is-equal(cleaned, 'unbounded-socket')))
+    hold
+      back
+        make error
+          bind value
+            make native-problem.restricted
+              bind reason, 'constrained extension "{to-text(kind)}" rejects full-app capability "{cleaned}"'
+
+  fork test
+    and is-equal(cleaned, 'network-fetch')
+      or(is-equal(to-text(kind), 'android-widget'), is-equal(to-text(kind), 'android-shortcut'))
+    hold
+      back
+        make error
+          bind value
+            make native-problem.restricted
+              bind reason, 'extension "{to-text(kind)}" forbids synchronous network fetches inside RemoteViews updates; use scheduled WorkManager refresh'
+
+  back make okay, bind value, true

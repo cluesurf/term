@@ -32,6 +32,7 @@ load @term/base/list
 load @term/base/math
   find maximum
   find minimum
+  find round-down
 
 load @term/compiler/fixing
   find units-of
@@ -90,6 +91,37 @@ form mapping
     like hash
       like number
       like number
+
+# Per-document O(N)-build, O(log L)-query line-start offset index covering UTF-16
+# code units (LSP character coordinates), Unicode code points (Term rune offsets),
+# and UTF-8 byte offsets.
+form line-offset-index
+  link text, like text
+  link units, like list, like number
+  link line-starts, like list, like number
+  link line-lengths, like list, like number
+  link rune-line-starts, like list, like number
+  link utf8-line-starts, like list, like number
+  link total-units, like number
+  link total-runes, like number
+  link total-utf8-bytes, like number
+  link revision, like number
+
+# Result of applying one or more incremental content changes against a cached
+# `line-offset-index`, reporting the updated index, updated text, and exact count
+# of UTF-16 code units rescanned across touched lines.
+form indexed-change-result
+  link index, like line-offset-index
+  link text, like text
+  link rescanned-units, like number
+
+form slice-scan-result
+  link line-starts, like list, like number
+  link line-lengths, like list, like number
+  link rune-line-starts, like list, like number
+  link utf8-line-starts, like list, like number
+  link total-runes, like number
+  link total-utf8-bytes, like number
 
 # ---- lines ----
 # the units of a text cut at each line feed, as `split('\n')` cuts it: one more line
@@ -225,57 +257,568 @@ task same-line
   back true
 
 # ---- positions and edits ----
-# the offset of a position in the text's units, clamped into it: a line past the end
-# is the end, a character past a
-# line's end is that line's end (the protocol says to treat both that way rather
-# than fail)
-task unit-offset
+# whether a UTF-16 code unit is a high surrogate (`0xD800..0xDBFF`)
+task is-high-surrogate
+  take unit, like number
+
+  like boolean
+
+  mark private
+
+  back and(is-minimum(unit, 55296), is-maximum(unit, 56319))
+
+# whether a UTF-16 code unit is a low surrogate (`0xDC00..0xDFFF`)
+task is-low-surrogate
+  take unit, like number
+
+  like boolean
+
+  mark private
+
+  back and(is-minimum(unit, 56320), is-maximum(unit, 57343))
+
+# UTF-8 byte width of one BMP UTF-16 code unit (a valid surrogate pair is 4 bytes)
+task utf8-width-of-unit
+  take unit, like number
+
+  like number
+
+  mark private
+
+  fork test, is-maximum(unit, 127)
+    hold
+      back 1
+  fork test, is-maximum(unit, 2047)
+    hold
+      back 2
+  back 3
+
+# Scan UTF-16 units in `[start, stop)` once in O(stop - start), producing relative
+# line-start offsets in UTF-16 code units, Unicode code points, and UTF-8 bytes.
+task scan-unit-slice
   take units, like list, like number
+  take start, like number
+  take stop, like number
+
+  like slice-scan-result
+
+  mark private
+
+  firm line-starts, like list, like number
+    make list
+  firm line-lengths, like list, like number
+    make list
+  firm rune-line-starts, like list, like number
+    make list
+  firm utf8-line-starts, like list, like number
+    make list
+  line-starts.push(0)
+  rune-line-starts.push(0)
+  utf8-line-starts.push(0)
+  flex unit-cursor, start
+  flex rune-cursor, 0
+  flex utf8-cursor, 0
+  flex current-line-start, 0
+
+  walk test
+    hook test, is-below(unit-cursor, stop)
+    hook hold
+      firm unit, get(units, unit-cursor)
+      flex paired, false
+      fork test
+        and is-high-surrogate(unit)
+          is-below(add(unit-cursor, 1), stop)
+        hold
+          firm following, get(units, add(unit-cursor, 1))
+          fork test, is-low-surrogate(following)
+            hold
+              save paired, true
+              save unit-cursor, add(unit-cursor, 2)
+              save rune-cursor, add(rune-cursor, 1)
+              save utf8-cursor, add(utf8-cursor, 4)
+      fork test, not(paired)
+        hold
+          fork test, is-equal(unit, 10)
+            hold
+              firm relative-break, subtract(unit-cursor, start)
+              line-lengths.push(subtract(relative-break, current-line-start))
+              save unit-cursor, add(unit-cursor, 1)
+              save rune-cursor, add(rune-cursor, 1)
+              save utf8-cursor, add(utf8-cursor, 1)
+              save current-line-start, subtract(unit-cursor, start)
+              line-starts.push(current-line-start)
+              rune-line-starts.push(rune-cursor)
+              utf8-line-starts.push(utf8-cursor)
+            miss
+              save unit-cursor, add(unit-cursor, 1)
+              save rune-cursor, add(rune-cursor, 1)
+              save utf8-cursor, add(utf8-cursor, utf8-width-of-unit(unit))
+  firm span-units, subtract(stop, start)
+  line-lengths.push(subtract(span-units, current-line-start))
+
+  back
+    make slice-scan-result
+      bind line-starts, line-starts
+      bind line-lengths, line-lengths
+      bind rune-line-starts, rune-line-starts
+      bind utf8-line-starts, utf8-line-starts
+      bind total-runes, rune-cursor
+      bind total-utf8-bytes, utf8-cursor
+
+# Build a reusable O(N)-once, O(log L)-query line offset index for a document.
+task build-line-offset-index
+  take source-text, like text
+  take revision, like number, fall 0
+
+  like line-offset-index
+
+  firm units, units-of(source-text)
+  firm scanned, scan-unit-slice(units, 0, units.length)
+
+  back
+    make line-offset-index
+      bind text, source-text
+      bind units, units
+      bind line-starts, scanned.line-starts
+      bind line-lengths, scanned.line-lengths
+      bind rune-line-starts, scanned.rune-line-starts
+      bind utf8-line-starts, scanned.utf8-line-starts
+      bind total-units, units.length
+      bind total-runes, scanned.total-runes
+      bind total-utf8-bytes, scanned.total-utf8-bytes
+      bind revision, revision
+
+# Number of lines tracked by a `line-offset-index`.
+task line-count-of
+  take index, like line-offset-index
+
+  like number
+
+  back index.line-starts.length
+
+# Starting UTF-16 unit offset of `line`, clamped into the index.
+task line-start-offset
+  take index, like line-offset-index
+  take line, like number
+
+  like number
+
+  fork test, is-below(line, 0)
+    hold
+      back 0
+  fork test, is-minimum(line, index.line-starts.length)
+    hold
+      back index.total-units
+  back get(index.line-starts, line)
+
+# UTF-16 unit length of `line` (excluding its trailing line feed).
+task line-length-of
+  take index, like line-offset-index
+  take line, like number
+
+  like number
+
+  fork test, or(is-below(line, 0), is-minimum(line, index.line-lengths.length))
+    hold
+      back 0
+  back get(index.line-lengths, line)
+
+# Largest line index whose offset table entry is at most `target` in O(log L).
+task binary-search-line
+  take starts, like list, like number
+  take target, like number
+
+  like number
+
+  mark private
+
+  fork test, is-below(starts.length, 2)
+    hold
+      back 0
+  flex low, 0
+  flex high, subtract(starts.length, 1)
+
+  walk test
+    hook test, is-below(low, high)
+    hook hold
+      firm middle, round-down(divide(add(add(low, high), 1), 2))
+      fork test, is-maximum(get(starts, middle), target)
+        hold
+          save low, middle
+        miss
+          save high, subtract(middle, 1)
+  back low
+
+# O(1) conversion from an LSP UTF-16 position to a clamped UTF-16 unit offset.
+task position-to-offset
+  take index, like line-offset-index
   take position, like lsp-position
 
   like number
 
-  mark private
-
-  flex line, 0
-  flex offset, 0
-
-  walk test
-    hook test, is-below(line, position.line)
-    hook hold
-      flex next, line-feed-after(units, offset)
-      fork test, is-below(next, 0)
-        hold
-          back units.length
-      save offset, add(next, 1)
-      save line, add(line, 1)
-  flex end, line-feed-after(units, offset)
-  flex line-end, units.length
-
-  fork test, is-minimum(end, 0)
+  fork test, is-minimum(position.line, index.line-starts.length)
     hold
-      save line-end, end
-  back minimum(add(offset, maximum(0, position.character)), line-end)
+      back index.total-units
+  firm line, maximum(0, position.line)
+  firm start, get(index.line-starts, line)
+  firm width, get(index.line-lengths, line)
+  firm character, minimum(maximum(0, position.character), width)
+  back add(start, character)
 
-# the first line feed at or after `from`, or -1
-task line-feed-after
-  take units, like list, like number
-  take from, like number
+# O(log L) conversion from a UTF-16 unit offset to a clamped LSP position.
+task offset-to-position
+  take index, like line-offset-index
+  take offset, like number
+
+  like lsp-position
+
+  firm clamped, minimum(maximum(0, offset), index.total-units)
+  firm line, binary-search-line(index.line-starts, clamped)
+  firm start, get(index.line-starts, line)
+  firm width, get(index.line-lengths, line)
+  firm character, minimum(subtract(clamped, start), width)
+
+  back
+    make lsp-position
+      bind line, line
+      bind character, character
+
+# O(1) line jump plus single-line surrogate-aware scan from an LSP UTF-16 position
+# to a Unicode code-point (rune) offset.
+task position-to-rune-offset
+  take index, like line-offset-index
+  take position, like lsp-position
 
   like number
 
-  mark private
-
-  flex at, from
+  fork test, is-minimum(position.line, index.line-starts.length)
+    hold
+      back index.total-runes
+  firm line, maximum(0, position.line)
+  firm line-start, get(index.line-starts, line)
+  firm width, get(index.line-lengths, line)
+  firm target-offset, add(line-start, minimum(maximum(0, position.character), width))
+  flex unit-cursor, line-start
+  flex rune-cursor, get(index.rune-line-starts, line)
 
   walk test
-    hook test, is-below(at, units.length)
+    hook test, is-below(unit-cursor, target-offset)
     hook hold
-      fork test, is-equal(get(units, at), 10)
+      firm unit, get(index.units, unit-cursor)
+      flex step, 1
+      fork test
+        and is-high-surrogate(unit)
+          is-below(add(unit-cursor, 1), add(line-start, width))
         hold
-          back at
-      save at, add(at, 1)
-  back -1
+          firm following, get(index.units, add(unit-cursor, 1))
+          fork test, is-low-surrogate(following)
+            hold
+              save step, 2
+      save unit-cursor, add(unit-cursor, step)
+      save rune-cursor, add(rune-cursor, 1)
+  back rune-cursor
+
+# O(log L) conversion from a Unicode code-point (rune) offset to an LSP UTF-16
+# position, handling surrogate pairs accurately.
+task rune-offset-to-position
+  take index, like line-offset-index
+  take rune-offset, like number
+
+  like lsp-position
+
+  firm clamped, minimum(maximum(0, rune-offset), index.total-runes)
+  firm line, binary-search-line(index.rune-line-starts, clamped)
+  firm line-start, get(index.line-starts, line)
+  firm line-end, add(line-start, get(index.line-lengths, line))
+  flex rune-cursor, get(index.rune-line-starts, line)
+  flex unit-cursor, line-start
+
+  walk test
+    hook test, and(is-below(rune-cursor, clamped), is-below(unit-cursor, line-end))
+    hook hold
+      firm unit, get(index.units, unit-cursor)
+      flex step, 1
+      fork test
+        and is-high-surrogate(unit)
+          is-below(add(unit-cursor, 1), line-end)
+        hold
+          firm following, get(index.units, add(unit-cursor, 1))
+          fork test, is-low-surrogate(following)
+            hold
+              save step, 2
+      save unit-cursor, add(unit-cursor, step)
+      save rune-cursor, add(rune-cursor, 1)
+
+  back
+    make lsp-position
+      bind line, line
+      bind character, subtract(unit-cursor, line-start)
+
+# O(1) line jump plus single-line scan from an LSP UTF-16 position to a UTF-8 byte
+# offset.
+task position-to-utf8-offset
+  take index, like line-offset-index
+  take position, like lsp-position
+
+  like number
+
+  fork test, is-minimum(position.line, index.line-starts.length)
+    hold
+      back index.total-utf8-bytes
+  firm line, maximum(0, position.line)
+  firm line-start, get(index.line-starts, line)
+  firm width, get(index.line-lengths, line)
+  firm target-offset, add(line-start, minimum(maximum(0, position.character), width))
+  flex unit-cursor, line-start
+  flex utf8-cursor, get(index.utf8-line-starts, line)
+
+  walk test
+    hook test, is-below(unit-cursor, target-offset)
+    hook hold
+      firm unit, get(index.units, unit-cursor)
+      flex paired, false
+      fork test
+        and is-high-surrogate(unit)
+          is-below(add(unit-cursor, 1), add(line-start, width))
+        hold
+          firm following, get(index.units, add(unit-cursor, 1))
+          fork test, is-low-surrogate(following)
+            hold
+              save paired, true
+              save unit-cursor, add(unit-cursor, 2)
+              save utf8-cursor, add(utf8-cursor, 4)
+      fork test, not(paired)
+        hold
+          save unit-cursor, add(unit-cursor, 1)
+          save utf8-cursor, add(utf8-cursor, utf8-width-of-unit(unit))
+  back utf8-cursor
+
+# O(log L) conversion from a UTF-8 byte offset to an LSP UTF-16 position, handling
+# multi-byte UTF-8 sequences and astral surrogate pairs accurately.
+task utf8-offset-to-position
+  take index, like line-offset-index
+  take utf8-offset, like number
+
+  like lsp-position
+
+  firm clamped, minimum(maximum(0, utf8-offset), index.total-utf8-bytes)
+  firm line, binary-search-line(index.utf8-line-starts, clamped)
+  firm line-start, get(index.line-starts, line)
+  firm line-end, add(line-start, get(index.line-lengths, line))
+  flex utf8-cursor, get(index.utf8-line-starts, line)
+  flex unit-cursor, line-start
+
+  walk test
+    hook test, and(is-below(utf8-cursor, clamped), is-below(unit-cursor, line-end))
+    hook hold
+      firm unit, get(index.units, unit-cursor)
+      flex paired, false
+      fork test
+        and is-high-surrogate(unit)
+          is-below(add(unit-cursor, 1), line-end)
+        hold
+          firm following, get(index.units, add(unit-cursor, 1))
+          fork test, is-low-surrogate(following)
+            hold
+              save paired, true
+              save unit-cursor, add(unit-cursor, 2)
+              save utf8-cursor, add(utf8-cursor, 4)
+      fork test, not(paired)
+        hold
+          save unit-cursor, add(unit-cursor, 1)
+          save utf8-cursor, add(utf8-cursor, utf8-width-of-unit(unit))
+
+  back
+    make lsp-position
+      bind line, line
+      bind character, subtract(unit-cursor, line-start)
+
+# Apply one `didChange` content change incrementally against a cached
+# `line-offset-index`, scanning only the touched lines and rebasing suffix line
+# starts in O(L) without rescanning untouched prefix or suffix units.
+task apply-change-indexed
+  take current-index, like line-offset-index
+  take change, like content-change
+  take next-revision, like number
+
+  like indexed-change-result
+
+  sift change.range
+    case some
+      link range
+      firm start-offset, position-to-offset(current-index, range.start)
+      firm end-offset, maximum(start-offset, position-to-offset(current-index, range.end))
+      firm start-line, offset-to-position(current-index, start-offset).line
+      firm end-line, offset-to-position(current-index, end-offset).line
+      firm line-count, current-index.line-starts.length
+      firm touched-old-start, get(current-index.line-starts, start-line)
+      firm touched-old-end
+        add(get(current-index.line-starts, end-line), get(current-index.line-lengths, end-line))
+      firm inserted-units, units-of(change.text)
+      firm touched-new-units, like list, like number
+        make list
+      flex cursor, touched-old-start
+
+      walk test
+        hook test, is-below(cursor, start-offset)
+        hook hold
+          touched-new-units.push(get(current-index.units, cursor))
+          save cursor, add(cursor, 1)
+      walk inserted-units
+        take unit
+        touched-new-units.push(unit)
+      save cursor, end-offset
+
+      walk test
+        hook test, is-below(cursor, touched-old-end)
+        hook hold
+          touched-new-units.push(get(current-index.units, cursor))
+          save cursor, add(cursor, 1)
+
+      firm rescanned, scan-unit-slice(touched-new-units, 0, touched-new-units.length)
+      firm old-touched-units, subtract(touched-old-end, touched-old-start)
+      flex old-touched-runes, 0
+      flex old-touched-utf8, 0
+
+      fork test, is-below(add(end-line, 1), line-count)
+        hold
+          save old-touched-runes
+            subtract
+              subtract
+                get(current-index.rune-line-starts, add(end-line, 1))
+                get(current-index.rune-line-starts, start-line)
+              1
+          save old-touched-utf8
+            subtract
+              subtract
+                get(current-index.utf8-line-starts, add(end-line, 1))
+                get(current-index.utf8-line-starts, start-line)
+              1
+        miss
+          save old-touched-runes
+            subtract(current-index.total-runes, get(current-index.rune-line-starts, start-line))
+          save old-touched-utf8
+            subtract
+              current-index.total-utf8-bytes
+              get(current-index.utf8-line-starts, start-line)
+
+      firm delta-units, subtract(touched-new-units.length, old-touched-units)
+      firm delta-runes, subtract(rescanned.total-runes, old-touched-runes)
+      firm delta-utf8, subtract(rescanned.total-utf8-bytes, old-touched-utf8)
+      firm next-units, like list, like number
+        make list
+      flex unit-at, 0
+
+      walk test
+        hook test, is-below(unit-at, start-offset)
+        hook hold
+          next-units.push(get(current-index.units, unit-at))
+          save unit-at, add(unit-at, 1)
+      walk inserted-units
+        take unit
+        next-units.push(unit)
+      save unit-at, end-offset
+
+      walk test
+        hook test, is-below(unit-at, current-index.units.length)
+        hook hold
+          next-units.push(get(current-index.units, unit-at))
+          save unit-at, add(unit-at, 1)
+
+      firm next-line-starts, like list, like number
+        make list
+      firm next-line-lengths, like list, like number
+        make list
+      firm next-rune-starts, like list, like number
+        make list
+      firm next-utf8-starts, like list, like number
+        make list
+      flex line-at, 0
+
+      walk test
+        hook test, is-below(line-at, start-line)
+        hook hold
+          next-line-starts.push(get(current-index.line-starts, line-at))
+          next-line-lengths.push(get(current-index.line-lengths, line-at))
+          next-rune-starts.push(get(current-index.rune-line-starts, line-at))
+          next-utf8-starts.push(get(current-index.utf8-line-starts, line-at))
+          save line-at, add(line-at, 1)
+
+      firm base-unit, get(current-index.line-starts, start-line)
+      firm base-rune, get(current-index.rune-line-starts, start-line)
+      firm base-utf8, get(current-index.utf8-line-starts, start-line)
+      flex touched-at, 0
+
+      walk test
+        hook test, is-below(touched-at, rescanned.line-starts.length)
+        hook hold
+          next-line-starts.push(add(base-unit, get(rescanned.line-starts, touched-at)))
+          next-line-lengths.push(get(rescanned.line-lengths, touched-at))
+          next-rune-starts.push(add(base-rune, get(rescanned.rune-line-starts, touched-at)))
+          next-utf8-starts.push(add(base-utf8, get(rescanned.utf8-line-starts, touched-at)))
+          save touched-at, add(touched-at, 1)
+
+      save line-at, add(end-line, 1)
+
+      walk test
+        hook test, is-below(line-at, line-count)
+        hook hold
+          next-line-starts.push(add(get(current-index.line-starts, line-at), delta-units))
+          next-line-lengths.push(get(current-index.line-lengths, line-at))
+          next-rune-starts.push(add(get(current-index.rune-line-starts, line-at), delta-runes))
+          next-utf8-starts.push(add(get(current-index.utf8-line-starts, line-at), delta-utf8))
+          save line-at, add(line-at, 1)
+
+      firm updated-text, units-text(next-units, 0, next-units.length)
+      firm updated-index
+        make line-offset-index
+          bind text, updated-text
+          bind units, next-units
+          bind line-starts, next-line-starts
+          bind line-lengths, next-line-lengths
+          bind rune-line-starts, next-rune-starts
+          bind utf8-line-starts, next-utf8-starts
+          bind total-units, next-units.length
+          bind total-runes, add(current-index.total-runes, delta-runes)
+          bind total-utf8-bytes, add(current-index.total-utf8-bytes, delta-utf8)
+          bind revision, next-revision
+
+      back
+        make indexed-change-result
+          bind index, updated-index
+          bind text, updated-text
+          bind rescanned-units, touched-new-units.length
+    case none
+      firm rebuilt, build-line-offset-index(change.text, next-revision)
+      back
+        make indexed-change-result
+          bind index, rebuilt
+          bind text, change.text
+          bind rescanned-units, rebuilt.total-units
+
+# Apply an ordered batch of `didChange` content changes against a cached
+# `line-offset-index`, threading the updated index through every change.
+task apply-changes-indexed
+  take current-index, like line-offset-index
+  take changes, like list, like content-change
+  take next-revision, like number
+
+  like indexed-change-result
+
+  flex working, current-index
+  flex total-rescanned, 0
+
+  walk changes
+    take change
+    firm step, apply-change-indexed(working, change, next-revision)
+    save working, step.index
+    save total-rescanned, add(total-rescanned, step.rescanned-units)
+
+  back
+    make indexed-change-result
+      bind index, working
+      bind text, working.text
+      bind rescanned-units, total-rescanned
 
 task offset-at
   take text, like text
@@ -283,7 +826,7 @@ task offset-at
 
   like number
 
-  back unit-offset(units-of(text), position)
+  back position-to-offset(build-line-offset-index(text, 0), position)
 
 # apply one `didChange` content change: a whole-document replacement, or a ranged
 # edit
@@ -295,27 +838,8 @@ task apply-change
 
   sift change.range
     case some
-      link range
-      flex units, units-of(text)
-      flex start, unit-offset(units, range.start)
-      flex end, maximum(start, unit-offset(units, range.end))
-      flex out, make list
-      flex at, 0
-      walk test
-        hook test, is-below(at, start)
-        hook hold
-          push(out, get(units, at))
-          save at, add(at, 1)
-      walk units-of(change.text)
-        take unit
-        push(out, unit)
-      save at, end
-      walk test
-        hook test, is-below(at, units.length)
-        hook hold
-          push(out, get(units, at))
-          save at, add(at, 1)
-      back units-text(out, 0, out.length)
+      firm indexed, build-line-offset-index(text, 0)
+      back apply-change-indexed(indexed, change, 1).text
     case none
       back change.text
 

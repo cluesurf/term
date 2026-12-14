@@ -1,0 +1,1706 @@
+# FFI facade generator for `term bind cargo|swift|maven`.
+#
+# Parses native package manifests and public source declarations from:
+#
+# - `cargo`: `Cargo.toml` (via `@term/base/toml`) and Rust `pub` structs, enums, and functions
+# - `swift`: `Package.swift` and Swift `public` structs, classes, enums, and functions
+# - `maven`: Maven `pom.xml` or `group:artifact:version` coordinates and Kotlin/JVM declarations
+#
+# Emits typed, safe Term `form` and `bind` facade modules with explicit `need <capability>`
+# annotations wrapping the battle-tested ecosystem package directly rather than reimplementing
+# native protocols by hand.
+load @term/base/list
+  find list
+  find get
+  find join
+  find sort
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find rune-count
+  find rune-at
+  find rune-code-at
+  find substring
+  find to-lower-case
+  find starts-with
+  find ends-with
+  find contains
+  find index-of
+  find replace-all
+  find split
+  find trim
+
+load @term/base/text/unicode
+  find rune-to-text
+
+load @term/base/toml
+  find toml
+  find parse, name parse-toml
+  find toml-field
+
+load @term/base/float
+  find to-decimal
+
+load @term/base/ordering
+  find from-texts
+
+load @term/base/path
+  find directory
+  find resolve-path
+
+load @term/base/file/blocking
+  find read, name read-whole
+  find write-path
+
+load @term/base/file/directory
+  find make, name make-directory
+
+load @term/base/json
+  find format, name json-format
+  find make-object, name json-object
+  find make-array, name json-array
+  find set-field, name json-set
+  find push-item, name json-push
+  find from-text, name json-text
+  find from-number, name json-number
+  find from-boolean, name json-boolean
+
+load @term/cli/work/output/printer
+  find print-data
+
+# ---- public forms ----
+form foreign-ecosystem
+  mark text
+  case cargo
+    text 'cargo'
+  case swift
+    text 'swift'
+  case maven
+    text 'maven'
+
+form foreign-parameter
+  link original-name, like text
+  link term-name, like text
+  link term-type, like text
+
+form foreign-field
+  link original-name, like text
+  link term-name, like text
+  link term-type, like text
+
+form foreign-variant
+  link original-name, like text
+  link term-name, like text
+  link fields, like list, like foreign-field
+
+form foreign-record
+  link original-name, like text
+  link term-name, like text
+  link fields, like list, like foreign-field
+  link variants, like list, like foreign-variant
+
+form foreign-function
+  link original-name, like text
+  link term-name, like text
+  link is-async, like boolean
+  link parameters, like list, like foreign-parameter
+  link return-type, like text
+
+form foreign-bind-result
+  link ecosystem, like text
+  link package-name, like text
+  link package-version, like text
+  link module-namespace, like text
+  link capabilities, like list, like text
+  link form-count, like number
+  link bind-count, like number
+  link warnings, like list, like text
+  link generated-source, like text
+  link output-path, like text
+  link applied, like boolean
+
+form foreign-bind-request
+  link project-root, like text
+  link ecosystem, like text
+  link manifest-path, like text
+  link source-path, like text
+  link output-path, like maybe, like text
+  link extra-capabilities, like list, like text
+  link dry-run, like boolean
+  link apply, like boolean
+  link output-format, like text
+
+# ---- internal manifest record ----
+form cargo-manifest-details
+  link package-name, like text
+  link package-version, like text
+  link dependencies, like list, like text
+  link warnings, like list, like text
+
+form maven-manifest-details
+  link group-identifier, like text
+  link artifact-identifier, like text
+  link package-version, like text
+  link warnings, like list, like text
+
+# ---- text and identifier utilities ----
+task newline-text
+  like text
+  mark private
+
+  back rune-to-text(10)
+
+task open-brace-text
+  like text
+  mark private
+
+  back rune-to-text(123)
+
+task close-brace-text
+  like text
+  mark private
+
+  back rune-to-text(125)
+
+task is-upper-ascii
+  take character, like text
+  like boolean
+  mark private
+
+  firm code-point, rune-code-at(character, 0)
+  back and(is-minimum(code-point, 65), is-maximum(code-point, 90))
+
+task is-lower-ascii
+  take character, like text
+  like boolean
+  mark private
+
+  firm code-point, rune-code-at(character, 0)
+  back and(is-minimum(code-point, 97), is-maximum(code-point, 122))
+
+task is-digit-ascii
+  take character, like text
+  like boolean
+  mark private
+
+  firm code-point, rune-code-at(character, 0)
+  back and(is-minimum(code-point, 48), is-maximum(code-point, 57))
+
+task is-alphanumeric-ascii
+  take character, like text
+  like boolean
+  mark private
+
+  back or(or(is-upper-ascii(character), is-lower-ascii(character)), is-digit-ascii(character))
+
+task to-kebab-name
+  take raw-name, like text
+  like text
+  mark private
+
+  firm total, rune-count(raw-name)
+  flex built, ''
+  flex previous-dash, true
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm current, rune-at(raw-name, index)
+      fork test, is-alphanumeric-ascii(current)
+        hold
+          fork test, is-upper-ascii(current)
+            hold
+              fork test, and(not(previous-dash), is-above(index, 0))
+                hold
+                  firm previous, rune-at(raw-name, subtract(index, 1))
+                  fork test, or(is-lower-ascii(previous), is-digit-ascii(previous))
+                    hold
+                      save built, '{built}-'
+              save built, '{built}{to-lower-case(current)}'
+              save previous-dash, false
+            miss
+              save built, '{built}{current}'
+              save previous-dash, false
+        miss
+          fork test, not(previous-dash)
+            hold
+              save built, '{built}-'
+              save previous-dash, true
+      save index, add(index, 1)
+
+  firm built-length, rune-count(built)
+  fork test, and(is-above(built-length, 0), ends-with(built, '-'))
+    hold
+      save built, substring(built, 0, subtract(built-length, 1))
+
+  fork test, is-equal(built, '')
+    hold
+      back 'item'
+
+  back built
+
+task safe-term-identifier
+  take raw-name, like text
+  like text
+  mark private
+
+  firm kebab, to-kebab-name(raw-name)
+  firm reserved-one, or(is-equal(kebab, 'text'), is-equal(kebab, 'code'))
+  firm reserved-two, or(is-equal(kebab, 'form'), is-equal(kebab, 'task'))
+  firm reserved-three, or(is-equal(kebab, 'name'), is-equal(kebab, 'case'))
+  firm reserved-four, or(is-equal(kebab, 'link'), is-equal(kebab, 'bind'))
+  firm reserved-five, or(is-equal(kebab, 'read'), is-equal(kebab, 'make'))
+  firm reserved-six, or(is-equal(kebab, 'list'), is-equal(kebab, 'hash'))
+
+  fork test
+    or
+      or(or(reserved-one, reserved-two), or(reserved-three, reserved-four))
+      or(reserved-five, reserved-six)
+    hold
+      back '{kebab}-value'
+
+  back kebab
+
+task strip-quotes
+  take raw-text, like text
+  like text
+  mark private
+
+  firm cleaned, trim(raw-text)
+  firm total, rune-count(cleaned)
+
+  fork test
+    and
+      is-minimum(total, 2)
+      or
+        and(starts-with(cleaned, '"'), ends-with(cleaned, '"'))
+        and(starts-with(cleaned, '\''), ends-with(cleaned, '\''))
+    hold
+      back substring(cleaned, 1, subtract(total, 1))
+
+  back cleaned
+
+task split-top-level
+  take raw-text, like text
+  take delimiter, like text
+  like list, like text
+  mark private
+
+  flex parts, make list
+  firm total, rune-count(raw-text)
+  flex angle-depth, 0
+  flex paren-depth, 0
+  flex bracket-depth, 0
+  flex start-index, 0
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm current, rune-at(raw-text, index)
+      fork test, is-equal(current, '<')
+        hold
+          save angle-depth, add(angle-depth, 1)
+      fork test, and(is-equal(current, '>'), is-above(angle-depth, 0))
+        hold
+          save angle-depth, subtract(angle-depth, 1)
+      fork test, is-equal(current, '(')
+        hold
+          save paren-depth, add(paren-depth, 1)
+      fork test, and(is-equal(current, ')'), is-above(paren-depth, 0))
+        hold
+          save paren-depth, subtract(paren-depth, 1)
+      fork test, is-equal(current, '[')
+        hold
+          save bracket-depth, add(bracket-depth, 1)
+      fork test, and(is-equal(current, ']'), is-above(bracket-depth, 0))
+        hold
+          save bracket-depth, subtract(bracket-depth, 1)
+
+      fork test
+        and
+          and(is-equal(angle-depth, 0), is-equal(paren-depth, 0))
+          and(is-equal(bracket-depth, 0), is-equal(current, delimiter))
+        hold
+          firm piece, trim(substring(raw-text, start-index, index))
+          fork test, is-unequal(piece, '')
+            hold
+              parts.push(piece)
+          save start-index, add(index, 1)
+
+      save index, add(index, 1)
+
+  firm tail, trim(substring(raw-text, start-index))
+  fork test, is-unequal(tail, '')
+    hold
+      parts.push(tail)
+
+  back parts
+
+task extract-generic-inner
+  take type-text, like text
+  like text
+  mark private
+
+  firm open-angle, index-of(type-text, '<')
+  firm total, rune-count(type-text)
+
+  fork test, and(is-above(open-angle, 0), ends-with(type-text, '>'))
+    hold
+      back trim(substring(type-text, add(open-angle, 1), subtract(total, 1)))
+
+  back ''
+
+task read-identifier-prefix
+  take raw-text, like text
+  like text
+  mark private
+
+  firm cleaned, trim(raw-text)
+  firm total, rune-count(cleaned)
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm current, rune-at(cleaned, index)
+      firm okay, or(is-alphanumeric-ascii(current), is-equal(current, '_'))
+      fork test, not(okay)
+        hold
+          halt
+      save index, add(index, 1)
+
+  back substring(cleaned, 0, index)
+
+task extract-xml-tag
+  take xml-text, like text
+  take tag-name, like text
+  like text
+  mark private
+
+  firm open-tag, '<{tag-name}>'
+  firm close-tag, '</{tag-name}>'
+  firm open-position, index-of(xml-text, open-tag)
+
+  fork test, is-below(open-position, 0)
+    hold
+      back ''
+
+  firm body-start, add(open-position, rune-count(open-tag))
+  firm remainder, substring(xml-text, body-start)
+  firm close-position, index-of(remainder, close-tag)
+
+  fork test, is-below(close-position, 0)
+    hold
+      back ''
+
+  back trim(substring(remainder, 0, close-position))
+
+# ---- capability inference ----
+task infer-capabilities
+  take ecosystem, like text
+  take package-name, like text
+  take source-text, like text
+  take extra-capabilities, like list, like text
+  like list, like text
+  mark private
+
+  flex capabilities, make list
+  capabilities.push('ffi/{ecosystem}')
+
+  firm lowered-package, to-lower-case(package-name)
+  firm lowered-source, to-lower-case(source-text)
+  firm combined, '{lowered-package} {lowered-source}'
+
+  fork test
+    or
+      or(contains(combined, 'reqwest'), contains(combined, 'hyper'))
+      or(or(contains(combined, 'http'), contains(combined, 'urlsession')), or(contains(combined, 'okhttp'), contains(combined, 'ktor')))
+    hold
+      fork test, not(capabilities.contains('net/http'))
+        hold
+          capabilities.push('net/http')
+
+  fork test
+    or
+      or(contains(combined, 'tungstenite'), contains(combined, 'socket'))
+      or(or(contains(combined, 'postgres'), contains(combined, 'sqlx')), contains(combined, 'jdbc'))
+    hold
+      fork test, not(capabilities.contains('net/socket'))
+        hold
+          capabilities.push('net/socket')
+
+  fork test
+    or
+      or(contains(combined, 'rusqlite'), contains(combined, 'std::fs'))
+      or(or(contains(combined, 'filemanager'), contains(combined, 'nio.file')), contains(combined, 'read_file'))
+    hold
+      fork test, not(capabilities.contains('file/read'))
+        hold
+          capabilities.push('file/read')
+      fork test, not(capabilities.contains('file/write'))
+        hold
+          capabilities.push('file/write')
+
+  fork test
+    or
+      or(contains(combined, 'ring'), contains(combined, 'cryptokit'))
+      or(contains(combined, 'javax.crypto'), contains(combined, 'sha256'))
+    hold
+      fork test, not(capabilities.contains('system/crypto'))
+        hold
+          capabilities.push('system/crypto')
+
+  fork test
+    or(contains(combined, 'processbuilder'), contains(combined, 'std::process'))
+    hold
+      fork test, not(capabilities.contains('process/run'))
+        hold
+          capabilities.push('process/run')
+
+  walk extra-capabilities
+    take requested-capability
+    firm cleaned, trim(requested-capability)
+    fork test, and(is-unequal(cleaned, ''), not(capabilities.contains(cleaned)))
+      hold
+        capabilities.push(cleaned)
+
+  back sort(capabilities, from-texts)
+
+# ---- type mappers ----
+task map-rust-type
+  take raw-type, like text
+  like text
+  mark private
+
+  flex cleaned, trim(raw-type)
+  fork test, starts-with(cleaned, '&mut ')
+    hold
+      save cleaned, trim(substring(cleaned, 5))
+  fork test, starts-with(cleaned, '&')
+    hold
+      save cleaned, trim(substring(cleaned, 1))
+  fork test, starts-with(cleaned, '\'')
+    hold
+      firm space-position, index-of(cleaned, ' ')
+      fork test, is-above(space-position, 0)
+        hold
+          save cleaned, trim(substring(cleaned, add(space-position, 1)))
+
+  fork test, or(is-equal(cleaned, ''), is-equal(cleaned, '()'))
+    hold
+      back 'like void'
+  fork test, or(is-equal(cleaned, 'String'), is-equal(cleaned, 'str'))
+    hold
+      back 'like text'
+  fork test, is-equal(cleaned, 'bool')
+    hold
+      back 'like boolean'
+  fork test, or(is-equal(cleaned, 'f32'), is-equal(cleaned, 'f64'))
+    hold
+      back 'like float'
+  fork test
+    or
+      or(or(is-equal(cleaned, 'i8'), is-equal(cleaned, 'i16')), or(is-equal(cleaned, 'i32'), is-equal(cleaned, 'i64')))
+      or(or(is-equal(cleaned, 'u8'), is-equal(cleaned, 'u16')), or(or(is-equal(cleaned, 'u32'), is-equal(cleaned, 'u64')), or(is-equal(cleaned, 'usize'), is-equal(cleaned, 'isize'))))
+    hold
+      back 'like number'
+  fork test, is-equal(cleaned, 'Vec<u8>')
+    hold
+      back 'like bytes'
+  fork test, starts-with(cleaned, 'Vec<')
+    hold
+      firm inner, map-rust-type(extract-generic-inner(cleaned))
+      back 'like list, {inner}'
+  fork test, starts-with(cleaned, 'Option<')
+    hold
+      firm inner, map-rust-type(extract-generic-inner(cleaned))
+      back 'like maybe, {inner}'
+  fork test, starts-with(cleaned, 'Result<')
+    hold
+      firm inner-parts, split-top-level(extract-generic-inner(cleaned), ',')
+      fork test, is-above(inner-parts.length, 0)
+        hold
+          back map-rust-type(get(inner-parts, 0))
+      back 'like dynamic'
+  fork test, or(starts-with(cleaned, 'HashMap<'), starts-with(cleaned, 'BTreeMap<'))
+    hold
+      firm inner-parts, split-top-level(extract-generic-inner(cleaned), ',')
+      fork test, is-minimum(inner-parts.length, 2)
+        hold
+          firm key-type, replace-all(map-rust-type(get(inner-parts, 0)), 'like ', '')
+          firm value-type, replace-all(map-rust-type(get(inner-parts, 1)), 'like ', '')
+          back 'like hash {key-type}, {value-type}'
+      back 'like hash text, dynamic'
+
+  back 'like {to-kebab-name(cleaned)}'
+
+task map-swift-type
+  take raw-type, like text
+  like text
+  mark private
+
+  firm cleaned, trim(raw-type)
+  firm total, rune-count(cleaned)
+
+  fork test, or(is-equal(cleaned, ''), is-equal(cleaned, 'Void'))
+    hold
+      back 'like void'
+  fork test, is-equal(cleaned, '()')
+    hold
+      back 'like void'
+  fork test, ends-with(cleaned, '?')
+    hold
+      firm inner, map-swift-type(substring(cleaned, 0, subtract(total, 1)))
+      back 'like maybe, {inner}'
+  fork test, starts-with(cleaned, 'Optional<')
+    hold
+      firm inner, map-swift-type(extract-generic-inner(cleaned))
+      back 'like maybe, {inner}'
+  fork test, and(starts-with(cleaned, '['), ends-with(cleaned, ']'))
+    hold
+      firm inner-raw, trim(substring(cleaned, 1, subtract(total, 1)))
+      firm colon-position, index-of(inner-raw, ':')
+      fork test, is-above(colon-position, 0)
+        hold
+          firm key-type, replace-all(map-swift-type(substring(inner-raw, 0, colon-position)), 'like ', '')
+          firm value-type, replace-all(map-swift-type(substring(inner-raw, add(colon-position, 1))), 'like ', '')
+          back 'like hash {key-type}, {value-type}'
+      firm element-type, map-swift-type(inner-raw)
+      back 'like list, {element-type}'
+  fork test, starts-with(cleaned, 'Array<')
+    hold
+      firm element-type, map-swift-type(extract-generic-inner(cleaned))
+      back 'like list, {element-type}'
+  fork test, is-equal(cleaned, 'String')
+    hold
+      back 'like text'
+  fork test, is-equal(cleaned, 'Bool')
+    hold
+      back 'like boolean'
+  fork test, or(is-equal(cleaned, 'Double'), is-equal(cleaned, 'Float'))
+    hold
+      back 'like float'
+  fork test, is-equal(cleaned, 'Data')
+    hold
+      back 'like bytes'
+  fork test
+    or
+      or(is-equal(cleaned, 'Int'), is-equal(cleaned, 'Int64'))
+      or(is-equal(cleaned, 'Int32'), is-equal(cleaned, 'UInt'))
+    hold
+      back 'like number'
+
+  back 'like {to-kebab-name(cleaned)}'
+
+task map-kotlin-type
+  take raw-type, like text
+  like text
+  mark private
+
+  firm cleaned, trim(raw-type)
+  firm total, rune-count(cleaned)
+
+  fork test, or(is-equal(cleaned, ''), is-equal(cleaned, 'Unit'))
+    hold
+      back 'like void'
+  fork test, ends-with(cleaned, '?')
+    hold
+      firm inner, map-kotlin-type(substring(cleaned, 0, subtract(total, 1)))
+      back 'like maybe, {inner}'
+  fork test, is-equal(cleaned, 'String')
+    hold
+      back 'like text'
+  fork test, is-equal(cleaned, 'Boolean')
+    hold
+      back 'like boolean'
+  fork test, or(is-equal(cleaned, 'Double'), is-equal(cleaned, 'Float'))
+    hold
+      back 'like float'
+  fork test, is-equal(cleaned, 'ByteArray')
+    hold
+      back 'like bytes'
+  fork test
+    or
+      or(is-equal(cleaned, 'Int'), is-equal(cleaned, 'Long'))
+      or(is-equal(cleaned, 'Short'), is-equal(cleaned, 'Byte'))
+    hold
+      back 'like number'
+  fork test, or(starts-with(cleaned, 'List<'), starts-with(cleaned, 'MutableList<'))
+    hold
+      firm inner, map-kotlin-type(extract-generic-inner(cleaned))
+      back 'like list, {inner}'
+  fork test, or(starts-with(cleaned, 'Map<'), starts-with(cleaned, 'MutableMap<'))
+    hold
+      firm inner-parts, split-top-level(extract-generic-inner(cleaned), ',')
+      fork test, is-minimum(inner-parts.length, 2)
+        hold
+          firm key-type, replace-all(map-kotlin-type(get(inner-parts, 0)), 'like ', '')
+          firm value-type, replace-all(map-kotlin-type(get(inner-parts, 1)), 'like ', '')
+          back 'like hash {key-type}, {value-type}'
+      back 'like hash text, dynamic'
+
+  back 'like {to-kebab-name(cleaned)}'
+
+# ---- 1. Cargo / Rust parsing ----
+task read-toml-string-field
+  take table-value, like toml
+  take field-name, like text
+  like text
+  mark private
+
+  sift toml-field(table-value, field-name)
+    case some
+      link value, name entry-value
+      sift entry-value
+        case toml-text
+          link value, name text-value
+          back text-value
+        miss back ''
+    case none
+      back ''
+
+task parse-cargo-manifest
+  take cargo-toml-text, like text
+  like cargo-manifest-details
+  mark private
+
+  flex package-name, 'crate'
+  flex package-version, '0.0.0'
+  flex dependencies, make list
+  flex warnings, make list
+
+  fork
+    mark unsafe
+    firm parsed, parse-toml(cargo-toml-text)
+    sift toml-field(parsed, 'package')
+      case some
+        link value, name package-table
+        firm found-name, read-toml-string-field(package-table, 'name')
+        firm found-version, read-toml-string-field(package-table, 'version')
+        fork test, is-unequal(found-name, '')
+          hold
+            save package-name, found-name
+        fork test, is-unequal(found-version, '')
+          hold
+            save package-version, found-version
+      case none
+        warnings.push('Cargo.toml missing [package] section')
+
+    sift toml-field(parsed, 'dependencies')
+      case some
+        link value, name dependency-table
+        sift dependency-table
+          case toml-table
+            link entries, name dependency-entries
+            walk dependency-entries
+              take dependency
+              dependencies.push(dependency.name)
+          miss
+            flex ignored, 0
+      case none
+        flex ignored, 0
+  halt take
+    take problem
+    warnings.push('Cargo.toml parse warning; falling back to default crate metadata')
+
+  back
+    make cargo-manifest-details
+      bind package-name, package-name
+      bind package-version, package-version
+      bind dependencies, dependencies
+      bind warnings, warnings
+
+task parse-rust-declarations
+  take rust-source-text, like text
+  take records, like list, like foreign-record
+  take functions, like list, like foreign-function
+  like void
+  mark private
+
+  firm lines, split(rust-source-text, newline-text())
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, lines.length)
+    hook hold
+      firm cleaned, trim(get(lines, index))
+
+      # `pub struct Name { ... }`
+      fork test, starts-with(cleaned, 'pub struct ')
+        hold
+          firm after-head, trim(substring(cleaned, 11))
+          firm record-name, read-identifier-prefix(after-head)
+          flex fields, make list
+          save index, add(index, 1)
+
+          walk test
+            hook test, is-below(index, lines.length)
+            hook hold
+              firm body-line, trim(get(lines, index))
+              fork test, starts-with(body-line, close-brace-text())
+                hold
+                  halt
+              fork test, and(not(starts-with(body-line, '//')), contains(body-line, ':'))
+                hold
+                  flex stripped, body-line
+                  fork test, starts-with(stripped, 'pub ')
+                    hold
+                      save stripped, trim(substring(stripped, 4))
+                  fork test, ends-with(stripped, ',')
+                    hold
+                      save stripped, trim(substring(stripped, 0, subtract(rune-count(stripped), 1)))
+                  firm colon-position, index-of(stripped, ':')
+                  fork test, is-above(colon-position, 0)
+                    hold
+                      firm field-name, trim(substring(stripped, 0, colon-position))
+                      firm field-type, trim(substring(stripped, add(colon-position, 1)))
+                      fields.push
+                        make foreign-field
+                          bind original-name, field-name
+                          bind term-name, safe-term-identifier(field-name)
+                          bind term-type, map-rust-type(field-type)
+              save index, add(index, 1)
+
+          fork test, is-unequal(record-name, '')
+            hold
+              records.push
+                make foreign-record
+                  bind original-name, record-name
+                  bind term-name, to-kebab-name(record-name)
+                  bind fields, fields
+                  bind variants, make list
+          save index, add(index, 1)
+          turn next
+
+      # `pub enum Name { ... }`
+      fork test, starts-with(cleaned, 'pub enum ')
+        hold
+          firm after-head, trim(substring(cleaned, 9))
+          firm enum-name, read-identifier-prefix(after-head)
+          flex variants, make list
+          save index, add(index, 1)
+
+          walk test
+            hook test, is-below(index, lines.length)
+            hook hold
+              firm body-line, trim(get(lines, index))
+              fork test, starts-with(body-line, close-brace-text())
+                hold
+                  halt
+              fork test, and(is-unequal(body-line, ''), not(starts-with(body-line, '//')))
+                hold
+                  flex stripped, body-line
+                  fork test, ends-with(stripped, ',')
+                    hold
+                      save stripped, trim(substring(stripped, 0, subtract(rune-count(stripped), 1)))
+                  firm variant-name, read-identifier-prefix(stripped)
+                  flex variant-fields, make list
+                  firm open-paren, index-of(stripped, '(')
+                  firm close-paren, index-of(stripped, ')')
+                  fork test, and(is-above(open-paren, 0), is-above(close-paren, open-paren))
+                    hold
+                      firm tuple-raw, trim(substring(stripped, add(open-paren, 1), close-paren))
+                      firm tuple-types, split-top-level(tuple-raw, ',')
+                      flex slot-index, 0
+                      walk tuple-types
+                        take tuple-type
+                        flex field-label, 'value'
+                        fork test, is-above(tuple-types.length, 1)
+                          hold
+                            save field-label, 'value-{add(slot-index, 1)}'
+                        variant-fields.push
+                          make foreign-field
+                            bind original-name, field-label
+                            bind term-name, field-label
+                            bind term-type, map-rust-type(tuple-type)
+                        save slot-index, add(slot-index, 1)
+                  fork test, is-unequal(variant-name, '')
+                    hold
+                      variants.push
+                        make foreign-variant
+                          bind original-name, variant-name
+                          bind term-name, to-kebab-name(variant-name)
+                          bind fields, variant-fields
+              save index, add(index, 1)
+
+          fork test, is-unequal(enum-name, '')
+            hold
+              records.push
+                make foreign-record
+                  bind original-name, enum-name
+                  bind term-name, to-kebab-name(enum-name)
+                  bind fields, make list
+                  bind variants, variants
+          save index, add(index, 1)
+          turn next
+
+      # `pub async fn name(...) -> Type` or `pub fn name(...) -> Type`
+      fork test, or(starts-with(cleaned, 'pub async fn '), starts-with(cleaned, 'pub fn '))
+        hold
+          firm is-async, starts-with(cleaned, 'pub async fn ')
+          flex header-rest, ''
+          fork test, is-async
+            hold
+              save header-rest, trim(substring(cleaned, 13))
+            miss
+              save header-rest, trim(substring(cleaned, 7))
+          firm function-name, read-identifier-prefix(header-rest)
+          firm open-paren, index-of(header-rest, '(')
+          firm close-paren, index-of(header-rest, ')')
+
+          fork test, and(is-unequal(function-name, ''), and(is-above(open-paren, 0), is-minimum(close-paren, open-paren)))
+            hold
+              firm raw-parameters, trim(substring(header-rest, add(open-paren, 1), close-paren))
+              flex parameters, make list
+              walk split-top-level(raw-parameters, ',')
+                take parameter-chunk
+                firm colon-position, index-of(parameter-chunk, ':')
+                fork test, is-above(colon-position, 0)
+                  hold
+                    flex parameter-name, trim(substring(parameter-chunk, 0, colon-position))
+                    fork test, starts-with(parameter-name, 'mut ')
+                      hold
+                        save parameter-name, trim(substring(parameter-name, 4))
+                    firm parameter-type, trim(substring(parameter-chunk, add(colon-position, 1)))
+                    parameters.push
+                      make foreign-parameter
+                        bind original-name, parameter-name
+                        bind term-name, safe-term-identifier(parameter-name)
+                        bind term-type, map-rust-type(parameter-type)
+
+              flex return-type, 'like void'
+              firm tail, trim(substring(header-rest, add(close-paren, 1)))
+              firm arrow-position, index-of(tail, '->')
+              fork test, is-minimum(arrow-position, 0)
+                hold
+                  flex raw-return, trim(substring(tail, add(arrow-position, 2)))
+                  firm brace-position, index-of(raw-return, open-brace-text())
+                  fork test, is-minimum(brace-position, 0)
+                    hold
+                      save raw-return, trim(substring(raw-return, 0, brace-position))
+                  firm semi-position, index-of(raw-return, ';')
+                  fork test, is-minimum(semi-position, 0)
+                    hold
+                      save raw-return, trim(substring(raw-return, 0, semi-position))
+                  save return-type, map-rust-type(raw-return)
+
+              functions.push
+                make foreign-function
+                  bind original-name, function-name
+                  bind term-name, safe-term-identifier(function-name)
+                  bind is-async, is-async
+                  bind parameters, parameters
+                  bind return-type, return-type
+
+      save index, add(index, 1)
+
+# ---- 2. Swift Package parsing ----
+task extract-swift-package-name
+  take package-swift-text, like text
+  like text
+  mark private
+
+  firm marker, 'name:'
+  firm found-position, index-of(package-swift-text, marker)
+
+  fork test, is-below(found-position, 0)
+    hold
+      back 'SwiftModule'
+
+  firm remainder, trim(substring(package-swift-text, add(found-position, 5)))
+  firm open-quote, index-of(remainder, '"')
+  fork test, is-below(open-quote, 0)
+    hold
+      back 'SwiftModule'
+
+  firm after-quote, substring(remainder, add(open-quote, 1))
+  firm close-quote, index-of(after-quote, '"')
+  fork test, is-below(close-quote, 0)
+    hold
+      back 'SwiftModule'
+
+  back trim(substring(after-quote, 0, close-quote))
+
+task parse-swift-declarations
+  take swift-source-text, like text
+  take records, like list, like foreign-record
+  take functions, like list, like foreign-function
+  like void
+  mark private
+
+  firm lines, split(swift-source-text, newline-text())
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, lines.length)
+    hook hold
+      firm cleaned, trim(get(lines, index))
+
+      fork test, or(starts-with(cleaned, 'public struct '), starts-with(cleaned, 'public class '))
+        hold
+          flex after-head, ''
+          fork test, starts-with(cleaned, 'public struct ')
+            hold
+              save after-head, trim(substring(cleaned, 14))
+            miss
+              save after-head, trim(substring(cleaned, 13))
+          firm record-name, read-identifier-prefix(after-head)
+          flex fields, make list
+          save index, add(index, 1)
+
+          walk test
+            hook test, is-below(index, lines.length)
+            hook hold
+              firm body-line, trim(get(lines, index))
+              fork test, starts-with(body-line, close-brace-text())
+                hold
+                  halt
+              fork test, or(starts-with(body-line, 'public let '), starts-with(body-line, 'public var '))
+                hold
+                  firm declaration, trim(substring(body-line, 11))
+                  firm colon-position, index-of(declaration, ':')
+                  fork test, is-above(colon-position, 0)
+                    hold
+                      firm field-name, trim(substring(declaration, 0, colon-position))
+                      firm field-type, trim(substring(declaration, add(colon-position, 1)))
+                      fields.push
+                        make foreign-field
+                          bind original-name, field-name
+                          bind term-name, safe-term-identifier(field-name)
+                          bind term-type, map-swift-type(field-type)
+              save index, add(index, 1)
+
+          fork test, is-unequal(record-name, '')
+            hold
+              records.push
+                make foreign-record
+                  bind original-name, record-name
+                  bind term-name, to-kebab-name(record-name)
+                  bind fields, fields
+                  bind variants, make list
+          save index, add(index, 1)
+          turn next
+
+      fork test, starts-with(cleaned, 'public enum ')
+        hold
+          firm after-head, trim(substring(cleaned, 12))
+          firm enum-name, read-identifier-prefix(after-head)
+          flex variants, make list
+          save index, add(index, 1)
+
+          walk test
+            hook test, is-below(index, lines.length)
+            hook hold
+              firm body-line, trim(get(lines, index))
+              fork test, starts-with(body-line, close-brace-text())
+                hold
+                  halt
+              fork test, starts-with(body-line, 'case ')
+                hold
+                  firm case-body, trim(substring(body-line, 5))
+                  firm variant-name, read-identifier-prefix(case-body)
+                  flex variant-fields, make list
+                  firm open-paren, index-of(case-body, '(')
+                  firm close-paren, index-of(case-body, ')')
+                  fork test, and(is-above(open-paren, 0), is-above(close-paren, open-paren))
+                    hold
+                      firm raw-associated, trim(substring(case-body, add(open-paren, 1), close-paren))
+                      flex slot-index, 0
+                      walk split-top-level(raw-associated, ',')
+                        take part
+                        firm colon-position, index-of(part, ':')
+                        fork test, is-above(colon-position, 0)
+                          hold
+                            firm label, trim(substring(part, 0, colon-position))
+                            firm type-part, trim(substring(part, add(colon-position, 1)))
+                            variant-fields.push
+                              make foreign-field
+                                bind original-name, label
+                                bind term-name, safe-term-identifier(label)
+                                bind term-type, map-swift-type(type-part)
+                          miss
+                            firm label, 'value-{add(slot-index, 1)}'
+                            variant-fields.push
+                              make foreign-field
+                                bind original-name, label
+                                bind term-name, label
+                                bind term-type, map-swift-type(part)
+                        save slot-index, add(slot-index, 1)
+                  fork test, is-unequal(variant-name, '')
+                    hold
+                      variants.push
+                        make foreign-variant
+                          bind original-name, variant-name
+                          bind term-name, to-kebab-name(variant-name)
+                          bind fields, variant-fields
+              save index, add(index, 1)
+
+          fork test, is-unequal(enum-name, '')
+            hold
+              records.push
+                make foreign-record
+                  bind original-name, enum-name
+                  bind term-name, to-kebab-name(enum-name)
+                  bind fields, make list
+                  bind variants, variants
+          save index, add(index, 1)
+          turn next
+
+      fork test, starts-with(cleaned, 'public func ')
+        hold
+          firm header-rest, trim(substring(cleaned, 12))
+          firm function-name, read-identifier-prefix(header-rest)
+          firm open-paren, index-of(header-rest, '(')
+          firm close-paren, index-of(header-rest, ')')
+
+          fork test, and(is-unequal(function-name, ''), and(is-above(open-paren, 0), is-minimum(close-paren, open-paren)))
+            hold
+              firm raw-parameters, trim(substring(header-rest, add(open-paren, 1), close-paren))
+              flex parameters, make list
+              walk split-top-level(raw-parameters, ',')
+                take parameter-chunk
+                firm colon-position, index-of(parameter-chunk, ':')
+                fork test, is-above(colon-position, 0)
+                  hold
+                    firm label-part, trim(substring(parameter-chunk, 0, colon-position))
+                    firm label-words, split(label-part, ' ')
+                    firm internal-name, trim(get(label-words, subtract(label-words.length, 1)))
+                    firm parameter-type, trim(substring(parameter-chunk, add(colon-position, 1)))
+                    parameters.push
+                      make foreign-parameter
+                        bind original-name, internal-name
+                        bind term-name, safe-term-identifier(internal-name)
+                        bind term-type, map-swift-type(parameter-type)
+
+              firm tail, trim(substring(header-rest, add(close-paren, 1)))
+              firm is-async, contains(tail, 'async')
+              flex return-type, 'like void'
+              firm arrow-position, index-of(tail, '->')
+              fork test, is-minimum(arrow-position, 0)
+                hold
+                  flex raw-return, trim(substring(tail, add(arrow-position, 2)))
+                  firm brace-position, index-of(raw-return, open-brace-text())
+                  fork test, is-minimum(brace-position, 0)
+                    hold
+                      save raw-return, trim(substring(raw-return, 0, brace-position))
+                  save return-type, map-swift-type(raw-return)
+
+              functions.push
+                make foreign-function
+                  bind original-name, function-name
+                  bind term-name, safe-term-identifier(function-name)
+                  bind is-async, is-async
+                  bind parameters, parameters
+                  bind return-type, return-type
+
+      save index, add(index, 1)
+
+# ---- 3. Maven / Kotlin parsing ----
+task parse-maven-manifest
+  take manifest-text, like text
+  like maven-manifest-details
+  mark private
+
+  flex warnings, make list
+  firm cleaned, trim(manifest-text)
+
+  # Support Maven `pom.xml` or Gradle `group:artifact:version` coordinates.
+  fork test, contains(cleaned, '<artifactId>')
+    hold
+      firm group-value, extract-xml-tag(cleaned, 'groupId')
+      firm artifact-value, extract-xml-tag(cleaned, 'artifactId')
+      firm version-value, extract-xml-tag(cleaned, 'version')
+      flex resolved-group, group-value
+      fork test, is-equal(resolved-group, '')
+        hold
+          save resolved-group, 'com.example'
+      flex resolved-version, version-value
+      fork test, is-equal(resolved-version, '')
+        hold
+          save resolved-version, '0.0.0'
+      back
+        make maven-manifest-details
+          bind group-identifier, resolved-group
+          bind artifact-identifier, artifact-value
+          bind package-version, resolved-version
+          bind warnings, warnings
+
+  firm coordinate-parts, split(cleaned, ':')
+  fork test, is-minimum(coordinate-parts.length, 2)
+    hold
+      flex version-value, '0.0.0'
+      fork test, is-minimum(coordinate-parts.length, 3)
+        hold
+          save version-value, strip-quotes(get(coordinate-parts, 2))
+      back
+        make maven-manifest-details
+          bind group-identifier, strip-quotes(get(coordinate-parts, 0))
+          bind artifact-identifier, strip-quotes(get(coordinate-parts, 1))
+          bind package-version, version-value
+          bind warnings, warnings
+
+  warnings.push('Maven manifest did not contain <artifactId> or group:artifact:version coordinates')
+  back
+    make maven-manifest-details
+      bind group-identifier, 'com.example'
+      bind artifact-identifier, 'library'
+      bind package-version, '0.0.0'
+      bind warnings, warnings
+
+task parse-kotlin-declarations
+  take kotlin-source-text, like text
+  take records, like list, like foreign-record
+  take functions, like list, like foreign-function
+  like void
+  mark private
+
+  firm lines, split(kotlin-source-text, newline-text())
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, lines.length)
+    hook hold
+      flex cleaned, trim(get(lines, index))
+      fork test, starts-with(cleaned, 'public ')
+        hold
+          save cleaned, trim(substring(cleaned, 7))
+
+      # `data class Name(val field: Type, ...)`
+      fork test, starts-with(cleaned, 'data class ')
+        hold
+          firm after-head, trim(substring(cleaned, 11))
+          firm record-name, read-identifier-prefix(after-head)
+          firm open-paren, index-of(after-head, '(')
+          firm close-paren, index-of(after-head, ')')
+          flex fields, make list
+
+          fork test, and(is-above(open-paren, 0), is-above(close-paren, open-paren))
+            hold
+              firm raw-fields, trim(substring(after-head, add(open-paren, 1), close-paren))
+              walk split-top-level(raw-fields, ',')
+                take field-chunk
+                flex field-entry, trim(field-chunk)
+                fork test, or(starts-with(field-entry, 'val '), starts-with(field-entry, 'var '))
+                  hold
+                    save field-entry, trim(substring(field-entry, 4))
+                firm colon-position, index-of(field-entry, ':')
+                fork test, is-above(colon-position, 0)
+                  hold
+                    firm field-name, trim(substring(field-entry, 0, colon-position))
+                    flex raw-type, trim(substring(field-entry, add(colon-position, 1)))
+                    firm equals-position, index-of(raw-type, '=')
+                    fork test, is-minimum(equals-position, 0)
+                      hold
+                        save raw-type, trim(substring(raw-type, 0, equals-position))
+                    fields.push
+                      make foreign-field
+                        bind original-name, field-name
+                        bind term-name, safe-term-identifier(field-name)
+                        bind term-type, map-kotlin-type(raw-type)
+
+          fork test, is-unequal(record-name, '')
+            hold
+              records.push
+                make foreign-record
+                  bind original-name, record-name
+                  bind term-name, to-kebab-name(record-name)
+                  bind fields, fields
+                  bind variants, make list
+          save index, add(index, 1)
+          turn next
+
+      # `enum class Name { A, B }`
+      fork test, starts-with(cleaned, 'enum class ')
+        hold
+          firm after-head, trim(substring(cleaned, 11))
+          firm enum-name, read-identifier-prefix(after-head)
+          flex variants, make list
+          firm open-brace, index-of(after-head, open-brace-text())
+          firm close-brace, index-of(after-head, close-brace-text())
+
+          fork test, and(is-minimum(open-brace, 0), is-above(close-brace, open-brace))
+            hold
+              firm inline-body, trim(substring(after-head, add(open-brace, 1), close-brace))
+              walk split-top-level(inline-body, ',')
+                take entry-name
+                firm variant-name, read-identifier-prefix(entry-name)
+                fork test, is-unequal(variant-name, '')
+                  hold
+                    variants.push
+                      make foreign-variant
+                        bind original-name, variant-name
+                        bind term-name, to-kebab-name(variant-name)
+                        bind fields, make list
+            miss
+              save index, add(index, 1)
+              walk test
+                hook test, is-below(index, lines.length)
+                hook hold
+                  firm body-line, trim(get(lines, index))
+                  fork test, starts-with(body-line, close-brace-text())
+                    hold
+                      halt
+                  fork test, and(is-unequal(body-line, ''), not(starts-with(body-line, '//')))
+                    hold
+                      walk split-top-level(body-line, ',')
+                        take piece
+                        firm variant-name, read-identifier-prefix(piece)
+                        fork test, is-unequal(variant-name, '')
+                          hold
+                            variants.push
+                              make foreign-variant
+                                bind original-name, variant-name
+                                bind term-name, to-kebab-name(variant-name)
+                                bind fields, make list
+                  save index, add(index, 1)
+
+          fork test, is-unequal(enum-name, '')
+            hold
+              records.push
+                make foreign-record
+                  bind original-name, enum-name
+                  bind term-name, to-kebab-name(enum-name)
+                  bind fields, make list
+                  bind variants, variants
+          save index, add(index, 1)
+          turn next
+
+      # `suspend fun name(...): ReturnType` or `fun name(...): ReturnType`
+      fork test, or(starts-with(cleaned, 'suspend fun '), starts-with(cleaned, 'fun '))
+        hold
+          firm is-async, starts-with(cleaned, 'suspend fun ')
+          flex header-rest, ''
+          fork test, is-async
+            hold
+              save header-rest, trim(substring(cleaned, 12))
+            miss
+              save header-rest, trim(substring(cleaned, 4))
+          firm function-name, read-identifier-prefix(header-rest)
+          firm open-paren, index-of(header-rest, '(')
+          firm close-paren, index-of(header-rest, ')')
+
+          fork test, and(is-unequal(function-name, ''), and(is-above(open-paren, 0), is-minimum(close-paren, open-paren)))
+            hold
+              firm raw-parameters, trim(substring(header-rest, add(open-paren, 1), close-paren))
+              flex parameters, make list
+              walk split-top-level(raw-parameters, ',')
+                take parameter-chunk
+                firm colon-position, index-of(parameter-chunk, ':')
+                fork test, is-above(colon-position, 0)
+                  hold
+                    firm parameter-name, trim(substring(parameter-chunk, 0, colon-position))
+                    flex parameter-type, trim(substring(parameter-chunk, add(colon-position, 1)))
+                    firm equals-position, index-of(parameter-type, '=')
+                    fork test, is-minimum(equals-position, 0)
+                      hold
+                        save parameter-type, trim(substring(parameter-type, 0, equals-position))
+                    parameters.push
+                      make foreign-parameter
+                        bind original-name, parameter-name
+                        bind term-name, safe-term-identifier(parameter-name)
+                        bind term-type, map-kotlin-type(parameter-type)
+
+              flex return-type, 'like void'
+              firm tail, trim(substring(header-rest, add(close-paren, 1)))
+              firm colon-position, index-of(tail, ':')
+              fork test, is-minimum(colon-position, 0)
+                hold
+                  flex raw-return, trim(substring(tail, add(colon-position, 1)))
+                  firm brace-position, index-of(raw-return, open-brace-text())
+                  fork test, is-minimum(brace-position, 0)
+                    hold
+                      save raw-return, trim(substring(raw-return, 0, brace-position))
+                  firm equals-position, index-of(raw-return, '=')
+                  fork test, is-minimum(equals-position, 0)
+                    hold
+                      save raw-return, trim(substring(raw-return, 0, equals-position))
+                  save return-type, map-kotlin-type(raw-return)
+
+              functions.push
+                make foreign-function
+                  bind original-name, function-name
+                  bind term-name, safe-term-identifier(function-name)
+                  bind is-async, is-async
+                  bind parameters, parameters
+                  bind return-type, return-type
+
+      save index, add(index, 1)
+
+# ---- Term facade emitter ----
+task render-foreign-facade
+  take ecosystem, like text
+  take package-name, like text
+  take package-version, like text
+  take module-namespace, like text
+  take capabilities, like list, like text
+  take records, like list, like foreign-record
+  take functions, like list, like foreign-function
+  like text
+  mark private
+
+  flex uses-list, false
+  flex uses-maybe, false
+  flex uses-hash, false
+
+  walk records
+    take record-item
+    walk record-item.fields
+      take field-item
+      fork test, contains(field-item.term-type, 'like list')
+        hold
+          save uses-list, true
+      fork test, contains(field-item.term-type, 'like maybe')
+        hold
+          save uses-maybe, true
+      fork test, contains(field-item.term-type, 'like hash')
+        hold
+          save uses-hash, true
+    walk record-item.variants
+      take variant-item
+      walk variant-item.fields
+        take field-item
+        fork test, contains(field-item.term-type, 'like list')
+          hold
+            save uses-list, true
+        fork test, contains(field-item.term-type, 'like maybe')
+          hold
+            save uses-maybe, true
+        fork test, contains(field-item.term-type, 'like hash')
+          hold
+            save uses-hash, true
+
+  walk functions
+    take function-item
+    fork test, contains(function-item.return-type, 'like list')
+      hold
+        save uses-list, true
+    fork test, contains(function-item.return-type, 'like maybe')
+      hold
+        save uses-maybe, true
+    fork test, contains(function-item.return-type, 'like hash')
+      hold
+        save uses-hash, true
+    walk function-item.parameters
+      take parameter-item
+      fork test, contains(parameter-item.term-type, 'like list')
+        hold
+          save uses-list, true
+      fork test, contains(parameter-item.term-type, 'like maybe')
+        hold
+          save uses-maybe, true
+      fork test, contains(parameter-item.term-type, 'like hash')
+        hold
+          save uses-hash, true
+
+  flex lines, make list
+  lines.push('# Generated by term bind {ecosystem} {package-name} ({package-version})')
+  lines.push('# Wraps the upstream {ecosystem} package directly behind typed Term forms and capabilities.')
+  lines.push('')
+
+  fork test, uses-list
+    hold
+      lines.push('load @term/base/list')
+      lines.push('  find list')
+      lines.push('')
+  fork test, uses-maybe
+    hold
+      lines.push('load @term/base/maybe')
+      lines.push('  find maybe')
+      lines.push('')
+  fork test, uses-hash
+    hold
+      lines.push('load @term/base/hash')
+      lines.push('  find hash')
+      lines.push('')
+
+  walk records
+    take record-item
+    lines.push('form {record-item.term-name}')
+    walk record-item.fields
+      take field-item
+      lines.push('  link {field-item.term-name}, {field-item.term-type}')
+    walk record-item.variants
+      take variant-item
+      lines.push('  case {variant-item.term-name}')
+      walk variant-item.fields
+        take field-item
+        lines.push('    link {field-item.term-name}, {field-item.term-type}')
+    lines.push('')
+
+  flex target-case, 'rust'
+  flex target-role, 'rust'
+  fork test, is-equal(ecosystem, 'swift')
+    hold
+      save target-case, 'swift'
+      save target-role, 'swift'
+  fork test, is-equal(ecosystem, 'maven')
+    hold
+      save target-case, 'kotlin'
+      save target-role, 'kotlin'
+
+  walk functions
+    take function-item
+    firm private-bind-name, 'native-{function-item.term-name}'
+    lines.push('bind {private-bind-name}')
+    lines.push('  mark private')
+    fork test, function-item.is-async
+      hold
+        lines.push('  mark async')
+    walk function-item.parameters
+      take parameter-item
+      lines.push('  take {parameter-item.term-name}, {parameter-item.term-type}')
+    lines.push('  {function-item.return-type}')
+    lines.push('  case {target-case}')
+    lines.push('    load \'{module-namespace}\'')
+    lines.push('    role {target-role}')
+
+    flex argument-templates, make list
+    walk function-item.parameters
+      take parameter-item
+      argument-templates.push('{open-brace-text()}{parameter-item.term-name}{close-brace-text()}')
+    firm joined-arguments, join(argument-templates, ', ')
+
+    fork test, is-equal(ecosystem, 'cargo')
+      hold
+        flex await-suffix, ''
+        fork test, function-item.is-async
+          hold
+            save await-suffix, '.await'
+        lines.push('      {module-namespace}::{function-item.original-name}({joined-arguments}){await-suffix}')
+      miss
+        fork test, is-equal(ecosystem, 'swift')
+          hold
+            flex await-prefix, ''
+            fork test, function-item.is-async
+              hold
+                save await-prefix, 'await '
+            lines.push('      {await-prefix}{module-namespace}.{function-item.original-name}({joined-arguments})')
+          miss
+            lines.push('      {module-namespace}.{function-item.original-name}({joined-arguments})')
+
+    lines.push('')
+
+    # Safe public Term facade task carrying explicit `need <capability>` annotations.
+    lines.push('task {function-item.term-name}')
+    fork test, function-item.is-async
+      hold
+        lines.push('  mark async')
+    walk capabilities
+      take capability-name
+      lines.push('  need {capability-name}')
+    walk function-item.parameters
+      take parameter-item
+      lines.push('  take {parameter-item.term-name}, {parameter-item.term-type}')
+    lines.push('  {function-item.return-type}')
+
+    flex forward-names, make list
+    walk function-item.parameters
+      take parameter-item
+      forward-names.push(parameter-item.term-name)
+    firm forwarded, join(forward-names, ', ')
+
+    fork test, is-equal(function-item.return-type, 'like void')
+      hold
+        lines.push('  {private-bind-name}({forwarded})')
+      miss
+        lines.push('  back {private-bind-name}({forwarded})')
+    lines.push('')
+
+  back '{trim(join(lines, newline-text()))}{newline-text()}'
+
+# ---- public entry points ----
+task bind-cargo-source
+  take cargo-toml-text, like text
+  take rust-source-text, like text
+  take extra-capabilities, like list, like text
+  like foreign-bind-result
+
+  firm manifest, parse-cargo-manifest(cargo-toml-text)
+  flex records, make list
+  flex functions, make list
+  parse-rust-declarations(rust-source-text, records, functions)
+
+  firm crate-namespace, replace-all(manifest.package-name, '-', '_')
+  firm dependency-summary, join(manifest.dependencies, ' ')
+  firm capabilities, infer-capabilities('cargo', '{manifest.package-name} {dependency-summary}', rust-source-text, extra-capabilities)
+  firm generated, render-foreign-facade('cargo', manifest.package-name, manifest.package-version, crate-namespace, capabilities, records, functions)
+
+  back
+    make foreign-bind-result
+      bind ecosystem, 'cargo'
+      bind package-name, manifest.package-name
+      bind package-version, manifest.package-version
+      bind module-namespace, crate-namespace
+      bind capabilities, capabilities
+      bind form-count, records.length
+      bind bind-count, functions.length
+      bind warnings, manifest.warnings
+      bind generated-source, generated
+      bind output-path, ''
+      bind applied, false
+
+task bind-swift-source
+  take package-swift-text, like text
+  take swift-source-text, like text
+  take extra-capabilities, like list, like text
+  like foreign-bind-result
+
+  firm module-name, extract-swift-package-name(package-swift-text)
+  flex records, make list
+  flex functions, make list
+  parse-swift-declarations(swift-source-text, records, functions)
+
+  firm capabilities, infer-capabilities('swift', '{module-name} {package-swift-text}', swift-source-text, extra-capabilities)
+  firm generated, render-foreign-facade('swift', module-name, '0.0.0', module-name, capabilities, records, functions)
+
+  back
+    make foreign-bind-result
+      bind ecosystem, 'swift'
+      bind package-name, module-name
+      bind package-version, '0.0.0'
+      bind module-namespace, module-name
+      bind capabilities, capabilities
+      bind form-count, records.length
+      bind bind-count, functions.length
+      bind warnings, make list
+      bind generated-source, generated
+      bind output-path, ''
+      bind applied, false
+
+task bind-maven-source
+  take manifest-text, like text
+  take kotlin-source-text, like text
+  take extra-capabilities, like list, like text
+  like foreign-bind-result
+
+  firm manifest, parse-maven-manifest(manifest-text)
+  flex records, make list
+  flex functions, make list
+  parse-kotlin-declarations(kotlin-source-text, records, functions)
+
+  firm normalized-artifact, replace-all(manifest.artifact-identifier, '-', '_')
+  firm namespace, '{manifest.group-identifier}.{normalized-artifact}'
+  firm package-label, '{manifest.group-identifier}:{manifest.artifact-identifier}'
+  firm capabilities, infer-capabilities('maven', package-label, kotlin-source-text, extra-capabilities)
+  firm generated, render-foreign-facade('maven', package-label, manifest.package-version, namespace, capabilities, records, functions)
+
+  back
+    make foreign-bind-result
+      bind ecosystem, 'maven'
+      bind package-name, package-label
+      bind package-version, manifest.package-version
+      bind module-namespace, namespace
+      bind capabilities, capabilities
+      bind form-count, records.length
+      bind bind-count, functions.length
+      bind warnings, manifest.warnings
+      bind generated-source, generated
+      bind output-path, ''
+      bind applied, false
+
+task format-foreign-bind-json
+  take result-entry, like foreign-bind-result
+  like text
+
+  flex root-object, json-object()
+  save root-object, json-set(root-object, 'ecosystem', json-text(result-entry.ecosystem))
+  save root-object, json-set(root-object, 'package', json-text(result-entry.package-name))
+  save root-object, json-set(root-object, 'version', json-text(result-entry.package-version))
+  save root-object, json-set(root-object, 'namespace', json-text(result-entry.module-namespace))
+  save root-object, json-set(root-object, 'form_count', json-number(to-decimal(result-entry.form-count)))
+  save root-object, json-set(root-object, 'bind_count', json-number(to-decimal(result-entry.bind-count)))
+  save root-object, json-set(root-object, 'output_path', json-text(result-entry.output-path))
+  save root-object, json-set(root-object, 'applied', json-boolean(result-entry.applied))
+
+  flex capability-array, json-array()
+  walk result-entry.capabilities
+    take capability-name
+    save capability-array, json-push(capability-array, json-text(capability-name))
+  save root-object, json-set(root-object, 'capabilities', capability-array)
+
+  flex warning-array, json-array()
+  walk result-entry.warnings
+    take warning-text
+    save warning-array, json-push(warning-array, json-text(warning-text))
+  save root-object, json-set(root-object, 'warnings', warning-array)
+
+  back json-format(root-object)
+
+task call-bind-foreign
+  take request, like foreign-bind-request
+  like foreign-bind-result
+
+  firm manifest-text, read-whole(resolve-path(request.project-root, request.manifest-path))
+  firm source-text, read-whole(resolve-path(request.project-root, request.source-path))
+  firm kind, trim(request.ecosystem)
+
+  flex outcome
+    make foreign-bind-result
+      bind ecosystem, kind
+      bind package-name, ''
+      bind package-version, ''
+      bind module-namespace, ''
+      bind capabilities, make list
+      bind form-count, 0
+      bind bind-count, 0
+      bind warnings, make list
+      bind generated-source, ''
+      bind output-path, ''
+      bind applied, false
+
+  fork test, is-equal(kind, 'cargo')
+    hold
+      save outcome, bind-cargo-source(manifest-text, source-text, request.extra-capabilities)
+    miss
+      fork test, is-equal(kind, 'swift')
+        hold
+          save outcome, bind-swift-source(manifest-text, source-text, request.extra-capabilities)
+        miss
+          fork test, is-equal(kind, 'maven')
+            hold
+              save outcome, bind-maven-source(manifest-text, source-text, request.extra-capabilities)
+            miss
+              halt 'unsupported bind ecosystem: {kind} (expected cargo, swift, or maven)'
+
+  flex target-path, resolve-path(request.project-root, 'code/bind/{to-kebab-name(outcome.package-name)}.term')
+  sift request.output-path
+    case some
+      link value, name given-path
+      save target-path, resolve-path(request.project-root, given-path)
+    case none
+      save target-path, target-path
+
+  flex did-apply, false
+  fork test, and(request.apply, not(request.dry-run))
+    hold
+      firm parent-directory, directory(target-path)
+      fork test, is-unequal(parent-directory, '')
+        hold
+          make-directory(parent-directory)
+      save did-apply, write-path(target-path, outcome.generated-source)
+
+  firm finalized
+    make foreign-bind-result
+      bind ecosystem, outcome.ecosystem
+      bind package-name, outcome.package-name
+      bind package-version, outcome.package-version
+      bind module-namespace, outcome.module-namespace
+      bind capabilities, outcome.capabilities
+      bind form-count, outcome.form-count
+      bind bind-count, outcome.bind-count
+      bind warnings, outcome.warnings
+      bind generated-source, outcome.generated-source
+      bind output-path, target-path
+      bind applied, did-apply
+
+  fork test, is-equal(trim(request.output-format), 'json')
+    hold
+      print-data('{format-foreign-bind-json(finalized)}{newline-text()}')
+    miss
+      print-data('bind {finalized.ecosystem} {finalized.package-name} -> {finalized.output-path} (forms={finalized.form-count}, binds={finalized.bind-count}){newline-text()}')
+
+  back finalized
