@@ -108,6 +108,7 @@ task fixable
       save 'unexpected-node', make sure
       save 'type-mismatch', make sure
       save 'unknown-name', make sure
+      save 'unknown-type', make sure
       save 'sole-unearned', make sure
       save 'missing-wait', make sure
       save 'effect-error', make sure
@@ -603,23 +604,53 @@ task fixes-of
 
   fork test
     and
-      is-equal(found.name, 'unknown-name')
-      and
-        can-find
-        and
-          not(added-diagnostic-fix)
-          and(not(is-deprecation-warning), not(is-found-in-error))
+      or
+        is-equal(found.name, 'unknown-name')
+        is-equal(found.name, 'unknown-type')
+      can-find
+      not(added-diagnostic-fix)
+      not(is-deprecation-warning)
+      not(is-found-in-error)
     hold
       flex has-local-typo
         or
           has-compiler-fix
-          or(contains(found.message, 'did you mean'), contains(found.hint, 'did you mean'))
+          contains(found.message, 'did you mean')
+          contains(found.hint, 'did you mean')
 
-      walk import-fixes-with-policy(value, found.span, find-export, not(has-local-typo))
+      walk import-fixes-for-diagnostic(found, value, find-export, not(has-local-typo))
         take one
         push(fixes, one)
 
-  back fixes
+  flex gated, make list
+
+  walk fixes
+    take candidate
+    push(gated, apply-safety-gate(found, candidate))
+
+  back gated
+
+# Enforce the 7-tier repair-safety lattice on every candidate fix
+# so behavioral rewrites and proof waivers can never be `sure`.
+task apply-safety-gate
+  take found, like diagnostic
+  take candidate-fix, like fix
+  like fix
+  mark private
+
+  fork test, not(candidate-fix.sure)
+    hold back candidate-fix
+
+  firm tier, classify-repair-safety(found.name, candidate-fix)
+
+  fork test, repair-safety-allows-automatic(tier)
+    hold back candidate-fix
+
+  back
+    make fix
+      bind title, candidate-fix.title
+      bind sure, false
+      bind edits, candidate-fix.edits
 
 # Classify a candidate fix for `found` into the seven-tier
 # repair-safety lattice (format-only through proof-waiver).
@@ -865,6 +896,150 @@ task text-fixes
 
   back fixes
 
+# Whether a word is a Term structural keyword rather than a
+# user-defined symbol name that can be auto-imported.
+task is-statement-keyword
+  take word, like text
+  like boolean
+  mark private
+
+  back
+    or
+      is-equal(word, 'take')
+      is-equal(word, 'task')
+      is-equal(word, 'form')
+      is-equal(word, 'like')
+      is-equal(word, 'link')
+      is-equal(word, 'bind')
+      is-equal(word, 'save')
+      is-equal(word, 'firm')
+      is-equal(word, 'flex')
+      is-equal(word, 'make')
+      is-equal(word, 'case')
+      is-equal(word, 'sift')
+      is-equal(word, 'fork')
+      is-equal(word, 'walk')
+      is-equal(word, 'hook')
+      is-equal(word, 'hold')
+      is-equal(word, 'miss')
+      is-equal(word, 'back')
+      is-equal(word, 'load')
+      is-equal(word, 'find')
+      is-equal(word, 'suit')
+      is-equal(word, 'wear')
+      is-equal(word, 'mask')
+      is-equal(word, 'head')
+
+# Extract the missing symbol name from a diagnostic message first
+# (handling outer-statement spans like `take x, like Foo`),
+# falling back to `name-in(value, found.span)`.
+task import-symbol-of
+  take found, like diagnostic
+  take value, like text
+  like maybe, like text
+  mark private
+
+  flex candidates, make list
+  push(candidates, text-between(found.message, 'the name "', '"'))
+  push(candidates, text-between(found.message, 'unknown type "', '"'))
+  push(candidates, text-between(found.message, 'the type "', '"'))
+  push(candidates, text-between(found.message, 'the form "', '"'))
+  push(candidates, text-between(found.message, 'unknown name "', '"'))
+  push(candidates, text-between(found.message, '"', '" is not defined'))
+  push(candidates, text-between(found.message, '"', '" is unknown'))
+
+  walk candidates
+    take raw
+    fork test, and(is-above(raw.length, 0), not(is-statement-keyword(raw)))
+      hold
+        sift leading-name(raw)
+          case some
+            link clean
+            fork test, is-equal(clean, raw)
+              hold back make some, clean
+          case none
+            save candidates, candidates
+
+  sift name-in(value, found.span)
+    case some
+      link from-span
+      fork test, not(is-statement-keyword(from-span))
+        hold back make some, from-span
+      back make none
+
+    case none
+      back make none
+
+task import-fixes-for-symbol
+  take value, like text
+  take name, like text
+  take find-export
+    like task
+      take name, like text
+      like list, like text
+  take allow-sure-base, like boolean
+  like list, like fix
+  mark private
+
+  flex fixes, make list
+  flex homes, make list
+  flex seen, make hash
+
+  walk find-export(name)
+    take home
+
+    fork test, is-equal(seen.has(home), false)
+      hold
+        seen.set(home, true)
+        push(homes, home)
+
+  flex unique-base
+    and
+      allow-sure-base
+      is-equal(homes.length, 1)
+      starts-with(get(homes, 0), '@term/base/')
+      not(starts-with(get(homes, 0), '@term/base/native/'))
+
+  walk homes
+    take home
+    take index
+
+    fork test, is-minimum(index, import-limit())
+      hold halt
+
+    flex edits, make list
+
+    push(edits, import-edit(value, home, name))
+
+    flex offered
+      make fix
+        bind title, 'Import {name} from {home}'
+        bind sure, unique-base
+        bind edits, edits
+
+    push(fixes, offered)
+
+  back fixes
+
+task import-fixes-for-diagnostic
+  take found, like diagnostic
+  take value, like text
+  take find-export
+    like task
+      take name, like text
+      like list, like text
+  take allow-sure-base, like boolean
+  like list, like fix
+  mark private
+
+  sift import-symbol-of(found, value)
+    case some
+      link name
+      back import-fixes-for-symbol(value, name, find-export, allow-sure-base)
+    case none
+      flex empty, make list
+      back empty
+
 # import fixes with optional promotion to `sure = true` when a
 # single `@term/base/*` module exports the missing name and no
 # local typo suggestion exists
@@ -879,54 +1054,14 @@ task import-fixes-with-policy
   like list, like fix
   mark private
 
-  flex fixes, make list
-
   sift name-in(value, where)
     case some
       link name
-      flex homes, make list
-      flex seen, make hash
-
-      walk find-export(name)
-        take home
-
-        fork test, is-equal(seen.has(home), false)
-          hold
-            seen.set(home, true)
-            push(homes, home)
-
-      flex unique-base
-        and
-          allow-sure-base
-          and
-            is-equal(homes.length, 1)
-            and
-              starts-with(get(homes, 0), '@term/base/')
-              not(starts-with(get(homes, 0), '@term/base/native/'))
-
-      walk homes
-        take home
-        take index
-
-        fork test, is-minimum(index, import-limit())
-          hold halt
-
-        flex edits, make list
-
-        push(edits, import-edit(value, home, name))
-
-        flex offered
-          make fix
-            bind title, 'Import {name} from {home}'
-            bind sure, unique-base
-            bind edits, edits
-
-        push(fixes, offered)
+      back import-fixes-for-symbol(value, name, find-export, allow-sure-base)
 
     case none
-      back fixes
-
-  back fixes
+      flex empty, make list
+      back empty
 
 # the name under an unknown-name span, imported: one fix per
 # module that exports it
@@ -4462,6 +4597,14 @@ task stray-save-fixes
   flex save-column, utf16-word-column(raw-line, 'save {bound-name}', 0)
 
   fork test, is-below(save-column, 0)
+    hold
+      save save-column, utf16-word-column(raw-line, 'firm {bound-name}', 0)
+
+  fork test, is-below(save-column, 0)
+    hold
+      save save-column, utf16-word-column(raw-line, 'flex {bound-name}', 0)
+
+  fork test, is-below(save-column, 0)
     hold back fixes
 
   flex name-column, add(save-column, 5)
@@ -4622,9 +4765,21 @@ task unused-binding-fixes
   flex raw-line, strip-carriage-return(get(lines, line-number))
   flex base-depth, leading-spaces(raw-line).length
   flex trimmed, js-trim(raw-line)
-  flex prefix, 'save {bound-name},'
+  flex prefix, ''
 
-  fork test, not(starts-with(trimmed, prefix))
+  fork test, starts-with(trimmed, 'firm {bound-name},')
+    hold
+      save prefix, 'firm {bound-name},'
+    miss
+      fork test, starts-with(trimmed, 'flex {bound-name},')
+        hold
+          save prefix, 'flex {bound-name},'
+        miss
+          fork test, starts-with(trimmed, 'save {bound-name},')
+            hold
+              save prefix, 'save {bound-name},'
+
+  fork test, is-equal(prefix.length, 0)
     hold back fixes
 
   # refuse if the `save` has an indented multi-line body
@@ -4906,3 +5061,186 @@ task diagnostic-fixes
     hold back async-fixes(found, value, lines)
 
   back fixes
+
+# Replace every non-overlapping occurrence of `needle` with `replacement`.
+task replace-text-all
+  take source-text, like text
+  take needle, like text
+  take replacement, like text
+  like text
+  mark private
+  mark roam
+
+  fork test, or(is-equal(needle.length, 0), not(contains(source-text, needle)))
+    hold back source-text
+
+  flex remaining, source-text
+  flex pieces, make list
+
+  walk test
+    hook test, is-above(remaining.length, 0)
+    hook hold
+      flex hit, index-of(remaining, needle)
+
+      fork test, is-below(hit, 0)
+        hold
+          push(pieces, remaining)
+          save remaining, ''
+        miss
+          push(pieces, substring(remaining, 0, hit))
+          push(pieces, replacement)
+          save remaining, substring(remaining, add(hit, needle.length), remaining.length)
+
+  back join(pieces, '')
+
+# Strip internal `$skolem:<method>:<name>` and `$self-param:<name>`
+# prefixes down to the readable parameter name `<name>`.
+task strip-internal-type-markers
+  take raw-text, like text
+  like text
+  mark private
+  mark roam
+
+  flex cleaned, raw-text
+
+  walk list-of-internal-prefixes()
+    take marker
+    walk test
+      hook test, contains(cleaned, marker)
+      hook hold
+        flex hit, index-of(cleaned, marker)
+        flex after-start, add(hit, marker.length)
+        flex scan, after-start
+        flex last-colon, -1
+
+        walk test
+          hook test, is-below(scan, cleaned.length)
+          hook hold
+            flex code, rune-code-at(cleaned, scan)
+
+            fork test, is-equal(code, 58)
+              hold
+                save last-colon, scan
+                save scan, add(scan, 1)
+              miss
+                fork test
+                  or
+                    is-identifier-code(code)
+                    is-equal(code, 95)
+                    is-equal(code, 36)
+                  hold
+                    save scan, add(scan, 1)
+                  miss halt
+
+        flex readable, ''
+
+        fork test, is-minimum(last-colon, after-start)
+          hold
+            save readable, substring(cleaned, add(last-colon, 1), scan)
+          miss
+            save readable, substring(cleaned, after-start, scan)
+
+        fork test, is-equal(readable.length, 0)
+          hold
+            save readable, 'self'
+
+        save cleaned
+          '{substring(cleaned, 0, hit)}{readable}{substring(cleaned, scan, cleaned.length)}'
+
+  back cleaned
+
+task list-of-internal-prefixes
+  like list, like text
+  mark private
+
+  flex prefixes, make list
+  push(prefixes, '$skolem:')
+  push(prefixes, '$self-param:')
+  back prefixes
+
+task internal-intrinsic-names
+  like list, like text
+  mark private
+
+  flex names, make list
+  push(names, 'fill-form')
+  push(names, 'melt-form')
+  push(names, 'native-test-else')
+  push(names, 'compute-binary-operation')
+  push(names, 'native-walk-list')
+  push(names, 'native-read-index')
+  back names
+
+# Clean compiler-internal leakage (`$skolem:...`, `$self-param:...`,
+# internal JS intrinsics in typo hints, and internal monorepo commands)
+# from user-facing diagnostic messages and hints.
+task sanitize-diagnostic-text
+  take raw-text, like text
+  like text
+
+  fork test, is-equal(raw-text.length, 0)
+    hold back raw-text
+
+  flex cleaned, strip-internal-type-markers(raw-text)
+  save cleaned
+    replace-text-all
+      cleaned
+      'pnpm term:decimal-migrate --commit'
+      'replace legacy decimal syntax with explicit numeric types'
+  save cleaned
+    replace-text-all
+      cleaned
+      'pnpm term:decimal-migrate'
+      'replace legacy decimal syntax with explicit numeric types'
+
+  walk internal-intrinsic-names()
+    take intrinsic
+    save cleaned, replace-text-all(cleaned, '; did you mean "{intrinsic}"?', '')
+    save cleaned, replace-text-all(cleaned, '. did you mean "{intrinsic}"?', '')
+    save cleaned, replace-text-all(cleaned, 'did you mean "{intrinsic}"?', '')
+    save cleaned, replace-text-all(cleaned, 'did you mean `{intrinsic}`?', '')
+    save cleaned, replace-text-all(cleaned, 'did you mean \'{intrinsic}\'?', '')
+
+  back js-trim(cleaned)
+
+# Return a copy of `found` with internal markers and leaked helper
+# names stripped from its user-facing `message` and `hint`.
+task sanitize-diagnostic
+  take found, like diagnostic
+  like diagnostic
+
+  firm clean-message, sanitize-diagnostic-text(found.message)
+  firm clean-hint, sanitize-diagnostic-text(found.hint)
+
+  fork test
+    and
+      is-equal(clean-message, found.message)
+      is-equal(clean-hint, found.hint)
+    hold back found
+
+  flex rebuilt
+    make diagnostic
+      bind code, found.code
+      bind name, found.name
+      bind message, clean-message
+      bind file, found.file
+      bind span, found.span
+      bind markers, found.markers
+      bind hint, clean-hint
+      bind severity, found.severity
+
+  sift found.rule
+    case some
+      link rule-code
+      save rebuilt.rule, make some, rule-code
+    case none
+      save rebuilt.rule, make none
+
+  sift found.fixes
+    case some
+      link given-fixes
+      save rebuilt.fixes, make some, given-fixes
+    case none
+      save rebuilt.fixes, make none
+
+  back rebuilt

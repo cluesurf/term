@@ -72,6 +72,12 @@
 (save_statement
   target: (identifier) @local.definition.var)
 
+(firm_statement
+  name: (identifier) @local.definition.constant)
+
+(flex_statement
+  name: (identifier) @local.definition.var)
+
 (host_statement
   name: (identifier) @local.definition.constant)
 

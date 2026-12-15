@@ -280,6 +280,30 @@ task check-body
 
   back check-body-at(st, body, env, result, true)
 
+form env-undo-entry
+  link key, like text
+  link had-previous, like boolean
+  link previous, like maybe, like scheme
+
+task collect-direct-body-bindings, mark private
+  take body, like list, like statement
+  like list, like text
+
+  flex names, make list
+  walk body
+    take one
+    sift one
+      case let
+        fork test, not(contains(names, name))
+          hold
+            push(names, name)
+      case function
+        fork test, not(contains(names, name))
+          hold
+            push(names, name)
+      miss turn next
+  back names
+
 task check-body-at
   take st, like infer-state
   take body, like list, like statement
@@ -294,7 +318,27 @@ task check-body-at
 
   mark private
 
-  flex body-env, copy-env(env)
+  # Scoped undo-log environment: snapshot only the keys directly bound in `body`
+  # instead of copying the entire O(|env|) module environment per block.
+  flex bound-names, collect-direct-body-bindings(body)
+  flex undo-log, make list
+  walk bound-names
+    take bound-name
+    fork test, env.has(bound-name)
+      hold
+        firm previous-scheme, make some, env.get(bound-name)
+        push undo-log
+          make env-undo-entry
+            bind key, bound-name
+            bind had-previous, true
+            bind previous, previous-scheme
+      miss
+        push undo-log
+          make env-undo-entry
+            bind key, bound-name
+            bind had-previous, false
+            bind previous, make none
+  flex body-env, env
   flex answers-unknown, is-list-of-unknown(st, result)
   flex out, make list
   flex idx, 0
@@ -323,6 +367,20 @@ task check-body-at
     flex stmt-tail, and(in-tail, is-equal(add(idx, 1), total))
     push(out, check-statement-at(st, kept, body-env, result, stmt-tail))
     save idx, add(idx, 1)
+
+  walk undo-log
+    take entry
+    fork test, entry.had-previous
+      hold
+        sift entry.previous
+          case some
+            link saved-scheme
+            save body-env.{entry.key}, saved-scheme
+          case none
+            flex no-saved, 0
+      miss
+        body-env.remove(entry.key)
+
   back out
 
 task is-void-result
@@ -1547,10 +1605,11 @@ task arrange-arguments
         sift fallback-at(signature, at)
           case some
             link fallback
-            # the original's JSON clone of the default, its span the call's
-            # (decision 032 section 4.7)
+            # Infer cloned `fall` defaults in `st.module-env` rather than the caller's
+            # local scope so defaults never accidentally capture caller variables.
             flex cloned, spanned-at(copy-expression(fallback), call-span)
-            save ordered, expressions-with(ordered, at, cloned)
+            flex inferred-fallback, infer-expression(st, cloned, st.module-env)
+            save ordered, expressions-with(ordered, at, inferred-fallback.node)
             save filled-at, flags-with(filled-at, at, true)
           case none
             sift empty-gap
@@ -1570,6 +1629,43 @@ task arrange-arguments
                     # refusal already stops the build
                     save filled-at, flags-with(filled-at, at, true)
                     push(left-out, at)
+    save at, add(at, 1)
+  # Recompute `filled` now that trailing `fall` defaults may have populated later
+  # positions, and fill any newly exposed interior optional gaps before checking
+  # trailing parameters.
+  save filled, ordered.length
+  save back-at, subtract(ordered.length, 1)
+  walk test
+    hook test, and(is-minimum(back-at, 0), not(get(filled-at, back-at)))
+    hook hold
+      save filled, back-at
+      save back-at, subtract(back-at, 1)
+  save at, 0
+  walk signature.params
+    take param
+    fork test, and(is-below(at, filled), not(get(filled-at, at)))
+      hold
+        flex held-gap, resolve-held(st, param)
+        fork test, flag-at(signature.optional, at)
+          hold
+            flex interior-gap, empty-value(held-gap, call-span)
+            sift interior-gap
+              case some
+                flex nothing, 0
+              miss save interior-gap, left-out-maybe(held-gap, call-span)
+            sift interior-gap
+              case some
+                link interior-value
+                save ordered, expressions-with(ordered, at, interior-value)
+                save filled-at, flags-with(filled-at, at, true)
+              case none
+                flex needed, text-at(signature.names, at)
+                say-left-out st
+                  call-span
+                  '"{callee}" needs "{needed}" before later defaulted arguments'
+                  args
+                save filled-at, flags-with(filled-at, at, true)
+                push(left-out, at)
     save at, add(at, 1)
   # a trailing optional collection or text left out is its empty value, typed as the
   # parameter; a trailing optional of
@@ -1611,12 +1707,14 @@ task arrange-arguments
     take one
     fork test, is-below(at, end)
       hold
-        # an optional of another type left out before a filled one leaves a hole the
-        # original's call case then
-        # crashed on: raised here, where it is made
         fork test, not(get(filled-at, at))
           hold
-            halt 'arrange-arguments: "{callee}" leaves out an optional argument before one it fills'
+            flex needed, text-at(signature.names, at)
+            say-left-out st
+              call-span
+              '"{callee}" leaves out optional argument "{needed}" before a later argument'
+              args
+            push(left-out, at)
         push(kept-args, one)
     save at, add(at, 1)
   flex arranged-call, without-spreads(without-names(with-arguments(current, kept-args)))
@@ -2536,6 +2634,22 @@ task infer-bounded-mask-call
   flex self-of, make hash
   flex self-key, 'self'
   save self-of.{self-key}, target-held
+  # Bind any unbound mask head parameters referenced in `declared` params/result
+  # to fresh inference variables so polymorphic mask methods unify cleanly.
+  walk declared.params
+    take param-for-head
+    sift param-for-head.type
+      case some
+        link param-head-type
+        seed-mask-head-vars(st, param-head-type, self-of)
+      case none
+        flex no-param-head, 0
+  sift declared.result
+    case some
+      link result-head-type
+      seed-mask-head-vars(st, result-head-type, self-of)
+    case none
+      flex no-result-head, 0
   flex total-arguments, add(argument-types.length, 1)
 
   fork test, is-unequal(total-arguments, declared.params.length)
@@ -2582,6 +2696,46 @@ task infer-bounded-mask-call
       bind node, with-type(rewritten, result-type)
       bind handled, true
       bind result-type, result-type
+
+task seed-mask-head-vars, mark private
+  take st, like infer-state
+  take given, like type
+  take table
+    like hash
+      like text
+      like type
+  mark roam
+
+  sift given
+    case named
+      fork test
+        and
+          is-equal(args.length, 0)
+          and
+            not(table.has(name))
+            and
+              not(st.records.has(name))
+              and
+                not(st.enums.has(name))
+                and
+                  not(st.opaque-types.has(name))
+                  not(st.transparent-alias.has(name))
+        hold
+          save table.{name}, fresh-variable(st)
+      walk args
+        take arg
+        seed-mask-head-vars(st, arg, table)
+    case array
+      seed-mask-head-vars(st, element, table)
+    case map
+      seed-mask-head-vars(st, key, table)
+      seed-mask-head-vars(st, value, table)
+    case function
+      walk params
+        take param-type
+        seed-mask-head-vars(st, param-type, table)
+      seed-mask-head-vars(st, result, table)
+    miss flex no-head-var, 0
 
 task unhandled-member-bind
   take node, like expression
@@ -7855,7 +8009,7 @@ task enum-closes
   mark private
 
   flex variants, st.enums.get(enum-name)
-  flex seen, make list
+  flex unconditional-seen, make list
   flex covered, make list
   flex guarded-labels, make list
   flex any-guarded-arm, false
@@ -7878,7 +8032,7 @@ task enum-closes
           at
           '"{branch.label}" is not a variant of "{enum-name}"'
       miss
-        fork test, contains(seen, branch.label)
+        fork test, contains(unconditional-seen, branch.label)
           hold
             say-hinted st
               make unexpected-node
@@ -7886,15 +8040,16 @@ task enum-closes
               'duplicate `case {branch.label}` arm in match on "{enum-name}": "{branch.label}" is already handled by an earlier arm'
               'remove the duplicate `case {branch.label}` arm'
           miss
-            push(seen, branch.label)
             flex branch-guarded, is-guarded-arm(st, branch)
             fork test, branch-guarded
               hold
                 save any-guarded-arm, true
-            fork test, and(guard-strict, branch-guarded)
-              hold
                 push(guarded-labels, branch.label)
               miss
+                push(unconditional-seen, branch.label)
+                push(covered, branch.label)
+            fork test, and(not(guard-strict), branch-guarded)
+              hold
                 push(covered, branch.label)
   fork test, not(has-otherwise)
     hold
@@ -8580,6 +8735,8 @@ task check-match
         case boolean
           flex saw-true, false
           flex saw-false, false
+          flex unconditional-true, false
+          flex unconditional-false, false
           flex covered-true, false
           flex covered-false, false
           walk cleared
@@ -8593,9 +8750,10 @@ task check-match
                   'cannot match literal `{arm.label}` against a `boolean` value'
                   'write `case true` or `case false` instead'
                 turn next
+            flex arm-guarded, is-guarded-arm(st, arm)
             fork test, is-equal(arm.label, 'true')
               hold
-                fork test, saw-true
+                fork test, unconditional-true
                   hold
                     say-hinted st
                       make unexpected-node
@@ -8604,13 +8762,18 @@ task check-match
                       'remove the duplicate `case true` arm'
                   miss
                     save saw-true, true
-                    fork test, not(and(guard-strict, is-guarded-arm(st, arm)))
+                    fork test, not(arm-guarded)
                       hold
+                        save unconditional-true, true
                         save covered-true, true
+                      miss
+                        fork test, not(guard-strict)
+                          hold
+                            save covered-true, true
               miss
                 fork test, is-equal(arm.label, 'false')
                   hold
-                    fork test, saw-false
+                    fork test, unconditional-false
                       hold
                         say-hinted st
                           make unexpected-node
@@ -8619,9 +8782,14 @@ task check-match
                           'remove the duplicate `case false` arm'
                       miss
                         save saw-false, true
-                        fork test, not(and(guard-strict, is-guarded-arm(st, arm)))
+                        fork test, not(arm-guarded)
                           hold
+                            save unconditional-false, true
                             save covered-false, true
+                          miss
+                            fork test, not(guard-strict)
+                              hold
+                                save covered-false, true
                   miss
                     fork test
                       not(or(is-equal(arm.label, 'some'), is-equal(arm.label, 'none')))
@@ -8633,30 +8801,32 @@ task check-match
                           'write `case true` or `case false`'
           fork test, and(not(has-otherwise), is-above(cleared.length, 0))
             hold
-              fork test, and(covered-true, covered-false)
+              fork test, and(unconditional-true, unconditional-false)
                 hold
                   save node.closed, true
                 miss
-                  fork test, and(saw-true, saw-false)
+                  fork test, not(and(covered-true, covered-false))
                     hold
-                      say st
-                        make non-exhaustive
-                        match-span
-                        'match on boolean does not unconditionally cover both `true` and `false` (guarded arm may not match)'
-                    miss
-                      flex missing-bool, make list
-                      fork test, not(saw-true)
+                      fork test, and(saw-true, saw-false)
                         hold
-                          push(missing-bool, 'true')
-                      fork test, not(saw-false)
-                        hold
-                          push(missing-bool, 'false')
-                      flex missing-listed, missing-bool.join(', ')
-                      say-hinted st
-                        make non-exhaustive
-                        match-span
-                        'match on boolean does not cover: {missing-listed}'
-                        'add the missing case or a `miss` arm'
+                          say st
+                            make non-exhaustive
+                            match-span
+                            'match on boolean does not unconditionally cover both `true` and `false` (guarded arm may not match)'
+                        miss
+                          flex missing-bool, make list
+                          fork test, not(saw-true)
+                            hold
+                              push(missing-bool, 'true')
+                          fork test, not(saw-false)
+                            hold
+                              push(missing-bool, 'false')
+                          flex missing-listed, missing-bool.join(', ')
+                          say-hinted st
+                            make non-exhaustive
+                            match-span
+                            'match on boolean does not cover: {missing-listed}'
+                            'add the missing case or a `miss` arm'
         case unit
           fork test, and(not(has-otherwise), is-equal(cleared.length, 0))
             hold
@@ -10957,16 +11127,74 @@ task infer-closure-with
             case function
               save found-type.rest, true
             miss flex nothing, 0
+      flex closure-effects, make list
       fork test, closure-async
+        hold
+          push(closure-effects, 'async')
+      fork test, body-can-raise(checked)
+        hold
+          push(closure-effects, 'raises')
+      fork test, is-above(closure-effects.length, 0)
         hold
           sift found-type
             case function
-              flex async-effects, make list
-              push(async-effects, 'async')
-              save found-type.effects, async-effects
+              save found-type.effects, closure-effects
             miss flex nothing, 0
       back inferred-of(found-type, with-type(node, found-type))
     miss back inferred-of(unknown-type(), node)
+
+task body-can-raise, mark private
+  take body, like list, like statement
+  like boolean
+  mark roam
+
+  walk body
+    take one
+    sift one
+      case throw
+        back true
+      case if
+        walk branches
+          take branch
+          fork test, body-can-raise(branch.body)
+            hold back true
+        sift otherwise
+          case some
+            link other
+            fork test, body-can-raise(other)
+              hold back true
+          case none
+            flex no-other, 0
+      case while
+        fork test, body-can-raise(body)
+          hold back true
+      case for-each
+        fork test, body-can-raise(body)
+          hold back true
+      case match
+        walk cases
+          take arm
+          fork test, body-can-raise(arm.body)
+            hold back true
+        sift otherwise
+          case some
+            link other
+            fork test, body-can-raise(other)
+              hold back true
+          case none
+            flex no-other, 0
+      case guard
+        sift catch
+          case some
+            link clause
+            fork test, body-can-raise(clause.body)
+              hold back true
+          case none
+            fork test, body-can-raise(body)
+              hold back true
+      miss turn next
+
+  back false
 
 # ---- a construction ----
 # whether an enum declares a variant
@@ -11709,13 +11937,33 @@ task infer-member
               fork test, and(is-unequal(mangled, ''), st.functions.has(mangled))
                 hold
                   flex signature, instantiate(st.functions.get(mangled), st.sub)
-                  flex found-type, function-of(signature.params, signature.result)
-                  fork test, signature.rest
+                  # Bind the receiver `self` parameter (param 0) to `target-type` so
+                  # generic receiver arguments flow into the method value's remaining
+                  # parameters and result, and preserve declared method effects.
+                  flex bound-params, make list
+                  fork test, is-above(signature.params.length, 0)
                     hold
-                      sift found-type
-                        case function
+                      unify-at(st, get(signature.params, 0), target-type, member-span)
+                      flex param-at, 1
+                      walk test
+                        hook test, is-below(param-at, signature.params.length)
+                        hook hold
+                          push(bound-params, get(signature.params, param-at))
+                          save param-at, add(param-at, 1)
+                  flex found-type, function-of(bound-params, signature.result)
+                  sift found-type
+                    case function
+                      fork test, signature.rest
+                        hold
                           save found-type.rest, true
-                        miss flex nothing, 0
+                      fork test, is-above(signature.effects.length, 0)
+                        hold
+                          flex copied-effects, make list
+                          walk signature.effects
+                            take effect-name
+                            push(copied-effects, effect-name)
+                          save found-type.effects, copied-effects
+                    miss flex nothing, 0
                   back inferred-of(found-type, with-type(node, found-type))
               say st
                 make unknown-name
@@ -11736,14 +11984,92 @@ task infer-member
                 case some
                   link index-value
                   flex index-found, infer-expression(st, index-value, env)
+                  expect(st, index-found.type, number-type(), expression-span(index-found.node), 'list index')
                   save node.index, make some, index-found.node
                 case none
                   flex nothing, 0
               back inferred-of(target-element, with-type(node, target-element))
+          fork test, and(is-equal(use, 'value'), not(is-native-file(st.current-file)))
+            hold
+              say st
+                make unknown-name
+                member-span
+                '"list" has no field "{member-name}"'
+              flex found-type, error-type()
+              back inferred-of(found-type, with-type(node, found-type))
         case string
           fork test, is-equal(member-name, 'length')
             hold
               flex found-type, number-type()
+              back inferred-of(found-type, with-type(node, found-type))
+          fork test, and(is-equal(use, 'value'), not(is-native-file(st.current-file)))
+            hold
+              say st
+                make unknown-name
+                member-span
+                '"text" has no field "{member-name}"'
+              flex found-type, error-type()
+              back inferred-of(found-type, with-type(node, found-type))
+        case bytes
+          fork test, is-equal(member-name, 'length')
+            hold
+              flex found-type, number-type()
+              back inferred-of(found-type, with-type(node, found-type))
+          fork test, or(has-index, is-digits(member-name))
+            hold
+              sift member-index
+                case some
+                  link index-value
+                  flex index-found, infer-expression(st, index-value, env)
+                  expect(st, index-found.type, number-type(), expression-span(index-found.node), 'byte index')
+                  save node.index, make some, index-found.node
+                case none
+                  flex nothing, 0
+              flex byte-type, number-type()
+              back inferred-of(byte-type, with-type(node, byte-type))
+          fork test, and(is-equal(use, 'value'), not(is-native-file(st.current-file)))
+            hold
+              say st
+                make unknown-name
+                member-span
+                '"bytes" has no field "{member-name}"'
+              flex found-type, error-type()
+              back inferred-of(found-type, with-type(node, found-type))
+        case number
+          fork test, and(is-equal(use, 'value'), not(is-native-file(st.current-file)))
+            hold
+              say st
+                make unknown-name
+                member-span
+                '"number" has no field "{member-name}"'
+              flex found-type, error-type()
+              back inferred-of(found-type, with-type(node, found-type))
+        case float
+          fork test, and(is-equal(use, 'value'), not(is-native-file(st.current-file)))
+            hold
+              say st
+                make unknown-name
+                member-span
+                '"float" has no field "{member-name}"'
+              flex found-type, error-type()
+              back inferred-of(found-type, with-type(node, found-type))
+        case boolean
+          fork test, and(is-equal(use, 'value'), not(is-native-file(st.current-file)))
+            hold
+              say st
+                make unknown-name
+                member-span
+                '"boolean" has no field "{member-name}"'
+              flex found-type, error-type()
+              back inferred-of(found-type, with-type(node, found-type))
+        case unit
+          fork test, and(is-equal(use, 'value'), not(is-native-file(st.current-file)))
+            hold
+              say st
+                make unknown-name
+                member-span
+                '"void" has no field "{member-name}"'
+              flex found-type, error-type()
               back inferred-of(found-type, with-type(node, found-type))
         case map
           link key, name target-key

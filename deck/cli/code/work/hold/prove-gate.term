@@ -25,6 +25,8 @@ load @term/base/float
 
 load @term/base/text
   find split, name text-split
+  find starts-with, name text-starts-with
+  find contains, name text-contains
 
 load @term/base/path
   find join, name path-join
@@ -229,36 +231,104 @@ task run-differential-gate
 
   back kernel-run-differential-gate(entries)
 
-# Builds differential gate entries from a completed
-# `hold-summary` and `hold-lean` run.
+task entry-matches-claim, mark private
+  take entry-text, like text
+  take claim-file, like text
+  take claim-name, like text
+  like boolean
+
+  fork test, is-equal(entry-text, claim-name)
+    hold back true
+  fork test, is-equal(entry-text, '{claim-file}: {claim-name}')
+    hold back true
+  fork test, is-equal(entry-text, '{claim-file}#{claim-name}')
+    hold back true
+  fork test
+    and
+      text-contains(entry-text, claim-name)
+      or(is-equal(claim-file, ''), text-contains(entry-text, claim-file))
+    hold back true
+
+  back false
+
+task checker-status-for-claim, mark private
+  take summary, like hold-summary
+  take claim-file, like text
+  take claim-name, like text
+  take claim-axioms, like list, like text
+  like text
+
+  # 1. File-level compile failure for this claim's file -> reject
+  walk summary.failed
+    take failed-file
+
+    fork test
+      or
+        is-equal(failed-file, claim-file)
+        text-contains(failed-file, claim-file)
+      hold back 'reject'
+
+  # 2. Fresh unproven obligation in this claim's file or naming
+  # this claim -> reject
+  walk summary.fresh
+    take failure
+
+    fork test
+      or
+        text-starts-with(failure.key, '{claim-file}:')
+        entry-matches-claim(failure.key, claim-file, claim-name)
+      hold back 'reject'
+
+  # 3. Claim is still open or rests on axioms -> unsafe
+  walk summary.open
+    take open-item
+
+    fork test, entry-matches-claim(open-item, claim-file, claim-name)
+      hold back 'unsafe'
+
+  fork test, is-above(claim-axioms.length, 0)
+    hold back 'unsafe'
+
+  walk summary.ledger.axioms
+    take axiom-item
+
+    fork test, entry-matches-claim(axiom-item, claim-file, claim-name)
+      hold back 'unsafe'
+
+  back 'pass'
+
+# Builds per-claim differential gate entries from a completed
+# `hold-summary` and `hold-lean` run (never broadcasting one
+# global project status onto unrelated claims).
 task differential-entries-from-lean
   take summary, like hold-summary
   take lean-result, like hold-lean
   like list, like differential-entry
 
   flex entries, make list
-  flex checker-status, 'pass'
-
-  fork test
-    or
-      is-above(summary.failed.length, 0)
-      is-above(summary.fresh.length, 0)
-    hold
-      save checker-status, 'reject'
-    miss
-      fork test
-        or
-          is-above(summary.open.length, 0)
-          is-above(summary.ledger.axioms.length, 0)
-        hold
-          save checker-status, 'unsafe'
 
   fork test, lean-result.missing
     hold
+      flex project-status, 'pass'
+
+      fork test
+        or
+          is-above(summary.failed.length, 0)
+          is-above(summary.fresh.length, 0)
+        hold
+          save project-status, 'reject'
+        miss
+          fork test
+            or
+              is-above(summary.open.length, 0)
+              is-above(summary.ledger.axioms.length, 0)
+            hold
+              save project-status, 'unsafe'
+
       entries.push
         make differential-entry
           bind file, '<lean>'
-          bind checker-status, checker-status
+          bind checker-status, project-status
           bind lean-status, 'infrastructure'
           bind detail, 'Lean 4 binary is not installed'
 
@@ -288,10 +358,13 @@ task differential-entries-from-lean
       hold
         save lean-status, 'out-of-scope'
 
+    firm claim-checker-status
+      checker-status-for-claim(summary, claim.file, claim.name, claim.axioms)
+
     entries.push
       make differential-entry
         bind file, '{claim.file}#{claim.name}'
-        bind checker-status, checker-status
+        bind checker-status, claim-checker-status
         bind lean-status, lean-status
         bind detail, detail
 

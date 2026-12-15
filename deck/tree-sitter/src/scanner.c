@@ -47,7 +47,7 @@ static inline void skip(TSLexer *lexer) {
 static inline bool is_interp_ident_start(int32_t c) {
   return (c >= 'a' && c <= 'z') ||
          (c >= 'A' && c <= 'Z') ||
-         c == '_' || c == '@' || c == '.' || c == '/' || c == '(';
+         c == '_';
 }
 
 static inline bool is_ascii_digit(int32_t c) {
@@ -116,7 +116,8 @@ static bool is_interpolation_ahead(
  * Inspect `{` inside `math(...)` or `$...$`.
  * Marks end immediately after the single `{` so non-interpolations (including
  * nested sets like `{{a, b}, {c, d}}`) consume only one literal `{` at a time.
- * Returns true ONLY for single-brace bare Term identifiers `{ident}`.
+ * Returns true for double-brace expressions `{{expr}}` or single-brace bare
+ * Term identifiers `{ident}`.
  */
 static bool is_math_interpolation_ahead(TSLexer *lexer) {
   if (lexer->lookahead != '{') {
@@ -126,6 +127,14 @@ static bool is_math_interpolation_ahead(TSLexer *lexer) {
   lexer->mark_end(lexer);
 
   if (lexer->lookahead == '{') {
+    advance(lexer);
+    while (lexer->lookahead == ' ' || lexer->lookahead == '\t') {
+      advance(lexer);
+    }
+    int32_t next = lexer->lookahead;
+    if (is_interp_ident_start(next) || next == '(' || next == '\'' || is_ascii_digit(next)) {
+      return true;
+    }
     return false;
   }
 
@@ -142,7 +151,7 @@ static bool is_math_interpolation_ahead(TSLexer *lexer) {
   bool prev_dash = false;
   while (!lexer->eof(lexer)) {
     c = lexer->lookahead;
-    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_ascii_digit(c)) {
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_ascii_digit(c) || c == '_') {
       prev_dash = false;
       advance(lexer);
     } else if (c == '-' && !prev_dash) {
@@ -186,7 +195,7 @@ static bool scan_quoted_content(
         break;
       }
       if (math_mode ? is_math_interpolation_ahead(lexer)
-                    : is_interpolation_ahead(lexer, false, true)) {
+                    : is_interpolation_ahead(lexer, false, false)) {
         return false;
       }
       lexer->result_symbol = token_type;
@@ -258,6 +267,12 @@ static bool scan_paren_content(
       }
       has_content = true;
       continue;
+    }
+
+    if (c == '\r' || c == '\n') {
+      /* Stop unclosed balanced-paren grammar literals at end-of-line so a missing `)`
+         never swallows the rest of the source file. */
+      break;
     }
 
     if (c == '{' && allow_interp) {
@@ -357,7 +372,7 @@ static bool scan_text_block_content(
         line_indent = 0;
         while (lexer->lookahead == ' ' || lexer->lookahead == '\t') {
           if (lexer->lookahead == '\t') {
-            line_indent = (uint16_t)(line_indent + 2);
+            line_indent = (uint16_t)(base_indent + 1);
           } else {
             line_indent++;
           }
@@ -470,7 +485,7 @@ static bool scan_verbatim_block_body(
       line_indent = 0;
       while (lexer->lookahead == ' ' || lexer->lookahead == '\t') {
         if (lexer->lookahead == '\t') {
-          line_indent = (uint16_t)(line_indent + 2);
+          line_indent = (uint16_t)(base_indent + 1);
         } else {
           line_indent++;
         }
@@ -798,12 +813,13 @@ bool tree_sitter_tree_external_scanner_scan(
        lexer->lookahead == '\r' ||
        lexer->eof(lexer))) {
     lexer->mark_end(lexer);
+    uint16_t current_indent = scanner->indent_stack[scanner->stack_len - 1];
     uint16_t line_indent = 0;
     for (;;) {
       line_indent = 0;
       while (lexer->lookahead == ' ' || lexer->lookahead == '\t') {
         if (lexer->lookahead == '\t') {
-          line_indent = (uint16_t)(line_indent + 2);
+          line_indent = (uint16_t)(current_indent + 1);
         } else {
           line_indent++;
         }
@@ -823,7 +839,6 @@ bool tree_sitter_tree_external_scanner_scan(
       break;
     }
 
-    uint16_t current_indent = scanner->indent_stack[scanner->stack_len - 1];
     if (!lexer->eof(lexer) && line_indent > current_indent) {
       lexer->result_symbol = TEXT_BLOCK_ENTER;
       return true;
@@ -903,12 +918,8 @@ bool tree_sitter_tree_external_scanner_scan(
     uint16_t indent_length = 0;
     for (;;) {
       indent_length = 0;
-      while (lexer->lookahead == ' ' || lexer->lookahead == '\t') {
-        if (lexer->lookahead == '\t') {
-          indent_length = (uint16_t)(indent_length + 2);
-        } else {
-          indent_length++;
-        }
+      while (lexer->lookahead == ' ') {
+        indent_length++;
         skip(lexer);
       }
       if (lexer->lookahead == '\r') {

@@ -36,10 +36,21 @@
 # field's name as JSON is
 #     written once per memo, as the original's `quotedKeys` was
 # - a cycle overflows the stack, which `memo-key` answers as no key, as the original
-# did. Only JavaScript holds such values, so on the native
-# backends every bind below refuses and no key is ever made what
-# a key finds: the statement's node-json without its places, and
+# did. On native Rust, `Statement` nodes key via `statement-json` without `span`,
+# while dynamic host values (`serde_json::Value`, primitives, lists, maps, sets,
+# bigints) walk through the exact same host reads as Node.
+#
+# what a key finds: the statement's node-json without its places, and
 # every text in it
+load @term/base/list
+  find list
+
+load ../compile/node
+  find statement
+
+load ../compile/node-json
+  find statement-json
+
 form key-found
   link text, like text
   link names, like list, like text
@@ -62,6 +73,44 @@ form key-memo, mark shared
 firm hold-key-memo-chars, 134217728
 
 # ---- the host's reads of a value ----
+# detect a boxed AST `statement` on native Rust so `memo-key`
+# can key AST nodes directly without JS reflection
+bind is-statement-value, mark private
+  take value, like dynamic
+  like boolean
+
+  case node
+    text 'false'
+  case browser
+    text 'false'
+  case rust
+    role rust
+      ({value}).is::<Statement>()
+  case swift
+    text 'false'
+  case kotlin
+    text 'false'
+
+bind unwrap-statement-value, mark private
+  take value, like dynamic
+  like statement
+
+  case node
+    role typescript
+      ({value} as any)
+  case browser
+    role typescript
+      ({value} as any)
+  case rust
+    role rust
+      ({value}).downcast_ref::<Statement>().unwrap().clone()
+  case swift
+    role swift
+      ({value} as! Statement)
+  case kotlin
+    role kotlin
+      ({value} as Statement)
+
 # what a value is: `text`, `flag`, `absent`, `bigint`, `number`,
 # `null`, `list`, `map`, `set`, `record` (a plain object), or
 # `refused` (a function, a symbol, a class instance)
@@ -76,7 +125,50 @@ bind value-kind
     role typescript
       (typeof {value} === 'string' ? 'text' : typeof {value} === 'boolean' ? 'flag' : {value} === undefined ? 'absent' : typeof {value} === 'bigint' ? 'bigint' : typeof {value} === 'number' ? 'number' : typeof {value} !== 'object' ? 'refused' : {value} === null ? 'null' : Array.isArray({value}) ? 'list' : {value} instanceof Map ? 'map' : {value} instanceof Set ? 'set' : Object.getPrototypeOf({value}) === Object.prototype || Object.getPrototypeOf({value}) === null ? 'record' : 'refused')
   case rust
-    text 'String::from("refused")'
+    role rust
+      {
+        let __v = &({value});
+        if __v.is::<String>() || __v.is::<&'static str>() {
+          String::from("text")
+        } else if __v.is::<bool>() {
+          String::from("flag")
+        } else if __v.is::<()>() {
+          String::from("absent")
+        } else if __v.is::<num_bigint::BigInt>() {
+          String::from("bigint")
+        } else if __v.is::<i64>() || __v.is::<i32>() || __v.is::<f64>() {
+          String::from("number")
+        } else if let Some(__j) = __v.downcast_ref::<serde_json::Value>() {
+          match __j {
+            serde_json::Value::Null => String::from("null"),
+            serde_json::Value::Bool(_) => String::from("flag"),
+            serde_json::Value::Number(_) => String::from("number"),
+            serde_json::Value::String(_) => String::from("text"),
+            serde_json::Value::Array(_) => String::from("list"),
+            serde_json::Value::Object(_) => String::from("record"),
+          }
+        } else if let Some(__c) = __v.downcast_ref::<std::cell::RefCell<serde_json::Value>>() {
+          match &*__c.borrow() {
+            serde_json::Value::Null => String::from("null"),
+            serde_json::Value::Bool(_) => String::from("flag"),
+            serde_json::Value::Number(_) => String::from("number"),
+            serde_json::Value::String(_) => String::from("text"),
+            serde_json::Value::Array(_) => String::from("list"),
+            serde_json::Value::Object(_) => String::from("record"),
+          }
+        } else if __v.is::<std::cell::RefCell<Vec<std::rc::Rc<dyn std::any::Any>>>>()
+          || __v.is::<Vec<std::rc::Rc<dyn std::any::Any>>>()
+          || __v.is::<std::cell::RefCell<Vec<String>>>()
+        {
+          String::from("list")
+        } else if __v.is::<std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<dyn std::any::Any>>>>() {
+          String::from("map")
+        } else if __v.is::<std::cell::RefCell<std::collections::HashSet<String>>>() {
+          String::from("set")
+        } else {
+          String::from("refused")
+        }
+      }
   case swift
     text '"refused"'
   case kotlin
@@ -94,7 +186,21 @@ bind quoted-text
     role typescript
       JSON.stringify({value})
   case rust
-    text 'String::new()'
+    role rust
+      {
+        let __v = &({value});
+        if let Some(__s) = __v.downcast_ref::<String>() {
+          serde_json::to_string(__s).unwrap_or_default()
+        } else if let Some(__s) = __v.downcast_ref::<&'static str>() {
+          serde_json::to_string(__s).unwrap_or_default()
+        } else if let Some(__j) = __v.downcast_ref::<serde_json::Value>() {
+          serde_json::to_string(__j.as_str().unwrap_or("")).unwrap_or_default()
+        } else if let Some(__c) = __v.downcast_ref::<std::cell::RefCell<serde_json::Value>>() {
+          serde_json::to_string(__c.borrow().as_str().unwrap_or("")).unwrap_or_default()
+        } else {
+          String::new()
+        }
+      }
   case swift
     text '""'
   case kotlin
@@ -112,7 +218,20 @@ bind flag-text
     role typescript
       ({value} ? 'true' : 'false')
   case rust
-    text 'String::new()'
+    role rust
+      {
+        let __v = &({value});
+        let __flag = if let Some(__b) = __v.downcast_ref::<bool>() {
+          *__b
+        } else if let Some(__j) = __v.downcast_ref::<serde_json::Value>() {
+          __j.as_bool().unwrap_or(false)
+        } else if let Some(__c) = __v.downcast_ref::<std::cell::RefCell<serde_json::Value>>() {
+          __c.borrow().as_bool().unwrap_or(false)
+        } else {
+          false
+        };
+        if __flag { String::from("true") } else { String::from("false") }
+      }
   case swift
     text '""'
   case kotlin
@@ -130,7 +249,41 @@ bind host-digits
     role typescript
       String({value})
   case rust
-    text 'String::new()'
+    role rust
+      {
+        let __v = &({value});
+        if let Some(__b) = __v.downcast_ref::<num_bigint::BigInt>() {
+          __b.to_string()
+        } else if let Some(__n) = __v.downcast_ref::<i64>() {
+          __n.to_string()
+        } else if let Some(__n) = __v.downcast_ref::<i32>() {
+          __n.to_string()
+        } else if let Some(__f) = __v.downcast_ref::<f64>() {
+          if __f.is_nan() {
+            String::from("NaN")
+          } else if __f.is_infinite() {
+            if __f.is_sign_negative() { String::from("-Infinity") } else { String::from("Infinity") }
+          } else if *__f == 0.0 {
+            String::from("0")
+          } else if __f.fract() == 0.0 && __f.abs() < 9007199254740992.0 {
+            (*__f as i64).to_string()
+          } else {
+            __f.to_string()
+          }
+        } else if let Some(__j) = __v.downcast_ref::<serde_json::Value>() {
+          match __j {
+            serde_json::Value::Number(__num) => __num.to_string(),
+            _ => String::new(),
+          }
+        } else if let Some(__c) = __v.downcast_ref::<std::cell::RefCell<serde_json::Value>>() {
+          match &*__c.borrow() {
+            serde_json::Value::Number(__num) => __num.to_string(),
+            _ => String::new(),
+          }
+        } else {
+          String::new()
+        }
+      }
   case swift
     text '""'
   case kotlin
@@ -149,7 +302,21 @@ bind is-plain-number
     role typescript
       (Number.isFinite({value}) && !Object.is({value}, -0))
   case rust
-    text 'false'
+    role rust
+      {
+        let __v = &({value});
+        if __v.is::<i64>() || __v.is::<i32>() {
+          true
+        } else if let Some(__f) = __v.downcast_ref::<f64>() {
+          __f.is_finite() && !(*__f == 0.0 && __f.is_sign_negative())
+        } else if let Some(__j) = __v.downcast_ref::<serde_json::Value>() {
+          __j.as_f64().map(|__f| __f.is_finite() && !(__f == 0.0 && __f.is_sign_negative())).unwrap_or(false)
+        } else if let Some(__c) = __v.downcast_ref::<std::cell::RefCell<serde_json::Value>>() {
+          __c.borrow().as_f64().map(|__f| __f.is_finite() && !(__f == 0.0 && __f.is_sign_negative())).unwrap_or(false)
+        } else {
+          false
+        }
+      }
   case swift
     text 'false'
   case kotlin
@@ -166,7 +333,19 @@ bind is-minus-zero
     role typescript
       Object.is({value}, -0)
   case rust
-    text 'false'
+    role rust
+      {
+        let __v = &({value});
+        if let Some(__f) = __v.downcast_ref::<f64>() {
+          *__f == 0.0 && __f.is_sign_negative()
+        } else if let Some(__j) = __v.downcast_ref::<serde_json::Value>() {
+          __j.as_f64().map(|__f| __f == 0.0 && __f.is_sign_negative()).unwrap_or(false)
+        } else if let Some(__c) = __v.downcast_ref::<std::cell::RefCell<serde_json::Value>>() {
+          __c.borrow().as_f64().map(|__f| __f == 0.0 && __f.is_sign_negative()).unwrap_or(false)
+        } else {
+          false
+        }
+      }
   case swift
     text 'false'
   case kotlin
@@ -183,7 +362,23 @@ bind item-count
     role typescript
       {value}.length
   case rust
-    text '0'
+    role rust
+      {
+        let __v = &({value});
+        if let Some(__xs) = __v.downcast_ref::<std::cell::RefCell<Vec<std::rc::Rc<dyn std::any::Any>>>>() {
+          __xs.borrow().len() as i64
+        } else if let Some(__xs) = __v.downcast_ref::<Vec<std::rc::Rc<dyn std::any::Any>>>() {
+          __xs.len() as i64
+        } else if let Some(__xs) = __v.downcast_ref::<std::cell::RefCell<Vec<String>>>() {
+          __xs.borrow().len() as i64
+        } else if let Some(__j) = __v.downcast_ref::<serde_json::Value>() {
+          __j.as_array().map(|__a| __a.len() as i64).unwrap_or(0)
+        } else if let Some(__c) = __v.downcast_ref::<std::cell::RefCell<serde_json::Value>>() {
+          __c.borrow().as_array().map(|__a| __a.len() as i64).unwrap_or(0)
+        } else {
+          0i64
+        }
+      }
   case swift
     text '0'
   case kotlin
@@ -201,7 +396,24 @@ bind item-at
     role typescript
       {value}[{at}]
   case rust
-    text '(std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>)'
+    role rust
+      {
+        let __v = &({value});
+        let __idx = ({at}) as usize;
+        if let Some(__xs) = __v.downcast_ref::<std::cell::RefCell<Vec<std::rc::Rc<dyn std::any::Any>>>>() {
+          __xs.borrow().get(__idx).cloned().unwrap_or_else(|| std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>)
+        } else if let Some(__xs) = __v.downcast_ref::<Vec<std::rc::Rc<dyn std::any::Any>>>() {
+          __xs.get(__idx).cloned().unwrap_or_else(|| std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>)
+        } else if let Some(__xs) = __v.downcast_ref::<std::cell::RefCell<Vec<String>>>() {
+          __xs.borrow().get(__idx).map(|__s| std::rc::Rc::new(__s.clone()) as std::rc::Rc<dyn std::any::Any>).unwrap_or_else(|| std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>)
+        } else if let Some(__j) = __v.downcast_ref::<serde_json::Value>() {
+          __j.as_array().and_then(|__a| __a.get(__idx)).map(|__item| std::rc::Rc::new(__item.clone()) as std::rc::Rc<dyn std::any::Any>).unwrap_or_else(|| std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>)
+        } else if let Some(__c) = __v.downcast_ref::<std::cell::RefCell<serde_json::Value>>() {
+          __c.borrow().as_array().and_then(|__a| __a.get(__idx)).map(|__item| std::rc::Rc::new(__item.clone()) as std::rc::Rc<dyn std::any::Any>).unwrap_or_else(|| std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>)
+        } else {
+          std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>
+        }
+      }
   case swift
     text '(() as Any)'
   case kotlin
@@ -220,7 +432,23 @@ bind map-entries
     role typescript
       [...{value}.entries()]
   case rust
-    text '(std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>)'
+    role rust
+      {
+        let __v = &({value});
+        let mut __out = Vec::<std::rc::Rc<dyn std::any::Any>>::new();
+        if let Some(__m) = __v.downcast_ref::<std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<dyn std::any::Any>>>>() {
+          let mut __pairs: Vec<(String, std::rc::Rc<dyn std::any::Any>)> = __m.borrow().iter().map(|(__k, __val)| (__k.clone(), __val.clone())).collect();
+          __pairs.sort_by(|__a, __b| __a.0.cmp(&__b.0));
+          for (__k, __val) in __pairs {
+            let __pair: Vec<std::rc::Rc<dyn std::any::Any>> = vec![
+              std::rc::Rc::new(__k) as std::rc::Rc<dyn std::any::Any>,
+              __val,
+            ];
+            __out.push(std::rc::Rc::new(std::cell::RefCell::new(__pair)) as std::rc::Rc<dyn std::any::Any>);
+          }
+        }
+        std::rc::Rc::new(std::cell::RefCell::new(__out)) as std::rc::Rc<dyn std::any::Any>
+      }
   case swift
     text '(() as Any)'
   case kotlin
@@ -238,7 +466,19 @@ bind set-values
     role typescript
       [...{value}]
   case rust
-    text '(std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>)'
+    role rust
+      {
+        let __v = &({value});
+        let mut __out = Vec::<std::rc::Rc<dyn std::any::Any>>::new();
+        if let Some(__s) = __v.downcast_ref::<std::cell::RefCell<std::collections::HashSet<String>>>() {
+          let mut __items: Vec<String> = __s.borrow().iter().cloned().collect();
+          __items.sort();
+          for __item in __items {
+            __out.push(std::rc::Rc::new(__item) as std::rc::Rc<dyn std::any::Any>);
+          }
+        }
+        std::rc::Rc::new(std::cell::RefCell::new(__out)) as std::rc::Rc<dyn std::any::Any>
+      }
   case swift
     text '(() as Any)'
   case kotlin
@@ -256,7 +496,18 @@ bind field-names
     role typescript
       Object.keys({value})
   case rust
-    text 'std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()))'
+    role rust
+      {
+        let __v = &({value});
+        let __keys = if let Some(__j) = __v.downcast_ref::<serde_json::Value>() {
+          __j.as_object().map(|__o| __o.keys().cloned().collect::<Vec<String>>()).unwrap_or_default()
+        } else if let Some(__c) = __v.downcast_ref::<std::cell::RefCell<serde_json::Value>>() {
+          __c.borrow().as_object().map(|__o| __o.keys().cloned().collect::<Vec<String>>()).unwrap_or_default()
+        } else {
+          Vec::<String>::new()
+        };
+        std::rc::Rc::new(std::cell::RefCell::new(__keys))
+      }
   case swift
     text '[]'
   case kotlin
@@ -274,7 +525,18 @@ bind field-at
     role typescript
       {value}[{name}]
   case rust
-    text '(std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>)'
+    role rust
+      {
+        let __v = &({value});
+        let __name = &({name});
+        if let Some(__j) = __v.downcast_ref::<serde_json::Value>() {
+          __j.as_object().and_then(|__o| __o.get(__name)).map(|__item| std::rc::Rc::new(__item.clone()) as std::rc::Rc<dyn std::any::Any>).unwrap_or_else(|| std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>)
+        } else if let Some(__c) = __v.downcast_ref::<std::cell::RefCell<serde_json::Value>>() {
+          __c.borrow().as_object().and_then(|__o| __o.get(__name)).map(|__item| std::rc::Rc::new(__item.clone()) as std::rc::Rc<dyn std::any::Any>).unwrap_or_else(|| std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>)
+        } else {
+          std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>
+        }
+      }
   case swift
     text '(() as Any)'
   case kotlin
@@ -294,7 +556,8 @@ bind is-marker
     role typescript
       ({name}.length === 1 && {name}.charCodeAt(0) === 0)
   case rust
-    text 'false'
+    role rust
+      (({name}).as_bytes() == [0u8])
   case swift
     text 'false'
   case kotlin
@@ -310,7 +573,8 @@ bind marker-key
   case browser
     text 'JSON.stringify(String.fromCharCode(0))'
   case rust
-    text 'String::new()'
+    role rust
+      String::from("\"\\u0000\"")
   case swift
     text '""'
   case kotlin
@@ -329,7 +593,8 @@ bind utf16-size
     role typescript
       {value}.length
   case rust
-    text '0'
+    role rust
+      (({value}).encode_utf16().count() as i64)
   case swift
     text '0'
   case kotlin
@@ -474,6 +739,14 @@ task memo-key
   take memo, like key-memo
   take statement, like dynamic
   like text
+
+  fork test, is-statement-value(statement)
+    hold
+      flex skip, like list, like text
+        make list
+
+      skip.push('span')
+      back statement-json(skip, unwrap-statement-value(statement))
 
   fork
     mark unsafe

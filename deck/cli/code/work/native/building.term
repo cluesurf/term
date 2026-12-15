@@ -228,6 +228,8 @@ form native-build-ask
   link unit-files, like list, like list, like text
     fall make list
   link unit-main, like text, fall ''
+  link unit-edges, like list, like module-edge
+    fall make list
 
 form rust-build-ask
   link source, like text
@@ -1617,6 +1619,265 @@ task can-plan-multi-crate
   firm shared-body, shared-unit-body-for-check(units)
   back not(shared-body-has-non-runtime-code(shared-body))
 
+task is-rust-ident-code, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      and(is-minimum(code, 65), is-maximum(code, 90))
+      and(is-minimum(code, 97), is-maximum(code, 122))
+      and(is-minimum(code, 48), is-maximum(code, 57))
+      is-equal(code, 95)
+
+task is-rust-ident-start, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      and(is-minimum(code, 65), is-maximum(code, 90))
+      and(is-minimum(code, 97), is-maximum(code, 122))
+      is-equal(code, 95)
+
+task leading-rust-ident, mark private
+  take fragment, like text
+  like text
+
+  firm parts, split(fragment, '')
+  flex out, ''
+  flex index, 0
+
+  walk parts
+    take ch, like text
+    firm code, rune-code-at(ch, 0)
+
+    fork test, is-equal(index, 0)
+      hold
+        fork test, not(is-rust-ident-start(code))
+          hold back ''
+      miss
+        fork test, not(is-rust-ident-code(code))
+          hold back out
+
+    save out, '{out}{ch}'
+    save index, add(index, 1)
+
+  back out
+
+task declared-unit-symbol, mark private
+  take trimmed, like text
+  like text
+
+  flex rest, trimmed
+
+  fork test, starts-with(rest, 'pub(crate) ')
+    hold
+      save rest, substring(rest, 11, rune-count(rest))
+    miss
+      fork test, starts-with(rest, 'pub ')
+        hold
+          save rest, substring(rest, 4, rune-count(rest))
+
+  fork test, starts-with(rest, 'async ')
+    hold
+      save rest, substring(rest, 6, rune-count(rest))
+
+  fork test, starts-with(rest, 'unsafe ')
+    hold
+      save rest, substring(rest, 7, rune-count(rest))
+
+  walk
+    make list
+      'fn '
+      'struct '
+      'enum '
+      'type '
+      'const '
+      'static '
+      'trait '
+    take prefix, like text
+
+    fork test, starts-with(rest, prefix)
+      hold
+        firm tail, substring(rest, rune-count(prefix), rune-count(rest))
+        back leading-rust-ident(tail)
+
+  back ''
+
+# Derive the real inter-unit module dependency DAG from emitted
+# Rust unit sources so multi-crate Cargo builds never receive an
+# empty edge list when callers do not supply explicit edges.
+task derive-unit-dependency-edges, mark private
+  take units, like unit-files
+  like list, like module-edge
+
+  flex owner-of
+    like hash
+      like text
+      like text
+    make hash
+  flex unit-names
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk units.files
+    take entry, like file-text
+
+    fork test, is-equal(entry.name, units.main)
+      hold turn next
+
+    save unit-names.{entry.name}, true
+
+    walk split(entry.text, '\n')
+      take line, like text
+      firm trimmed, trim(line)
+
+      fork test
+        or
+          is-equal(trimmed, '')
+          starts-with(trimmed, '//')
+          starts-with(trimmed, '#')
+        hold turn next
+
+      firm symbol, declared-unit-symbol(trimmed)
+
+      fork test
+        and
+          is-unequal(symbol, '')
+          not(owner-of.has(symbol))
+        hold
+          save owner-of.{symbol}, entry.name
+
+  flex edges, like list, like module-edge
+    make list
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk units.files
+    take entry, like file-text
+
+    fork test, is-equal(entry.name, units.main)
+      hold turn next
+
+    walk split(entry.text, '\n')
+      take line, like text
+      firm trimmed, trim(line)
+
+      fork test
+        or
+          is-equal(trimmed, '')
+          starts-with(trimmed, '//')
+        hold turn next
+
+      flex in-string, false
+      flex escaped, false
+      flex token, ''
+      flex prev-slash, false
+
+      walk split(trimmed, '')
+        take ch, like text
+
+        fork test, in-string
+          hold
+            fork test, escaped
+              hold
+                save escaped, false
+              miss
+                fork test, is-equal(ch, '\\')
+                  hold
+                    save escaped, true
+                  miss
+                    fork test, is-equal(ch, '"')
+                      hold
+                        save in-string, false
+
+            turn next
+
+        fork test, and(prev-slash, is-equal(ch, '/'))
+          hold halt
+
+        save prev-slash, is-equal(ch, '/')
+
+        fork test, is-equal(ch, '"')
+          hold
+            fork test, is-unequal(token, '')
+              hold
+                fork test, owner-of.has(token)
+                  hold
+                    firm target-file, owner-of.get(token)
+
+                    fork test, is-unequal(target-file, entry.name)
+                      hold
+                        firm edge-key, '{entry.name}->{target-file}'
+
+                        fork test, not(seen.has(edge-key))
+                          hold
+                            save seen.{edge-key}, true
+                            edges.push
+                              make module-edge
+                                bind from, entry.name
+                                bind to, target-file
+
+                save token, ''
+
+            save in-string, true
+            turn next
+
+        firm code, rune-code-at(ch, 0)
+
+        fork test
+          or
+            and(is-equal(token, ''), is-rust-ident-start(code))
+            and(is-unequal(token, ''), is-rust-ident-code(code))
+          hold
+            save token, '{token}{ch}'
+          miss
+            fork test, is-unequal(token, '')
+              hold
+                fork test, owner-of.has(token)
+                  hold
+                    firm target-file, owner-of.get(token)
+
+                    fork test, is-unequal(target-file, entry.name)
+                      hold
+                        firm edge-key, '{entry.name}->{target-file}'
+
+                        fork test, not(seen.has(edge-key))
+                          hold
+                            save seen.{edge-key}, true
+                            edges.push
+                              make module-edge
+                                bind from, entry.name
+                                bind to, target-file
+
+                save token, ''
+
+      fork test, is-unequal(token, '')
+        hold
+          fork test, owner-of.has(token)
+            hold
+              firm target-file, owner-of.get(token)
+
+              fork test, is-unequal(target-file, entry.name)
+                hold
+                  firm edge-key, '{entry.name}->{target-file}'
+
+                  fork test, not(seen.has(edge-key))
+                    hold
+                      save seen.{edge-key}, true
+                      edges.push
+                        make module-edge
+                          bind from, entry.name
+                          bind to, target-file
+
+  back edges
+
 # Build a Tarjan-SCC multi-crate Cargo workspace plan from
 # emitted `unit-files`.
 task prepare-rust-multi-crate-plan
@@ -1629,7 +1890,13 @@ task prepare-rust-multi-crate-plan
   like rust-multi-crate-layout
 
   firm marked, marked-source-from-units(units)
-  back rust-multi-crate-workspace(marked, edges, binary, main-suffix)
+  flex resolved-edges, edges
+
+  fork test, is-equal(resolved-edges.length, 0)
+    hold
+      save resolved-edges, derive-unit-dependency-edges(units)
+
+  back rust-multi-crate-workspace(marked, resolved-edges, binary, main-suffix)
 
 # build `source` (the emitted program, prelude and all, no main)
 # for `target` into `folder`, as `name`
@@ -1840,8 +2107,14 @@ task build-native-typed
 
                   fork test, can-plan-multi-crate(typed-units, force-multi-crate)
                     hold
+                      flex multi-edges, input.unit-edges
+
+                      fork test, is-equal(multi-edges.length, 0)
+                        hold
+                          save multi-edges, derive-unit-dependency-edges(typed-units)
+
                       firm multi-layout
-                        prepare-rust-multi-crate-plan(typed-units, binary, main)
+                        prepare-rust-multi-crate-plan(typed-units, binary, main, multi-edges)
 
                       fork test, is-above(multi-layout.crates.length, 0)
                         hold
@@ -2223,13 +2496,23 @@ task build-native-typed
           write-text-if-changed(file, 'import Foundation\n{source}\n{main}\n')
           swift-files.push(file)
 
+      firm swift-profile, resolve-rust-profile(input.profile)
+      firm swift-unoptimized
+        or
+          is-equal(swift-profile, 'dev')
+          is-equal(variable-or('TERM_SWIFT_OPTIMIZE', ''), '0')
       firm tmp-bin, '{stem}.tmp.{read-process().id}'
       flex args, make list
       walk swift-flags()
         take flag, like text
         args.push(flag)
 
-      args.push('-O')
+      fork test, swift-unoptimized
+        hold
+          args.push('-Onone')
+        miss
+          args.push('-O')
+
       args.push('-o')
       args.push(tmp-bin)
 

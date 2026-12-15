@@ -70,6 +70,9 @@ load @term/base/json
   find from-text
   find as-text
 
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
 load @term/compiler/term/hash
   find hash-key
 
@@ -154,6 +157,7 @@ load @term/compiler/check/kernel-tamper
   find hash-lean-definitions
   find verify-definition-hashes
   find extract-theorem-signatures
+  find verify-theorem-signature
   find make-verification-nonce
   find slice-transcript-after-nonce
   find parse-check-signatures
@@ -661,9 +665,33 @@ task verdicts-from-json, mark private
 
   back make some, out
 
+task definition-hashes-digest, mark private
+  take expected-hashes
+    like hash
+      like text
+      like text
+  like text
+
+  flex pairs, make list
+
+  walk expected-hashes.keys()
+    take name
+    pairs.push '{name}={expected-hashes.get(name)}'
+
+  back digest-sha256-text(join(pairs, '\n'))
+
+task lean-cache-signature, mark private
+  take key, like text
+  take verdicts-json, like text
+  take hashes-digest, like text
+  like text
+
+  back digest-sha256-text('term-lean-cache-v3\n{key}\n{hashes-digest}\n{verdicts-json}')
+
 task read-lean-cache, mark private
   take cache-file, like text
   take key, like text
+  take hashes-digest, like text
   like maybe, like list, like lean-verdict
 
   fork test, not(path-exists(cache-file))
@@ -676,9 +704,17 @@ task read-lean-cache, mark private
     fork test, not(is-object(parsed))
       hold back make none
     firm entry, get-field(parsed, key)
-    fork test, is-null(entry)
+    fork test, not(is-object(entry))
       hold back make none
-    back verdicts-from-json(entry)
+    firm stored-digest, field-text(entry, 'digest')
+    firm verdicts-raw, get-field(entry, 'verdicts')
+    fork test, or(is-equal(stored-digest, ''), not(is-array(verdicts-raw)))
+      hold back make none
+    firm expected-digest
+      lean-cache-signature(key, json-text(verdicts-raw), hashes-digest)
+    fork test, is-unequal(stored-digest, expected-digest)
+      hold back make none
+    back verdicts-from-json(verdicts-raw)
 
   halt take
     take problem
@@ -690,6 +726,7 @@ task write-lean-cache, mark private
   take cache-file, like text
   take key, like text
   take verdicts, like list, like lean-verdict
+  take hashes-digest, like text
   like void
 
   fork
@@ -707,7 +744,12 @@ task write-lean-cache, mark private
               fork test, not(is-null(v))
                 hold
                   save root-obj, set-field(root-obj, k, v)
-    save root-obj, set-field(root-obj, key, verdicts-to-json(verdicts))
+    firm verdicts-val, verdicts-to-json(verdicts)
+    firm sig, lean-cache-signature(key, json-text(verdicts-val), hashes-digest)
+    flex signed-entry, make-object()
+    save signed-entry, set-field(signed-entry, 'verdicts', verdicts-val)
+    save signed-entry, set-field(signed-entry, 'digest', from-text(sig))
+    save root-obj, set-field(root-obj, key, signed-entry)
     make-folder(directory(cache-file))
     firm pid, read-current().id
     firm tmp-file, '{cache-file}.{pid}.tmp'
@@ -970,6 +1012,7 @@ task hold-lean-with
       hold
         leaning.push one.name
 
+  firm hashes-digest, definition-hashes-digest(expected-hashes)
   flex verdicts, no-verdicts()
   flex version, ''
   flex used-cache, false
@@ -977,13 +1020,13 @@ task hold-lean-with
   fork test, not(missing)
     hold
       save version, lean-version(lean, version-limit)
-      firm key-input, 'tamper-v2-wf\n{version}\n{join(leaning, ',')}\n{exported.lean}'
+      firm key-input, 'tamper-v3-wf\n{version}\n{hashes-digest}\n{join(leaning, ',')}\n{exported.lean}'
       firm cache-key, hash-key(key-input)
       flex hit, make none
 
       fork test, and(use-cache, is-unequal(version, ''))
         hold
-          save hit, read-lean-cache(cache-file, cache-key)
+          save hit, read-lean-cache(cache-file, cache-key, hashes-digest)
 
       sift hit
         case some
@@ -1001,6 +1044,17 @@ task hold-lean-with
               bind limit, check-limit
               bind allowed-axioms, exported.axioms
               bind include-checks, true
+
+          # Re-verify definition hashes on disk AFTER
+          # `run-lean-with-options` emits/rewrites `file` so
+          # post-emission tampering or rewrite drift fails closed.
+          firm post-emit-hash-audit
+            verify-definition-hashes(read-text(file), expected-hashes)
+
+          walk post-emit-hash-audit.findings
+            take finding
+            tamper-messages.push 'post-emit {finding.rule}: {finding.detail}'
+
           firm run-nonce, make-verification-nonce(exported.lean, leaning, file)
           flex checked-signatures, make hash
           flex nonce-present, false
@@ -1020,6 +1074,20 @@ task hold-lean-with
 
             fork test, is-equal(one-verdict.verdict, 'checked')
               hold
+                fork test, not(post-emit-hash-audit.ok)
+                  hold
+                    firm post-hash-err
+                      'definition hash lock failed after Lean file emission for {one-verdict.name}'
+
+                    locked-verdicts.push
+                      make lean-verdict
+                        bind name, one-verdict.name
+                        bind verdict, 'refused'
+                        bind axioms, make list
+                        bind error, post-hash-err
+
+                    turn next
+
                 fork test
                   or
                     not(nonce-present)
@@ -1039,24 +1107,19 @@ task hold-lean-with
                     turn next
 
                 firm printed-type, checked-signatures.get(one-verdict.name)
-                firm trivial-weakened
-                  or
-                    is-equal(printed-type, 'True')
-                    is-equal(printed-type, 'Unit')
-                flex expected-trivial, false
+                flex sig-matched, false
+                flex expected-sig-text, '<missing>'
 
                 fork test, expected-signatures.has(one-verdict.name)
                   hold
-                    firm src-sig, expected-signatures.get(one-verdict.name)
-                    save expected-trivial
-                      or
-                        is-equal(src-sig, ': True')
-                        is-equal(src-sig, ': Unit')
+                    save expected-sig-text, expected-signatures.get(one-verdict.name)
+                    save sig-matched
+                      verify-theorem-signature(expected-sig-text, printed-type)
 
-                fork test, and(trivial-weakened, not(expected-trivial))
+                fork test, not(sig-matched)
                   hold
                     firm weak-sig
-                      'theorem signature lock failed: {one-verdict.name} weakened to {printed-type}'
+                      'theorem signature lock failed: {one-verdict.name} signature mismatch (expected "{expected-sig-text}", got "{printed-type}")'
 
                     tamper-messages.push weak-sig
                     locked-verdicts.push
@@ -1082,7 +1145,7 @@ task hold-lean-with
                   is-equal(tamper-messages.length, 0)
                   is-unequal(version, '')
                 hold
-                  write-lean-cache(cache-file, cache-key, verdicts)
+                  write-lean-cache(cache-file, cache-key, verdicts, hashes-digest)
 
             case none
               firm nothing, 0

@@ -35,9 +35,13 @@ load @term/base/json
   find format, name format-json
   find from-number
 
+load @term/base/rune
+  find rune-to-text
+
 load ./base
   find data
   find data-entry
+  find data-defect
 
 load ./node
   find integer-text
@@ -287,7 +291,14 @@ task toml-starts-triple, mark private
 # parse a TOML value
 task toml-parse-value, mark private
   take cursor, like toml-cursor
+  take depth, like number, fall 0
   like data
+
+  fork test, is-above(depth, 256)
+    hold
+      halt data-defect
+        bind rule, 'TOML nesting depth exceeded 256'
+        bind line, 0
 
   toml-skip-ws cursor
 
@@ -313,9 +324,9 @@ task toml-parse-value, mark private
           back make text, bind value, toml-parse-literal-string(cursor)
 
   fork test, is-equal(ch, '[')
-    hold back toml-parse-array(cursor)
+    hold back toml-parse-array(cursor, add(depth, 1))
   fork test, is-equal(ch, '\{')
-    hold back toml-parse-inline-table(cursor)
+    hold back toml-parse-inline-table(cursor, add(depth, 1))
 
   # bare scalar token (boolean, integer, float, date-as-text)
   firm start, cursor.pos
@@ -341,6 +352,52 @@ task toml-parse-value, mark private
   firm raw, substring(cursor.src, start, cursor.pos)
   back toml-classify-bare(raw)
 
+task toml-hex-value, mark private
+  take ch, like text
+  like number
+
+  firm c, rune-code-at(ch, 0)
+
+  fork test, and(is-minimum(c, 48), is-maximum(c, 57))
+    hold back subtract(c, 48)
+  fork test, and(is-minimum(c, 65), is-maximum(c, 70))
+    hold back subtract(c, 55)
+  fork test, and(is-minimum(c, 97), is-maximum(c, 102))
+    hold back subtract(c, 87)
+
+  back subtract(0, 1)
+
+task toml-parse-unicode-escape, mark private
+  take cursor, like toml-cursor
+  take width, like number
+  like text
+
+  fork test, is-above(add(cursor.pos, width), cursor.len)
+    hold
+      halt data-defect
+        bind rule, 'truncated TOML unicode escape'
+        bind line, 0
+
+  flex code, 0
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, width)
+    hook hold
+      firm digit, toml-hex-value(rune-at(cursor.src, add(cursor.pos, index)))
+
+      fork test, is-below(digit, 0)
+        hold
+          halt data-defect
+            bind rule, 'invalid hex digit in TOML unicode escape'
+            bind line, 0
+
+      save code, add(multiply(code, 16), digit)
+      save index, add(index, 1)
+
+  save cursor.pos, add(cursor.pos, width)
+  back rune-to-text(code)
+
 # parse basic `"..."` string
 task toml-parse-basic-string, mark private
   take cursor, like toml-cursor
@@ -363,7 +420,16 @@ task toml-parse-basic-string, mark private
         hold
           firm next-ch, rune-at(cursor.src, add(cursor.pos, 1))
           save cursor.pos, add(cursor.pos, 2)
-          save out, concat(out, toml-unescape-char(next-ch))
+
+          fork test, is-equal(next-ch, 'u')
+            hold
+              save out, concat(out, toml-parse-unicode-escape(cursor, 4))
+            miss
+              fork test, is-equal(next-ch, 'U')
+                hold
+                  save out, concat(out, toml-parse-unicode-escape(cursor, 8))
+                miss
+                  save out, concat(out, toml-unescape-char(next-ch))
         miss
           save out, concat(out, ch)
           save cursor.pos, add(cursor.pos, 1)
@@ -422,7 +488,16 @@ task toml-parse-multiline-basic, mark private
                   save cursor.pos, add(cursor.pos, 1)
             miss
               save cursor.pos, add(cursor.pos, 2)
-              save out, concat(out, toml-unescape-char(next-ch))
+
+              fork test, is-equal(next-ch, 'u')
+                hold
+                  save out, concat(out, toml-parse-unicode-escape(cursor, 4))
+                miss
+                  fork test, is-equal(next-ch, 'U')
+                    hold
+                      save out, concat(out, toml-parse-unicode-escape(cursor, 8))
+                    miss
+                      save out, concat(out, toml-unescape-char(next-ch))
         miss
           save out, concat(out, ch)
           save cursor.pos, add(cursor.pos, 1)
@@ -487,6 +562,10 @@ task toml-unescape-char, mark private
   take ch, like text
   like text
 
+  fork test, is-equal(ch, 'b')
+    hold back rune-to-text(8)
+  fork test, is-equal(ch, 'f')
+    hold back rune-to-text(12)
   fork test, is-equal(ch, 'n')
     hold back '\n'
   fork test, is-equal(ch, 'r')
@@ -501,9 +580,11 @@ task toml-unescape-char, mark private
   back ch
 
 # parse TOML array `[ ... ]` (multiline + comments + trailing
-# comma allowed)
+# comma allowed). Guards against zero-progress infinite loops on
+# malformed tokens such as `[ } ]`.
 task toml-parse-array, mark private
   take cursor, like toml-cursor
+  take depth, like number, fall 0
   like data
 
   save cursor.pos, add(cursor.pos, 1)
@@ -524,7 +605,15 @@ task toml-parse-array, mark private
 
           halt
 
-      items.push toml-parse-value(cursor)
+      firm before, cursor.pos
+      items.push toml-parse-value(cursor, depth)
+
+      fork test, is-equal(cursor.pos, before)
+        hold
+          halt data-defect
+            bind rule, 'unexpected token in TOML array'
+            bind line, 0
+
       toml-skip-ws-nl cursor
 
       fork test
@@ -536,9 +625,11 @@ task toml-parse-array, mark private
 
   back make array, bind list, items
 
-# parse TOML inline table `{ a = 1, b.c = "x" }`
+# parse TOML inline table `{ a = 1, b.c = "x" }`. Guards against
+# zero-progress infinite loops on malformed tokens such as `{ ! }`.
 task toml-parse-inline-table, mark private
   take cursor, like toml-cursor
+  take depth, like number, fall 0
   like data
 
   save cursor.pos, add(cursor.pos, 1)
@@ -559,6 +650,7 @@ task toml-parse-inline-table, mark private
 
           halt
 
+      firm before, cursor.pos
       firm key-path, toml-parse-key-path(cursor)
 
       toml-skip-ws cursor
@@ -572,9 +664,19 @@ task toml-parse-inline-table, mark private
 
           toml-skip-ws cursor
 
-          firm val, toml-parse-value(cursor)
+          firm val, toml-parse-value(cursor, depth)
 
           toml-set-path entries, key-path, val
+        miss
+          halt data-defect
+            bind rule, 'expected "=" in TOML inline table'
+            bind line, 0
+
+      fork test, is-equal(cursor.pos, before)
+        hold
+          halt data-defect
+            bind rule, 'unexpected token in TOML inline table'
+            bind line, 0
 
       toml-skip-ws cursor
 
@@ -1212,7 +1314,25 @@ task toml-format-key, mark private
 
   back key
 
-# double-quote a TOML basic string with escapes
+task toml-hex-nibble, mark private
+  take value, like number
+  like text
+
+  firm digits, '0123456789abcdef'
+  firm index, subtract(value, multiply(divide(value, 16), 16))
+  back rune-at(digits, index)
+
+task toml-escape-control, mark private
+  take code, like number
+  like text
+
+  firm high, divide(code, 16)
+  firm low, subtract(code, multiply(high, 16))
+  firm h, toml-hex-nibble(high)
+  firm l, toml-hex-nibble(low)
+  back '\\u00{h}{l}'
+
+# double-quote a TOML basic string with escapes (including control chars)
 task toml-quote-string, mark private
   take value, like text
   like text
@@ -1225,6 +1345,7 @@ task toml-quote-string, mark private
     hook test, is-below(i, n)
     hook hold
       firm ch, rune-at(value, i)
+      firm code, rune-code-at(value, i)
 
       fork test, is-equal(ch, '\\')
         hold
@@ -1234,19 +1355,31 @@ task toml-quote-string, mark private
             hold
               save out, concat(out, '\\"')
             miss
-              fork test, is-equal(ch, '\n')
+              fork test, is-equal(code, 8)
                 hold
-                  save out, concat(out, '\\n')
+                  save out, concat(out, '\\b')
                 miss
-                  fork test, is-equal(ch, '\r')
+                  fork test, is-equal(code, 12)
                     hold
-                      save out, concat(out, '\\r')
+                      save out, concat(out, '\\f')
                     miss
-                      fork test, is-equal(ch, '\t')
+                      fork test, is-equal(ch, '\n')
                         hold
-                          save out, concat(out, '\\t')
+                          save out, concat(out, '\\n')
                         miss
-                          save out, concat(out, ch)
+                          fork test, is-equal(ch, '\r')
+                            hold
+                              save out, concat(out, '\\r')
+                            miss
+                              fork test, is-equal(ch, '\t')
+                                hold
+                                  save out, concat(out, '\\t')
+                                miss
+                                  fork test, or(is-below(code, 32), is-equal(code, 127))
+                                    hold
+                                      save out, concat(out, toml-escape-control(code))
+                                    miss
+                                      save out, concat(out, ch)
 
       save i, add(i, 1)
 

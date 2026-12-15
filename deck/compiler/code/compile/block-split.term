@@ -27,9 +27,13 @@ load @term/base/list
   find list
 
 load @term/base/text
+  find contains
   find starts-with
   find trim
   find trim-start
+
+load @term/base/text/unicode
+  find to-runes
 
 load ../term/hash
   find hash-text
@@ -48,6 +52,11 @@ form block-splitter, mark shared
   # whether a head has been read yet: the lines before the first
   # one belong to it
   link seen-head, like boolean
+  # multiline `text` / `role` / grammar block tracking so
+  # embedded comments and blank lines inside a block scope never
+  # get split off as leading trivia of the next definition
+  link in-verbatim, like boolean
+  link verbatim-indent, like number
 
 task make-block-splitter
   like block-splitter
@@ -57,14 +66,71 @@ task make-block-splitter
       bind lines, make list
       bind start-line, 0
       bind seen-head, false
+      bind in-verbatim, false
+      bind verbatim-indent, 0
+
+task leading-columns, mark private
+  take line, like text
+  like number
+
+  firm runes, to-runes(line)
+  flex at, 0
+  flex cols, 0
+
+  walk test
+    hook test, is-below(at, runes.length)
+    hook hold
+      firm code, get(runes, at)
+
+      fork test, is-equal(code, 32)
+        hold
+          save cols, add(cols, 1)
+          save at, add(at, 1)
+          turn next
+
+      fork test, is-equal(code, 9)
+        hold
+          save cols, add(cols, 4)
+          save at, add(at, 1)
+          turn next
+
+      halt
+
+  back cols
+
+task opens-verbatim-block, mark private
+  take line, like text
+  like boolean
+
+  firm trimmed, trim(line)
+
+  fork test
+    or
+      is-equal(trimmed, 'text')
+      is-equal(trimmed, 'sql')
+      is-equal(trimmed, 'xml')
+      is-equal(trimmed, 'html')
+      is-equal(trimmed, 'latex')
+      is-equal(trimmed, 'query')
+      is-equal(trimmed, 'math')
+      is-equal(trimmed, 'pattern')
+      is-equal(trimmed, 'glob')
+      is-equal(trimmed, 'schedule')
+    hold back true
+
+  back
+    and
+      starts-with(trimmed, 'role ')
+      not(contains(trimmed, ','))
+      not(contains(trimmed, '('))
 
 # a line that starts a definition: at column 0, not blank, not a
-# comment
+# comment (handles CRLF blank lines cleanly)
 task is-head
   take line, like text
   like boolean
 
-  fork test, is-equal(line, '')
+  fork test, is-equal(trim(line), '')
     hold back false
   fork test, starts-with(line, ' ')
     hold back false
@@ -73,13 +139,17 @@ task is-head
 
   back not(starts-with(line, '#'))
 
-# a blank or comment line, which rides forward onto the
-# definition below it
+# a blank or column-0 comment line, which rides forward onto the
+# definition below it (indented comments belong to the block
+# above, especially inside `role shell` / `text` blocks)
 task is-leading-trivia
   take line, like text
   like boolean
 
-  back or(is-equal(trim(line), ''), starts-with(trim-start(line), '#'))
+  fork test, is-equal(trim(line), '')
+    hold back true
+
+  back starts-with(line, '#')
 
 task make-top-block
   take text, like text
@@ -101,8 +171,17 @@ task feed-line
 
   firm done, make list
   firm lines, splitter.lines
+  firm trimmed, trim(line)
 
-  fork test, and(is-head(line), splitter.seen-head)
+  fork test, splitter.in-verbatim
+    hold
+      fork test, is-unequal(trimmed, '')
+        hold
+          fork test, is-maximum(leading-columns(line), splitter.verbatim-indent)
+            hold
+              save splitter.in-verbatim, false
+
+  fork test, and(not(splitter.in-verbatim), and(is-head(line), splitter.seen-head))
     hold
       flex trailing, 0
 
@@ -121,9 +200,14 @@ task feed-line
       save splitter.start-line, add(splitter.start-line, keep)
       save splitter.lines, lines.slice(keep, lines.length)
 
-  fork test, is-head(line)
+  fork test, and(not(splitter.in-verbatim), is-head(line))
     hold
       save splitter.seen-head, true
+
+  fork test, and(not(splitter.in-verbatim), opens-verbatim-block(line))
+    hold
+      save splitter.in-verbatim, true
+      save splitter.verbatim-indent, leading-columns(line)
 
   splitter.lines.push(line)
   back done

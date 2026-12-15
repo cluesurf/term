@@ -1,0 +1,648 @@
+# Analyzed grammar engine for @term/grammar.
+#
+# Provides static unguarded left-recursion rejection, O(N) ASCII
+# substring slicing, bounded packrat memoization, and uniform
+# `parse-outcome` results without depending on `@term/compiler`.
+
+load @term/base/boolean
+  find and
+  find or
+  find not
+
+load @term/base/list
+  find push
+  find get
+  find length
+  find join
+
+load @term/base/maybe
+  find maybe
+  find some
+  find none
+
+load @term/base/result
+  find result
+  find okay
+  find error
+
+load @term/base/text
+  find rune-count
+  find rune-at
+  find rune-code-at
+  find substring
+
+load ./diagnostic
+  find source-span
+  find parse-diagnostic
+  find parse-outcome
+  find make-source-span
+  find make-parse-diagnostic
+  find make-parse-okay
+  find make-parse-failure
+
+form grammar-pattern
+  case match-literal
+    link value, like text
+  case match-range
+    link minimum-code, like number
+    link maximum-code, like number
+  case match-reference
+    link rule-name, like text
+  case match-sequence
+    link items, like list, like grammar-pattern
+  case match-choice
+    link branches, like list, like grammar-pattern
+  case match-optional
+    link inner, like grammar-pattern
+  case match-repeat
+    link inner, like grammar-pattern
+    link minimum-count, like number
+
+form grammar-rule
+  link name, like text
+  link pattern, like grammar-pattern
+
+form grammar-match
+  link rule-name, like text
+  link matched-text, like text
+  link start-offset, like number
+  link end-offset, like number
+  link children, like list, like grammar-match
+
+form memo-slot, mark hide
+  case memo-hit
+    link matched, like grammar-match
+    link next-offset, like number
+  case memo-miss
+
+form match-step, mark hide
+  case step-okay
+    link matched, like grammar-match
+    link next-offset, like number
+  case step-miss
+
+form grammar-engine
+  link start-rule, like text
+  link rules
+    like hash
+      like text
+      like grammar-rule
+  link rule-order, like list, like text
+  link left-recursive-rules, like list, like text
+  link maximum-memo-entries, like number
+
+  task parse
+    take self
+    take source, like text
+    like parse-outcome, like grammar-match
+
+    back run-grammar-engine(self, source)
+
+  task parse-strict
+    take self
+    take source, like text
+    like result
+      like grammar-match
+      like list, like parse-diagnostic
+
+    firm outcome, run-grammar-engine(self, source)
+    back outcome.require()
+
+task is-ascii-text, mark private
+  take value, like text
+  like boolean
+
+  firm total, rune-count(value)
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      fork test, is-above(rune-code-at(value, index), 127)
+        hold back false
+      save index, add(index, 1)
+
+  back true
+
+task pattern-nullable, mark private
+  take pattern, like grammar-pattern
+  like boolean
+
+  sift pattern
+    case match-literal
+      link value
+      back is-equal(rune-count(value), 0)
+    case match-range
+      back false
+    case match-reference
+      back false
+    case match-optional
+      back true
+    case match-repeat
+      link minimum-count
+      back is-equal(minimum-count, 0)
+    case match-sequence
+      link items
+      walk items
+        take item
+        fork test, not(pattern-nullable(item))
+          hold back false
+      back true
+    case match-choice
+      link branches
+      walk branches
+        take branch
+        fork test, pattern-nullable(branch)
+          hold back true
+      back false
+
+task leading-rule-references, mark private
+  take pattern, like grammar-pattern
+  like list, like text
+
+  flex names, make list
+
+  sift pattern
+    case match-reference
+      link rule-name
+      push(names, rule-name)
+    case match-optional
+      link inner
+      walk leading-rule-references(inner)
+        take found
+        push(names, found)
+    case match-repeat
+      link inner
+      walk leading-rule-references(inner)
+        take found
+        push(names, found)
+    case match-choice
+      link branches
+      walk branches
+        take branch
+        walk leading-rule-references(branch)
+          take found
+          push(names, found)
+    case match-sequence
+      link items
+      flex keep-going, true
+      walk items
+        take item
+        fork test, keep-going
+          hold
+            walk leading-rule-references(item)
+              take found
+              push(names, found)
+            fork test, not(pattern-nullable(item))
+              hold save keep-going, false
+    case match-literal
+    case match-range
+
+  back names
+
+task can-reach-left, mark private
+  take target, like text
+  take current, like text
+  take edges
+    like hash
+      like text
+      like list, like text
+  take visited
+    like hash
+      like text
+      like boolean
+  like boolean
+
+  fork test, not(edges.has(current))
+    hold back false
+
+  firm next-rules, edges.get(current)
+
+  walk next-rules
+    take neighbor
+    fork test, is-equal(neighbor, target)
+      hold back true
+    fork test, not(visited.has(neighbor))
+      hold
+        visited.set(neighbor, true)
+        fork test, can-reach-left(target, neighbor, edges, visited)
+          hold back true
+
+  back false
+
+task detect-left-recursive-rules, mark private
+  take rules
+    like hash
+      like text
+      like grammar-rule
+  take rule-order, like list, like text
+  like list, like text
+
+  flex edges
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  walk rule-order
+    take name
+    fork test, rules.has(name)
+      hold
+        firm rule, rules.get(name)
+        edges.set(name, leading-rule-references(rule.pattern))
+
+  flex cycles, make list
+
+  walk rule-order
+    take name
+    flex visited
+      like hash
+        like text
+        like boolean
+      make hash
+    fork test, can-reach-left(name, name, edges, visited)
+      hold push(cycles, name)
+
+  back cycles
+
+task make-grammar-engine
+  take start-rule, like text
+  take rules, like list, like grammar-rule
+  take maximum-memo-entries, like number, fall 131072
+  like grammar-engine
+
+  flex table
+    like hash
+      like text
+      like grammar-rule
+    make hash
+  flex order, make list
+
+  walk rules
+    take rule
+    table.set(rule.name, rule)
+    push(order, rule.name)
+
+  firm cycles, detect-left-recursive-rules(table, order)
+
+  back
+    make grammar-engine
+      bind start-rule, start-rule
+      bind rules, table
+      bind rule-order, order
+      bind left-recursive-rules, cycles
+      bind maximum-memo-entries, maximum-memo-entries
+
+task execute-pattern, mark private
+  take engine, like grammar-engine
+  take source, like text
+  take source-length, like number
+  take ascii-source, like boolean
+  take pattern, like grammar-pattern
+  take offset, like number
+  take memo
+    like hash
+      like text
+      like memo-slot
+  take memo-count, like list, like number
+  take active
+    like hash
+      like text
+      like boolean
+  like match-step
+
+  sift pattern
+    case match-literal
+      link value
+      firm piece-length, rune-count(value)
+      firm end-offset, add(offset, piece-length)
+
+      fork test, is-above(end-offset, source-length)
+        hold back make step-miss
+
+      fork test, and(ascii-source, is-ascii-text(value))
+        hold
+          firm slice-text, substring(source, offset, end-offset)
+          fork test, is-equal(slice-text, value)
+            hold
+              flex empty-children, make list
+              firm matched
+                make grammar-match
+                  bind rule-name, ''
+                  bind matched-text, slice-text
+                  bind start-offset, offset
+                  bind end-offset, end-offset
+                  bind children, empty-children
+              back
+                make step-okay
+                  bind matched, matched
+                  bind next-offset, end-offset
+            miss
+              back make step-miss
+
+      flex index, 0
+      walk test
+        hook test, is-below(index, piece-length)
+        hook hold
+          fork test, not(is-equal(rune-at(source, add(offset, index)), rune-at(value, index)))
+            hold back make step-miss
+          save index, add(index, 1)
+
+      flex empty-children, make list
+      firm matched
+        make grammar-match
+          bind rule-name, ''
+          bind matched-text, value
+          bind start-offset, offset
+          bind end-offset, end-offset
+          bind children, empty-children
+      back
+        make step-okay
+          bind matched, matched
+          bind next-offset, end-offset
+
+    case match-range
+      link minimum-code
+      link maximum-code
+
+      fork test, not(is-below(offset, source-length))
+        hold back make step-miss
+
+      firm code, rune-code-at(source, offset)
+
+      fork test
+        and
+          is-minimum(code, minimum-code)
+          is-maximum(code, maximum-code)
+        hold
+          firm single, rune-at(source, offset)
+          flex empty-children, make list
+          firm matched
+            make grammar-match
+              bind rule-name, ''
+              bind matched-text, single
+              bind start-offset, offset
+              bind end-offset, add(offset, 1)
+              bind children, empty-children
+          back
+            make step-okay
+              bind matched, matched
+              bind next-offset, add(offset, 1)
+        miss
+          back make step-miss
+
+    case match-reference
+      link rule-name
+      firm key, '{rule-name}@{offset}'
+
+      fork test, memo.has(key)
+        hold
+          firm cached, memo.get(key)
+          sift cached
+            case memo-hit
+              link matched
+              link next-offset
+              back
+                make step-okay
+                  bind matched, matched
+                  bind next-offset, next-offset
+            case memo-miss
+              back make step-miss
+
+      fork test, active.has(key)
+        hold back make step-miss
+
+      fork test, not(engine.rules.has(rule-name))
+        hold back make step-miss
+
+      firm target-rule, engine.rules.get(rule-name)
+      active.set(key, true)
+      firm outcome
+        execute-pattern engine, source, source-length, ascii-source, target-rule.pattern, offset, memo, memo-count, active
+      active.remove(key)
+
+      firm current-memo, get(memo-count, 0)
+      firm can-store, is-below(current-memo, engine.maximum-memo-entries)
+
+      sift outcome
+        case step-okay
+          link matched
+          link next-offset
+          firm tagged
+            make grammar-match
+              bind rule-name, rule-name
+              bind matched-text, matched.matched-text
+              bind start-offset, matched.start-offset
+              bind end-offset, matched.end-offset
+              bind children, matched.children
+          fork test, can-store
+            hold
+              firm hit-slot
+                make memo-hit
+                  bind matched, tagged
+                  bind next-offset, next-offset
+              memo.set(key, hit-slot)
+              memo-count.set(0, add(current-memo, 1))
+          back
+            make step-okay
+              bind matched, tagged
+              bind next-offset, next-offset
+        case step-miss
+          fork test, can-store
+            hold
+              firm miss-slot, make memo-miss
+              memo.set(key, miss-slot)
+              memo-count.set(0, add(current-memo, 1))
+          back make step-miss
+
+    case match-sequence
+      link items
+      flex cursor, offset
+      flex parts, make list
+      flex children, make list
+
+      walk items
+        take item
+        firm step
+          execute-pattern engine, source, source-length, ascii-source, item, cursor, memo, memo-count, active
+        sift step
+          case step-okay
+            link matched
+            link next-offset
+            push(parts, matched.matched-text)
+            push(children, matched)
+            save cursor, next-offset
+          case step-miss
+            back make step-miss
+
+      firm matched
+        make grammar-match
+          bind rule-name, ''
+          bind matched-text, join(parts, '')
+          bind start-offset, offset
+          bind end-offset, cursor
+          bind children, children
+      back
+        make step-okay
+          bind matched, matched
+          bind next-offset, cursor
+
+    case match-choice
+      link branches
+      walk branches
+        take branch
+        firm step
+          execute-pattern engine, source, source-length, ascii-source, branch, offset, memo, memo-count, active
+        sift step
+          case step-okay
+            link matched
+            link next-offset
+            back
+              make step-okay
+                bind matched, matched
+                bind next-offset, next-offset
+          case step-miss
+
+      back make step-miss
+
+    case match-optional
+      link inner
+      firm step
+        execute-pattern engine, source, source-length, ascii-source, inner, offset, memo, memo-count, active
+      sift step
+        case step-okay
+          link matched
+          link next-offset
+          back
+            make step-okay
+              bind matched, matched
+              bind next-offset, next-offset
+        case step-miss
+          flex empty-children, make list
+          firm matched
+            make grammar-match
+              bind rule-name, ''
+              bind matched-text, ''
+              bind start-offset, offset
+              bind end-offset, offset
+              bind children, empty-children
+          back
+            make step-okay
+              bind matched, matched
+              bind next-offset, offset
+
+    case match-repeat
+      link inner
+      link minimum-count
+      flex cursor, offset
+      flex count, 0
+      flex parts, make list
+      flex children, make list
+      flex keep-going, true
+
+      walk test
+        hook test, keep-going
+        hook hold
+          firm step
+            execute-pattern engine, source, source-length, ascii-source, inner, cursor, memo, memo-count, active
+          sift step
+            case step-okay
+              link matched
+              link next-offset
+              fork test, is-equal(next-offset, cursor)
+                hold save keep-going, false
+                miss
+                  push(parts, matched.matched-text)
+                  push(children, matched)
+                  save cursor, next-offset
+                  save count, add(count, 1)
+            case step-miss
+              save keep-going, false
+
+      fork test, is-below(count, minimum-count)
+        hold back make step-miss
+
+      firm matched
+        make grammar-match
+          bind rule-name, ''
+          bind matched-text, join(parts, '')
+          bind start-offset, offset
+          bind end-offset, cursor
+          bind children, children
+      back
+        make step-okay
+          bind matched, matched
+          bind next-offset, cursor
+
+task run-grammar-engine
+  take engine, like grammar-engine
+  take source, like text
+  like parse-outcome, like grammar-match
+
+  fork test, is-above(length(engine.left-recursive-rules), 0)
+    hold
+      flex diagnostics, make list
+      firm names, join(engine.left-recursive-rules, ', ')
+      firm span, make-source-span(0, 0, 1, 1)
+      firm err-sev, make severity-error
+      firm no-hint, make none
+      push diagnostics
+        make-parse-diagnostic
+          bind code, 'left-recursion'
+          bind message, 'grammar rejected unguarded left recursion in rules: {names}'
+          bind span, span
+          bind severity, err-sev
+          bind hint, no-hint
+      back make-parse-failure(diagnostics)
+
+  firm source-length, rune-count(source)
+  firm ascii-source, is-ascii-text(source)
+  flex memo
+    like hash
+      like text
+      like memo-slot
+    make hash
+  flex memo-count, make list
+  push(memo-count, 0)
+  flex active
+    like hash
+      like text
+      like boolean
+    make hash
+
+  firm root-pattern, make match-reference, bind rule-name, engine.start-rule
+  firm step
+    execute-pattern engine, source, source-length, ascii-source, root-pattern, 0, memo, memo-count, active
+
+  sift step
+    case step-okay
+      link matched
+      link next-offset
+      fork test, is-equal(next-offset, source-length)
+        hold back make-parse-okay(matched)
+        miss
+          flex diagnostics, make list
+          firm span, make-source-span(next-offset, source-length, 1, add(next-offset, 1))
+          firm err-sev, make severity-error
+          firm no-hint, make none
+          push diagnostics
+            make-parse-diagnostic
+              bind code, 'trailing-input'
+              bind message, 'unexpected trailing input at offset {next-offset}'
+              bind span, span
+              bind severity, err-sev
+              bind hint, no-hint
+          back make-parse-failure(diagnostics)
+    case step-miss
+      flex diagnostics, make list
+      firm span, make-source-span(0, 0, 1, 1)
+      firm err-sev, make severity-error
+      firm no-hint, make none
+      push diagnostics
+        make-parse-diagnostic
+          bind code, 'parse-failed'
+          bind message, 'input did not match start rule "{engine.start-rule}"'
+          bind span, span
+          bind severity, err-sev
+          bind hint, no-hint
+      back make-parse-failure(diagnostics)
