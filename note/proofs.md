@@ -53,13 +53,13 @@ task bounded-sum
   must is-equal back, add(n, n)
   like integer
 
-  save i, 0
-  save total, 0
+  flex i, 0
+  flex total, 0
   walk test
-    must is-equal total, add(i, i)
-    must is-maximum i, n
+    must is-equal(total, add(i, i))
+    must is-maximum(i, n)
     down subtract(n, i)
-    hook test, is-below i, n
+    hook test, is-below(i, n)
     hold
       save i, add(i, 1)
       save total, add(total, 2)
@@ -67,7 +67,7 @@ task bounded-sum
 ```
 
 - **Task `have <cond>`**: assumed in the body, required at every call site (caller satisfies via `fork test`, own `have`, or prior `must`).
-- **Task `must <cond>`**: uses `back` for the returned value, checked at every `back v`. Callers saving `save x, f(args)` inherit `f`'s `must` (with `back` replaced by `x`) unless `args` reads the overwritten `x`.
+- **Task `must <cond>`**: uses `back` for the returned value, checked at every `back v`. Callers binding `firm x, f(args)` or `save x, f(args)` inherit `f`'s `must` (with `back` replaced by `x`) unless `args` reads the overwritten `x`.
 - **Walk `must <inv>`**: checked before loop entry, assumed at turn start, checked at turn end, before every `turn next`, and before every `halt`, then assumed after the loop (together with negated loop condition when no `halt` exits the loop). Loop invariants are never inferred automatically.
 - **Walk or recursive task `down <expr>`**: must be `>= 0` on entry/turn start and strictly smaller at turn end, `turn next`, or recursive self-call.
 

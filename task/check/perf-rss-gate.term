@@ -1,0 +1,958 @@
+# Pure-Term 15-Pair Randomized Perf and Peak-RSS Regression
+# Gate.
+#
+# Runs N paired invocations (default 15) of a baseline command
+# and candidate command with deterministic seed-driven
+# randomized A/B order per pair to cancel thermal and background
+# drift. Measures wall-clock duration via monotonic nanoseconds
+# and peak RSS via `/usr/bin/time -l` (macOS) or
+# `/usr/bin/time -v` (Linux), falling back cleanly to elapsed
+# time if RSS is unavailable. Fails closed (exit 1) when median
+# time regression exceeds 3% or peak RSS regression exceeds 5%.
+#
+# Run via:
+#   sh task/run.sh task/check/perf-rss-gate.term -- perf-rss-gate --self-test
+#   sh task/run.sh task/check/perf-rss-gate.term -- perf-rss-gate --baseline-command "..." --candidate-command "..." --pairs 15
+
+load @term/base/console
+  find log
+  find error
+
+load @term/base/process
+  find exit
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/base/clock
+  find read-nanoseconds
+
+load @term/base/machine
+  find read-platform
+
+load @term/base/environment
+  find directory
+
+load @term/base/file/blocking
+  find exists, name path-exists
+
+load @term/base/bytes
+  find to-text, name bytes-to-text
+
+load @term/base/float
+  find round
+  find to-decimal
+  find to-number
+
+load @term/base/rune
+  find rune-to-text
+
+load @term/base/text
+  find trim
+  find pad-left
+  find replace-all
+
+load @term/base/text/number
+  find parse-integer
+
+load @term/base/pattern
+  find pattern
+  find pattern-match
+  find find-match
+  find match-group
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find set, name list-set
+  find join, name list-join
+  find sort, name list-sort
+
+load @term/base/ordering
+  find ordering
+
+load @term/base/json
+  find make-object
+  find make-array
+  find set-field
+  find push-item
+  find from-text
+  find from-number
+  find from-boolean
+
+load @term/base/json/indent
+  find stringify-indented
+
+# ---- records ----
+
+form single-run-sample
+  link exit-code, like number
+  link elapsed-milliseconds, like float
+  link peak-rss-bytes, like number
+  link error-text, like text
+
+form perf-rss-verdict
+  link passed, like boolean
+  link time-passed, like boolean
+  link rss-passed, like boolean
+  link rss-available, like boolean
+  link pair-count, like number
+  link baseline-median-milliseconds, like float
+  link candidate-median-milliseconds, like float
+  link time-ratio, like float
+  link time-regression-percent, like float
+  link baseline-median-rss-bytes, like float
+  link candidate-median-rss-bytes, like float
+  link rss-ratio, like float
+  link rss-regression-percent, like float
+  link reason, like text
+
+form perf-self-test-report
+  link passed, like boolean
+  link checks-passed, like number
+  link checks-total, like number
+  link failures, like list, like text
+
+# ---- pure statistical, pairing, parsing, and verdict helpers ----
+
+task line-break, mark private
+  like text
+
+  back rune-to-text(10)
+
+task compare-floats, mark private
+  take left, like float
+  take right, like float
+  like ordering
+
+  fork test, is-below(left, right)
+    hold back make less
+  fork test, is-above(left, right)
+    hold back make greater
+
+  back make equal
+
+task round-hundredths, mark private
+  take value, like float
+  like float
+
+  back divide(round(multiply(value, 100.0)), 100.0)
+
+task format-hundredths, mark private
+  take value, like float
+  like text
+
+  flex scaled, to-number(round(multiply(value, 100.0)))
+  flex sign, ''
+
+  fork test, is-below(scaled, 0)
+    hold
+      save sign, '-'
+      save scaled, subtract(0, scaled)
+
+  firm whole, divide(scaled, 100)
+  firm fraction, modulo(scaled, 100)
+  firm padded, pad-left('{fraction}', 2, '0')
+
+  back '{sign}{whole}.{padded}'
+
+task format-signed-percent, mark private
+  take value, like float
+  like text
+
+  firm formatted, format-hundredths(value)
+
+  fork test, is-minimum(value, 0.0)
+    hold back '+{formatted}%'
+
+  back '{formatted}%'
+
+# Compute the median of a list of floating-point samples (0.0
+# for empty input).
+task compute-median
+  take values, like list, like float
+  like float
+
+  firm count, values.length
+
+  fork test, is-equal(count, 0)
+    hold back 0.0
+
+  firm sorted, list-sort(values, compare-floats)
+  firm middle, divide(count, 2)
+
+  fork test, is-equal(modulo(count, 2), 1)
+    hold back list-get(sorted, middle)
+
+  firm lower-value, list-get(sorted, subtract(middle, 1))
+  firm upper-value, list-get(sorted, middle)
+
+  back divide(add(lower-value, upper-value), 2.0)
+
+# Generate a deterministic randomized A/B execution order for N
+# pairs from seed. Each entry is either 'baseline-first' or
+# 'candidate-first'.
+task generate-paired-order
+  take pair-count, like number
+  take seed, like number
+  like list, like text
+
+  flex order, make list
+
+  fork test, is-maximum(pair-count, 0)
+    hold back order
+
+  flex normalized-seed, seed
+
+  fork test, is-below(normalized-seed, 0)
+    hold
+      save normalized-seed, subtract(0, normalized-seed)
+
+  flex state, add(modulo(normalized-seed, 2147483646), 1)
+  flex baseline-first-count, 0
+  flex candidate-first-count, 0
+  flex pair-index, 0
+
+  walk test
+    hook test, is-below(pair-index, pair-count)
+    hook hold
+      save state, modulo(multiply(state, 48271), 2147483647)
+      firm high-bit, modulo(divide(state, 65536), 2)
+
+      fork test, is-equal(high-bit, 0)
+        hold
+          order.push('baseline-first')
+
+          save baseline-first-count, add(baseline-first-count, 1)
+        miss
+          order.push('candidate-first')
+
+          save candidate-first-count, add(candidate-first-count, 1)
+
+      save pair-index, add(pair-index, 1)
+
+  # Ensure multi-pair schedules always exercise both A-first and
+  # B-first orderings.
+  fork test, is-minimum(pair-count, 2)
+    hold
+      firm flip-index, modulo(normalized-seed, pair-count)
+
+      fork test, is-equal(baseline-first-count, 0)
+        hold
+          list-set order, flip-index, 'baseline-first'
+        miss
+          fork test, is-equal(candidate-first-count, 0)
+            hold
+              list-set order, flip-index, 'candidate-first'
+
+  back order
+
+task unwrap-pattern-group, mark private
+  take matched, like pattern-match
+  take group-index, like number
+  like text
+
+  sift match-group(matched, group-index)
+    case some
+      back value
+    case none
+      back ''
+
+task extract-integer-by-pattern, mark private
+  take body, like text
+  take expression, like text
+  like number
+
+  firm compiled, make pattern, bind text, expression
+
+  sift find-match(compiled, body)
+    case none
+      back 0
+
+    case some
+      firm raw-digits, trim(replace-all(unwrap-pattern-group(value, 1), ',', ''))
+      flex parsed, 0
+
+      fork
+        mark unsafe
+        save parsed, parse-integer(raw-digits, 10)
+
+      halt take
+        take _problem
+        save parsed, 0
+
+      back parsed
+
+# Parse peak resident set size in bytes from `/usr/bin/time -l`
+# (macOS) or `/usr/bin/time -v` (Linux). Returns 0 when RSS data
+# is unavailable.
+task parse-peak-rss-bytes
+  take platform-name, like text
+  take time-output, like text
+  like number
+
+  fork test, is-equal(platform-name, 'darwin')
+    hold
+      firm darwin-bytes
+        extract-integer-by-pattern(time-output, '(\d+)\s+maximum resident set size')
+
+      fork test, is-above(darwin-bytes, 0)
+        hold back darwin-bytes
+
+      back 0
+
+  fork test, is-equal(platform-name, 'linux')
+    hold
+      firm linux-kilobytes
+        extract-integer-by-pattern time-output
+          'Maximum resident set size [(]kbytes[)]:\s*(\d+)'
+
+      fork test, is-above(linux-kilobytes, 0)
+        hold back multiply(linux-kilobytes, 1024)
+
+      back 0
+
+  firm auto-darwin-bytes
+    extract-integer-by-pattern(time-output, '(\d+)\s+maximum resident set size')
+
+  fork test, is-above(auto-darwin-bytes, 0)
+    hold back auto-darwin-bytes
+
+  firm auto-linux-kilobytes
+    extract-integer-by-pattern time-output
+      'Maximum resident set size [(]kbytes[)]:\s*(\d+)'
+
+  fork test, is-above(auto-linux-kilobytes, 0)
+    hold back multiply(auto-linux-kilobytes, 1024)
+
+  back 0
+
+# Evaluate paired timing and peak RSS distributions against
+# regression thresholds. Fails closed when time regression
+# exceeds maximum-time-regression-percent or peak RSS regression
+# exceeds maximum-rss-regression-percent.
+task evaluate-perf-rss-verdict
+  take baseline-times-milliseconds, like list, like float
+  take candidate-times-milliseconds, like list, like float
+  take baseline-rss-bytes, like list, like number
+  take candidate-rss-bytes, like list, like number
+  take maximum-time-regression-percent, like float
+  take maximum-rss-regression-percent, like float
+  like perf-rss-verdict
+
+  flex pair-count, baseline-times-milliseconds.length
+
+  fork test, is-below(candidate-times-milliseconds.length, pair-count)
+    hold
+      save pair-count, candidate-times-milliseconds.length
+
+  firm baseline-median-time, compute-median(baseline-times-milliseconds)
+  firm candidate-median-time, compute-median(candidate-times-milliseconds)
+
+  fork test
+    or
+      is-equal(pair-count, 0)
+      is-maximum(baseline-median-time, 0.0)
+    hold
+      back
+        make perf-rss-verdict
+          bind passed, false
+          bind time-passed, false
+          bind rss-passed, false
+          bind rss-available, false
+          bind pair-count, pair-count
+          bind baseline-median-milliseconds, baseline-median-time
+          bind candidate-median-milliseconds, candidate-median-time
+          bind time-ratio, 0.0
+          bind time-regression-percent, 0.0
+          bind baseline-median-rss-bytes, 0.0
+          bind candidate-median-rss-bytes, 0.0
+          bind rss-ratio, 0.0
+          bind rss-regression-percent, 0.0
+          bind reason, 'missing or non-positive baseline timing samples'
+
+  firm time-ratio, divide(candidate-median-time, baseline-median-time)
+  firm time-regression, multiply(subtract(time-ratio, 1.0), 100.0)
+  firm time-passed, is-maximum(time-regression, maximum-time-regression-percent)
+  flex positive-baseline-rss, make list
+
+  walk baseline-rss-bytes
+    take rss-value
+
+    fork test, is-above(rss-value, 0)
+      hold
+        positive-baseline-rss.push(to-decimal(rss-value))
+
+  flex positive-candidate-rss, make list
+
+  walk candidate-rss-bytes
+    take rss-value
+
+    fork test, is-above(rss-value, 0)
+      hold
+        positive-candidate-rss.push(to-decimal(rss-value))
+
+  flex rss-available, false
+  flex baseline-median-rss, 0.0
+  flex candidate-median-rss, 0.0
+  flex rss-ratio, 1.0
+  flex rss-regression, 0.0
+  flex rss-passed, true
+
+  fork test
+    and
+      is-above(positive-baseline-rss.length, 0)
+      is-above(positive-candidate-rss.length, 0)
+    hold
+      save baseline-median-rss, compute-median(positive-baseline-rss)
+      save candidate-median-rss, compute-median(positive-candidate-rss)
+
+      fork test
+        and
+          is-above(baseline-median-rss, 0.0)
+          is-above(candidate-median-rss, 0.0)
+        hold
+          save rss-available, true
+          save rss-ratio, divide(candidate-median-rss, baseline-median-rss)
+          save rss-regression, multiply(subtract(rss-ratio, 1.0), 100.0)
+          save rss-passed, is-maximum(rss-regression, maximum-rss-regression-percent)
+
+  firm overall-passed, and(time-passed, rss-passed)
+  flex reasons, make list
+
+  fork test, not(time-passed)
+    hold
+      reasons.push 'median time regression {format-signed-percent(time-regression)} exceeds limit +{format-hundredths(maximum-time-regression-percent)}%'
+
+  fork test, not(rss-passed)
+    hold
+      reasons.push 'median peak RSS regression {format-signed-percent(rss-regression)} exceeds limit +{format-hundredths(maximum-rss-regression-percent)}%'
+
+  flex reason-text, 'within time and peak RSS budgets'
+
+  fork test, is-above(reasons.length, 0)
+    hold
+      save reason-text, list-join(reasons, '; ')
+    miss
+      fork test, not(rss-available)
+        hold
+          save reason-text, 'within time budget (peak RSS unavailable on this platform)'
+
+  back
+    make perf-rss-verdict
+      bind passed, overall-passed
+      bind time-passed, time-passed
+      bind rss-passed, rss-passed
+      bind rss-available, rss-available
+      bind pair-count, pair-count
+      bind baseline-median-milliseconds, baseline-median-time
+      bind candidate-median-milliseconds, candidate-median-time
+      bind time-ratio, time-ratio
+      bind time-regression-percent, time-regression
+      bind baseline-median-rss-bytes, baseline-median-rss
+      bind candidate-median-rss-bytes, candidate-median-rss
+      bind rss-ratio, rss-ratio
+      bind rss-regression-percent, rss-regression
+      bind reason, reason-text
+
+# ---- live command execution with monotonic clock and peak RSS ----
+
+task measure-shell-command-once, mark private
+  take command-line, like text
+  take working-directory, like text
+  like single-run-sample
+
+  firm platform-name, read-platform()
+
+  flex executable, '/bin/sh'
+  flex arguments, make list
+
+  fork test, is-equal(platform-name, 'win32')
+    hold
+      save executable, 'cmd'
+
+      arguments.push('/c')
+      arguments.push(command-line)
+    miss
+      fork test
+        and
+          is-equal(platform-name, 'darwin')
+          path-exists('/usr/bin/time')
+        hold
+          save executable, '/usr/bin/time'
+
+          arguments.push('-l')
+          arguments.push('/bin/sh')
+          arguments.push('-c')
+          arguments.push(command-line)
+        miss
+          fork test
+            and
+              is-equal(platform-name, 'linux')
+              path-exists('/usr/bin/time')
+            hold
+              save executable, '/usr/bin/time'
+
+              arguments.push('-v')
+              arguments.push('/bin/sh')
+              arguments.push('-c')
+              arguments.push(command-line)
+            miss
+              arguments.push('-c')
+              arguments.push(command-line)
+
+  firm started-nanoseconds, read-nanoseconds()
+
+  flex exit-code, -1
+  flex stderr-text, ''
+  flex stdout-text, ''
+  flex spawn-error, ''
+
+  fork
+    mark unsafe
+    firm ran, run-wait(executable, arguments, '', working-directory)
+    save exit-code, ran.code
+    save stdout-text, bytes-to-text(ran.output)
+    save stderr-text, bytes-to-text(ran.error)
+
+  halt take
+    take problem
+    save exit-code, -1
+    save spawn-error, problem.note
+
+  firm elapsed-nanoseconds, subtract(read-nanoseconds(), started-nanoseconds)
+  firm elapsed-milliseconds, divide(to-decimal(elapsed-nanoseconds), 1000000.0)
+  firm combined-output, '{stdout-text}{line-break()}{stderr-text}'
+  firm peak-rss-bytes, parse-peak-rss-bytes(platform-name, combined-output)
+  flex error-summary, spawn-error
+
+  fork test
+    and
+      is-equal(error-summary, '')
+      is-unequal(exit-code, 0)
+    hold
+      save error-summary, trim(stderr-text)
+
+  back
+    make single-run-sample
+      bind exit-code, exit-code
+      bind elapsed-milliseconds, elapsed-milliseconds
+      bind peak-rss-bytes, peak-rss-bytes
+      bind error-text, error-summary
+
+# ---- built-in deterministic self-test ----
+
+task repeat-float-samples, mark private
+  take value, like float
+  take count, like number
+  like list, like float
+
+  flex samples, make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      samples.push(value)
+
+      save index, add(index, 1)
+
+  back samples
+
+task repeat-integer-samples, mark private
+  take value, like number
+  take count, like number
+  like list, like number
+
+  flex samples, make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      samples.push(value)
+
+      save index, add(index, 1)
+
+  back samples
+
+task run-perf-rss-self-test
+  take seed, like number
+  like perf-self-test-report
+
+  flex failures, make list
+  flex total-checks, 0
+
+  # 1. Median on odd and even unsorted lists
+  save total-checks, add(total-checks, 1)
+  flex odd-list, make list
+
+  odd-list.push(30.0)
+  odd-list.push(10.0)
+  odd-list.push(20.0)
+  odd-list.push(50.0)
+  odd-list.push(40.0)
+
+  flex even-list, make list
+
+  even-list.push(40.0)
+  even-list.push(10.0)
+  even-list.push(30.0)
+  even-list.push(20.0)
+
+  fork test
+    or
+      is-unequal(compute-median(odd-list), 30.0)
+      is-unequal(compute-median(even-list), 25.0)
+    hold
+      failures.push('median calculation mismatch')
+
+  # 2. Seeded randomized A/B order is deterministic and mixed across 15 pairs
+  save total-checks, add(total-checks, 1)
+  firm first-order, generate-paired-order(15, seed)
+  firm second-order, generate-paired-order(15, seed)
+
+  flex has-baseline-first, false
+  flex has-candidate-first, false
+
+  walk first-order
+    take slot-order
+
+    fork test, is-equal(slot-order, 'baseline-first')
+      hold
+        save has-baseline-first, true
+
+    fork test, is-equal(slot-order, 'candidate-first')
+      hold
+        save has-candidate-first, true
+
+  fork test
+    or
+      is-unequal(first-order.length, 15)
+      or(is-unequal(list-join(first-order, ','), list-join(second-order, ',')), or(not(has-baseline-first), not(has-candidate-first)))
+    hold
+      failures.push('deterministic paired order check failed')
+
+  # 3. macOS and Linux `/usr/bin/time` RSS parsing
+  save total-checks, add(total-checks, 1)
+  firm darwin-sample
+    '        0.04 real         0.02 user         0.01 sys{line-break()}             2113536  maximum resident set size{line-break()}'
+  firm linux-sample
+    '\tUser time (seconds): 0.02{line-break()}\tMaximum resident set size (kbytes): 2064{line-break()}'
+  firm parsed-darwin, parse-peak-rss-bytes('darwin', darwin-sample)
+  firm parsed-linux, parse-peak-rss-bytes('linux', linux-sample)
+  firm parsed-missing, parse-peak-rss-bytes('auto', 'no rss telemetry present')
+
+  fork test
+    or
+      is-unequal(parsed-darwin, 2113536)
+      or(is-unequal(parsed-linux, 2113536), is-unequal(parsed-missing, 0))
+    hold
+      failures.push 'peak RSS parser mismatch (darwin={parsed-darwin}, linux={parsed-linux}, missing={parsed-missing})'
+
+  # 4. Passing verdict (+2.5% time, +4.0% RSS within 3% / 5% budgets)
+  save total-checks, add(total-checks, 1)
+  firm pass-verdict
+    evaluate-perf-rss-verdict repeat-float-samples(100.0, 15)
+      repeat-float-samples(102.5, 15)
+      repeat-integer-samples(10000000, 15)
+      repeat-integer-samples(10400000, 15)
+      3.0
+      5.0
+
+  fork test
+    or
+      not(pass-verdict.passed)
+      or(not(pass-verdict.time-passed), not(pass-verdict.rss-passed))
+    hold
+      failures.push('expected +2.5% time / +4.0% RSS to pass')
+
+  # 5. Failing verdict on >3% time regression (+4.2% time, +1.0% RSS)
+  save total-checks, add(total-checks, 1)
+  firm time-fail-verdict
+    evaluate-perf-rss-verdict repeat-float-samples(100.0, 15)
+      repeat-float-samples(104.2, 15)
+      repeat-integer-samples(10000000, 15)
+      repeat-integer-samples(10100000, 15)
+      3.0
+      5.0
+
+  fork test
+    or
+      time-fail-verdict.passed
+      or(time-fail-verdict.time-passed, not(time-fail-verdict.rss-passed))
+    hold
+      failures.push('expected +4.2% time regression to fail closed')
+
+  # 6. Failing verdict on >5% peak RSS regression (+1.0% time, +6.1% RSS)
+  save total-checks, add(total-checks, 1)
+  firm rss-fail-verdict
+    evaluate-perf-rss-verdict repeat-float-samples(100.0, 15)
+      repeat-float-samples(101.0, 15)
+      repeat-integer-samples(10000000, 15)
+      repeat-integer-samples(10610000, 15)
+      3.0
+      5.0
+
+  fork test
+    or
+      rss-fail-verdict.passed
+      or(not(rss-fail-verdict.time-passed), rss-fail-verdict.rss-passed)
+    hold
+      failures.push('expected +6.1% RSS regression to fail closed')
+
+  back
+    make perf-self-test-report
+      bind passed, is-equal(failures.length, 0)
+      bind checks-passed, subtract(total-checks, failures.length)
+      bind checks-total, total-checks
+      bind failures, failures
+
+# ---- CLI command ----
+
+task perf-rss-gate-command
+  take pairs, like number
+  take seed, like number
+  take max-time-regression-percent, like number
+  take max-rss-regression-percent, like number
+  take baseline-command, like text
+  take candidate-command, like text
+  take self-test, like boolean
+  take json, like boolean
+  like void
+
+  firm trimmed-baseline, trim(baseline-command)
+  firm trimmed-candidate, trim(candidate-command)
+  firm both-empty
+    and
+      is-equal(trimmed-baseline, '')
+      is-equal(trimmed-candidate, '')
+
+  fork test, or(self-test, both-empty)
+    hold
+      firm report, run-perf-rss-self-test(seed)
+
+      fork test, json
+        hold
+          flex failure-array, make-array()
+
+          walk report.failures
+            take failure-item
+            save failure-array, push-item(failure-array, from-text(failure-item))
+
+          flex payload, make-object()
+          save payload, set-field(payload, 'mode', from-text('self-test'))
+          save payload, set-field(payload, 'ok', from-boolean(report.passed))
+          save payload, set-field(payload, 'seed', from-number(seed))
+          save payload
+            set-field(payload, 'checksPassed', from-number(report.checks-passed))
+          save payload
+            set-field(payload, 'checksTotal', from-number(report.checks-total))
+          save payload, set-field(payload, 'failures', failure-array)
+
+          log stringify-indented(payload, 2)
+        miss
+          walk report.failures
+            take failure-item
+            error 'FAIL  {failure-item}'
+
+          log 'term perf-rss-gate self-test: {report.checks-passed}/{report.checks-total} checks passed (seed {seed})'
+
+      fork test, not(report.passed)
+        hold
+          exit 1
+
+      back
+
+  fork test
+    or
+      is-equal(trimmed-baseline, '')
+      is-equal(trimmed-candidate, '')
+    hold
+      error 'term perf-rss-gate: both --baseline-command and --candidate-command are required for live paired runs (or pass --self-test)'
+      exit 2
+
+  fork test, is-maximum(pairs, 0)
+    hold
+      error 'term perf-rss-gate: --pairs must be a positive integer'
+      exit 2
+
+  firm working-directory, directory()
+  firm schedule, generate-paired-order(pairs, seed)
+
+  flex baseline-times, make list
+  flex candidate-times, make list
+  flex baseline-rss, make list
+  flex candidate-rss, make list
+  firm pair-total, schedule.length
+  flex pair-index, 0
+
+  walk test
+    hook test, is-below(pair-index, pair-total)
+    hook hold
+      firm pair-order, list-get(schedule, pair-index)
+      flex baseline-sample
+        make single-run-sample
+          bind exit-code, 0
+          bind elapsed-milliseconds, 0.0
+          bind peak-rss-bytes, 0
+          bind error-text, ''
+      flex candidate-sample
+        make single-run-sample
+          bind exit-code, 0
+          bind elapsed-milliseconds, 0.0
+          bind peak-rss-bytes, 0
+          bind error-text, ''
+
+      fork test, is-equal(pair-order, 'baseline-first')
+        hold
+          save baseline-sample
+            measure-shell-command-once(trimmed-baseline, working-directory)
+          save candidate-sample
+            measure-shell-command-once(trimmed-candidate, working-directory)
+        miss
+          save candidate-sample
+            measure-shell-command-once(trimmed-candidate, working-directory)
+          save baseline-sample
+            measure-shell-command-once(trimmed-baseline, working-directory)
+
+      fork test, is-unequal(baseline-sample.exit-code, 0)
+        hold
+          error 'term perf-rss-gate: baseline command failed on pair {add(pair-index, 1)} with exit {baseline-sample.exit-code}: {baseline-sample.error-text}'
+          exit 1
+
+      fork test, is-unequal(candidate-sample.exit-code, 0)
+        hold
+          error 'term perf-rss-gate: candidate command failed on pair {add(pair-index, 1)} with exit {candidate-sample.exit-code}: {candidate-sample.error-text}'
+          exit 1
+
+      baseline-times.push(baseline-sample.elapsed-milliseconds)
+      candidate-times.push(candidate-sample.elapsed-milliseconds)
+      baseline-rss.push(baseline-sample.peak-rss-bytes)
+      candidate-rss.push(candidate-sample.peak-rss-bytes)
+
+      save pair-index, add(pair-index, 1)
+
+  firm verdict
+    evaluate-perf-rss-verdict baseline-times
+      candidate-times
+      baseline-rss
+      candidate-rss
+      to-decimal(max-time-regression-percent)
+      to-decimal(max-rss-regression-percent)
+
+  fork test, json
+    hold
+      flex order-array, make-array()
+
+      walk schedule
+        take entry
+        save order-array, push-item(order-array, from-text(entry))
+
+      flex payload, make-object()
+      save payload, set-field(payload, 'ok', from-boolean(verdict.passed))
+      save payload, set-field(payload, 'pairs', from-number(verdict.pair-count))
+      save payload, set-field(payload, 'seed', from-number(seed))
+      save payload, set-field(payload, 'timePassed', from-boolean(verdict.time-passed))
+      save payload, set-field(payload, 'rssPassed', from-boolean(verdict.rss-passed))
+      save payload
+        set-field(payload, 'rssAvailable', from-boolean(verdict.rss-available))
+      save payload
+        set-field payload
+          'baselineMedianMilliseconds'
+          from-number(round-hundredths(verdict.baseline-median-milliseconds))
+      save payload
+        set-field payload
+          'candidateMedianMilliseconds'
+          from-number(round-hundredths(verdict.candidate-median-milliseconds))
+      save payload
+        set-field payload
+          'timeRegressionPercent'
+          from-number(round-hundredths(verdict.time-regression-percent))
+      save payload
+        set-field payload
+          'baselineMedianRssBytes'
+          from-number(round-hundredths(verdict.baseline-median-rss-bytes))
+      save payload
+        set-field payload
+          'candidateMedianRssBytes'
+          from-number(round-hundredths(verdict.candidate-median-rss-bytes))
+      save payload
+        set-field payload
+          'rssRegressionPercent'
+          from-number(round-hundredths(verdict.rss-regression-percent))
+      save payload
+        set-field payload
+          'maxTimeRegressionPercent'
+          from-number(max-time-regression-percent)
+      save payload
+        set-field payload
+          'maxRssRegressionPercent'
+          from-number(max-rss-regression-percent)
+      save payload, set-field(payload, 'reason', from-text(verdict.reason))
+      save payload, set-field(payload, 'schedule', order-array)
+
+      log stringify-indented(payload, 2)
+    miss
+      log 'term perf-rss-gate: {verdict.pair-count} randomized pairs (seed {seed})'
+      log '  time: baseline {format-hundredths(verdict.baseline-median-milliseconds)} ms vs candidate {format-hundredths(verdict.candidate-median-milliseconds)} ms ({format-signed-percent(verdict.time-regression-percent)}, limit +{max-time-regression-percent}%)'
+
+      fork test, verdict.rss-available
+        hold
+          log '  rss:  baseline {format-hundredths(verdict.baseline-median-rss-bytes)} B vs candidate {format-hundredths(verdict.candidate-median-rss-bytes)} B ({format-signed-percent(verdict.rss-regression-percent)}, limit +{max-rss-regression-percent}%)'
+        miss
+          log '  rss:  unavailable on this platform (elapsed time gate applied)'
+
+      fork test, verdict.passed
+        hold
+          log 'ok    term perf-rss-gate: {verdict.reason}'
+        miss
+          error 'FAIL  term perf-rss-gate: {verdict.reason}'
+
+  fork test, not(verdict.passed)
+    hold
+      exit 1
+
+# Run a 15-pair randomized perf and peak-RSS regression gate
+hook perf-rss-gate
+  # Number of randomized A/B pairs to execute
+  take pairs
+    like number
+    bind code 15
+
+  # Deterministic seed controlling per-pair A/B execution order
+  take seed
+    like number
+    bind code 20261214
+
+  # Maximum allowed median wall-time regression percent
+  take max-time-regression-percent
+    like number
+    bind code 3
+
+  # Maximum allowed median peak RSS regression percent
+  take max-rss-regression-percent
+    like number
+    bind code 5
+
+  # Shell command for the baseline build
+  take baseline-command
+    like text
+    bind ''
+
+  # Shell command for the candidate build
+  take candidate-command
+    like text
+    bind ''
+
+  # Run the deterministic statistical and parser self-test
+  take self-test
+    like boolean
+    bind code false
+
+  # Emit JSON report instead of plain text
+  take json
+    like boolean
+    bind code false
+
+  task perf-rss-gate-command
