@@ -1,0 +1,775 @@
+# Stage 1 multi-signal profiler data model, telemetry parsers,
+# hotspot aggregation, and optimization target ranking.
+mark stable
+
+load @term/base/float
+  find to-decimal
+  find to-number
+
+load @term/base/hash
+  find get-or
+  find has
+  find hash
+  find keys
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find split
+  find trim
+
+load @term/base/text/number
+  find read-number
+
+# Hardware PMU counter sample mapped back to a TIR region and
+# source span (Linux perf or macOS kperf / Instruments).
+form pmu-sample
+  link region-identifier, like text
+  link symbol, like text
+  link location, like text
+  link cycles, like number
+  link instructions, like number
+  link l1-dcache-load-misses, like number
+  link llc-load-misses, like number
+  link branch-misses, like number
+  link dtlb-load-misses, like number
+  link sample-count, like number
+
+# Coz-style causal throughput profiling measurement indicating
+# end-to-end speedup from a virtual speedup on one region.
+form coz-causal-speedup
+  link region-identifier, like text
+  link symbol, like text
+  link location, like text
+  link virtual-speedup-percent, like number
+  link end-to-end-speedup-percent, like number
+  link critical-path-weight, like number
+
+# V8 / Node deoptimization, megamorphic IC, or holey array event
+# captured via --trace-opt / --trace-deopt / --trace-ic.
+form v8-deopt-event
+  link symbol, like text
+  link location, like text
+  link reason, like text
+  link bailout-kind, like text
+  link occurrence-count, like number
+  link is-megamorphic, like boolean
+  link is-holey-array, like boolean
+
+# Structured optimization remark emitted by LLVM (-Rpass-missed)
+# or Term's own passes (term build --remarks).
+form llvm-opt-remark
+  link pass-name, like text
+  link status, like text
+  link symbol, like text
+  link location, like text
+  link reason, like text
+  link blocker, like text
+  link estimated-impact, like text
+  link actionable-hint, like text
+
+# Swift ARC retain/release/autorelease traffic counter per
+# symbol.
+form swift-arc-event
+  link symbol, like text
+  link location, like text
+  link retain-count, like number
+  link release-count, like number
+  link autorelease-count, like number
+
+# Kotlin / JVM Flight Recorder and PrintInlining diagnostic
+# event.
+form kotlin-jfr-event
+  link symbol, like text
+  link location, like text
+  link bytecode-size, like number
+  link inlining-limit, like number
+  link is-inlined, like boolean
+  link boxed-allocations, like number
+  link reason, like text
+
+# Automated baseline assembly comparison between emitted Term
+# code and an idiomatic hand-written target reference
+# implementation.
+form assembly-diff-entry
+  link symbol, like text
+  link target, like text
+  link term-instructions, like number
+  link idiom-instructions, like number
+  link term-branches, like number
+  link idiom-branches, like number
+  link term-allocations, like number
+  link idiom-allocations, like number
+
+# Complete multi-signal heat profile for a program on one
+# target.
+form heat-profile
+  link program-name, like text
+  link target, like text
+  link pmu-samples, like list, like pmu-sample
+  link causal-speedups, like list, like coz-causal-speedup
+  link v8-deopts, like list, like v8-deopt-event
+  link llvm-remarks, like list, like llvm-opt-remark
+  link swift-arc-events, like list, like swift-arc-event
+  link kotlin-jfr-events, like list, like kotlin-jfr-event
+  link assembly-diffs, like list, like assembly-diff-entry
+
+# Primary performance bottleneck classification for a hot
+# region.
+form bottleneck-class
+  case compute-bound
+  case cache-bound
+  case branch-bound
+  case allocation-bound
+  case deopt-bound
+  case inlining-bound
+  case critical-path
+
+# Unified per-symbol hotspot aggregation across all profiler
+# feeds.
+form hotspot-summary
+  link region-identifier, like text
+  link symbol, like text
+  link location, like text
+  link total-cycles, like number
+  link total-instructions, like number
+  link instructions-per-cycle, like float
+  link total-llc-misses, like number
+  link total-branch-misses, like number
+  link causal-weight, like number
+  link deopt-count, like number
+  link arc-traffic, like number
+  link boxed-allocations, like number
+  link missed-remark-count, like number
+  link assembly-gap-percent, like number
+  link bottleneck, like bottleneck-class
+
+# Prioritized optimization discovery ticket produced from
+# hotspots.
+form ranked-optimization-target
+  link rank, like number
+  link priority-score, like number
+  link summary, like hotspot-summary
+  link recommended-generator, like text
+
+# Construct an empty multi-signal heat profile for one target.
+task empty-heat-profile
+  take program-name, like text
+  take target, like text
+  like heat-profile
+
+  back
+    make heat-profile
+      bind program-name, program-name
+      bind target, target
+      bind pmu-samples, make list
+      bind causal-speedups, make list
+      bind v8-deopts, make list
+      bind llvm-remarks, make list
+      bind swift-arc-events, make list
+      bind kotlin-jfr-events, make list
+      bind assembly-diffs, make list
+
+# Parse an integer field safely, falling back to `fallback`.
+task parse-number-or, mark private
+  take source, like text
+  take fallback, like number
+  like number
+
+  firm parsed, read-number(trim(source))
+
+  sift parsed
+    case some
+      back to-number(parsed.value)
+    case none
+      back fallback
+
+# Parse one comma-separated PMU telemetry line into a
+# `pmu-sample`. Format:
+# region,symbol,location,cycles,instructions,l1,llc,branch,dtlb,samples
+task parse-pmu-line
+  take line, like text
+  like maybe, head pmu-sample
+
+  firm cleaned, trim(line)
+
+  fork test, is-equal(cleaned, '')
+    hold back make none
+
+  firm parts, split(cleaned, ',')
+
+  fork test, is-below(parts.length, 10)
+    hold back make none
+
+  back
+    make some
+      bind value
+        make pmu-sample
+          bind region-identifier, trim(get(parts, 0))
+          bind symbol, trim(get(parts, 1))
+          bind location, trim(get(parts, 2))
+          bind cycles, parse-number-or(get(parts, 3), 0)
+          bind instructions, parse-number-or(get(parts, 4), 0)
+          bind l1-dcache-load-misses, parse-number-or(get(parts, 5), 0)
+          bind llc-load-misses, parse-number-or(get(parts, 6), 0)
+          bind branch-misses, parse-number-or(get(parts, 7), 0)
+          bind dtlb-load-misses, parse-number-or(get(parts, 8), 0)
+          bind sample-count, parse-number-or(get(parts, 9), 1)
+
+# Parse one pipe-separated optimization remark record into
+# `llvm-opt-remark`. Format:
+# pass|status|symbol|location|reason|blocker|impact|hint
+task parse-llvm-remark-line
+  take line, like text
+  like maybe, head llvm-opt-remark
+
+  firm cleaned, trim(line)
+
+  fork test, is-equal(cleaned, '')
+    hold back make none
+
+  firm parts, split(cleaned, '|')
+
+  fork test, is-below(parts.length, 8)
+    hold back make none
+
+  back
+    make some
+      bind value
+        make llvm-opt-remark
+          bind pass-name, trim(get(parts, 0))
+          bind status, trim(get(parts, 1))
+          bind symbol, trim(get(parts, 2))
+          bind location, trim(get(parts, 3))
+          bind reason, trim(get(parts, 4))
+          bind blocker, trim(get(parts, 5))
+          bind estimated-impact, trim(get(parts, 6))
+          bind actionable-hint, trim(get(parts, 7))
+
+# Compute instructions per cycle safely without dividing by
+# zero.
+task compute-instructions-per-cycle
+  take cycles, like number
+  take instructions, like number
+  like float
+
+  fork test, is-maximum(cycles, 0)
+    hold back 0.0
+
+  back divide(to-decimal(instructions), to-decimal(cycles))
+
+# Compute percentage instruction overhead over an idiomatic
+# baseline.
+task compute-assembly-gap-percent
+  take term-instructions, like number
+  take idiom-instructions, like number
+  like number
+
+  fork test, is-maximum(idiom-instructions, 0)
+    hold back 0
+  fork test, is-maximum(term-instructions, idiom-instructions)
+    hold back 0
+
+  firm excess, subtract(term-instructions, idiom-instructions)
+  back divide(multiply(excess, 100), idiom-instructions)
+
+# Human-readable name for a bottleneck classification.
+task bottleneck-class-name
+  take kind, like bottleneck-class
+  like text
+
+  sift kind
+    case compute-bound
+      back 'compute-bound'
+    case cache-bound
+      back 'cache-bound'
+    case branch-bound
+      back 'branch-bound'
+    case allocation-bound
+      back 'allocation-bound'
+    case deopt-bound
+      back 'deopt-bound'
+    case inlining-bound
+      back 'inlining-bound'
+    case critical-path
+      back 'critical-path'
+
+# Classify the dominant bottleneck from aggregated telemetry
+# signals.
+task classify-bottleneck, mark private
+  take total-cycles, like number
+  take total-llc-misses, like number
+  take total-branch-misses, like number
+  take causal-weight, like number
+  take deopt-count, like number
+  take arc-traffic, like number
+  take boxed-allocations, like number
+  take missed-remark-count, like number
+  like bottleneck-class
+
+  fork test, is-above(deopt-count, 0)
+    hold back make bottleneck-class.deopt-bound
+  fork test, is-above(add(arc-traffic, boxed-allocations), 1000)
+    hold back make bottleneck-class.allocation-bound
+  fork test
+    and
+      is-above(total-cycles, 0)
+      is-above(multiply(total-llc-misses, 200), total-cycles)
+    hold back make bottleneck-class.cache-bound
+  fork test
+    and
+      is-above(total-cycles, 0)
+      is-above(multiply(total-branch-misses, 100), total-cycles)
+    hold back make bottleneck-class.branch-bound
+  fork test, is-minimum(missed-remark-count, 2)
+    hold back make bottleneck-class.inlining-bound
+  fork test, is-above(causal-weight, 25)
+    hold back make bottleneck-class.critical-path
+
+  back make bottleneck-class.compute-bound
+
+# Mutable accumulator used internally while folding telemetry
+# streams.
+form hotspot-accumulator, mark hide
+  link region-identifier, like text
+  link symbol, like text
+  link location, like text
+  link total-cycles, like number
+  link total-instructions, like number
+  link total-llc-misses, like number
+  link total-branch-misses, like number
+  link causal-weight, like number
+  link deopt-count, like number
+  link arc-traffic, like number
+  link boxed-allocations, like number
+  link missed-remark-count, like number
+  link assembly-gap-percent, like number
+
+task empty-accumulator, mark private
+  take symbol, like text
+  take region-identifier, like text
+  take location, like text
+  like hotspot-accumulator
+
+  back
+    make hotspot-accumulator
+      bind region-identifier, region-identifier
+      bind symbol, symbol
+      bind location, location
+      bind total-cycles, 0
+      bind total-instructions, 0
+      bind total-llc-misses, 0
+      bind total-branch-misses, 0
+      bind causal-weight, 0
+      bind deopt-count, 0
+      bind arc-traffic, 0
+      bind boxed-allocations, 0
+      bind missed-remark-count, 0
+      bind assembly-gap-percent, 0
+
+task get-or-create-accumulator, mark private
+  take table
+    like hash
+      like text
+      like hotspot-accumulator
+  take symbol, like text
+  take region-identifier, like text
+  take location, like text
+  like hotspot-accumulator
+
+  fork test, has(table, symbol)
+    hold
+      firm existing
+        get-or(table, symbol, empty-accumulator(symbol, region-identifier, location))
+
+      back existing
+
+  firm created, empty-accumulator(symbol, region-identifier, location)
+
+  table.set(symbol, created)
+  back created
+
+# Aggregate all multi-signal telemetry streams in `profile` by
+# symbol.
+task aggregate-hotspots
+  take profile, like heat-profile
+  like list, like hotspot-summary
+
+  flex table
+    like hash
+      like text
+      like hotspot-accumulator
+    make hash
+
+  walk profile.pmu-samples
+    take sample
+    firm current
+      get-or-create-accumulator
+        bind table, table
+        bind symbol, sample.symbol
+        bind region-identifier, sample.region-identifier
+        bind location, sample.location
+    firm updated
+      make hotspot-accumulator
+        bind region-identifier, current.region-identifier
+        bind symbol, current.symbol
+        bind location, current.location
+        bind total-cycles, add(current.total-cycles, sample.cycles)
+        bind total-instructions, add(current.total-instructions, sample.instructions)
+        bind total-llc-misses, add(current.total-llc-misses, sample.llc-load-misses)
+        bind total-branch-misses, add(current.total-branch-misses, sample.branch-misses)
+        bind causal-weight, current.causal-weight
+        bind deopt-count, current.deopt-count
+        bind arc-traffic, current.arc-traffic
+        bind boxed-allocations, current.boxed-allocations
+        bind missed-remark-count, current.missed-remark-count
+        bind assembly-gap-percent, current.assembly-gap-percent
+
+    table.set(sample.symbol, updated)
+
+  walk profile.causal-speedups
+    take causal
+    firm current
+      get-or-create-accumulator
+        bind table, table
+        bind symbol, causal.symbol
+        bind region-identifier, causal.region-identifier
+        bind location, causal.location
+    firm added-weight
+      add(causal.critical-path-weight, causal.end-to-end-speedup-percent)
+    firm updated
+      make hotspot-accumulator
+        bind region-identifier, current.region-identifier
+        bind symbol, current.symbol
+        bind location, current.location
+        bind total-cycles, current.total-cycles
+        bind total-instructions, current.total-instructions
+        bind total-llc-misses, current.total-llc-misses
+        bind total-branch-misses, current.total-branch-misses
+        bind causal-weight, add(current.causal-weight, added-weight)
+        bind deopt-count, current.deopt-count
+        bind arc-traffic, current.arc-traffic
+        bind boxed-allocations, current.boxed-allocations
+        bind missed-remark-count, current.missed-remark-count
+        bind assembly-gap-percent, current.assembly-gap-percent
+
+    table.set(causal.symbol, updated)
+
+  walk profile.v8-deopts
+    take event
+    firm current
+      get-or-create-accumulator
+        bind table, table
+        bind symbol, event.symbol
+        bind region-identifier, event.symbol
+        bind location, event.location
+    flex extra-penalty, event.occurrence-count
+
+    fork test, event.is-megamorphic
+      hold
+        save extra-penalty, add(extra-penalty, 5)
+
+    fork test, event.is-holey-array
+      hold
+        save extra-penalty, add(extra-penalty, 3)
+
+    firm updated
+      make hotspot-accumulator
+        bind region-identifier, current.region-identifier
+        bind symbol, current.symbol
+        bind location, current.location
+        bind total-cycles, current.total-cycles
+        bind total-instructions, current.total-instructions
+        bind total-llc-misses, current.total-llc-misses
+        bind total-branch-misses, current.total-branch-misses
+        bind causal-weight, current.causal-weight
+        bind deopt-count, add(current.deopt-count, extra-penalty)
+        bind arc-traffic, current.arc-traffic
+        bind boxed-allocations, current.boxed-allocations
+        bind missed-remark-count, current.missed-remark-count
+        bind assembly-gap-percent, current.assembly-gap-percent
+
+    table.set(event.symbol, updated)
+
+  walk profile.llvm-remarks
+    take remark
+
+    fork test, is-equal(remark.status, 'missed')
+      hold
+        firm current
+          get-or-create-accumulator
+            bind table, table
+            bind symbol, remark.symbol
+            bind region-identifier, remark.symbol
+            bind location, remark.location
+        firm updated
+          make hotspot-accumulator
+            bind region-identifier, current.region-identifier
+            bind symbol, current.symbol
+            bind location, current.location
+            bind total-cycles, current.total-cycles
+            bind total-instructions, current.total-instructions
+            bind total-llc-misses, current.total-llc-misses
+            bind total-branch-misses, current.total-branch-misses
+            bind causal-weight, current.causal-weight
+            bind deopt-count, current.deopt-count
+            bind arc-traffic, current.arc-traffic
+            bind boxed-allocations, current.boxed-allocations
+            bind missed-remark-count, add(current.missed-remark-count, 1)
+            bind assembly-gap-percent, current.assembly-gap-percent
+
+        table.set(remark.symbol, updated)
+
+  walk profile.swift-arc-events
+    take event
+    firm current
+      get-or-create-accumulator
+        bind table, table
+        bind symbol, event.symbol
+        bind region-identifier, event.symbol
+        bind location, event.location
+    firm total-arc
+      add(add(event.retain-count, event.release-count), event.autorelease-count)
+    firm updated
+      make hotspot-accumulator
+        bind region-identifier, current.region-identifier
+        bind symbol, current.symbol
+        bind location, current.location
+        bind total-cycles, current.total-cycles
+        bind total-instructions, current.total-instructions
+        bind total-llc-misses, current.total-llc-misses
+        bind total-branch-misses, current.total-branch-misses
+        bind causal-weight, current.causal-weight
+        bind deopt-count, current.deopt-count
+        bind arc-traffic, add(current.arc-traffic, total-arc)
+        bind boxed-allocations, current.boxed-allocations
+        bind missed-remark-count, current.missed-remark-count
+        bind assembly-gap-percent, current.assembly-gap-percent
+
+    table.set(event.symbol, updated)
+
+  walk profile.kotlin-jfr-events
+    take event
+    firm current
+      get-or-create-accumulator
+        bind table, table
+        bind symbol, event.symbol
+        bind region-identifier, event.symbol
+        bind location, event.location
+    flex missed-inline, 0
+
+    fork test, not(event.is-inlined)
+      hold
+        save missed-inline, 1
+
+    firm updated
+      make hotspot-accumulator
+        bind region-identifier, current.region-identifier
+        bind symbol, current.symbol
+        bind location, current.location
+        bind total-cycles, current.total-cycles
+        bind total-instructions, current.total-instructions
+        bind total-llc-misses, current.total-llc-misses
+        bind total-branch-misses, current.total-branch-misses
+        bind causal-weight, current.causal-weight
+        bind deopt-count, current.deopt-count
+        bind arc-traffic, current.arc-traffic
+        bind boxed-allocations, add(current.boxed-allocations, event.boxed-allocations)
+        bind missed-remark-count, add(current.missed-remark-count, missed-inline)
+        bind assembly-gap-percent, current.assembly-gap-percent
+
+    table.set(event.symbol, updated)
+
+  walk profile.assembly-diffs
+    take entry
+    firm current
+      get-or-create-accumulator
+        bind table, table
+        bind symbol, entry.symbol
+        bind region-identifier, entry.symbol
+        bind location, entry.target
+    firm gap
+      compute-assembly-gap-percent(entry.term-instructions, entry.idiom-instructions)
+    flex best-gap, current.assembly-gap-percent
+
+    fork test, is-above(gap, best-gap)
+      hold
+        save best-gap, gap
+
+    firm updated
+      make hotspot-accumulator
+        bind region-identifier, current.region-identifier
+        bind symbol, current.symbol
+        bind location, current.location
+        bind total-cycles, current.total-cycles
+        bind total-instructions, current.total-instructions
+        bind total-llc-misses, current.total-llc-misses
+        bind total-branch-misses, current.total-branch-misses
+        bind causal-weight, current.causal-weight
+        bind deopt-count, current.deopt-count
+        bind arc-traffic, current.arc-traffic
+        bind boxed-allocations, current.boxed-allocations
+        bind missed-remark-count, current.missed-remark-count
+        bind assembly-gap-percent, best-gap
+
+    table.set(entry.symbol, updated)
+
+  flex summaries, like list, like hotspot-summary
+    make list
+
+  walk keys(table)
+    take symbol
+    firm entry, get-or(table, symbol, empty-accumulator(symbol, symbol, ''))
+    firm ipc
+      compute-instructions-per-cycle(entry.total-cycles, entry.total-instructions)
+    firm bottleneck
+      classify-bottleneck
+        bind total-cycles, entry.total-cycles
+        bind total-llc-misses, entry.total-llc-misses
+        bind total-branch-misses, entry.total-branch-misses
+        bind causal-weight, entry.causal-weight
+        bind deopt-count, entry.deopt-count
+        bind arc-traffic, entry.arc-traffic
+        bind boxed-allocations, entry.boxed-allocations
+        bind missed-remark-count, entry.missed-remark-count
+
+    summaries.push
+      make hotspot-summary
+        bind region-identifier, entry.region-identifier
+        bind symbol, entry.symbol
+        bind location, entry.location
+        bind total-cycles, entry.total-cycles
+        bind total-instructions, entry.total-instructions
+        bind instructions-per-cycle, ipc
+        bind total-llc-misses, entry.total-llc-misses
+        bind total-branch-misses, entry.total-branch-misses
+        bind causal-weight, entry.causal-weight
+        bind deopt-count, entry.deopt-count
+        bind arc-traffic, entry.arc-traffic
+        bind boxed-allocations, entry.boxed-allocations
+        bind missed-remark-count, entry.missed-remark-count
+        bind assembly-gap-percent, entry.assembly-gap-percent
+        bind bottleneck, bottleneck
+
+  back summaries
+
+# Select the recommended Stage 3 discovery generator for a
+# hotspot.
+task recommend-generator, mark private
+  take bottleneck, like bottleneck-class
+  like text
+
+  sift bottleneck
+    case cache-bound
+      back 'layout-discovery'
+    case allocation-bound
+      back 'layout-discovery'
+    case branch-bound
+      back 'superoptimizer'
+    case deopt-bound
+      back 'egraph-specialization'
+    case inlining-bound
+      back 'egraph-inlining'
+    case critical-path
+      back 'algorithmic-twin'
+    case compute-bound
+      back 'egraph-and-ruler'
+
+# Score a hotspot summary to prioritize autonomous discovery
+# work.
+task score-hotspot, mark private
+  take summary, like hotspot-summary
+  like number
+
+  firm cycle-score, divide(summary.total-cycles, 1000)
+  firm miss-score
+    add multiply(summary.total-llc-misses, 20)
+      multiply(summary.total-branch-misses, 10)
+  firm causal-score, multiply(summary.causal-weight, 50)
+  firm runtime-score
+    add multiply(summary.deopt-count, 100)
+      add(divide(summary.arc-traffic, 10), divide(summary.boxed-allocations, 10))
+  firm gap-score
+    add multiply(summary.assembly-gap-percent, 40)
+      multiply(summary.missed-remark-count, 80)
+
+  back
+    add(add(cycle-score, miss-score), add(causal-score, add(runtime-score, gap-score)))
+
+# Rank aggregated hotspots descending by weighted impact score,
+# returning at most `maximum-count` prioritized targets.
+task rank-optimization-targets
+  take hotspots, like list, like hotspot-summary
+  take maximum-count, like number
+  like list, like ranked-optimization-target
+
+  flex remaining, like list, like hotspot-summary
+    make list
+
+  walk hotspots
+    take item
+    remaining.push(item)
+
+  flex ranked, like list, like ranked-optimization-target
+    make list
+  flex limit, maximum-count
+
+  fork test, is-below(limit, 0)
+    hold
+      save limit, remaining.length
+
+  flex current-rank, 1
+
+  walk test
+    hook test
+      and
+        is-above(remaining.length, 0)
+        is-maximum(current-rank, limit)
+    hook hold
+      flex best-index, 0
+      flex best-score, score-hotspot(get(remaining, 0))
+      flex cursor, 1
+
+      walk test
+        hook test, is-below(cursor, remaining.length)
+        hook hold
+          firm candidate-score, score-hotspot(get(remaining, cursor))
+
+          fork test, is-above(candidate-score, best-score)
+            hold
+              save best-score, candidate-score
+              save best-index, cursor
+
+          save cursor, add(cursor, 1)
+
+      firm chosen, get(remaining, best-index)
+
+      ranked.push
+        make ranked-optimization-target
+          bind rank, current-rank
+          bind priority-score, best-score
+          bind summary, chosen
+          bind recommended-generator, recommend-generator(chosen.bottleneck)
+
+      flex next-remaining, like list, like hotspot-summary
+        make list
+      flex rebuild-index, 0
+
+      walk test
+        hook test, is-below(rebuild-index, remaining.length)
+        hook hold
+          fork test, is-unequal(rebuild-index, best-index)
+            hold
+              next-remaining.push(get(remaining, rebuild-index))
+
+          save rebuild-index, add(rebuild-index, 1)
+
+      save remaining, next-remaining
+      save current-rank, add(current-rank, 1)
+
+  back ranked
