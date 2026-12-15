@@ -1,0 +1,354 @@
+# Fail-closed admission ladder for autonomous optimization discovery.
+#
+# Every optimization candidate from every discovery generator passes
+# through this verification gate before racing or pinning:
+#
+# - `proven`: independently verified certificate in Term's closed
+#   kernel or Lean 4 (SMT solvers stay 100% outside the TCB).
+# - `tested`: translation-validated, differential-tested over boundary
+#   cases, and guarded by a mandatory negative-control mutant suite.
+# - `trusted`: explicit `mark trust` plus differential testing and the
+#   negative-control mutant suite.
+#
+# Before `term bake --commit` writes `bake.json`, the whole-bake round
+# trip confirms zero behavioral divergence between `--plain` and baked
+# builds across every required compilation target.
+mark stable
+
+load @term/base/list
+  find contains
+  find list
+
+load @term/base/maybe
+  find maybe
+
+# Verification tier granted to an optimization candidate.
+form admission-tier
+  case proven
+  case tested
+  case trusted
+
+# Independent proof verifier that checked a certificate.
+form certificate-verifier
+  case kernel
+  case lean-4
+  case none
+
+# Proof certificate evidence checked locally inside the TCB.
+form proof-certificate-evidence
+  link verifier-kind, like certificate-verifier
+  link certificate-digest, like text
+  link verified-locally, like boolean
+  link preserves-observable-effects, like boolean
+  link uses-only-allowed-ease, like boolean
+
+# Result of testing one negative-control mutant against the harness.
+form mutant-case
+  link mutant-name, like text
+  link caught, like boolean
+  link failing-target, like text
+
+# Aggregate result of the mandatory negative-control mutant suite.
+form mutant-check-result
+  link total-mutants, like number
+  link caught-mutants, like number
+  link escaped-mutants, like list, like text
+  link all-mutants-caught, like boolean
+
+# Execution equivalence sample comparing `--plain` vs baked output.
+form target-round-trip-sample
+  link target-name, like text
+  link plain-output-digest, like text
+  link baked-output-digest, like text
+  link plain-exit-code, like number
+  link baked-exit-code, like number
+
+# Verdict from running the whole-bake round trip across all targets.
+form round-trip-verdict
+  link passed, like boolean
+  link checked-targets, like list, like text
+  link divergent-targets, like list, like text
+  link summary, like text
+
+# Full evidence bundle submitted by a discovery generator for admission.
+form optimization-candidate
+  link candidate-identifier, like text
+  link source-generator, like text
+  link requested-tier, like admission-tier
+  link certificate, like proof-certificate-evidence
+  link translation-validated, like boolean
+  link differential-case-count, like number
+  link differential-failures, like number
+  link has-explicit-trust-mark, like boolean
+  link smt-only-claim, like boolean
+  link mutant-result, like mutant-check-result
+  link round-trip, like round-trip-verdict
+
+# Fail-closed outcome returned by `admit-optimization-candidate`.
+form admission-decision
+  link admitted, like boolean
+  link granted-tier, like maybe, like admission-tier
+  link rejection-reasons, like list, like text
+  link audit-note, like text
+
+# Return a numeric trust rank (`proven` = 3, `tested` = 2, `trusted` = 1).
+task tier-rank
+  take tier, like admission-tier
+  like number
+
+  sift tier
+    case proven
+      back 3
+    case tested
+      back 2
+    case trusted
+      back 1
+
+# Return true when `actual-tier` is at least as strong as `minimum-floor`.
+task tier-meets-floor
+  take actual-tier, like admission-tier
+  take minimum-floor, like admission-tier
+  like boolean
+
+  back is-minimum(tier-rank(actual-tier), tier-rank(minimum-floor))
+
+# Format an admission tier as its canonical lowercase label.
+task format-admission-tier
+  take tier, like admission-tier
+  like text
+
+  sift tier
+    case proven
+      back 'proven'
+    case tested
+      back 'tested'
+    case trusted
+      back 'trusted'
+
+# Evaluate a negative-control mutant suite. Fails closed when the suite
+# is empty or when any mutant escapes undetected.
+task evaluate-mutant-suite
+  take cases, like list, like mutant-case
+  like mutant-check-result
+
+  flex caught-count, 0
+  flex escaped, make list
+
+  walk cases
+    take item
+    fork test
+      hook test, item.caught
+      hold
+        save caught-count, add(caught-count, 1)
+      miss
+        escaped.push(item.mutant-name)
+
+  firm total, cases.length
+  firm all-caught
+    and
+      is-above(total, 0)
+      is-equal(escaped.length, 0)
+
+  back
+    make mutant-check-result
+      bind total-mutants, total
+      bind caught-mutants, caught-count
+      bind escaped-mutants, escaped
+      bind all-mutants-caught, all-caught
+
+# Verify `--plain` vs baked output equivalence across every required
+# compilation target. Fails closed if any required target is missing or
+# diverges in exit code or output digest.
+task verify-whole-bake-round-trip
+  take samples, like list, like target-round-trip-sample
+  take required-targets, like list, like text
+  like round-trip-verdict
+
+  flex checked, make list
+  flex divergent, make list
+
+  walk samples
+    take sample
+    checked.push(sample.target-name)
+
+    firm matches-digest
+      is-equal(sample.plain-output-digest, sample.baked-output-digest)
+    firm matches-exit
+      is-equal(sample.plain-exit-code, sample.baked-exit-code)
+
+    fork test
+      hook test
+        or
+          not(matches-digest)
+          not(matches-exit)
+      hold
+        divergent.push(sample.target-name)
+
+  walk required-targets
+    take target
+    fork test
+      hook test, not(contains(checked, target))
+      hold
+        divergent.push('missing:{target}')
+
+  firm passed
+    and
+      is-above(required-targets.length, 0)
+      is-equal(divergent.length, 0)
+
+  flex summary-text, 'round-trip verified across {checked.length} targets'
+
+  fork test
+    hook test, not(passed)
+    hold
+      save summary-text, 'round-trip failed with {divergent.length} target issues'
+
+  back
+    make round-trip-verdict
+      bind passed, passed
+      bind checked-targets, checked
+      bind divergent-targets, divergent
+      bind summary, summary-text
+
+# Check proof certificate requirements for the `proven` tier.
+task check-proven-evidence, mark private
+  take candidate, like optimization-candidate
+  take reasons, like list, like text
+  like list, like text
+
+  fork test
+    hook test, candidate.smt-only-claim
+    hold
+      reasons.push('smt-only claim cannot grant proven tier outside TCB')
+
+  firm evidence, candidate.certificate
+
+  sift evidence.verifier-kind
+    case kernel
+      save reasons, reasons
+    case lean-4
+      save reasons, reasons
+    case none
+      reasons.push('proven tier requires kernel or lean-4 certificate verifier')
+
+  fork test
+    hook test, is-equal(evidence.certificate-digest, '')
+    hold
+      reasons.push('proof certificate digest is missing')
+
+  fork test
+    hook test, not(evidence.verified-locally)
+    hold
+      reasons.push('proof certificate was not verified locally')
+
+  fork test
+    hook test, not(evidence.preserves-observable-effects)
+    hold
+      reasons.push('proof certificate does not preserve observable effects')
+
+  fork test
+    hook test, not(evidence.uses-only-allowed-ease)
+    hold
+      reasons.push('proof certificate relaxes tolerance outside declared ease')
+
+  back reasons
+
+# Check differential and mutant requirements for `tested` and `trusted`.
+task check-differential-and-mutants, mark private
+  take candidate, like optimization-candidate
+  take minimum-differential-cases, like number
+  take reasons, like list, like text
+  like list, like text
+
+  fork test
+    hook test, is-below(candidate.differential-case-count, minimum-differential-cases)
+    hold
+      reasons.push('differential case count below required minimum {minimum-differential-cases}')
+
+  fork test
+    hook test, is-above(candidate.differential-failures, 0)
+    hold
+      reasons.push('differential suite reported {candidate.differential-failures} failures')
+
+  fork test
+    hook test, is-equal(candidate.mutant-result.total-mutants, 0)
+    hold
+      reasons.push('negative-control mutant suite is empty')
+
+  fork test
+    hook test, not(candidate.mutant-result.all-mutants-caught)
+    hold
+      reasons.push('negative-control mutant suite leaked {candidate.mutant-result.escaped-mutants.length} mutants')
+
+  back reasons
+
+# Evaluate an optimization candidate through the fail-closed admission
+# ladder. Rejects any candidate that fails proof checks, leaks mutants,
+# relies solely on untrusted SMT output, diverges in whole-bake round
+# trip, or falls below `minimum-floor`.
+task admit-optimization-candidate
+  take candidate, like optimization-candidate
+  take minimum-floor, like admission-tier
+    fall make proven
+  take minimum-differential-cases, like number
+    fall 10000
+  like admission-decision
+
+  flex reasons, make list
+
+  fork test
+    hook test, not(tier-meets-floor(candidate.requested-tier, minimum-floor))
+    hold
+      firm requested-label, format-admission-tier(candidate.requested-tier)
+      firm floor-label, format-admission-tier(minimum-floor)
+      reasons.push('requested tier {requested-label} is below floor {floor-label}')
+
+  fork test
+    hook test, not(candidate.round-trip.passed)
+    hold
+      reasons.push('whole-bake round trip did not pass: {candidate.round-trip.summary}')
+
+  sift candidate.requested-tier
+    case proven
+      save reasons, check-proven-evidence(candidate, reasons)
+    case tested
+      fork test
+        hook test, not(candidate.translation-validated)
+        hold
+          reasons.push('tested tier requires passing translation validation')
+      save reasons
+        check-differential-and-mutants
+          bind candidate, candidate
+          bind minimum-differential-cases, minimum-differential-cases
+          bind reasons, reasons
+    case trusted
+      fork test
+        hook test, not(candidate.has-explicit-trust-mark)
+        hold
+          reasons.push('trusted tier requires explicit mark trust declaration')
+      save reasons
+        check-differential-and-mutants
+          bind candidate, candidate
+          bind minimum-differential-cases, minimum-differential-cases
+          bind reasons, reasons
+
+  fork test
+    hook test, is-equal(reasons.length, 0)
+    hold
+      firm granted-label, format-admission-tier(candidate.requested-tier)
+      back
+        make admission-decision
+          bind admitted, true
+          bind granted-tier, make some, bind value, candidate.requested-tier
+          bind rejection-reasons, reasons
+          bind audit-note, 'admitted {candidate.candidate-identifier} at tier {granted-label}'
+
+  firm empty-tier, like maybe, like admission-tier
+    make none
+
+  back
+    make admission-decision
+      bind admitted, false
+      bind granted-tier, empty-tier
+      bind rejection-reasons, reasons
+      bind audit-note, 'rejected {candidate.candidate-identifier} with {reasons.length} failure reasons'

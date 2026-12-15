@@ -1,0 +1,483 @@
+# Four-axis Pareto autotuner, three-level race log, successive halving,
+# exploration budget scheduler, and two-axis optimizer health summary.
+#
+# Real software does not optimize a single metric. `term bake` optimizes
+# over four axes simultaneously:
+#
+# - `time-nanoseconds` (wall latency)
+# - `memory-bytes` (peak RSS and allocation footprint)
+# - `binary-bytes` (emitted binary or bundle size)
+# - `compile-milliseconds` (build time budget)
+mark stable
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+# Measurement coordinates for one optimization configuration.
+form pareto-point
+  link configuration-identifier, like text
+  link time-nanoseconds, like number
+  link memory-bytes, like number
+  link binary-bytes, like number
+  link compile-milliseconds, like number
+
+# Optional hard ceilings declared in `deck.term` for Pareto selection.
+form objective-ceilings
+  link maximum-time-nanoseconds, like maybe, like number
+  link maximum-memory-bytes, like maybe, like number
+  link maximum-binary-bytes, like maybe, like number
+  link maximum-compile-milliseconds, like maybe, like number
+
+# Candidate measurement used during successive halving rounds.
+form halving-candidate
+  link configuration-identifier, like text
+  link score-nanoseconds, like number
+  link sample-size, like number
+
+# Search tier that produced a race log entry.
+form race-level
+  case exact-reuse
+  case learned-ranker
+  case active-search
+
+# Persisted hardware race measurement stored under `.base/@cluesurf/term/race/`.
+form race-entry
+  link region-hash, like text
+  link shape-bucket, like text
+  link target-class, like text
+  link rule-digest, like text
+  link level, like race-level
+  link point, like pareto-point
+  link predicted-speedup-percent, like number
+  link uncertainty-percent, like number
+  link measurement-milliseconds, like number
+
+# Active search candidate estimate for expected-improvement scheduling.
+form candidate-estimate
+  link configuration-identifier, like text
+  link expected-improvement, like number
+  link expected-measurement-seconds, like number
+  link trial-count, like number
+
+# Strategy used when picking the next configuration to benchmark.
+form selection-strategy
+  case exploit-expected-improvement
+  case explore-under-sampled
+
+# Result returned by `select-next-configuration`.
+form selection-choice
+  link configuration-identifier, like text
+  link strategy, like selection-strategy
+  link score, like number
+
+# Held-out benchmark sample comparing `--plain`, baked, and target idiom.
+form benchmark-speed-sample
+  link workload-name, like text
+  link plain-nanoseconds, like number
+  link baked-nanoseconds, like number
+  link idiom-nanoseconds, like number
+  link noise-margin-percent, like number
+
+# Two-axis optimizer release health summary (Program Speed + Discovery
+# Efficiency).
+form optimizer-health-dashboard
+  link workload-count, like number
+  link average-speedup-percent, like number
+  link average-ratio-to-idiom-percent, like number
+  link regression-count, like number
+  link bake-budget-seconds-to-frontier, like number
+  link open-uncovered-hot-regions, like number
+  link is-release-healthy, like boolean
+
+# Return true when `candidate` is at least as good as `other` on all
+# four Pareto axes and strictly better on at least one axis.
+task dominates
+  take candidate, like pareto-point
+  take other, like pareto-point
+  like boolean
+
+  firm no-worse
+    and
+      is-maximum(candidate.time-nanoseconds, other.time-nanoseconds)
+      is-maximum(candidate.memory-bytes, other.memory-bytes)
+      is-maximum(candidate.binary-bytes, other.binary-bytes)
+      is-maximum(candidate.compile-milliseconds, other.compile-milliseconds)
+
+  firm strictly-better
+    or
+      is-below(candidate.time-nanoseconds, other.time-nanoseconds)
+      is-below(candidate.memory-bytes, other.memory-bytes)
+      is-below(candidate.binary-bytes, other.binary-bytes)
+      is-below(candidate.compile-milliseconds, other.compile-milliseconds)
+
+  back and(no-worse, strictly-better)
+
+# Check whether an optional ceiling permits `measured-value`.
+task within-optional-ceiling, mark private
+  take measured-value, like number
+  take limit, like maybe, like number
+  like boolean
+
+  sift limit
+    case none
+      back true
+    case some
+      back is-maximum(measured-value, value)
+
+# Return true when `point` satisfies every declared hard ceiling.
+task satisfies-ceilings
+  take point, like pareto-point
+  take ceilings, like objective-ceilings
+  like boolean
+
+  back
+    and
+      within-optional-ceiling(point.time-nanoseconds, ceilings.maximum-time-nanoseconds)
+      within-optional-ceiling(point.memory-bytes, ceilings.maximum-memory-bytes)
+      within-optional-ceiling(point.binary-bytes, ceilings.maximum-binary-bytes)
+      within-optional-ceiling(point.compile-milliseconds, ceilings.maximum-compile-milliseconds)
+
+# Keep only configurations satisfying every declared ceiling.
+task filter-by-ceilings
+  take points, like list, like pareto-point
+  take ceilings, like objective-ceilings
+  like list, like pareto-point
+
+  flex kept, make list
+
+  walk points
+    take point
+    fork test
+      hook test, satisfies-ceilings(point, ceilings)
+      hold
+        kept.push(point)
+
+  back kept
+
+# Compute the non-dominated four-axis Pareto frontier from `points`.
+task pareto-frontier
+  take points, like list, like pareto-point
+  like list, like pareto-point
+
+  flex frontier, make list
+  flex outer-index, 0
+
+  walk test
+    hook test, is-below(outer-index, points.length)
+    hook hold
+      firm current, get(points, outer-index)
+      flex is-dominated, false
+      flex inner-index, 0
+
+      walk test
+        hook test
+          and
+            is-below(inner-index, points.length)
+            not(is-dominated)
+        hook hold
+          fork test
+            hook test, is-unequal(outer-index, inner-index)
+            hold
+              firm rival, get(points, inner-index)
+              fork test
+                hook test, dominates(rival, current)
+                hold
+                  save is-dominated, true
+          save inner-index, add(inner-index, 1)
+
+      fork test
+        hook test, not(is-dominated)
+        hold
+          frontier.push(current)
+
+      save outer-index, add(outer-index, 1)
+
+  back frontier
+
+# Sort halving candidates ascending by `score-nanoseconds` (deterministic).
+task sort-halving-candidates, mark private
+  take candidates, like list, like halving-candidate
+  like list, like halving-candidate
+
+  flex sorted, make list
+
+  walk candidates
+    take candidate
+    flex inserted, false
+    flex rebuilt, make list
+
+    walk sorted
+      take existing
+      fork test
+        hook test
+          and
+            not(inserted)
+            is-below(candidate.score-nanoseconds, existing.score-nanoseconds)
+        hold
+          rebuilt.push(candidate)
+          save inserted, true
+      rebuilt.push(existing)
+
+    fork test
+      hook test, not(inserted)
+      hold
+        rebuilt.push(candidate)
+
+    save sorted, rebuilt
+
+  back sorted
+
+# Run one successive halving pruning round: sort candidates by measured
+# latency and retain the top `ceil(count / reduction-divisor)` entries
+# (default divisor 3 keeps the top third for larger input sizes).
+task successive-halving-round
+  take candidates, like list, like halving-candidate
+  take reduction-divisor, like number
+    fall 3
+  like list, like halving-candidate
+
+  fork test
+    hook test, is-equal(candidates.length, 0)
+    hold back make list
+
+  flex divisor, reduction-divisor
+
+  fork test
+    hook test, is-below(divisor, 2)
+    hold
+      save divisor, 2
+
+  firm ordered, sort-halving-candidates(candidates)
+  firm numerator, add(ordered.length, subtract(divisor, 1))
+  flex keep-count, divide(numerator, divisor)
+
+  fork test
+    hook test, is-below(keep-count, 1)
+    hold
+      save keep-count, 1
+
+  flex survivors, make list
+  flex index, 0
+
+  walk test
+    hook test
+      and
+        is-below(index, keep-count)
+        is-below(index, ordered.length)
+    hook hold
+      survivors.push(get(ordered, index))
+      save index, add(index, 1)
+
+  back survivors
+
+# Build the Level 1 exact content-addressed key for a race log entry.
+task race-log-key
+  take region-hash, like text
+  take shape-bucket, like text
+  take target-class, like text
+  take rule-digest, like text
+  like text
+
+  back '{region-hash}|{shape-bucket}|{target-class}|{rule-digest}'
+
+# Perform Level 1 exact content-addressed reuse lookup over the race log.
+task lookup-exact-race-reuse
+  take entries, like list, like race-entry
+  take region-hash, like text
+  take shape-bucket, like text
+  take target-class, like text
+  take rule-digest, like text
+  like maybe, like race-entry
+
+  firm target-key
+    race-log-key
+      bind region-hash, region-hash
+      bind shape-bucket, shape-bucket
+      bind target-class, target-class
+      bind rule-digest, rule-digest
+
+  walk entries
+    take entry
+    firm entry-key
+      race-log-key
+        bind region-hash, entry.region-hash
+        bind shape-bucket, entry.shape-bucket
+        bind target-class, entry.target-class
+        bind rule-digest, entry.rule-digest
+    fork test
+      hook test, is-equal(entry-key, target-key)
+      hold
+        back make some, bind value, entry
+
+  back make none
+
+# Select the next configuration to benchmark using active search with a
+# deterministic 10% exploration budget for under-sampled candidates and
+# `expected-improvement / expected-measurement-seconds` exploitation on
+# all remaining rounds.
+task select-next-configuration
+  take candidates, like list, like candidate-estimate
+  take round-index, like number
+  take exploration-percent, like number
+    fall 10
+  like maybe, like selection-choice
+
+  fork test
+    hook test, is-equal(candidates.length, 0)
+    hold back make none
+
+  flex should-explore, false
+
+  fork test
+    hook test, is-above(exploration-percent, 0)
+    hold
+      flex period, divide(100, exploration-percent)
+      fork test
+        hook test, is-below(period, 1)
+        hold
+          save period, 1
+      fork test
+        hook test, is-equal(modulo(add(round-index, 1), period), 0)
+        hold
+          save should-explore, true
+
+  fork test
+    hook test, should-explore
+    hold
+      flex chosen, get(candidates, 0)
+      flex index, 1
+
+      walk test
+        hook test, is-below(index, candidates.length)
+        hook hold
+          firm current, get(candidates, index)
+          fork test
+            hook test, is-below(current.trial-count, chosen.trial-count)
+            hold
+              save chosen, current
+          save index, add(index, 1)
+
+      back
+        make some
+          bind value
+            make selection-choice
+              bind configuration-identifier, chosen.configuration-identifier
+              bind strategy, make explore-under-sampled
+              bind score, chosen.trial-count
+
+  flex best, get(candidates, 0)
+  flex best-seconds, best.expected-measurement-seconds
+
+  fork test
+    hook test, is-below(best-seconds, 1)
+    hold
+      save best-seconds, 1
+
+  flex index, 1
+
+  walk test
+    hook test, is-below(index, candidates.length)
+    hook hold
+      firm current, get(candidates, index)
+      flex current-seconds, current.expected-measurement-seconds
+
+      fork test
+        hook test, is-below(current-seconds, 1)
+        hold
+          save current-seconds, 1
+
+      firm left-product, multiply(current.expected-improvement, best-seconds)
+      firm right-product, multiply(best.expected-improvement, current-seconds)
+
+      fork test
+        hook test, is-above(left-product, right-product)
+        hold
+          save best, current
+          save best-seconds, current-seconds
+
+      save index, add(index, 1)
+
+  firm rate-score, divide(multiply(best.expected-improvement, 100), best-seconds)
+
+  back
+    make some
+      bind value
+        make selection-choice
+          bind configuration-identifier, best.configuration-identifier
+          bind strategy, make exploit-expected-improvement
+          bind score, rate-score
+
+# Build the two-axis optimizer release health dashboard tracking both
+# Program Speed (speedup over `--plain`, ratio to hand-written target
+# idiom, zero noise-adjusted regressions) and Discovery Efficiency
+# (wall-clock budget to frontier and open uncovered hot regions).
+task build-optimizer-health-dashboard
+  take samples, like list, like benchmark-speed-sample
+  take bake-budget-seconds-to-frontier, like number
+  take open-uncovered-hot-regions, like number
+  like optimizer-health-dashboard
+
+  flex total-speedup-percent, 0
+  flex total-idiom-ratio-percent, 0
+  flex regressions, 0
+
+  walk samples
+    take sample
+    flex safe-baked, sample.baked-nanoseconds
+
+    fork test
+      hook test, is-below(safe-baked, 1)
+      hold
+        save safe-baked, 1
+
+    flex safe-idiom, sample.idiom-nanoseconds
+
+    fork test
+      hook test, is-below(safe-idiom, 1)
+      hold
+        save safe-idiom, 1
+
+    firm speedup-percent
+      divide(multiply(sample.plain-nanoseconds, 100), safe-baked)
+    firm idiom-ratio-percent
+      divide(multiply(sample.baked-nanoseconds, 100), safe-idiom)
+
+    save total-speedup-percent, add(total-speedup-percent, speedup-percent)
+    save total-idiom-ratio-percent, add(total-idiom-ratio-percent, idiom-ratio-percent)
+
+    firm regression-ceiling
+      divide(multiply(sample.plain-nanoseconds, add(100, sample.noise-margin-percent)), 100)
+
+    fork test
+      hook test, is-above(sample.baked-nanoseconds, regression-ceiling)
+      hold
+        save regressions, add(regressions, 1)
+
+  firm count, samples.length
+  flex average-speedup, 0
+  flex average-idiom-ratio, 0
+
+  fork test
+    hook test, is-above(count, 0)
+    hold
+      save average-speedup, divide(total-speedup-percent, count)
+      save average-idiom-ratio, divide(total-idiom-ratio-percent, count)
+
+  firm healthy
+    and
+      is-above(count, 0)
+      is-equal(regressions, 0)
+
+  back
+    make optimizer-health-dashboard
+      bind workload-count, count
+      bind average-speedup-percent, average-speedup
+      bind average-ratio-to-idiom-percent, average-idiom-ratio
+      bind regression-count, regressions
+      bind bake-budget-seconds-to-frontier, bake-budget-seconds-to-frontier
+      bind open-uncovered-hot-regions, open-uncovered-hot-regions
+      bind is-release-healthy, healthy
