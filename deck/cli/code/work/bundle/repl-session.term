@@ -23,6 +23,10 @@ load @term/base/list
   find list
   find get, name list-get
   find join, name join-lines
+  find contains
+
+load @term/base/hash
+  find hash
 
 load @term/base/maybe
   find maybe
@@ -33,6 +37,7 @@ load @term/base/text
   find starts-with
   find substring
   find to-upper-case
+  find to-lower-case
 
 load @term/base/bytes
   find from-text, name bytes-from-text
@@ -79,6 +84,11 @@ load @term/compiler/parser/tree
 
 load @term/compiler/compile/node
   find twin
+  find statement
+  find expression-type
+
+load @term/compiler/compile/type-text
+  find show-type
 
 load @term/compiler/compile/loading
   find source, name module-source
@@ -128,6 +138,8 @@ load @term/cli/repl-read
   find is-single-line-definition
   find is-named-definition
   find second-word
+  find binding-kind-of
+  find is-meta-command
 
 load ../build/project-resolving
   find project-resolver
@@ -158,15 +170,36 @@ load @term/cli/work/item/event
   find item-field
 
 # ---- the session ----
+# One persistent `firm` or `flex` binding held in the REPL
+# session state, tracking mutability and inferred Term type.
+form repl-binding
+  link name, like text
+  link mutable, like boolean
+  link type-name, like text
+  link source, like text
+
 # the definitions accepted so far, the resolver loads go through
-# (none for the standard library alone), and the file the
-# session's text is taken to live in, so a relative `load`
-# resolves from the project folder
+# (none for the standard library alone), persistent
+# `firm`/`flex` binding metadata, command history, and a warm
+# session directory reused across evaluations
 form repl-session, mark shared
   link definitions, like list, like text
   link resolver, like maybe, like project-resolver
   link file, like text
   link backend, like text, fall 'node'
+  link bindings, like list, like repl-binding
+    fall make list
+  link history, like list, like text
+    fall make list
+  link binding-types
+    like hash
+      like text
+      like text
+    fall make hash
+  link session-directory, like text
+    fall ''
+  link evaluation-count, like number
+    fall 0
 
 # what a block answered: empty, a definition (its name), a value
 # (its line), or an error (its text and any compiler
@@ -420,6 +453,317 @@ task definitions-with, mark private
 
   back out
 
+# Infer the Term type of `expression-text` in the current REPL
+# session context without executing a subprocess.
+task infer-expression-type
+  take session, like repl-session
+  take expression-text, like text
+  like text
+
+  firm cleaned, trim-text(expression-text)
+
+  fork test, is-equal(cleaned, '')
+    hold back 'usage: :type <expression>'
+  fork test, session.binding-types.has(cleaned)
+    hold back session.binding-types.get(cleaned)
+
+  firm wrapped, 'task seed-repl-type-probe\n  send back\n    {cleaned}'
+  firm compiled
+    compile-repl(session.file, program-with(session, wrapped), session.resolver)
+
+  fork test, not(compiled.ok)
+    hold back diagnostic-lines(compiled.diagnostics)
+
+  walk compiled.program
+    take current, like statement
+
+    sift current
+      case function
+        link name
+        link result
+        link body
+
+        fork test, is-equal(name, 'seed-repl-type-probe')
+          hold
+            sift result
+              case some
+                link inferred
+                back show-type(inferred)
+
+              case none
+                walk body
+                  take inner
+
+                  sift inner
+                    case return
+                      link value
+
+                      sift value
+                        case some
+                          link returned-expression
+
+                          sift expression-type(returned-expression)
+                            case some
+                              link expression-inferred
+                              back show-type(expression-inferred)
+                            case none
+                              firm ignored, 0
+
+                        case none
+                          firm ignored, 0
+
+                    miss firm ignored, 0
+
+      miss firm ignored, 0
+
+  back 'unknown'
+
+task inferred-binding-type, mark private
+  take program, like list, like statement
+  take binding-name, like text
+  like text
+
+  walk program
+    take current, like statement
+
+    sift current
+      case let
+        link name
+        link init
+        link type
+
+        fork test, is-equal(name, binding-name)
+          hold
+            sift expression-type(init)
+              case some
+                link resolved
+                back show-type(resolved)
+
+              case none
+                sift type
+                  case some
+                    link declared
+                    back show-type(declared)
+                  case none
+                    back 'unknown'
+
+      case function
+        link name
+        link result
+
+        fork test, is-equal(name, binding-name)
+          hold
+            sift result
+              case some
+                link resolved
+                back 'task -> {show-type(resolved)}'
+              case none
+                back 'task'
+
+      case record-type
+        link name
+
+        fork test, is-equal(name, binding-name)
+          hold back 'form {binding-name}'
+      case mask
+        link name
+
+        fork test, is-equal(name, binding-name)
+          hold back 'mask {binding-name}'
+      miss firm ignored, 0
+
+  back 'unknown'
+
+task find-repl-binding, mark private
+  take session, like repl-session
+  take binding-name, like text
+  like maybe, like repl-binding
+
+  walk session.bindings
+    take entry
+
+    fork test, is-equal(entry.name, binding-name)
+      hold back make some, entry
+
+  back make none
+
+task upsert-repl-binding, mark private
+  take session, like repl-session
+  take binding-name, like text
+  take mutable, like boolean
+  take type-name, like text
+  take source-text, like text
+  like void
+
+  flex updated, like list, like repl-binding
+    make list
+  flex replaced, false
+  firm next-entry
+    make repl-binding
+      bind name, binding-name
+      bind mutable, mutable
+      bind type-name, type-name
+      bind source, source-text
+
+  walk session.bindings
+    take entry
+
+    fork test, is-equal(entry.name, binding-name)
+      hold
+        updated.push(next-entry)
+
+        save replaced, true
+      miss
+        updated.push(entry)
+
+  fork test, not(replaced)
+    hold
+      updated.push(next-entry)
+
+  save session.bindings, updated
+  save session.binding-types.{binding-name}, type-name
+
+# Record one non-blank input line or block into session history.
+task record-repl-history
+  take session, like repl-session
+  take entry, like text
+  like void
+
+  firm cleaned, trim-text(entry)
+
+  fork test, is-unequal(cleaned, '')
+    hold
+      session.history.push(cleaned)
+
+# Tab-completion candidates for the current REPL prefix: colon
+# meta-commands, session `firm`/`flex`/task/form names, and
+# modern Term 4.0 keywords.
+task complete-repl-input
+  take session, like repl-session
+  take prefix, like text
+  like list, like text
+
+  firm trimmed, trim-text(prefix)
+  firm lowered, to-lower-case(trimmed)
+  flex matches, like list, like text
+    make list
+
+  fork test, starts-with(trimmed, ':')
+    hold
+      flex meta-commands, make list
+
+      meta-commands.push(':type')
+      meta-commands.push(':clear')
+      meta-commands.push(':history')
+      meta-commands.push(':bindings')
+      meta-commands.push(':defs')
+      meta-commands.push(':help')
+      meta-commands.push(':quit')
+      meta-commands.push(':exit')
+
+      walk meta-commands
+        take candidate
+
+        fork test, starts-with(candidate, lowered)
+          hold
+            matches.push(candidate)
+
+      back matches
+
+  walk session.bindings
+    take binding
+
+    fork test
+      and
+        or(is-equal(lowered, ''), starts-with(to-lower-case(binding.name), lowered))
+        not(contains(matches, binding.name))
+      hold
+        matches.push(binding.name)
+
+  walk session.definitions
+    take definition-text
+    firm defined-name, second-word(trim-start(definition-text))
+    fork test
+      and
+        is-unequal(defined-name, '')
+        or(is-equal(lowered, ''), starts-with(to-lower-case(defined-name), lowered))
+        not(contains(matches, defined-name))
+      hold
+        matches.push(defined-name)
+
+  flex keywords, make list
+
+  keywords.push('firm')
+  keywords.push('flex')
+  keywords.push('save')
+  keywords.push('task')
+  keywords.push('form')
+  keywords.push('mask')
+  keywords.push('sift')
+  keywords.push('case')
+  keywords.push('miss')
+  keywords.push('fork')
+  keywords.push('hold')
+  keywords.push('walk')
+  keywords.push('take')
+  keywords.push('back')
+  keywords.push('make')
+  keywords.push('bind')
+  keywords.push('load')
+  keywords.push('find')
+  keywords.push('mark')
+  keywords.push('wait')
+  keywords.push('halt')
+  keywords.push('rule')
+  keywords.push('have')
+  keywords.push('must')
+  keywords.push('down')
+
+  walk keywords
+    take keyword
+
+    fork test
+      and
+        or(is-equal(lowered, ''), starts-with(keyword, lowered))
+        not(contains(matches, keyword))
+      hold
+        matches.push(keyword)
+
+  back matches
+
+# Clean up the persistent warm temporary directory owned by
+# `session`.
+task close-repl-session
+  take session, like repl-session
+  like void
+
+  fork test, is-unequal(session.session-directory, '')
+    hold
+      fork
+        mark unsafe
+        remove-all(session.session-directory)
+
+      halt take
+        take problem
+        firm ignored, 0
+
+      save session.session-directory, ''
+
+task ensure-session-directory, mark private
+  take session, like repl-session
+  like text
+
+  fork test
+    and
+      is-unequal(session.session-directory, '')
+      path-exists(session.session-directory)
+    hold back session.session-directory
+
+  firm directory, make-temporary('directory', 'term-repl-state-')
+  save session.session-directory, directory
+
+  back directory
+
 task feed-block, mark async
   take session, like repl-session
   take block, like text
@@ -434,6 +778,31 @@ task feed-block, mark async
     case definition
       link text, name trimmed
       link name, name named
+      record-repl-history(session, block)
+
+      firm raw-binding-kind, binding-kind-of(block)
+      flex is-mutable, is-equal(raw-binding-kind, 'flex')
+
+      # Respect `firm` immutability when `save <name>, <value>`
+      # attempts to reassign an existing `firm` binding, while
+      # allowing persistent updates to `flex` bindings.
+      fork test, is-equal(raw-binding-kind, 'save')
+        hold
+          sift find-repl-binding(session, named)
+            case some
+              link prior
+
+              fork test, not(prior.mutable)
+                hold
+                  back
+                    make fed-error
+                      bind text, 'cannot reassign immutable firm binding {named}'
+                      bind diagnostics, make list
+
+              save is-mutable, true
+
+            case none
+              firm ignored, 0
 
       # a definition: accept it only if the program still
       # compiles with it added (or replacing a prior binding of
@@ -461,20 +830,29 @@ task feed-block, mark async
               bind diagnostics, make list
 
       save session.definitions, next-definitions
+
+      fork test, is-unequal(named, '')
+        hold
+          firm type-label, inferred-binding-type(result.program, named)
+
+          upsert-repl-binding(session, named, is-mutable, type-label, trimmed)
+
       back make fed-definition, bind text, named
 
     case expression
       link wrapped
+      record-repl-history(session, block)
 
       # an expression: wrapped as
       # `task seed-repl-eval / send back / <expr>`, and the
-      # wrapper run
+      # wrapper run inside the persistent warm session directory
       firm result
         compile-repl(session.file, program-with(session, wrapped), session.resolver)
 
       fork test, not(result.ok)
         hold back refused(result.diagnostics)
 
+      save session.evaluation-count, add(session.evaluation-count, 1)
       flex outcome
         make eval-outcome
           bind ok, false
@@ -484,7 +862,7 @@ task feed-block, mark async
         hold
           save outcome, run-native-repl(result, session.file, session.backend)
         miss
-          save outcome, run-program(emit-typescript(result))
+          save outcome, run-program-in-session(session, emit-typescript(result))
 
       fork test, outcome.ok
         hold back make fed-value, bind text, outcome.text
@@ -600,6 +978,29 @@ task eval-in-folder
     make eval-outcome
       bind ok, false
       bind text, message
+
+# transpile the emitted TypeScript to an ES module and evaluate
+# inside the persistent warm session directory
+task run-program-in-session
+  mark async
+  mark private
+  take session, like repl-session
+  take typescript, like text
+  like eval-outcome
+
+  firm asked, transform-options(typescript, 'ts')
+  save asked.format, 'esm'
+  firm transformed, transform-code(asked)
+
+  fork test, not(transformed.ok)
+    hold
+      back
+        make eval-outcome
+          bind ok, false
+          bind text, notes-said(transformed.notes)
+
+  firm dir, ensure-session-directory(session)
+  back eval-in-folder(dir, transformed.code)
 
 # transpile the emitted TypeScript to an ES module, run its eval
 # wrapper, and clean up its temporary folder
@@ -887,20 +1288,23 @@ task report-diagnostic, mark private
   report-typed
     make-typed-item(make item-input, bind(glyph, glyph), bind(kind, 'problem'), bind(verb, 'check'), bind(subject, capital-first(first)), bind(facts, facts), bind(message, rest), bind fields, fields)
 
-# the cheat sheet printed by `help` and `?`
+# the cheat sheet printed by `help`, `:help`, and `?`
 task help-text
   like text
 
   flex lines, make list
 
-  lines.push('Expressions:   add(1, 2), <hello>, multiply(6, 7)')
-  lines.push('Bindings:      host x, 1  or  save x, 1  (runs on Enter)')
+  lines.push('Expressions:   add(1, 2), \'hello\', multiply(6, 7)')
+  lines.push 'Bindings:      firm x, 1  or  flex count, 0  (update flex with save count, 2)'
   lines.push('Multi-line:    task double / form point  (blank line to finish)')
   lines.push 'Imports:       load @term/base/text  then  find to-upper-case  (blank line)'
-  lines.push('Commands:      help (?)   show this summary')
-  lines.push('               defs       list current definitions')
-  lines.push('               clear      remove all definitions')
-  lines.push('               exit       leave the session (or quit)')
+  lines.push('Commands:      :help (help, ?)   show this summary')
+  lines.push('               :type <expr>      infer the Term type of an expression')
+  lines.push('               :bindings         list tracked firm and flex bindings')
+  lines.push('               :defs (defs)      list current definitions')
+  lines.push('               :history          show session command history')
+  lines.push '               :clear (clear)    reset definitions, bindings, and history'
+  lines.push('               :quit (exit)      leave the session')
 
   back join-lines(lines, '\n')
 
@@ -915,8 +1319,10 @@ task prompt-for
 
   back 'term> '
 
-# handle built-in REPL commands (`exit`, `quit`, `help`, `?`,
-# `defs`, `list`, `clear`) before compiling
+# handle built-in REPL commands (`:quit`, `:exit`, `:help`,
+# `:type <expr>`, `:bindings`, `:defs`, `:history`, `:clear`,
+# plus bare aliases `exit`, `quit`, `help`, `?`, `defs`, `list`,
+# `history`, `clear`) before compiling
 task run-command
   take session, like repl-session
   take line, like text
@@ -929,16 +1335,82 @@ task run-command
     or
       is-equal(word, 'exit')
       is-equal(word, 'quit')
-    hold back make command-exit
+      is-equal(word, ':exit')
+      is-equal(word, ':quit')
+    hold
+      close-repl-session(session)
+      back make command-exit
+
   fork test, is-above(buffered, 0)
     hold back make command-none
-  fork test, or(is-equal(word, 'help'), is-equal(word, '?'))
+  fork test
+    or
+      is-equal(word, 'help')
+      is-equal(word, ':help')
+      is-equal(word, '?')
     hold back make command-output, bind text, help-text()
+
+  fork test
+    or
+      is-equal(word, ':type')
+      starts-with(word, ':type ')
+    hold
+      flex expression-text, ''
+
+      fork test, starts-with(word, ':type ')
+        hold
+          save expression-text, trim-text(substring(word, 6))
+
+      back
+        make command-output, bind text, infer-expression-type(session, expression-text)
+
+  fork test, is-equal(word, ':bindings')
+    hold
+      fork test, is-equal(session.bindings.length, 0)
+        hold
+          back make command-output, bind text, 'No bindings yet'
+
+      flex rows, like list, like text
+        make list
+
+      walk session.bindings
+        take binding
+        flex label, 'firm'
+        fork test, binding.mutable
+          hold
+            save label, 'flex'
+
+        rows.push('{label} {binding.name}: {binding.type-name}')
+
+      back make command-output, bind text, join-lines(rows, '\n')
+
+  fork test
+    or
+      is-equal(word, ':history')
+      is-equal(word, 'history')
+    hold
+      fork test, is-equal(session.history.length, 0)
+        hold
+          back make command-output, bind text, 'No history yet'
+
+      flex rows, like list, like text
+        make list
+      flex index, 0
+
+      walk session.history
+        take item
+        save index, add(index, 1)
+
+        rows.push('{index}: {item}')
+
+      back make command-output, bind text, join-lines(rows, '\n')
 
   fork test
     or
       is-equal(word, 'defs')
       is-equal(word, 'list')
+      is-equal(word, ':defs')
+      is-equal(word, ':list')
     hold
       fork test, is-equal(session.definitions.length, 0)
         hold
@@ -946,9 +1418,18 @@ task run-command
 
       back make command-output, bind text, join-lines(session.definitions, '\n\n')
 
-  fork test, is-equal(word, 'clear')
+  fork test
+    or
+      is-equal(word, 'clear')
+      is-equal(word, ':clear')
     hold
       save session.definitions, make list
+      save session.bindings, make list
+      save session.history, make list
+      save session.binding-types, make hash
+      save session.evaluation-count, 0
+
+      close-repl-session(session)
       back make command-output, bind text, 'cleared'
 
   back make command-none
@@ -1080,6 +1561,7 @@ task call-walk, mark async
     # a block left in the buffer when input ends without a
     # trailing blank line is flushed, never dropped
     flush-walk(repl, buffer)
+    close-repl-session(repl)
     write-stdout('bye\n')
     end-process
       close-typed-run(make run-closing, bind(verdict, 'Session ended'), bind counts, no-tallies())

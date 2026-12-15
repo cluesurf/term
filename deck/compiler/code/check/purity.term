@@ -46,6 +46,12 @@ load @term/base/maybe
 
 load @term/base/text
   find split
+  find starts-with
+  find contains, name text-contains
+  find replace-all
+
+load ../parser/diagnostic
+  find span
 
 load ../compile/node
   find expression
@@ -194,9 +200,12 @@ task pure-bind-whitelist, mark private
 
   push(out, 'bit-and')
   push(out, 'bit-or')
+  push(out, 'bit-xor')
   push(out, 'bit-exclusive-or')
   push(out, 'bit-not')
+  push(out, 'shift-left')
   push(out, 'bit-shift-left')
+  push(out, 'shift-right')
   push(out, 'bit-shift-right')
   push(out, 'bit-shift-right-unsigned')
   push(out, 'bit-multiply-32')
@@ -259,21 +268,97 @@ task pure-bind-whitelist, mark private
 
   back out
 
-task is-pure-bind, mark private
+# Whether a source path belongs to the trusted `@term/base`
+# standard library deck. Rejects empty paths, traversal
+# segments, and third-party dependency directories.
+task is-term-base-origin
+  take file-path, like text
+  like boolean
+
+  fork test, is-equal(file-path, '')
+    hold back false
+
+  firm normalized, replace-all(file-path, '\\', '/')
+
+  fork test, text-contains(normalized, '..')
+    hold back false
+
+  fork test
+    or
+      starts-with(normalized, '@term/base/')
+      starts-with(normalized, 'deck/base/code/')
+      starts-with(normalized, 'base/code/')
+      text-contains(normalized, '/deck/base/code/')
+      text-contains(normalized, '/link/@term/base/')
+      text-contains(normalized, '/node_modules/@term/base/')
+    hold back true
+
+  back
+    and
+      text-contains(normalized, '/base/code/')
+      not(text-contains(normalized, '/link/'))
+      not(text-contains(normalized, '/node_modules/'))
+
+task is-pure-bind-symbol, mark private
   take name, like text
   like boolean
 
-  firm list, pure-bind-whitelist()
+  firm allowed, pure-bind-whitelist()
 
-  fork test, contains(list, name)
+  fork test, contains(allowed, name)
     hold back true
 
   firm parts, split(name, '__')
 
   fork test, is-above(parts.length, 0)
-    hold back contains(list, get(parts, 0))
+    hold back contains(allowed, get(parts, 0))
 
   back false
+
+# Origin-keyed pure-bind check: a `bind` is pure ONLY when its
+# base symbol is in the audited pure allowlist AND its origin
+# deck is `@term/base` (never trusting bare function names from
+# arbitrary user or third-party decks).
+task is-pure-bind-at
+  take name, like text
+  take file-path, like text
+  take origin-deck, like text
+    fall ''
+  like boolean
+
+  fork test, not(is-pure-bind-symbol(name))
+    hold back false
+
+  fork test, is-unequal(origin-deck, '')
+    hold back is-equal(origin-deck, '@term/base')
+
+  back is-term-base-origin(file-path)
+
+task bind-origin-is-pure, mark private
+  take name, like text
+  take location, like span
+  take file-decks
+    like hash
+      like text
+      like text
+  like boolean
+
+  flex file-path, ''
+
+  sift location.file
+    case some
+      link written
+      save file-path, written
+    case none
+      firm nothing, 0
+
+  flex origin-deck, ''
+
+  fork test, and(is-unequal(file-path, ''), file-decks.has(file-path))
+    hold
+      save origin-deck, file-decks.get(file-path)
+
+  back is-pure-bind-at(name, file-path, origin-deck)
 
 task collection-writes, mark private
   like list, like text
@@ -1725,6 +1810,26 @@ task purity
   take program, like list, like statement
   like purity-answer
 
+  flex empty-decks
+    like hash
+      like text
+      like text
+    make hash
+
+  back purity-with-decks(program, empty-decks)
+
+# Origin-deck-aware purity analysis: keys pure-bind trust by
+# `(origin-deck, symbol)` using `file-decks` (falling back to
+# `@term/base` path verification when a file is absent from
+# `file-decks`).
+task purity-with-decks
+  take program, like list, like statement
+  take file-decks
+    like hash
+      like text
+      like text
+  like purity-answer
+
   firm mutable-forms, mutable-forms-of(program)
   firm state
     make pure-state
@@ -1766,7 +1871,7 @@ task purity
         save state.native-docks.{alias}, true
       case
         bind
-        fork test, not(is-pure-bind(name))
+        fork test, not(bind-origin-is-pure(name, span, file-decks))
           hold
             save state.impure-binds.{name}, true
       miss firm nothing, 0
@@ -2649,7 +2754,13 @@ task names-of, mark private
 
       case
         bind
-        fork test, not(is-pure-bind(name))
+        flex empty-decks
+          like hash
+            like text
+            like text
+          make hash
+
+        fork test, not(bind-origin-is-pure(name, span, empty-decks))
           hold
             save out.impure-binds.{name}, true
       miss firm nothing, 0

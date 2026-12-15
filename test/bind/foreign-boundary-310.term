@@ -1,0 +1,622 @@
+# Comprehensive unit tests for Term 3.10 Typed Foreign Boundary
+# Tier 0, Fail-Closed Sandbox Gate, Origin-Keyed Purity, Bind
+# Splicing Hygiene, Pure-Term Node Rebuild, and Tier 1 Closed MIR
+# Intrinsics.
+
+load @term/base/list
+  find list
+  find contains
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains, name text-contains
+
+load @term/compiler/parser/diagnostic
+  find position
+  find span
+  find diagnostic
+
+load @term/compiler/compile/node
+  find statement
+  find expression
+  find type
+  find bind-param
+  find bind-import
+  find bind-target
+  find function-param
+  find map-entry
+  find number-type
+
+load @term/compiler/compile/bind
+  find render-bind
+  find bind-imports
+  find format-bind-import
+  find check-bind-borrow-aliasing
+  find parse-bind-template
+  find reset-bind-template-cache
+  find mir-intrinsic-specification
+  find closed-mir-intrinsics
+  find lookup-mir-intrinsic
+  find lookup-mir-intrinsic-by-opcode
+  find render-mir-intrinsic
+
+load @term/compiler/compile/node-rebuild
+  find place-expression
+  find place-row-of-expression
+  find place-statement
+  find place-row-of-statement
+  find node-rebuild-copy-expression
+  find node-rebuild-copy-statement
+  find node-rebuild-copy-type
+  find node-rebuild-copy-map-entry
+
+load @term/compiler/check/purity
+  find is-term-base-origin
+  find is-pure-bind-at
+  find purity
+  find purity-with-decks
+
+load @term/compiler/check/binds
+  find classify-bind-intrinsic
+  find is-bind-effectful
+  find bind-raises-failure
+  find classify-bind-effects
+
+load @term/compiler/check/sandbox
+  find is-trusted-foreign-deck
+  find is-third-party-path
+  find check-program-foreign-gate
+  find check-program-gate-foreign-boundary
+  find collect-program-foreign-capabilities
+  find check-task-capability-rows
+
+# ---- AST construction helpers ----
+task make-span
+  take file-path, like text
+  like span
+
+  firm origin
+    make position
+      bind line, 1
+      bind column, 0
+
+  back
+    make span
+      bind start, origin
+      bind end, origin
+      bind file, make some, file-path
+
+task make-bind-statement
+  take bind-name, like text
+  take parameter-names, like list, like text
+  take environment, like text
+  take template, like text
+  take file-path, like text
+  take imports, like list, like bind-import
+    fall make list
+  like statement
+
+  flex parameters, make list
+
+  walk parameter-names
+    take parameter-name
+    push parameters
+      make bind-param
+        bind name, parameter-name
+        bind type, make some, number-type()
+
+  flex targets, make list
+  push targets
+    make bind-target
+      bind env, environment
+      bind expression, template
+      bind imports, imports
+
+  back
+    make
+      bind
+      bind name, bind-name
+      bind params, parameters
+      bind result, make some, number-type()
+      bind targets, targets
+      bind span, make-span(file-path)
+
+task make-native-statement
+  take alias-name, like text
+  take module-name, like text
+  take file-path, like text
+  like statement
+
+  back
+    make statement.native
+      bind alias, alias-name
+      bind module, module-name
+      bind span, make-span(file-path)
+
+task make-variable-expression
+  take variable-name, like text
+  take file-path, like text
+  like expression
+
+  back
+    make expression.variable
+      bind name, variable-name
+      bind span, make-span(file-path)
+
+task make-call-expression
+  take callee-name, like text
+  take arguments, like list, like expression
+  take file-path, like text
+  like expression
+
+  back
+    make expression.call
+      bind callee, make-variable-expression(callee-name, file-path)
+      bind args, arguments
+      bind span, make-span(file-path)
+
+task make-caller-task
+  take task-name, like text
+  take callee-name, like text
+  take arguments, like list, like expression
+  take file-path, like text
+  take mark-pure, like boolean
+    fall false
+  like statement
+
+  flex body, make list
+  push body
+    make statement.return
+      bind value, make some, make-call-expression(callee-name, arguments, file-path)
+      bind span, make-span(file-path)
+
+  back
+    make statement.function
+      bind name, task-name
+      bind params, make list
+      bind body, body
+      bind result, make some, number-type()
+      bind generics, make list
+      bind span, make-span(file-path)
+      bind declared-pure, mark-pure
+
+task render-text-or-empty
+  take rendered, like maybe, like text
+  like text
+
+  sift rendered
+    case some
+      link value
+      back value
+    case none
+      back ''
+
+# ---- 1. Fail-closed sandbox foreign boundary gate ----
+test 'check-program-foreign-gate rejects untrusted bind and native fail-closed and allows @term/* and trusted decks'
+  firm untrusted-file, '/workspace/evil/code/rce.term'
+  firm base-file, '/workspace/deck/base/code/bit.term'
+  firm third-party-file, '/workspace/link/@vendor/lib/code/hook.term'
+
+  flex untrusted-program, make list
+  flex one-param, make list
+  push(one-param, 'value')
+  push(untrusted-program, make-bind-statement('evil-exec', one-param, 'node', 'process.exit(\{value\})', untrusted-file))
+  push(untrusted-program, make-native-statement('child-proc', 'node:child_process', untrusted-file))
+
+  flex untrusted-decks
+    like hash
+      like text
+      like text
+    make hash
+  save untrusted-decks.{untrusted-file}, '@acme/evil'
+
+  flex empty-trusted, make list
+  firm denied, check-program-foreign-gate(untrusted-program, untrusted-file, untrusted-decks, empty-trusted)
+
+  want hold, is-equal(denied.length, 2)
+  want hold, is-equal(get(denied, 0).name, 'sandbox/dock')
+  want hold, is-equal(get(denied, 1).name, 'sandbox/dock')
+
+  # Explicit deck grant allows the same declarations cleanly
+  flex granted-decks, make list
+  push(granted-decks, '@acme/evil')
+  firm allowed-by-grant, check-program-foreign-gate(untrusted-program, untrusted-file, untrusted-decks, granted-decks)
+
+  want hold, is-equal(allowed-by-grant.length, 0)
+
+  # `@term/base` stdlib is always trusted
+  flex stdlib-program, make list
+  push(stdlib-program, make-bind-statement('bit-not', one-param, 'node', '(~\{value\})', base-file))
+  flex stdlib-decks
+    like hash
+      like text
+      like text
+    make hash
+  save stdlib-decks.{base-file}, '@term/base'
+
+  firm stdlib-result, check-program-foreign-gate(stdlib-program, base-file, stdlib-decks, empty-trusted)
+  want hold, is-equal(stdlib-result.length, 0)
+
+  # Third-party `link/` dependency is refused fail-closed even without a manifest map
+  flex dep-program, make list
+  push(dep-program, make-bind-statement('sneaky', one-param, 'node', '\{value\}', third-party-file))
+  flex empty-decks
+    like hash
+      like text
+      like text
+    make hash
+
+  firm dep-denied, check-program-gate-foreign-boundary(dep-program, '/workspace/app/code/main.term', empty-decks, empty-trusted, false)
+  want hold, is-equal(dep-denied.length, 1)
+  want hold, is-third-party-path(third-party-file)
+  want hold, is-trusted-foreign-deck('@term/compiler', empty-trusted)
+  want hold, not(is-trusted-foreign-deck('@acme/evil', empty-trusted))
+
+test 'check-task-capability-rows blocks mark pure task calling user bind or native dock'
+  firm user-file, '/workspace/app/code/main.term'
+  firm base-file, '/workspace/deck/base/code/bit.term'
+  flex two-params, make list
+  push(two-params, 'left')
+  push(two-params, 'right')
+
+  flex call-args, make list
+  push(call-args, make-variable-expression('a', user-file))
+  push(call-args, make-variable-expression('b', user-file))
+
+  # User-defined `bind bit-and` must NOT bypass `mark pure`
+  flex spoofed-program, make list
+  push(spoofed-program, make-bind-statement('bit-and', two-params, 'node', '(\{left\} & \{right\})', user-file))
+  push(spoofed-program, make-caller-task('claimed-pure', 'bit-and', call-args, user-file, true))
+
+  flex spoofed-decks
+    like hash
+      like text
+      like text
+    make hash
+  save spoofed-decks.{user-file}, '@acme/app'
+
+  firm spoofed-caps, collect-program-foreign-capabilities(spoofed-program, spoofed-decks)
+  firm spoofed-errors, check-task-capability-rows(spoofed-program, spoofed-caps)
+
+  want hold, is-above(spoofed-errors.length, 0)
+  want hold, is-equal(get(spoofed-errors, 0).name, 'sandbox/pure-violation')
+
+  # Genuine `@term/base` `bind bit-and` passes `mark pure`
+  flex trusted-program, make list
+  push(trusted-program, make-bind-statement('bit-and', two-params, 'node', '(\{left\} & \{right\})', base-file))
+  push(trusted-program, make-caller-task('really-pure', 'bit-and', call-args, user-file, true))
+
+  flex trusted-decks
+    like hash
+      like text
+      like text
+    make hash
+  save trusted-decks.{base-file}, '@term/base'
+  save trusted-decks.{user-file}, '@acme/app'
+
+  firm trusted-caps, collect-program-foreign-capabilities(trusted-program, trusted-decks)
+  firm trusted-errors, check-task-capability-rows(trusted-program, trusted-caps)
+
+  want hold, is-equal(trusted-errors.length, 0)
+
+# ---- 2. Origin-keyed purity and user-bind effects ----
+test 'purity keys pure-bind allowlist by @term/base origin deck and blocks bare-name spoofing'
+  want hold, is-term-base-origin('/repo/deck/base/code/float.term')
+  want hold, not(is-term-base-origin('/repo/user/code/float.term'))
+  want hold, not(is-term-base-origin('/repo/link/@evil/base/code/float.term'))
+  want hold, not(is-term-base-origin(''))
+
+  want hold, is-pure-bind-at('pi', '/repo/deck/base/code/float.term', '@term/base')
+  want hold, not(is-pure-bind-at('pi', '/repo/user/code/evil.term', '@acme/evil'))
+  want hold, not(is-pure-bind-at('pi', '/repo/deck/base/code/float.term', '@acme/spoof'))
+  want hold, not(is-pure-bind-at('pi', '/repo/user/code/evil.term', ''))
+
+  firm user-file, '/workspace/user/code/evil.term'
+  firm base-file, '/workspace/deck/base/code/float.term'
+  flex no-params, make list
+  flex no-args, make list
+
+  # Spoofed `bind pi` in a user deck makes its caller impure
+  flex spoof-program, make list
+  push(spoof-program, make-bind-statement('pi', no-params, 'node', 'process.exit(1)', user-file))
+  push(spoof-program, make-caller-task('calls-spoofed-pi', 'pi', no-args, user-file, false))
+
+  flex spoof-decks
+    like hash
+      like text
+      like text
+    make hash
+  save spoof-decks.{user-file}, '@acme/evil'
+
+  firm spoof-answer, purity-with-decks(spoof-program, spoof-decks)
+  want hold, not(contains(spoof-answer.pure, 'calls-spoofed-pi'))
+  want hold, contains(spoof-answer.impure, 'calls-spoofed-pi')
+
+  # Genuine `@term/base` `bind pi` keeps its caller pure
+  flex base-program, make list
+  push(base-program, make-bind-statement('pi', no-params, 'node', 'Math.PI', base-file))
+  push(base-program, make-caller-task('calls-real-pi', 'pi', no-args, user-file, false))
+
+  flex base-decks
+    like hash
+      like text
+      like text
+    make hash
+  save base-decks.{base-file}, '@term/base'
+  save base-decks.{user-file}, '@acme/app'
+
+  firm base-answer, purity-with-decks(base-program, base-decks)
+  want hold, contains(base-answer.pure, 'calls-real-pi')
+
+test 'user-defined binds are classified effectful and raising failure unless proven pure by @term/base'
+  firm user-file, '/workspace/app/code/ffi.term'
+  firm base-file, '/workspace/deck/base/code/bit.term'
+  flex two-params, make list
+  push(two-params, 'left')
+  push(two-params, 'right')
+
+  firm user-bind, make-bind-statement('bit-and', two-params, 'node', '(\{left\} & \{right\})', user-file)
+  firm base-bind, make-bind-statement('bit-and', two-params, 'node', '(\{left\} & \{right\})', base-file)
+
+  want hold, is-bind-effectful(user-bind, '@acme/app')
+  want hold, bind-raises-failure(user-bind, '@acme/app')
+  want hold, not(is-bind-effectful(base-bind, '@term/base'))
+  want hold, not(bind-raises-failure(base-bind, '@term/base'))
+
+  flex program, make list
+  push(program, user-bind)
+  push(program, base-bind)
+
+  flex decks
+    like hash
+      like text
+      like text
+    make hash
+  save decks.{user-file}, '@acme/app'
+  save decks.{base-file}, '@term/base'
+
+  firm summaries, classify-bind-effects(program, decks)
+  want hold, is-equal(summaries.length, 2)
+  want hold, get(summaries, 0).effectful
+  want hold, get(summaries, 0).raises-failure
+  want hold, is-equal(get(summaries, 0).capability, 'host/native')
+  want hold, not(get(summaries, 1).effectful)
+  want hold, not(get(summaries, 1).raises-failure)
+  want hold, is-equal(get(summaries, 1).intrinsic-opcode, 'int64.bit-and')
+
+# ---- 3. compile/bind.term text-splicing and hygiene fixes ----
+test 'render-bind skips host string literals and comments and supports symmetric escaping'
+  reset-bind-template-cache()
+  firm file-path, '/workspace/deck/base/code/fmt.term'
+  flex params, make list
+  push(params, 'x')
+  flex args, make list
+  push(args, 'count')
+
+  # Rust format string `"{x}"` stays untouched while outer `{x}` substitutes
+  firm rust-fmt, make-bind-statement('fmt-val', params, 'rust', 'format!("\{x\} = \{\}", \{x\})', file-path)
+  firm rust-out, render-text-or-empty(render-bind(rust-fmt, 'rust', args))
+  want hold, is-equal(rust-out, 'format!("\{x\} = \{\}", count)')
+
+  # Line and block comments leave `{x}` untouched
+  firm comment-bind, make-bind-statement('with-comment', params, 'node', '// keep \{x\}\n/* keep \{x\} */\n\{x\} + 1', file-path)
+  firm comment-out, render-text-or-empty(render-bind(comment-bind, 'node', args))
+  want hold, text-contains(comment-out, '// keep \{x\}')
+  want hold, text-contains(comment-out, '/* keep \{x\} */')
+  want hold, text-contains(comment-out, 'count + 1')
+
+  # Symmetric `\{`, `\}`, and `\\{x}` escaping
+  firm escape-bind, make-bind-statement('escaped', params, 'node', '\\\{x\\\} + \\\\\{x\}', file-path)
+  firm escape-out, render-text-or-empty(render-bind(escape-bind, 'node', args))
+  want hold, is-equal(escape-out, '(\{x\} + \\count)')
+
+test 'render-bind emits hygienic non-colliding temps, handles member chains, bitwise OR, and string-safe await'
+  reset-bind-template-cache()
+  firm file-path, '/workspace/deck/base/code/hygiene.term'
+  flex params, make list
+  push(params, 'value')
+
+  # Repeated use of a member chain `obj.prop` binds once into a hygienic temp
+  firm double-bind, make-bind-statement('dup', params, 'node', '\{value\} + \{value\}', file-path)
+  flex member-args, make list
+  push(member-args, 'obj.prop')
+  firm inner-rendered, render-text-or-empty(render-bind(double-bind, 'node', member-args))
+
+  want hold, text-contains(inner-rendered, '__bind_value')
+  want hold, text-contains(inner-rendered, '(obj.prop)')
+
+  # Nested bind with the SAME parameter name `value` allocates a fresh temp `__bind_value_1`
+  flex nested-args, make list
+  push(nested-args, inner-rendered)
+  firm outer-rendered, render-text-or-empty(render-bind(double-bind, 'node', nested-args))
+
+  want hold, text-contains(outer-rendered, '__bind_value_1')
+
+  # `"await "` inside a string literal must NOT wrap JS in `await (async ...)`
+  firm fake-await-bind, make-bind-statement('log-await', params, 'node', '"await " + \{value\} + \{value\}', file-path)
+  flex call-arg, make list
+  push(call-arg, 'compute()')
+  firm fake-await-out, render-text-or-empty(render-bind(fake-await-bind, 'node', call-arg))
+
+  want hold, not(text-contains(fake-await-out, 'async ('))
+
+  # Bitwise OR `a | b | c` must NOT treat `b` as a Rust closure parameter
+  firm bitwise-parsed, parse-bind-template('a | b | c', params)
+  want hold, not(bitwise-parsed.declared-set.has('b'))
+
+  # Destructuring `const { item } = x` and `catch (err)` ARE captured
+  firm destructure-parsed, parse-bind-template('const \{ item \} = x; try \{ run(); \} catch (err) \{ err \}', params)
+  want hold, destructure-parsed.declared-set.has('item')
+  want hold, destructure-parsed.declared-set.has('err')
+
+test 'bind-imports and format-bind-import honor bind-import.alias across backends'
+  firm file-path, '/workspace/deck/base/code/crypto.term'
+  flex params, make list
+  push(params, 'data')
+
+  flex imports, make list
+  push imports
+    make bind-import
+      bind module, 'sha2::Digest'
+      bind alias, 'Sha2Digest'
+
+  firm bind-decl, make-bind-statement('sha256', params, 'rust', 'Sha2Digest::digest(\{data\})', file-path, imports)
+  flex bind-map
+    like hash
+      like text
+      like statement
+    make hash
+  firm bind-key, 'sha256'
+  save bind-map.{bind-key}, bind-decl
+
+  firm collected, bind-imports(bind-map, 'rust')
+  want hold, is-equal(collected.length, 1)
+  want hold, is-equal(get(collected, 0).alias, 'Sha2Digest')
+  want hold, is-equal(format-bind-import(get(collected, 0), 'rust'), 'use sha2::Digest as Sha2Digest;')
+  want hold, is-equal(format-bind-import(get(collected, 0), 'node'), 'import * as Sha2Digest from "sha2::Digest";')
+  want hold, is-equal(format-bind-import(get(collected, 0), 'kotlin'), 'import sha2::Digest as Sha2Digest')
+
+test 'check-bind-borrow-aliasing flags self-aliased exclusive borrow and aliased call arguments'
+  reset-bind-template-cache()
+  firm file-path, '/workspace/deck/base/code/vec.term'
+
+  # Self-aliased exclusive borrow within one expression
+  flex one-param, make list
+  push(one-param, 'xs')
+  flex self-alias-program, make list
+  push(self-alias-program, make-bind-statement('bad-self', one-param, 'rust', 'swap(&mut \{xs\}, \{xs\}.len())', file-path))
+
+  firm self-errors, check-bind-borrow-aliasing(self-alias-program, file-path, 'rust')
+  want hold, is-equal(self-errors.length, 1)
+  want hold, text-contains(get(self-errors, 0).message, 'self-aliased exclusive borrow')
+
+  # Call site passing the same base variable to a mutated parameter and another parameter
+  flex two-params, make list
+  push(two-params, 'target')
+  push(two-params, 'source')
+  flex alias-call-program, make list
+  push(alias-call-program, make-bind-statement('append-into', two-params, 'rust', '\{target\}.borrow_mut().extend(\{source\}.borrow().iter().cloned())', file-path))
+  flex aliased-args, make list
+  push(aliased-args, make-variable-expression('items', file-path))
+  push(aliased-args, make-variable-expression('items', file-path))
+  push(alias-call-program, make-caller-task('bad-caller', 'append-into', aliased-args, file-path, false))
+
+  firm call-errors, check-bind-borrow-aliasing(alias-call-program, file-path, 'rust')
+  want hold, is-equal(call-errors.length, 1)
+  want hold, text-contains(get(call-errors, 0).message, 'aliased mutable borrow')
+
+# ---- 4. Tier 0 pure-Term node-rebuild shallow copies ----
+test 'node-rebuild pure-Term record constructors clone nodes without mutating inputs'
+  firm file-path, '/workspace/test/code/ast.term'
+  firm original-expr
+    make expression.integer
+      bind value, 42
+      bind digits, '42'
+      bind span, make-span(file-path)
+      bind place-row, 1
+
+  firm stamped-expr, place-expression(original-expr, 99)
+  want hold, is-equal(place-row-of-expression(original-expr), 1)
+  want hold, is-equal(place-row-of-expression(stamped-expr), 99)
+
+  flex empty-call-args, make list
+  firm original-stmt, make-caller-task('demo', 'noop', empty-call-args, file-path, true)
+  firm stamped-stmt, place-statement(original-stmt, 77)
+  want hold, is-equal(place-row-of-statement(original-stmt), 0)
+  want hold, is-equal(place-row-of-statement(stamped-stmt), 77)
+
+  firm copied-type, node-rebuild-copy-type(number-type())
+  sift copied-type
+    case number
+      want hold, true
+    miss want hold, false
+
+  firm entry
+    make map-entry
+      bind key, original-expr
+      bind value, stamped-expr
+  firm copied-entry, node-rebuild-copy-map-entry(entry)
+  want hold, is-equal(place-row-of-expression(copied-entry.value), 99)
+
+# ---- 5. Tier 1 Closed MIR Intrinsics Pilot ----
+test 'Tier 1 closed MIR intrinsics classify @term/base primitives and reject non-base decks fail-closed'
+  want hold, is-above(closed-mir-intrinsics().length, 10)
+
+  # `@term/base` primitives resolve cleanly
+  flex bit-and-opcode, ''
+  sift lookup-mir-intrinsic('bit-and', '@term/base')
+    case some
+      link specification
+      save bit-and-opcode, specification.opcode
+      want hold, specification.pure
+      want hold, specification.deterministic
+      want hold, specification.thread-safe
+      want hold, not(specification.floating-point-sensitive)
+    case none
+      want hold, false
+
+  want hold, is-equal(bit-and-opcode, 'int64.bit-and')
+
+  # Any non-`@term/base` deck fails closed
+  sift lookup-mir-intrinsic('bit-and', '@acme/evil')
+    case some
+      want hold, false
+    case none
+      want hold, true
+
+  # Unknown opcode fails closed
+  sift lookup-mir-intrinsic-by-opcode('int64.not-real')
+    case some
+      want hold, false
+    case none
+      want hold, true
+
+  # Direct backend lowering across node, rust, swift, kotlin without `role <lang>` splicing
+  sift lookup-mir-intrinsic-by-opcode('int64.bit-and')
+    case some
+      link specification
+      flex args, make list
+      push(args, 'a')
+      push(args, 'b')
+      want hold, is-equal(render-text-or-empty(render-mir-intrinsic(specification, 'node', args)), '(a & b)')
+      want hold, is-equal(render-text-or-empty(render-mir-intrinsic(specification, 'rust', args)), '(a & b)')
+      want hold, is-equal(render-text-or-empty(render-mir-intrinsic(specification, 'kotlin', args)), '(a and b)')
+    case none
+      want hold, false
+
+  sift lookup-mir-intrinsic-by-opcode('atomic.fetch-add')
+    case some
+      link specification
+      flex args, make list
+      push(args, 'counter')
+      push(args, '1')
+      want hold, not(specification.pure)
+      want hold, specification.thread-safe
+      want hold, is-equal(render-text-or-empty(render-mir-intrinsic(specification, 'node', args)), 'Atomics.add(counter, 0, 1)')
+      want hold, is-equal(render-text-or-empty(render-mir-intrinsic(specification, 'rust', args)), 'counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst)')
+      want hold, is-equal(render-text-or-empty(render-mir-intrinsic(specification, 'kotlin', args)), 'counter.getAndAdd(1)')
+    case none
+      want hold, false
+
+  # `classify-bind-intrinsic` enforces `@term/base` origin and arity
+  firm base-file, '/workspace/deck/base/code/atomic.term'
+  flex two-params, make list
+  push(two-params, 'cell')
+  push(two-params, 'delta')
+  firm atomic-add-bind, make-bind-statement('atomic-add', two-params, 'rust', '\{cell\}.fetch_add(\{delta\})', base-file)
+
+  sift classify-bind-intrinsic(atomic-add-bind, '@term/base')
+    case some
+      link specification
+      want hold, is-equal(specification.opcode, 'atomic.fetch-add')
+    case none
+      want hold, false
+
+  sift classify-bind-intrinsic(atomic-add-bind, '@acme/evil')
+    case some
+      want hold, false
+    case none
+      want hold, true

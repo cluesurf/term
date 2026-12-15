@@ -42,9 +42,18 @@ load @term/base/text/unicode
   find to-runes
 
 load @term/base/path
+  find join, name path-join
   find file-name, name path-file-name
   find directory, name path-directory
   find normalize-path
+
+load @term/base/environment
+  find variable, name read-environment-variable
+
+load @term/base/capability/cassette
+  find cassette-entry
+  find decode-cassette-jsonl
+  find verify-cassette-chain
 
 load @term/base/file/blocking
   find exists, name path-exists
@@ -117,6 +126,19 @@ load ./execution-trace
   find project-trace-variables
   find encode-trace-jsonl
   find decode-trace-jsonl
+
+load ./time-travel
+  find time-travel-log
+  find debugger-breakpoint
+  find make-step-span
+  find make-variable-binding
+  find make-no-effect
+  find make-time-travel-log
+  find record-step-event
+  find step-forward, name time-travel-step-forward
+  find step-back, name time-travel-step-back
+  find reverse-continue, name time-travel-reverse-continue
+  find dap-stack-frames-response
 
 # ---- Public Forms ----
 form dap-frame-result
@@ -205,6 +227,23 @@ form dap-reply
   link events, like list, like text
   link should-exit, like boolean
 
+form line-directive-entry
+  link generated-line, like number
+  link source-file, like text
+  link source-line, like number
+
+form cdp-evaluation-result
+  link ok, like boolean
+  link value, like text
+  link type-name, like text
+
+form dap-replay-status
+  link active, like boolean
+  link directory, like text
+  link verified, like boolean
+  link entry-count, like number
+  link boundary-hash, like text
+
 form dap-session, mark shared
   link next-seq, like number
   link next-breakpoint-id, like number
@@ -235,6 +274,28 @@ form dap-session, mark shared
   link trace-file, like text
   link trace-active, like boolean
   link trace, like execution-trace
+  link next-cdp-id, like number
+    fall 1
+  link cdp-websocket-url, like text
+    fall ''
+  link outbound-cdp-messages, like list, like text
+    fall make list
+  link next-lldb-sequence, like number
+    fall 1
+  link outbound-lldb-frames, like list, like text
+    fall make list
+  link line-directives, like list, like line-directive-entry
+    fall make list
+  link replay-directory, like text
+    fall ''
+  link replay-verified, like boolean
+    fall false
+  link replay-entry-count, like number
+    fall 0
+  link replay-boundary-hash, like text
+    fall ''
+  link time-travel, like time-travel-log
+    fall make-time-travel-log(10000)
 
 # ---- 1. DAP Content-Length Wire Framing ----
 task is-header-space, mark private
@@ -1035,6 +1096,579 @@ task build-lldb-dap-command
       bind stop-on-entry, true
       bind launch-json, json-stringify(cfg)
 
+# ---- 3b. CDP JSON-RPC Bridge, lldb-dap Framing, #line Mapping & Replay ----
+
+# Parse `ws://...` from Node `--inspect-brk` stderr output
+# (`Debugger listening on ws://127.0.0.1:9229/<id>`).
+task parse-inspector-websocket-url
+  take stderr-text, like text
+  like maybe, like text
+
+  walk split(stderr-text, '\n')
+    take raw-line
+    firm trimmed, trim(raw-line)
+    firm ws-at, index-of(trimmed, 'ws://')
+
+    fork test, is-minimum(ws-at, 0)
+      hold
+        firm tail, substring(trimmed, ws-at)
+        firm parts, split(tail, ' ')
+
+        fork test, is-above(parts.length, 0)
+          hold back make some, trim(get(parts, 0))
+
+    firm wss-at, index-of(trimmed, 'wss://')
+
+    fork test, is-minimum(wss-at, 0)
+      hold
+        firm tail, substring(trimmed, wss-at)
+        firm parts, split(tail, ' ')
+
+        fork test, is-above(parts.length, 0)
+          hold back make some, trim(get(parts, 0))
+
+  back make none
+
+# Construct one Chrome DevTools Protocol JSON-RPC request and
+# enqueue it onto `session.outbound-cdp-messages`.
+task build-cdp-request
+  take session, like dap-session
+  take method, like text
+  take parameters, like dynamic
+  like text
+
+  firm request-id, session.next-cdp-id
+
+  save session.next-cdp-id, add(request-id, 1)
+  flex packet, json-object()
+  save packet, json-set(packet, 'id', json-from-number(to-decimal(request-id)))
+  save packet, json-set(packet, 'method', json-text(method))
+  save packet, json-set(packet, 'params', parameters)
+  firm encoded, json-stringify(packet)
+
+  push(session.outbound-cdp-messages, encoded)
+  back encoded
+
+# Build CDP `Debugger.setBreakpointByUrl` request (0-based
+# lines).
+task build-cdp-set-breakpoint-by-url
+  take session, like dap-session
+  take generated-file, like text
+  take generated-line, like number
+  take generated-column, like number
+  take condition, like text
+  like text
+
+  flex zero-line, subtract(generated-line, 1)
+
+  fork test, is-below(zero-line, 0)
+    hold
+      save zero-line, 0
+
+  flex zero-column, subtract(generated-column, 1)
+
+  fork test, is-below(zero-column, 0)
+    hold
+      save zero-column, 0
+
+  flex parameters, json-object()
+  save parameters, json-set(parameters, 'url', json-text(generated-file))
+  save parameters
+    json-set(parameters, 'lineNumber', json-from-number(to-decimal(zero-line)))
+  save parameters
+    json-set(parameters, 'columnNumber', json-from-number(to-decimal(zero-column)))
+
+  fork test, is-unequal(condition, '')
+    hold
+      save parameters, json-set(parameters, 'condition', json-text(condition))
+
+  back build-cdp-request(session, 'Debugger.setBreakpointByUrl', parameters)
+
+# Build CDP `Debugger.resume` request.
+task build-cdp-resume
+  take session, like dap-session
+  like text
+
+  back build-cdp-request(session, 'Debugger.resume', json-object())
+
+# Build CDP `Debugger.stepOver` / `stepInto` / `stepOut`
+# request.
+task build-cdp-step
+  take session, like dap-session
+  take dap-command, like text
+  like text
+
+  flex method, 'Debugger.stepOver'
+
+  fork test, is-equal(dap-command, 'stepIn')
+    hold
+      save method, 'Debugger.stepInto'
+    miss
+      fork test, is-equal(dap-command, 'stepOut')
+        hold
+          save method, 'Debugger.stepOut'
+
+  back build-cdp-request(session, method, json-object())
+
+# Build CDP `Debugger.evaluateOnCallFrame` request.
+task build-cdp-evaluate
+  take session, like dap-session
+  take call-frame-id, like text
+  take expression, like text
+  like text
+
+  flex parameters, json-object()
+  save parameters, json-set(parameters, 'callFrameId', json-text(call-frame-id))
+  save parameters, json-set(parameters, 'expression', json-text(expression))
+  save parameters, json-set(parameters, 'returnByValue', json-boolean(true))
+
+  back build-cdp-request(session, 'Debugger.evaluateOnCallFrame', parameters)
+
+# Ingest a live CDP `Debugger.paused` event payload into
+# `session.frames` so `stackTrace` maps generated V8 frames back
+# to `.term` source locations via ECMA-426 source maps.
+task apply-cdp-paused-event
+  take session, like dap-session
+  take raw-json, like text
+  like number
+
+  flex parsed, json-object()
+  flex ok, false
+
+  fork
+    mark unsafe
+    save parsed, json-parse(raw-json)
+    save ok, true
+
+  halt take
+    take problem
+    save ok, false
+
+  fork test, or(not(ok), not(json-is-object(parsed)))
+    hold back 0
+
+  firm method
+    opt-json-text
+      bind obj, parsed
+      bind key, 'method'
+      bind fallback, ''
+
+  fork test, is-unequal(method, 'Debugger.paused')
+    hold back 0
+
+  firm params, json-field(parsed, 'params')
+
+  fork test, not(json-is-object(params))
+    hold back 0
+
+  firm call-frames, json-field(params, 'callFrames')
+
+  fork test, not(json-is-array(call-frames))
+    hold back 0
+
+  flex updated-frames, like list, like generated-frame
+    make list
+  firm total, json-array-size(call-frames)
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm frame-obj, json-array-item(call-frames, index)
+      flex frame-name
+        opt-json-text
+          bind obj, frame-obj
+          bind key, 'functionName'
+          bind fallback, '<anonymous>'
+
+      fork test, is-equal(frame-name, '')
+        hold
+          save frame-name, '<anonymous>'
+
+      firm frame-url
+        opt-json-text
+          bind obj, frame-obj
+          bind key, 'url'
+          bind fallback, session.program
+      firm location-obj, json-field(frame-obj, 'location')
+      flex line-number, 1
+      flex column-number, 1
+
+      fork test, json-is-object(location-obj)
+        hold
+          save line-number
+            add
+              opt-json-number
+                bind obj, location-obj
+                bind key, 'lineNumber'
+                bind fallback, 0
+              1
+          save column-number
+            add
+              opt-json-number
+                bind obj, location-obj
+                bind key, 'columnNumber'
+                bind fallback, 0
+              1
+
+      push updated-frames
+        make generated-frame
+          bind id, add(index, 1)
+          bind name, frame-name
+          bind generated-file, frame-url
+          bind generated-line, line-number
+          bind generated-column, column-number
+
+      save index, add(index, 1)
+
+  save session.frames, updated-frames
+  save session.state, 'paused'
+
+  back updated-frames.length
+
+# Parse a CDP `Debugger.evaluateOnCallFrame` JSON response.
+task parse-cdp-response-value
+  take raw-json, like text
+  like cdp-evaluation-result
+
+  flex parsed, json-object()
+  flex ok, false
+
+  fork
+    mark unsafe
+    save parsed, json-parse(raw-json)
+    save ok, true
+
+  halt take
+    take problem
+    save ok, false
+
+  fork test, or(not(ok), not(json-is-object(parsed)))
+    hold
+      back
+        make cdp-evaluation-result
+          bind ok, false
+          bind value, ''
+          bind type-name, 'error'
+
+  firm outer-result, json-field(parsed, 'result')
+
+  fork test, not(json-is-object(outer-result))
+    hold
+      back
+        make cdp-evaluation-result
+          bind ok, false
+          bind value, ''
+          bind type-name, 'undefined'
+
+  firm inner-result, json-field(outer-result, 'result')
+
+  fork test, not(json-is-object(inner-result))
+    hold
+      back
+        make cdp-evaluation-result
+          bind ok, false
+          bind value, ''
+          bind type-name, 'undefined'
+
+  firm type-name
+    opt-json-text
+      bind obj, inner-result
+      bind key, 'type'
+      bind fallback, 'unknown'
+  flex rendered
+    opt-json-text
+      bind obj, inner-result
+      bind key, 'description'
+      bind fallback, ''
+
+  fork test, is-equal(rendered, '')
+    hold
+      firm raw-value, json-field(inner-result, 'value')
+
+      fork test, json-is-text(raw-value)
+        hold
+          save rendered, json-as-text(raw-value)
+        miss
+          fork test, not(json-is-null(raw-value))
+            hold
+              save rendered, json-stringify(raw-value)
+
+  back
+    make cdp-evaluation-result
+      bind ok, true
+      bind value, rendered
+      bind type-name, type-name
+
+# Build a Content-Length framed Microsoft DAP request destined
+# for a native `lldb-dap` child process over stdio and enqueue
+# it onto `session.outbound-lldb-frames`.
+task build-lldb-dap-frame
+  take session, like dap-session
+  take command, like text
+  take arguments, like dynamic
+  like text
+
+  firm sequence, session.next-lldb-sequence
+
+  save session.next-lldb-sequence, add(sequence, 1)
+  flex packet, json-object()
+  save packet, json-set(packet, 'seq', json-from-number(to-decimal(sequence)))
+  save packet, json-set(packet, 'type', json-text('request'))
+  save packet, json-set(packet, 'command', json-text(command))
+  save packet, json-set(packet, 'arguments', arguments)
+  firm framed, encode-dap-message(json-stringify(packet))
+
+  push(session.outbound-lldb-frames, framed)
+  back framed
+
+# Parse `#line <source-line> "<source-file>"` / `// #line ...`
+# directives emitted in generated native Rust/Swift/Kotlin code
+# for bidirectional breakpoint and stack-frame mapping.
+task parse-line-directives
+  take generated-source, like text
+  like list, like line-directive-entry
+
+  flex entries, like list, like line-directive-entry
+    make list
+  firm lines, split(generated-source, '\n')
+  flex line-index, 0
+
+  walk test
+    hook test, is-below(line-index, lines.length)
+    hook hold
+      firm trimmed, trim(get(lines, line-index))
+      flex payload, ''
+
+      fork test, starts-with(trimmed, '// #line ')
+        hold
+          save payload, trim(substring(trimmed, 9))
+        miss
+          fork test, starts-with(trimmed, '#line ')
+            hold
+              save payload, trim(substring(trimmed, 6))
+
+      fork test, is-unequal(payload, '')
+        hold
+          firm quote-at, index-of(payload, '"')
+
+          fork test, is-above(quote-at, 0)
+            hold
+              firm number-text, trim(substring(payload, 0, quote-at))
+              firm rest, substring(payload, add(quote-at, 1))
+              firm close-quote, index-of(rest, '"')
+
+              fork test, is-above(close-quote, 0)
+                hold
+                  firm source-file, substring(rest, 0, close-quote)
+                  flex parsed-line, 0
+                  flex digits-ok, true
+
+                  walk to-runes(number-text)
+                    take code
+
+                    fork test, and(is-minimum(code, 48), is-maximum(code, 57))
+                      hold
+                        save parsed-line
+                          add(multiply(parsed-line, 10), subtract(code, 48))
+                      miss
+                        save digits-ok, false
+
+                  fork test, and(digits-ok, is-above(parsed-line, 0))
+                    hold
+                      push entries
+                        make line-directive-entry
+                          bind generated-line, add(line-index, 2)
+                          bind source-file, source-file
+                          bind source-line, parsed-line
+
+      save line-index, add(line-index, 1)
+
+  back entries
+
+# Register parsed `#line` directives into
+# `session.line-directives`.
+task register-line-directives
+  take session, like dap-session
+  take generated-source, like text
+  like number
+
+  firm parsed, parse-line-directives(generated-source)
+
+  walk parsed
+    take entry
+    push(session.line-directives, entry)
+
+  back parsed.length
+
+# Map a `.term` source line to a generated native line via
+# registered `#line` directives.
+task map-line-directive-to-generated
+  take session, like dap-session
+  take source-file, like text
+  take source-line, like number
+  like maybe, like number
+
+  flex best-line, 0
+  flex best-distance, 1000000
+
+  walk session.line-directives
+    take entry
+
+    fork test, source-file-matches(entry.source-file, source-file)
+      hold
+        flex distance, subtract(entry.source-line, source-line)
+
+        fork test, is-below(distance, 0)
+          hold
+            save distance, subtract(0, distance)
+
+        fork test, is-below(distance, best-distance)
+          hold
+            save best-distance, distance
+            save best-line, entry.generated-line
+
+  fork test, is-above(best-line, 0)
+    hold back make some, best-line
+
+  back make none
+
+# Verify and load a `TERM_REPLAY_DIR` capability cassette into
+# `session`, seeding both `execution-trace` and `time-travel`
+# logs so `stepBack` and `reverseContinue` walk recorded
+# deterministic capability events.
+task load-dap-replay-directory
+  take session, like dap-session
+  take directory, like text
+  like dap-replay-status
+
+  fork test, is-equal(directory, '')
+    hold
+      back
+        make dap-replay-status
+          bind active, false
+          bind directory, ''
+          bind verified, false
+          bind entry-count, 0
+          bind boundary-hash, ''
+
+  firm cassette-path, path-join(directory, 'cassette.jsonl')
+
+  fork test, not(path-exists(cassette-path))
+    hold
+      save session.replay-directory, directory
+      save session.replay-verified, false
+      save session.replay-entry-count, 0
+      save session.replay-boundary-hash, ''
+
+      back
+        make dap-replay-status
+          bind active, false
+          bind directory, directory
+          bind verified, false
+          bind entry-count, 0
+          bind boundary-hash, ''
+
+  flex raw, ''
+  flex read-ok, false
+
+  fork
+    mark unsafe
+    save raw, read-file-text(cassette-path)
+    save read-ok, true
+
+  halt take
+    take problem
+    save read-ok, false
+
+  fork test, not(read-ok)
+    hold
+      back
+        make dap-replay-status
+          bind active, false
+          bind directory, directory
+          bind verified, false
+          bind entry-count, 0
+          bind boundary-hash, ''
+
+  firm entries, decode-cassette-jsonl(raw)
+  firm verdict, verify-cassette-chain(entries)
+  flex final-hash, ''
+
+  fork test, is-above(entries.length, 0)
+    hold
+      save final-hash, get(entries, subtract(entries.length, 1)).hash
+
+  save session.replay-directory, directory
+  save session.replay-verified, verdict.ok
+  save session.replay-entry-count, verdict.entry-count
+  save session.replay-boundary-hash, final-hash
+
+  fork test, and(verdict.ok, is-above(entries.length, 0))
+    hold
+      flex previous-sequence, 0
+
+      walk entries
+        take entry, like cassette-entry
+        firm line-number, add(entry.sequence, 1)
+        firm label, '{entry.capability}.{entry.operation}'
+        flex causes, like list, like number
+          make list
+
+        fork test, is-above(previous-sequence, 0)
+          hold
+            push(causes, previous-sequence)
+
+        record-trace-event
+          bind trace, session.trace
+          bind kind, 'read'
+          bind file, cassette-path
+          bind line, line-number
+          bind column, 1
+          bind frame-id, 1
+          bind task-name, label
+          bind variable, entry.capability
+          bind old-value, entry.previous-hash
+          bind new-value, entry.output-json
+          bind caused-by, causes
+
+        flex bindings, make list
+
+        push bindings
+          make-variable-binding
+            bind variable-name, entry.capability
+            bind variable-value, entry.output-json
+            bind type-name, entry.operation
+
+        firm recorded
+          record-step-event
+            bind log-store, session.time-travel
+            bind parent-causal-id, previous-sequence
+            bind kind, 'effect'
+            bind frame-id, 1
+            bind task-name, label
+            bind span
+              make-step-span
+                bind file, cassette-path
+                bind start-line, line-number
+                bind start-column, 1
+                bind end-line, line-number
+                bind end-column, 1
+            bind bindings, bindings
+            bind effect, make-no-effect()
+            bind deltas, make list
+        save previous-sequence, recorded.sequence
+
+      save session.trace-active, true
+
+  back
+    make dap-replay-status
+      bind active, verdict.ok
+      bind directory, directory
+      bind verified, verdict.ok
+      bind entry-count, verdict.entry-count
+      bind boundary-hash, final-hash
+
 # ---- 4. Session State Management ----
 # Construct a fresh DAP session ready for `initialize` ->
 # `launch` -> `setBreakpoints` -> `configurationDone`.
@@ -1488,6 +2122,24 @@ task handle-launch, mark private
       bind obj, args-obj
       bind key, 'traceJsonl'
       bind fallback, ''
+  flex replay-dir
+    opt-json-text
+      bind obj, args-obj
+      bind key, 'replayDirectory'
+      bind fallback, ''
+
+  fork test, is-equal(replay-dir, '')
+    hold
+      save replay-dir
+        opt-json-text
+          bind obj, args-obj
+          bind key, 'replayDir'
+          bind fallback, ''
+
+  fork test, is-equal(replay-dir, '')
+    hold
+      save replay-dir, read-environment-variable('TERM_REPLAY_DIR')
+
   firm prog-args, opt-json-text-list(args-obj, 'args')
 
   save session.program, program
@@ -1498,6 +2150,10 @@ task handle-launch, mark private
   save session.record-trace, record-trace
   save session.trace-file, trace-file-path
   save session.launched, true
+
+  fork test, is-unequal(replay-dir, '')
+    hold
+      load-dap-replay-directory(session, replay-dir)
 
   fork test, is-unequal(trace-jsonl, '')
     hold
@@ -1523,8 +2179,28 @@ task handle-launch, mark private
         push(cmd, a)
 
       save session.launch-command, cmd
+      flex init-args, json-object()
+      save init-args, json-set(init-args, 'adapterID', json-text('lldb-dap'))
+
+      build-lldb-dap-frame(session, 'initialize', init-args)
+
+      flex lldb-launch, json-object()
+      save lldb-launch, json-set(lldb-launch, 'program', json-text(program))
+      save lldb-launch, json-set(lldb-launch, 'stopOnEntry', json-boolean(stop-entry))
+
+      fork test, is-unequal(session.replay-directory, '')
+        hold
+          flex env-obj, json-object()
+          save env-obj
+            json-set(env-obj, 'TERM_REPLAY_DIR', json-text(session.replay-directory))
+          save lldb-launch, json-set(lldb-launch, 'env', env-obj)
+
+      build-lldb-dap-frame(session, 'launch', lldb-launch)
     miss
       save session.launch-command, build-v8-inspect-command(program, prog-args)
+
+      build-cdp-request(session, 'Debugger.enable', json-object())
+      build-cdp-request(session, 'Runtime.enable', json-object())
 
   fork test, is-unequal(inline-map, '')
     hold
@@ -1790,6 +2466,61 @@ task handle-set-breakpoints, mark private
               save idx, add(idx, 1)
 
   save session.breakpoints, kept
+
+  # Forward verified breakpoints to the active backend bridge
+  # (CDP `Debugger.setBreakpointByUrl` for Node, Content-Length
+  # DAP `setBreakpoints` frame for `lldb-dap`).
+  fork test, is-equal(session.target, 'rust')
+    hold
+      flex lldb-source, json-object()
+      save lldb-source, json-set(lldb-source, 'path', json-text(tree-file))
+      flex lldb-bps, json-array()
+
+      walk kept
+        take stored-bp
+
+        fork test, source-file-matches(stored-bp.source-file, tree-file)
+          hold
+            flex entry, json-object()
+            flex mapped-line, stored-bp.source-line
+
+            sift
+              map-line-directive-to-generated session
+                stored-bp.source-file
+                stored-bp.source-line
+              case some
+                link generated-line
+                save mapped-line, generated-line
+              case none
+                fork test, is-above(stored-bp.generated-line, 0)
+                  hold
+                    save mapped-line, stored-bp.generated-line
+
+            save entry
+              json-set(entry, 'line', json-from-number(to-decimal(mapped-line)))
+            save lldb-bps, json-push(lldb-bps, entry)
+
+      flex lldb-args, json-object()
+      save lldb-args, json-set(lldb-args, 'source', lldb-source)
+      save lldb-args, json-set(lldb-args, 'breakpoints', lldb-bps)
+
+      build-lldb-dap-frame(session, 'setBreakpoints', lldb-args)
+    miss
+      walk kept
+        take stored-bp
+
+        fork test
+          and
+            stored-bp.verified
+            source-file-matches(stored-bp.source-file, tree-file)
+          hold
+            build-cdp-set-breakpoint-by-url
+              bind session, session
+              bind generated-file, stored-bp.generated-file
+              bind generated-line, stored-bp.generated-line
+              bind generated-column, stored-bp.generated-column
+              bind condition, stored-bp.condition
+
   flex body, json-object()
   save body, json-set(body, 'breakpoints', resp-bps)
   firm resp
@@ -2186,8 +2917,18 @@ task handle-continue, mark private
       bind obj, args-obj
       bind key, 'threadId'
       bind fallback, 1
-
   save session.state, 'running'
+
+  fork test, is-equal(session.target, 'rust')
+    hold
+      flex lldb-continue, json-object()
+      save lldb-continue
+        json-set(lldb-continue, 'threadId', json-from-number(to-decimal(thread-id)))
+
+      build-lldb-dap-frame(session, 'continue', lldb-continue)
+    miss
+      build-cdp-resume(session)
+
   flex body, json-object()
   save body, json-set(body, 'allThreadsContinued', json-boolean(true))
   firm resp
@@ -2234,12 +2975,26 @@ task handle-step, mark private
   save session.last-step-granularity, granularity
   save session.state, 'paused'
 
+  fork test, is-equal(session.target, 'rust')
+    hold
+      flex lldb-step, json-object()
+      save lldb-step
+        json-set(lldb-step, 'threadId', json-from-number(to-decimal(thread-id)))
+
+      build-lldb-dap-frame(session, command, lldb-step)
+    miss
+      build-cdp-step(session, command)
+
   fork test
     and
       session.trace-active
       is-above(session.trace.events.length, 0)
     hold
       step-forward(session.trace, 1)
+
+  fork test, is-above(session.time-travel.events.length, 0)
+    hold
+      time-travel-step-forward(session.time-travel, 1)
 
   firm resp
     make-dap-response
@@ -2492,6 +3247,10 @@ task handle-step-back, mark private
       bind fallback, 1
   firm navigation, step-back(session.trace, steps)
 
+  fork test, is-above(session.time-travel.events.length, 0)
+    hold
+      time-travel-step-back(session.time-travel, steps)
+
   save session.trace-active, true
   save session.last-step-command, 'stepBack'
   save session.state, 'paused'
@@ -2541,6 +3300,20 @@ task handle-reverse-continue, mark private
         bind line, breakpoint.source-line
 
   firm navigation, reverse-continue(session.trace, trace-breakpoints)
+
+  fork test, is-above(session.time-travel.events.length, 0)
+    hold
+      flex tt-breakpoints, like list, like debugger-breakpoint
+        make list
+
+      walk session.breakpoints
+        take breakpoint
+        push tt-breakpoints
+          make debugger-breakpoint
+            bind file, breakpoint.source-file
+            bind line, breakpoint.source-line
+
+      time-travel-reverse-continue(session.time-travel, tt-breakpoints)
 
   save session.trace-active, true
   save session.last-step-command, 'reverseContinue'
@@ -3170,6 +3943,56 @@ task handle-dap-request
   fork test, is-equal(command, 'term/restoreCheckpoint')
     hold
       back handle-restore-checkpoint(session, req-seq, args-obj)
+
+  fork test, is-equal(command, 'term/replayStatus')
+    hold
+      flex status-body, json-object()
+      save status-body
+        json-set(status-body, 'active', json-boolean(session.replay-verified))
+      save status-body
+        json-set(status-body, 'directory', json-text(session.replay-directory))
+      save status-body
+        json-set(status-body, 'verified', json-boolean(session.replay-verified))
+      save status-body
+        json-set status-body
+          'entryCount'
+          json-from-number(to-decimal(session.replay-entry-count))
+      save status-body
+        json-set(status-body, 'boundaryHash', json-text(session.replay-boundary-hash))
+      firm status-response
+        make-dap-response
+          bind session, session
+          bind request-seq, req-seq
+          bind command, 'term/replayStatus'
+          bind success, true
+          bind body, status-body
+          bind message, ''
+
+      back
+        make dap-reply
+          bind response, status-response
+          bind events, make list
+          bind should-exit, false
+
+  fork test, is-equal(command, 'term/timeTravelFrames')
+    hold
+      firm frames-payload, dap-stack-frames-response(session.time-travel, req-seq)
+      firm frames-body, json-parse(frames-payload.body-json)
+      firm frames-response
+        make-dap-response
+          bind session, session
+          bind request-seq, req-seq
+          bind command, 'term/timeTravelFrames'
+          bind success, frames-payload.success
+          bind body, frames-body
+          bind message, frames-payload.message
+
+      back
+        make dap-reply
+          bind response, frames-response
+          bind events, make list
+          bind should-exit, false
+
   fork test, is-equal(command, 'terminate')
     hold back handle-terminate(session, req-seq)
   fork test, is-equal(command, 'disconnect')

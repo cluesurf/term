@@ -116,6 +116,35 @@ form job-cancel-result
     link observed-status, like job-status
     link reason, like text
 
+# Persistent backing store contract for durable SQL/Redis job
+# queues alongside the explicit in-memory `job-queue`.
+form job-store-port
+  link driver-label, like text
+  link save-job
+    like task
+      take record, like job-record
+      like void
+  link load-job
+    like task
+      take job-identifier, like text
+      like maybe, like job-record
+
+# Lifecycle state of a graceful `job-worker` loop.
+form worker-lifecycle-state
+  case worker-idle
+  case worker-running
+  case worker-draining
+  case worker-stopped
+
+# Outcome returned by a registered job handler inside `job-worker`.
+form job-handler-outcome
+  case handler-succeeded
+    link result-summary, like text
+  case handler-failed
+    link classification, like failure-class
+    link failure-code, like text
+    link failure-message, like text
+
 # Shared durable job queue coordinating leases and dead-letter
 # storage.
 form job-queue, mark shared
@@ -127,6 +156,283 @@ form job-queue, mark shared
   link leases, like lease-store
   link dead-letters, like failed-job-store
   link maximum-payload-runes, like number
+
+  # Enqueue a versioned job request at `now-seconds`.
+  task enqueue
+    take self
+    take request, like job-enqueue-request
+    take now-seconds, like number
+    like job-record
+
+    back enqueue-job(self, request, now-seconds)
+
+  # Claim the next highest-priority runnable job.
+  task claim
+    take self
+    take worker-identifier, like text
+    take lease-duration-seconds, like number
+    take now-seconds, like number
+    like maybe, like job-claim
+
+    back claim-next-job(self, worker-identifier, lease-duration-seconds, now-seconds)
+
+  # Extend an active job lease while fencing token matches.
+  task heartbeat
+    take self
+    take job-identifier, like text
+    take worker-identifier, like text
+    take fencing-generation, like number
+    take extension-seconds, like number
+    take now-seconds, like number
+    like job-acknowledge-result
+
+    back
+      heartbeat-job self
+        job-identifier
+        worker-identifier
+        fencing-generation
+        extension-seconds
+        now-seconds
+
+  # Complete a claimed job while fencing token matches.
+  task complete
+    take self
+    take job-identifier, like text
+    take worker-identifier, like text
+    take fencing-generation, like number
+    take result-summary, like text
+    take now-seconds, like number
+    like job-acknowledge-result
+
+    back
+      complete-job self
+        job-identifier
+        worker-identifier
+        fencing-generation
+        result-summary
+        now-seconds
+
+  # Fail a claimed job and schedule retry or route to dead-letter store.
+  task fail
+    take self
+    take job-identifier, like text
+    take worker-identifier, like text
+    take fencing-generation, like number
+    take classification, like failure-class
+    take failure-code, like text
+    take failure-message, like text
+    take now-seconds, like number
+    like job-acknowledge-result
+
+    back
+      fail-job self
+        job-identifier
+        worker-identifier
+        fencing-generation
+        classification
+        failure-code
+        failure-message
+        now-seconds
+
+  # Cancel a non-terminal job.
+  task cancel
+    take self
+    take job-identifier, like text
+    take now-seconds, like number
+    like job-cancel-result
+
+    back cancel-job(self, job-identifier, now-seconds)
+
+  # Reclaim expired job leases back to `job-ready`.
+  task reclaim-expired
+    take self
+    take now-seconds, like number
+    like number
+
+    back reclaim-expired-jobs(self, now-seconds)
+
+  # Read one job record by `job-identifier`.
+  task get
+    take self
+    take job-identifier, like text
+    like maybe, like job-record
+
+    back read-job(self, job-identifier)
+
+# Graceful worker coordinator supporting `register-handler`,
+# `start`, `tick`, `drain` (finish claimed/pending up to bound
+# without accepting new claims after draining), and `stop`.
+form job-worker, mark shared
+  link worker-identifier, like text
+  link queue, like job-queue
+  link lease-duration-seconds, like number
+  link handlers
+    like hash
+      like text
+      like task
+        take job, like job-record
+        like job-handler-outcome
+  link state, like worker-lifecycle-state
+  link processed-count, like number
+  link failed-count, like number
+
+  # Register a typed handler for `job-kind`.
+  task register-handler
+    take self
+    take job-kind, like text
+    take handler
+      like task
+        take job, like job-record
+        like job-handler-outcome
+    like void
+
+    self.handlers.set(job-kind, handler)
+
+  # Transition worker into `worker-running`.
+  task start
+    take self
+    like void
+
+    save self.state, make worker-running
+
+  # Process at most one ready job if the worker is `worker-running`.
+  task tick
+    take self
+    take now-seconds, like number
+    like boolean
+
+    sift self.state
+      case worker-running
+        code 0
+      case worker-idle
+        back false
+      case worker-draining
+        back false
+      case worker-stopped
+        back false
+
+    self.queue.reclaim-expired(now-seconds)
+
+    sift self.queue.claim(self.worker-identifier, self.lease-duration-seconds, now-seconds)
+      case none
+        back false
+      case some
+        link claimed
+        fork test, not(self.handlers.has(claimed.job.job-kind))
+          hold
+            self.queue.fail claimed.job.job-identifier
+              self.worker-identifier
+              claimed.fencing-generation
+              make failure-permanent
+              'unregistered-job-kind'
+              'no handler registered for {claimed.job.job-kind}'
+              now-seconds
+            save self.failed-count, add(self.failed-count, 1)
+            back true
+
+        firm handler, self.handlers.get(claimed.job.job-kind)
+        firm outcome, call handler, claimed.job
+
+        sift outcome
+          case handler-succeeded
+            link result-summary
+            self.queue.complete claimed.job.job-identifier
+              self.worker-identifier
+              claimed.fencing-generation
+              result-summary
+              now-seconds
+            save self.processed-count, add(self.processed-count, 1)
+          case handler-failed
+            link classification
+            link failure-code
+            link failure-message
+            self.queue.fail claimed.job.job-identifier
+              self.worker-identifier
+              claimed.fencing-generation
+              classification
+              failure-code
+              failure-message
+              now-seconds
+            save self.failed-count, add(self.failed-count, 1)
+
+        back true
+
+  # Drain up to `maximum-jobs` ready jobs cleanly and then stop.
+  task drain
+    take self
+    take now-seconds, like number
+    take maximum-jobs, like number
+      fall 100
+    like number
+
+    flex drained, 0
+    flex was-running, false
+
+    sift self.state
+      case worker-running
+        save was-running, true
+      case worker-idle
+        save self.state, make worker-running
+        save was-running, true
+      case worker-draining
+        code 0
+      case worker-stopped
+        back 0
+
+    fork test, was-running
+      hold
+        walk test
+          hook test, is-below(drained, maximum-jobs)
+          hook hold
+            fork test, self.tick(now-seconds)
+              hold
+                save drained, add(drained, 1)
+              miss
+                save self.state, make worker-draining
+                save drained, drained
+                back drained
+
+    save self.state, make worker-stopped
+    back drained
+
+  # Stop the worker immediately so future `tick` calls are no-ops.
+  task stop
+    take self
+    like void
+
+    save self.state, make worker-stopped
+
+# Construct a graceful `job-worker` attached to `queue`.
+task make-job-worker
+  take worker-identifier, like text
+  take queue, like job-queue
+  take lease-duration-seconds, like number
+    fall 30
+  like job-worker
+
+  fork test, is-equal(worker-identifier, '')
+    hold
+      halt defect
+        bind thing, 'worker-identifier'
+        bind expected, 'non-empty worker identifier'
+
+  flex handlers
+    like hash
+      like text
+      like task
+        take job, like job-record
+        like job-handler-outcome
+    make hash
+
+  back
+    make job-worker
+      bind worker-identifier, worker-identifier
+      bind queue, queue
+      bind lease-duration-seconds, lease-duration-seconds
+      bind handlers, handlers
+      bind state, make worker-idle
+      bind processed-count, 0
+      bind failed-count, 0
 
 # Create an empty `job-queue` with an explicit maximum payload
 # size (default 65536).

@@ -48,8 +48,30 @@ load @term/base/list
   find list
   find get
 
+load @term/base/hash
+  find hash
+
 load @term/base/maybe
   find maybe
+
+load @term/base/boolean
+  find not
+
+load @term/base/time
+  find now-instant
+
+load @term/base/json
+  find format, name json-stringify
+  find get-field
+  find is-null
+  find is-object
+  find is-text
+  find as-text
+
+load @term/base/path
+  find join, name path-join
+  find directory, name path-directory
+  find resolve-path
 
 load @term/base/text
   find starts-with
@@ -58,6 +80,7 @@ load @term/base/text
   find substring
   find trim
   find rune-code-at
+  find replace-all
 
 load @term/base/environment
   find variable, name env-variable
@@ -112,9 +135,6 @@ load ./package-index
   find canonical
 
 dock load
-  load 'node:url', name node-url
-  load 'node:path', name node-path
-  load 'node:fs', name node-file
   # THE BUILD'S OWN ENGINE (decision 098): one build graph per
   # package root, asked in document mode, over the machine
   # store. Docked as the call package's port, so the flow's
@@ -331,10 +351,13 @@ form language-server, mark shared
     like hash
       like text
       like dynamic
-  # the ids of the requests the client cancelled: the host's
-  # `Set`, so an id is matched as the original matched it (a
-  # hash keys a record by its fields)
-  link cancelled, like dynamic
+  # the ids of the requests the client cancelled: a portable
+  # hash keyed by canonical JSON request id so `$/cancelRequest`
+  # works identically on Node and native Rust
+  link cancelled
+    like hash
+      like text
+      like boolean
   link workspace, like workspace
   link shutting-down, like boolean
   # the client pulls diagnostics (`textDocument/diagnostic`), so
@@ -379,13 +402,11 @@ bind is-defined
       ({value} !== undefined)
 
 # `value !== undefined && value !== null`
-bind is-given
+task is-given
   take value, like dynamic
   like boolean
 
-  case node
-    role typescript
-      ({value} !== undefined && {value} !== null)
+  back not(is-null(value))
 
 bind is-same
   take one, like dynamic
@@ -419,19 +440,28 @@ bind own-module-url
   case node
     text 'import.meta.url'
 
-bind how-base-maybe
+task how-base-maybe, mark private
   take how, like dynamic
   like maybe, like text
 
-  case node
-    role typescript
-      (typeof {how}?.base === "string" && {how}.base.length > 0 ? { form: "some", value: {how}.base } : { form: "none" })
+  fork test, not(is-object(how))
+    hold back make none
 
-bind now-ms
+  firm base-value, get-field(how, 'base')
+
+  fork test, is-text(base-value)
+    hold
+      firm base-text, as-text(base-value)
+
+      fork test, is-above(base-text.length, 0)
+        hold back make some, base-text
+
+  back make none
+
+task now-ms, mark private
   like number
 
-  case node
-    text 'Date.now()'
+  back now-instant().to-epoch-milliseconds()
 
 # what the workspace is told of a file's readers:
 # `{ role: roleOf?.(file) ?? undefined, lean: leanOf?.(file) ??
@@ -499,38 +529,57 @@ bind source-file
     role typescript
       {found}.file
 
-bind new-set
-  like dynamic
+task request-id-key, mark private
+  take item, like dynamic
+  like text
 
-  case node
-    text 'new Set()'
+  fork test, is-text(item)
+    hold back 's:{as-text(item)}'
 
-bind set-add
-  take items, like dynamic
+  back json-stringify(item)
+
+task new-set, mark private
+  like hash
+    like text
+    like boolean
+
+  flex out
+    like hash
+      like text
+      like boolean
+    make hash
+
+  back out
+
+task set-add
+  take items
+    like hash
+      like text
+      like boolean
   take item, like dynamic
   like void
 
-  case node
-    role typescript
-      {items}.add({item})
+  items.set(request-id-key(item), true)
 
-bind set-has
-  take items, like dynamic
+task set-has
+  take items
+    like hash
+      like text
+      like boolean
   take item, like dynamic
   like boolean
 
-  case node
-    role typescript
-      {items}.has({item})
+  back items.has(request-id-key(item))
 
-bind set-delete
-  take items, like dynamic
+task set-delete
+  take items
+    like hash
+      like text
+      like boolean
   take item, like dynamic
   like void
 
-  case node
-    role typescript
-      {items}.delete({item})
+  items.delete(request-id-key(item))
 
 bind clear-timer
   take timer, like dynamic
@@ -611,20 +660,32 @@ task path-for
   take uri, like text
   like text
 
-  fork test, starts-with(uri, 'file:')
+  fork test, starts-with(uri, 'file://')
     miss back ''
 
-  flex path, ''
+  flex raw, substring(uri, 7)
 
-  fork
-    mark unsafe
-    save path, node-url.fileURLToPath(uri)
+  fork test, starts-with(raw, 'localhost/')
+    hold
+      save raw, substring(raw, 9)
 
-  halt take
-    take problem
-    save path, ''
+  save raw, replace-all(raw, '%20', ' ')
+  save raw, replace-all(raw, '%25', '%')
+  save raw, replace-all(raw, '%3A', ':')
+  save raw, replace-all(raw, '%3a', ':')
 
-  back path
+  # Windows drive URI `/C:/...` -> `C:/...`
+  firm raw-units, units-of(raw)
+
+  fork test
+    and
+      is-minimum(raw-units.length, 3)
+      is-equal(get(raw-units, 0), 47)
+      is-letter-unit(get(raw-units, 1))
+      is-equal(get(raw-units, 2), 58)
+    hold back substring(raw, 1)
+
+  back raw
 
 # `file === dir` or the file is inside it
 task is-under
@@ -635,14 +696,16 @@ task is-under
   fork test, is-equal(file, dir)
     hold back true
 
-  firm separator, node-path.sep
   flex prefix, dir
 
-  fork test, ends-with(dir, separator)
+  fork test, or(ends-with(dir, '/'), ends-with(dir, '\\'))
     miss
-      save prefix, '{dir}{separator}'
+      save prefix, '{dir}/'
 
-  back starts-with(file, prefix)
+  fork test, starts-with(file, prefix)
+    hold back true
+
+  back starts-with(replace-all(file, '\\', '/'), replace-all(prefix, '\\', '/'))
 
 # a file as a uri: a path on disk (`/...` or `C:\...`) becomes a
 # `file:` url, anything else is a uri already
@@ -651,16 +714,27 @@ task uri-for
   like text
 
   firm units, units-of(file)
+
   flex on-disk, starts-with(file, '/')
+  flex is-drive, false
 
   fork test, and(has-drive(units), is-above(units.length, 2))
     hold
       fork test, is-slash-unit(get(units, 2))
         hold
           save on-disk, true
+          save is-drive, true
 
   fork test, on-disk
-    hold back node-url.pathToFileURL(file).href
+    hold
+      flex normalized, replace-all(file, '\\', '/')
+      save normalized, replace-all(normalized, '%', '%25')
+      save normalized, replace-all(normalized, ' ', '%20')
+
+      fork test, is-drive
+        hold back 'file:///{normalized}'
+
+      back 'file://{normalized}'
 
   back file
 
@@ -858,7 +932,7 @@ task graph-root
   fork test, is-unequal(root, '')
     hold back root
   fork test, is-rooted(file)
-    hold back node-path.dirname(file)
+    hold back path-directory(file)
 
   back file
 
@@ -1112,14 +1186,14 @@ task matches-disk
   take text, like text
   like boolean
 
-  fork test, node-file.existsSync(file)
+  fork test, disk-exists(file)
     miss back false
 
   flex held, ''
 
   fork
     mark unsafe
-    save held, node-file.readFileSync(file, 'utf8')
+    save held, disk-read(file)
 
   halt take
     take problem
@@ -1227,12 +1301,12 @@ task is-stdlib-dir, mark private
 
   fork test, is-equal(dir, '')
     hold back false
-  fork test, disk-exists(node-path.join(dir, 'code'))
+  fork test, disk-exists(path-join(dir, 'code'))
     hold back true
-  fork test, disk-exists(node-path.join(dir, 'deck.term'))
+  fork test, disk-exists(path-join(dir, 'deck.term'))
     hold back true
 
-  back disk-exists(node-path.join(dir, 'deck.tree'))
+  back disk-exists(path-join(dir, 'deck.tree'))
 
 # walk up from `start` up to `max-depth` ancestors for
 # `<dir>/deck/base/code`
@@ -1250,12 +1324,12 @@ task stdlib-above-dir, mark private
   walk test
     hook test, is-below(depth, max-depth)
     hook hold
-      firm candidate, node-path.join(dir, 'deck', 'base')
+      firm candidate, path-join(path-join(dir, 'deck'), 'base')
 
-      fork test, disk-exists(node-path.join(candidate, 'code'))
+      fork test, disk-exists(path-join(candidate, 'code'))
         hold back make some, candidate
 
-      firm parent, node-path.dirname(dir)
+      firm parent, path-directory(dir)
 
       fork test, is-equal(parent, dir)
         hold back make none
@@ -1330,12 +1404,12 @@ task resolve-stdlib-in-toolchain, mark private
   fork test, disk-exists(toolchain-home)
     miss back make none
 
-  firm call-dir, node-path.join(toolchain-home, 'call')
+  firm call-dir, path-join(toolchain-home, 'call')
   firm bin-names, make list, 'term', 'term.exe', 'term.cmd'
 
   walk bin-names
     take bin-name
-    firm front-bin, node-path.join(call-dir, bin-name)
+    firm front-bin, path-join(call-dir, bin-name)
     fork test, disk-exists(front-bin)
       hold
         flex real-bin, ''
@@ -1350,25 +1424,27 @@ task resolve-stdlib-in-toolchain, mark private
 
         fork test, is-unequal(real-bin, '')
           hold
-            sift stdlib-above-dir(node-path.dirname(real-bin), 5)
+            sift stdlib-above-dir(path-directory(real-bin), 5)
               case some
                 link found
                 back make some, found
               case none
                 firm skipped, true
 
-  firm versions-dir, node-path.join(toolchain-home, 'code')
+  firm versions-dir, path-join(toolchain-home, 'code')
   firm need-files, make list, 'need.term', 'need.tree'
 
   walk need-files
     take need-name
-    firm pinned-ver, read-need-version(node-path.join(toolchain-home, need-name))
+    firm pinned-ver, read-need-version(path-join(toolchain-home, need-name))
     fork test, is-unequal(pinned-ver, '')
       hold
         firm pinned-base
-          node-path.join(versions-dir, pinned-ver, 'term', 'deck', 'base')
+          path-join
+            path-join(path-join(path-join(versions-dir, pinned-ver), 'term'), 'deck')
+            'base'
 
-        fork test, disk-exists(node-path.join(pinned-base, 'code'))
+        fork test, disk-exists(path-join(pinned-base, 'code'))
           hold back make some, pinned-base
 
   fork test, disk-exists(versions-dir)
@@ -1389,9 +1465,11 @@ task resolve-stdlib-in-toolchain, mark private
   walk entries
     take entry
     firm ver-name, entry.name
-    firm candidate, node-path.join(versions-dir, ver-name, 'term', 'deck', 'base')
+    firm candidate
+      path-join path-join(path-join(path-join(versions-dir, ver-name), 'term'), 'deck')
+        'base'
 
-    fork test, disk-exists(node-path.join(candidate, 'code'))
+    fork test, disk-exists(path-join(candidate, 'code'))
       hold
         fork test, is-higher-semver(ver-name, best-ver)
           hold
@@ -1411,7 +1489,7 @@ task resolve-installed-stdlib-in
   fork test, is-equal(home-dir, '')
     hold back make none
 
-  firm primary, node-path.join(home-dir, '.base', '@term', 'code')
+  firm primary, path-join(path-join(path-join(home-dir, '.base'), '@term'), 'code')
 
   sift resolve-stdlib-in-toolchain(primary)
     case some
@@ -1420,7 +1498,7 @@ task resolve-installed-stdlib-in
     case none
       firm skipped, true
 
-  firm legacy, node-path.join(home-dir, '.base', '@cluesurf', 'term')
+  firm legacy, path-join(path-join(path-join(home-dir, '.base'), '@cluesurf'), 'term')
   back resolve-stdlib-in-toolchain(legacy)
 
 task user-home-dir, mark private
@@ -1467,7 +1545,7 @@ task resolve-stdlib-from
     hold
       fork
         mark unsafe
-        sift stdlib-above-dir(node-path.dirname(program), 10)
+        sift stdlib-above-dir(path-directory(program), 10)
           case some
             link from-prog
             back make some, from-prog
@@ -1490,7 +1568,7 @@ task resolve-stdlib-from
         hold
           fork
             mark unsafe
-            sift stdlib-above-dir(node-path.dirname(url-path), 10)
+            sift stdlib-above-dir(path-directory(url-path), 10)
               case some
                 link from-url
                 back make some, from-url
@@ -1533,15 +1611,15 @@ task resolve-relative-on-disk, mark private
       or(starts-with(import-path, './'), starts-with(import-path, '../'))
     miss back make none
 
-  flex base, node-path.resolve(node-path.dirname(origin), import-path)
+  flex base, resolve-path(path-directory(origin), import-path)
   flex candidates, make list
 
   push(candidates, '{base}.term')
-  push(candidates, node-path.join(base, 'base.term'))
-  push(candidates, node-path.join(base, 'note.term'))
+  push(candidates, path-join(base, 'base.term'))
+  push(candidates, path-join(base, 'note.term'))
   push(candidates, '{base}.tree')
-  push(candidates, node-path.join(base, 'base.tree'))
-  push(candidates, node-path.join(base, 'note.tree'))
+  push(candidates, path-join(base, 'base.tree'))
+  push(candidates, path-join(base, 'note.tree'))
 
   walk candidates
     take candidate
@@ -1570,8 +1648,8 @@ task has-deck-manifest, mark private
 
   back
     or
-      disk-exists(node-path.join(dir, 'deck.term'))
-      disk-exists(node-path.join(dir, 'deck.tree'))
+      disk-exists(path-join(dir, 'deck.term'))
+      disk-exists(path-join(dir, 'deck.tree'))
 
 # resolve `@scope/pkg/...` inside a package root dir
 # (`<root>/link`, `<root>/.base`, or `~/.base`)
@@ -1671,7 +1749,7 @@ task resolve-package-fallback, mark private
 
   fork test, is-unequal(home, '')
     hold
-      save home-base, node-path.join(home, '.base')
+      save home-base, path-join(home, '.base')
 
   walk candidates
     take candidate
@@ -1688,7 +1766,7 @@ task resolve-package-fallback, mark private
     fork test, is-unequal(root, '')
       hold
         sift
-          resolve-in-packages-dir node-path.join(root, 'link')
+          resolve-in-packages-dir path-join(root, 'link')
             candidate
             base
             code-root-of
@@ -1700,7 +1778,7 @@ task resolve-package-fallback, mark private
             firm skipped, true
 
         sift
-          resolve-in-packages-dir node-path.join(root, '.base')
+          resolve-in-packages-dir path-join(root, '.base')
             candidate
             base
             code-root-of
@@ -1732,7 +1810,7 @@ task resolve-package-fallback, mark private
 
         firm sibling-res
           make package-resolver.sibling-packages
-            bind deck-root, node-path.dirname(stdlib-dir)
+            bind deck-root, path-directory(stdlib-dir)
             bind code-root-of, code-root-of
 
         sift apply-package-resolver(sibling-res, candidate, base)
@@ -2146,14 +2224,14 @@ task unsaved-at
 
   fork
     mark unsafe
-    flex base, node-path.resolve(node-path.dirname(origin), import-path)
+    flex base, resolve-path(path-directory(origin), import-path)
     flex candidates, make list
     push(candidates, '{base}.term')
-    push(candidates, node-path.join(base, 'base.term'))
-    push(candidates, node-path.join(base, 'note.term'))
+    push(candidates, path-join(base, 'base.term'))
+    push(candidates, path-join(base, 'note.term'))
     push(candidates, '{base}.tree')
-    push(candidates, node-path.join(base, 'base.tree'))
-    push(candidates, node-path.join(base, 'note.tree'))
+    push(candidates, path-join(base, 'base.tree'))
+    push(candidates, path-join(base, 'note.tree'))
     walk candidates
       take candidate
       flex matched, candidate
