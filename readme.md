@@ -56,7 +56,7 @@ Or with Homebrew:
 brew install cluesurf/tool/term
 ```
 
-Other platforms use the same signed release (`@term/code` from `ghcr.io/cluesurf/term/code`, built for `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, and `windows-x64`):
+Other platforms use the same signed release (`@term/code` from `ghcr.io/cluesurf/term/code`, built for `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, `windows-x64`, and `windows-arm64`):
 
 | platform | install |
 | --- | --- |
@@ -70,7 +70,7 @@ Manage multiple versions side by side per project:
 
 ```sh
 term --version          # print the active release version
-term use 4.0.0          # pin the project's toolchain (or --local / -g)
+term use 3.8.0          # pin the project's toolchain (or --local / -g)
 term upgrade            # upgrade to the newest verified release (or --check)
 term show versions      # list installed releases and active pins
 ```
