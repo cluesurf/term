@@ -1,0 +1,232 @@
+# Macro benchmark 4: Reactive 10,000-row signal and keyed list diff.
+# Exercises reactive signal writes, dirty-version derived computed
+# propagation, and keyed row diffing (insert, update, move, remove)
+# producing a deterministic patch tally and state checksum.
+
+load @term/base/hash
+  find hash
+  find get
+  find set
+  find has
+
+load @term/base/list
+  find list
+  find push
+  find get, name list-get
+  find set, name list-set
+  find length
+
+# Reactive row item held inside a virtualized table state.
+form reactive-row
+  link key, like number
+  link version, like number
+  link value, like number
+  link selected, like boolean
+
+# Minimal reactive signal container tracking versioned value changes.
+form number-signal, mark shared
+  link value, like number
+  link version, like number
+
+# Patch operation tallies produced by one keyed list diff pass.
+form diff-summary
+  link inserted-count, like number
+  link updated-count, like number
+  link moved-count, like number
+  link removed-count, like number
+
+# Write a new value into `signal`, bumping version only when changed.
+task write-signal
+  take signal, like number-signal
+  take next-value, like number
+  like boolean
+
+  fork test, is-equal(signal.value, next-value)
+    hold back false
+
+  save signal.value, next-value
+  save signal.version, add(signal.version, 1)
+  back true
+
+# Diff `previous-rows` against `next-rows` by stable integer `key`.
+task diff-keyed-rows
+  take previous-rows, like list, like reactive-row
+  take next-rows, like list, like reactive-row
+  like diff-summary
+
+  flex previous-positions
+    like hash
+      like number
+      like number
+    make hash
+  firm previous-total, length(previous-rows)
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, previous-total)
+    hook hold
+      firm row, list-get(previous-rows, index)
+      set(previous-positions, row.key, index)
+      save index, add(index, 1)
+
+  flex next-keys
+    like hash
+      like number
+      like boolean
+    make hash
+  flex inserted-count, 0
+  flex updated-count, 0
+  flex moved-count, 0
+  firm next-total, length(next-rows)
+  flex next-index, 0
+
+  walk test
+    hook test, is-below(next-index, next-total)
+    hook hold
+      firm next-row, list-get(next-rows, next-index)
+      set(next-keys, next-row.key, true)
+
+      sift get(previous-positions, next-row.key)
+        case none
+          save inserted-count, add(inserted-count, 1)
+        case some
+          link value, name old-index
+          firm old-row, list-get(previous-rows, old-index)
+          fork test, is-unequal(old-index, next-index)
+            hold
+              save moved-count, add(moved-count, 1)
+          fork test
+            or
+              is-unequal(old-row.value, next-row.value)
+              is-unequal(old-row.selected, next-row.selected)
+            hold
+              save updated-count, add(updated-count, 1)
+
+      save next-index, add(next-index, 1)
+
+  flex removed-count, 0
+  flex remove-index, 0
+
+  walk test
+    hook test, is-below(remove-index, previous-total)
+    hook hold
+      firm old-row, list-get(previous-rows, remove-index)
+      fork test, not(has(next-keys, old-row.key))
+        hold
+          save removed-count, add(removed-count, 1)
+      save remove-index, add(remove-index, 1)
+
+  back
+    make diff-summary
+      bind inserted-count, inserted-count
+      bind updated-count, updated-count
+      bind moved-count, moved-count
+      bind removed-count, removed-count
+
+# Run reactive signal updates + keyed list diff over `row-count` rows
+# (canonical macro scale: `row-count = 10000`).
+task run-reactive-signal-diff
+  take row-count, like number
+  like text
+
+  firm multiplier-signal
+    make number-signal
+      bind value, 1
+      bind version, 0
+  firm filter-signal
+    make number-signal
+      bind value, 0
+      bind version, 0
+
+  # Build initial snapshot of `row-count` rows.
+  flex previous-rows, make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, row-count)
+    hook hold
+      push previous-rows
+        make reactive-row
+          bind key, add(index, 1)
+          bind version, 1
+          bind value, modulo(add(multiply(index, 17), 5), 1000)
+          bind selected, is-equal(modulo(index, 10), 0)
+      save index, add(index, 1)
+
+  # Apply reactive signal writes and materialize next snapshot:
+  # drop every 20th row, update every 10th row, swap adjacent pairs
+  # on every 25th index, and append 50 fresh rows.
+  write-signal(multiplier-signal, 3)
+  write-signal(filter-signal, 2)
+
+  flex next-rows, make list
+  flex build-index, 0
+
+  walk test
+    hook test, is-below(build-index, row-count)
+    hook hold
+      fork test, is-unequal(modulo(build-index, 20), 0)
+        hold
+          firm source-row, list-get(previous-rows, build-index)
+          flex next-value, source-row.value
+          flex next-selected, source-row.selected
+          flex next-version, source-row.version
+
+          fork test, is-equal(modulo(build-index, 10), 0)
+            hold
+              save next-value, add(multiply(source-row.value, multiplier-signal.value), filter-signal.value)
+              save next-selected, not(source-row.selected)
+              save next-version, add(source-row.version, 1)
+
+          push next-rows
+            make reactive-row
+              bind key, source-row.key
+              bind version, next-version
+              bind value, next-value
+              bind selected, next-selected
+
+      save build-index, add(build-index, 1)
+
+  # Append newly inserted rows beyond `row-count`.
+  flex extra-index, 0
+
+  walk test
+    hook test, is-below(extra-index, 50)
+    hook hold
+      push next-rows
+        make reactive-row
+          bind key, add(add(row-count, extra-index), 1)
+          bind version, 1
+          bind value, multiply(add(extra-index, 1), multiplier-signal.value)
+          bind selected, false
+      save extra-index, add(extra-index, 1)
+
+  # Perform keyed swaps inside `next-rows` to trigger move patches.
+  flex swap-index, 0
+  firm next-count, length(next-rows)
+  firm swap-limit, subtract(next-count, 1)
+
+  walk test
+    hook test, is-below(swap-index, swap-limit)
+    hook hold
+      firm left-row, list-get(next-rows, swap-index)
+      firm right-row, list-get(next-rows, add(swap-index, 1))
+      list-set(next-rows, swap-index, right-row)
+      list-set(next-rows, add(swap-index, 1), left-row)
+      save swap-index, add(swap-index, 25)
+
+  firm summary, diff-keyed-rows(previous-rows, next-rows)
+
+  # Compute derived signal checksum across surviving rows.
+  flex checksum, 0
+  flex check-index, 0
+
+  walk test
+    hook test, is-below(check-index, next-count)
+    hook hold
+      firm row, list-get(next-rows, check-index)
+      firm weighted, add(multiply(row.key, 7), row.value)
+      save checksum, modulo(add(multiply(checksum, 31), weighted), 1000000007)
+      save check-index, add(check-index, 1)
+
+  back '{summary.inserted-count}:{summary.updated-count}:{summary.moved-count}:{summary.removed-count}:{multiplier-signal.version}:{checksum}'

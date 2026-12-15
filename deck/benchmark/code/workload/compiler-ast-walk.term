@@ -1,0 +1,232 @@
+# Macro benchmark 5: Compiler AST walk, constant folding, and
+# dead-branch elimination pass. Exercises algebraic enum pattern
+# matching (`sift`), recursive AST rewriting, symbol-table lookup,
+# and pass statistics matching Term's own compiler workload.
+
+load @term/base/hash
+  find hash
+  find get
+  find set
+
+load @term/base/list
+  find list
+  find push
+  find get, name list-get
+  find length
+
+# Expression AST algebraic form.
+form ast-expression
+  case literal
+    link value, like number
+  case variable
+    link name, like text
+  case add-operation
+    link left, like ast-expression
+    link right, like ast-expression
+  case multiply-operation
+    link left, like ast-expression
+    link right, like ast-expression
+  case branch-operation
+    link condition, like ast-expression
+    link then-branch, like ast-expression
+    link else-branch, like ast-expression
+
+# Mutable pass counters collected during AST optimization.
+form pass-counters, mark shared
+  link visited-nodes, like number
+  link folded-constants, like number
+  link eliminated-branches, like number
+
+# Return the constant integer value when `node` is `literal`, else -1
+# with a separate `is-literal` predicate for clean pattern matching.
+task is-literal-node
+  mark private
+  take node, like ast-expression
+  like boolean
+
+  sift node
+    case literal
+      back true
+    miss
+      back false
+
+task literal-value-of
+  mark private
+  take node, like ast-expression
+  like number
+
+  sift node
+    case literal
+      link value
+      back value
+    miss
+      back 0
+
+# Recursively fold constants and eliminate constant-condition branches.
+task optimize-expression
+  mark roam
+  take node, like ast-expression
+  take constants
+    like hash
+      like text
+      like number
+  take counters, like pass-counters
+  like ast-expression
+
+  save counters.visited-nodes, add(counters.visited-nodes, 1)
+
+  sift node
+    case literal
+      back node
+    case variable
+      link name
+      sift get(constants, name)
+        case some
+          link value, name known-value
+          save counters.folded-constants, add(counters.folded-constants, 1)
+          back make ast-expression.literal, bind value, known-value
+        case none
+          back node
+    case add-operation
+      link left
+      link right
+      firm optimized-left, optimize-expression(left, constants, counters)
+      firm optimized-right, optimize-expression(right, constants, counters)
+
+      fork test, and(is-literal-node(optimized-left), is-literal-node(optimized-right))
+        hold
+          save counters.folded-constants, add(counters.folded-constants, 1)
+          back
+            make ast-expression.literal
+              bind value, add(literal-value-of(optimized-left), literal-value-of(optimized-right))
+
+      back
+        make ast-expression.add-operation
+          bind left, optimized-left
+          bind right, optimized-right
+    case multiply-operation
+      link left
+      link right
+      firm optimized-left, optimize-expression(left, constants, counters)
+      firm optimized-right, optimize-expression(right, constants, counters)
+
+      fork test, and(is-literal-node(optimized-left), is-literal-node(optimized-right))
+        hold
+          save counters.folded-constants, add(counters.folded-constants, 1)
+          back
+            make ast-expression.literal
+              bind value, multiply(literal-value-of(optimized-left), literal-value-of(optimized-right))
+
+      back
+        make ast-expression.multiply-operation
+          bind left, optimized-left
+          bind right, optimized-right
+    case branch-operation
+      link condition
+      link then-branch
+      link else-branch
+      firm optimized-condition, optimize-expression(condition, constants, counters)
+
+      fork test, is-literal-node(optimized-condition)
+        hold
+          save counters.eliminated-branches, add(counters.eliminated-branches, 1)
+          fork test, is-unequal(literal-value-of(optimized-condition), 0)
+            hold back optimize-expression(then-branch, constants, counters)
+            miss back optimize-expression(else-branch, constants, counters)
+
+      back
+        make ast-expression.branch-operation
+          bind condition, optimized-condition
+          bind then-branch, optimize-expression(then-branch, constants, counters)
+          bind else-branch, optimize-expression(else-branch, constants, counters)
+
+# Build one synthetic expression tree with foldable constants and dead branches.
+task build-synthetic-tree
+  mark private
+  take index, like number
+  like ast-expression
+
+  firm condition-node
+    make ast-expression.literal
+      bind value, modulo(index, 2)
+  firm left-product
+    make ast-expression.multiply-operation
+      bind left, make ast-expression.variable, bind name, 'scale'
+      bind right, make ast-expression.literal, bind value, add(modulo(index, 19), 1)
+  firm then-node
+    make ast-expression.add-operation
+      bind left, left-product
+      bind right, make ast-expression.variable, bind name, 'offset'
+  firm else-node
+    make ast-expression.add-operation
+      bind left, make ast-expression.literal, bind value, add(index, 7)
+      bind right, make ast-expression.variable, bind name, 'fallback'
+
+  back
+    make ast-expression.branch-operation
+      bind condition, condition-node
+      bind then-branch, then-node
+      bind else-branch, else-node
+
+# Evaluate a folded AST expression to compute a deterministic checksum.
+task evaluate-ast
+  mark roam
+  take node, like ast-expression
+  like number
+
+  sift node
+    case literal
+      link value
+      back value
+    case variable
+      back 1
+    case add-operation
+      link left
+      link right
+      back modulo(add(evaluate-ast(left), evaluate-ast(right)), 1000000007)
+    case multiply-operation
+      link left
+      link right
+      back modulo(multiply(evaluate-ast(left), evaluate-ast(right)), 1000000007)
+    case branch-operation
+      link condition
+      link then-branch
+      link else-branch
+      fork test, is-unequal(evaluate-ast(condition), 0)
+        hold back evaluate-ast(then-branch)
+        miss back evaluate-ast(else-branch)
+
+# Run AST build, constant folding, and dead-branch elimination over `tree-count` trees.
+task run-compiler-ast-walk
+  mark roam
+  take tree-count, like number
+  like text
+
+  flex constants
+    like hash
+      like text
+      like number
+    make hash
+  set(constants, 'scale', 7)
+  set(constants, 'offset', 13)
+  set(constants, 'fallback', 5)
+
+  firm counters
+    make pass-counters
+      bind visited-nodes, 0
+      bind folded-constants, 0
+      bind eliminated-branches, 0
+
+  flex checksum, 0
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, tree-count)
+    hook hold
+      firm raw-tree, build-synthetic-tree(index)
+      firm optimized-tree, optimize-expression(raw-tree, constants, counters)
+      firm evaluated, evaluate-ast(optimized-tree)
+      save checksum, modulo(add(multiply(checksum, 31), evaluated), 1000000007)
+      save index, add(index, 1)
+
+  back '{counters.visited-nodes}:{counters.folded-constants}:{counters.eliminated-branches}:{checksum}'
