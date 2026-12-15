@@ -12,11 +12,16 @@ load @term/base/list
   find push
   find length
   find get
+  find join
 
 load @term/base/hash
   find hash
   find set
+  find has
   find get-or
+
+load @term/base/rune
+  find rune-to-text
 
 load @term/base/maybe
   find maybe
@@ -874,13 +879,135 @@ task read-form-body
 
   back parse-form-fields(request-body-text(incoming))
 
+# Default maximum JSON container nesting depth enforced before
+# handing payloads to host `JSON.parse` / `serde_json` to block
+# stack-overflow DoS payloads (`[[[[...]]]]`).
+firm default-maximum-json-depth, 64
+
+# Decode one ASCII hex digit (`0-9`, `a-f`, `A-F`) into `0..15`,
+# or `-1` on invalid input.
+task hex-digit-value, mark private
+  take code-point, like number
+  like number
+
+  fork test
+    hook test, and(is-minimum(code-point, 48), is-maximum(code-point, 57))
+    hold back subtract(code-point, 48)
+  fork test
+    hook test, and(is-minimum(code-point, 65), is-maximum(code-point, 70))
+    hold back add(10, subtract(code-point, 65))
+  fork test
+    hook test, and(is-minimum(code-point, 97), is-maximum(code-point, 102))
+    hold back add(10, subtract(code-point, 97))
+
+  back -1
+
+# Parse 4 hex digits starting at `start` in `source`, returning
+# `0..65535` or `-1` if out of bounds / non-hex.
+task parse-four-hex-digits, mark private
+  take source, like text
+  take start, like number
+  take total, like number
+  like number
+
+  fork test
+    hook test, is-above(add(start, 4), total)
+    hold back -1
+
+  firm d0, hex-digit-value(rune-code-at(source, start))
+  firm d1, hex-digit-value(rune-code-at(source, add(start, 1)))
+  firm d2, hex-digit-value(rune-code-at(source, add(start, 2)))
+  firm d3, hex-digit-value(rune-code-at(source, add(start, 3)))
+
+  fork test
+    hook test
+      or
+        is-below(d0, 0)
+        is-below(d1, 0)
+        is-below(d2, 0)
+        is-below(d3, 0)
+    hold back -1
+
+  back
+    add
+      add(multiply(d0, 4096), multiply(d1, 256))
+      add(multiply(d2, 16), d3)
+
+# Return whether `raw-json` exceeds `maximum-depth` nested
+# objects/arrays in a single O(N) linear pass (ignoring braces
+# and brackets inside string literals).
+task exceeds-json-nesting-depth
+  take raw-json, like text
+  take maximum-depth, like number
+    fall default-maximum-json-depth
+  like boolean
+
+  fork test
+    hook test, is-maximum(maximum-depth, 0)
+    hold back false
+
+  firm total, rune-count(raw-json)
+  flex position, 0
+  flex depth, 0
+  flex in-string, false
+  flex escaped, false
+
+  walk test
+    hook test, is-below(position, total)
+    hook hold
+      firm code-point, rune-code-at(raw-json, position)
+
+      fork test
+        hook test, in-string
+        hold
+          fork test
+            hook test, escaped
+            hold
+              save escaped, false
+            hook test, is-equal(code-point, 92)
+            hold
+              save escaped, true
+            hook test, is-equal(code-point, 34)
+            hold
+              save in-string, false
+        miss
+          fork test
+            hook test, is-equal(code-point, 34)
+            hold
+              save in-string, true
+            hook test, or(is-equal(code-point, 123), is-equal(code-point, 91))
+            hold
+              save depth, add(depth, 1)
+
+              fork test
+                hook test, is-above(depth, maximum-depth)
+                hold back true
+            hook test, or(is-equal(code-point, 125), is-equal(code-point, 93))
+            hold
+              fork test
+                hook test, is-above(depth, 0)
+                hold
+                  save depth, subtract(depth, 1)
+
+      save position, add(position, 1)
+
+  back false
+
 # Decode a request's JSON object body, returning `okay(object)`
-# or `error(response)` with a structured 400 JSON error.
+# or `error(response)` with a structured 400 JSON error. Enforces
+# `default-maximum-json-depth` before host JSON parsing.
 task read-json-body
   take incoming, like request
   like result
     like dynamic
     like response
+
+  firm raw, request-body-text(incoming)
+
+  fork test
+    hook test, exceeds-json-nesting-depth(raw, default-maximum-json-depth)
+    hold
+      back make error, bind value, json-error(400, 'json nesting depth limit exceeded')
 
   flex parsed, make-object()
   flex failed, false
@@ -888,7 +1015,7 @@ task read-json-body
 
   fork
     mark unsafe
-    save parsed, parse(request-body-text(incoming))
+    save parsed, parse(raw)
 
   halt take
     take problem
@@ -934,9 +1061,154 @@ task skip-json-whitespace, mark private
 
   back position
 
-# Scan raw JSON text for duplicate object keys at any nesting
-# depth before host JSON parsing (which silently overwrites
-# earlier keys). Returns ordered dot-separated paths for every
+# Result of reading one JSON string literal starting just after
+# the opening `"`: decoded string value (with `\uXXXX` and
+# surrogate escapes normalized) plus the position after `"`.
+form decoded-json-string, mark hide
+  link value, like text
+  link next-position, like number
+
+# Read and unescape a JSON string literal starting at `start`
+# (the first character after the opening `"`), in O(N) time
+# using chunked `substring` slices and full RFC 8259 escape +
+# `\uXXXX` / UTF-16 surrogate pair decoding.
+task read-decoded-json-string, mark private
+  take source, like text
+  take start, like number
+  take total, like number
+  like decoded-json-string
+
+  flex parts, like list, like text
+    make list
+  flex chunk-start, start
+  flex position, start
+
+  walk test
+    hook test, is-below(position, total)
+    hook hold
+      firm code-point, rune-code-at(source, position)
+
+      fork test
+        hook test, is-equal(code-point, 34)
+        hold
+          fork test
+            hook test, is-above(position, chunk-start)
+            hold
+              parts.push(substring(source, chunk-start, position))
+
+          back
+            make decoded-json-string
+              bind value, join(parts, '')
+              bind next-position, add(position, 1)
+        hook test, is-equal(code-point, 92)
+        hold
+          fork test
+            hook test, is-above(position, chunk-start)
+            hold
+              parts.push(substring(source, chunk-start, position))
+
+          save position, add(position, 1)
+
+          fork test
+            hook test, is-minimum(position, total)
+            hold halt
+
+          firm esc, rune-code-at(source, position)
+
+          fork test
+            hook test, is-equal(esc, 34)
+            hold
+              parts.push('"')
+              save position, add(position, 1)
+            hook test, is-equal(esc, 92)
+            hold
+              parts.push('\\')
+              save position, add(position, 1)
+            hook test, is-equal(esc, 47)
+            hold
+              parts.push('/')
+              save position, add(position, 1)
+            hook test, is-equal(esc, 98)
+            hold
+              parts.push(rune-to-text(8))
+              save position, add(position, 1)
+            hook test, is-equal(esc, 102)
+            hold
+              parts.push(rune-to-text(12))
+              save position, add(position, 1)
+            hook test, is-equal(esc, 110)
+            hold
+              parts.push('\n')
+              save position, add(position, 1)
+            hook test, is-equal(esc, 114)
+            hold
+              parts.push('\r')
+              save position, add(position, 1)
+            hook test, is-equal(esc, 116)
+            hold
+              parts.push('\t')
+              save position, add(position, 1)
+            hook test, is-equal(esc, 117)
+            hold
+              firm hi, parse-four-hex-digits(source, add(position, 1), total)
+
+              fork test
+                hook test, is-minimum(hi, 0)
+                hold
+                  save position, add(position, 5)
+
+                  # Check for UTF-16 surrogate pair (`\uD800..\uDBFF` followed by `\uDC00..\uDFFF`).
+                  flex combined, hi
+
+                  fork test
+                    hook test
+                      and
+                        is-minimum(hi, 55296)
+                        is-maximum(hi, 56319)
+                        is-below(add(position, 5), total)
+                        is-equal(rune-code-at(source, position), 92)
+                        is-equal(rune-code-at(source, add(position, 1)), 117)
+                    hold
+                      firm lo, parse-four-hex-digits(source, add(position, 2), total)
+
+                      fork test
+                        hook test, and(is-minimum(lo, 56320), is-maximum(lo, 57343))
+                        hold
+                          save combined
+                            add
+                              65536
+                              add
+                                multiply(subtract(hi, 55296), 1024)
+                                subtract(lo, 56320)
+                          save position, add(position, 6)
+
+                  parts.push(rune-to-text(combined))
+                miss
+                  parts.push('u')
+                  save position, add(position, 1)
+            miss
+              parts.push(rune-at(source, position))
+              save position, add(position, 1)
+
+          save chunk-start, position
+        miss
+          save position, add(position, 1)
+
+  fork test
+    hook test, is-above(position, chunk-start)
+    hold
+      parts.push(substring(source, chunk-start, position))
+
+  back
+    make decoded-json-string
+      bind value, join(parts, '')
+      bind next-position, position
+
+# Scan raw JSON text in O(N) time for duplicate object keys at
+# any nesting depth before host JSON parsing (which silently
+# overwrites earlier keys). Normalizes RFC 8259 string escapes
+# including `\uXXXX` and surrogate pairs so `{"a":1,"\u0061":2}`
+# is caught. Returns ordered dot-separated paths for every
 # duplicated key found.
 task find-duplicate-json-keys
   take raw-json, like text
@@ -944,6 +1216,11 @@ task find-duplicate-json-keys
 
   flex duplicates, like list, like text
     make list
+  flex duplicate-set
+    like hash
+      like text
+      like boolean
+    make hash
   firm total, rune-count(raw-json)
 
   flex position, 0
@@ -951,7 +1228,11 @@ task find-duplicate-json-keys
   # Container kind stack: 1 = object, 2 = array
   flex container-kinds, like list, like number
     make list
-  flex seen-stacks, like list, like list, like text
+  flex seen-stacks
+    like list
+      like hash
+        like text
+        like boolean
     make list
   flex prefix-stack, like list, like text
     make list
@@ -972,35 +1253,10 @@ task find-duplicate-json-keys
       fork test
         hook test, is-equal(code-point, 34)
         hold
-          save position, add(position, 1)
-          flex literal, ''
-          flex escaped, false
+          firm decoded, read-decoded-json-string(raw-json, add(position, 1), total)
+          firm literal, decoded.value
 
-          walk test
-            hook test, is-below(position, total)
-            hook hold
-              firm next-code-point, rune-code-at(raw-json, position)
-              firm letter, rune-at(raw-json, position)
-
-              fork test
-                hook test, escaped
-                hold
-                  save literal, '{literal}{letter}'
-                  save escaped, false
-                  save position, add(position, 1)
-                hook test, is-equal(next-code-point, 92)
-                hold
-                  save literal, '{literal}{letter}'
-                  save escaped, true
-                  save position, add(position, 1)
-                hook test, is-equal(next-code-point, 34)
-                hold
-                  save position, add(position, 1)
-
-                  halt
-                miss
-                  save literal, '{literal}{letter}'
-                  save position, add(position, 1)
+          save position, decoded.next-position
 
           firm depth, container-kinds.length
 
@@ -1028,14 +1284,15 @@ task find-duplicate-json-keys
                       save full-path, '{current-prefix}.{literal}'
 
                   fork test
-                    hook test, seen-keys.contains(literal)
+                    hook test, has(seen-keys, literal)
                     hold
                       fork test
-                        hook test, not(duplicates.contains(full-path))
+                        hook test, not(has(duplicate-set, full-path))
                         hold
+                          set(duplicate-set, full-path, true)
                           duplicates.push(full-path)
                     miss
-                      seen-keys.push(literal)
+                      set(seen-keys, literal, true)
 
                   save last-key, literal
                   save expect-key, false
@@ -1066,8 +1323,11 @@ task find-duplicate-json-keys
                 miss
                   save next-prefix, current-prefix
 
-          flex fresh-seen, like list, like text
-            make list
+          flex fresh-seen
+            like hash
+              like text
+              like boolean
+            make hash
 
           container-kinds.push(1)
           seen-stacks.push(fresh-seen)
@@ -1103,8 +1363,11 @@ task find-duplicate-json-keys
                 miss
                   save next-prefix, current-prefix
 
-          flex empty-seen, like list, like text
-            make list
+          flex empty-seen
+            like hash
+              like text
+              like boolean
+            make hash
 
           container-kinds.push(2)
           seen-stacks.push(empty-seen)
@@ -1150,7 +1413,8 @@ task find-duplicate-json-keys
   back duplicates
 
 # Strictly decode a request's JSON object body, rejecting
-# duplicate object keys and invalid syntax with an RFC 9457
+# excessive nesting depth, duplicate object keys (including
+# Unicode escapes), and invalid syntax with an RFC 9457
 # `application/problem+json` 400 response.
 task read-json-body-strict
   take incoming, like request
@@ -1159,6 +1423,20 @@ task read-json-body-strict
     like response
 
   firm raw, request-body-text(incoming)
+
+  fork test
+    hook test, exceeds-json-nesting-depth(raw, default-maximum-json-depth)
+    hold
+      back
+        make error
+          bind value
+            problem-response
+              make problem
+                bind type, 'about:blank'
+                bind title, 'JSON nesting limit exceeded'
+                bind status, 400
+                bind detail, 'json nesting depth exceeds maximum allowed depth'
+
   firm duplicate-paths, find-duplicate-json-keys(raw)
 
   fork test

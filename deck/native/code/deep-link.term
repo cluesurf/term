@@ -1,0 +1,490 @@
+# Inbound deep-link and custom URL-scheme routing for `@term/native`.
+#
+# Validates allowed schemes (rejecting `javascript:`, `data:`,
+# `file:`, and control characters), parses scheme/host/path/query/
+# fragment into a typed `deep-link-url`, matches route patterns
+# (`myapp://orders/:order-identifier?tab=items`), and dispatches
+# incoming URLs to registered `on-open-url` listeners with clean
+# subscription teardown.
+load @term/base/list
+  find list
+  find get
+
+load @term/base/hash
+  find hash
+  find set
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find trim
+  find split
+  find starts-with
+  find index-of
+  find substring
+  find rune-count
+  find rune-code-at
+  find to-lower-case
+  find contains
+
+load @term/device/subscription
+  find subscription
+  find make-subscription
+
+# Structured representation of a validated incoming deep-link URL.
+form deep-link-url
+  link raw, like text
+  link scheme, like text
+  link host, like text
+  link path, like text
+  link query
+    like hash
+      like text
+      like text
+  link fragment, like maybe, like text
+
+# Matched route dispatch result carrying extracted path parameters.
+form deep-link-match
+  link route-pattern, like text
+  link url, like deep-link-url
+  link parameters
+    like hash
+      like text
+      like text
+
+# Failure reasons when parsing or validating an inbound deep link.
+form deep-link-error
+  case invalid-format
+    link message, like text
+  case disallowed-scheme
+    link scheme, like text
+  case unsafe-characters
+    link message, like text
+
+# One registered deep-link route entry inside `deep-link-router`.
+form deep-link-route
+  link pattern, like text
+  link handler
+    like task
+      take matched, like deep-link-match
+      like void
+
+# Stateful deep-link router supporting scheme allowlists, pattern
+# registration, and URL dispatch via receiver methods.
+form deep-link-router, mark shared
+  link allowed-schemes, like list, like text
+  link routes, like list, like deep-link-route
+  link fallback-listeners
+    like list
+      like task
+        take url, like deep-link-url
+        like void
+
+  # Register a pattern handler such as `/orders/:order-identifier`.
+  task register
+    take self
+    take pattern, like text
+    take handler
+      like task
+        take matched, like deep-link-match
+        like void
+    like void
+
+    self.routes.push
+      make deep-link-route
+        bind pattern, normalize-deep-link-path(pattern)
+        bind handler, handler
+
+  # Subscribe to every valid incoming deep-link URL matching the
+  # router's scheme allowlist.
+  task on-open-url
+    take self
+    take handler
+      like task
+        take url, like deep-link-url
+        like void
+    like subscription
+
+    self.fallback-listeners.push(handler)
+
+    firm router, self
+
+    back
+      make-subscription
+        task stop-deep-link-listener
+          like void
+
+          router.fallback-listeners.clear()
+
+  # Parse, validate, and dispatch `raw-url` against registered
+  # routes and listeners. Returns `okay(true)` when a route
+  # matched, `okay(false)` when only listeners ran, or `error(...)`
+  # when the URL failed validation.
+  task dispatch
+    take self
+    take raw-url, like text
+    like result
+      like boolean
+      like deep-link-error
+
+    firm parsed, parse-deep-link-url(raw-url, self.allowed-schemes)
+
+    sift parsed
+      case error
+        link problem
+        back make error, bind value, problem
+      case okay
+        link url
+        flex matched-any, false
+
+        walk self.routes
+          take route
+
+          sift match-deep-link-pattern(route.pattern, url.path)
+            case some
+              link params
+              save matched-any, true
+
+              call route.handler
+                make deep-link-match
+                  bind route-pattern, route.pattern
+                  bind url, url
+                  bind parameters, params
+            case none
+              void
+
+        walk self.fallback-listeners
+          take listener
+          call listener, url
+
+        back make okay, bind value, matched-any
+
+# ---- Private parsing and security helpers ----
+task has-control-characters, mark private
+  take value, like text
+  like boolean
+
+  firm total, rune-count(value)
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm code, rune-code-at(value, index)
+
+      fork test, or(is-below(code, 32), is-equal(code, 127))
+        hold back true
+
+      save index, add(index, 1)
+
+  back false
+
+task is-valid-scheme-name, mark private
+  take scheme, like text
+  like boolean
+
+  firm total, rune-count(scheme)
+
+  fork test, is-equal(total, 0)
+    hold back false
+
+  firm first, rune-code-at(scheme, 0)
+
+  fork test, not(and(is-minimum(first, 97), is-maximum(first, 122)))
+    hold back false
+
+  flex index, 1
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm code, rune-code-at(scheme, index)
+      firm allowed
+        or
+          and(is-minimum(code, 97), is-maximum(code, 122))
+          and(is-minimum(code, 48), is-maximum(code, 57))
+          is-equal(code, 43)
+          is-equal(code, 45)
+          is-equal(code, 46)
+
+      fork test, not(allowed)
+        hold back false
+
+      save index, add(index, 1)
+
+  back true
+
+task is-blocked-dangerous-scheme, mark private
+  take scheme, like text
+  like boolean
+
+  back
+    or
+      is-equal(scheme, 'javascript')
+      is-equal(scheme, 'vbscript')
+      is-equal(scheme, 'data')
+      is-equal(scheme, 'file')
+      is-equal(scheme, 'blob')
+
+task normalize-deep-link-path, mark private
+  take raw-path, like text
+  like text
+
+  firm trimmed, trim(raw-path)
+
+  fork test, is-equal(trimmed, '')
+    hold back '/'
+  fork test, starts-with(trimmed, '/')
+    hold back trimmed
+
+  back '/{trimmed}'
+
+task parse-query-map, mark private
+  take raw-query, like text
+  like hash
+    like text
+    like text
+
+  flex out
+    like hash
+      like text
+      like text
+    make hash
+
+  fork test, is-equal(raw-query, '')
+    hold back out
+
+  walk split(raw-query, '&')
+    take pair
+
+    fork test, is-equal(pair, '')
+      hold turn next
+
+    firm eq-at, index-of(pair, '=', 0)
+
+    fork test, is-minimum(eq-at, 0)
+      hold
+        firm key, substring(pair, 0, eq-at)
+        firm val, substring(pair, add(eq-at, 1), rune-count(pair))
+
+        set(out, key, val)
+      miss
+        set(out, pair, '')
+
+  back out
+
+task non-empty-segments, mark private
+  take path, like text
+  like list, like text
+
+  flex out, like list, like text
+    make list
+
+  walk split(normalize-deep-link-path(path), '/')
+    take seg
+
+    fork test, is-unequal(seg, '')
+      hold
+        out.push(seg)
+
+  back out
+
+task match-deep-link-pattern, mark private
+  take pattern, like text
+  take path, like text
+  like maybe
+    like hash
+      like text
+      like text
+
+  firm pat-segs, non-empty-segments(pattern)
+  firm path-segs, non-empty-segments(path)
+
+  fork test, is-unequal(pat-segs.length, path-segs.length)
+    hold back make none
+
+  flex params
+    like hash
+      like text
+      like text
+    make hash
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, pat-segs.length)
+    hook hold
+      firm pat-seg, get(pat-segs, index)
+      firm path-seg, get(path-segs, index)
+
+      fork test, starts-with(pat-seg, ':')
+        hold
+          firm param-name, substring(pat-seg, 1, rune-count(pat-seg))
+          set(params, param-name, path-seg)
+        miss
+          fork test, is-unequal(pat-seg, path-seg)
+            hold back make none
+
+      save index, add(index, 1)
+
+  back make some, bind value, params
+
+# Parse and security-validate an inbound deep-link URL against
+# `allowed-schemes` (when non-empty). Dangerous schemes
+# (`javascript`, `data`, `file`, `vbscript`, `blob`) and control
+# characters are always rejected fail-closed.
+task parse-deep-link-url
+  take raw-url, like text
+  take allowed-schemes, like list, like text
+    fall make list
+  like result
+    like deep-link-url
+    like deep-link-error
+
+  firm trimmed, trim(raw-url)
+
+  fork test, is-equal(trimmed, '')
+    hold
+      back
+        make error
+          bind value
+            make deep-link-error.invalid-format
+              bind message, 'deep-link URL must not be empty'
+
+  fork test, or(has-control-characters(trimmed), contains(trimmed, ' '))
+    hold
+      back
+        make error
+          bind value
+            make deep-link-error.unsafe-characters
+              bind message, 'deep-link URL contains control characters or spaces'
+
+  firm sep-at, index-of(trimmed, '://', 0)
+
+  fork test, is-below(sep-at, 1)
+    hold
+      back
+        make error
+          bind value
+            make deep-link-error.invalid-format
+              bind message, 'deep-link URL must include a scheme:// authority'
+
+  firm scheme, to-lower-case(substring(trimmed, 0, sep-at))
+
+  fork test, not(is-valid-scheme-name(scheme))
+    hold
+      back
+        make error
+          bind value
+            make deep-link-error.invalid-format
+              bind message, 'deep-link URL scheme is invalid'
+
+  fork test, is-blocked-dangerous-scheme(scheme)
+    hold
+      back
+        make error
+          bind value
+            make deep-link-error.disallowed-scheme
+              bind scheme, scheme
+
+  fork test, is-above(allowed-schemes.length, 0)
+    hold
+      flex allowed-hit, false
+
+      walk allowed-schemes
+        take candidate
+
+        fork test, is-equal(to-lower-case(trim(candidate)), scheme)
+          hold
+            save allowed-hit, true
+
+      fork test, not(allowed-hit)
+        hold
+          back
+            make error
+              bind value
+                make deep-link-error.disallowed-scheme
+                  bind scheme, scheme
+
+  flex rest, substring(trimmed, add(sep-at, 3), rune-count(trimmed))
+  flex fragment, like maybe, like text
+    make none
+  firm hash-at, index-of(rest, '#', 0)
+
+  fork test, is-minimum(hash-at, 0)
+    hold
+      save fragment, make some, bind value, substring(rest, add(hash-at, 1), rune-count(rest))
+      save rest, substring(rest, 0, hash-at)
+
+  flex raw-query, ''
+  firm query-at, index-of(rest, '?', 0)
+
+  fork test, is-minimum(query-at, 0)
+    hold
+      save raw-query, substring(rest, add(query-at, 1), rune-count(rest))
+      save rest, substring(rest, 0, query-at)
+
+  firm slash-at, index-of(rest, '/', 0)
+  flex host, rest
+  flex path, '/'
+
+  fork test, is-minimum(slash-at, 0)
+    hold
+      save host, substring(rest, 0, slash-at)
+      save path, normalize-deep-link-path(substring(rest, slash-at, rune-count(rest)))
+
+  back
+    make okay
+      bind value
+        make deep-link-url
+          bind raw, trimmed
+          bind scheme, scheme
+          bind host, host
+          bind path, path
+          bind query, parse-query-map(raw-query)
+          bind fragment, fragment
+
+# Create a fresh `deep-link-router` restricted to `allowed-schemes`.
+task make-deep-link-router
+  take allowed-schemes, like list, like text
+    fall make list
+  like deep-link-router
+
+  back
+    make deep-link-router
+      bind allowed-schemes, allowed-schemes.copy()
+      bind routes, make list
+      bind fallback-listeners, make list
+
+# ---- Default application-level inbound deep-link listener hub ----
+firm default-deep-link-router
+  make-deep-link-router()
+
+# Subscribe to inbound OS deep-link URLs (`@term/native/deep-link`).
+task on-open-url
+  take handler
+    like task
+      take url, like deep-link-url
+      like void
+  like subscription
+
+  back default-deep-link-router.on-open-url(handler)
+
+# Deliver an inbound OS URL to all registered `on-open-url` listeners.
+task dispatch-incoming-url
+  take raw-url, like text
+  like result
+    like boolean
+    like deep-link-error
+
+  back default-deep-link-router.dispatch(raw-url)
+
+# Clear default inbound deep-link listeners (for test isolation).
+task reset-deep-link-listeners
+  like void
+
+  default-deep-link-router.routes.clear()
+  default-deep-link-router.fallback-listeners.clear()

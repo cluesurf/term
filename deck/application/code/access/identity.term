@@ -108,7 +108,7 @@ form identity-link-outcome
     link reason, like text
 
 # Directory of linked external identities and single-use PKCE
-# challenges.
+# and WebAuthn passkey challenges.
 form identity-directory, mark shared
   link by-issuer-subject
     like hash
@@ -122,6 +122,16 @@ form identity-directory, mark shared
     like hash
       like text
       like pkce-challenge
+  link pending-passkey-challenges
+    like hash
+      like text
+      like number
+    fall make hash
+  link consumed-passkey-challenges
+    like hash
+      like text
+      like number
+    fall make hash
 
 # Convert standard Base64 into unpadded RFC 4648 URL-safe
 # Base64.
@@ -168,12 +178,74 @@ task make-identity-directory
       like text
       like pkce-challenge
     make hash
+  flex pending-passkey-challenges
+    like hash
+      like text
+      like number
+    make hash
+  flex consumed-passkey-challenges
+    like hash
+      like text
+      like number
+    make hash
 
   back
     make identity-directory
       bind by-issuer-subject, by-issuer-subject
       bind by-account, by-account
       bind pending-challenges, pending-challenges
+      bind pending-passkey-challenges, pending-passkey-challenges
+      bind consumed-passkey-challenges, consumed-passkey-challenges
+
+# Evict expired PKCE and WebAuthn passkey challenges from
+# `directory` to bound in-memory growth.
+task evict-expired-challenges
+  take directory, like identity-directory
+  take now-seconds, like number
+  like number
+
+  flex evicted, 0
+
+  walk directory.pending-challenges.keys()
+    take state
+    firm item, directory.pending-challenges.get(state)
+
+    fork test, is-minimum(now-seconds, item.expires-at-seconds)
+      hold
+        directory.pending-challenges.remove(state)
+        save evicted, add(evicted, 1)
+
+  walk directory.pending-passkey-challenges.keys()
+    take challenge
+    firm expires-at, directory.pending-passkey-challenges.get(challenge)
+
+    fork test, is-minimum(now-seconds, expires-at)
+      hold
+        directory.pending-passkey-challenges.remove(challenge)
+        save evicted, add(evicted, 1)
+
+  back evicted
+
+# Issue a single-use, time-bounded WebAuthn passkey challenge
+# stored in `directory`.
+task begin-passkey-challenge
+  take directory, like identity-directory
+  take lifetime-seconds, like number
+  take now-seconds, like number
+  like text
+
+  fork test, is-maximum(lifetime-seconds, 0)
+    hold
+      halt defect
+        bind thing, 'lifetime-seconds'
+        bind expected, 'positive passkey challenge lifetime in seconds'
+
+  evict-expired-challenges(directory, now-seconds)
+
+  firm challenge, random-secret-base64url(32)
+
+  directory.pending-passkey-challenges.set(challenge, add(now-seconds, lifetime-seconds))
+  back challenge
 
 # Compute an RFC 7636 PKCE `S256` challenge
 # (`BASE64URL(SHA256(verifier))`) using the platform SHA-256
@@ -199,6 +271,8 @@ task begin-pkce-challenge, mark async
       halt defect
         bind thing, 'lifetime-seconds'
         bind expected, 'positive PKCE challenge lifetime in seconds'
+
+  evict-expired-challenges(directory, now-seconds)
 
   firm verifier, random-secret-base64url(32)
   firm challenge, compute-pkce-s256-challenge(verifier)
@@ -320,7 +394,9 @@ task find-linked-identity
     miss back make none
 
 # Verify a WebAuthn passkey assertion using a caller-supplied
-# standard WebAuthn cryptographic verifier and enforce monotonic
+# standard WebAuthn cryptographic verifier, consume single-use
+# challenges against replay (enforcing expiry when issued via
+# `begin-passkey-challenge`), and enforce monotonic
 # authenticator sign counts.
 task verify-passkey-assertion
   take directory, like identity-directory
@@ -332,9 +408,31 @@ task verify-passkey-assertion
       take stored, like linked-identity
       take incoming, like passkey-assertion
       like boolean
+  take now-seconds, like number
+    fall 0
   like result
     like linked-identity
     like text
+
+  fork test, is-equal(assertion.challenge, '')
+    hold back make error, bind value, 'missing-passkey-challenge'
+
+  fork test, directory.consumed-passkey-challenges.has(assertion.challenge)
+    hold back make error, bind value, 'passkey-challenge-replayed'
+
+  fork test, directory.pending-passkey-challenges.has(assertion.challenge)
+    hold
+      firm expires-at, directory.pending-passkey-challenges.get(assertion.challenge)
+
+      directory.pending-passkey-challenges.remove(assertion.challenge)
+
+      fork test
+        and
+          is-above(now-seconds, 0)
+          is-minimum(now-seconds, expires-at)
+        hold
+          directory.consumed-passkey-challenges.set(assertion.challenge, now-seconds)
+          back make error, bind value, 'passkey-challenge-expired'
 
   firm composite-key, issuer-subject-key(issuer, subject)
 
@@ -369,6 +467,8 @@ task verify-passkey-assertion
       is-maximum(assertion.sign-count, stored.sign-count)
     hold
       back make error, bind value, 'passkey-sign-count-regression'
+
+  directory.consumed-passkey-challenges.set(assertion.challenge, now-seconds)
 
   firm updated
     make linked-identity

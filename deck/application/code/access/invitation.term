@@ -15,6 +15,10 @@ load @term/base/result
 load @term/base/hash
   find hash
 
+load @term/base/text
+  find trim
+  find to-lower-case
+
 load @term/base/uuid
   find version4
 
@@ -118,6 +122,28 @@ task inviter-is-authorized, mark private
     case none
       back false
 
+# Evict expired invitations from `store` to bound in-memory
+# growth. Returns the count of evicted invitation records.
+task evict-expired-invitations
+  take store, like invitation-store
+  take now-seconds, like number
+  like number
+
+  firm ids, store.by-id.keys()
+  flex evicted, 0
+
+  walk ids
+    take invitation-id
+    firm item, store.by-id.get(invitation-id)
+
+    fork test, is-minimum(now-seconds, item.expires-at-seconds)
+      hold
+        store.by-id.delete(invitation-id)
+        store.by-token-hash.delete(item.token-hash)
+        save evicted, add(evicted, 1)
+
+  back evicted
+
 # Issue a single-use, time-bounded invitation for `email` in
 # `workspace-id`.
 task create-invitation
@@ -136,7 +162,7 @@ task create-invitation
   fork test
     or
       is-equal(workspace-id, '')
-      is-equal(email, '')
+      is-equal(trim(email), '')
     hold back make error, bind value, 'invalid-invitation-input'
   fork test, is-maximum(lifetime-seconds, 0)
     hold back make error, bind value, 'invalid-lifetime'
@@ -144,14 +170,17 @@ task create-invitation
     not(inviter-is-authorized(memberships, workspace-id, inviter-account-id, role))
     hold back make error, bind value, 'inviter-not-authorized'
 
+  evict-expired-invitations(store, now-seconds)
+
   firm invitation-id, version4()
   firm raw-token, random-secret-hex(32)
   firm token-hash, hash-session-token(raw-token)
+  firm normalized-email, to-lower-case(trim(email))
   firm record
     make invitation-record
       bind invitation-id, invitation-id
       bind workspace-id, workspace-id
-      bind email, email
+      bind email, normalized-email
       bind role, role
       bind inviter-account-id, inviter-account-id
       bind token-hash, token-hash
@@ -172,14 +201,17 @@ task create-invitation
           bind raw-token, raw-token
 
 # Redeem a single-use invitation token, verifying hash match,
-# expiration, revocation, one-time consumption, and current
-# inviter authority.
+# expiration, revocation, one-time consumption, verified
+# acceptor email match (when provided), and current inviter
+# authority.
 task accept-invitation
   take store, like invitation-store
   take memberships, like membership-directory
   take raw-token, like text
   take acceptor-account-id, like text
   take now-seconds, like number
+  take acceptor-email, like text
+    fall text ''
   like invitation-accept-result
 
   fork test
@@ -211,6 +243,12 @@ task accept-invitation
       back make invitation-rejected, bind reason, 'already-redeemed'
   fork test, is-minimum(now-seconds, record.expires-at-seconds)
     hold back make invitation-rejected, bind reason, 'expired'
+  fork test
+    and
+      is-unequal(trim(acceptor-email), '')
+      is-unequal(to-lower-case(trim(acceptor-email)), to-lower-case(trim(record.email)))
+    hold
+      back make invitation-rejected, bind reason, 'email-mismatch'
   fork test
     not
       inviter-is-authorized(memberships, record.workspace-id, record.inviter-account-id, record.role)
@@ -251,6 +289,22 @@ task accept-invitation
         make invitation-accepted
           bind membership, membership
           bind invitation, redeemed
+
+# Redeem a single-use invitation token requiring a non-empty
+# verified `acceptor-email` matching `record.email`.
+task accept-invitation-verified
+  take store, like invitation-store
+  take memberships, like membership-directory
+  take raw-token, like text
+  take acceptor-account-id, like text
+  take acceptor-email, like text
+  take now-seconds, like number
+  like invitation-accept-result
+
+  fork test, is-equal(trim(acceptor-email), '')
+    hold back make invitation-rejected, bind reason, 'missing-acceptor-email'
+
+  back accept-invitation(store, memberships, raw-token, acceptor-account-id, now-seconds, acceptor-email)
 
 # Revoke a pending invitation by `invitation-id`.
 task revoke-invitation
