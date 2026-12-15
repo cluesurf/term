@@ -25,6 +25,12 @@ load @term/base/list
   find list
   find join
 
+load @term/base/hash
+  find keys
+
+load @term/base/maybe
+  find maybe
+
 load @term/base/text
   find index-of
   find substring
@@ -50,6 +56,12 @@ load ../compile/node-walk
 
 load ../compile/bind
   find bind-target-of
+  find mir-intrinsic-specification
+  find lookup-mir-intrinsic
+
+load ./purity
+  find is-pure-bind-at
+  find is-term-base-origin
 
 form bind-checks
   link errors, like list, like diagnostic
@@ -341,7 +353,7 @@ task warn-maybe-to-dynamic
             save binds.{name}, params
       miss turn next
 
-  fork test, is-equal(binds.keys().length, 0)
+  fork test, is-equal(keys(binds).length, 0)
     hold back out
 
   # the field reads keep 136's wording; every other maybe
@@ -610,3 +622,170 @@ task check-bind-targets
     make bind-checks
       bind errors, errors
       bind warnings, warnings
+
+# ---- Origin-keyed bind effects and Tier 1 MIR intrinsic classification ----
+# Summary of a `bind` declaration's purity, effect, raising,
+# capability, and Tier 1 MIR intrinsic classification.
+form bind-effect-summary
+  link name, like text
+  link origin-deck, like text
+  link file, like text
+  link pure, like boolean
+  link effectful, like boolean
+  link raises-failure, like boolean
+  link capability, like text
+  link intrinsic-opcode, like text
+
+task span-file-text, mark private
+  take location, like span
+  like text
+
+  sift location.file
+    case some
+      link written
+      back written
+    case none
+      back ''
+
+task resolved-bind-origin, mark private
+  take file-path, like text
+  take origin-deck, like text
+  like text
+
+  fork test, is-unequal(origin-deck, '')
+    hold back origin-deck
+
+  fork test, is-term-base-origin(file-path)
+    hold back '@term/base'
+
+  back ''
+
+# Classify whether a `bind` statement maps to a closed Tier 1
+# `@term/base` MIR intrinsic with matching arity. Rejects any
+# deck outside `@term/base` fail-closed.
+task classify-bind-intrinsic
+  take declaration, like statement
+  take origin-deck, like text
+    fall ''
+  like maybe, like mir-intrinsic-specification
+
+  sift declaration
+    case
+      bind
+      firm file-path, span-file-text(span)
+      firm deck-name, resolved-bind-origin(file-path, origin-deck)
+
+      sift lookup-mir-intrinsic(name, deck-name)
+        case some
+          link specification
+
+          fork test, is-equal(params.length, specification.arity)
+            hold back make some, specification
+
+          back make none
+        case none
+          back make none
+
+    miss back make none
+
+# Whether a `bind` declaration is effectful. User-defined binds
+# are ALWAYS effectful unless proven pure by the `@term/base`
+# origin allowlist or a pure Tier 1 `@term/base` intrinsic.
+task is-bind-effectful
+  take declaration, like statement
+  take origin-deck, like text
+    fall ''
+  like boolean
+
+  sift declaration
+    case
+      bind
+      firm file-path, span-file-text(span)
+      firm deck-name, resolved-bind-origin(file-path, origin-deck)
+
+      sift classify-bind-intrinsic(declaration, deck-name)
+        case some
+          link specification
+
+          fork test, specification.pure
+            hold back false
+
+          back true
+        case none
+          firm nothing, 0
+
+      back not(is-pure-bind-at(name, file-path, deck-name))
+
+    miss back true
+
+# Whether calling a `bind` declaration may raise `failure`.
+# Every user-defined or non-proven-pure `bind` is marked raising
+# unless proven pure by the `@term/base` origin allowlist or a
+# pure Tier 1 intrinsic.
+task bind-raises-failure
+  take declaration, like statement
+  take origin-deck, like text
+    fall ''
+  like boolean
+
+  back is-bind-effectful(declaration, origin-deck)
+
+# Classify every `bind` declaration in `program` against its
+# origin deck, marking user-defined binds effectful, raising
+# `failure`, and requiring `host/native` unless proven pure by
+# `@term/base`.
+task classify-bind-effects
+  take program, like list, like statement
+  take file-decks
+    like hash
+      like text
+      like text
+  like list, like bind-effect-summary
+
+  flex summaries, make list
+
+  walk program
+    take one
+
+    sift one
+      case
+        bind
+        firm file-path, span-file-text(span)
+        flex explicit-deck, ''
+
+        fork test, and(is-unequal(file-path, ''), file-decks.has(file-path))
+          hold
+            save explicit-deck, file-decks.get(file-path)
+
+        firm deck-name, resolved-bind-origin(file-path, explicit-deck)
+        flex opcode, ''
+
+        sift classify-bind-intrinsic(one, deck-name)
+          case some
+            link specification
+            save opcode, specification.opcode
+          case none
+            firm nothing, 0
+
+        firm effectful, is-bind-effectful(one, deck-name)
+        firm raises, bind-raises-failure(one, deck-name)
+        flex capability, ''
+
+        fork test, effectful
+          hold
+            save capability, 'host/native'
+
+        push summaries
+          make bind-effect-summary
+            bind name, name
+            bind origin-deck, deck-name
+            bind file, file-path
+            bind pure, not(effectful)
+            bind effectful, effectful
+            bind raises-failure, raises
+            bind capability, capability
+            bind intrinsic-opcode, opcode
+
+      miss turn next
+
+  back summaries

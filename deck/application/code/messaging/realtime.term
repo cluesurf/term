@@ -17,6 +17,7 @@ load @term/base/list
 
 load @term/base/hash
   find hash
+  find keys
 
 load @term/base/text
   find rune-count
@@ -94,6 +95,26 @@ form topic-partition-log, mark shared
   link earliest-sequence, like number
   link events, like list, like realtime-event
 
+# Typed input form for publishing a realtime event.
+form realtime-publish-input
+  link workspace-identifier, like text
+  link topic, like text
+  link resource-kind, like text
+  link resource-identifier, like text
+  link owner-account-identifier, like text
+  link event-name, like text
+  link payload-json, like text
+  link now-seconds, like number
+
+# Typed input form for opening a policy-checked subscription.
+form realtime-subscribe-input
+  link workspace-identifier, like text
+  link topic, like text
+  link resource-kind, like text
+  link action, like text
+  link start-cursor, like number
+    fall 0
+
 # Shared realtime broker coordinating topic logs and
 # policy-checked subscribers.
 form realtime-broker, mark shared
@@ -106,6 +127,123 @@ form realtime-broker, mark shared
       like text
       like realtime-subscription
   link retention-limit, like number
+
+  # Publish an event using a typed `realtime-publish-input`.
+  task publish
+    take self
+    take input, like realtime-publish-input
+    like realtime-event
+
+    back
+      publish-realtime-event self
+        input.workspace-identifier
+        input.topic
+        input.resource-kind
+        input.resource-identifier
+        input.owner-account-identifier
+        input.event-name
+        input.payload-json
+        input.now-seconds
+
+  # Open a policy-checked realtime subscription.
+  task subscribe
+    take self
+    take engine, like policy-engine
+    take directory, like membership-directory
+    take actor, like actor-context
+    take input, like realtime-subscribe-input
+    like subscription-open-result
+
+    back
+      open-realtime-subscription self
+        engine
+        directory
+        actor
+        input.workspace-identifier
+        input.topic
+        input.resource-kind
+        input.action
+        input.start-cursor
+
+  # Replay missed events strictly after `after-cursor`.
+  task replay
+    take self
+    take engine, like policy-engine
+    take directory, like membership-directory
+    take subscription-identifier, like text
+    take after-cursor, like number
+    like realtime-replay-result
+
+    back
+      replay-realtime-events self
+        engine
+        directory
+        subscription-identifier
+        after-cursor
+
+  # Publish `input` and fan out directly to every active,
+  # live-authorized subscriber on `(workspace-identifier, topic)`.
+  # Returns the list of subscriber identifiers that received `event`.
+  task fan-out
+    take self
+    take engine, like policy-engine
+    take directory, like membership-directory
+    take input, like realtime-publish-input
+    take deliver
+      like task
+        take subscription-identifier, like text
+        take event, like realtime-event
+        like void
+    like list, like text
+
+    firm event, self.publish(input)
+    flex delivered, like list, like text
+      make list
+    firm event-resource
+      make resource-descriptor
+        bind kind, event.resource-kind
+        bind workspace-id, event.workspace-identifier
+        bind resource-id, event.resource-identifier
+        bind owner-account-id, event.owner-account-identifier
+
+    walk keys(self.subscriptions)
+      take subscription-identifier
+      firm sub, self.subscriptions.get(subscription-identifier)
+
+      fork test
+        and
+          sub.active
+          is-equal(sub.workspace-identifier, event.workspace-identifier)
+          is-equal(sub.topic, event.topic)
+        hold
+          fork test
+            actor-authorized-for-realtime engine
+              directory
+              sub.actor
+              sub.action
+              event-resource
+            hold
+              call deliver, subscription-identifier, event
+              delivered.push(subscription-identifier)
+
+    back delivered
+
+  # Close a subscription by identifier.
+  task close-subscription
+    take self
+    take subscription-identifier, like text
+    like boolean
+
+    back close-realtime-subscription(self, subscription-identifier)
+
+  # Revoke all active subscriptions for an account in a workspace.
+  task revoke-account
+    take self
+    take workspace-identifier, like text
+    take account-identifier, like text
+    like number
+
+    back revoke-account-subscriptions(self, workspace-identifier, account-identifier)
 
 # Composite partition key isolating topics by workspace.
 task realtime-partition-key, mark private
@@ -442,9 +580,9 @@ task revoke-account-subscriptions
   like number
 
   flex count, 0
-  firm keys, broker.subscriptions.keys()
+  firm subscription-keys, keys(broker.subscriptions)
 
-  walk keys
+  walk subscription-keys
     take subscription-identifier
     firm sub, broker.subscriptions.get(subscription-identifier)
     fork test

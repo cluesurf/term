@@ -14,6 +14,9 @@ load @term/base/list
   find list
   find join
 
+load @term/base/hash
+  find keys
+
 load @term/base/maybe
   find maybe
 
@@ -1171,6 +1174,225 @@ task parse-bind-template
 
   back parsed
 
+task skip-rust-raw-string-end, mark private
+  take source, like text
+  take start, like number
+  take size, like number
+  like number
+
+  fork test, is-unequal(rune-at(source, start), 'r')
+    hold back -1
+
+  fork test
+    and
+      is-above(start, 0)
+      is-bind-identifier-part(rune-code-at(source, subtract(start, 1)))
+    hold back -1
+
+  flex cursor, add(start, 1)
+  flex hashes, 0
+
+  walk test
+    hook test
+      and
+        is-below(cursor, size)
+        is-equal(rune-at(source, cursor), '#')
+    hook hold
+      save hashes, add(hashes, 1)
+      save cursor, add(cursor, 1)
+
+  fork test
+    or
+      is-minimum(cursor, size)
+      is-unequal(rune-at(source, cursor), '"')
+    hold back -1
+
+  save cursor, add(cursor, 1)
+
+  walk test
+    hook test, is-below(cursor, size)
+    hook hold
+      fork test, is-equal(rune-at(source, cursor), '"')
+        hold
+          flex matched, 0
+          flex check, add(cursor, 1)
+
+          walk test
+            hook test
+              and
+                is-below(matched, hashes)
+                is-below(check, size)
+                is-equal(rune-at(source, check), '#')
+            hook hold
+              save matched, add(matched, 1)
+              save check, add(check, 1)
+
+          fork test, is-equal(matched, hashes)
+            hold back subtract(check, 1)
+
+      save cursor, add(cursor, 1)
+
+  back subtract(size, 1)
+
+task skip-single-quoted-end, mark private
+  take source, like text
+  take start, like number
+  take size, like number
+  like number
+
+  # Rust char literal (`'x'`, `'\n'`, `'\''`, `'\u{1234}'`)
+  firm char-end, rust-char-literal-end(source, start, size)
+
+  fork test, is-minimum(char-end, 0)
+    hold back char-end
+
+  # Distinguish Rust lifetimes (`'a`, `'static`) from single-quoted
+  # host strings (`'hello'`). A Rust lifetime is `'` followed by an
+  # identifier with no closing `'` before newline/EOF.
+  flex position, add(start, 1)
+
+  walk test
+    hook test, is-below(position, size)
+    hook hold
+      firm current, rune-at(source, position)
+
+      fork test, or(is-equal(current, '\n'), is-equal(current, '\r'))
+        hold back -1
+
+      fork test, is-equal(current, '\\')
+        hold
+          save position, add(position, 2)
+          turn next
+
+      fork test, is-equal(current, '\'')
+        hold back position
+
+      save position, add(position, 1)
+
+  back -1
+
+# If `position` begins a host string literal (`"..."`, `'...'`,
+# `` `...` ``, or Rust raw string `r#"..."#`) or host comment
+# (`//...`, `/*...*/`), return the exclusive end index after it.
+# Otherwise return -1.
+task skip-host-literal-or-comment, mark private
+  take source, like text
+  take position, like number
+  take size, like number
+  like number
+
+  fork test, is-minimum(position, size)
+    hold back -1
+
+  firm current, rune-at(source, position)
+
+  # Line comment `// ...` or block comment `/* ... */`
+  fork test
+    and
+      is-equal(current, '/')
+      is-below(add(position, 1), size)
+    hold
+      firm follow, rune-at(source, add(position, 1))
+
+      fork test, is-equal(follow, '/')
+        hold
+          flex cursor, add(position, 2)
+
+          walk test
+            hook test
+              and
+                is-below(cursor, size)
+                is-unequal(rune-at(source, cursor), '\n')
+            hook hold
+              save cursor, add(cursor, 1)
+
+          back cursor
+
+      fork test, is-equal(follow, '*')
+        hold
+          flex cursor, add(position, 2)
+
+          walk test
+            hook test, is-below(cursor, size)
+            hook hold
+              fork test
+                and
+                  is-equal(rune-at(source, cursor), '*')
+                  is-below(add(cursor, 1), size)
+                  is-equal(rune-at(source, add(cursor, 1)), '/')
+                hold back add(cursor, 2)
+
+              save cursor, add(cursor, 1)
+
+          back size
+
+  # Double-quoted or backtick string literal
+  fork test, or(is-equal(current, '"'), is-equal(current, '`'))
+    hold
+      firm closed, quoted-close-at(source, position, size)
+
+      fork test, is-minimum(closed, 0)
+        hold back add(closed, 1)
+
+      back size
+
+  # Single-quoted string or char literal (never swallows Rust `'a`)
+  fork test, is-equal(current, '\'')
+    hold
+      firm closed, skip-single-quoted-end(source, position, size)
+
+      fork test, is-minimum(closed, 0)
+        hold back add(closed, 1)
+
+      back -1
+
+  # Rust raw string literal `r"..."` / `r#"..."#`
+  fork test, is-equal(current, 'r')
+    hold
+      firm raw-end, skip-rust-raw-string-end(source, position, size)
+
+      fork test, is-minimum(raw-end, 0)
+        hold back add(raw-end, 1)
+
+  back -1
+
+# Replace host string literals and comments with spaces so lexical
+# scanners (`declared-names`, `parameter-names`, `bound-once`)
+# never trigger on keywords or operators inside strings or comments.
+task strip-host-strings-and-comments, mark private
+  take source, like text
+  like text
+
+  firm size, rune-count(source)
+  flex parts, make list
+  flex chunk-start, 0
+  flex position, 0
+
+  walk test
+    hook test, is-below(position, size)
+    hook hold
+      firm skipped, skip-host-literal-or-comment(source, position, size)
+
+      fork test, is-above(skipped, position)
+        hold
+          fork test, is-above(position, chunk-start)
+            hold
+              push(parts, substring(source, chunk-start, position))
+
+          push(parts, ' ')
+
+          save position, skipped
+          save chunk-start, skipped
+          turn next
+
+      save position, add(position, 1)
+
+  fork test, is-above(size, chunk-start)
+    hold
+      push(parts, substring(source, chunk-start, size))
+
+  back join(parts, '')
+
 task build-parsed-bind-template, mark private
   take template, like text
   take names, like list, like text
@@ -1200,24 +1422,72 @@ task build-parsed-bind-template, mark private
   walk test
     hook test, is-below(position, size)
     hook hold
+      # String-literal and comment-aware scanning: never substitute
+      # `{param}` or `$param` inside host strings or comments.
+      firm skipped, skip-host-literal-or-comment(template, position, size)
+
+      fork test, is-above(skipped, position)
+        hold
+          save position, skipped
+          turn next
+
       firm current, rune-at(template, position)
 
+      # Symmetric escaping:
+      # - `\\{` / `\\}` emits a literal `\` and leaves `{` / `}` for normal parsing
+      # - `\{` emits literal `{`
+      # - `\}` emits literal `}`
       fork test
         and
           is-equal(current, '\\')
           is-below(add(position, 1), size)
-          is-equal(rune-at(template, add(position, 1)), '{')
         hold
-          fork test, is-above(position, chunk-start)
+          firm escaped-next, rune-at(template, add(position, 1))
+
+          fork test
+            and
+              is-equal(escaped-next, '\\')
+              is-below(add(position, 2), size)
+              or
+                is-equal(rune-at(template, add(position, 2)), '{')
+                is-equal(rune-at(template, add(position, 2)), '}')
             hold
-              push(piece-parts, substring(template, chunk-start, position))
+              fork test, is-above(position, chunk-start)
+                hold
+                  push(piece-parts, substring(template, chunk-start, position))
 
-          push(piece-parts, '\{')
+              push(piece-parts, '\\')
 
-          save position, add(position, 2)
-          save chunk-start, position
+              save position, add(position, 2)
+              save chunk-start, position
 
-          turn next
+              turn next
+
+          fork test, is-equal(escaped-next, '{')
+            hold
+              fork test, is-above(position, chunk-start)
+                hold
+                  push(piece-parts, substring(template, chunk-start, position))
+
+              push(piece-parts, '\{')
+
+              save position, add(position, 2)
+              save chunk-start, position
+
+              turn next
+
+          fork test, is-equal(escaped-next, '}')
+            hold
+              fork test, is-above(position, chunk-start)
+                hold
+                  push(piece-parts, substring(template, chunk-start, position))
+
+              push(piece-parts, '\}')
+
+              save position, add(position, 2)
+              save chunk-start, position
+
+              turn next
 
       fork test, is-equal(current, '{')
         hold
@@ -1315,9 +1585,10 @@ task build-parsed-bind-template, mark private
 
   firm self-aliased-parameters
     find-self-aliased-parameters(names, pieces, holes, exclusive-borrow-holes)
-  firm declared-identifiers, declared-names(template)
+  firm code-only, strip-host-strings-and-comments(template)
+  firm declared-identifiers, declared-names(code-only)
 
-  walk parameter-names(template)
+  walk parameter-names(code-only)
     take bound
     push(declared-identifiers, bound)
 
@@ -1353,6 +1624,49 @@ task splice-holes, mark private
   firm parsed, parse-bind-template(text, names)
   back splice-parsed-holes(parsed, names, givens, env)
 
+task collect-words-into, mark private
+  take source, like text
+  take target
+    like hash
+      like text
+      like boolean
+
+  walk words-of(source)
+    take word
+    save target.{word}, true
+
+task allocate-hygienic-temp, mark private
+  take parameter-name, like text
+  take taken
+    like hash
+      like text
+      like boolean
+  like text
+
+  firm snake, join(split(parameter-name, '-'), '_')
+  firm base-temp, '__bind_{snake}'
+
+  fork test, not(taken.has(base-temp))
+    hold
+      save taken.{base-temp}, true
+      back base-temp
+
+  flex suffix, 1
+
+  walk test
+    hook test, true
+    hook hold
+      firm candidate, '{base-temp}_{suffix}'
+
+      fork test, not(taken.has(candidate))
+        hold
+          save taken.{candidate}, true
+          back candidate
+
+      save suffix, add(suffix, 1)
+
+  back base-temp
+
 task splice-parsed-holes, mark private
   take parsed, like parsed-bind-template
   take names, like list, like text
@@ -1363,6 +1677,12 @@ task splice-parsed-holes, mark private
   flex fills, make list
   flex temps, make list
   flex temp-values, make list
+  flex taken-names
+    like hash
+      like text
+      like boolean
+    make hash
+  flex taken-initialized, false
 
   walk names
     take name
@@ -1378,8 +1698,16 @@ task splice-parsed-holes, mark private
         is-unequal(given, '')
         or(repeated, names-any-in-set(given, parsed.declared-set))
       hold
-        firm snake, join(split(name, '-'), '_')
-        firm temp, '__bind_{snake}'
+        fork test, not(taken-initialized)
+          hold
+            save taken-initialized, true
+            collect-words-into(parsed.template, taken-names)
+
+            walk givens
+              take arg-text
+              collect-words-into(arg-text, taken-names)
+
+        firm temp, allocate-hygienic-temp(name, taken-names)
 
         push(temps, temp)
         push(temp-values, given)
@@ -1555,36 +1883,210 @@ task words-of, mark private
 
   back out
 
-# the locals a host text declares: the word after `const`,
-# `let`, `var` or `val` (and after `let mut`)
+task skip-spaces-forward, mark private
+  take text, like text
+  take start, like number
+  take size, like number
+  like number
+
+  flex position, start
+
+  walk test
+    hook test
+      and
+        is-below(position, size)
+        is-ascii-space-character(rune-at(text, position))
+    hook hold
+      save position, add(position, 1)
+
+  back position
+
+task is-destructure-keyword, mark private
+  take word, like text
+  like boolean
+
+  back
+    or
+      is-equal(word, 'mut')
+      is-equal(word, 'ref')
+      is-equal(word, 'Some')
+      is-equal(word, 'Ok')
+      is-equal(word, 'Err')
+      is-equal(word, 'None')
+      is-equal(word, 'in')
+      is-equal(word, 'of')
+      is-equal(word, 'as')
+
+task push-pattern-binders, mark private
+  take out, like list, like text
+  take segment, like text
+
+  walk words-of(segment)
+    take word
+
+    fork test, not(is-destructure-keyword(word))
+      hold
+        push(out, word)
+
+# the locals a host text declares: `const`/`let`/`var`/`val`
+# (including `let mut` and `{ a, b }` / `[a, b]` / `(a, b)`
+# destructuring), plus `for`, `if let`, `while let`, `match`
+# pattern arms, and `catch (...)` binders
 task declared-names, mark private
   take text, like text
   like list, like text
 
-  firm words, words-of(text)
   flex out, make list
+  firm size, rune-count(text)
+  flex position, 0
 
-  walk words
-    take word
-    take at
+  walk test
+    hook test, is-below(position, size)
+    hook hold
+      firm code, rune-code-at(text, position)
 
-    fork test
-      and
-        one-of-words(word)
-        is-below(add(at, 1), words.length)
-      hold
-        flex next, get(words, add(at, 1))
+      fork test, is-bind-identifier-start(code)
+        hold
+          firm word-end, scan-bind-identifier(text, position, size)
+          firm word, substring(text, position, word-end)
+          flex cursor, skip-spaces-forward(text, word-end, size)
 
-        fork test
-          and
-            is-equal(next, 'mut')
-            is-below(add(at, 2), words.length)
-          hold
-            save next, get(words, add(at, 2))
+          fork test, or(one-of-words(word), is-equal(word, 'for'), is-equal(word, 'catch'))
+            hold
+              fork test, is-below(cursor, size)
+                hold
+                  firm first, rune-at(text, cursor)
 
-        push(out, next)
+                  fork test, is-equal(first, '\{')
+                    hold
+                      firm closed, balanced-close-at(text, cursor, size, '\{', '\}', 'node')
+
+                      fork test, is-above(closed, cursor)
+                        hold
+                          push-pattern-binders(out, substring(text, add(cursor, 1), closed))
+                    miss
+                      fork test, is-equal(first, '[')
+                        hold
+                          firm closed, balanced-close-at(text, cursor, size, '[', ']', 'node')
+
+                          fork test, is-above(closed, cursor)
+                            hold
+                              push-pattern-binders(out, substring(text, add(cursor, 1), closed))
+                        miss
+                          fork test, is-equal(first, '(')
+                            hold
+                              firm closed, balanced-close-at(text, cursor, size, '(', ')', 'node')
+
+                              fork test, is-above(closed, cursor)
+                                hold
+                                  firm inside, substring(text, add(cursor, 1), closed)
+
+                                  fork test, is-equal(word, 'catch')
+                                    hold
+                                      push-pattern-binders(out, inside)
+                                    miss
+                                      fork test, one-of-words(word)
+                                        hold
+                                          push-pattern-binders(out, inside)
+                            miss
+                              firm next-end, scan-bind-identifier(text, cursor, size)
+
+                              fork test, is-above(next-end, cursor)
+                                hold
+                                  flex bound-word, substring(text, cursor, next-end)
+                                  flex after-bound, skip-spaces-forward(text, next-end, size)
+
+                                  fork test, is-equal(bound-word, 'mut')
+                                    hold
+                                      firm mut-end, scan-bind-identifier(text, after-bound, size)
+
+                                      fork test, is-above(mut-end, after-bound)
+                                        hold
+                                          save bound-word, substring(text, after-bound, mut-end)
+                                          save after-bound, skip-spaces-forward(text, mut-end, size)
+
+                                  fork test
+                                    and
+                                      is-below(after-bound, size)
+                                      is-equal(rune-at(text, after-bound), '(')
+                                    hold
+                                      firm closed, balanced-close-at(text, after-bound, size, '(', ')', 'rust')
+
+                                      fork test, is-above(closed, after-bound)
+                                        hold
+                                          push-pattern-binders(out, substring(text, add(after-bound, 1), closed))
+                                    miss
+                                      fork test, not(is-destructure-keyword(bound-word))
+                                        hold
+                                          push(out, bound-word)
+
+          save position, word-end
+          turn next
+
+      save position, add(position, 1)
 
   back out
+
+task is-rust-closure-prefix-keyword, mark private
+  take word, like text
+  like boolean
+
+  back
+    or
+      is-equal(word, 'move')
+      is-equal(word, 'async')
+      is-equal(word, 'return')
+      is-equal(word, 'yield')
+      is-equal(word, 'in')
+      is-equal(word, 'else')
+      is-equal(word, 'match')
+      is-equal(word, 'if')
+      is-equal(word, 'while')
+      is-equal(word, 'for')
+
+# Whether the `|` at `at` can legally start a Rust closure parameter
+# list rather than a bitwise OR operator (`a | b | c`).
+task can-start-rust-closure, mark private
+  take text, like text
+  take at, like number
+  like boolean
+
+  flex cursor, subtract(at, 1)
+
+  walk test
+    hook test
+      and
+        is-minimum(cursor, 0)
+        is-ascii-space-character(rune-at(text, cursor))
+    hook hold
+      save cursor, subtract(cursor, 1)
+
+  fork test, is-below(cursor, 0)
+    hold back true
+
+  firm prev, rune-at(text, cursor)
+
+  fork test, or(is-equal(prev, ')'), is-equal(prev, ']'), is-equal(prev, '\}'))
+    hold back false
+
+  firm prev-code, rune-code-at(text, cursor)
+
+  fork test, is-bind-identifier-part(prev-code)
+    hold
+      flex start, cursor
+
+      walk test
+        hook test
+          and
+            is-above(start, 0)
+            is-bind-identifier-part(rune-code-at(text, subtract(start, 1)))
+        hook hold
+          save start, subtract(start, 1)
+
+      firm preceding-word, substring(text, start, add(cursor, 1))
+      back is-rust-closure-prefix-keyword(preceding-word)
+
+  back true
 
 # the names a host text binds as a callback's parameters: `x =>`
 # and `(a, b) =>` (JavaScript), `{ a, b ->` (Kotlin), `{ a in`
@@ -1617,7 +2119,11 @@ task parameter-names, mark private
         hold
           push-words(out, brace-head(text, at))
 
-      fork test, and(is-equal(one, '|'), is-unequal(two, '||'))
+      fork test
+        and
+          is-equal(one, '|')
+          is-unequal(two, '||')
+          can-start-rust-closure(text, at)
         hold
           firm close, index-of(substring(text, add(at, 1)), '|')
 
@@ -1780,7 +2286,7 @@ task names-any-in-set, mark private
       like boolean
   like boolean
 
-  fork test, is-equal(declared-set.size, 0)
+  fork test, is-equal(keys(declared-set).length, 0)
     hold back false
 
   firm size, rune-count(given)
@@ -1814,8 +2320,10 @@ task names-any-in-set, mark private
 
   back false
 
-# a name, a member chain or a number: read the same however
-# often the text reads it
+# A bare identifier or plain numeric literal: read the same
+# however often the text reads it. Member chains (`a.b.c`) are
+# excluded because they can invoke side-effectful getters or
+# trigger Rust move errors on non-Copy fields.
 task is-plain-value, mark private
   take text, like text
   like boolean
@@ -1825,19 +2333,43 @@ task is-plain-value, mark private
   fork test, is-equal(size, 0)
     hold back false
 
-  flex at, 0
+  firm first-code, rune-code-at(text, 0)
+
+  # Plain numeric literal (`123` or `12.34`)
+  fork test, is-ascii-digit-code(first-code)
+    hold
+      flex dots, 0
+      flex at, 0
+
+      walk test
+        hook test, is-below(at, size)
+        hook hold
+          firm code, rune-code-at(text, at)
+
+          fork test, is-equal(code, 46)
+            hold
+              save dots, add(dots, 1)
+
+              fork test, or(is-above(dots, 1), is-equal(add(at, 1), size))
+                hold back false
+            miss
+              fork test, not(is-ascii-digit-code(code))
+                hold back false
+
+          save at, add(at, 1)
+
+      back true
+
+  # Bare identifier (`foo`, `_x`, `$tmp`)
+  fork test, not(is-bind-identifier-start(first-code))
+    hold back false
+
+  flex at, 1
 
   walk test
     hook test, is-below(at, size)
     hook hold
-      firm code, rune-code-at(text, at)
-
-      fork test
-        not
-          or
-            is-name-code(code)
-            is-equal(code, 46)
-            is-equal(code, 36)
+      fork test, not(is-bind-identifier-part(rune-code-at(text, at)))
         hold back false
 
       save at, add(at, 1)
@@ -1886,6 +2418,21 @@ task is-delimited, mark private
 
   back and(opens, closes)
 
+task contains-code-keyword, mark private
+  take source, like text
+  take keyword, like text
+  like boolean
+
+  firm code-only, strip-host-strings-and-comments(source)
+
+  walk words-of(code-only)
+    take word
+
+    fork test, is-equal(word, keyword)
+      hold back true
+
+  back false
+
 # the text with `temp` bound once to `value` around it, as each
 # backend writes a let in an expression
 task bound-once, mark private
@@ -1897,11 +2444,25 @@ task bound-once, mark private
 
   fork test, is-equal(env, 'rust')
     hold back '(\{ let {temp} = {value}; {body} \})'
+
   fork test, is-equal(env, 'swift')
-    hold back '(\{ ({temp}) in {body} \}({value}))'
+    hold
+      firm has-await, contains-code-keyword(body, 'await')
+      firm has-try, contains-code-keyword(body, 'try')
+
+      fork test, and(has-await, has-try)
+        hold back '(try await \{ ({temp}) async throws in {body} \}({value}))'
+      fork test, has-await
+        hold back '(await \{ ({temp}) async in {body} \}({value}))'
+      fork test, has-try
+        hold back '(try \{ ({temp}) throws in {body} \}({value}))'
+
+      back '(\{ ({temp}) in {body} \}({value}))'
+
   fork test, is-equal(env, 'kotlin')
     hold back '(({value}).let \{ {temp} -> {body} \})'
-  fork test, is-minimum(index-of(body, 'await '), 0)
+
+  fork test, contains-code-keyword(body, 'await')
     hold back '(await (async ({temp}) => {body})({value}))'
 
   back '(({temp}) => {body})({value})'
@@ -1921,7 +2482,7 @@ task bind-imports
   flex seen, make hash
   flex out, make list
 
-  walk binds.keys()
+  walk keys(binds)
     take name
 
     sift bind-target-of(binds.get(name), env)
@@ -1930,7 +2491,7 @@ task bind-imports
 
         walk target.imports
           take need
-          firm key, '{need.module}|{read need.alias}'
+          firm key, '{need.module}|{need.alias}'
           fork test, seen.has(key)
             hold turn next
 
@@ -1942,6 +2503,35 @@ task bind-imports
         firm nothing, 0
 
   back out
+
+# Render a `bind-import` for one target environment, honoring
+# `entry.alias` when present.
+task format-bind-import
+  take entry, like bind-import
+  take environment, like text
+  like text
+
+  firm alias-name, trim-end(trim-start(entry.alias))
+
+  fork test, is-equal(environment, 'rust')
+    hold
+      fork test, is-unequal(alias-name, '')
+        hold back 'use {entry.module} as {alias-name};'
+      back 'use {entry.module};'
+
+  fork test, is-equal(environment, 'kotlin')
+    hold
+      fork test, is-unequal(alias-name, '')
+        hold back 'import {entry.module} as {alias-name}'
+      back 'import {entry.module}'
+
+  fork test, is-equal(environment, 'swift')
+    hold back 'import {entry.module}'
+
+  fork test, is-unequal(alias-name, '')
+    hold back 'import * as {alias-name} from "{entry.module}";'
+
+  back 'import "{entry.module}";'
 
 # The gap a backend emits when a called bind has no target for
 # the environment it is emitting: an undefined sentinel
@@ -2357,7 +2947,7 @@ task expression-references-variable, mark private
     case closure
       flex inner-shadowed, make hash
 
-      walk shadowed.keys()
+      walk keys(shadowed)
         take key
         save inner-shadowed.{key}, true
 
@@ -2397,7 +2987,7 @@ task block-references-variable, mark private
 
   flex current-shadowed, make hash
 
-  walk shadowed.keys()
+  walk keys(shadowed)
     take key
     save current-shadowed.{key}, true
 
@@ -2475,7 +3065,7 @@ task block-references-variable, mark private
 
         flex loop-shadowed, make hash
 
-        walk current-shadowed.keys()
+        walk keys(current-shadowed)
           take key
           save loop-shadowed.{key}, true
 
@@ -2942,3 +3532,271 @@ task check-bind-borrow-aliasing
       miss check-aliasing-in-statement(context, one)
 
   back context.errors
+
+# ---- Tier 1 Closed MIR Intrinsics Pilot ----
+# Closed set of `@term/base` scalar, bitwise, and atomic
+# primitives that lower directly in MIR/backends without raw
+# `role <lang>` text splicing. Any deck outside `@term/base` is
+# rejected fail-closed by `lookup-mir-intrinsic`.
+form mir-intrinsic-specification
+  link symbol, like text
+  link opcode, like text
+  link category, like text
+  link arity, like number
+  link pure, like boolean
+  link deterministic, like boolean
+  link thread-safe, like boolean
+  link floating-point-sensitive, like boolean
+
+task make-intrinsic-specification, mark private
+  take symbol, like text
+  take opcode, like text
+  take category, like text
+  take arity, like number
+  take pure, like boolean
+  take deterministic, like boolean
+  take thread-safe, like boolean
+  like mir-intrinsic-specification
+
+  back
+    make mir-intrinsic-specification
+      bind symbol, symbol
+      bind opcode, opcode
+      bind category, category
+      bind arity, arity
+      bind pure, pure
+      bind deterministic, deterministic
+      bind thread-safe, thread-safe
+      bind floating-point-sensitive, false
+
+# Canonical closed table of Tier 1 `@term/base` scalar, bitwise,
+# and atomic MIR intrinsics.
+task closed-mir-intrinsics
+  like list, like mir-intrinsic-specification
+
+  flex entries, make list
+
+  # Scalar arithmetic primitives
+  push(entries, make-intrinsic-specification('add', 'int64.add', 'scalar', 2, true, true, true))
+  push(entries, make-intrinsic-specification('subtract', 'int64.subtract', 'scalar', 2, true, true, true))
+  push(entries, make-intrinsic-specification('multiply', 'int64.multiply', 'scalar', 2, true, true, true))
+  push(entries, make-intrinsic-specification('divide', 'int64.divide', 'scalar', 2, false, true, true))
+  push(entries, make-intrinsic-specification('remainder', 'int64.remainder', 'scalar', 2, false, true, true))
+
+  # Bitwise primitives
+  push(entries, make-intrinsic-specification('bit-and', 'int64.bit-and', 'bitwise', 2, true, true, true))
+  push(entries, make-intrinsic-specification('bit-or', 'int64.bit-or', 'bitwise', 2, true, true, true))
+  push(entries, make-intrinsic-specification('bit-xor', 'int64.bit-xor', 'bitwise', 2, true, true, true))
+  push(entries, make-intrinsic-specification('bit-exclusive-or', 'int64.bit-xor', 'bitwise', 2, true, true, true))
+  push(entries, make-intrinsic-specification('bit-not', 'int64.bit-not', 'bitwise', 1, true, true, true))
+  push(entries, make-intrinsic-specification('shift-left', 'int64.shift-left', 'bitwise', 2, true, true, true))
+  push(entries, make-intrinsic-specification('bit-shift-left', 'int64.shift-left', 'bitwise', 2, true, true, true))
+  push(entries, make-intrinsic-specification('shift-right', 'int64.shift-right', 'bitwise', 2, true, true, true))
+  push(entries, make-intrinsic-specification('bit-shift-right', 'int64.shift-right', 'bitwise', 2, true, true, true))
+  push(entries, make-intrinsic-specification('bit-shift-right-unsigned', 'int64.shift-right-unsigned', 'bitwise', 2, true, true, true))
+
+  # Atomic primitives
+  push(entries, make-intrinsic-specification('atomic-load', 'atomic.load', 'atomic', 1, false, false, true))
+  push(entries, make-intrinsic-specification('atomic-store', 'atomic.store', 'atomic', 2, false, false, true))
+  push(entries, make-intrinsic-specification('atomic-add', 'atomic.fetch-add', 'atomic', 2, false, false, true))
+  push(entries, make-intrinsic-specification('atomic-compare-exchange', 'atomic.compare-exchange', 'atomic', 3, false, false, true))
+
+  back entries
+
+task strip-intrinsic-suffix, mark private
+  take symbol, like text
+  like text
+
+  firm split-position, index-of(symbol, '__')
+
+  fork test, is-above(split-position, 0)
+    hold back substring(symbol, 0, split-position)
+
+  back symbol
+
+# Look up a Tier 1 MIR intrinsic by `(symbol, origin-deck)`.
+# Fail-closed: returns `none` whenever `origin-deck` is not
+# `'@term/base'` or `symbol` is outside the closed table.
+task lookup-mir-intrinsic
+  take symbol, like text
+  take origin-deck, like text
+  like maybe, like mir-intrinsic-specification
+
+  fork test, is-unequal(origin-deck, '@term/base')
+    hold back make none
+
+  firm base-symbol, strip-intrinsic-suffix(symbol)
+
+  walk closed-mir-intrinsics()
+    take specification
+
+    fork test, is-equal(specification.symbol, base-symbol)
+      hold back make some, specification
+
+  back make none
+
+# Look up a Tier 1 MIR intrinsic by canonical opcode name
+# (e.g. `'int64.bit-and'`, `'atomic.load'`). Unknown opcodes
+# fail closed with `none`.
+task lookup-mir-intrinsic-by-opcode
+  take opcode, like text
+  like maybe, like mir-intrinsic-specification
+
+  walk closed-mir-intrinsics()
+    take specification
+
+    fork test, is-equal(specification.opcode, opcode)
+      hold back make some, specification
+
+  back make none
+
+task wrap-intrinsic-operand, mark private
+  take rendered, like text
+  like text
+
+  fork test, or(is-equal(rendered, ''), is-primary(rendered))
+    hold back rendered
+
+  back '({rendered})'
+
+# Lower a closed Tier 1 MIR intrinsic directly into target
+# backend syntax (`node`, `browser`, `rust`, `swift`, `kotlin`)
+# without raw `role <lang>` text splicing.
+task render-mir-intrinsic
+  take specification, like mir-intrinsic-specification
+  take environment, like text
+  take arguments, like list, like text
+  like maybe, like text
+
+  fork test, is-unequal(arguments.length, specification.arity)
+    hold back make none
+
+  firm opcode, specification.opcode
+
+  fork test, is-equal(specification.arity, 1)
+    hold
+      firm first, wrap-intrinsic-operand(get(arguments, 0))
+
+      fork test, is-equal(opcode, 'int64.bit-not')
+        hold
+          fork test, is-equal(environment, 'rust')
+            hold back make some, '(!{first})'
+          fork test, is-equal(environment, 'kotlin')
+            hold back make some, '({first}.inv())'
+          back make some, '(~{first})'
+
+      fork test, is-equal(opcode, 'atomic.load')
+        hold
+          fork test, is-equal(environment, 'rust')
+            hold back make some, '{first}.load(std::sync::atomic::Ordering::SeqCst)'
+          fork test, is-equal(environment, 'kotlin')
+            hold back make some, '{first}.get()'
+          fork test, is-equal(environment, 'swift')
+            hold back make some, '{first}.load(ordering: .sequentiallyConsistent)'
+          back make some, 'Atomics.load({first}, 0)'
+
+      back make none
+
+  fork test, is-equal(specification.arity, 2)
+    hold
+      firm left, wrap-intrinsic-operand(get(arguments, 0))
+      firm right, wrap-intrinsic-operand(get(arguments, 1))
+
+      fork test, is-equal(opcode, 'int64.add')
+        hold back make some, '({left} + {right})'
+      fork test, is-equal(opcode, 'int64.subtract')
+        hold back make some, '({left} - {right})'
+      fork test, is-equal(opcode, 'int64.multiply')
+        hold back make some, '({left} * {right})'
+      fork test, is-equal(opcode, 'int64.divide')
+        hold back make some, '({left} / {right})'
+      fork test, is-equal(opcode, 'int64.remainder')
+        hold back make some, '({left} % {right})'
+
+      fork test, is-equal(opcode, 'int64.bit-and')
+        hold
+          fork test, is-equal(environment, 'kotlin')
+            hold back make some, '({left} and {right})'
+          back make some, '({left} & {right})'
+
+      fork test, is-equal(opcode, 'int64.bit-or')
+        hold
+          fork test, is-equal(environment, 'kotlin')
+            hold back make some, '({left} or {right})'
+          back make some, '({left} | {right})'
+
+      fork test, is-equal(opcode, 'int64.bit-xor')
+        hold
+          fork test, is-equal(environment, 'kotlin')
+            hold back make some, '({left} xor {right})'
+          back make some, '({left} ^ {right})'
+
+      fork test, is-equal(opcode, 'int64.shift-left')
+        hold
+          fork test, is-equal(environment, 'kotlin')
+            hold back make some, '({left} shl {right}.toInt())'
+          fork test, is-equal(environment, 'rust')
+            hold back make some, '({left}.wrapping_shl({right} as u32))'
+          back make some, '({left} \<\< {right})'
+
+      fork test, is-equal(opcode, 'int64.shift-right')
+        hold
+          fork test, is-equal(environment, 'kotlin')
+            hold back make some, '({left} shr {right}.toInt())'
+          fork test, is-equal(environment, 'rust')
+            hold back make some, '({left}.wrapping_shr({right} as u32))'
+          back make some, '({left} \>\> {right})'
+
+      fork test, is-equal(opcode, 'int64.shift-right-unsigned')
+        hold
+          fork test, is-equal(environment, 'kotlin')
+            hold back make some, '({left} ushr {right}.toInt())'
+          fork test, is-equal(environment, 'rust')
+            hold back make some, '((({left} as u64).wrapping_shr({right} as u32)) as i64)'
+          fork test, is-equal(environment, 'swift')
+            hold back make some, 'Int64(bitPattern: UInt64(bitPattern: {left}) \>\> UInt64({right}))'
+          back make some, '({left} \>\>\> {right})'
+
+      fork test, is-equal(opcode, 'atomic.store')
+        hold
+          fork test, is-equal(environment, 'rust')
+            hold back make some, '{left}.store({right}, std::sync::atomic::Ordering::SeqCst)'
+          fork test, is-equal(environment, 'kotlin')
+            hold back make some, '{left}.set({right})'
+          fork test, is-equal(environment, 'swift')
+            hold back make some, '{left}.store({right}, ordering: .sequentiallyConsistent)'
+          back make some, 'Atomics.store({left}, 0, {right})'
+
+      fork test, is-equal(opcode, 'atomic.fetch-add')
+        hold
+          fork test, is-equal(environment, 'rust')
+            hold back make some, '{left}.fetch_add({right}, std::sync::atomic::Ordering::SeqCst)'
+          fork test, is-equal(environment, 'kotlin')
+            hold back make some, '{left}.getAndAdd({right})'
+          fork test, is-equal(environment, 'swift')
+            hold back make some, '{left}.wrappingIncrementThenLoad(by: {right}, ordering: .sequentiallyConsistent)'
+          back make some, 'Atomics.add({left}, 0, {right})'
+
+      back make none
+
+  fork test, and(is-equal(specification.arity, 3), is-equal(opcode, 'atomic.compare-exchange'))
+    hold
+      firm target, wrap-intrinsic-operand(get(arguments, 0))
+      firm expected, wrap-intrinsic-operand(get(arguments, 1))
+      firm desired, wrap-intrinsic-operand(get(arguments, 2))
+
+      fork test, is-equal(environment, 'rust')
+        hold
+          back
+            make some
+              '{target}.compare_exchange({expected}, {desired}, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)'
+      fork test, is-equal(environment, 'kotlin')
+        hold back make some, '{target}.compareAndSet({expected}, {desired})'
+      fork test, is-equal(environment, 'swift')
+        hold
+          back
+            make some
+              '{target}.compareExchange(expected: {expected}, desired: {desired}, ordering: .sequentiallyConsistent)'
+      back make some, 'Atomics.compareExchange({target}, 0, {expected}, {desired})'
+
+  back make none
