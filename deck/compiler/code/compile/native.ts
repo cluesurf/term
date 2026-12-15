@@ -43,7 +43,7 @@ import * as prelude from '@term/compiler/code/compile/runtime-prelude'
 import {
   swiftListText,
   swiftMapText,
-} from '@term/compiler/code/compile/swift-program'
+} from '@term/compiler/code/compile/swift/program'
 import type { NativeEnv as Env } from '@term/compiler/code/compile/native-env'
 
 // the platforms a native module can target, their runtime extensions, fallback chains and docks are Term,
