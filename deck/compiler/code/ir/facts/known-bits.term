@@ -40,6 +40,9 @@ load @term/base/list
   find list
   find get
 
+load @term/base/maybe
+  find maybe
+
 load @term/base/text
   find index-of
   find substring
@@ -902,3 +905,336 @@ task known-bits-environment-join
         merged.escaped-mutable.set(key, true)
 
   back merged
+
+# ---- 64-bit unsigned word-pair arithmetic and bit counting ----
+task word-pair-add-with-carry, mark private
+  take left, like bit-word-pair
+  take right, like bit-word-pair
+  take carry-in, like number
+  like bit-word-pair
+
+  firm low-sum, add(add(word32(left.low), word32(right.low)), carry-in)
+  flex low-carry, 0
+
+  fork test, is-minimum(low-sum, 4294967296)
+    hold
+      save low-carry, 1
+
+  firm low-word, word32(low-sum)
+  firm high-sum, add(add(word32(left.high), word32(right.high)), low-carry)
+  firm high-word, word32(high-sum)
+
+  back make-word-pair(low-word, high-word)
+
+task word32-bit-is-set, mark private
+  take word, like number
+  take bit-index, like number
+  like boolean
+
+  firm mask, word32-shift-left(1, bit-index)
+  back is-equal(word32-and(word, mask), mask)
+
+task word-pair-bit-is-set, mark private
+  take value, like bit-word-pair
+  take bit-index, like number
+  like boolean
+
+  fork test, is-below(bit-index, 32)
+    hold back word32-bit-is-set(value.low, bit-index)
+
+  back word32-bit-is-set(value.high, subtract(bit-index, 32))
+
+task word32-popcount, mark private
+  take value, like number
+  like number
+
+  flex count, 0
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, 32)
+    hook hold
+      fork test, word32-bit-is-set(value, index)
+        hold
+          save count, add(count, 1)
+
+      save index, add(index, 1)
+
+  back count
+
+# ---- Exact arithmetic known-bits propagation (LLVM / Hacker's Delight carry bounds) ----
+# Sound and exact carry-bound transfer for 64-bit addition `left + right`.
+task known-bits-add
+  take left, like known-bits
+  take right, like known-bits
+  like known-bits
+
+  fork test, or(left.conflict, right.conflict)
+    hold back known-bits-bottom()
+
+  firm left-minimum, left.ones
+  firm left-maximum, word-pair-not(left.zeros)
+  firm right-minimum, right.ones
+  firm right-maximum, word-pair-not(right.zeros)
+
+  firm sum-minimum, word-pair-add-with-carry(left-minimum, right-minimum, 0)
+  firm sum-maximum, word-pair-add-with-carry(left-maximum, right-maximum, 0)
+
+  firm carry-minimum, word-pair-xor(word-pair-xor(sum-minimum, left-minimum), right-minimum)
+  firm carry-maximum, word-pair-xor(word-pair-xor(sum-maximum, left-maximum), right-maximum)
+  firm carry-known, word-pair-not(word-pair-xor(carry-minimum, carry-maximum))
+
+  firm left-known, word-pair-or(left.zeros, left.ones)
+  firm right-known, word-pair-or(right.zeros, right.ones)
+  firm result-known, word-pair-and(word-pair-and(left-known, right-known), carry-known)
+
+  firm out-ones, word-pair-and(sum-minimum, result-known)
+  firm out-zeros, word-pair-and(word-pair-not(sum-minimum), result-known)
+
+  back make-known-bits(out-zeros, out-ones)
+
+# Sound and exact borrow-bound transfer for 64-bit subtraction `left - right`.
+task known-bits-subtract
+  take left, like known-bits
+  take right, like known-bits
+  like known-bits
+
+  fork test, or(left.conflict, right.conflict)
+    hold back known-bits-bottom()
+
+  firm left-minimum, left.ones
+  firm left-maximum, word-pair-not(left.zeros)
+  firm inverted-right-minimum, word-pair-not(word-pair-not(right.zeros))
+  firm inverted-right-maximum, word-pair-not(right.ones)
+
+  firm difference-minimum, word-pair-add-with-carry(left-minimum, inverted-right-minimum, 1)
+  firm difference-maximum, word-pair-add-with-carry(left-maximum, inverted-right-maximum, 1)
+
+  firm carry-minimum
+    word-pair-xor(word-pair-xor(difference-minimum, left-minimum), inverted-right-minimum)
+  firm carry-maximum
+    word-pair-xor(word-pair-xor(difference-maximum, left-maximum), inverted-right-maximum)
+  firm carry-known, word-pair-not(word-pair-xor(carry-minimum, carry-maximum))
+
+  firm left-known, word-pair-or(left.zeros, left.ones)
+  firm right-known, word-pair-or(right.zeros, right.ones)
+  firm result-known, word-pair-and(word-pair-and(left-known, right-known), carry-known)
+
+  firm out-ones, word-pair-and(difference-minimum, result-known)
+  firm out-zeros, word-pair-and(word-pair-not(difference-minimum), result-known)
+
+  back make-known-bits(out-zeros, out-ones)
+
+# Two's-complement negation `-operand`.
+task known-bits-negate
+  take operand, like known-bits
+  like known-bits
+
+  fork test, operand.conflict
+    hold back known-bits-bottom()
+
+  back known-bits-subtract(known-bits-from-constant(0), operand)
+
+# Sound 64-bit multiplication `left * right` via bit-by-bit shift-and-add lattice join.
+task known-bits-multiply
+  take left, like known-bits
+  take right, like known-bits
+  like known-bits
+
+  fork test, or(left.conflict, right.conflict)
+    hold back known-bits-bottom()
+
+  flex accumulator, known-bits-from-constant(0)
+  flex bit-index, 0
+
+  walk test
+    hook test, is-below(bit-index, 64)
+    hook hold
+      firm right-is-zero, word-pair-bit-is-set(right.zeros, bit-index)
+      firm right-is-one, word-pair-bit-is-set(right.ones, bit-index)
+
+      fork test, right-is-zero
+        miss
+          firm shifted, known-bits-shift-left(left, bit-index)
+          firm added, known-bits-add(accumulator, shifted)
+
+          fork test, right-is-one
+            hold
+              save accumulator, added
+            miss
+              save accumulator, known-bits-join(accumulator, added)
+
+      save bit-index, add(bit-index, 1)
+
+  back accumulator
+
+# Minimum number of proven trailing zero bits (0..64).
+task known-bits-trailing-zeros
+  take bits, like known-bits
+  like number
+
+  fork test, not(known-bits-is-valid(bits))
+    hold back 0
+
+  flex count, 0
+
+  walk test
+    hook test, is-below(count, 64)
+    hook hold
+      fork test, word-pair-bit-is-set(bits.zeros, count)
+        hold
+          save count, add(count, 1)
+        miss
+          back count
+
+  back count
+
+# Minimum number of proven leading zero bits (0..64).
+task known-bits-leading-zeros
+  take bits, like known-bits
+  like number
+
+  fork test, not(known-bits-is-valid(bits))
+    hold back 0
+
+  flex count, 0
+  flex bit-index, 63
+
+  walk test
+    hook test, is-minimum(bit-index, 0)
+    hook hold
+      fork test, word-pair-bit-is-set(bits.zeros, bit-index)
+        hold
+          save count, add(count, 1)
+          save bit-index, subtract(bit-index, 1)
+        miss
+          back count
+
+  back count
+
+# Minimum unsigned bit width guaranteed to represent every value matching `bits`.
+task known-bits-bit-width
+  take bits, like known-bits
+  like number
+
+  back subtract(64, known-bits-leading-zeros(bits))
+
+# True when `bits` is an exact constant power of two (exactly one bit set to 1).
+task known-bits-is-power-of-two
+  take bits, like known-bits
+  like boolean
+
+  fork test, not(known-bits-is-constant(bits))
+    hold back false
+
+  firm popcount, add(word32-popcount(bits.ones.low), word32-popcount(bits.ones.high))
+  back is-equal(popcount, 1)
+
+# When `dividend` is proven non-negative and `divisor` is a proven power-of-two
+# constant `2^k` (`k <= 31`), returns `some(2^k - 1)` for bitmask modulo
+# `x % 2^k -> x & (2^k - 1)`.
+task known-bits-modulo-mask
+  take dividend, like known-bits
+  take divisor, like known-bits
+  like maybe, like number
+
+  fork test
+    or
+      not(known-bits-is-non-negative(dividend))
+      not(known-bits-is-power-of-two(divisor))
+    hold back make none
+
+  fork test, is-unequal(divisor.ones.high, 0)
+    hold back make none
+
+  firm divisor-low, divisor.ones.low
+
+  fork test, is-maximum(divisor-low, 0)
+    hold back make none
+
+  back make some, subtract(divisor-low, 1)
+
+# True when bits 30..63 are all proven 0 or all proven 1 (V8 31-bit signed SMI safe).
+task known-bits-is-smi31
+  take bits, like known-bits
+  like boolean
+
+  fork test, not(known-bits-is-valid(bits))
+    hold back false
+
+  firm top-zero
+    and
+      is-equal(bits.zeros.high, 4294967295)
+      is-equal(word32-and(bits.zeros.low, 3221225472), 3221225472)
+  firm top-one
+    and
+      is-equal(bits.ones.high, 4294967295)
+      is-equal(word32-and(bits.ones.low, 3221225472), 3221225472)
+
+  back or(top-zero, top-one)
+
+# Branch-predicate path refinement for `left <operator> right`.
+task known-bits-refine-comparison
+  take left, like known-bits
+  take operator, like text
+  take right, like known-bits
+  like known-bits
+
+  fork test, or(left.conflict, right.conflict)
+    hold back known-bits-bottom()
+
+  fork test, is-equal(operator, '==')
+    hold back known-bits-meet(left, right)
+
+  fork test, is-equal(operator, '!=')
+    hold
+      fork test
+        and
+          known-bits-is-constant(left)
+          known-bits-is-constant(right)
+          known-bits-equal(left, right)
+        hold back known-bits-bottom()
+
+      back left
+
+  # `x >= 0` implies bit 63 is 0; `x < 0` implies bit 63 is 1.
+  firm right-is-zero
+    and
+      known-bits-is-constant(right)
+      word-pair-is-zero(right.ones)
+
+  fork test, and(right-is-zero, or(is-equal(operator, '>='), is-equal(operator, '>')))
+    hold
+      firm sign-zero-mask, make-word-pair(0, 2147483648)
+      back known-bits-meet(left, make-known-bits(sign-zero-mask, word-pair-zero()))
+
+  fork test, and(right-is-zero, is-equal(operator, '<'))
+    hold
+      firm sign-one-mask, make-word-pair(0, 2147483648)
+      back known-bits-meet(left, make-known-bits(word-pair-zero(), sign-one-mask))
+
+  # If `left >= 0` and `right` is a positive non-negative constant `C`,
+  # `left < C` constrains `left` into `[0, C - 1]`, and `left <= C` into `[0, C]`.
+  fork test
+    and
+      known-bits-is-non-negative(left)
+      known-bits-is-constant(right)
+      known-bits-is-non-negative(right)
+      is-equal(right.ones.high, 0)
+    hold
+      firm bound-value, right.ones.low
+
+      fork test, is-equal(operator, '<')
+        hold
+          fork test, is-equal(bound-value, 0)
+            hold back known-bits-bottom()
+
+          firm interval-bits, known-bits-from-interval(0, subtract(bound-value, 1))
+          back known-bits-meet(left, interval-bits)
+
+      fork test, is-equal(operator, '<=')
+        hold
+          firm interval-bits, known-bits-from-interval(0, bound-value)
+          back known-bits-meet(left, interval-bits)
+
+  back left
