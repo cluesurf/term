@@ -2289,3 +2289,414 @@ task validate-ir-rewrite
       bind tested-points, search-state.tested-points
       bind counterexample, make none
       bind reason, final-reason
+
+# ---- Layer 4: SSA CFG Equivalence, Alias Preservation & Exception/Effect Validation ----
+
+form memory-effect-kind, mark text
+  case effect-read
+    text 'read'
+  case effect-write
+    text 'write'
+  case effect-throw
+    text 'throw'
+  case effect-io
+    text 'io'
+
+form cfg-effect-step
+  link block-id, like number
+  link step-index, like number
+  link kind, like memory-effect-kind
+  link location, like text
+  link alias-group, like text
+  link may-trap, like boolean
+  link inside-guarded-loop, like boolean
+  link ssa-defined, like text
+  link ssa-uses, like list, like text
+
+form cfg-block-summary
+  link block-id, like number
+  link successors, like list, like number
+  link constant-folded, like boolean
+  link effects, like list, like cfg-effect-step
+
+form cfg-snapshot
+  link entry-block, like number
+  link exit-blocks, like list, like number
+  link parameters, like list, like text
+  link blocks, like list, like cfg-block-summary
+
+form cfg-validation-result
+  link accepted, like boolean
+  link cfg-equivalent, like boolean
+  link ssa-dominance-valid, like boolean
+  link alias-preserved, like boolean
+  link effects-preserved, like boolean
+  link violation-kind, like text
+  link reason, like text
+
+task list-contains-number, mark private
+  take values, like list, like number
+  take target, like number
+  like boolean
+
+  walk values
+    take value
+
+    fork test, is-equal(value, target)
+      hold back true
+
+  back false
+
+task list-contains-text, mark private
+  take values, like list, like text
+  take target, like text
+  like boolean
+
+  walk values
+    take value
+
+    fork test, is-equal(value, target)
+      hold back true
+
+  back false
+
+task find-cfg-block, mark private
+  take snapshot, like cfg-snapshot
+  take block-id, like number
+  like maybe, like cfg-block-summary
+
+  walk snapshot.blocks
+    take block
+
+    fork test, is-equal(block.block-id, block-id)
+      hold back make some, block
+
+  back make none
+
+task reachable-cfg-blocks, mark private
+  take snapshot, like cfg-snapshot
+  like list, like number
+
+  flex visited, like list, like number
+    make list
+  flex queue, like list, like number
+    make list
+
+  visited.push(snapshot.entry-block)
+  queue.push(snapshot.entry-block)
+
+  flex cursor, 0
+  firm limit, add(multiply(snapshot.blocks.length, snapshot.blocks.length), 8)
+
+  walk test
+    hook test, is-below(cursor, limit)
+    hook hold
+      fork test, is-below(cursor, queue.length)
+        hold
+          firm current-id, get(queue, cursor)
+
+          sift find-cfg-block(snapshot, current-id)
+            case some
+              link found-block
+
+              walk found-block.successors
+                take next-id
+
+                fork test, not(list-contains-number(visited, next-id))
+                  hold
+                    visited.push(next-id)
+                    queue.push(next-id)
+            case none
+              save cursor, cursor
+
+      save cursor, add(cursor, 1)
+
+  back visited
+
+task effect-kind-label, mark private
+  take kind, like memory-effect-kind
+  like text
+
+  sift kind
+    case effect-read
+      back 'read'
+    case effect-write
+      back 'write'
+    case effect-throw
+      back 'throw'
+    case effect-io
+      back 'io'
+
+task collect-ordered-effects, mark private
+  take snapshot, like cfg-snapshot
+  like list, like cfg-effect-step
+
+  firm reachable, reachable-cfg-blocks(snapshot)
+  flex ordered, like list, like cfg-effect-step
+    make list
+
+  walk reachable
+    take block-id
+
+    sift find-cfg-block(snapshot, block-id)
+      case some
+        link found-block
+
+        walk found-block.effects
+          take step
+          ordered.push(step)
+      case none
+        turn next
+
+  back ordered
+
+task alias-trace-for-group, mark private
+  take effects, like list, like cfg-effect-step
+  take group-name, like text
+  like list, like text
+
+  flex trace, like list, like text
+    make list
+
+  walk effects
+    take step
+
+    fork test, is-equal(step.alias-group, group-name)
+      hold
+        firm tag, effect-kind-label(step.kind)
+
+        fork test, or(is-equal(tag, 'read'), is-equal(tag, 'write'))
+          hold
+            trace.push('{tag}:{step.location}')
+
+  back trace
+
+task observable-effect-trace, mark private
+  take effects, like list, like cfg-effect-step
+  like list, like text
+
+  flex trace, like list, like text
+    make list
+
+  walk effects
+    take step
+    firm tag, effect-kind-label(step.kind)
+
+    fork test, or(is-equal(tag, 'io'), is-equal(tag, 'throw'))
+      hold
+        trace.push('{tag}:{step.location}')
+
+  back trace
+
+task text-lists-exact-match, mark private
+  take left, like list, like text
+  take right, like list, like text
+  like boolean
+
+  fork test, is-unequal(left.length, right.length)
+    hold back false
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, left.length)
+    hook hold
+      fork test, is-unequal(get(left, index), get(right, index))
+        hold back false
+
+      save index, add(index, 1)
+
+  back true
+
+# Validate an SSA CFG IR rewrite `(before-cfg -> after-cfg)` for:
+# 1. CFG exit reachability equivalence
+# 2. SSA def-before-use validity
+# 3. Alias-group read/write ordering preservation
+# 4. Observable IO/throw effect order and trap-speculation preservation
+task validate-cfg-rewrite
+  take before-cfg, like cfg-snapshot
+  take after-cfg, like cfg-snapshot
+  take preserve-traps, like boolean
+  like cfg-validation-result
+
+  firm before-reachable, reachable-cfg-blocks(before-cfg)
+  firm after-reachable, reachable-cfg-blocks(after-cfg)
+
+  # 1. Check exit reachability equivalence.
+  flex before-reaches-exit, false
+  flex after-reaches-exit, false
+
+  walk before-cfg.exit-blocks
+    take exit-id
+
+    fork test, list-contains-number(before-reachable, exit-id)
+      hold
+        save before-reaches-exit, true
+
+  walk after-cfg.exit-blocks
+    take exit-id
+
+    fork test, list-contains-number(after-reachable, exit-id)
+      hold
+        save after-reaches-exit, true
+
+  fork test, is-unequal(before-reaches-exit, after-reaches-exit)
+    hold
+      back
+        make cfg-validation-result
+          bind accepted, false
+          bind cfg-equivalent, false
+          bind ssa-dominance-valid, true
+          bind alias-preserved, true
+          bind effects-preserved, true
+          bind violation-kind, 'cfg-reachability-mismatch'
+          bind reason, 'rewrite altered CFG exit reachability'
+
+  # 2. Check SSA def-before-use across reachable blocks in `after-cfg`.
+  firm after-effects, collect-ordered-effects(after-cfg)
+  flex defined-ssa, like list, like text
+    make list
+
+  walk after-cfg.parameters
+    take parameter-name
+    defined-ssa.push(parameter-name)
+
+  walk after-effects
+    take step
+
+    walk step.ssa-uses
+      take used-name
+
+      fork test, not(list-contains-text(defined-ssa, used-name))
+        hold
+          back
+            make cfg-validation-result
+              bind accepted, false
+              bind cfg-equivalent, true
+              bind ssa-dominance-valid, false
+              bind alias-preserved, true
+              bind effects-preserved, true
+              bind violation-kind, 'ssa-use-before-def'
+              bind reason, 'SSA value "{used-name}" used before definition in block {step.block-id}'
+
+    fork test, is-unequal(step.ssa-defined, '')
+      hold
+        fork test, not(list-contains-text(defined-ssa, step.ssa-defined))
+          hold
+            defined-ssa.push(step.ssa-defined)
+
+  # 3. Check alias preservation per alias group (no read hoisted across a conflicting write,
+  #    no writes reordered or dropped).
+  firm before-effects, collect-ordered-effects(before-cfg)
+  flex alias-groups, like list, like text
+    make list
+
+  walk before-effects
+    take step
+
+    fork test, and(is-unequal(step.alias-group, ''), not(list-contains-text(alias-groups, step.alias-group)))
+      hold
+        alias-groups.push(step.alias-group)
+
+  walk after-effects
+    take step
+
+    fork test, and(is-unequal(step.alias-group, ''), not(list-contains-text(alias-groups, step.alias-group)))
+      hold
+        alias-groups.push(step.alias-group)
+
+  walk alias-groups
+    take group-name
+    firm before-trace, alias-trace-for-group(before-effects, group-name)
+    firm after-trace, alias-trace-for-group(after-effects, group-name)
+
+    fork test, not(text-lists-exact-match(before-trace, after-trace))
+      hold
+        back
+          make cfg-validation-result
+            bind accepted, false
+            bind cfg-equivalent, true
+            bind ssa-dominance-valid, true
+            bind alias-preserved, false
+            bind effects-preserved, true
+            bind violation-kind, 'alias-order-violation'
+            bind reason, 'rewrite reordered or dropped aliased memory access in group "{group-name}"'
+
+  # 4. Check observable IO/throw effect ordering and guarded-loop trap speculation.
+  firm before-observable, observable-effect-trace(before-effects)
+  firm after-observable, observable-effect-trace(after-effects)
+
+  fork test, not(text-lists-exact-match(before-observable, after-observable))
+    hold
+      back
+        make cfg-validation-result
+          bind accepted, false
+          bind cfg-equivalent, true
+          bind ssa-dominance-valid, true
+          bind alias-preserved, true
+          bind effects-preserved, false
+          bind violation-kind, 'observable-effect-mismatch'
+          bind reason, 'rewrite altered order or presence of observable IO or throw effects'
+
+  # Detect trap speculation out of a guarded (possibly zero-trip) loop or trap erasure.
+  flex before-traps, 0
+  flex before-loop-traps, 0
+
+  walk before-effects
+    take step
+
+    fork test, step.may-trap
+      hold
+        save before-traps, add(before-traps, 1)
+
+        fork test, step.inside-guarded-loop
+          hold
+            save before-loop-traps, add(before-loop-traps, 1)
+
+  flex after-traps, 0
+  flex after-loop-traps, 0
+
+  walk after-effects
+    take step
+
+    fork test, step.may-trap
+      hold
+        save after-traps, add(after-traps, 1)
+
+        fork test, step.inside-guarded-loop
+          hold
+            save after-loop-traps, add(after-loop-traps, 1)
+
+  fork test, and(preserve-traps, is-below(after-traps, before-traps))
+    hold
+      back
+        make cfg-validation-result
+          bind accepted, false
+          bind cfg-equivalent, true
+          bind ssa-dominance-valid, true
+          bind alias-preserved, true
+          bind effects-preserved, false
+          bind violation-kind, 'trap-erasure'
+          bind reason, 'rewrite erased a trapping operation under preserve-traps'
+
+  fork test, is-below(after-loop-traps, before-loop-traps)
+    hold
+      back
+        make cfg-validation-result
+          bind accepted, false
+          bind cfg-equivalent, true
+          bind ssa-dominance-valid, true
+          bind alias-preserved, true
+          bind effects-preserved, false
+          bind violation-kind, 'speculative-trap-hoist'
+          bind reason, 'rewrite hoisted a trapping operation out of a potentially zero-trip loop'
+
+  back
+    make cfg-validation-result
+      bind accepted, true
+      bind cfg-equivalent, true
+      bind ssa-dominance-valid, true
+      bind alias-preserved, true
+      bind effects-preserved, true
+      bind violation-kind, ''
+      bind reason, 'SSA CFG equivalence, alias ordering, and exception/effect semantics verified'

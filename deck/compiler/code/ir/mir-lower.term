@@ -1151,3 +1151,547 @@ task is-variable-reuse-safe
     hold back false
 
   back not(summary.reuse-blocked.contains(variable-name))
+
+# ---- Layer 2: SROA, Multi-Return Unboxing, and Self/Mutual Tail-Call Analysis ----
+
+form sroa-candidate
+  link binding-name, like text
+  link aggregate-kind, like text
+  link scalar-fields, like list, like text
+  link elides-tag-check, like boolean
+  link unboxes-multi-return, like boolean
+
+form sroa-plan
+  link candidates, like list, like sroa-candidate
+  link escaped-bindings, like list, like text
+  link multi-return-functions, like list, like text
+
+form tail-call-scc
+  link members, like list, like text
+  link is-self-recursive, like boolean
+  link is-mutual-trampoline, like boolean
+  link tail-call-edges, like number
+
+form tail-call-report
+  link self-tail-functions, like list, like text
+  link mutual-tail-sccs, like list, like tail-call-scc
+
+task classify-aggregate-kind, mark private
+  take record-name, like text
+  like text
+
+  fork test, or(is-equal(record-name, 'some'), is-equal(record-name, 'none'), is-equal(record-name, 'maybe'))
+    hold back 'maybe'
+
+  fork test, or(is-equal(record-name, 'okay'), is-equal(record-name, 'error'), is-equal(record-name, 'result'))
+    hold back 'result'
+
+  back 'record'
+
+task collect-whole-value-escapes-expr
+  mark private
+  mark roam
+  take node, like expression
+  take escapes, like name-collector
+
+  sift node
+    case variable
+      link name
+      record-unique-name(escapes, name)
+    case unary
+      link operand
+      collect-whole-value-escapes-expr(operand, escapes)
+    case binary
+      link left
+      link right
+      collect-whole-value-escapes-expr(left, escapes)
+      collect-whole-value-escapes-expr(right, escapes)
+    case call
+      link args
+
+      walk args
+        take argument
+        collect-whole-value-escapes-expr(argument, escapes)
+    case array
+      link items
+
+      walk items
+        take item
+        collect-whole-value-escapes-expr(item, escapes)
+    case record
+      link fields
+      link positional
+
+      walk fields
+        take field
+        collect-whole-value-escapes-expr(field.value, escapes)
+
+      walk positional
+        take item
+        collect-whole-value-escapes-expr(item, escapes)
+    case member
+      # Reading `x.field` projects a scalar field and does NOT escape `x` itself.
+      link index
+
+      sift index
+        case some
+          link dynamic-index
+          collect-whole-value-escapes-expr(dynamic-index, escapes)
+        case none
+          back
+    case conditional
+      link branches
+      link otherwise
+
+      walk branches
+        take branch
+        collect-whole-value-escapes-expr(branch.cond, escapes)
+        collect-whole-value-escapes-expr(branch.value, escapes)
+
+      sift otherwise
+        case some
+          link fallback
+          collect-whole-value-escapes-expr(fallback, escapes)
+        case none
+          back
+    miss back
+
+task collect-whole-value-escapes-block
+  mark private
+  mark roam
+  take statements, like list, like statement
+  take escapes, like name-collector
+
+  walk statements
+    take current
+
+    sift current
+      case let
+        link init
+
+        sift init
+          case member
+            # Scalar projection does not escape target.
+            turn next
+          case record
+            link fields
+            link positional
+
+            walk fields
+              take field
+              collect-whole-value-escapes-expr(field.value, escapes)
+
+            walk positional
+              take item
+              collect-whole-value-escapes-expr(item, escapes)
+          miss
+            collect-whole-value-escapes-expr(init, escapes)
+
+      case assign
+        link value
+        collect-whole-value-escapes-expr(value, escapes)
+      case expression
+        link expr
+        collect-whole-value-escapes-expr(expr, escapes)
+      case return
+        link value
+
+        sift value
+          case some
+            link returned
+            collect-whole-value-escapes-expr(returned, escapes)
+          case none
+            turn next
+      case throw
+        link value
+        collect-whole-value-escapes-expr(value, escapes)
+      case if
+        link branches
+        link otherwise
+
+        walk branches
+          take branch
+          collect-whole-value-escapes-expr(branch.cond, escapes)
+          collect-whole-value-escapes-block(branch.body, escapes)
+
+        sift otherwise
+          case some
+            link fallback-body
+            collect-whole-value-escapes-block(fallback-body, escapes)
+          case none
+            turn next
+      case while
+        link cond
+        link body
+        collect-whole-value-escapes-expr(cond, escapes)
+        collect-whole-value-escapes-block(body, escapes)
+      case for-each
+        link iterable
+        link body
+        collect-whole-value-escapes-expr(iterable, escapes)
+        collect-whole-value-escapes-block(body, escapes)
+      case match
+        # Matching a local `maybe`/`result` unboxes its fields instead of escaping it.
+        link cases
+        link otherwise
+
+        walk cases
+          take arm
+          collect-whole-value-escapes-block(arm.body, escapes)
+
+        sift otherwise
+          case some
+            link fallback-body
+            collect-whole-value-escapes-block(fallback-body, escapes)
+          case none
+            turn next
+      miss turn next
+
+task return-type-is-unboxable, mark private
+  take result-type, like maybe, like type
+  like boolean
+
+  sift result-type
+    case some
+      link known
+
+      sift known
+        case named
+          link name
+          back or(is-equal(name, 'maybe'), is-equal(name, 'result'))
+        miss back false
+    case none
+      back false
+
+# Analyze a program for Scalar Replacement of Aggregates (SROA)
+# and multi-return `maybe`/`result` unboxing opportunities.
+task analyze-sroa-unboxing
+  mark roam
+  take program, like list, like statement
+  like sroa-plan
+
+  flex multi-return-functions, like list, like text
+    make list
+
+  walk program
+    take top
+
+    sift top
+      case function
+        link name
+        link result
+
+        fork test, return-type-is-unboxable(result)
+          hold
+            save multi-return-functions, append-unique-name(multi-return-functions, name)
+      miss turn next
+
+  flex candidates, like list, like sroa-candidate
+    make list
+  flex all-escaped, like list, like text
+    make list
+
+  walk program
+    take top
+
+    sift top
+      case function
+        link body
+        firm escapes, make-name-collector()
+        collect-whole-value-escapes-block(body, escapes)
+
+        walk escapes.items
+          take escaped-name
+          save all-escaped, append-unique-name(all-escaped, escaped-name)
+
+        walk body
+          take stmt
+
+          sift stmt
+            case let
+              link name, name binding-name
+              link init
+
+              fork test, escapes.items.contains(binding-name)
+                hold turn next
+
+              sift init
+                case record
+                  link name, name record-name
+                  link fields
+                  firm kind, classify-aggregate-kind(record-name)
+                  flex scalar-fields, like list, like text
+                    make list
+
+                  walk fields
+                    take field
+                    scalar-fields.push(field.name)
+
+                  candidates.push
+                    make sroa-candidate
+                      bind binding-name, binding-name
+                      bind aggregate-kind, kind
+                      bind scalar-fields, scalar-fields
+                      bind elides-tag-check, is-unequal(kind, 'record')
+                      bind unboxes-multi-return, false
+
+                case call
+                  link callee
+
+                  sift callee
+                    case variable
+                      link name, name callee-name
+
+                      fork test, multi-return-functions.contains(callee-name)
+                        hold
+                          flex synthetic-fields, like list, like text
+                            make list
+
+                          synthetic-fields.push('tag')
+                          synthetic-fields.push('payload')
+                          candidates.push
+                            make sroa-candidate
+                              bind binding-name, binding-name
+                              bind aggregate-kind, 'maybe-or-result'
+                              bind scalar-fields, synthetic-fields
+                              bind elides-tag-check, true
+                              bind unboxes-multi-return, true
+                    miss turn next
+
+                miss turn next
+            miss turn next
+      miss turn next
+
+  back
+    make sroa-plan
+      bind candidates, candidates
+      bind escaped-bindings, all-escaped
+      bind multi-return-functions, multi-return-functions
+
+task collect-tail-callees-from-expr, mark private
+  take node, like expression
+  take known-functions, like list, like text
+  take into, like name-collector
+
+  sift node
+    case call
+      link callee
+
+      sift callee
+        case variable
+          link name, name callee-name
+
+          fork test, known-functions.contains(callee-name)
+            hold
+              record-unique-name(into, callee-name)
+        miss back
+    miss back
+
+task collect-tail-callees-from-block
+  mark private
+  mark roam
+  take statements, like list, like statement
+  take known-functions, like list, like text
+  take into, like name-collector
+
+  walk statements
+    take stmt
+
+    sift stmt
+      case return
+        link value
+
+        sift value
+          case some
+            link returned
+            collect-tail-callees-from-expr(returned, known-functions, into)
+          case none
+            turn next
+      case if
+        link branches
+        link otherwise
+
+        walk branches
+          take branch
+          collect-tail-callees-from-block(branch.body, known-functions, into)
+
+        sift otherwise
+          case some
+            link fallback-body
+            collect-tail-callees-from-block(fallback-body, known-functions, into)
+          case none
+            turn next
+      case match
+        link cases
+        link otherwise
+
+        walk cases
+          take arm
+          collect-tail-callees-from-block(arm.body, known-functions, into)
+
+        sift otherwise
+          case some
+            link fallback-body
+            collect-tail-callees-from-block(fallback-body, known-functions, into)
+          case none
+            turn next
+      miss turn next
+
+task tail-can-reach, mark private
+  take start, like text
+  take target, like text
+  take edges
+    like hash
+      like text
+      like list, like text
+  take limit, like number
+  like boolean
+
+  flex visited, like list, like text
+    make list
+  flex queue, like list, like text
+    make list
+
+  fork test, not(edges.has(start))
+    hold back false
+
+  walk edges.get(start)
+    take next-name
+
+    fork test, is-equal(next-name, target)
+      hold back true
+
+    fork test, not(visited.contains(next-name))
+      hold
+        visited.push(next-name)
+        queue.push(next-name)
+
+  flex cursor, 0
+
+  walk test
+    hook test, and(is-below(cursor, queue.length), is-below(cursor, limit))
+    hook hold
+      firm current, get(queue, cursor)
+
+      fork test, edges.has(current)
+        hold
+          walk edges.get(current)
+            take neighbor
+
+            fork test, is-equal(neighbor, target)
+              hold back true
+
+            fork test, not(visited.contains(neighbor))
+              hold
+                visited.push(neighbor)
+                queue.push(neighbor)
+
+      save cursor, add(cursor, 1)
+
+  back false
+
+# Detect both self-tail-recursive functions and mutual-tail-call
+# strongly connected components (trampoline / state-machine lowering).
+task analyze-tail-calls
+  mark roam
+  take program, like list, like statement
+  like tail-call-report
+
+  flex function-names, like list, like text
+    make list
+
+  walk program
+    take top
+
+    sift top
+      case function
+        link name
+        save function-names, append-unique-name(function-names, name)
+      miss turn next
+
+  flex tail-edges
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  walk program
+    take top
+
+    sift top
+      case function
+        link name
+        link body
+        firm collector, make-name-collector()
+        collect-tail-callees-from-block(body, function-names, collector)
+        tail-edges.set(name, collector.items)
+      miss turn next
+
+  flex self-tail, like list, like text
+    make list
+  flex mutual-sccs, like list, like tail-call-scc
+    make list
+  flex assigned, like list, like text
+    make list
+  firm search-limit, add(multiply(function-names.length, function-names.length), 8)
+
+  walk function-names
+    take source-name
+
+    fork test, tail-edges.has(source-name)
+      hold
+        firm direct-targets, tail-edges.get(source-name)
+
+        fork test, direct-targets.contains(source-name)
+          hold
+            save self-tail, append-unique-name(self-tail, source-name)
+
+    fork test, assigned.contains(source-name)
+      hold turn next
+
+    flex component, like list, like text
+      make list
+
+    component.push(source-name)
+
+    walk function-names
+      take peer-name
+
+      fork test, is-equal(peer-name, source-name)
+        hold turn next
+
+      fork test
+        and
+          tail-can-reach(source-name, peer-name, tail-edges, search-limit)
+          tail-can-reach(peer-name, source-name, tail-edges, search-limit)
+        hold
+          save component, append-unique-name(component, peer-name)
+
+    fork test, is-above(component.length, 1)
+      hold
+        flex edge-count, 0
+
+        walk component
+          take member
+          save assigned, append-unique-name(assigned, member)
+
+          fork test, tail-edges.has(member)
+            hold
+              walk tail-edges.get(member)
+                take target
+
+                fork test, component.contains(target)
+                  hold
+                    save edge-count, add(edge-count, 1)
+
+        mutual-sccs.push
+          make tail-call-scc
+            bind members, component
+            bind is-self-recursive, false
+            bind is-mutual-trampoline, true
+            bind tail-call-edges, edge-count
+
+  back
+    make tail-call-report
+      bind self-tail-functions, self-tail
+      bind mutual-tail-sccs, mutual-sccs

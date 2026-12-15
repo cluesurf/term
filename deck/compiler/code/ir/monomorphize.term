@@ -14,6 +14,10 @@
 # (before a call's arguments, so specializations are made in the
 # order the original made them), `substitute-types` and
 # `resolve-trait-calls`.
+load @term/base/hash
+  find hash
+  find get-or
+
 load @term/base/list
   find list
   find get
@@ -22,7 +26,14 @@ load @term/base/maybe
   find maybe
 
 load ../compile/node
+  find expression
+  find expression-type
   find statement
+  find type
+
+load ../compile/node-walk
+  find expressions-in
+  find statements-in
 
 load ../compile/node-rewrite
   find copy-statement
@@ -177,3 +188,354 @@ task last-first, mark private
       save at, subtract(at, 1)
 
   back out
+
+# ---- Layer 2: F7 Scalar Monomorphization Planner (10% Code-Size Budget Cap) ----
+
+form scalar-specialization-candidate
+  link function-name, like text
+  link specialized-name, like text
+  link type-key, like text
+  link call-site-count, like number
+  link body-node-cost, like number
+  link benefit-score, like number
+  link admitted, like boolean
+  link reason, like text
+
+form monomorphize-budget-report
+  link target, like text
+  link baseline-nodes, like number
+  link budget-percent, like number
+  link budget-cap-nodes, like number
+  link added-nodes, like number
+  link admitted, like list, like scalar-specialization-candidate
+  link rejected, like list, like scalar-specialization-candidate
+
+task scalar-type-tag-of-type, mark private
+  take given, like type
+  like text
+
+  sift given
+    case number
+      back 'number'
+    case float
+      back 'float'
+    case boolean
+      back 'boolean'
+    miss back ''
+
+task scalar-type-tag-of-expression, mark private
+  take node, like expression
+  like text
+
+  sift expression-type(node)
+    case some
+      link inferred
+      firm tag, scalar-type-tag-of-type(inferred)
+
+      fork test, is-unequal(tag, '')
+        hold back tag
+    case none
+      save node, node
+
+  sift node
+    case integer
+      back 'number'
+    case float
+      back 'float'
+    case boolean
+      back 'boolean'
+    miss back ''
+
+task scalar-callee-name, mark private
+  take callee, like expression
+  like text
+
+  sift callee
+    case variable
+      link name
+      back name
+    miss back ''
+
+task scalar-benefit-weight, mark private
+  take target, like text
+  take type-key, like text
+  like number
+
+  fork test, is-equal(target, 'kotlin')
+    hold
+      fork test, is-equal(type-key, 'number')
+        hold back 45
+      fork test, is-equal(type-key, 'float')
+        hold back 40
+      fork test, is-equal(type-key, 'boolean')
+        hold back 25
+
+      back 15
+
+  fork test, is-equal(target, 'typescript')
+    hold
+      fork test, is-equal(type-key, 'number')
+        hold back 35
+      fork test, is-equal(type-key, 'float')
+        hold back 30
+      fork test, is-equal(type-key, 'boolean')
+        hold back 20
+
+      back 15
+
+  back 20
+
+task program-node-count, mark private
+  mark roam
+  take program, like list, like statement
+  like number
+
+  firm statements, statements-in(program)
+  firm expressions, expressions-in(program)
+  back add(statements.length, expressions.length)
+
+task function-body-node-count, mark private
+  mark roam
+  take body, like list, like statement
+  like number
+
+  firm statements, statements-in(body)
+  firm expressions, expressions-in(body)
+  back add(statements.length, expressions.length)
+
+task candidate-roi-beats, mark private
+  take left, like scalar-specialization-candidate
+  take right, like scalar-specialization-candidate
+  like boolean
+
+  flex left-cost, left.body-node-cost
+
+  fork test, is-below(left-cost, 1)
+    hold
+      save left-cost, 1
+
+  flex right-cost, right.body-node-cost
+
+  fork test, is-below(right-cost, 1)
+    hold
+      save right-cost, 1
+
+  firm left-cross, multiply(left.benefit-score, right-cost)
+  firm right-cross, multiply(right.benefit-score, left-cost)
+
+  fork test, is-unequal(left-cross, right-cross)
+    hold back is-above(left-cross, right-cross)
+
+  back is-below(left.body-node-cost, right.body-node-cost)
+
+task sort-candidates-by-roi, mark private
+  take candidates, like list, like scalar-specialization-candidate
+  like list, like scalar-specialization-candidate
+
+  flex sorted, like list, like scalar-specialization-candidate
+    make list
+
+  walk candidates
+    take candidate
+    flex inserted, false
+    flex next-list, like list, like scalar-specialization-candidate
+      make list
+
+    walk sorted
+      take existing
+
+      fork test, and(not(inserted), candidate-roi-beats(candidate, existing))
+        hold
+          push(next-list, candidate)
+          save inserted, true
+
+      push(next-list, existing)
+
+    fork test, not(inserted)
+      hold
+        push(next-list, candidate)
+
+    save sorted, next-list
+
+  back sorted
+
+# Plan F7 scalar monomorphization for Kotlin / TypeScript under a strict
+# code-size growth cap (`budget-percent`, canonically 10%).
+task plan-scalar-monomorphization
+  mark roam
+  take program, like list, like statement
+  take target, like text
+  take budget-percent, like number
+  like monomorphize-budget-report
+
+  firm baseline-nodes, program-node-count(program)
+  flex effective-percent, budget-percent
+
+  fork test, is-maximum(effective-percent, 0)
+    hold
+      save effective-percent, 10
+
+  firm budget-cap-nodes, divide(multiply(baseline-nodes, effective-percent), 100)
+
+  flex generic-costs
+    like hash
+      like text
+      like number
+    make hash
+
+  walk program
+    take top
+
+    sift top
+      case function
+        link name
+        link generics
+        link body
+
+        fork test, is-above(generics.length, 0)
+          hold
+            generic-costs.set(name, function-body-node-count(body))
+      miss turn next
+
+  flex site-counts
+    like hash
+      like text
+      like number
+    make hash
+  flex site-function
+    like hash
+      like text
+      like text
+    make hash
+  flex site-type
+    like hash
+      like text
+      like text
+    make hash
+  flex site-closure-bonus
+    like hash
+      like text
+      like number
+    make hash
+  flex site-keys, like list, like text
+    make list
+
+  walk expressions-in(program)
+    take expr
+
+    sift expr
+      case call
+        link callee
+        link args
+        firm callee-name, scalar-callee-name(callee)
+
+        fork test, not(generic-costs.has(callee-name))
+          hold turn next
+
+        flex scalar-tag, ''
+        flex closure-bonus, 0
+
+        walk args
+          take argument
+
+          fork test, is-equal(scalar-tag, '')
+            hold
+              save scalar-tag, scalar-type-tag-of-expression(argument)
+
+          sift argument
+            case closure
+              save closure-bonus, add(closure-bonus, 25)
+            miss turn next
+
+        fork test, is-unequal(scalar-tag, '')
+          hold
+            firm key, '{callee-name}__{scalar-tag}'
+            firm previous, get-or(site-counts, key, 0)
+            site-counts.set(key, add(previous, 1))
+            site-function.set(key, callee-name)
+            site-type.set(key, scalar-tag)
+            site-closure-bonus.set(key, add(get-or(site-closure-bonus, key, 0), closure-bonus))
+
+            fork test, not(has-text(site-keys, key))
+              hold
+                push(site-keys, key)
+      miss turn next
+
+  flex raw-candidates, like list, like scalar-specialization-candidate
+    make list
+
+  walk site-keys
+    take key
+    firm function-name, site-function.get(key)
+    firm type-key, site-type.get(key)
+    firm count, site-counts.get(key)
+    firm cost, generic-costs.get(function-name)
+    firm bonus, get-or(site-closure-bonus, key, 0)
+    firm weight, scalar-benefit-weight(target, type-key)
+    firm score, add(multiply(weight, count), bonus)
+
+    push raw-candidates
+      make scalar-specialization-candidate
+        bind function-name, function-name
+        bind specialized-name, key
+        bind type-key, type-key
+        bind call-site-count, count
+        bind body-node-cost, cost
+        bind benefit-score, score
+        bind admitted, false
+        bind reason, ''
+
+  firm ranked, sort-candidates-by-roi(raw-candidates)
+  flex admitted, like list, like scalar-specialization-candidate
+    make list
+  flex rejected, like list, like scalar-specialization-candidate
+    make list
+  flex added-nodes, 0
+
+  walk ranked
+    take candidate
+    firm projected, add(added-nodes, candidate.body-node-cost)
+
+    fork test, is-maximum(projected, budget-cap-nodes)
+      hold
+        save added-nodes, projected
+        push admitted
+          make scalar-specialization-candidate
+            bind function-name, candidate.function-name
+            bind specialized-name, candidate.specialized-name
+            bind type-key, candidate.type-key
+            bind call-site-count, candidate.call-site-count
+            bind body-node-cost, candidate.body-node-cost
+            bind benefit-score, candidate.benefit-score
+            bind admitted, true
+            bind reason, 'admitted within scalar specialization budget'
+      miss
+        push rejected
+          make scalar-specialization-candidate
+            bind function-name, candidate.function-name
+            bind specialized-name, candidate.specialized-name
+            bind type-key, candidate.type-key
+            bind call-site-count, candidate.call-site-count
+            bind body-node-cost, candidate.body-node-cost
+            bind benefit-score, candidate.benefit-score
+            bind admitted, false
+            bind reason, 'rejected: exceeds {effective-percent}% code-size budget cap'
+
+  back
+    make monomorphize-budget-report
+      bind target, target
+      bind baseline-nodes, baseline-nodes
+      bind budget-percent, effective-percent
+      bind budget-cap-nodes, budget-cap-nodes
+      bind added-nodes, added-nodes
+      bind admitted, admitted
+      bind rejected, rejected
+
+# Convenience entry point enforcing the canonical 10% scalar monomorphization cap.
+task plan-scalar-monomorphization-default
+  mark roam
+  take program, like list, like statement
+  take target, like text
+  like monomorphize-budget-report
+
+  back plan-scalar-monomorphization(program, target, 10)
