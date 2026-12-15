@@ -32,26 +32,84 @@ mod cask {
         serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string())
     }
 
+    // Extract scheme://authority origin from a URL (lowercase scheme and host)
+    fn extract_origin(url: &str) -> Option<String> {
+        let scheme_end = url.find("://")?;
+        let scheme = &url[..scheme_end];
+        if scheme.is_empty() || !scheme.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.') {
+            return None;
+        }
+        let rest = &url[scheme_end + 3..];
+        let auth_end = rest.find(|c| c == '/' || c == '?' || c == '#').unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if authority.is_empty() || authority.contains('@') {
+            return None;
+        }
+        Some(format!("{}://{}", scheme.to_ascii_lowercase(), authority.to_ascii_lowercase()))
+    }
+
+    fn normalize_file_prefix(path: &str) -> String {
+        let canonical = std::fs::canonicalize(path)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| path.to_string());
+        let trimmed = canonical.trim_end_matches('/');
+        format!("file://{}/", trimmed)
+    }
+
+    fn is_navigation_allowed(
+        uri: &str,
+        allowed_bundle_prefix: Option<&str>,
+        allowed_origin: Option<&str>,
+    ) -> bool {
+        if uri == "about:blank" {
+            return true;
+        }
+        if uri.contains('\0') || uri.contains('\r') || uri.contains('\n') {
+            return false;
+        }
+        if let Some(prefix) = allowed_bundle_prefix {
+            if uri.starts_with(prefix) && !uri.contains("..") && !uri.contains('\\') {
+                return true;
+            }
+        }
+        if let Some(origin) = allowed_origin {
+            if extract_origin(uri).as_deref() == Some(origin) {
+                return true;
+            }
+        }
+        false
+    }
+
     // the object the page finds at document start. `post` is the one platform-specific line: how a string reaches
     // the native side. The page-side runtime (deck/seed/code/native/webview/runtime/bridge.ts) builds on this. The
-    // two listeners forward an error thrown before the bridge module is even evaluated, so it never vanishes
+    // object is frozen and `window.term` is non-writable/non-configurable; `onReply` and `onPush` are write-once.
     fn bridge_shim(post: &str) -> String {
         format!(
-            "Object.defineProperty(window, 'term', {{ value: {{\n\
-             post: function (text) {{ {post} }},\n\
-             reply: function (message) {{ if (window.term.onReply) {{ window.term.onReply(message) }} }},\n\
-             push: function (name, text) {{ if (window.term.onPush) {{ window.term.onPush(name, text) }} }},\n\
-             onReply: null,\n\
-             onPush: null\n\
-             }} }});\n\
-             Object.freeze(window.term.post);\n\
-             window.addEventListener('error', function (event) {{\n\
-             window.term.post(JSON.stringify({{ id: '', command: 'cask_log', arguments: {{ text: 'error: ' + (event.message || String(event.error)) + ' at ' + (event.filename || '?') + ':' + (event.lineno || 0) }} }}))\n\
-             }});\n\
-             window.addEventListener('unhandledrejection', function (event) {{\n\
-             var reason = event.reason;\n\
-             window.term.post(JSON.stringify({{ id: '', command: 'cask_log', arguments: {{ text: 'unhandled rejection: ' + (reason && reason.message ? reason.message + '\\n' + reason.stack : String(reason)) }} }}))\n\
-             }});\n"
+            "(function () {{\n\
+              var replyHandler = null;\n\
+              var pushHandler = null;\n\
+              var term = {{\n\
+                post: function (text) {{ {post} }},\n\
+                reply: function (message) {{ if (replyHandler) {{ replyHandler(message) }} }},\n\
+                push: function (name, text) {{ if (pushHandler) {{ pushHandler(name, text) }} }},\n\
+                get onReply() {{ return replyHandler }},\n\
+                set onReply(fn) {{ if (replyHandler === null && typeof fn === 'function') {{ replyHandler = fn }} }},\n\
+                get onPush() {{ return pushHandler }},\n\
+                set onPush(fn) {{ if (pushHandler === null && typeof fn === 'function') {{ pushHandler = fn }} }}\n\
+              }};\n\
+              Object.freeze(term.post);\n\
+              Object.freeze(term.reply);\n\
+              Object.freeze(term.push);\n\
+              Object.freeze(term);\n\
+              Object.defineProperty(window, 'term', {{ value: term, writable: false, configurable: false, enumerable: true }});\n\
+              window.addEventListener('error', function (event) {{\n\
+                term.post(JSON.stringify({{ id: '', command: 'cask_log', arguments: {{ text: 'error: ' + (event.message || String(event.error)) + ' at ' + (event.filename || '?') + ':' + (event.lineno || 0) }} }}))\n\
+              }});\n\
+              window.addEventListener('unhandledrejection', function (event) {{\n\
+                var reason = event.reason;\n\
+                term.post(JSON.stringify({{ id: '', command: 'cask_log', arguments: {{ text: 'unhandled rejection: ' + (reason && reason.message ? reason.message + '\\n' + reason.stack : String(reason)) }} }}))\n\
+              }});\n\
+            }})();\n"
         )
     }
 
@@ -109,12 +167,14 @@ mod cask {
 
     #[cfg(target_os = "linux")]
     mod imp {
-        use super::{bridge_shim, quote, trace, Handler, Ready};
+        use super::{
+            bridge_shim, extract_origin, is_navigation_allowed, normalize_file_prefix, quote, trace, Handler, Ready,
+        };
         use gtk4 as gtk;
         use gtk::gio;
         use gtk::glib;
         use gtk::prelude::*;
-        use std::cell::RefCell;
+        use std::cell::{Cell, RefCell};
         use std::rc::Rc;
         use webkit6::prelude::*;
 
@@ -125,6 +185,10 @@ mod cask {
             ready: RefCell<Option<Ready>>,
             // what runs when this window closes (native-dom-0030)
             closed: RefCell<Vec<Ready>>,
+            // incremented on every load/navigation so stale async replies are dropped
+            page_generation: Cell<u64>,
+            allowed_bundle_prefix: RefCell<Option<String>>,
+            allowed_origin: RefCell<Option<String>>,
         }
 
         // the opaque handle Term holds: `dock type / load <cask::CaskWindow>, name window`
@@ -152,9 +216,9 @@ mod cask {
             manager.add_script(&shim);
             let webview = webkit6::WebView::builder().user_content_manager(&manager).build();
             if let Some(settings) = WebViewExt::settings(&webview) {
-                // a bundle is loaded from the app's own files, and a page loaded from a file URL may fetch its siblings
-                settings.set_allow_file_access_from_file_urls(true);
-                settings.set_allow_universal_access_from_file_urls(true);
+                // Disable cross-file and universal file URL access so a local bundle cannot read arbitrary files
+                settings.set_allow_file_access_from_file_urls(false);
+                settings.set_allow_universal_access_from_file_urls(false);
             }
             let window = gtk::Window::builder()
                 .title(title.as_str())
@@ -168,14 +232,50 @@ mod cask {
                 handler: RefCell::new(None),
                 ready: RefCell::new(None),
                 closed: RefCell::new(Vec::new()),
+                page_generation: Cell::new(0),
+                allowed_bundle_prefix: RefCell::new(None),
+                allowed_origin: RefCell::new(None),
             }));
             OPEN.with(|open| *open.borrow_mut() += 1);
             let receiver = handle.clone();
             manager.connect_script_message_received(Some("term"), move |_, value| {
                 receiver.receive(value.to_str().to_string());
             });
+            let nav_guard = handle.clone();
+            webview.connect_decide_policy(move |_, decision, decision_type| {
+                if matches!(
+                    decision_type,
+                    webkit6::PolicyDecisionType::NavigationAction | webkit6::PolicyDecisionType::NewWindowAction
+                ) {
+                    if let Ok(nav) = decision.clone().downcast::<webkit6::NavigationPolicyDecision>() {
+                        let uri = nav
+                            .navigation_action()
+                            .and_then(|mut action| action.request())
+                            .and_then(|request| request.uri())
+                            .map(|u| u.to_string())
+                            .unwrap_or_default();
+                        let allowed_prefix = nav_guard.0.allowed_bundle_prefix.borrow();
+                        let allowed_origin = nav_guard.0.allowed_origin.borrow();
+                        if !is_navigation_allowed(
+                            &uri,
+                            allowed_prefix.as_deref(),
+                            allowed_origin.as_deref(),
+                        ) {
+                            if trace() {
+                                eprintln!("cask: blocked navigation to {}", uri);
+                            }
+                            decision.ignore();
+                            return true;
+                        }
+                    }
+                }
+                false
+            });
             let loaded = handle.clone();
             webview.connect_load_changed(move |_, event| {
+                if event == webkit6::LoadEvent::Committed {
+                    loaded.0.page_generation.set(loaded.0.page_generation.get().wrapping_add(1));
+                }
                 if event == webkit6::LoadEvent::Finished {
                     let ready = loaded.0.ready.borrow().clone();
                     if let Some(ready) = ready {
@@ -213,14 +313,18 @@ mod cask {
                 }
                 let handler = self.0.handler.borrow().clone();
                 let Some(handler) = handler else { return };
-                let webview = self.0.webview.clone();
+                let inner = self.0.clone();
+                let generation = inner.page_generation.get();
                 glib::MainContext::default().spawn_local(async move {
                     let reply = handler(text).await;
+                    if inner.page_generation.get() != generation {
+                        return;
+                    }
                     if trace() {
                         println!("cask -> {}", reply);
                     }
-                    webview.evaluate_javascript(
-                        &format!("window.term.reply({})", reply),
+                    inner.webview.evaluate_javascript(
+                        &format!("window.term.reply(JSON.parse({}))", quote(&reply)),
                         None,
                         None,
                         gio::Cancellable::NONE,
@@ -235,10 +339,16 @@ mod cask {
         }
 
         pub fn load_bundle(handle: CaskWindow, path: String) -> () {
+            *handle.0.allowed_bundle_prefix.borrow_mut() = Some(normalize_file_prefix(&path));
+            *handle.0.allowed_origin.borrow_mut() = None;
+            handle.0.page_generation.set(handle.0.page_generation.get().wrapping_add(1));
             handle.0.webview.load_uri(&format!("file://{}/index.html", path));
         }
 
         pub fn load_url(handle: CaskWindow, url: String) -> () {
+            *handle.0.allowed_bundle_prefix.borrow_mut() = None;
+            *handle.0.allowed_origin.borrow_mut() = extract_origin(&url);
+            handle.0.page_generation.set(handle.0.page_generation.get().wrapping_add(1));
             handle.0.webview.load_uri(&url);
         }
 
@@ -317,8 +427,8 @@ mod cask {
 
     #[cfg(windows)]
     mod imp {
-        use super::{bridge_shim, quote, trace, Handler, Ready};
-        use std::cell::RefCell;
+        use super::{bridge_shim, extract_origin, is_navigation_allowed, quote, trace, Handler, Ready};
+        use std::cell::{Cell, RefCell};
         use std::future::Future;
         use std::pin::Pin;
         use std::rc::Rc;
@@ -355,6 +465,9 @@ mod cask {
             queued: RefCell<Vec<String>>,
             // what runs when this window closes (native-dom-0030)
             closed: RefCell<Vec<Ready>>,
+            // incremented on every load/navigation so stale async replies are dropped
+            page_generation: Cell<u64>,
+            allowed_origin: RefCell<Option<String>>,
         }
 
         // the opaque handle Term holds: `dock type / load <cask::CaskWindow>, name window`
@@ -497,6 +610,8 @@ mod cask {
                     pending: RefCell::new(None),
                     queued: RefCell::new(Vec::new()),
                     closed: RefCell::new(Vec::new()),
+                    page_generation: Cell::new(0),
+                    allowed_origin: RefCell::new(None),
                 }));
                 WINDOWS.with(|windows| windows.borrow_mut().push(handle.clone()));
                 handle.create_webview();
@@ -547,6 +662,32 @@ mod cask {
                                                     CoTaskMemFree(Some(text.0 as *const _));
                                                     receiver.receive(owned);
                                                 }
+                                            }
+                                            Ok(())
+                                        })),
+                                        &mut token,
+                                    )?;
+                                    let nav_guard = handle.clone();
+                                    webview.add_NavigationStarting(
+                                        &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                                            if let Some(args) = args {
+                                                let mut uri = PWSTR::null();
+                                                if args.Uri(&mut uri).is_ok() {
+                                                    let target = uri.to_string().unwrap_or_default();
+                                                    CoTaskMemFree(Some(uri.0 as *const _));
+                                                    let allowed = nav_guard.0.allowed_origin.borrow();
+                                                    if !is_navigation_allowed(&target, None, allowed.as_deref()) {
+                                                        if trace() {
+                                                            eprintln!("cask: blocked navigation to {}", target);
+                                                        }
+                                                        let _ = args.SetCancel(true);
+                                                        return Ok(());
+                                                    }
+                                                }
+                                                nav_guard
+                                                    .0
+                                                    .page_generation
+                                                    .set(nav_guard.0.page_generation.get().wrapping_add(1));
                                             }
                                             Ok(())
                                         })),
@@ -610,18 +751,15 @@ mod cask {
                 let load = self.0.pending.borrow_mut().take();
                 if let (Some(load), Some(webview)) = (load, self.0.webview.borrow().as_ref()) {
                     let url = match load {
-                        // a bundle is served from a virtual host mapped to its parent directory, never from
-                        // `file://`: Chromium gives a file page an opaque origin and refuses its module scripts
+                        // Lock the virtual host strictly to the bundle directory itself (never its parent)
                         Load::Bundle(path) => {
                             let bundle = std::path::PathBuf::from(&path);
-                            let folder = bundle.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| bundle.clone());
-                            let leaf = bundle.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                             unsafe {
                                 match webview.cast::<ICoreWebView2_3>() {
                                     Ok(mapped) => {
                                         if let Err(error) = mapped.SetVirtualHostNameToFolderMapping(
                                             w!("term.cask"),
-                                            &HSTRING::from(folder.to_string_lossy().to_string()),
+                                            &HSTRING::from(bundle.to_string_lossy().to_string()),
                                             COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW,
                                         ) {
                                             eprintln!("cask: the bundle could not be mapped to a host: {}", error);
@@ -630,10 +768,15 @@ mod cask {
                                     Err(error) => eprintln!("cask: this WebView2 has no virtual host mapping: {}", error),
                                 }
                             }
-                            format!("https://term.cask/{}/index.html", leaf)
+                            *self.0.allowed_origin.borrow_mut() = Some("https://term.cask".to_string());
+                            "https://term.cask/index.html".to_string()
                         }
-                        Load::Url(url) => url,
+                        Load::Url(url) => {
+                            *self.0.allowed_origin.borrow_mut() = extract_origin(&url);
+                            url
+                        }
                     };
+                    self.0.page_generation.set(self.0.page_generation.get().wrapping_add(1));
                     if trace() {
                         eprintln!("cask: navigating to {}", url);
                     }
@@ -656,12 +799,16 @@ mod cask {
                 let handler = self.0.handler.borrow().clone();
                 let Some(handler) = handler else { return };
                 let this = self.clone();
+                let generation = self.0.page_generation.get();
                 spawn_local(self.0.hwnd, async move {
                     let reply = handler(text).await;
+                    if this.0.page_generation.get() != generation {
+                        return;
+                    }
                     if trace() {
                         println!("cask -> {}", reply);
                     }
-                    this.eval(&format!("window.term.reply({})", reply));
+                    this.eval(&format!("window.term.reply(JSON.parse({}))", quote(&reply)));
                 });
             }
 

@@ -388,15 +388,17 @@ bind pg-take-error-host
   case rust
     role rust
       {
+        type PgStmtCache = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, tokio_postgres::Statement>>>;
+        type PgPooledClient = (std::sync::Arc<tokio_postgres::Client>, std::time::Instant, PgStmtCache);
         type PgPoolState = (
           String,
           i64,
           i64,
           std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<tokio::runtime::Runtime>>>>,
-          std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<tokio_postgres::Client>>>>,
+          std::sync::Arc<std::sync::Mutex<Vec<PgPooledClient>>>,
           std::sync::Arc<tokio::sync::Semaphore>,
           std::sync::Arc<std::sync::atomic::AtomicBool>,
-          std::cell::RefCell<Option<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>>,
+          std::cell::RefCell<Option<(std::sync::Arc<tokio_postgres::Client>, PgStmtCache, Option<tokio::sync::OwnedSemaphorePermit>)>>,
           std::cell::RefCell<String>,
         );
         match ({dock}).downcast_ref::<PgPoolState>() {
@@ -434,15 +436,17 @@ bind pg-pool-state-host
   case rust
     role rust
       {
+        type PgStmtCache = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, tokio_postgres::Statement>>>;
+        type PgPooledClient = (std::sync::Arc<tokio_postgres::Client>, std::time::Instant, PgStmtCache);
         type PgPoolState = (
           String,
           i64,
           i64,
           std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<tokio::runtime::Runtime>>>>,
-          std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<tokio_postgres::Client>>>>,
+          std::sync::Arc<std::sync::Mutex<Vec<PgPooledClient>>>,
           std::sync::Arc<tokio::sync::Semaphore>,
           std::sync::Arc<std::sync::atomic::AtomicBool>,
-          std::cell::RefCell<Option<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>>,
+          std::cell::RefCell<Option<(std::sync::Arc<tokio_postgres::Client>, PgStmtCache, Option<tokio::sync::OwnedSemaphorePermit>)>>,
           std::cell::RefCell<String>,
         );
         match ({dock}).downcast_ref::<PgPoolState>() {
@@ -657,16 +661,18 @@ bind pg-make-pool-host
   case rust
     role rust
       {
+        type PgStmtCache = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, tokio_postgres::Statement>>>;
+        type PgPooledClient = (std::sync::Arc<tokio_postgres::Client>, std::time::Instant, PgStmtCache);
         let bounded_limit = if ({limit}) < 1 { 1_usize } else { ({limit}) as usize };
         std::rc::Rc::new((
           ({url}).clone(),
           if ({limit}) < 1 { 1_i64 } else { {limit} },
           {idle},
           std::sync::Arc::new(std::sync::Mutex::new(None::<std::sync::Arc<tokio::runtime::Runtime>>)),
-          std::sync::Arc::new(std::sync::Mutex::new(Vec::<std::sync::Arc<tokio_postgres::Client>>::new())),
+          std::sync::Arc::new(std::sync::Mutex::new(Vec::<PgPooledClient>::new())),
           std::sync::Arc::new(tokio::sync::Semaphore::new(bounded_limit)),
           std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-          std::cell::RefCell::new(None::<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>),
+          std::cell::RefCell::new(None::<(std::sync::Arc<tokio_postgres::Client>, PgStmtCache, Option<tokio::sync::OwnedSemaphorePermit>)>),
           std::cell::RefCell::new(String::new()),
         )) as std::rc::Rc<dyn std::any::Any>
       }
@@ -716,15 +722,17 @@ bind pg-query-all-host
         let __pg_sql = ({sql}).clone();
         let __pg_params = ({params}).clone();
         async move {
+          type PgStmtCache = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, tokio_postgres::Statement>>>;
+          type PgPooledClient = (std::sync::Arc<tokio_postgres::Client>, std::time::Instant, PgStmtCache);
           type PgPoolState = (
             String,
             i64,
             i64,
             std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<tokio::runtime::Runtime>>>>,
-            std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<tokio_postgres::Client>>>>,
+            std::sync::Arc<std::sync::Mutex<Vec<PgPooledClient>>>,
             std::sync::Arc<tokio::sync::Semaphore>,
             std::sync::Arc<std::sync::atomic::AtomicBool>,
-            std::cell::RefCell<Option<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>>,
+            std::cell::RefCell<Option<(std::sync::Arc<tokio_postgres::Client>, PgStmtCache, Option<tokio::sync::OwnedSemaphorePermit>)>>,
             std::cell::RefCell<String>,
           );
           struct PgUuidText(String);
@@ -810,9 +818,10 @@ bind pg-query-all-host
                   *state.8.borrow_mut() = err;
                 }
                 Ok(rt) => {
-                  let pinned_client = state.7.borrow().as_ref().map(|(c, _)| c.clone());
+                  let pinned_client = state.7.borrow().as_ref().map(|(c, sc, _)| (c.clone(), sc.clone()));
                   let url_owned = state.0.clone();
                   let max_idle = if state.1 < 1 { 1_usize } else { state.1 as usize };
+                  let idle_timeout_ms = state.2;
                   let idle_pool = state.4.clone();
                   let semaphore = state.5.clone();
                   let closed_flag = state.6.clone();
@@ -839,44 +848,96 @@ bind pg-query-all-host
                   let sql_owned = __pg_sql;
                   let run_fut = async move {
                     let mut permit_guard: Option<tokio::sync::OwnedSemaphorePermit> = None;
-                    let (client, should_return) = if let Some(pinned) = pinned_client {
-                      (pinned, false)
+                    let (client, stmt_cache, should_return) = if let Some((pinned, pinned_cache)) = pinned_client {
+                      (pinned, pinned_cache, false)
                     } else {
                       let permit = semaphore
                         .acquire_owned()
                         .await
                         .map_err(|_| "postgres pool is closed".to_string())?;
                       permit_guard = Some(permit);
-                      let mut reused: Option<std::sync::Arc<tokio_postgres::Client>> = None;
+                      let mut reused: Option<(std::sync::Arc<tokio_postgres::Client>, PgStmtCache)> = None;
                       if let Ok(mut idle_vec) = idle_pool.lock() {
-                        while let Some(candidate) = idle_vec.pop() {
+                        if idle_timeout_ms > 0 {
+                          idle_vec.retain(|(c, ts, _)| !c.is_closed() && (ts.elapsed().as_millis() as i64) < idle_timeout_ms);
+                        }
+                        while let Some((candidate, _, cache)) = idle_vec.pop() {
                           if !candidate.is_closed() {
-                            reused = Some(candidate);
+                            reused = Some((candidate, cache));
                             break;
                           }
                         }
                       }
-                      if let Some(found) = reused {
-                        (found, true)
+                      if let Some((found, cache)) = reused {
+                        (found, cache, true)
                       } else {
-                        let (fresh_client, connection) = tokio_postgres::connect(url_owned.as_str(), tokio_postgres::NoTls)
-                          .await
-                          .map_err(|err| format!("postgres connect failed: {}", err))?;
-                        driver_rt.spawn(async move {
-                          let _ = connection.await;
-                        });
-                        (std::sync::Arc::new(fresh_client), true)
+                        let lower_url = url_owned.to_ascii_lowercase();
+                        let disable_tls = lower_url.contains("sslmode=disable");
+                        let require_tls = lower_url.contains("sslmode=require")
+                          || lower_url.contains("sslmode=verify-ca")
+                          || lower_url.contains("sslmode=verify-full");
+                        let is_local = lower_url.contains("@localhost")
+                          || lower_url.contains("//localhost")
+                          || lower_url.contains("127.0.0.1")
+                          || lower_url.contains("[::1]");
+                        let fresh_client = if disable_tls {
+                          let (c, conn) = tokio_postgres::connect(url_owned.as_str(), tokio_postgres::NoTls)
+                            .await
+                            .map_err(|err| format!("postgres connect failed: {}", err))?;
+                          driver_rt.spawn(async move { let _ = conn.await; });
+                          c
+                        } else {
+                          let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+                          roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                          let tls_cfg = tokio_rustls::rustls::ClientConfig::builder()
+                            .with_root_certificates(roots)
+                            .with_no_client_auth();
+                          let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_cfg);
+                          match tokio_postgres::connect(url_owned.as_str(), tls).await {
+                            Ok((c, conn)) => {
+                              driver_rt.spawn(async move { let _ = conn.await; });
+                              c
+                            }
+                            Err(tls_err) if !require_tls && is_local => {
+                              let (c, conn) = tokio_postgres::connect(url_owned.as_str(), tokio_postgres::NoTls)
+                                .await
+                                .map_err(|err| format!("postgres connect failed (tls: {}, plain: {})", tls_err, err))?;
+                              driver_rt.spawn(async move { let _ = conn.await; });
+                              c
+                            }
+                            Err(tls_err) => {
+                              return Err(format!("postgres tls connect failed: {}", tls_err));
+                            }
+                          }
+                        };
+                        let fresh_cache: PgStmtCache = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+                        (std::sync::Arc::new(fresh_client), fresh_cache, true)
                       }
                     };
                     let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = boxed_params
                       .iter()
                       .map(|p| p.as_ref() as &(dyn tokio_postgres::types::ToSql + Sync))
                       .collect();
-                    let query_res = client.query(sql_owned.as_str(), &param_refs).await;
+                    let cached_stmt = stmt_cache.lock().ok().and_then(|g| g.get(sql_owned.as_str()).cloned());
+                    let query_res = match cached_stmt {
+                      Some(stmt) => client.query(&stmt, &param_refs).await,
+                      None => match client.prepare(sql_owned.as_str()).await {
+                        Ok(stmt) => {
+                          if let Ok(mut g) = stmt_cache.lock() {
+                            if g.len() >= 128 {
+                              g.clear();
+                            }
+                            g.insert(sql_owned.clone(), stmt.clone());
+                          }
+                          client.query(&stmt, &param_refs).await
+                        }
+                        Err(_) => client.query(sql_owned.as_str(), &param_refs).await,
+                      },
+                    };
                     if should_return && !client.is_closed() && !closed_flag.load(std::sync::atomic::Ordering::SeqCst) {
                       if let Ok(mut idle_vec) = idle_pool.lock() {
                         if idle_vec.len() < max_idle {
-                          idle_vec.push(client);
+                          idle_vec.push((client, std::time::Instant::now(), stmt_cache));
                         }
                       }
                     }
@@ -1053,15 +1114,17 @@ bind pg-query-first-host
         let __pg_sql = ({sql}).clone();
         let __pg_params = ({params}).clone();
         async move {
+          type PgStmtCache = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, tokio_postgres::Statement>>>;
+          type PgPooledClient = (std::sync::Arc<tokio_postgres::Client>, std::time::Instant, PgStmtCache);
           type PgPoolState = (
             String,
             i64,
             i64,
             std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<tokio::runtime::Runtime>>>>,
-            std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<tokio_postgres::Client>>>>,
+            std::sync::Arc<std::sync::Mutex<Vec<PgPooledClient>>>,
             std::sync::Arc<tokio::sync::Semaphore>,
             std::sync::Arc<std::sync::atomic::AtomicBool>,
-            std::cell::RefCell<Option<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>>,
+            std::cell::RefCell<Option<(std::sync::Arc<tokio_postgres::Client>, PgStmtCache, Option<tokio::sync::OwnedSemaphorePermit>)>>,
             std::cell::RefCell<String>,
           );
           struct PgUuidText(String);
@@ -1147,9 +1210,10 @@ bind pg-query-first-host
                   *state.8.borrow_mut() = err;
                 }
                 Ok(rt) => {
-                  let pinned_client = state.7.borrow().as_ref().map(|(c, _)| c.clone());
+                  let pinned_client = state.7.borrow().as_ref().map(|(c, sc, _)| (c.clone(), sc.clone()));
                   let url_owned = state.0.clone();
                   let max_idle = if state.1 < 1 { 1_usize } else { state.1 as usize };
+                  let idle_timeout_ms = state.2;
                   let idle_pool = state.4.clone();
                   let semaphore = state.5.clone();
                   let closed_flag = state.6.clone();
@@ -1176,40 +1240,97 @@ bind pg-query-first-host
                   let sql_owned = __pg_sql;
                   let run_fut = async move {
                     let mut permit_guard: Option<tokio::sync::OwnedSemaphorePermit> = None;
-                    let (client, should_return) = if let Some(pinned) = pinned_client {
-                      (pinned, false)
+                    let (client, stmt_cache, should_return) = if let Some((pinned, pinned_cache)) = pinned_client {
+                      (pinned, pinned_cache, false)
                     } else {
                       let permit = semaphore
                         .acquire_owned()
                         .await
                         .map_err(|_| "postgres pool is closed".to_string())?;
                       permit_guard = Some(permit);
-                      let mut reused: Option<std::sync::Arc<tokio_postgres::Client>> = None;
+                      let mut reused: Option<(std::sync::Arc<tokio_postgres::Client>, PgStmtCache)> = None;
                       if let Ok(mut idle_vec) = idle_pool.lock() {
-                        while let Some(candidate) = idle_vec.pop() {
+                        if idle_timeout_ms > 0 {
+                          idle_vec.retain(|(c, ts, _)| !c.is_closed() && (ts.elapsed().as_millis() as i64) < idle_timeout_ms);
+                        }
+                        while let Some((candidate, _, cache)) = idle_vec.pop() {
                           if !candidate.is_closed() {
-                            reused = Some(candidate);
+                            reused = Some((candidate, cache));
                             break;
                           }
                         }
                       }
-                      if let Some(found) = reused {
-                        (found, true)
+                      if let Some((found, cache)) = reused {
+                        (found, cache, true)
                       } else {
-                        let (fresh_client, connection) = tokio_postgres::connect(url_owned.as_str(), tokio_postgres::NoTls)
-                          .await
-                          .map_err(|err| format!("postgres connect failed: {}", err))?;
-                        driver_rt.spawn(async move {
-                          let _ = connection.await;
-                        });
-                        (std::sync::Arc::new(fresh_client), true)
+                        let lower_url = url_owned.to_ascii_lowercase();
+                        let disable_tls = lower_url.contains("sslmode=disable");
+                        let require_tls = lower_url.contains("sslmode=require")
+                          || lower_url.contains("sslmode=verify-ca")
+                          || lower_url.contains("sslmode=verify-full");
+                        let is_local = lower_url.contains("@localhost")
+                          || lower_url.contains("//localhost")
+                          || lower_url.contains("127.0.0.1")
+                          || lower_url.contains("[::1]");
+                        let fresh_client = if disable_tls {
+                          let (c, conn) = tokio_postgres::connect(url_owned.as_str(), tokio_postgres::NoTls)
+                            .await
+                            .map_err(|err| format!("postgres connect failed: {}", err))?;
+                          driver_rt.spawn(async move { let _ = conn.await; });
+                          c
+                        } else {
+                          let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+                          roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                          let tls_cfg = tokio_rustls::rustls::ClientConfig::builder()
+                            .with_root_certificates(roots)
+                            .with_no_client_auth();
+                          let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_cfg);
+                          match tokio_postgres::connect(url_owned.as_str(), tls).await {
+                            Ok((c, conn)) => {
+                              driver_rt.spawn(async move { let _ = conn.await; });
+                              c
+                            }
+                            Err(tls_err) if !require_tls && is_local => {
+                              let (c, conn) = tokio_postgres::connect(url_owned.as_str(), tokio_postgres::NoTls)
+                                .await
+                                .map_err(|err| format!("postgres connect failed (tls: {}, plain: {})", tls_err, err))?;
+                              driver_rt.spawn(async move { let _ = conn.await; });
+                              c
+                            }
+                            Err(tls_err) => {
+                              return Err(format!("postgres tls connect failed: {}", tls_err));
+                            }
+                          }
+                        };
+                        let fresh_cache: PgStmtCache = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+                        (std::sync::Arc::new(fresh_client), fresh_cache, true)
                       }
                     };
                     let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = boxed_params
                       .iter()
                       .map(|p| p.as_ref() as &(dyn tokio_postgres::types::ToSql + Sync))
                       .collect();
-                    let first_row_res = match client.query_raw(sql_owned.as_str(), param_refs).await {
+                    let cached_stmt = stmt_cache.lock().ok().and_then(|g| g.get(sql_owned.as_str()).cloned());
+                    let prepared_stmt = match cached_stmt {
+                      Some(stmt) => Some(stmt),
+                      None => match client.prepare(sql_owned.as_str()).await {
+                        Ok(stmt) => {
+                          if let Ok(mut g) = stmt_cache.lock() {
+                            if g.len() >= 128 {
+                              g.clear();
+                            }
+                            g.insert(sql_owned.clone(), stmt.clone());
+                          }
+                          Some(stmt)
+                        }
+                        Err(_) => None,
+                      },
+                    };
+                    let raw_stream_res = match &prepared_stmt {
+                      Some(stmt) => client.query_raw(stmt, param_refs).await,
+                      None => client.query_raw(sql_owned.as_str(), param_refs).await,
+                    };
+                    let first_row_res = match raw_stream_res {
                       Ok(row_stream) => {
                         let mut pinned_stream = std::pin::pin!(row_stream);
                         match futures_util::StreamExt::next(&mut pinned_stream).await {
@@ -1223,7 +1344,7 @@ bind pg-query-first-host
                     if should_return && !client.is_closed() && !closed_flag.load(std::sync::atomic::Ordering::SeqCst) {
                       if let Ok(mut idle_vec) = idle_pool.lock() {
                         if idle_vec.len() < max_idle {
-                          idle_vec.push(client);
+                          idle_vec.push((client, std::time::Instant::now(), stmt_cache));
                         }
                       }
                     }
@@ -1398,15 +1519,17 @@ bind pg-execute-host
         let __pg_sql = ({sql}).clone();
         let __pg_params = ({params}).clone();
         async move {
+          type PgStmtCache = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, tokio_postgres::Statement>>>;
+          type PgPooledClient = (std::sync::Arc<tokio_postgres::Client>, std::time::Instant, PgStmtCache);
           type PgPoolState = (
             String,
             i64,
             i64,
             std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<tokio::runtime::Runtime>>>>,
-            std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<tokio_postgres::Client>>>>,
+            std::sync::Arc<std::sync::Mutex<Vec<PgPooledClient>>>,
             std::sync::Arc<tokio::sync::Semaphore>,
             std::sync::Arc<std::sync::atomic::AtomicBool>,
-            std::cell::RefCell<Option<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>>,
+            std::cell::RefCell<Option<(std::sync::Arc<tokio_postgres::Client>, PgStmtCache, Option<tokio::sync::OwnedSemaphorePermit>)>>,
             std::cell::RefCell<String>,
           );
           let mut count = 0_i64;
@@ -1437,9 +1560,10 @@ bind pg-execute-host
                   *state.8.borrow_mut() = err;
                 }
                 Ok(rt) => {
-                  let pinned_client = state.7.borrow().as_ref().map(|(c, _)| c.clone());
+                  let pinned_client = state.7.borrow().as_ref().map(|(c, sc, _)| (c.clone(), sc.clone()));
                   let url_owned = state.0.clone();
                   let max_idle = if state.1 < 1 { 1_usize } else { state.1 as usize };
+                  let idle_timeout_ms = state.2;
                   let idle_pool = state.4.clone();
                   let semaphore = state.5.clone();
                   let closed_flag = state.6.clone();
@@ -1466,44 +1590,96 @@ bind pg-execute-host
                   let sql_owned = __pg_sql;
                   let run_fut = async move {
                     let mut permit_guard: Option<tokio::sync::OwnedSemaphorePermit> = None;
-                    let (client, should_return) = if let Some(pinned) = pinned_client {
-                      (pinned, false)
+                    let (client, stmt_cache, should_return) = if let Some((pinned, pinned_cache)) = pinned_client {
+                      (pinned, pinned_cache, false)
                     } else {
                       let permit = semaphore
                         .acquire_owned()
                         .await
                         .map_err(|_| "postgres pool is closed".to_string())?;
                       permit_guard = Some(permit);
-                      let mut reused: Option<std::sync::Arc<tokio_postgres::Client>> = None;
+                      let mut reused: Option<(std::sync::Arc<tokio_postgres::Client>, PgStmtCache)> = None;
                       if let Ok(mut idle_vec) = idle_pool.lock() {
-                        while let Some(candidate) = idle_vec.pop() {
+                        if idle_timeout_ms > 0 {
+                          idle_vec.retain(|(c, ts, _)| !c.is_closed() && (ts.elapsed().as_millis() as i64) < idle_timeout_ms);
+                        }
+                        while let Some((candidate, _, cache)) = idle_vec.pop() {
                           if !candidate.is_closed() {
-                            reused = Some(candidate);
+                            reused = Some((candidate, cache));
                             break;
                           }
                         }
                       }
-                      if let Some(found) = reused {
-                        (found, true)
+                      if let Some((found, cache)) = reused {
+                        (found, cache, true)
                       } else {
-                        let (fresh_client, connection) = tokio_postgres::connect(url_owned.as_str(), tokio_postgres::NoTls)
-                          .await
-                          .map_err(|err| format!("postgres connect failed: {}", err))?;
-                        driver_rt.spawn(async move {
-                          let _ = connection.await;
-                        });
-                        (std::sync::Arc::new(fresh_client), true)
+                        let lower_url = url_owned.to_ascii_lowercase();
+                        let disable_tls = lower_url.contains("sslmode=disable");
+                        let require_tls = lower_url.contains("sslmode=require")
+                          || lower_url.contains("sslmode=verify-ca")
+                          || lower_url.contains("sslmode=verify-full");
+                        let is_local = lower_url.contains("@localhost")
+                          || lower_url.contains("//localhost")
+                          || lower_url.contains("127.0.0.1")
+                          || lower_url.contains("[::1]");
+                        let fresh_client = if disable_tls {
+                          let (c, conn) = tokio_postgres::connect(url_owned.as_str(), tokio_postgres::NoTls)
+                            .await
+                            .map_err(|err| format!("postgres connect failed: {}", err))?;
+                          driver_rt.spawn(async move { let _ = conn.await; });
+                          c
+                        } else {
+                          let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+                          roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                          let tls_cfg = tokio_rustls::rustls::ClientConfig::builder()
+                            .with_root_certificates(roots)
+                            .with_no_client_auth();
+                          let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_cfg);
+                          match tokio_postgres::connect(url_owned.as_str(), tls).await {
+                            Ok((c, conn)) => {
+                              driver_rt.spawn(async move { let _ = conn.await; });
+                              c
+                            }
+                            Err(tls_err) if !require_tls && is_local => {
+                              let (c, conn) = tokio_postgres::connect(url_owned.as_str(), tokio_postgres::NoTls)
+                                .await
+                                .map_err(|err| format!("postgres connect failed (tls: {}, plain: {})", tls_err, err))?;
+                              driver_rt.spawn(async move { let _ = conn.await; });
+                              c
+                            }
+                            Err(tls_err) => {
+                              return Err(format!("postgres tls connect failed: {}", tls_err));
+                            }
+                          }
+                        };
+                        let fresh_cache: PgStmtCache = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+                        (std::sync::Arc::new(fresh_client), fresh_cache, true)
                       }
                     };
                     let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = boxed_params
                       .iter()
                       .map(|p| p.as_ref() as &(dyn tokio_postgres::types::ToSql + Sync))
                       .collect();
-                    let exec_res = client.execute(sql_owned.as_str(), &param_refs).await;
+                    let cached_stmt = stmt_cache.lock().ok().and_then(|g| g.get(sql_owned.as_str()).cloned());
+                    let exec_res = match cached_stmt {
+                      Some(stmt) => client.execute(&stmt, &param_refs).await,
+                      None => match client.prepare(sql_owned.as_str()).await {
+                        Ok(stmt) => {
+                          if let Ok(mut g) = stmt_cache.lock() {
+                            if g.len() >= 128 {
+                              g.clear();
+                            }
+                            g.insert(sql_owned.clone(), stmt.clone());
+                          }
+                          client.execute(&stmt, &param_refs).await
+                        }
+                        Err(_) => client.execute(sql_owned.as_str(), &param_refs).await,
+                      },
+                    };
                     if should_return && !client.is_closed() && !closed_flag.load(std::sync::atomic::Ordering::SeqCst) {
                       if let Ok(mut idle_vec) = idle_pool.lock() {
                         if idle_vec.len() < max_idle {
-                          idle_vec.push(client);
+                          idle_vec.push((client, std::time::Instant::now(), stmt_cache));
                         }
                       }
                     }
@@ -1631,15 +1807,17 @@ bind pg-checkout-client-host
       {
         let __pg_dock = ({dock}).clone();
         async move {
+          type PgStmtCache = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, tokio_postgres::Statement>>>;
+          type PgPooledClient = (std::sync::Arc<tokio_postgres::Client>, std::time::Instant, PgStmtCache);
           type PgPoolState = (
             String,
             i64,
             i64,
             std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<tokio::runtime::Runtime>>>>,
-            std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<tokio_postgres::Client>>>>,
+            std::sync::Arc<std::sync::Mutex<Vec<PgPooledClient>>>,
             std::sync::Arc<tokio::sync::Semaphore>,
             std::sync::Arc<std::sync::atomic::AtomicBool>,
-            std::cell::RefCell<Option<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>>,
+            std::cell::RefCell<Option<(std::sync::Arc<tokio_postgres::Client>, PgStmtCache, Option<tokio::sync::OwnedSemaphorePermit>)>>,
             std::cell::RefCell<String>,
           );
           if let Some(state) = __pg_dock.downcast_ref::<PgPoolState>() {
@@ -1652,7 +1830,7 @@ bind pg-checkout-client-host
                 state.4.clone(),
                 state.5.clone(),
                 state.6.clone(),
-                std::cell::RefCell::new(None::<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>),
+                std::cell::RefCell::new(None::<(std::sync::Arc<tokio_postgres::Client>, PgStmtCache, Option<tokio::sync::OwnedSemaphorePermit>)>),
                 std::cell::RefCell::new("postgres pool is closed".to_string()),
               )) as std::rc::Rc<dyn std::any::Any>;
             }
@@ -1682,11 +1860,12 @@ bind pg-checkout-client-host
                 state.4.clone(),
                 state.5.clone(),
                 state.6.clone(),
-                std::cell::RefCell::new(None::<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>),
+                std::cell::RefCell::new(None::<(std::sync::Arc<tokio_postgres::Client>, PgStmtCache, Option<tokio::sync::OwnedSemaphorePermit>)>),
                 std::cell::RefCell::new(err),
               )) as std::rc::Rc<dyn std::any::Any>,
               Ok(rt) => {
                 let url_owned = state.0.clone();
+                let idle_timeout_ms = state.2;
                 let idle_pool = state.4.clone();
                 let semaphore = state.5.clone();
                 let driver_rt = rt.clone();
@@ -1695,25 +1874,62 @@ bind pg-checkout-client-host
                     .acquire_owned()
                     .await
                     .map_err(|_| "postgres pool is closed".to_string())?;
-                  let mut reused: Option<std::sync::Arc<tokio_postgres::Client>> = None;
+                  let mut reused: Option<(std::sync::Arc<tokio_postgres::Client>, PgStmtCache)> = None;
                   if let Ok(mut idle_vec) = idle_pool.lock() {
-                    while let Some(candidate) = idle_vec.pop() {
+                    if idle_timeout_ms > 0 {
+                      idle_vec.retain(|(c, ts, _)| !c.is_closed() && (ts.elapsed().as_millis() as i64) < idle_timeout_ms);
+                    }
+                    while let Some((candidate, _, cache)) = idle_vec.pop() {
                       if !candidate.is_closed() {
-                        reused = Some(candidate);
+                        reused = Some((candidate, cache));
                         break;
                       }
                     }
                   }
-                  if let Some(found) = reused {
-                    Ok::<_, String>((found, permit))
+                  if let Some((found, cache)) = reused {
+                    Ok::<_, String>((found, cache, permit))
                   } else {
-                    let (fresh_client, connection) = tokio_postgres::connect(url_owned.as_str(), tokio_postgres::NoTls)
-                      .await
-                      .map_err(|err| format!("postgres connect failed: {}", err))?;
-                    driver_rt.spawn(async move {
-                      let _ = connection.await;
-                    });
-                    Ok((std::sync::Arc::new(fresh_client), permit))
+                    let lower_url = url_owned.to_ascii_lowercase();
+                    let disable_tls = lower_url.contains("sslmode=disable");
+                    let require_tls = lower_url.contains("sslmode=require")
+                      || lower_url.contains("sslmode=verify-ca")
+                      || lower_url.contains("sslmode=verify-full");
+                    let is_local = lower_url.contains("@localhost")
+                      || lower_url.contains("//localhost")
+                      || lower_url.contains("127.0.0.1")
+                      || lower_url.contains("[::1]");
+                    let fresh_client = if disable_tls {
+                      let (c, conn) = tokio_postgres::connect(url_owned.as_str(), tokio_postgres::NoTls)
+                        .await
+                        .map_err(|err| format!("postgres connect failed: {}", err))?;
+                      driver_rt.spawn(async move { let _ = conn.await; });
+                      c
+                    } else {
+                      let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+                      roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                      let tls_cfg = tokio_rustls::rustls::ClientConfig::builder()
+                        .with_root_certificates(roots)
+                        .with_no_client_auth();
+                      let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_cfg);
+                      match tokio_postgres::connect(url_owned.as_str(), tls).await {
+                        Ok((c, conn)) => {
+                          driver_rt.spawn(async move { let _ = conn.await; });
+                          c
+                        }
+                        Err(tls_err) if !require_tls && is_local => {
+                          let (c, conn) = tokio_postgres::connect(url_owned.as_str(), tokio_postgres::NoTls)
+                            .await
+                            .map_err(|err| format!("postgres connect failed (tls: {}, plain: {})", tls_err, err))?;
+                          driver_rt.spawn(async move { let _ = conn.await; });
+                          c
+                        }
+                        Err(tls_err) => {
+                          return Err(format!("postgres tls connect failed: {}", tls_err));
+                        }
+                      }
+                    };
+                    let fresh_cache: PgStmtCache = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+                    Ok((std::sync::Arc::new(fresh_client), fresh_cache, permit))
                   }
                 };
                 let acquired = if tokio::runtime::Handle::try_current().is_ok() {
@@ -1726,15 +1942,15 @@ bind pg-checkout-client-host
                   rt.block_on(checkout_fut)
                 };
                 match acquired {
-                  Ok((client, permit)) => std::rc::Rc::new((
+                  Ok((client, stmt_cache, permit)) => std::rc::Rc::new((
                     state.0.clone(),
                     state.1,
-                    0_i64,
+                    state.2,
                     state.3.clone(),
                     state.4.clone(),
                     state.5.clone(),
                     state.6.clone(),
-                    std::cell::RefCell::new(Some((client, Some(permit)))),
+                    std::cell::RefCell::new(Some((client, stmt_cache, Some(permit)))),
                     std::cell::RefCell::new(String::new()),
                   )) as std::rc::Rc<dyn std::any::Any>,
                   Err(err) => std::rc::Rc::new((
@@ -1745,7 +1961,7 @@ bind pg-checkout-client-host
                     state.4.clone(),
                     state.5.clone(),
                     state.6.clone(),
-                    std::cell::RefCell::new(None::<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>),
+                    std::cell::RefCell::new(None::<(std::sync::Arc<tokio_postgres::Client>, PgStmtCache, Option<tokio::sync::OwnedSemaphorePermit>)>),
                     std::cell::RefCell::new(err),
                   )) as std::rc::Rc<dyn std::any::Any>,
                 }
@@ -1757,10 +1973,10 @@ bind pg-checkout-client-host
               1_i64,
               0_i64,
               std::sync::Arc::new(std::sync::Mutex::new(None::<std::sync::Arc<tokio::runtime::Runtime>>)),
-              std::sync::Arc::new(std::sync::Mutex::new(Vec::<std::sync::Arc<tokio_postgres::Client>>::new())),
+              std::sync::Arc::new(std::sync::Mutex::new(Vec::<PgPooledClient>::new())),
               std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
               std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-              std::cell::RefCell::new(None::<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>),
+              std::cell::RefCell::new(None::<(std::sync::Arc<tokio_postgres::Client>, PgStmtCache, Option<tokio::sync::OwnedSemaphorePermit>)>),
               std::cell::RefCell::new("invalid postgres handle".to_string()),
             )) as std::rc::Rc<dyn std::any::Any>
           }
@@ -1804,24 +2020,30 @@ bind pg-release-client-host
   case rust
     role rust
       {
+        type PgStmtCache = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, tokio_postgres::Statement>>>;
+        type PgPooledClient = (std::sync::Arc<tokio_postgres::Client>, std::time::Instant, PgStmtCache);
         type PgPoolState = (
           String,
           i64,
           i64,
           std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<tokio::runtime::Runtime>>>>,
-          std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<tokio_postgres::Client>>>>,
+          std::sync::Arc<std::sync::Mutex<Vec<PgPooledClient>>>,
           std::sync::Arc<tokio::sync::Semaphore>,
           std::sync::Arc<std::sync::atomic::AtomicBool>,
-          std::cell::RefCell<Option<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>>,
+          std::cell::RefCell<Option<(std::sync::Arc<tokio_postgres::Client>, PgStmtCache, Option<tokio::sync::OwnedSemaphorePermit>)>>,
           std::cell::RefCell<String>,
         );
         if let Some(state) = ({dock}).downcast_ref::<PgPoolState>() {
-          if let Some((client, permit)) = state.7.borrow_mut().take() {
+          if let Some((client, stmt_cache, permit)) = state.7.borrow_mut().take() {
             let max_idle = if state.1 < 1 { 1_usize } else { state.1 as usize };
+            let idle_timeout_ms = state.2;
             if !client.is_closed() && !state.6.load(std::sync::atomic::Ordering::SeqCst) {
               if let Ok(mut idle_vec) = state.4.lock() {
+                if idle_timeout_ms > 0 {
+                  idle_vec.retain(|(c, ts, _)| !c.is_closed() && (ts.elapsed().as_millis() as i64) < idle_timeout_ms);
+                }
                 if idle_vec.len() < max_idle {
-                  idle_vec.push(client);
+                  idle_vec.push((client, std::time::Instant::now(), stmt_cache));
                 }
               }
             }
@@ -1867,15 +2089,17 @@ bind pg-discard-client-host
   case rust
     role rust
       {
+        type PgStmtCache = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, tokio_postgres::Statement>>>;
+        type PgPooledClient = (std::sync::Arc<tokio_postgres::Client>, std::time::Instant, PgStmtCache);
         type PgPoolState = (
           String,
           i64,
           i64,
           std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<tokio::runtime::Runtime>>>>,
-          std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<tokio_postgres::Client>>>>,
+          std::sync::Arc<std::sync::Mutex<Vec<PgPooledClient>>>,
           std::sync::Arc<tokio::sync::Semaphore>,
           std::sync::Arc<std::sync::atomic::AtomicBool>,
-          std::cell::RefCell<Option<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>>,
+          std::cell::RefCell<Option<(std::sync::Arc<tokio_postgres::Client>, PgStmtCache, Option<tokio::sync::OwnedSemaphorePermit>)>>,
           std::cell::RefCell<String>,
         );
         if let Some(state) = ({dock}).downcast_ref::<PgPoolState>() {
@@ -1923,15 +2147,17 @@ bind pg-close-host
       {
         let __pg_dock = ({dock}).clone();
         async move {
+          type PgStmtCache = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, tokio_postgres::Statement>>>;
+          type PgPooledClient = (std::sync::Arc<tokio_postgres::Client>, std::time::Instant, PgStmtCache);
           type PgPoolState = (
             String,
             i64,
             i64,
             std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<tokio::runtime::Runtime>>>>,
-            std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<tokio_postgres::Client>>>>,
+            std::sync::Arc<std::sync::Mutex<Vec<PgPooledClient>>>,
             std::sync::Arc<tokio::sync::Semaphore>,
             std::sync::Arc<std::sync::atomic::AtomicBool>,
-            std::cell::RefCell<Option<(std::sync::Arc<tokio_postgres::Client>, Option<tokio::sync::OwnedSemaphorePermit>)>>,
+            std::cell::RefCell<Option<(std::sync::Arc<tokio_postgres::Client>, PgStmtCache, Option<tokio::sync::OwnedSemaphorePermit>)>>,
             std::cell::RefCell<String>,
           );
           if let Some(state) = __pg_dock.downcast_ref::<PgPoolState>() {

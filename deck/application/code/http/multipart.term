@@ -33,9 +33,11 @@ load @term/base/text
   find substring
   find rune-count
   find rune-at
+  find rune-code-at
   find starts-with
   find ends-with
   find to-lower-case
+  find contains
 
 load @term/base/bytes
   find from-text
@@ -45,6 +47,8 @@ load @term/base/bytes
 
 load ./http
   find request
+  find response
+  find set-header
   find get-header
   find is-text-content-type
   find request-body-bytes
@@ -336,13 +340,113 @@ task is-valid-boundary, mark private
 
   back true
 
+# Split a semicolon-delimited HTTP header value while respecting
+# quoted strings and backslash escapes (`boundary="a;b"`).
+task split-semicolon-respecting-quotes, mark private
+  take header-value, like text
+  like list, like text
+
+  firm len, rune-count(header-value)
+  flex start, 0
+  flex index, 0
+  flex in-quotes, false
+  flex escaped, false
+  flex chunks, like list, like text
+    make list
+
+  walk test
+    hook test, is-below(index, len)
+    hook hold
+      firm current-rune, rune-at(header-value, index)
+
+      fork test
+        hook test, escaped
+        hold
+          save escaped, false
+        hook test, and(in-quotes, is-equal(current-rune, '\\'))
+        hold
+          save escaped, true
+        hook test, is-equal(current-rune, '"')
+        hold
+          save in-quotes, not(in-quotes)
+        hook test, and(not(in-quotes), is-equal(current-rune, ';'))
+        hold
+          call push
+            bind list, chunks
+            bind item, substring(header-value, start, index)
+
+          save start, add(index, 1)
+
+      save index, add(index, 1)
+
+  call push
+    bind list, chunks
+    bind item, substring(header-value, start, len)
+
+  back chunks
+
+# Sanitize a multipart `filename` parameter against path traversal
+# (`../../etc/passwd`, Windows `C:\...`), NUL bytes, and ASCII
+# control characters. Returns only a safe base filename, or `""`
+# when nothing safe remains.
+task sanitize-multipart-filename
+  take raw-name, like text
+  like text
+
+  # Strip any directory prefix after the last `/` or `\`.
+  firm len, rune-count(raw-name)
+  flex last-sep, -1
+  flex pos, 0
+
+  walk test
+    hook test, is-below(pos, len)
+    hook hold
+      firm code-point, rune-code-at(raw-name, pos)
+
+      fork test
+        hook test, or(is-equal(code-point, 47), is-equal(code-point, 92))
+        hold
+          save last-sep, pos
+
+      save pos, add(pos, 1)
+
+  firm base-slice, substring(raw-name, add(last-sep, 1), len)
+  firm base-len, rune-count(base-slice)
+  flex cleaned, ''
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, base-len)
+    hook hold
+      firm code-point, rune-code-at(base-slice, idx)
+
+      fork test
+        hook test, and(is-minimum(code-point, 32), is-unequal(code-point, 127))
+        hold
+          save cleaned, '{cleaned}{rune-at(base-slice, idx)}'
+
+      save idx, add(idx, 1)
+
+  firm trimmed, trim(cleaned)
+
+  fork test
+    hook test
+      or
+        is-equal(trimmed, '')
+        is-equal(trimmed, '.')
+        is-equal(trimmed, '..')
+    hold back ''
+
+  back trimmed
+
 # Extract the `boundary` parameter from a
-# `Content-Type: multipart/...; boundary=...` header.
+# `Content-Type: multipart/...; boundary=...` header, supporting
+# quoted boundaries containing semicolons (`boundary="a;b"`).
 task extract-boundary
   take content-type, like text
   like maybe, like text
 
-  firm segments, split(content-type, ';')
+  firm segments, split-semicolon-respecting-quotes(content-type)
 
   fork test
     hook test, is-equal(length(segments), 0)
@@ -393,44 +497,7 @@ task parse-disposition-params, mark private
     like text
 
   flex out, make hash
-  firm len, rune-count(header-value)
-
-  flex start, 0
-  flex index, 0
-  flex in-quotes, false
-  flex escaped, false
-  flex chunks, like list, like text
-    make list
-
-  walk test
-    hook test, is-below(index, len)
-    hook hold
-      firm current-rune, rune-at(header-value, index)
-
-      fork test
-        hook test, escaped
-        hold
-          save escaped, false
-        hook test, and(in-quotes, is-equal(current-rune, '\\'))
-        hold
-          save escaped, true
-        hook test, is-equal(current-rune, '"')
-        hold
-          save in-quotes, not(in-quotes)
-        hook test, and(not(in-quotes), is-equal(current-rune, ';'))
-        hold
-          call push
-            bind list, chunks
-            bind item, substring(header-value, start, index)
-
-          save start, add(index, 1)
-
-      save index, add(index, 1)
-
-  call push
-    bind list, chunks
-    bind item, substring(header-value, start, len)
-
+  firm chunks, split-semicolon-respecting-quotes(header-value)
   firm chunk-count, length(chunks)
   flex cursor, 1
 
@@ -542,7 +609,12 @@ task parse-single-part-bytes, mark private
   fork test
     hook test, disposition-params.has('filename')
     hold
-      save file-name, make some, bind value, get-or(disposition-params, 'filename', '')
+      firm safe-name, sanitize-multipart-filename(get-or(disposition-params, 'filename', ''))
+
+      fork test
+        hook test, is-unequal(safe-name, '')
+        hold
+          save file-name, make some, bind value, safe-name
 
   firm part-type, get-or(part-headers, 'content-type', 'text/plain')
   flex body-text, ''
@@ -762,6 +834,50 @@ task parse-multipart-request-checked
         make list
 
       back make okay, bind value, empty
+
+# Map a multipart parsing error reason to the appropriate HTTP
+# status code (`413` for size/part-count limits, `431` for header
+# size limits, `400` for malformed payloads).
+task multipart-error-status
+  take reason, like text
+  like u16
+
+  fork test
+    hook test, contains(reason, 'header size limit')
+    hold back 431
+  fork test
+    hook test, contains(reason, 'limit exceeded')
+    hold back 413
+
+  back 400
+
+# Parse multipart parts directly from a Term HTTP `request`'s
+# raw wire bytes, propagating limit errors as typed `413` / `431`
+# / `400` HTTP `response` values instead of swallowing them into
+# empty lists.
+task parse-multipart-request-or-response
+  take req, like request
+  take limits, like multipart-limits
+    fall default-multipart-limits()
+  like result
+    like list, like multipart-part
+    like response
+
+  sift parse-multipart-request-checked(req, limits)
+    case okay
+      link parts
+      back make okay, bind value, parts
+    case error
+      link reason
+      firm status, multipart-error-status(reason)
+      firm reply
+        make response
+          bind status, status
+          bind body, reason
+
+      back
+        make error
+          bind value, set-header(reply, 'Content-Type', 'text/plain; charset=utf-8')
 
 # Parse multipart parts directly from a Term HTTP `request`'s
 # raw wire bytes.

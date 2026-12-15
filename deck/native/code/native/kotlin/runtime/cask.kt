@@ -17,12 +17,16 @@
 // reply handler is `suspend`, started with the standard library's `startCoroutine` and no kotlinx dependency, the
 // way the rest of the Kotlin natives run their suspend functions.
 import android.app.Activity
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.ViewGroup
 import android.webkit.JavascriptInterface
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import java.io.File
@@ -31,6 +35,7 @@ import kotlin.coroutines.Continuation
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.startCoroutine
+import org.json.JSONObject
 
 // the log tag every line the cask prints goes under, so `adb logcat -s cask` reads it
 private const val TAG = "cask"
@@ -52,33 +57,71 @@ window.addEventListener('unhandledrejection', function (event) {
 });
 """
 
-// receives every `window.term.post`. Exposed to the page as `__term_native`
+private fun extractRequestId(text: String): String =
+    try {
+        JSONObject(text).optString("id", "")
+    } catch (_: kotlin.Exception) {
+        ""
+    }
+
+private fun encodeErrorReply(id: String, message: String): String =
+    JSONObject()
+        .put("id", id)
+        .put("exception", message)
+        .toString()
+
+private fun originOf(url: String): String? {
+    val parsed = try {
+        Uri.parse(url)
+    } catch (_: kotlin.Exception) {
+        return null
+    }
+    val scheme = parsed.scheme?.lowercase() ?: return null
+    val host = parsed.host?.lowercase() ?: return null
+    if (scheme.isEmpty() || host.isEmpty()) return null
+    val port = parsed.port
+    return if (port >= 0) "$scheme://$host:$port" else "$scheme://$host"
+}
+
+// receives every `window.term.post`. Exposed to the page as `__term_native`. Dispatches onto the main thread so
+// Term handlers and handle tables never race with the JavaBridge background thread
 class CaskInterface(private val handle: CaskWindow) {
     @JavascriptInterface
     fun post(text: String) {
-        val handler = handle.onMessage ?: return
         val trace = System.getenv("CASK_TRACE") != null
-        if (trace) Log.i(TAG, "cask <- $text")
-        val continuation = object : Continuation<String> {
-            override val context: CoroutineContext = EmptyCoroutineContext
-            override fun resumeWith(result: Result<String>) {
-                val reply = result.getOrElse { "{\"exception\":\"${it.message}\"}" }
-                if (trace) Log.i(TAG, "cask -> $reply")
-                main.post { handle.webview?.evaluateJavascript("window.term.reply($reply)", null) }
+        val requestId = extractRequestId(text)
+        main.post {
+            val handler = handle.onMessage ?: return@post
+            val generation = handle.pageGeneration
+            if (trace) Log.i(TAG, "cask <- $text")
+            val continuation = object : Continuation<String> {
+                override val context: CoroutineContext = EmptyCoroutineContext
+                override fun resumeWith(result: Result<String>) {
+                    val reply = result.getOrElse {
+                        encodeErrorReply(requestId, it.message ?: it.toString())
+                    }
+                    if (trace) Log.i(TAG, "cask -> $reply")
+                    val script = "window.term.reply(JSON.parse(${cask.quote(reply)}))"
+                    main.post {
+                        if (handle.pageGeneration != generation) return@post
+                        handle.webview?.evaluateJavascript(script, null)
+                    }
+                }
             }
+            handler.startCoroutine(text, continuation)
         }
-        handler.startCoroutine(text, continuation)
     }
 }
 
 // what a page load is, kept until the Activity exists
 internal sealed class PendingLoad {
     class Asset(val directory: String) : PendingLoad()
+    class FileBundle(val directory: String) : PendingLoad()
     class Url(val url: String) : PendingLoad()
 }
 
-// one window and the WebView inside it. The opaque handle Term holds. The WebView needs a Context, so it is made by
-// the Activity, not at `openWindow`
+// one window and the WebView inside it. The opaque handle Term holds. The WebView is created against applicationContext
+// so it survives Activity configuration changes without being destroyed
 class CaskWindow(val title: String, val width: Long, val height: Long) {
     var webview: WebView? = null
     var activity: Activity? = null
@@ -87,27 +130,89 @@ class CaskWindow(val title: String, val width: Long, val height: Long) {
     // what runs when this window closes: the Activity finishing (native-dom-0030)
     val onClose = mutableListOf<() -> Unit>()
     internal var pending: PendingLoad? = null
+    internal var pageGeneration: Long = 0L
+    internal var allowedAssetPrefix: String? = null
+    internal var allowedFilePrefix: String? = null
+    internal var allowedOrigin: String? = null
 
     internal fun closed() {
         val handlers = onClose.toList()
         onClose.clear()
         handlers.forEach { it() }
+        webview?.let { view ->
+            (view.parent as? ViewGroup)?.removeView(view)
+            view.destroy()
+        }
+        webview = null
     }
 
-    // build the WebView inside the Activity and run the load that was asked for
+    internal fun isNavigationAllowed(url: String?): Boolean {
+        if (url.isNullOrEmpty()) return false
+        if (url == "about:blank") return true
+        if (url.contains('\u0000') || url.contains('\r') || url.contains('\n')) return false
+        allowedAssetPrefix?.let { prefix ->
+            if (url.startsWith(prefix) && !url.contains("..") && !url.contains('\\')) return true
+        }
+        allowedFilePrefix?.let { prefix ->
+            if (url.startsWith("file://")) {
+                val parsed = Uri.parse(url).path
+                if (parsed != null) {
+                    val canonical = try {
+                        File(parsed).canonicalPath
+                    } catch (_: kotlin.Exception) {
+                        ""
+                    }
+                    if (canonical.startsWith(prefix) && !url.contains("..")) return true
+                }
+            }
+        }
+        allowedOrigin?.let { origin ->
+            if (originOf(url) == origin) return true
+        }
+        return false
+    }
+
+    // build (or re-attach after a configuration change) the WebView inside the Activity
     internal fun attach(activity: Activity) {
         this.activity = activity
-        val view = WebView(activity)
+        val existing = webview
+        if (existing != null) {
+            (existing.parent as? ViewGroup)?.removeView(existing)
+            activity.setContentView(existing)
+            activity.title = title
+            applyPendingLoad()
+            return
+        }
+        val view = WebView(activity.applicationContext)
         view.settings.javaScriptEnabled = true
         view.settings.allowFileAccess = true
-        view.settings.allowFileAccessFromFileURLs = true
-        view.settings.allowUniversalAccessFromFileURLs = true
+        view.settings.allowFileAccessFromFileURLs = false
+        view.settings.allowUniversalAccessFromFileURLs = false
         view.addJavascriptInterface(CaskInterface(this), "__term_native")
         view.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val target = request?.url?.toString()
+                if (!isNavigationAllowed(target)) {
+                    if (System.getenv("CASK_TRACE") != null) Log.w(TAG, "cask blocked navigation: $target")
+                    return true
+                }
+                return false
+            }
+
+            @Suppress("OVERRIDE_DEPRECATION")
+            override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                if (!isNavigationAllowed(url)) {
+                    if (System.getenv("CASK_TRACE") != null) Log.w(TAG, "cask blocked navigation: $url")
+                    return true
+                }
+                return false
+            }
+
             // the page's errors reach the cask's log from the moment the document starts, before any module of the
             // page is evaluated, the way the Swift and Rust runtimes inject the same two listeners at document start.
             // `__term_native` is the interface below, which the page-side runtime builds `window.term` over
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                pageGeneration += 1L
                 view?.evaluateJavascript(ERROR_LISTENERS, null)
             }
 
@@ -125,15 +230,38 @@ class CaskWindow(val title: String, val width: Long, val height: Long) {
         val view = webview ?: return
         val load = pending ?: return
         pending = null
+        pageGeneration += 1L
         when (load) {
-            is PendingLoad.Asset -> view.loadUrl("file:///android_asset/${load.directory}/index.html")
-            is PendingLoad.Url -> view.loadUrl(load.url)
+            is PendingLoad.Asset -> {
+                val clean = load.directory.trim('/')
+                allowedAssetPrefix = "file:///android_asset/$clean/"
+                allowedFilePrefix = null
+                allowedOrigin = null
+                view.loadUrl("file:///android_asset/$clean/index.html")
+            }
+            is PendingLoad.FileBundle -> {
+                val canonical = try {
+                    File(load.directory).canonicalPath.trimEnd('/') + "/"
+                } catch (_: kotlin.Exception) {
+                    load.directory.trimEnd('/') + "/"
+                }
+                allowedAssetPrefix = null
+                allowedFilePrefix = canonical
+                allowedOrigin = null
+                view.loadUrl("file://${canonical}index.html")
+            }
+            is PendingLoad.Url -> {
+                allowedAssetPrefix = null
+                allowedFilePrefix = null
+                allowedOrigin = originOf(load.url)
+                view.loadUrl(load.url)
+            }
         }
     }
 }
 
-// the Activity the build emits `TermActivity` from. `program` is the program's `boot`, called once the Activity
-// exists, and it leaves a handle behind through `openWindow` for `onCreate` to show
+// the Activity the build emits `TermActivity` from. `program` is the program's `boot`, called once when no window
+// exists yet so configuration changes re-attach the live WebView instead of destroying page state
 abstract class CaskActivity : Activity() {
     abstract fun program()
 
@@ -141,14 +269,29 @@ abstract class CaskActivity : Activity() {
     override fun onCreate(saved: android.os.Bundle?) {
         super.onCreate(saved)
         cask.activity = this
-        program()
+        if (cask.pending == null) {
+            program()
+        }
         cask.pending?.attach(this)
     }
 
-    // an Android app's one window is its Activity, so the Activity finishing is the window closing
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+    }
+
+    // an Android app's one window is its Activity, so only Activity finishing closes the window; on rotation detach
+    // the WebView cleanly so it survives re-attachment
     override fun onDestroy() {
         if (isFinishing) {
             cask.pending?.closed()
+            cask.pending = null
+        } else {
+            cask.pending?.webview?.let { view ->
+                (view.parent as? ViewGroup)?.removeView(view)
+            }
+        }
+        if (cask.activity === this) {
+            cask.activity = null
         }
         super.onDestroy()
     }
@@ -181,7 +324,7 @@ object cask {
 
     // `path` is the asset directory holding index.html when it is relative, or a directory on disk when absolute
     fun loadBundle(handle: CaskWindow, path: String) {
-        handle.pending = if (path.startsWith("/")) PendingLoad.Url("file://$path/index.html") else PendingLoad.Asset(path)
+        handle.pending = if (path.startsWith("/")) PendingLoad.FileBundle(path) else PendingLoad.Asset(path)
         main.post { handle.applyPendingLoad() }
     }
 
@@ -199,7 +342,7 @@ object cask {
     }
 
     // a JavaScript string literal for `text`, so an event or a reply can carry any text into the page
-    private fun quote(text: String): String {
+    internal fun quote(text: String): String {
         val out = StringBuilder("\"")
         for (ch in text) {
             when (ch) {
@@ -267,22 +410,49 @@ object cask {
         System.exit(status.toInt())
     }
 
-    // the app's own files: the assets beside the page, copied into the app's files directory once so they are
-    // real files a path can name. `webview/` itself stays an asset and is loaded by URL
+    private fun copyAssetTree(assets: android.content.res.AssetManager, assetPath: String, destination: File) {
+        val children = assets.list(assetPath) ?: kotlin.emptyArray()
+        if (children.isEmpty()) {
+            try {
+                destination.parentFile?.mkdirs()
+                assets.open(assetPath).use { input ->
+                    FileOutputStream(destination).use { output -> input.copyTo(output) }
+                }
+            } catch (_: kotlin.Exception) {
+                // empty directory or system asset; ignore
+            }
+            return
+        }
+        destination.mkdirs()
+        for (child in children) {
+            val childAsset = if (assetPath.isEmpty()) child else "$assetPath/$child"
+            copyAssetTree(assets, childAsset, File(destination, child))
+        }
+    }
+
+    // the app's own files: the assets beside the page, copied recursively into the app's files directory and refreshed
+    // whenever the APK version changes. `webview/` itself stays an asset and is loaded by URL
     fun bundlePath(): String {
         val activity = activity ?: return ""
         val target = File(activity.filesDir, "bundle")
-        if (!target.exists()) {
+        val stamp = File(target, ".apk-version")
+        val apkVersion = try {
+            @Suppress("DEPRECATION")
+            val info = activity.packageManager.getPackageInfo(activity.packageName, 0)
+            "${info.lastUpdateTime}:${info.versionName ?: ""}"
+        } catch (_: kotlin.Exception) {
+            ""
+        }
+        val currentStamp = if (stamp.exists()) stamp.readText().trim() else ""
+        if (!target.exists() || (apkVersion.isNotEmpty() && currentStamp != apkVersion)) {
+            target.deleteRecursively()
             target.mkdirs()
             for (name in activity.assets.list("") ?: kotlin.emptyArray()) {
-                if (name == PAGE_ASSET) continue
-                try {
-                    activity.assets.open(name).use { input ->
-                        FileOutputStream(File(target, name)).use { output -> input.copyTo(output) }
-                    }
-                } catch (_: kotlin.Exception) {
-                    // a directory rather than a file, or a system asset; not ours to copy
-                }
+                if (name == PAGE_ASSET || name == "images" || name == "webkit") continue
+                copyAssetTree(activity.assets, name, File(target, name))
+            }
+            if (apkVersion.isNotEmpty()) {
+                stamp.writeText(apkVersion)
             }
         }
         return target.path

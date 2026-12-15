@@ -1,0 +1,191 @@
+# Pure-Term over-the-air update security validation helpers,
+# matching the Rust, Swift, and Kotlin cask-update runtimes:
+# strict manifest ID validation, relative asset path checks,
+# HTTPS-only URL policy, platform/channel binding, and
+# monotonic anti-downgrade build verification.
+
+load @term/base/text
+  find starts-with
+  find index-of
+  find split
+  find rune-code-at
+  find rune-count
+
+# Strict manifest ID or channel token: 1..128 ASCII chars in
+# [A-Za-z0-9._-], never `.` / `..`, never starting with `.`.
+task is-valid-update-id
+  take id, like text
+  like boolean
+
+  firm length, rune-count(id)
+  fork test
+    hook test
+      meet or
+        call is-equal, read(length), code 0
+        call is-above, read(length), code 128
+        call is-equal, read(id), text '.'
+        call is-equal, read(id), text '..'
+        call starts-with, read(id), text '.'
+    hold back false
+
+  flex index, 0
+  walk test
+    hook test, is-below(index, length)
+    hold
+      firm code-point, rune-code-at(id, index)
+      firm is-digit
+        meet and
+          call is-above, read(code-point), code 47
+          call is-below, read(code-point), code 58
+      firm is-upper
+        meet and
+          call is-above, read(code-point), code 64
+          call is-below, read(code-point), code 91
+      firm is-lower
+        meet and
+          call is-above, read(code-point), code 96
+          call is-below, read(code-point), code 123
+      firm is-punct
+        meet or
+          call is-equal, read(code-point), code 45
+          call is-equal, read(code-point), code 46
+          call is-equal, read(code-point), code 95
+      fork test
+        hook test
+          meet or
+            read is-digit
+            read is-upper
+            read is-lower
+            read is-punct
+        hold
+          save index, add(index, 1)
+        miss back false
+
+  back true
+
+# Relative asset key/path check: rejects empty, leading `/`,
+# `\`, `:`, NUL, `.`, or `..` segments.
+task is-safe-update-asset-path
+  take path, like text
+  like boolean
+
+  fork test
+    hook test, is-equal(path, '')
+    hold back false
+  fork test
+    hook test, starts-with(path, '/')
+    hold back false
+  fork test
+    hook test, is-above(index-of(path, '\\'), -1)
+    hold back false
+  fork test
+    hook test, is-above(index-of(path, ':'), -1)
+    hold back false
+  fork test
+    hook test, is-above(index-of(path, '\0'), -1)
+    hold back false
+
+  firm segments, split(path, '/')
+  walk segments
+    take site, name segment
+    fork test
+      hook test
+        meet or
+          call is-equal, read(segment), text ''
+          call is-equal, read(segment), text '.'
+          call is-equal, read(segment), text '..'
+      hold back false
+
+  back true
+
+# HTTPS-only update URL policy (`file://` allowed only when
+# `allow-file` is explicitly enabled for local test harnesses;
+# plaintext `http://` is always rejected).
+task is-allowed-update-url
+  take url, like text
+  take allow-file, like boolean, fall false
+  like boolean
+
+  fork test
+    hook test, is-above(index-of(url, '\0'), -1)
+    hold back false
+  fork test
+    hook test, is-above(index-of(url, '\r'), -1)
+    hold back false
+  fork test
+    hook test, is-above(index-of(url, '\n'), -1)
+    hold back false
+
+  fork test
+    hook test, starts-with(url, 'https://')
+    hold back true
+
+  fork test
+    hook test
+      meet and
+        read allow-file
+        call starts-with, read(url), text 'file://'
+    hold back true
+
+  back false
+
+# Monotonic build anti-downgrade check: rejects any manifest
+# whose `manifest-build` is negative or lower than `current-build`.
+task is-monotonic-update-build
+  take current-build, like integer
+  take manifest-build, like integer
+  like boolean
+
+  fork test
+    hook test, is-below(manifest-build, 0)
+    hold back false
+
+  back is-above(manifest-build, subtract(current-build, 1))
+
+# Combined manifest metadata gate: checks ID, channel, platform
+# match, channel match, and monotonic anti-downgrade build.
+task verify-update-manifest-metadata
+  take id, like text
+  take manifest-platform, like text
+  take runtime-platform, like text
+  take manifest-channel, like text
+  take requested-channel, like text
+  take current-build, like integer
+  take manifest-build, like integer
+  like text
+
+  fork test
+    hook test, is-equal(is-valid-update-id(id), false)
+    hold back 'refused: invalid manifest id'
+
+  fork test
+    hook test, is-equal(is-valid-update-id(requested-channel), false)
+    hold back 'refused: invalid update channel'
+
+  fork test
+    hook test, is-equal(manifest-platform, '')
+    hold
+      flex ok-platform, true
+    miss
+      fork test
+        hook test, is-equal(manifest-platform, runtime-platform)
+        hold
+          flex ok-platform-match, true
+        miss back 'refused: built for another platform'
+
+  fork test
+    hook test, is-equal(manifest-channel, '')
+    hold
+      flex ok-channel, true
+    miss
+      fork test
+        hook test, is-equal(manifest-channel, requested-channel)
+        hold
+          flex ok-channel-match, true
+        miss back 'refused: built for another channel'
+
+  fork test
+    hook test, is-equal(is-monotonic-update-build(current-build, manifest-build), false)
+    hold back 'refused: downgrade rejected'
+
+  back 'ok'

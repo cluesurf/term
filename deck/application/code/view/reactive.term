@@ -83,15 +83,30 @@ form signal, mark shared
     back self.value
 
   # Update the signal's value and notify subscribers in one
-  # update pass.
+  # update pass. Skips propagation when the value is unchanged.
   task write
     take self
     take value, like t
     like void
 
+    fork test
+      hook test, is-equal(self.value, value)
+      hold back
+
     save self.value, value
 
     call dispatch-signal-write, bind obs, self.observers
+
+  # Update the signal from its current untracked value.
+  task update
+    take self
+    take call
+      like task
+        take current, like t
+        like t
+    like void
+
+    self.write(call(self.value))
 
 # `queued` says the effect waits in a batch's queue and has not
 # run since, so a second write in the batch does not queue it
@@ -156,6 +171,16 @@ form owner, mark shared
       halt take
         take problem
         report-raise('cleanup', problem)
+
+  # Register a cleanup task directly on this scope.
+  task on-cleanup
+    take self
+    take run, like task, halt exception
+    like void
+
+    call push
+      bind list, self.cleanups
+      bind item, run
 
 # the effect currently running, so a signal read can subscribe
 # it (a stack, to support nested effects). The element is
@@ -228,6 +253,14 @@ form computed, mark shared
         back value
       case none
         halt failure, bind thing, 'computed value not initialized'
+
+  # Dispose this computed node and detach all upstream and
+  # downstream subscriptions so it can be garbage-collected.
+  task close
+    take self
+    like void
+
+    call dispose-computed-node, bind node, self.node
 
 # typed async lifecycle state for `resource t`
 form resource-state
@@ -433,6 +466,7 @@ form resource, mark shared
 form react-flags, mark shared
   link batching, like boolean
   link batch-depth, like number
+  link computing-depth, like number
   link paused, like boolean
   link queue, like list, like effect
   link next-id, like number
@@ -454,6 +488,7 @@ firm flags
   make react-flags
     bind batching, false
     bind batch-depth, 0
+    bind computing-depth, 0
     bind paused, false
     bind queue, make list
     bind next-id, 0
@@ -744,28 +779,73 @@ task write-signal
 
   self.write(value)
 
-# notify subscribers for a signal write in one batched update
-# pass
+# abandon every queued effect cleanly (resetting `queued` and
+# `direct-dirty` flags) so a failed batch or flush never leaks
+# stale work into subsequent unrelated writes
+task clear-pending-queue, mark private
+  walk flags.queue
+    take site, name member
+    save member.queued, false
+    flags.direct-dirty.delete(member.id)
+
+  walk test
+    hook test, is-above(flags.queue.length, 0)
+    hook hold
+      call pop, bind list, flags.queue
+
+# detach a computed node from all upstream signals, upstream
+# computeds, downstream maps, and the global `flags.computeds`
+# registry so unmounted scopes never leak memory
+task dispose-computed-node, mark private
+  take node, like computed-node
+
+  save node.invalidator.live, false
+  call unlink-all-deps, bind eff, node.invalidator
+  call detach-computed-deps, bind node, node
+  flags.computeds.delete(node.id)
+  save node.downstream-computeds, make hash
+  save node.downstream-effects, make hash
+
+# notify subscribers for a signal write in one exception-safe
+# batched update pass
 task dispatch-signal-write, mark private
   take obs, like observer-list
 
   fork test
-    hook test, flags.batching
+    hook test
+      or
+        flags.batching
+        is-above(flags.computing-depth, 0)
     hold
       call notify-observer-list, bind obs, obs
     miss
       save flags.batching, true
       save flags.batch-depth, add(flags.batch-depth, 1)
+      flex did-fail, false
+      flex fail-note, ''
 
-      call notify-observer-list, bind obs, obs
-      flush-effects()
+      fork
+        mark unsafe
+        call notify-observer-list, bind obs, obs
+        flush-effects()
+
+      halt take
+        take problem
+        save did-fail, true
+        save fail-note, call exception-message, bind problem, problem
+        clear-pending-queue()
 
       save flags.batch-depth, subtract(flags.batch-depth, 1)
 
       fork test
-        hook test, is-equal(flags.batch-depth, 0)
+        hook test, is-below(flags.batch-depth, 1)
         hold
+          save flags.batch-depth, 0
           save flags.batching, false
+
+      fork test
+        hook test, did-fail
+        hold halt failure, bind thing, fail-note
 
 # drop a closed effect from the direct-dirty set
 task clear-effect-dirty, mark private
@@ -932,10 +1012,13 @@ task exception-message, mark private
   sift problem
     case failure
       link thing
+      firm rendered-thing, '{thing}'
 
       fork test
-        hook test, is-unequal(thing, '')
-        hold back thing
+        and
+          is-unequal(rendered-thing, '')
+          is-unequal(rendered-thing, 'undefined')
+        hold back rendered-thing
 
       back fallback
 
@@ -985,11 +1068,14 @@ task ensure-computed, mark private
 
       save node.dirty, true
 
+  firm prev-dep-computeds, node.dep-computeds
+
   call detach-computed-deps, bind node, node
 
   save node.dirty, false
   save node.check, false
   save node.computing, true
+  save flags.computing-depth, add(flags.computing-depth, 1)
   firm was-paused, flags.paused
   save flags.paused, false
 
@@ -1016,14 +1102,64 @@ task ensure-computed, mark private
     save node.dirty, true
 
   call pop, bind list, running
-  call end-tracking, bind eff, node.invalidator
+
+  fork test
+    hook test, did-fail
+    hold
+      save node.invalidator.dep-cursor, make none
+      save node.dep-computeds, prev-dep-computeds
+      walk prev-dep-computeds
+        take site, name prev-dep
+        prev-dep.node.downstream-computeds.set(node.id, node)
+    miss
+      call end-tracking, bind eff, node.invalidator
 
   save flags.paused, was-paused
   save node.computing, false
+  save flags.computing-depth, subtract(flags.computing-depth, 1)
+
+  fork test
+    hook test, is-below(flags.computing-depth, 0)
+    hold
+      save flags.computing-depth, 0
 
   fork test
     hook test, did-fail
     hold halt failure, bind thing, fail-note
+
+  fork test
+    hook test
+      and
+        is-equal(flags.computing-depth, 0)
+        is-equal(flags.batching, false)
+        is-above(flags.queue.length, 0)
+    hold
+      save flags.batching, true
+      save flags.batch-depth, add(flags.batch-depth, 1)
+      flex flush-failed, false
+      flex flush-note, ''
+
+      fork
+        mark unsafe
+        flush-effects()
+
+      halt take
+        take flush-problem
+        save flush-failed, true
+        save flush-note, call exception-message, bind problem, flush-problem
+        clear-pending-queue()
+
+      save flags.batch-depth, subtract(flags.batch-depth, 1)
+
+      fork test
+        hook test, is-below(flags.batch-depth, 1)
+        hold
+          save flags.batch-depth, 0
+          save flags.batching, false
+
+      fork test
+        hook test, flush-failed
+        hold halt failure, bind thing, flush-note
 
 # subscribe the currently running consumer (effect or outer
 # computed) to `node` at its current version in O(1)
@@ -1106,20 +1242,49 @@ task track-computed, mark private
 
 # run the queued effects in order, walking the queue as it grows
 # (batching stays on, so an effect a flushed effect writes to
-# joins it), then empty the existing queue in place (zero
-# allocation)
+# joins it), with a per-effect cycle guard so cyclic effects
+# (`A -> B -> A`) fail fast instead of looping until OOM, then
+# empty the existing queue in place (zero allocation)
 task flush-effects, mark private
   flex at, 0
+  flex run-counts
+    make hash
+    like hash
+      like number
+      like number
+  firm max-effect-runs, 100
+  firm max-total-runs, 10000
 
   walk test
     hook test, is-below(at, flags.queue.length)
     hook hold
+      fork test
+        hook test, is-minimum(at, max-total-runs)
+        hold
+          clear-pending-queue()
+          halt failure, bind thing, 'reactive effect cycle detected'
+
       firm effect, get(flags.queue, at)
       save effect.queued, false
 
       fork test
         hook test, effect.live
         hold
+          flex seen-runs, 0
+
+          fork test
+            hook test, run-counts.has(effect.id)
+            hold
+              save seen-runs, run-counts.get(effect.id)
+
+          fork test
+            hook test, is-minimum(seen-runs, max-effect-runs)
+            hold
+              clear-pending-queue()
+              halt failure, bind thing, 'reactive effect cycle detected'
+
+          run-counts.set(effect.id, add(seen-runs, 1))
+
           fork test
             hook test, call should-run-effect, bind target, effect
             hold
@@ -1132,6 +1297,13 @@ task flush-effects, mark private
     hook test, is-above(flags.queue.length, 0)
     hook hold
       call pop, bind list, flags.queue
+
+# Preferred blueprint alias for `make-effect`.
+task watch-effect
+  take call, like task, halt exception
+  like effect
+
+  back call make-effect, bind run, call
 
 task make-effect
   take run, like task, halt exception
@@ -1342,7 +1514,7 @@ task make-root
 #    `sub-link` edge in place).
 # 4. Cold path (brand-new dependency: allocate one `sub-link` and splice into both
 #    doubly-linked lists in O(1)).
-task track
+task track, mark private
   suit t
   take signal, like signal t
 
@@ -1477,9 +1649,19 @@ task batch
     hook test, is-equal(flags.batch-depth, 1)
     hold
       fork test
-        hook test, is-equal(did-fail, false)
+        hook test, did-fail
         hold
-          flush-effects()
+          clear-pending-queue()
+        miss
+          fork
+            mark unsafe
+            flush-effects()
+
+          halt take
+            take flush-problem
+            save did-fail, true
+            save fail-note, call exception-message, bind problem, flush-problem
+            clear-pending-queue()
 
       save flags.batch-depth, 0
       save flags.batching, false
@@ -1491,9 +1673,8 @@ task batch
     hold halt failure, bind thing, fail-note
 
 # read signals in `body` without subscribing the running effect
-# to them (Solid untrack). The pause is put back as it was, so
-# an `untrack` inside another leaves the outer one paused. An
-# effect made in `body` still tracks its own reads (run-effect)
+# to them (Solid untrack). Exception-safe: always restores the
+# previous pause flag even when `body` halts.
 task untrack
   suit t
   take body, like task, like t
@@ -1501,22 +1682,58 @@ task untrack
 
   firm was-paused, flags.paused
   save flags.paused, true
-  firm result, body()
+  flex did-fail, false
+  flex fail-note, ''
+  flex out-box, like maybe t
+    make none
+
+  fork
+    mark unsafe
+    save out-box, make some, bind value, body()
+
+  halt take
+    take problem
+    save did-fail, true
+    save fail-note, call exception-message, bind problem, problem
+
   save flags.paused, was-paused
 
-  back result
+  fork test
+    hook test, did-fail
+    hold halt failure, bind thing, fail-note
+
+  sift out-box
+    case some
+      link value
+      back value
+    case none
+      halt failure, bind thing, 'untrack body produced no value'
 
 # run `body` once, untracked, for post-setup side effects (Solid
-# onMount). Does not re-run on signal change.
+# onMount). Exception-safe: always restores `flags.paused` even
+# when `body` halts.
 task on-mount
   take body, like task
 
   firm was-paused, flags.paused
   save flags.paused, true
+  flex did-fail, false
+  flex fail-note, ''
 
-  body()
+  fork
+    mark unsafe
+    body()
+
+  halt take
+    take problem
+    save did-fail, true
+    save fail-note, call exception-message, bind problem, problem
 
   save flags.paused, was-paused
+
+  fork test
+    hook test, did-fail
+    hold halt failure, bind thing, fail-note
 
 # create a lazy memoized derived signal (`computed t`) with
 # push-pull dirty propagation and equality cutoff. Does not
@@ -1590,6 +1807,11 @@ task make-computed
           back true
 
   flags.computeds.set(id, node)
+
+  on-cleanup
+    task dispose-owned-computed
+      call dispose-computed-node, bind node, node
+
   back comp
 
 # create an async reactive resource (`resource t`) linked to an

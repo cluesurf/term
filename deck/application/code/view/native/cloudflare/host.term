@@ -72,6 +72,9 @@ load @term/application/view/route-answer
   find answer-nothing
   find answer-failure
 
+load @term/application/report
+  find report-raise
+
 # Spawn one concurrent Suspense boundary resolver and flush its
 # XSS-safe out-of-order swap chunk the instant it settles.
 task spawn-suspense-boundary, mark private
@@ -98,13 +101,17 @@ task spawn-suspense-boundary, mark private
         like boolean
 
         flex html, ''
+        flex failed-status, 200
 
         fork
           mark unsafe
           save html, call boundary.resolve, wait true
+          save failed-status, page-status()
 
         halt take
           take problem
+          save failed-status, 500
+          report-raise('suspense/resolve', problem)
 
           fork
             mark unsafe
@@ -112,21 +119,32 @@ task spawn-suspense-boundary, mark private
 
           halt take
             take err-problem
-            read err-problem
+            report-raise('suspense/on-error', err-problem)
 
-            save html, ''
+            save html, '<div data-term-suspense="error" role="alert">Failed to load section</div>'
+
+        fork test
+          hook test, is-unequal(failed-status, 200)
+          hold
+            save html, '<meta name="term-stream-status" content="{failed-status}">{html}'
 
         fork test
           hook test, not(is-closed())
           hold
-            write-chunk(suspense-swap-chunk(boundary.id, html))
+            fork
+              mark unsafe
+              write-chunk(suspense-swap-chunk(boundary.id, html))
+
+            halt take
+              take write-err
+              report-raise('suspense/write', write-err)
 
         back true
 
 # Build a streaming HTML `response` that flushes `<head>` +
 # initial synchronous shell immediately in Chunk 1, resolves
-# pending Suspense boundaries concurrently out-of-order, and
-# closes with `</body></html>`.
+# pending Suspense boundaries concurrently out-of-order (bounded
+# by a 15s stream timeout), and closes with `</body></html>`.
 task build-streaming-page, mark private
   take status, like number
   take head-chunk, like text
@@ -167,16 +185,41 @@ task build-streaming-page, mark private
 
             halt take
               take spawn-err
-              read spawn-err
+              report-raise('suspense/spawn', spawn-err)
 
-          call stream-on-close
-            bind writer, writer
-            bind handler
-              task cancel-pending
-                like void
+              fork test
+                hook test, not(writer.closed)
+                hold
+                  stream-write
+                    writer
+                    suspense-swap-chunk(boundary.id, '<div data-term-suspense="error" role="alert">Failed to start section</div>')
+                  stream-flush(writer)
 
-                walk jobs
-                  take site, name job
+          flex timed-out, false
+
+          walk jobs
+            take site, name job
+
+            fork test
+              hook test, or(timed-out, writer.closed)
+              hold
+                fork
+                  mark unsafe
+                  job.cancel()
+
+                halt take
+                  take cancel-err
+                  read cancel-err
+              miss
+                fork
+                  mark unsafe
+                  firm done, job.wait-within(15000, wait true)
+                  read done
+
+                halt take
+                  take wait-err
+                  save timed-out, true
+                  report-raise('suspense/wait', wait-err)
 
                   fork
                     mark unsafe
@@ -185,15 +228,6 @@ task build-streaming-page, mark private
                   halt take
                     take cancel-err
                     read cancel-err
-
-          fork
-            mark unsafe
-            firm settled, wait-all(jobs, wait true)
-            settled
-
-          halt take
-            take wait-err
-            read wait-err
 
           fork test
             hook test, not(writer.closed)

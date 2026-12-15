@@ -192,6 +192,14 @@ load @term/base/text
   find starts-with
   find contains, name text-contains
   find trim
+  find to-lower-case
+  find replace-all
+
+load @term/compiler/compile/app-pipeline
+  find run-application-pipeline-for-env
+
+load @term/compiler/compile/app-safety
+  find safety-diagnostic
 
 load @term/base/list
   find get, name list-get
@@ -320,6 +328,10 @@ load ../testing/test-running
 load ../bundle/unit-writing
   find write-unit-bundle
   find unit-ask
+
+load ../bundle/bundle-targets
+  find is-client-hmr-module-path
+  find hmr-module-update-url
 
 # the home folder and a manifest's values: the small lane's
 # ports, where home.ts and manifest-name.ts were docked
@@ -4131,11 +4143,51 @@ task restart
 
   boot-spawn-server(run, next)
 
+# Run full-stack application-pipeline safety checks in dev mode
+# and broadcast any client/server boundary violations directly to
+# the HMR error overlay.
+task audit-boot-application-pipeline
+  take run, like boot-run
+  take program, like list, like statement
+  like boolean
+
+  flex app-label, run.bin-name
+
+  fork test, is-equal(app-label, '')
+    hold
+      save app-label, 'application'
+
+  firm pipeline-result
+    run-application-pipeline-for-env(program, app-label, run.env)
+
+  fork test, pipeline-result.safety.ok
+    hold back true
+
+  fork test, is-above(pipeline-result.safety.diagnostics.length, 0)
+    hold
+      firm first-diag, list-get(pipeline-result.safety.diagnostics, 0)
+
+      sift run.hmr
+        case some
+          link hub
+          hmr-hub-broadcast-error hub
+            run.entry
+            1
+            1
+            '[{first-diag.code}] {first-diag.message}'
+            ''
+        case none
+          void
+
+  back false
+
 # one rebuild of the dev loop: a failed rebuild prints its
 # problems and pushes a Shadow-DOM error overlay event over
-# `/__hmr` while leaving the running server up; a clean rebuild
-# restarts the server, waits for it to listen, and pushes
-# `clear-error` + `reload` immediately with zero polling delay.
+# `/__hmr` while leaving the running server up; client/view
+# `.term` edits rebuild the client bundle and push a live
+# `hmr-update` module patch without forcing a full reload; server
+# or entry edits restart the server and push `clear-error` +
+# `reload` immediately with zero polling delay.
 task rebuild
   take run, like boot-run
   take name, like text
@@ -4144,6 +4196,51 @@ task rebuild
   mark private
 
   flex started, now-instant().to-epoch-milliseconds()
+
+  # Fast path: client/view/island `.term` edit -> hot-update client
+  # modules via `hmr-hub-broadcast-module-update` without restarting
+  # the server or forcing a full page reload.
+  fork test, and(is-client-hmr-module-path(name), is-truthy(run.app-dir))
+    hold
+      sift run.hmr
+        case some
+          link hub
+          flex hmr-ok, false
+
+          fork
+            mark unsafe
+            firm app-path, text-of(run.app-dir)
+
+            build-client-bundle
+              make client-ask
+                bind entry, run.entry
+                bind app-dir, app-path
+                bind project-root, run.project-root
+                bind install-root, run.install-root
+                bind prod, false
+                bind source-map, true
+            write-build-id(app-path)
+            save hmr-ok, true
+
+          halt take
+            take problem
+            hmr-hub-broadcast-error(hub, name, 1, 1, problem.note, '')
+
+          fork test, hmr-ok
+            hold
+              flex updates, like list, like text
+                make list
+
+              updates.push(hmr-module-update-url(name))
+              hmr-hub-broadcast-module-update
+                hub
+                updates
+                now-instant().to-epoch-milliseconds()
+              report-typed
+                make-typed-item(make item-input, bind(glyph, 'info'), bind(kind, 'lifecycle'), bind(verb, 'hmr'), bind(subject, '{name} hot-updated'), bind(duration, subtract(now-instant().to-epoch-milliseconds(), started)), bind fields, no-item-fields())
+              back void
+        case none
+          void
 
   sift build-once(run)
     case some
@@ -4708,6 +4805,9 @@ task whole-plan
       not(cli)
       and(is-equal(run.env, 'node'), and(is-truthy(run.app-dir), boot-shell-in(emitted)))
     hold
+      fork test, not(audit-boot-application-pipeline(run, result.program))
+        hold back failed-plan()
+
       flex app-dir, text-of(run.app-dir)
       flex prod, boot-production()
 

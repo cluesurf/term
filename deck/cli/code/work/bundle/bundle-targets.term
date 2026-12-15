@@ -61,6 +61,14 @@ load @term/compiler/dev/unified-server
   find mime-type-for-path
   find normalize-request-path
 
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find node
+  find root-node
+  find parse-tolerant
+
 # One build-time violation refusing static HTML export for a
 # route.
 form static-route-violation
@@ -131,344 +139,620 @@ task normalize-bundle-target
 
   back lowered
 
-# Inspect a body snippet for private/session markers that cannot
-# be safely pre-rendered into shared public static HTML.
-task detect-private-marker, mark private
-  take lowered-text, like text
+# ---- AST-based static-export privacy & prerender analyzer ----
+# Collects real AST identifiers, directive pairs (`mark private`,
+# `cache private`, `cache live`), mutating HTTP verb tasks, and
+# call edges while completely ignoring comments and string
+# literals (eliminating raw `text-contains` false positives).
+form ast-audit-facts, mark shared
+  link private-reason, like text
+  link request-reason, like text
+  link mutating-verb, like text
+  link referenced-names, like list, like text
+
+task ast-node-name-text
+  mark private
+  mark roam
+  take target, like node
   like text
 
-  fork test, text-contains(lowered-text, 'mark private')
-    hold back 'route or loader declares `mark private`'
-  fork test
-    or
-      text-contains(lowered-text, 'cache private')
-      text-contains(lowered-text, 'cache \'private\'')
-      text-contains(lowered-text, 'cache: private')
-    hold back 'route declares private cache scope'
-  fork test, text-contains(lowered-text, 'private-loader')
+  sift target
+    case name
+      link parts
+      flex pieces, like list, like text
+        make list
+
+      walk parts
+        take part
+
+        sift part
+          case chunk
+            link text
+            pieces.push(text)
+          miss void
+
+      back list-join(pieces, '')
+    case chunk
+      link text
+      back text
+    case group
+      link nodes
+
+      fork test, is-above(nodes.length, 0)
+        hold back ast-node-name-text(list-get(nodes, 0))
+
+      back ''
+    miss back ''
+
+task ast-node-literal-text
+  mark private
+  mark roam
+  take target, like node
+  like text
+
+  sift target
+    case text
+      link parts
+      flex pieces, like list, like text
+        make list
+
+      walk parts
+        take part
+
+        sift part
+          case chunk
+            link text
+            pieces.push(text)
+          miss void
+
+      back list-join(pieces, '')
+    case group
+      link nodes
+
+      fork test, is-equal(nodes.length, 1)
+        hold back ast-node-literal-text(list-get(nodes, 0))
+
+      back ''
+    miss back ''
+
+task private-identifier-reason, mark private
+  take lowered, like text
+  like text
+
+  fork test, is-equal(lowered, 'private-loader')
     hold back 'route invokes a private loader'
   fork test
     or
-      text-contains(lowered-text, 'read-session')
-      text-contains(lowered-text, 'current-session')
-      text-contains(lowered-text, 'auth-session')
+      is-equal(lowered, 'read-session')
+      is-equal(lowered, 'current-session')
+      is-equal(lowered, 'auth-session')
     hold back 'route depends on user session state'
   fork test
     or
-      text-contains(lowered-text, 'session-user')
-      text-contains(lowered-text, 'require-session')
-      text-contains(lowered-text, 'authenticated-user')
+      is-equal(lowered, 'session-user')
+      is-equal(lowered, 'require-session')
+      is-equal(lowered, 'authenticated-user')
     hold back 'route depends on authenticated session identity'
   fork test
     or
-      text-contains(lowered-text, 'load-session')
-      text-contains(lowered-text, 'get-session')
+      is-equal(lowered, 'load-session')
+      is-equal(lowered, 'get-session')
     hold back 'route loads per-user session state'
 
   back ''
 
-# Inspect a body snippet for per-request cookies, headers, or
-# live-only markers.
-task detect-request-scoped-marker, mark private
-  take lowered-text, like text
+task request-identifier-reason, mark private
+  take lowered, like text
   like text
 
   fork test
     or
-      text-contains(lowered-text, 'read-cookie')
-      text-contains(lowered-text, 'set-cookie')
-      text-contains(lowered-text, 'request-cookie')
+      is-equal(lowered, 'read-cookie')
+      is-equal(lowered, 'set-cookie')
+      is-equal(lowered, 'request-cookie')
     hold back 'route depends on request cookies'
   fork test
     or
-      text-contains(lowered-text, 'request-header')
-      text-contains(lowered-text, 'request.headers')
-      text-contains(lowered-text, 'authorization')
+      is-equal(lowered, 'request-header')
+      is-equal(lowered, 'request.headers')
+      is-equal(lowered, 'authorization')
     hold back 'route inspects per-request HTTP headers'
   fork test
     or
-      text-contains(lowered-text, 'request-scoped')
-      text-contains(lowered-text, 'per-request')
-      text-contains(lowered-text, 'dynamic-only')
+      is-equal(lowered, 'request-scoped')
+      is-equal(lowered, 'per-request')
+      is-equal(lowered, 'dynamic-only')
     hold back 'route or loader is marked request-scoped'
   fork test
     or
-      text-contains(lowered-text, 'cache live')
-      text-contains(lowered-text, 'cache \'live\'')
-      text-contains(lowered-text, 'cache: live')
-    hold back 'route declares live non-static cache scope'
-  fork test, text-contains(lowered-text, 'csrf')
+      is-equal(lowered, 'csrf')
+      is-equal(lowered, 'verify-csrf')
+      is-equal(lowered, 'csrf-token')
     hold back 'route depends on per-request CSRF token state'
 
   back ''
 
-# Inspect a route block for mutating HTTP verbs unsupported by
-# static export.
-task detect-mutating-verb, mark private
-  take lowered-body, like text
+task scan-ast-facts
+  mark private
+  mark roam
+  take target, like node
+  take facts, like ast-audit-facts
+  like void
+
+  sift target
+    case group
+      link nodes
+
+      fork test, is-equal(nodes.length, 0)
+        hold back
+
+      firm head-name, to-lower-case(ast-node-name-text(list-get(nodes, 0)))
+
+      fork test, is-unequal(head-name, '')
+        hold
+          fork test, not(list-contains(facts.referenced-names, head-name))
+            hold
+              facts.referenced-names.push(head-name)
+
+          firm priv-hit, private-identifier-reason(head-name)
+
+          fork test, and(is-equal(facts.private-reason, ''), is-unequal(priv-hit, ''))
+            hold
+              save facts.private-reason, priv-hit
+
+          firm req-hit, request-identifier-reason(head-name)
+
+          fork test, and(is-equal(facts.request-reason, ''), is-unequal(req-hit, ''))
+            hold
+              save facts.request-reason, req-hit
+
+      # Check AST directives: `mark private`, `cache private`, `cache live`,
+      # and mutating HTTP verb handlers (`task post|put|patch|delete`).
+      fork test, is-above(nodes.length, 1)
+        hold
+          firm arg1-name, to-lower-case(ast-node-name-text(list-get(nodes, 1)))
+          firm arg1-lit, to-lower-case(ast-node-literal-text(list-get(nodes, 1)))
+
+          fork test, and(is-equal(head-name, 'mark'), is-equal(arg1-name, 'private'))
+            hold
+              fork test, is-equal(facts.private-reason, '')
+                hold
+                  save facts.private-reason, 'route or loader declares `mark private`'
+
+          fork test
+            and
+              is-equal(head-name, 'cache')
+              or(is-equal(arg1-name, 'private'), is-equal(arg1-lit, 'private'))
+            hold
+              fork test, is-equal(facts.private-reason, '')
+                hold
+                  save facts.private-reason, 'route declares private cache scope'
+
+          fork test
+            and
+              is-equal(head-name, 'cache')
+              or(is-equal(arg1-name, 'live'), is-equal(arg1-lit, 'live'))
+            hold
+              fork test, is-equal(facts.request-reason, '')
+                hold
+                  save facts.request-reason, 'route declares live non-static cache scope'
+
+          fork test, is-equal(head-name, 'task')
+            hold
+              fork test, is-equal(arg1-name, 'post')
+                hold
+                  save facts.mutating-verb, 'POST'
+              fork test, is-equal(arg1-name, 'put')
+                hold
+                  save facts.mutating-verb, 'PUT'
+              fork test, is-equal(arg1-name, 'patch')
+                hold
+                  save facts.mutating-verb, 'PATCH'
+              fork test, is-equal(arg1-name, 'delete')
+                hold
+                  save facts.mutating-verb, 'DELETE'
+
+      walk nodes
+        take child
+        scan-ast-facts(child, facts)
+
+    case name
+      firm lowered, to-lower-case(ast-node-name-text(target))
+
+      fork test, is-unequal(lowered, '')
+        hold
+          fork test, not(list-contains(facts.referenced-names, lowered))
+            hold
+              facts.referenced-names.push(lowered)
+
+          firm priv-hit, private-identifier-reason(lowered)
+
+          fork test, and(is-equal(facts.private-reason, ''), is-unequal(priv-hit, ''))
+            hold
+              save facts.private-reason, priv-hit
+
+          firm req-hit, request-identifier-reason(lowered)
+
+          fork test, and(is-equal(facts.request-reason, ''), is-unequal(req-hit, ''))
+            hold
+              save facts.request-reason, req-hit
+
+    case text
+      # Ignore plain string literal contents so display strings
+      # mentioning `mark private` or `read-session` never trigger
+      # false positives; still inspect executable interpolations.
+      link parts
+
+      walk parts
+        take part
+
+        sift part
+          case interpolation
+            link group
+
+            sift group
+              case some
+                link inner
+                scan-ast-facts(inner, facts)
+              case none
+                void
+          miss void
+
+    case interpolation
+      link group
+
+      sift group
+        case some
+          link inner
+          scan-ast-facts(inner, facts)
+        case none
+          void
+
+    miss void
+
+task make-empty-audit-facts, mark private
+  like ast-audit-facts
+
+  back
+    make ast-audit-facts
+      bind private-reason, ''
+      bind request-reason, ''
+      bind mutating-verb, ''
+      bind referenced-names, make list
+
+task resolve-helper-private-reason
+  mark private
+  mark roam
+  take helper-name, like text
+  take helper-facts
+    like hash
+      like text
+      like ast-audit-facts
+  take visited, like list, like text
   like text
 
-  walk split(lowered-body, '\n')
-    take raw-line, like text
-    firm trimmed, trim(raw-line)
-    fork test, or(is-equal(trimmed, 'task post'), starts-with(trimmed, 'task post '))
-      hold back 'POST'
-    fork test, or(is-equal(trimmed, 'task put'), starts-with(trimmed, 'task put '))
-      hold back 'PUT'
-    fork test, or(is-equal(trimmed, 'task patch'), starts-with(trimmed, 'task patch '))
-      hold back 'PATCH'
-    fork test
-      or(is-equal(trimmed, 'task delete'), starts-with(trimmed, 'task delete '))
-      hold back 'DELETE'
+  fork test, or(not(hash-has(helper-facts, helper-name)), list-contains(visited, helper-name))
+    hold back ''
+
+  firm next-visited, visited.copy()
+
+  next-visited.push(helper-name)
+
+  firm facts, helper-facts.get(helper-name)
+
+  fork test, is-unequal(facts.private-reason, '')
+    hold back facts.private-reason
+
+  walk facts.referenced-names
+    take callee
+    firm nested, resolve-helper-private-reason(callee, helper-facts, next-visited)
+
+    fork test, is-unequal(nested, '')
+      hold back nested
 
   back ''
 
-# Collect top-level `task <name>` bodies so a route calling a
-# private or request-scoped helper loader is caught at build
-# time.
-task collect-helper-bodies, mark private
-  take source-text, like text
-  like hash
-    like text
-    like text
-
-  flex bodies
+task resolve-helper-request-reason
+  mark private
+  mark roam
+  take helper-name, like text
+  take helper-facts
     like hash
       like text
-      like text
-    make hash
-  flex current-name, ''
-  flex current-lines, like list, like text
-    make list
+      like ast-audit-facts
+  take visited, like list, like text
+  like text
 
-  walk split(source-text, '\n')
-    take raw-line, like text
-    firm trimmed, trim(raw-line)
-    firm is-top-level
-      and
-        not(starts-with(raw-line, ' '))
-        is-unequal(trimmed, '')
-        not(starts-with(trimmed, '#'))
+  fork test, or(not(hash-has(helper-facts, helper-name)), list-contains(visited, helper-name))
+    hold back ''
 
-    fork test, is-top-level
-      hold
-        fork test, is-unequal(current-name, '')
-          hold
-            hash-set bodies, current-name, to-lower-case(list-join(current-lines, '\n'))
+  firm next-visited, visited.copy()
 
-            save current-name, ''
-            save current-lines, make list
+  next-visited.push(helper-name)
 
-        fork test, starts-with(trimmed, 'task ')
-          hold
-            firm after-task, trim(substring(trimmed, 5))
-            firm space-at, index-of(after-task, ' ', 0)
-            flex task-name, after-task
+  firm facts, helper-facts.get(helper-name)
 
-            fork test, is-minimum(space-at, 0)
-              hold
-                save task-name, substring(after-task, 0, space-at)
+  fork test, is-unequal(facts.request-reason, '')
+    hold back facts.request-reason
 
-            save current-name, to-lower-case(task-name)
-            save current-lines, make list
+  walk facts.referenced-names
+    take callee
+    firm nested, resolve-helper-request-reason(callee, helper-facts, next-visited)
 
-            current-lines.push(raw-line)
-      miss
-        fork test, is-unequal(current-name, '')
-          hold
-            current-lines.push(raw-line)
+    fork test, is-unequal(nested, '')
+      hold back nested
 
-  fork test, is-unequal(current-name, '')
-    hold
-      hash-set(bodies, current-name, to-lower-case(list-join(current-lines, '\n')))
+  back ''
 
-  back bodies
+form violation-collector, mark shared
+  link violations, like list, like static-route-violation
 
-task audit-one-static-route, mark private
+task audit-one-ast-route
+  mark private
+  mark roam
   take route-path, like text
-  take route-body, like text
-  take helper-bodies
+  take facts, like ast-audit-facts
+  take helper-facts
     like hash
       like text
-      like text
+      like ast-audit-facts
   take has-path-enumerator, like boolean
-  take violations, like list, like static-route-violation
+  take collector, like violation-collector
   like void
 
-  firm lowered, to-lower-case(route-body)
-  firm private-hit, detect-private-marker(lowered)
-
-  fork test, is-unequal(private-hit, '')
+  fork test, is-unequal(facts.private-reason, '')
     hold
-      violations.push
+      collector.violations.push
         make static-route-violation
           bind route, route-path
           bind reason, 'private-loader'
-          bind detail, private-hit
+          bind detail, facts.private-reason
 
-  firm request-hit, detect-request-scoped-marker(lowered)
-
-  fork test, is-unequal(request-hit, '')
+  fork test, is-unequal(facts.request-reason, '')
     hold
-      violations.push
+      collector.violations.push
         make static-route-violation
           bind route, route-path
           bind reason, 'request-scoped-loader'
-          bind detail, request-hit
+          bind detail, facts.request-reason
 
-  firm mutating-verb, detect-mutating-verb(lowered)
-
-  fork test, is-unequal(mutating-verb, '')
+  fork test, is-unequal(facts.mutating-verb, '')
     hold
-      violations.push
+      collector.violations.push
         make static-route-violation
           bind route, route-path
           bind reason, 'mutating-handler'
-          bind detail, 'static export cannot host HTTP {mutating-verb} handler'
+          bind detail, 'static export cannot host HTTP {facts.mutating-verb} handler'
 
   fork test
     and
       or(text-contains(route-path, '/:'), text-contains(route-path, '/*'))
       not(has-path-enumerator)
     hold
-      violations.push
+      collector.violations.push
         make static-route-violation
           bind route, route-path
           bind reason, 'unenumerated-dynamic-route'
           bind detail
             'dynamic route {route-path} requires a static-paths enumerator for static export'
 
-  # Check 1-hop helper loaders invoked by this route so hidden
-  # session or private loaders cannot bypass static-export
-  # refusal.
-  walk hash-entries(helper-bodies)
-    take entry, like pair, like text, like text
-    firm helper-name, entry.first
-    firm helper-body, entry.second
+  # Multi-hop AST call-graph taint check over helper loaders.
+  flex empty-visited, like list, like text
+    make list
 
-    fork test, and(is-unequal(helper-name, ''), text-contains(lowered, helper-name))
+  walk facts.referenced-names
+    take callee
+
+    fork test, hash-has(helper-facts, callee)
       hold
-        firm helper-private, detect-private-marker(helper-body)
+        firm helper-priv, resolve-helper-private-reason(callee, helper-facts, empty-visited)
 
-        fork test, is-unequal(helper-private, '')
+        fork test, is-unequal(helper-priv, '')
           hold
-            violations.push
+            collector.violations.push
               make static-route-violation
                 bind route, route-path
                 bind reason, 'private-loader'
-                bind detail, 'calls loader `{helper-name}` ({helper-private})'
+                bind detail, 'calls loader `{callee}` ({helper-priv})'
 
-        firm helper-request, detect-request-scoped-marker(helper-body)
+        firm helper-req, resolve-helper-request-reason(callee, helper-facts, empty-visited)
 
-        fork test, is-unequal(helper-request, '')
+        fork test, is-unequal(helper-req, '')
           hold
-            violations.push
+            collector.violations.push
               make static-route-violation
                 bind route, route-path
                 bind reason, 'request-scoped-loader'
-                bind detail, 'calls loader `{helper-name}` ({helper-request})'
+                bind detail, 'calls loader `{callee}` ({helper-req})'
 
-# Build-time fail-closed audit for
-# `term bundle --target static`: refuses any route whose handler
-# or loader depends on private, session, cookie, header,
-# request-scoped, mutating, or unenumerated dynamic runtime
-# state.
-task audit-static-routes-source
+# Build-time fail-closed AST audit for
+# `term bundle --target static`: parses the source into a real
+# Term syntax tree (ignoring comments and plain string literals)
+# and refuses any route whose AST or transitive helper call graph
+# depends on private, session, cookie, header, request-scoped,
+# mutating, or unenumerated dynamic runtime state.
+task audit-static-routes-source, mark roam
   take source-text, like text
   like static-audit-result
 
-  firm lowered-all, to-lower-case(source-text)
-  firm has-path-enumerator
-    or
-      text-contains(lowered-all, 'static-paths')
-      text-contains(lowered-all, 'prerender-paths')
-      text-contains(lowered-all, 'enumerate-paths')
-  firm helper-bodies, collect-helper-bodies(source-text)
+  firm parsed
+    parse-tolerant
+      make token-source
+        bind file, 'static-audit.term'
+        bind text, source-text
+  flex top-nodes, like list, like node
+    make list
+
+  sift parsed.tree
+    case root
+      link nodes
+      save top-nodes, nodes
+
+  flex helper-facts
+    like hash
+      like text
+      like ast-audit-facts
+    make hash
+  flex has-path-enumerator, false
+  flex route-paths, like list, like text
+    make list
+  flex route-nodes, like list, like node
+    make list
+
+  walk top-nodes
+    take top
+
+    sift top
+      case group
+        link nodes
+
+        fork test, is-above(nodes.length, 1)
+          hold
+            firm head-name, to-lower-case(ast-node-name-text(list-get(nodes, 0)))
+            firm second-raw, ast-node-name-text(list-get(nodes, 1))
+            firm second-lower, to-lower-case(second-raw)
+
+            fork test, is-equal(head-name, 'task')
+              hold
+                fork test
+                  or
+                    is-equal(second-lower, 'static-paths')
+                    is-equal(second-lower, 'prerender-paths')
+                    is-equal(second-lower, 'enumerate-paths')
+                  hold
+                    save has-path-enumerator, true
+
+                firm facts, make-empty-audit-facts()
+                scan-ast-facts(top, facts)
+                hash-set(helper-facts, second-lower, facts)
+
+            fork test, and(is-equal(head-name, 'hook'), starts-with(second-raw, '/'))
+              hold
+                firm normalized, normalize-request-path(second-raw)
+                route-paths.push(normalized)
+                route-nodes.push(top)
+      miss void
 
   flex static-routes, like list, like text
     make list
-  flex violations, like list, like static-route-violation
-    make list
-  flex current-route, ''
-  flex current-lines, like list, like text
-    make list
+  firm collector, make violation-collector, bind violations, make list
+  flex idx, 0
 
-  walk split(source-text, '\n')
-    take raw-line, like text
-    firm trimmed, trim(raw-line)
-    fork test, starts-with(trimmed, 'hook /')
-      hold
-        fork test, is-unequal(current-route, '')
-          hold
-            audit-one-static-route current-route
-              list-join(current-lines, '\n')
-              helper-bodies
-              has-path-enumerator
-              violations
+  walk test
+    hook test, is-below(idx, route-paths.length)
+    hook hold
+      firm r-path, list-get(route-paths, idx)
+      firm r-node, list-get(route-nodes, idx)
 
-        firm after-hook, trim(substring(trimmed, 5))
-        firm space-at, index-of(after-hook, ' ', 0)
-        flex route-path, after-hook
+      fork test, not(list-contains(static-routes, r-path))
+        hold
+          static-routes.push(r-path)
 
-        fork test, is-minimum(space-at, 0)
-          hold
-            save route-path, substring(after-hook, 0, space-at)
+      firm r-facts, make-empty-audit-facts()
+      scan-ast-facts(r-node, r-facts)
+      audit-one-ast-route(r-path, r-facts, helper-facts, has-path-enumerator, collector)
 
-        save current-route, normalize-request-path(route-path)
+      save idx, add(idx, 1)
 
-        fork test, not(list-contains(static-routes, current-route))
-          hold
-            static-routes.push(current-route)
-
-        save current-lines, make list
-        current-lines.push(raw-line)
-
-        turn next
-
-    fork test, is-unequal(current-route, '')
-      hold
-        fork test
-          and
-            not(starts-with(raw-line, ' '))
-            is-unequal(trimmed, '')
-            not(starts-with(trimmed, '#'))
-          hold
-            audit-one-static-route current-route
-              list-join(current-lines, '\n')
-              helper-bodies
-              has-path-enumerator
-              violations
-
-            save current-route, ''
-            save current-lines, make list
-          miss
-            current-lines.push(raw-line)
-
-  fork test, is-unequal(current-route, '')
-    hold
-      audit-one-static-route current-route
-        list-join(current-lines, '\n')
-        helper-bodies
-        has-path-enumerator
-        violations
-
-  # If the file has no explicit `hook /...` declarations, still
-  # audit the whole file for private/session/request-scoped
-  # markers before allowing static export.
+  # If the file has no explicit `hook /...` declarations, audit
+  # the parsed top-level AST before allowing static export.
   fork test, is-equal(static-routes.length, 0)
     hold
-      audit-one-static-route '/'
-        source-text
-        helper-bodies
-        has-path-enumerator
-        violations
+      firm whole-facts, make-empty-audit-facts()
+
+      walk top-nodes
+        take top
+        scan-ast-facts(top, whole-facts)
+
+      audit-one-ast-route('/', whole-facts, helper-facts, has-path-enumerator, collector)
       static-routes.push('/')
 
   back
     make static-audit-result
-      bind ok, is-equal(violations.length, 0)
+      bind ok, is-equal(collector.violations.length, 0)
       bind static-routes, static-routes
-      bind violations, violations
+      bind violations, collector.violations
+
+# Extract static prerenderable HTML content from a parsed `hook`
+# AST block (returning the first static literal returned by
+# `back` or rendered view content).
+task extract-ast-return-html
+  mark private
+  mark roam
+  take target, like node
+  like text
+
+  sift target
+    case group
+      link nodes
+
+      fork test, is-above(nodes.length, 1)
+        hold
+          firm head-name, to-lower-case(ast-node-name-text(list-get(nodes, 0)))
+
+          fork test, is-equal(head-name, 'back')
+            hold
+              firm lit, ast-node-literal-text(list-get(nodes, 1))
+
+              fork test, is-unequal(lit, '')
+                hold back lit
+
+      walk nodes
+        take child
+        firm nested, extract-ast-return-html(child)
+
+        fork test, is-unequal(nested, '')
+          hold back nested
+    miss void
+
+  back ''
+
+# Prerender every static `hook /...` route in `source-text` from
+# its parsed AST into a map of `route-path -> SSR HTML fragment`.
+task prerender-static-routes-from-source, mark roam
+  take source-text, like text
+  like hash
+    like text
+    like text
+
+  firm parsed
+    parse-tolerant
+      make token-source
+        bind file, 'static-prerender.term'
+        bind text, source-text
+  flex rendered
+    like hash
+      like text
+      like text
+    make hash
+
+  sift parsed.tree
+    case root
+      link nodes
+
+      walk nodes
+        take top
+
+        sift top
+          case group
+            link nodes, name children
+
+            fork test, is-above(children.length, 1)
+              hold
+                firm head-name, to-lower-case(ast-node-name-text(list-get(children, 0)))
+                firm second-raw, ast-node-name-text(list-get(children, 1))
+
+                fork test, and(is-equal(head-name, 'hook'), starts-with(second-raw, '/'))
+                  hold
+                    firm normalized, normalize-request-path(second-raw)
+                    firm fragment, extract-ast-return-html(top)
+
+                    fork test, is-unequal(fragment, '')
+                      hold
+                        hash-set(rendered, normalized, fragment)
+          miss void
+
+  back rendered
 
 task sanitize-rust-crate-name, mark private
   take app-name, like text
@@ -565,13 +849,17 @@ task plan-node-bundle
 
   server-lines.push '// GENERATED by `term bundle --target node`. Standalone ESM production server.'
   server-lines.push('import \{ createServer \} from "node:http"')
-  server-lines.push('import \{ existsSync, readFileSync \} from "node:fs"')
-  server-lines.push('import \{ extname, join, resolve \} from "node:path"')
+  server-lines.push('import \{ existsSync, readFileSync, realpathSync, statSync \} from "node:fs"')
+  server-lines.push('import \{ extname, join, resolve, sep \} from "node:path"')
+  server-lines.push('import \{ Readable \} from "node:stream"')
   server-lines.push('import \{ fileURLToPath \} from "node:url"')
   server-lines.push('import * as app from "./app.mjs"')
   server-lines.push('')
   server-lines.push 'const rootDirectory = fileURLToPath(new URL(".", import.meta.url))'
-  server-lines.push('const publicBaseDirectory = join(rootDirectory, "public", "base")')
+  server-lines.push('const publicBaseDirectory = resolve(join(rootDirectory, "public", "base"))')
+  server-lines.push 'const publicBaseRealDirectory = existsSync(publicBaseDirectory) ? realpathSync(publicBaseDirectory) : publicBaseDirectory'
+  server-lines.push 'const publicBasePrefix = publicBaseRealDirectory.endsWith(sep) ? publicBaseRealDirectory : publicBaseRealDirectory + sep'
+  server-lines.push('const maximumRequestBodyBytes = Number(process.env.TERM_MAX_BODY_BYTES ?? "16777216")')
   server-lines.push('const port = Number(process.env.PORT ?? "3000")')
   server-lines.push('const host = process.env.HOST ?? "0.0.0.0"')
   server-lines.push('')
@@ -592,35 +880,81 @@ task plan-node-bundle
   server-lines.push('')
   server-lines.push('const server = createServer(async (incoming, outgoing) => \{')
   server-lines.push('  const rawUrl = incoming.url ?? "/"')
-  server-lines.push '  const url = new URL(rawUrl, `http://$\{incoming.headers.host ?? "localhost"\}`)'
+  server-lines.push('  const rawHost = String(incoming.headers.host ?? "localhost")')
+  server-lines.push '  if (!rawUrl.startsWith("/") || rawUrl.startsWith("//") || /[\r\n\0\s@\/\\\\]/.test(rawHost)) \{'
+  server-lines.push('    outgoing.writeHead(400, \{ "content-type": "text/plain; charset=UTF-8" \})')
+  server-lines.push('    outgoing.end("Bad Request")')
+  server-lines.push('    return')
+  server-lines.push('  \}')
+  server-lines.push('  let url')
+  server-lines.push('  try \{')
+  server-lines.push '    url = new URL(rawUrl, `http://$\{rawHost\}`)'
+  server-lines.push('  \} catch \{')
+  server-lines.push('    outgoing.writeHead(400, \{ "content-type": "text/plain; charset=UTF-8" \})')
+  server-lines.push('    outgoing.end("Bad Request")')
+  server-lines.push('    return')
+  server-lines.push('  \}')
   server-lines.push '  if ((incoming.method === "GET" || incoming.method === "HEAD") && url.pathname.startsWith("/base/")) \{'
-  server-lines.push('    const relativeAsset = url.pathname.slice(6)')
-  server-lines.push '    if (!relativeAsset.includes("..") && !relativeAsset.includes("\\\\")) \{'
-  server-lines.push '      const filePath = resolve(publicBaseDirectory, relativeAsset)'
-  server-lines.push '      if (filePath.startsWith(publicBaseDirectory) && existsSync(filePath)) \{'
-  server-lines.push '        const contentType = mimeTypes[extname(filePath).toLowerCase()] ?? "application/octet-stream"'
-  server-lines.push('        const body = readFileSync(filePath)')
-  server-lines.push('        outgoing.writeHead(200, \{')
-  server-lines.push('          "content-type": contentType,')
-  server-lines.push('          "cache-control": "public, max-age=31536000, immutable",')
-  server-lines.push('        \})')
-  server-lines.push '        outgoing.end(incoming.method === "HEAD" ? undefined : body)'
-  server-lines.push('        return')
+  server-lines.push('    let relativeAsset = ""')
+  server-lines.push('    try \{')
+  server-lines.push('      relativeAsset = decodeURIComponent(url.pathname.slice(6))')
+  server-lines.push('    \} catch \{')
+  server-lines.push('      outgoing.writeHead(400, \{ "content-type": "text/plain; charset=UTF-8" \})')
+  server-lines.push('      outgoing.end("Bad Request")')
+  server-lines.push('      return')
+  server-lines.push('    \}')
+  server-lines.push '    if (relativeAsset.length > 0 && !relativeAsset.startsWith("/") && !relativeAsset.includes("..") && !relativeAsset.includes("\\\\") && !relativeAsset.includes("\\0")) \{'
+  server-lines.push '      const candidatePath = resolve(publicBaseRealDirectory, relativeAsset)'
+  server-lines.push '      if (candidatePath.startsWith(publicBasePrefix) && existsSync(candidatePath)) \{'
+  server-lines.push('        try \{')
+  server-lines.push('          const realFilePath = realpathSync(candidatePath)')
+  server-lines.push('          if (realFilePath.startsWith(publicBasePrefix) && statSync(realFilePath).isFile()) \{')
+  server-lines.push '            const contentType = mimeTypes[extname(realFilePath).toLowerCase()] ?? "application/octet-stream"'
+  server-lines.push('            const body = readFileSync(realFilePath)')
+  server-lines.push('            outgoing.writeHead(200, \{')
+  server-lines.push('              "content-type": contentType,')
+  server-lines.push('              "cache-control": "public, max-age=31536000, immutable",')
+  server-lines.push('            \})')
+  server-lines.push '            outgoing.end(incoming.method === "HEAD" ? undefined : body)'
+  server-lines.push('            return')
+  server-lines.push('          \}')
+  server-lines.push('        \} catch \{\}')
   server-lines.push('      \}')
   server-lines.push('    \}')
   server-lines.push('  \}')
   server-lines.push('  const chunks = []')
+  server-lines.push('  let totalBodyBytes = 0')
   server-lines.push('  if (incoming.method !== "GET" && incoming.method !== "HEAD") \{')
-  server-lines.push('    for await (const chunk of incoming) chunks.push(chunk)')
+  server-lines.push('    const declaredLength = Number(incoming.headers["content-length"] ?? "NaN")')
+  server-lines.push('    if (maximumRequestBodyBytes > 0 && Number.isFinite(declaredLength) && declaredLength > maximumRequestBodyBytes) \{')
+  server-lines.push('      outgoing.writeHead(413, \{ "content-type": "text/plain; charset=UTF-8" \})')
+  server-lines.push('      outgoing.end("Payload Too Large")')
+  server-lines.push('      return')
+  server-lines.push('    \}')
+  server-lines.push('    for await (const chunk of incoming) \{')
+  server-lines.push('      const piece = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)')
+  server-lines.push('      totalBodyBytes += piece.byteLength')
+  server-lines.push('      if (maximumRequestBodyBytes > 0 && totalBodyBytes > maximumRequestBodyBytes) \{')
+  server-lines.push('        outgoing.writeHead(413, \{ "content-type": "text/plain; charset=UTF-8" \})')
+  server-lines.push('        outgoing.end("Payload Too Large")')
+  server-lines.push('        return')
+  server-lines.push('      \}')
+  server-lines.push('      chunks.push(piece)')
+  server-lines.push('    \}')
   server-lines.push('  \}')
   server-lines.push '  const requestInit = \{ method: incoming.method ?? "GET", headers: incoming.headers \}'
-  server-lines.push('  if (chunks.length > 0) requestInit.body = Buffer.concat(chunks)')
+  server-lines.push('  if (chunks.length > 0) requestInit.body = Buffer.concat(chunks, totalBodyBytes)')
   server-lines.push '  const response = await worker.fetch(new Request(url, requestInit))'
   server-lines.push('  const headers = \{\}')
-  server-lines.push '  response.headers.forEach((value, key) => \{ headers[key] = value \})'
+  server-lines.push '  response.headers.forEach((value, key) => \{ if (key.toLowerCase() !== "set-cookie") headers[key] = value \})'
+  server-lines.push('  const setCookies = typeof response.headers.getSetCookie === "function" ? response.headers.getSetCookie() : []')
+  server-lines.push('  if (setCookies.length > 0) headers["set-cookie"] = setCookies')
   server-lines.push('  outgoing.writeHead(response.status, headers)')
-  server-lines.push('  const buffer = Buffer.from(await response.arrayBuffer())')
-  server-lines.push('  outgoing.end(incoming.method === "HEAD" ? undefined : buffer)')
+  server-lines.push('  if (incoming.method === "HEAD" || !response.body) \{')
+  server-lines.push('    outgoing.end()')
+  server-lines.push('    return')
+  server-lines.push('  \}')
+  server-lines.push('  Readable.fromWeb(response.body).pipe(outgoing)')
   server-lines.push('\})')
   server-lines.push('')
   server-lines.push('server.listen(port, host)')
@@ -638,11 +972,14 @@ task plan-node-bundle
       bind verdict, 'Bundled standalone Node ESM server'
       bind artifacts, artifacts
 
-# Plan self-contained Rust crate with embedded `/base/` static
-# assets and zero Node runtime dependency (`dist/rust/`).
+# Plan self-contained multi-core Rust crate (`hyper` + `tokio` +
+# `rustls`) compiling actual Term routes, SSR, APIs, and DB code
+# into `src/app.rs` alongside embedded `/base/` static assets
+# with zero external runtime dependency (`dist/rust/`).
 task plan-rust-bundle
   take app-name, like text
   take asset-entries, like list, like text
+  take compiled-app-rust, like text, fall ''
   like bundle-plan
 
   firm crate-name, sanitize-rust-crate-name(app-name)
@@ -652,11 +989,22 @@ task plan-rust-bundle
   flex cargo-lines, like list, like text
     make list
 
-  cargo-lines.push '# GENERATED by `term bundle --target rust`. Self-contained crate with zero Node dependency.'
+  cargo-lines.push '# GENERATED by `term bundle --target rust`. Multi-core hyper + rustls crate compiling Term routes, SSR, and APIs.'
   cargo-lines.push('[package]')
   cargo-lines.push('name = "{crate-name}"')
   cargo-lines.push('version = "0.1.0"')
   cargo-lines.push('edition = "2021"')
+  cargo-lines.push('')
+  cargo-lines.push('[dependencies]')
+  cargo-lines.push('tokio = \{ version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync"] \}')
+  cargo-lines.push('hyper = \{ version = "1", features = ["server", "http1"] \}')
+  cargo-lines.push('hyper-util = \{ version = "0.1", features = ["tokio"] \}')
+  cargo-lines.push('http-body-util = "0.1"')
+  cargo-lines.push('bytes = "1"')
+  cargo-lines.push('futures-util = "0.3"')
+  cargo-lines.push('rustls = \{ version = "0.23", default-features = false, features = ["ring", "std", "tls12"] \}')
+  cargo-lines.push('tokio-rustls = "0.26"')
+  cargo-lines.push('rustls-pemfile = "2"')
   cargo-lines.push('')
   cargo-lines.push('[profile.release]')
   cargo-lines.push('lto = true')
@@ -704,63 +1052,128 @@ task plan-rust-bundle
       bind relative-path, 'src/assets.rs'
       bind content, list-join(asset-lines, '\n')
 
+  flex app-rs-content, compiled-app-rust
+
+  fork test, is-equal(trim(app-rs-content), '')
+    hold
+      flex default-app-lines, like list, like text
+        make list
+
+      default-app-lines.push '// Compiled Term application module (`src/app.rs`).'
+      default-app-lines.push 'pub fn dispatch_compiled_route(method: &str, path: &str, _query: &str, _body: &[u8]) -> (u16, &\'static str, Vec<u8>) \{'
+      default-app-lines.push '    if method == "GET" && path == "/health" \{'
+      default-app-lines.push '        return (200, "text/plain; charset=UTF-8", b"ok".to_vec());'
+      default-app-lines.push '    \}'
+      default-app-lines.push '    (404, "text/plain; charset=UTF-8", b"Not Found".to_vec())'
+      default-app-lines.push '\}'
+      default-app-lines.push('')
+      save app-rs-content, list-join(default-app-lines, '\n')
+
+  artifacts.push
+    make bundle-artifact
+      bind relative-path, 'src/app.rs'
+      bind content, app-rs-content
+
   flex main-lines, like list, like text
     make list
 
-  main-lines.push '// GENERATED by `term bundle --target rust`. Zero-Node HTTP server serving embedded `/base/` assets.'
+  main-lines.push '// GENERATED by `term bundle --target rust`. Multi-core Tokio + hyper + rustls server.'
+  main-lines.push('#![allow(dead_code, unused_imports, unused_variables)]')
   main-lines.push('mod assets;')
+  main-lines.push('mod app;')
   main-lines.push('')
+  main-lines.push('use bytes::Bytes;')
+  main-lines.push('use http_body_util::\{BodyExt, Full\};')
+  main-lines.push('use hyper::header::\{CACHE_CONTROL, CONTENT_TYPE\};')
+  main-lines.push('use hyper::server::conn::http1;')
+  main-lines.push('use hyper::service::service_fn;')
+  main-lines.push('use hyper::\{Request, Response, StatusCode\};')
+  main-lines.push('use hyper_util::rt::TokioIo;')
+  main-lines.push('use std::convert::Infallible;')
   main-lines.push('use std::env;')
-  main-lines.push('use std::io::\{Read, Write\};')
-  main-lines.push('use std::net::\{TcpListener, TcpStream\};')
+  main-lines.push('use std::fs::File;')
+  main-lines.push('use std::io::BufReader;')
+  main-lines.push('use std::sync::Arc;')
+  main-lines.push('use tokio::net::TcpListener;')
+  main-lines.push('use tokio_rustls::TlsAcceptor;')
   main-lines.push('')
-  main-lines.push('fn handle_connection(mut stream: TcpStream) \{')
-  main-lines.push('    let mut buffer = [0_u8; 8192];')
-  main-lines.push('    let read_count = match stream.read(&mut buffer) \{')
-  main-lines.push('        Ok(count) if count > 0 => count,')
-  main-lines.push('        _ => return,')
-  main-lines.push('    \};')
-  main-lines.push '    let request_text = String::from_utf8_lossy(&buffer[..read_count]);'
-  main-lines.push('    let first_line = request_text.lines().next().unwrap_or("");')
-  main-lines.push('    let mut parts = first_line.split_whitespace();')
-  main-lines.push('    let _method = parts.next().unwrap_or("GET");')
-  main-lines.push('    let raw_path = parts.next().unwrap_or("/");')
-  main-lines.push('    let path = raw_path.split(\'?\').next().unwrap_or("/");')
+  main-lines.push('fn load_tls_acceptor() -> Option<TlsAcceptor> \{')
+  main-lines.push('    let cert_path = env::var("TLS_CERT_PATH").ok()?;')
+  main-lines.push('    let key_path = env::var("TLS_KEY_PATH").ok()?;')
+  main-lines.push('    let cert_file = File::open(cert_path).ok()?;')
+  main-lines.push('    let key_file = File::open(key_path).ok()?;')
+  main-lines.push('    let certs: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(cert_file)).filter_map(Result::ok).collect();')
+  main-lines.push('    let key = rustls_pemfile::private_key(&mut BufReader::new(key_file)).ok()??;')
+  main-lines.push('    let config = rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(certs, key).ok()?;')
+  main-lines.push('    Some(TlsAcceptor::from(Arc::new(config)))')
+  main-lines.push('\}')
   main-lines.push('')
-  main-lines.push('    if let Some(asset) = assets::lookup_asset(path) \{')
-  main-lines.push('        let header = format!(')
-  main-lines.push '            "HTTP/1.1 200 OK\\r\\nContent-Type: \{\}\\r\\nCache-Control: public, max-age=31536000, immutable\\r\\nContent-Length: \{\}\\r\\nConnection: close\\r\\n\\r\\n",'
-  main-lines.push('            asset.content_type,')
-  main-lines.push('            asset.bytes.len()')
-  main-lines.push('        );')
-  main-lines.push('        let _ = stream.write_all(header.as_bytes());')
-  main-lines.push('        let _ = stream.write_all(asset.bytes);')
-  main-lines.push('        return;')
+  main-lines.push('async fn handle_request(req: Request<hyper::body::Incoming>) -> Result<Response<Full<Bytes>>, Infallible> \{')
+  main-lines.push('    let method = req.method().as_str().to_string();')
+  main-lines.push('    let path = req.uri().path().to_string();')
+  main-lines.push('    let query = req.uri().query().unwrap_or("").to_string();')
+  main-lines.push('')
+  main-lines.push('    if (method == "GET" || method == "HEAD") && path.starts_with("/base/") \{')
+  main-lines.push('        if let Some(asset) = assets::lookup_asset(&path) \{')
+  main-lines.push('            let payload = if method == "HEAD" \{ Bytes::new() \} else \{ Bytes::from_static(asset.bytes) \};')
+  main-lines.push('            let reply = Response::builder()')
+  main-lines.push('                .status(StatusCode::OK)')
+  main-lines.push('                .header(CONTENT_TYPE, asset.content_type)')
+  main-lines.push('                .header(CACHE_CONTROL, "public, max-age=31536000, immutable")')
+  main-lines.push('                .body(Full::new(payload))')
+  main-lines.push('                .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())));')
+  main-lines.push('            return Ok(reply);')
+  main-lines.push('        \}')
   main-lines.push('    \}')
   main-lines.push('')
   main-lines.push('    if path == "/health" \{')
-  main-lines.push('        let body = b"ok";')
-  main-lines.push '        let header = format!("HTTP/1.1 200 OK\\r\\nContent-Type: text/plain; charset=UTF-8\\r\\nContent-Length: \{\}\\r\\nConnection: close\\r\\n\\r\\n", body.len());'
-  main-lines.push('        let _ = stream.write_all(header.as_bytes());')
-  main-lines.push('        let _ = stream.write_all(body);')
-  main-lines.push('        return;')
+  main-lines.push('        let reply = Response::builder()')
+  main-lines.push('            .status(StatusCode::OK)')
+  main-lines.push('            .header(CONTENT_TYPE, "text/plain; charset=UTF-8")')
+  main-lines.push('            .body(Full::new(Bytes::from_static(b"ok")))')
+  main-lines.push('            .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())));')
+  main-lines.push('        return Ok(reply);')
   main-lines.push('    \}')
   main-lines.push('')
-  main-lines.push '    let html = "<!doctype html><html><head><meta charset=\\"utf-8\\" /><title>term rust</title></head><body><div id=\\"app\\"></div><script type=\\"module\\" src=\\"/base/boot.js\\"></script></body></html>";'
-  main-lines.push('    let header = format!(')
-  main-lines.push '        "HTTP/1.1 200 OK\\r\\nContent-Type: text/html; charset=UTF-8\\r\\nContent-Length: \{\}\\r\\nConnection: close\\r\\n\\r\\n",'
-  main-lines.push('        html.len()')
-  main-lines.push('    );')
-  main-lines.push('    let _ = stream.write_all(header.as_bytes());')
-  main-lines.push('    let _ = stream.write_all(html.as_bytes());')
+  main-lines.push('    let body_bytes = match req.into_body().collect().await \{')
+  main-lines.push('        Ok(collected) => collected.to_bytes(),')
+  main-lines.push('        Err(_) => Bytes::new(),')
+  main-lines.push('    \};')
+  main-lines.push('    let (status_code, content_type, response_bytes) = app::dispatch_compiled_route(&method, &path, &query, &body_bytes);')
+  main-lines.push('    let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);')
+  main-lines.push('    let payload = if method == "HEAD" \{ Bytes::new() \} else \{ Bytes::from(response_bytes) \};')
+  main-lines.push('    let reply = Response::builder()')
+  main-lines.push('        .status(status)')
+  main-lines.push('        .header(CONTENT_TYPE, content_type)')
+  main-lines.push('        .body(Full::new(payload))')
+  main-lines.push('        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())));')
+  main-lines.push('    Ok(reply)')
   main-lines.push('\}')
   main-lines.push('')
-  main-lines.push('fn main() \{')
-  main-lines.push '    let port = env::var("PORT").unwrap_or_else(|_| "3000".to_string());'
-  main-lines.push('    let address = format!("0.0.0.0:\{\}", port);')
-  main-lines.push '    let listener = TcpListener::bind(&address).expect("failed to bind TCP listener");'
-  main-lines.push('    for incoming in listener.incoming().flatten() \{')
-  main-lines.push('        handle_connection(incoming);')
+  main-lines.push('#[tokio::main]')
+  main-lines.push('async fn main() \{')
+  main-lines.push('    let host = env::var("HOST").unwrap_or_else(|_| "0.0.0.0".to_string());')
+  main-lines.push('    let port = env::var("PORT").unwrap_or_else(|_| "3000".to_string());')
+  main-lines.push('    let address = format!("\{\}:\{\}", host, port);')
+  main-lines.push('    let tls_acceptor = load_tls_acceptor();')
+  main-lines.push('    let listener = TcpListener::bind(&address).await.expect("failed to bind TCP listener");')
+  main-lines.push('    loop \{')
+  main-lines.push('        let (stream, _) = match listener.accept().await \{')
+  main-lines.push('            Ok(pair) => pair,')
+  main-lines.push('            Err(_) => continue,')
+  main-lines.push('        \};')
+  main-lines.push('        let acceptor = tls_acceptor.clone();')
+  main-lines.push('        tokio::spawn(async move \{')
+  main-lines.push('            if let Some(tls) = acceptor \{')
+  main-lines.push('                if let Ok(tls_stream) = tls.accept(stream).await \{')
+  main-lines.push('                    let io = TokioIo::new(tls_stream);')
+  main-lines.push('                    let _ = http1::Builder::new().serve_connection(io, service_fn(handle_request)).await;')
+  main-lines.push('                \}')
+  main-lines.push('            \} else \{')
+  main-lines.push('                let io = TokioIo::new(stream);')
+  main-lines.push('                let _ = http1::Builder::new().serve_connection(io, service_fn(handle_request)).await;')
+  main-lines.push('            \}')
+  main-lines.push('        \});')
   main-lines.push('    \}')
   main-lines.push('\}')
   main-lines.push('')
@@ -774,7 +1187,7 @@ task plan-rust-bundle
       bind target, 'rust'
       bind output-directory, 'dist/rust'
       bind next-command, 'cargo build --release --manifest-path dist/rust/Cargo.toml'
-      bind verdict, 'Bundled self-contained Rust server crate'
+      bind verdict, 'Bundled multi-core Rust hyper + rustls server crate'
       bind artifacts, artifacts
 
 # Plan pre-rendered static HTML export (`dist/static/`). Caller
@@ -785,6 +1198,11 @@ task plan-static-bundle
   take static-routes, like list, like text
   take asset-manifest-json, like text
   take stylesheets, like list, like text
+  take rendered-pages
+    like hash
+      like text
+      like text
+    fall make hash
   like bundle-plan
 
   flex artifacts, like list, like bundle-artifact
@@ -800,6 +1218,8 @@ task plan-static-bundle
     json-set(route-entry, 'route', json-text(route-path))
     json-set(route-entry, 'file', json-text(html-rel))
     json-push(routes-json, route-entry)
+
+    firm prerendered-body, hash-get-or(rendered-pages, route-path, '')
 
     flex html-lines, like list, like text
       make list
@@ -818,7 +1238,8 @@ task plan-static-bundle
 
     html-lines.push('  </head>')
     html-lines.push('  <body>')
-    html-lines.push '    <div id="app" data-term-static="true" data-term-route="{route-path}"></div>'
+    html-lines.push
+      '    <div id="app" data-term-static="true" data-term-route="{route-path}">{prerendered-body}</div>'
     html-lines.push('    <script type="module" src="{boot-url}"></script>')
     html-lines.push('  </body>')
     html-lines.push('\</html>')
@@ -912,27 +1333,63 @@ task plan-vercel-bundle
     make list
 
   fn-lines.push '// GENERATED by `term bundle --target vercel`. Vercel Build Output API v3 entry.'
+  fn-lines.push('import \{ Readable \} from "node:stream"')
   fn-lines.push('import * as app from "./app.mjs"')
   fn-lines.push('')
+  fn-lines.push('const maximumRequestBodyBytes = Number(process.env.TERM_MAX_BODY_BYTES ?? "16777216")')
   fn-lines.push('const workerPromise = app.boot("", 0)')
   fn-lines.push('')
   fn-lines.push('export default async function handler(incoming, outgoing) \{')
   fn-lines.push('  const worker = await workerPromise')
-  fn-lines.push '  const host = incoming.headers["x-forwarded-host"] ?? incoming.headers.host ?? "localhost"'
-  fn-lines.push('  const protocol = incoming.headers["x-forwarded-proto"] ?? "https"')
-  fn-lines.push '  const url = new URL(incoming.url ?? "/", `$\{protocol\}://$\{host\}`)'
+  fn-lines.push('  const rawUrl = incoming.url ?? "/"')
+  fn-lines.push '  const host = String(incoming.headers["x-forwarded-host"] ?? incoming.headers.host ?? "localhost")'
+  fn-lines.push('  const protocol = String(incoming.headers["x-forwarded-proto"] ?? "https") === "http" ? "http" : "https"')
+  fn-lines.push '  if (!rawUrl.startsWith("/") || rawUrl.startsWith("//") || /[\r\n\0\s@\/\\\\]/.test(host)) \{'
+  fn-lines.push('    outgoing.writeHead(400, \{ "content-type": "text/plain; charset=UTF-8" \})')
+  fn-lines.push('    outgoing.end("Bad Request")')
+  fn-lines.push('    return')
+  fn-lines.push('  \}')
+  fn-lines.push('  let url')
+  fn-lines.push('  try \{')
+  fn-lines.push '    url = new URL(rawUrl, `$\{protocol\}://$\{host\}`)'
+  fn-lines.push('  \} catch \{')
+  fn-lines.push('    outgoing.writeHead(400, \{ "content-type": "text/plain; charset=UTF-8" \})')
+  fn-lines.push('    outgoing.end("Bad Request")')
+  fn-lines.push('    return')
+  fn-lines.push('  \}')
   fn-lines.push('  const chunks = []')
+  fn-lines.push('  let totalBodyBytes = 0')
   fn-lines.push('  if (incoming.method !== "GET" && incoming.method !== "HEAD") \{')
-  fn-lines.push('    for await (const chunk of incoming) chunks.push(chunk)')
+  fn-lines.push('    const declaredLength = Number(incoming.headers["content-length"] ?? "NaN")')
+  fn-lines.push('    if (maximumRequestBodyBytes > 0 && Number.isFinite(declaredLength) && declaredLength > maximumRequestBodyBytes) \{')
+  fn-lines.push('      outgoing.writeHead(413, \{ "content-type": "text/plain; charset=UTF-8" \})')
+  fn-lines.push('      outgoing.end("Payload Too Large")')
+  fn-lines.push('      return')
+  fn-lines.push('    \}')
+  fn-lines.push('    for await (const chunk of incoming) \{')
+  fn-lines.push('      const piece = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)')
+  fn-lines.push('      totalBodyBytes += piece.byteLength')
+  fn-lines.push('      if (maximumRequestBodyBytes > 0 && totalBodyBytes > maximumRequestBodyBytes) \{')
+  fn-lines.push('        outgoing.writeHead(413, \{ "content-type": "text/plain; charset=UTF-8" \})')
+  fn-lines.push('        outgoing.end("Payload Too Large")')
+  fn-lines.push('        return')
+  fn-lines.push('      \}')
+  fn-lines.push('      chunks.push(piece)')
+  fn-lines.push('    \}')
   fn-lines.push('  \}')
   fn-lines.push '  const requestInit = \{ method: incoming.method ?? "GET", headers: incoming.headers \}'
-  fn-lines.push('  if (chunks.length > 0) requestInit.body = Buffer.concat(chunks)')
+  fn-lines.push('  if (chunks.length > 0) requestInit.body = Buffer.concat(chunks, totalBodyBytes)')
   fn-lines.push('  const response = await worker.fetch(new Request(url, requestInit))')
   fn-lines.push('  const headers = \{\}')
-  fn-lines.push '  response.headers.forEach((value, key) => \{ headers[key] = value \})'
+  fn-lines.push '  response.headers.forEach((value, key) => \{ if (key.toLowerCase() !== "set-cookie") headers[key] = value \})'
+  fn-lines.push('  const setCookies = typeof response.headers.getSetCookie === "function" ? response.headers.getSetCookie() : []')
+  fn-lines.push('  if (setCookies.length > 0) headers["set-cookie"] = setCookies')
   fn-lines.push('  outgoing.writeHead(response.status, headers)')
-  fn-lines.push('  const body = Buffer.from(await response.arrayBuffer())')
-  fn-lines.push('  outgoing.end(incoming.method === "HEAD" ? undefined : body)')
+  fn-lines.push('  if (incoming.method === "HEAD" || !response.body) \{')
+  fn-lines.push('    outgoing.end()')
+  fn-lines.push('    return')
+  fn-lines.push('  \}')
+  fn-lines.push('  Readable.fromWeb(response.body).pipe(outgoing)')
   fn-lines.push('\}')
   fn-lines.push('')
   artifacts.push
@@ -984,7 +1441,7 @@ task plan-cloudflare-bundle
 # Dispatch one `term bundle --target <target>` request into a
 # verified plan or fail-closed refusal (including static-target
 # private/request-scoped checks).
-task dispatch-bundle-plan
+task dispatch-bundle-plan, mark roam
   take target, like text
   take app-name, like text
   take source-text, like text
@@ -993,6 +1450,7 @@ task dispatch-bundle-plan
   take asset-entries, like list, like text
   take stylesheets, like list, like text
   take has-source-map, like boolean, fall true
+  take compiled-app-rust, like text, fall ''
   like bundle-dispatch-result
 
   firm normalized, normalize-bundle-target(target)
@@ -1020,16 +1478,18 @@ task dispatch-bundle-plan
               has-source-map
   fork test, is-equal(normalized, 'rust')
     hold
-      back make dispatch-ok, bind plan, plan-rust-bundle(app-name, asset-entries)
+      back
+        make dispatch-ok
+          bind plan, plan-rust-bundle(app-name, asset-entries, compiled-app-rust)
   fork test, is-equal(normalized, 'vercel')
     hold
       back
         make dispatch-ok
           bind plan, plan-vercel-bundle(app-name, asset-manifest-json, has-source-map)
 
-  # `static`: fail closed if any route depends on
-  # private/session/request-scoped loaders, mutating handlers,
-  # or unenumerated dynamic route patterns.
+  # `static`: fail closed via AST privacy audit if any route
+  # depends on private/session/request-scoped loaders, mutating
+  # handlers, or unenumerated dynamic route patterns.
   firm audit, audit-static-routes-source(source-text)
 
   fork test, not(audit.ok)
@@ -1040,6 +1500,8 @@ task dispatch-bundle-plan
             'static export refused: one or more routes depend on private, session, request-scoped, or dynamic server loaders'
           bind violations, audit.violations
 
+  firm rendered-pages, prerender-static-routes-from-source(source-text)
+
   back
     make dispatch-ok
       bind plan
@@ -1047,3 +1509,63 @@ task dispatch-bundle-plan
           audit.static-routes
           asset-manifest-json
           stylesheets
+          rendered-pages
+
+# Return whether an edited `.term`/`.tree` path belongs to a
+# client/view/island module that can hot-replace in the browser
+# via `/__hmr` `hmr-update` without restarting the app server.
+task is-client-hmr-module-path
+  take changed-path, like text
+  like boolean
+
+  firm normalized, replace-all(to-lower-case(trim(changed-path)), '\\', '/')
+
+  fork test
+    or
+      ends-with(normalized, '/boot.term')
+      is-equal(normalized, 'boot.term')
+      ends-with(normalized, '/server.term')
+      is-equal(normalized, 'server.term')
+      ends-with(normalized, '/api.term')
+      is-equal(normalized, 'api.term')
+    hold back false
+
+  back
+    or
+      ends-with(normalized, '.view.term')
+      text-contains(normalized, '/view/')
+      text-contains(normalized, '/views/')
+      text-contains(normalized, '/component/')
+      text-contains(normalized, '/components/')
+      text-contains(normalized, '/client/')
+      text-contains(normalized, '/island/')
+      text-contains(normalized, '/islands/')
+      starts-with(normalized, 'view/')
+      starts-with(normalized, 'views/')
+      starts-with(normalized, 'component/')
+      starts-with(normalized, 'components/')
+      starts-with(normalized, 'client/')
+      starts-with(normalized, 'island/')
+      starts-with(normalized, 'islands/')
+
+# Map a changed client `.term` path to its browser `/base/` HMR
+# module URL so connected clients hot-swap without a full reload.
+task hmr-module-update-url
+  take changed-path, like text
+  like text
+
+  flex normalized, replace-all(trim(changed-path), '\\', '/')
+
+  fork test, starts-with(normalized, '/')
+    hold
+      save normalized, substring(normalized, 1, rune-count(normalized))
+
+  fork test, ends-with(normalized, '.term')
+    hold
+      save normalized, '{substring(normalized, 0, subtract(rune-count(normalized), 5))}.js'
+    miss
+      fork test, ends-with(normalized, '.tree')
+        hold
+          save normalized, '{substring(normalized, 0, subtract(rune-count(normalized), 5))}.js'
+
+  back '/base/{normalized}'

@@ -178,6 +178,44 @@ task index-account-session, mark private
       created.push(session-id)
       store.account-sessions.set(account-id, created)
 
+# Evict expired and idle-expired sessions from `store` to bound
+# in-memory store growth. Returns the number of evicted sessions.
+task evict-expired-sessions
+  take store, like session-store
+  take now-seconds, like number
+  like number
+
+  firm all-ids, store.records.keys()
+  flex evicted, 0
+
+  walk all-ids
+    take session-id
+    firm record, store.records.get(session-id)
+    firm idle-elapsed, subtract(now-seconds, record.last-active-at-seconds)
+    firm expired
+      or
+        is-minimum(now-seconds, record.expires-at-seconds)
+        is-minimum(idle-elapsed, store.configuration.idle-timeout-seconds)
+
+    fork test, expired
+      hold
+        store.records.delete(session-id)
+        save evicted, add(evicted, 1)
+
+  back evicted
+
+# Return whether `account-id` is currently marked disabled in
+# `store`.
+task is-account-disabled
+  take store, like session-store
+  take account-id, like text
+  like boolean
+
+  fork test, store.disabled-accounts.has(account-id)
+    hold back store.disabled-accounts.get(account-id)
+
+  back false
+
 # Issue a new server-backed session for `account-id`, storing
 # only the SHA-256 digest of its random bearer token and
 # returning a signed cookie envelope.
@@ -194,6 +232,8 @@ task issue-session, mark async
       halt defect
         bind thing, 'account-id'
         bind expected, 'non-empty account identifier'
+
+  evict-expired-sessions(store, now-seconds)
 
   firm session-id, version4()
   firm raw-token, random-secret-hex(32)
@@ -381,8 +421,10 @@ task revoke-all-account-sessions
   back count
 
 # Rotate an active session (for example on login or privilege
-# escalation): revokes the old session id and issues a brand-new
-# id, token, and cookie.
+# escalation): rejects revoked, expired, idle-expired,
+# issuer-mismatched, or disabled-account sessions; otherwise
+# revokes the old session id and issues a brand-new id, token,
+# and cookie.
 task rotate-session, mark async
   take store, like session-store
   take session-id, like text
@@ -397,6 +439,17 @@ task rotate-session, mark async
 
   fork test, existing.revoked
     hold back make none
+  fork test, is-unequal(existing.issuer, store.configuration.issuer)
+    hold back make none
+  fork test, is-account-disabled(store, existing.account-id)
+    hold back make none
+  fork test, is-minimum(now-seconds, existing.expires-at-seconds)
+    hold back make none
+
+  firm idle-elapsed, subtract(now-seconds, existing.last-active-at-seconds)
+
+  fork test, is-minimum(idle-elapsed, store.configuration.idle-timeout-seconds)
+    hold back make none
 
   revoke-session(store, session-id, 'rotated')
 
@@ -407,6 +460,7 @@ task rotate-session, mark async
       bind workspace-id, existing.workspace-id
       bind privilege-level, new-privilege-level
       bind now-seconds, now-seconds
+      wait true
 
   back make some, bind value, rotated
 

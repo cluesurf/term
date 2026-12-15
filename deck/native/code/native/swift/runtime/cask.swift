@@ -28,25 +28,36 @@ import UIKit
 #endif
 
 // what the page sees. `window.term.post` is the one way in; the reply and every pushed event come back through
-// `eval` as `window.term.reply(message)`. The post function is frozen so a page script cannot swap it for a spy
+// `eval` as `window.term.reply(JSON.parse(...))`. `window.term` is frozen and non-configurable, and `onReply`/`onPush`
+// are write-once so page scripts cannot hijack the bridge
 private let BRIDGE_SHIM = """
-Object.defineProperty(window, 'term', { value: {
-  post: function (text) { window.webkit.messageHandlers.term.postMessage(String(text)) },
-  reply: function (message) { if (window.term.onReply) { window.term.onReply(message) } },
-  push: function (name, text) { if (window.term.onPush) { window.term.onPush(name, text) } },
-  onReply: null,
-  onPush: null
-} });
-Object.freeze(window.term.post);
-// a page error before the bridge module is even evaluated (a throw at module init) would otherwise vanish: these
-// two listeners exist from document start and hand every uncaught error to the cask's log
-window.addEventListener('error', function (event) {
-  window.term.post(JSON.stringify({ id: '', command: 'cask_log', arguments: { text: 'error: ' + (event.message || String(event.error)) + ' at ' + (event.filename || '?') + ':' + (event.lineno || 0) } }))
-});
-window.addEventListener('unhandledrejection', function (event) {
-  var reason = event.reason;
-  window.term.post(JSON.stringify({ id: '', command: 'cask_log', arguments: { text: 'unhandled rejection: ' + (reason && reason.message ? reason.message + '\\n' + reason.stack : String(reason)) } }))
-});
+(function () {
+  var replyHandler = null;
+  var pushHandler = null;
+  var term = {
+    post: function (text) { window.webkit.messageHandlers.term.postMessage(String(text)) },
+    reply: function (message) { if (replyHandler) { replyHandler(message) } },
+    push: function (name, text) { if (pushHandler) { pushHandler(name, text) } },
+    get onReply() { return replyHandler },
+    set onReply(fn) { if (replyHandler === null && typeof fn === 'function') { replyHandler = fn } },
+    get onPush() { return pushHandler },
+    set onPush(fn) { if (pushHandler === null && typeof fn === 'function') { pushHandler = fn } }
+  };
+  Object.freeze(term.post);
+  Object.freeze(term.reply);
+  Object.freeze(term.push);
+  Object.freeze(term);
+  Object.defineProperty(window, 'term', { value: term, writable: false, configurable: false, enumerable: true });
+  // a page error before the bridge module is even evaluated (a throw at module init) would otherwise vanish: these
+  // two listeners exist from document start and hand every uncaught error to the cask's log
+  window.addEventListener('error', function (event) {
+    term.post(JSON.stringify({ id: '', command: 'cask_log', arguments: { text: 'error: ' + (event.message || String(event.error)) + ' at ' + (event.filename || '?') + ':' + (event.lineno || 0) } }))
+  });
+  window.addEventListener('unhandledrejection', function (event) {
+    var reason = event.reason;
+    term.post(JSON.stringify({ id: '', command: 'cask_log', arguments: { text: 'unhandled rejection: ' + (reason && reason.message ? reason.message + '\\n' + reason.stack : String(reason)) } }))
+  });
+})();
 """
 
 // the name the page posts to and the handler is registered under
@@ -55,14 +66,56 @@ private let BRIDGE_NAME = "term"
 // CASK_TRACE=1: every message, reply, window, load and ready printed where the cask prints
 private let CASK_TRACE = ProcessInfo.processInfo.environment["CASK_TRACE"] != nil
 
+// Safely quote arbitrary text as a JavaScript string literal (escaping line/paragraph separators too)
+private func quoteJSString(_ text: String) -> String {
+    if let data = try? JSONSerialization.data(withJSONObject: [text], options: []),
+       let wrapped = String(data: data, encoding: .utf8),
+       wrapped.count >= 2 {
+        let inner = String(wrapped.dropFirst().dropLast())
+        return inner
+            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+    }
+    return "\"\""
+}
+
+private func originOf(_ url: URL) -> String? {
+    guard let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased(), !scheme.isEmpty, !host.isEmpty else {
+        return nil
+    }
+    if let port = url.port {
+        return "\(scheme)://\(host):\(port)"
+    }
+    return "\(scheme)://\(host)"
+}
+
+private func extractRequestId(_ text: String) -> String {
+    guard let data = text.data(using: .utf8),
+          let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let id = object["id"] as? String else {
+        return ""
+    }
+    return id
+}
+
+private func encodeErrorReply(id: String, message: String) -> String {
+    let payload: [String: Any] = ["id": id, "exception": message]
+    if let data = try? JSONSerialization.data(withJSONObject: payload, options: []),
+       let json = String(data: data, encoding: .utf8) {
+        return json
+    }
+    return "{\"id\":\"\",\"exception\":\"bridge error\"}"
+}
+
 // receives every `window.term.post`. One per window, holding the handler the Term program registered. The handler
 // is asynchronous and answers with the reply text; the reply goes back into the page on the main thread, which is
 // the one thread WKWebView accepts a script from. CASK_TRACE=1 in the environment prints every message and reply
 final class CaskBridge: NSObject, WKScriptMessageHandler {
     // an async Term task is `async throws` on Swift, so the handler is taken as one. The generated dispatch answers
-    // every raise itself; one that still escapes is answered as an exception with no id, never a crash
+    // every raise itself; one that still escapes is answered as an exception preserving the caller's request id
     var onMessage: ((String) async throws -> String)?
     weak var webview: WKWebView?
+    weak var owner: CaskWindow?
     private let trace = ProcessInfo.processInfo.environment["CASK_TRACE"] != nil
 
     func userContentController(
@@ -70,26 +123,67 @@ final class CaskBridge: NSObject, WKScriptMessageHandler {
         didReceive message: WKScriptMessage
     ) {
         guard let text = message.body as? String, let handler = onMessage else { return }
+        let requestId = extractRequestId(text)
+        let generation = owner?.pageGeneration ?? 0
         if trace { print("cask <- \(text)") }
         Task {
             let reply: String
             do {
                 reply = try await handler(text)
             } catch {
-                let note = "\(error)".replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-                reply = "{\"id\":\"\",\"exception\":\"\(note)\"}"
+                reply = encodeErrorReply(id: requestId, message: "\(error)")
             }
             if self.trace { print("cask -> \(reply)") }
+            let script = "window.term.reply(JSON.parse(\(quoteJSString(reply))))"
             await MainActor.run {
-                self.webview?.evaluateJavaScript("window.term.reply(\(reply))", completionHandler: nil)
+                if let owner = self.owner, owner.pageGeneration != generation {
+                    return
+                }
+                self.webview?.evaluateJavaScript(script, completionHandler: nil)
             }
         }
     }
 }
 
-// tells the Term program when the page has finished loading, which is when `eval` and `snapshot` mean something
+// tells the Term program when the page has finished loading and enforces navigation origin restrictions
 final class CaskNavigation: NSObject, WKNavigationDelegate {
     var onReady: (() -> Void)?
+    weak var owner: CaskWindow?
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.cancel)
+            return
+        }
+        if url.absoluteString == "about:blank" {
+            decisionHandler(.allow)
+            return
+        }
+        if let bundleRoot = owner?.allowedBundleRoot, url.isFileURL {
+            let resolved = url.standardizedFileURL.resolvingSymlinksInPath().path
+            if resolved.hasPrefix(bundleRoot) && !url.absoluteString.contains("..") {
+                decisionHandler(.allow)
+                return
+            }
+            if CASK_TRACE { print("cask blocked file navigation: \(url.absoluteString)") }
+            decisionHandler(.cancel)
+            return
+        }
+        if let allowedOrigin = owner?.allowedOrigin, originOf(url) == allowedOrigin {
+            decisionHandler(.allow)
+            return
+        }
+        if CASK_TRACE { print("cask blocked navigation: \(url.absoluteString)") }
+        decisionHandler(.cancel)
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        owner?.pageGeneration &+= 1
+    }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         if CASK_TRACE { print("cask ready: \(webView.url?.path ?? "?")") }
@@ -121,11 +215,15 @@ final class CaskWindow {
     let bridge = CaskBridge()
     let navigation = CaskNavigation()
     fileprivate var pending: PendingLoad?
+    var pageGeneration: UInt64 = 0
+    var allowedBundleRoot: String?
+    var allowedOrigin: String?
     // what runs when this window closes, by the person or by `close`, in the order registered (native-dom-0030: a
     // cask's dispatcher drops every handle the window's page held)
     var onClose: [() -> Void] = []
     #if canImport(AppKit)
     var window: NSWindow?
+    var closeObserver: NSObjectProtocol?
     #endif
     #if canImport(UIKit)
     var window: UIWindow?
@@ -143,8 +241,9 @@ final class CaskWindow {
         )
         let configuration = WKWebViewConfiguration()
         configuration.userContentController = controller
-        // a bundle is loaded from the app's own files, and a page loaded from a file URL may fetch its siblings
-        configuration.preferences.setValue(true, forKey: "allowFileAccessFromFileURLs")
+        // Disable broad file/universal access; loadFileURL(allowingReadAccessTo:) scopes reads strictly to the bundle
+        configuration.preferences.setValue(false, forKey: "allowFileAccessFromFileURLs")
+        configuration.setValue(false, forKey: "allowUniversalAccessFromFileURLs")
 
         webview = WKWebView(
             frame: CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)),
@@ -152,19 +251,36 @@ final class CaskWindow {
         )
         webview.navigationDelegate = navigation
         bridge.webview = webview
+        bridge.owner = self
+        navigation.owner = self
+    }
+
+    deinit {
+        #if canImport(AppKit)
+        if let token = closeObserver {
+            NotificationCenter.default.removeObserver(token)
+            closeObserver = nil
+        }
+        #endif
     }
 
     // run the load that was asked for, once the window can carry it
     fileprivate func applyPendingLoad() {
         guard let load = pending else { return }
         pending = nil
+        pageGeneration &+= 1
         if CASK_TRACE { print("cask load: \(load)") }
         switch load {
         case .bundle(let path):
-            let directory = URL(fileURLWithPath: path, isDirectory: true)
+            let directory = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+            let rootPath = directory.path.hasSuffix("/") ? directory.path : directory.path + "/"
+            allowedBundleRoot = rootPath
+            allowedOrigin = nil
             webview.loadFileURL(directory.appendingPathComponent("index.html"), allowingReadAccessTo: directory)
         case .url(let text):
             if let url = URL(string: text) {
+                allowedBundleRoot = nil
+                allowedOrigin = originOf(url)
                 webview.load(URLRequest(url: url))
             }
         }
@@ -196,9 +312,16 @@ final class CaskAppDelegate: NSObject, UIApplicationDelegate {
         guard let handle = CaskAppDelegate.pending else { return true }
         let window = UIWindow(frame: UIScreen.main.bounds)
         let controller = UIViewController()
-        controller.view = handle.webview
-        handle.webview.frame = window.bounds
-        handle.webview.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        controller.view.backgroundColor = .systemBackground
+        handle.webview.translatesAutoresizingMaskIntoConstraints = false
+        controller.view.addSubview(handle.webview)
+        let safe = controller.view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            handle.webview.topAnchor.constraint(equalTo: safe.topAnchor),
+            handle.webview.bottomAnchor.constraint(equalTo: safe.bottomAnchor),
+            handle.webview.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
+            handle.webview.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
+        ])
         window.rootViewController = controller
         window.makeKeyAndVisible()
         self.window = window
@@ -273,8 +396,13 @@ enum cask {
         // NOT on screen yet. A test that only talks over the bridge never shows anything; `show` puts the window
         // on screen behind everything, `activate` brings it to the front with focus
         handle.window = window
-        // released when the person closes it, and not before
-        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { _ in
+        // released when the person closes it, and not before; store observer token to prevent NotificationCenter leaks
+        handle.closeObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak handle] _ in
+            guard let handle = handle else { return }
+            if let token = handle.closeObserver {
+                NotificationCenter.default.removeObserver(token)
+                handle.closeObserver = nil
+            }
             for closed in handle.onClose {
                 closed()
             }
@@ -315,10 +443,9 @@ enum cask {
     // push an event into the page: `listen` on the page side receives it by name. The other direction of the
     // bridge, for what a cask has to say unasked: progress, a file changed, a window event
     static func emit(_ handle: CaskWindow, _ name: String, _ text: String) {
-        let encoded = try? JSONSerialization.data(withJSONObject: [name, text], options: [])
-        guard let json = encoded.flatMap({ String(data: $0, encoding: .utf8) }) else { return }
+        let script = "window.term.push(\(quoteJSString(name)), \(quoteJSString(text)))"
         DispatchQueue.main.async {
-            handle.webview.evaluateJavaScript("window.term.push.apply(null, \(json))", completionHandler: nil)
+            handle.webview.evaluateJavaScript(script, completionHandler: nil)
         }
     }
 

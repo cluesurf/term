@@ -14,6 +14,7 @@ type Reply = { id: string; value?: unknown; exception?: unknown }
 type Pending = {
   resolve: (value: unknown) => void
   reject: (reason: unknown) => void
+  timer?: ReturnType<typeof setTimeout>
 }
 
 type TermBridge = {
@@ -30,6 +31,8 @@ declare global {
   }
 }
 
+const DEFAULT_INVOKE_TIMEOUT_MS = 30000
+
 const pending = new Map<string, Pending>()
 
 // what the page listens for, by event name. The cask pushes through `window.term.push(name, text)`
@@ -43,10 +46,29 @@ function pushed(name: string, text: string): void {
   const kind = name.split('/')[0]!
   counts.set(kind, (counts.get(kind) ?? 0) + 1)
 
-  for (const handler of listeners.get(name) ?? []) {
+  for (const handler of [...(listeners.get(name) ?? [])]) {
     handler(text)
   }
 }
+
+// Unique per-page-load generation prefix so slow native replies from a prior navigation can never collide with
+// ids allocated after a reload or navigation.
+function makePageGeneration(): string {
+  try {
+    const bytes = new Uint8Array(6)
+    globalThis.crypto?.getRandomValues?.(bytes)
+    let hex = ''
+    for (let i = 0; i < bytes.length; i++) {
+      hex += bytes[i]!.toString(16).padStart(2, '0')
+    }
+    if (hex !== '000000000000') {
+      return hex
+    }
+  } catch {}
+  return `${Date.now().toString(36)}r${Math.floor(Math.random() * 1e9).toString(36)}`
+}
+
+const pageGeneration = makePageGeneration()
 
 let counter = 0
 
@@ -61,15 +83,21 @@ function nextId(): string {
     parts.push(TONE[n % TONE.length])
     n = Math.floor(n / TONE.length)
   }
-  return parts.reverse().join('') || TONE[0]
+  return `${pageGeneration}:${parts.reverse().join('') || TONE[0]}`
 }
 
 function settle(message: Reply): void {
+  if (!message || typeof message.id !== 'string') {
+    return
+  }
   const waiting = pending.get(message.id)
   if (!waiting) {
     return
   }
   pending.delete(message.id)
+  if (waiting.timer !== undefined) {
+    clearTimeout(waiting.timer)
+  }
   if (message.exception !== undefined) {
     waiting.reject(exceptionOf(String(message.exception)))
   } else {
@@ -132,14 +160,36 @@ function adopt(): TermBridge | undefined {
   if (!native) {
     return undefined
   }
+  let replyHandler: ((message: Reply) => void) | null = null
+  let pushHandler: ((name: string, text: string) => void) | null = null
   const term: TermBridge = {
     post: text => native.post(String(text)),
-    reply: message => term.onReply?.(message),
-    push: (name, text) => term.onPush?.(name, text),
-    onReply: null,
-    onPush: null,
+    reply: message => replyHandler?.(message),
+    push: (name, text) => pushHandler?.(name, text),
+    get onReply() {
+      return replyHandler
+    },
+    set onReply(fn: ((message: Reply) => void) | null) {
+      if (replyHandler === null) {
+        replyHandler = fn
+      }
+    },
+    get onPush() {
+      return pushHandler
+    },
+    set onPush(fn: ((name: string, text: string) => void) | null) {
+      if (pushHandler === null) {
+        pushHandler = fn
+      }
+    },
   }
-  Object.defineProperty(window, 'term', { value: term })
+  Object.freeze(term)
+  Object.defineProperty(window, 'term', {
+    value: term,
+    writable: false,
+    configurable: false,
+    enumerable: true,
+  })
   return term
 }
 
@@ -154,6 +204,9 @@ function install(): TermBridge {
     installed = true
     term.onReply = settle
     term.onPush = pushed
+    try {
+      Object.freeze(term)
+    } catch {}
     // a page that throws inside a WebView is invisible from outside it. Every uncaught error and every rejected
     // promise nobody caught goes to the cask's log, where CASK_TRACE and the test runner can read it
     window.addEventListener('error', event => {
@@ -221,10 +274,22 @@ export const bridge = {
     return counts.get(kind) ?? 0
   },
 
-  // receive every event the cask pushes under `name`
-  listen(name: string, handler: (text: string) => void): void {
+  // receive every event the cask pushes under `name`; returns an unsubscribe function
+  listen(name: string, handler: (text: string) => void): () => void {
     install()
     listeners.set(name, [...(listeners.get(name) ?? []), handler])
+    return () => {
+      const current = listeners.get(name)
+      if (!current) {
+        return
+      }
+      const next = current.filter(fn => fn !== handler)
+      if (next.length === 0) {
+        listeners.delete(name)
+      } else {
+        listeners.set(name, next)
+      }
+    }
   },
 
   // a device watcher answered by the cask's process (term-device-layer-0002). The handler is a function, which does
@@ -285,13 +350,36 @@ export const bridge = {
   },
 
   // send a command to the cask and wait for its reply. Rejects with the cask's exception carrier when the command
-  // raised, or when the cask refused a command its allowlist does not hold
-  invoke(command: string, args: unknown): Promise<unknown> {
+  // raised, when the cask refused a command its allowlist does not hold, or when the request exceeds `timeoutMs`
+  invoke(
+    command: string,
+    args: unknown,
+    timeoutMs: number = DEFAULT_INVOKE_TIMEOUT_MS,
+  ): Promise<unknown> {
     const term = install()
     const id = nextId()
     return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject })
-      term.post(JSON.stringify({ id, command, arguments: args }))
+      const entry: Pending = { resolve, reject }
+      if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+        entry.timer = setTimeout(() => {
+          if (pending.delete(id)) {
+            reject(
+              exceptionOf(
+                `timeout: cask bridge request '${command}' timed out after ${timeoutMs}ms`,
+              ),
+            )
+          }
+        }, timeoutMs)
+      }
+      pending.set(id, entry)
+      try {
+        term.post(JSON.stringify({ id, command, arguments: args }))
+      } catch (error) {
+        if (pending.delete(id) && entry.timer !== undefined) {
+          clearTimeout(entry.timer)
+        }
+        reject(error)
+      }
     })
   },
 

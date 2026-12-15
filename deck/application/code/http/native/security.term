@@ -27,6 +27,23 @@ mark stable
 load @term/base/hash
   find hash
 
+load @term/base/list
+  find list
+  find length
+  find get
+
+load @term/base/text
+  find split
+  find trim
+  find to-lower-case
+  find starts-with
+  find ends-with
+  find index-of
+  find substring
+  find rune-count
+  find rune-code-at
+  find contains
+
 # Parse an HTTP `Cookie` request header into a
 # `hash<text, text>` using the platform cookie parser
 # (`hono/utils/cookie` on Node, Web RFC 6265 on
@@ -1023,3 +1040,489 @@ bind host-from-base64url
         val s = {encoded};
         if (s.length % 4 == 1 || !s.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '-' || it == '_' }) "" else try { "1:" + String(java.util.Base64.getUrlDecoder().decode(s), Charsets.UTF_8) } catch (_: Exception) { "" }
       }
+
+# Return whether `value` contains any ASCII control character
+# (`0x00..0x1F` or `0x7F`, including CR, LF, and NUL).
+task has-control-character, mark private
+  take value, like text
+  like boolean
+
+  firm total, rune-count(value)
+  flex position, 0
+
+  walk test
+    hook test, is-below(position, total)
+    hook hold
+      firm code-point, rune-code-at(value, position)
+
+      fork test
+        hook test
+          or
+            is-below(code-point, 32)
+            is-equal(code-point, 127)
+        hold back true
+
+      save position, add(position, 1)
+
+  back false
+
+# Parse an unsigned decimal integer in `[0, 255]`, returning `-1`
+# if `segment` is not a valid canonical octet (rejecting leading
+# zeros such as `0177` to block octal IP tricks).
+task parse-ipv4-octet, mark private
+  take segment, like text
+  like number
+
+  firm len, rune-count(segment)
+
+  fork test
+    hook test, or(is-equal(len, 0), is-above(len, 3))
+    hold back -1
+  fork test
+    hook test, and(is-above(len, 1), is-equal(rune-code-at(segment, 0), 48))
+    hold back -1
+
+  flex total, 0
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, len)
+    hook hold
+      firm code-point, rune-code-at(segment, index)
+
+      fork test
+        hook test, or(is-below(code-point, 48), is-above(code-point, 57))
+        hold back -1
+
+      save total, add(multiply(total, 10), subtract(code-point, 48))
+      save index, add(index, 1)
+
+  fork test
+    hook test, is-above(total, 255)
+    hold back -1
+
+  back total
+
+# Return whether every character in `value` is an ASCII digit
+# (`0..9`) or hex/octal prefix indicating a single-integer IP
+# literal (`2130706433`, `0x7f000001`, `017700000001`).
+task is-numeric-host-literal, mark private
+  take host, like text
+  like boolean
+
+  firm len, rune-count(host)
+
+  fork test
+    hook test, is-equal(len, 0)
+    hold back true
+  fork test
+    hook test, or(starts-with(host, '0x'), starts-with(host, '0X'))
+    hold back true
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, len)
+    hook hold
+      firm code-point, rune-code-at(host, index)
+
+      fork test
+        hook test
+          and
+            or(is-below(code-point, 48), is-above(code-point, 57))
+            is-unequal(code-point, 46)
+        hold back false
+
+      save index, add(index, 1)
+
+  back true
+
+# Return whether `hostname` resolves syntactically to a
+# loopback, private, link-local, CGNAT, cloud-metadata, or
+# ambiguous numeric IP target blocked for SSRF protection.
+task is-private-or-local-host
+  take raw-host, like text
+  like boolean
+
+  flex host, to-lower-case(trim(raw-host))
+
+  fork test
+    hook test, is-equal(host, '')
+    hold back true
+
+  # Strip trailing DNS dot.
+  fork test
+    hook test, ends-with(host, '.')
+    hold
+      save host, substring(host, 0, subtract(rune-count(host), 1))
+
+  # Strip IPv6 brackets if present.
+  fork test
+    hook test
+      and
+        starts-with(host, '[')
+        ends-with(host, ']')
+    hold
+      save host, substring(host, 1, subtract(rune-count(host), 1))
+
+  fork test
+    hook test
+      or
+        is-equal(host, 'localhost')
+        ends-with(host, '.localhost')
+        is-equal(host, 'ip6-localhost')
+        is-equal(host, 'ip6-loopback')
+        is-equal(host, 'metadata.google.internal')
+        is-equal(host, 'metadata.goog')
+        is-equal(host, 'metadata')
+        is-equal(host, '169.254.169.254')
+        is-equal(host, '0.0.0.0')
+        is-equal(host, '::')
+        is-equal(host, '::1')
+        is-equal(host, '0:0:0:0:0:0:0:0')
+        is-equal(host, '0:0:0:0:0:0:0:1')
+    hold back true
+
+  # IPv6 private (fc00::/7), link-local (fe80::/10), and IPv4-mapped (::ffff:...)
+  fork test
+    hook test, contains(host, ':')
+    hold
+      fork test
+        hook test
+          or
+            starts-with(host, 'fc')
+            starts-with(host, 'fd')
+            starts-with(host, 'fe8')
+            starts-with(host, 'fe9')
+            starts-with(host, 'fea')
+            starts-with(host, 'feb')
+            starts-with(host, '::ffff:')
+            starts-with(host, '0:0:0:0:0:ffff:')
+            starts-with(host, '::')
+        hold back true
+
+      back false
+
+  # IPv4 dotted quad or ambiguous numeric IP (decimal/octal/hex/short form)
+  firm parts, split(host, '.')
+
+  fork test
+    hook test, is-equal(length(parts), 4)
+    hold
+      firm a, parse-ipv4-octet(get(parts, 0))
+      firm b, parse-ipv4-octet(get(parts, 1))
+      firm c, parse-ipv4-octet(get(parts, 2))
+      firm d, parse-ipv4-octet(get(parts, 3))
+
+      fork test
+        hook test
+          and
+            is-minimum(a, 0)
+            is-minimum(b, 0)
+            is-minimum(c, 0)
+            is-minimum(d, 0)
+        hold
+          fork test
+            hook test
+              or
+                is-equal(a, 0)
+                is-equal(a, 10)
+                is-equal(a, 127)
+                and(is-equal(a, 169), is-equal(b, 254))
+                and(is-equal(a, 172), is-minimum(b, 16), is-maximum(b, 31))
+                and(is-equal(a, 192), is-equal(b, 168))
+                and(is-equal(a, 100), is-minimum(b, 64), is-maximum(b, 127))
+                is-minimum(a, 224)
+            hold back true
+
+          back false
+
+  # Reject octal/hex/single-integer IP literals (e.g. 0177.0.0.1, 2130706433, 0x7f000001).
+  fork test
+    hook test, is-numeric-host-literal(host)
+    hold back true
+
+  back false
+
+# Validate an upstream proxy URL against SSRF, private-network
+# access, non-HTTP(S) schemes, userinfo smuggling, and header
+# control characters.
+task is-safe-upstream-url
+  take target-url, like text
+  like boolean
+
+  fork test
+    hook test
+      or
+        is-equal(target-url, '')
+        has-control-character(target-url)
+        contains(target-url, ' ')
+    hold back false
+
+  firm lower, to-lower-case(target-url)
+  flex rest, ''
+
+  fork test
+    hook test, starts-with(lower, 'https://')
+    hold
+      save rest, substring(target-url, 8)
+    hook test, starts-with(lower, 'http://')
+    hold
+      save rest, substring(target-url, 7)
+    miss back false
+
+  # Extract authority (before first `/`, `?`, `#`, or `\`).
+  firm rest-len, rune-count(rest)
+  flex auth-end, rest-len
+  flex pos, 0
+
+  walk test
+    hook test, is-below(pos, rest-len)
+    hook hold
+      firm ch, rune-code-at(rest, pos)
+
+      fork test
+        hook test
+          or
+            is-equal(ch, 47)
+            is-equal(ch, 63)
+            is-equal(ch, 35)
+            is-equal(ch, 92)
+        hold
+          save auth-end, pos
+          halt
+
+      save pos, add(pos, 1)
+
+  firm authority, substring(rest, 0, auth-end)
+
+  # Block userinfo (`user@host`) smuggling and empty authorities.
+  fork test
+    hook test
+      or
+        is-equal(authority, '')
+        contains(authority, '@')
+    hold back false
+
+  # Separate host from optional `:port` (preserving bracketed IPv6).
+  flex host, authority
+
+  fork test
+    hook test, starts-with(authority, '[')
+    hold
+      firm close-bracket, index-of(authority, ']')
+
+      fork test
+        hook test, is-below(close-bracket, 0)
+        hold back false
+
+      save host, substring(authority, 0, add(close-bracket, 1))
+    miss
+      firm colon-at, index-of(authority, ':')
+
+      fork test
+        hook test, is-minimum(colon-at, 0)
+        hold
+          save host, substring(authority, 0, colon-at)
+
+  back not(is-private-or-local-host(host))
+
+# Validate an HTTP 3xx `Location` redirect target against CRLF
+# injection, protocol-relative open redirects (`//evil.com`,
+# `/\evil.com`), and dangerous URI schemes (`javascript:`,
+# `data:`, `vbscript:`, `file:`). Allows relative single-slash
+# paths (`/login`) and explicit `http://` / `https://` URLs
+# without control characters.
+task is-safe-redirect-location
+  take location, like text
+  like boolean
+
+  fork test
+    hook test
+      or
+        is-equal(location, '')
+        has-control-character(location)
+    hold back false
+
+  # Reject protocol-relative and backslash open-redirect bypasses.
+  fork test
+    hook test
+      or
+        starts-with(location, '//')
+        starts-with(location, '/\\')
+        starts-with(location, '\\')
+    hold back false
+
+  fork test
+    hook test, starts-with(location, '/')
+    hold back true
+
+  firm lower, to-lower-case(location)
+
+  fork test
+    hook test
+      or
+        starts-with(lower, 'https://')
+        starts-with(lower, 'http://')
+    hold back true
+
+  # Reject any other scheme (javascript:, data:, file:, etc.) or bare host.
+  back false
+
+# Validate a Cloudflare Workers `/base` asset pathname so
+# stripping `/base` can never produce a protocol-relative URL
+# (`//evil.com/path`) that overrides `new URL(..., url.origin)`,
+# nor traverse outside the static asset root.
+task is-safe-cloudflare-asset-path
+  take pathname, like text
+  like boolean
+
+  fork test
+    hook test
+      or
+        has-control-character(pathname)
+        contains(pathname, '\\')
+        contains(pathname, '..')
+    hold back false
+
+  fork test
+    hook test, is-equal(pathname, '/base')
+    hold back true
+  fork test
+    hook test, not(starts-with(pathname, '/base/'))
+    hold back false
+
+  firm stripped, substring(pathname, 5)
+
+  fork test
+    hook test
+      or
+        starts-with(stripped, '//')
+        starts-with(stripped, '/\\')
+        not(starts-with(stripped, '/'))
+    hold back false
+
+  back true
+
+# Extract normalized `host[:port]` from an HTTP `Origin` header
+# (`http://example.com:80` -> `example.com`,
+# `https://example.com:443` -> `example.com`). Returns `""` on
+# malformed or non-HTTP(S) origins (including `"null"`).
+task extract-origin-host, mark private
+  take origin, like text
+  like text
+
+  firm cleaned, to-lower-case(trim(origin))
+
+  fork test
+    hook test
+      or
+        is-equal(cleaned, '')
+        is-equal(cleaned, 'null')
+        has-control-character(cleaned)
+    hold back ''
+
+  flex scheme, ''
+  flex rest, ''
+
+  fork test
+    hook test, starts-with(cleaned, 'https://')
+    hold
+      save scheme, 'https'
+      save rest, substring(cleaned, 8)
+    hook test, starts-with(cleaned, 'http://')
+    hold
+      save scheme, 'http'
+      save rest, substring(cleaned, 7)
+    miss back ''
+
+  # Origin must not contain path, query, fragment, whitespace, or userinfo.
+  fork test
+    hook test
+      or
+        is-equal(rest, '')
+        contains(rest, '/')
+        contains(rest, '?')
+        contains(rest, '#')
+        contains(rest, '@')
+        contains(rest, ' ')
+    hold back ''
+
+  fork test
+    hook test, and(is-equal(scheme, 'http'), ends-with(rest, ':80'))
+    hold back substring(rest, 0, subtract(rune-count(rest), 3))
+  fork test
+    hook test, and(is-equal(scheme, 'https'), ends-with(rest, ':443'))
+    hold back substring(rest, 0, subtract(rune-count(rest), 4))
+
+  back rest
+
+# Normalize an incoming HTTP `Host` header for origin comparison
+# (stripping default `:80`/`:443` ports).
+task normalize-host-header, mark private
+  take host, like text
+  like text
+
+  firm cleaned, to-lower-case(trim(host))
+
+  fork test
+    hook test, ends-with(cleaned, ':80')
+    hold back substring(cleaned, 0, subtract(rune-count(cleaned), 3))
+  fork test
+    hook test, ends-with(cleaned, ':443')
+    hold back substring(cleaned, 0, subtract(rune-count(cleaned), 4))
+
+  back cleaned
+
+# Validate a WebSocket upgrade request's `Origin` header against
+# Cross-Site WebSocket Hijacking (CSWSH).
+# - Non-browser clients omitting `Origin` are permitted unless
+#   `require-origin` is true.
+# - When `Origin` is present and `allowed-origins` is non-empty,
+#   `Origin` must match one of `allowed-origins` (or `*`).
+# - When `Origin` is present and `allowed-origins` is empty,
+#   `Origin` must be same-origin with `host` (rejecting `"null"`
+#   and cross-site origins).
+task is-allowed-websocket-origin
+  take origin, like text
+  take host, like text
+  take allowed-origins, like list, like text
+    fall make list
+  take require-origin, like boolean
+    fall false
+  like boolean
+
+  firm cleaned-origin, to-lower-case(trim(origin))
+
+  fork test
+    hook test, is-equal(cleaned-origin, '')
+    hold back not(require-origin)
+
+  fork test
+    hook test, is-equal(cleaned-origin, 'null')
+    hold back false
+
+  fork test
+    hook test, is-above(length(allowed-origins), 0)
+    hold
+      walk allowed-origins
+        take site, name candidate
+        firm cleaned-candidate, to-lower-case(trim(candidate))
+
+        fork test
+          hook test
+            or
+              is-equal(cleaned-candidate, '*')
+              is-equal(cleaned-candidate, cleaned-origin)
+          hold back true
+
+      back false
+
+  firm origin-host, extract-origin-host(cleaned-origin)
+  firm target-host, normalize-host-header(host)
+
+  fork test
+    hook test, or(is-equal(origin-host, ''), is-equal(target-host, ''))
+    hold back false
+
+  back is-equal(origin-host, target-host)
