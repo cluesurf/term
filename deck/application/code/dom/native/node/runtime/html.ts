@@ -265,9 +265,16 @@ function htmlNamespace() {
   function importMapMarkup(parsed: {
     imports?: Record<string, string>
   }): string {
-    return parsed.imports && Object.keys(parsed.imports).length
-      ? `<script type="importmap">${JSON.stringify(parsed)}</script>`
-      : ''
+    if (!parsed.imports || !Object.keys(parsed.imports).length) {
+      return ''
+    }
+    const safeJson = JSON.stringify(parsed)
+      .replace(/</g, '\\u003c')
+      .replace(/>/g, '\\u003e')
+      .replace(/&/g, '\\u0026')
+      .replace(/\u2028/g, '\\u2028')
+      .replace(/\u2029/g, '\\u2029')
+    return `<script type="importmap">${safeJson}</script>`
   }
 
   function importMapScript(): string {

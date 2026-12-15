@@ -23,8 +23,56 @@ mod cask_update {
 
     pub type Done = Rc<dyn Fn(String) -> ()>;
 
+    const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+    const MAX_ASSET_BYTES: usize = 32 * 1024 * 1024;
+    const FETCH_TIMEOUT_SECS: u64 = 30;
+
     fn trace() -> bool {
         std::env::var_os("CASK_TRACE").is_some()
+    }
+
+    fn allow_file_updates() -> bool {
+        std::env::var("CASK_ALLOW_FILE_UPDATES").as_deref() == Ok("1")
+    }
+
+    fn is_valid_id(id: &str) -> bool {
+        !id.is_empty()
+            && id.len() <= 128
+            && id != "."
+            && id != ".."
+            && !id.starts_with('.')
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    }
+
+    fn is_safe_relative_path(path: &str) -> bool {
+        if path.is_empty()
+            || path.starts_with('/')
+            || path.contains('\\')
+            || path.contains('\0')
+            || path.contains(':')
+        {
+            return false;
+        }
+        path.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+    }
+
+    fn is_allowed_update_url(url: &str) -> bool {
+        if url.contains('\0') || url.contains('\r') || url.contains('\n') {
+            return false;
+        }
+        if url.starts_with("https://") {
+            return true;
+        }
+        if url.starts_with("file://") && allow_file_updates() {
+            return true;
+        }
+        false
+    }
+
+    fn read_build_number(path: &Path) -> Option<u64> {
+        read(path).and_then(|text| text.parse::<u64>().ok())
     }
 
     fn embedded_version(resources: &str) -> String {
@@ -79,7 +127,9 @@ mod cask_update {
             let _ = std::fs::remove_file(&launching);
         }
 
-        let current = match read(&root.join("current")).filter(|id| !id.is_empty() && !bad(&data).contains(id)) {
+        let current = match read(&root.join("current"))
+            .filter(|id| is_valid_id(id) && !bad(&data).contains(id))
+        {
             Some(id) => id,
             None => return embedded,
         };
@@ -130,18 +180,43 @@ mod cask_update {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(bytes))
     }
 
-    fn fetch(url: &str) -> Option<Vec<u8>> {
+    fn fetch(url: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        use std::io::Read;
+        if !is_allowed_update_url(url) {
+            return None;
+        }
         if let Some(path) = url.strip_prefix("file://") {
+            let meta = std::fs::metadata(path).ok()?;
+            if meta.len() as usize > max_bytes {
+                return None;
+            }
             return std::fs::read(path).ok();
         }
 
-        let response = reqwest::blocking::get(url).ok()?;
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(FETCH_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .ok()?;
+        let response = client.get(url).send().ok()?;
 
         if !response.status().is_success() {
             return None;
         }
-
-        response.bytes().ok().map(|bytes| bytes.to_vec())
+        if let Some(len) = response.content_length() {
+            if len as usize > max_bytes {
+                return None;
+            }
+        }
+        let mut buf = Vec::new();
+        response
+            .take((max_bytes + 1) as u64)
+            .read_to_end(&mut buf)
+            .ok()?;
+        if buf.len() > max_bytes {
+            return None;
+        }
+        Some(buf)
     }
 
     // fetch, check and stage the newest update off the UI thread, then call `done` ON THE UI THREAD with `none`,
@@ -240,12 +315,21 @@ mod cask_update {
             return "refused: no runtime version in the app".to_string();
         }
 
+        if !is_valid_id(channel) {
+            return "refused: invalid update channel".to_string();
+        }
+
         let root = if base.ends_with('/') { base.to_string() } else { format!("{}/", base) };
+        if !is_allowed_update_url(&root) {
+            return "refused: insecure update URL".to_string();
+        }
+
         let manifest_url = format!("{}{}/{}/{}.json", root, platform(), version, channel);
-        let Some(manifest) = fetch(&manifest_url) else {
+        let Some(manifest) = fetch(&manifest_url, MAX_MANIFEST_BYTES) else {
             return "none".to_string();
         };
-        let header = fetch(&format!("{}.sig", manifest_url)).map(|bytes| String::from_utf8_lossy(&bytes).to_string());
+        let header = fetch(&format!("{}.sig", manifest_url), MAX_MANIFEST_BYTES)
+            .map(|bytes| String::from_utf8_lossy(&bytes).to_string());
 
         if !header.map(|header| verified(resources, &manifest, &header)).unwrap_or(false) {
             return "refused: the signature does not verify".to_string();
@@ -256,15 +340,37 @@ mod cask_update {
         };
         let id = json["id"].as_str().unwrap_or_default().to_string();
 
-        if id.is_empty() {
-            return "refused: not a manifest".to_string();
+        if !is_valid_id(&id) {
+            return "refused: invalid manifest id".to_string();
         }
 
         if json["runtimeVersion"].as_str() != Some(version.as_str()) {
             return "refused: built for another runtime version".to_string();
         }
 
+        if let Some(manifest_platform) = json["platform"].as_str() {
+            if manifest_platform != platform() {
+                return "refused: built for another platform".to_string();
+            }
+        }
+
+        if let Some(manifest_channel) = json["channel"].as_str() {
+            if manifest_channel != channel {
+                return "refused: built for another channel".to_string();
+            }
+        }
+
         let store = updates(data);
+        let _ = std::fs::create_dir_all(&store);
+
+        let manifest_build = json["build"].as_u64().or_else(|| json["sequence"].as_u64());
+        let current_build = read_build_number(&store.join("current-build"));
+        if let Some(prev) = current_build {
+            match manifest_build {
+                Some(next) if next >= prev => {}
+                _ => return "refused: downgrade rejected".to_string(),
+            }
+        }
 
         if bad(data).contains(&id) {
             return format!("refused: {} failed a launch", id);
@@ -285,11 +391,11 @@ mod cask_update {
             let path = asset["url"].as_str().unwrap_or_default();
             let want = asset["hash"].as_str().unwrap_or_default();
 
-            if key.is_empty() || key.contains("..") || key.starts_with('/') {
+            if !is_safe_relative_path(key) || !is_safe_relative_path(path) {
                 return "refused: an asset could not be fetched".to_string();
             }
 
-            let Some(bytes) = fetch(&format!("{}{}", root, path)) else {
+            let Some(bytes) = fetch(&format!("{}{}", root, path), MAX_ASSET_BYTES) else {
                 return "refused: an asset could not be fetched".to_string();
             };
 
@@ -317,6 +423,9 @@ mod cask_update {
         }
 
         let _ = std::fs::write(store.join("current"), &id);
+        if let Some(next_build) = manifest_build {
+            let _ = std::fs::write(store.join("current-build"), next_build.to_string());
+        }
         format!("applied {}", id)
     }
 }

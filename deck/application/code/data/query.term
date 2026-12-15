@@ -21,6 +21,10 @@ load @term/base/list
   find get
   find join
 
+load @term/base/hash
+  find hash
+  find set, name hash-set
+
 load @term/base/text
   find split
   find rune-count
@@ -827,3 +831,753 @@ task run-exactly-one-postgres, mark async
     hold back make exact-one, bind row, get(rows, 0)
 
   back make exact-multiple, bind count, rows.length
+
+# ---- Relation preloading (`include-relation` N+1-free execution) ----
+# Primary query rows paired with preloaded relation maps keyed by
+# `relation-name -> parent-key-text -> list<sql-row>`.
+form preloaded-query-result
+  link rows, like list, like sql-row
+  link relations
+    like hash
+      like text
+      like hash
+        like text
+        like list, like sql-row
+
+task sql-param-key-text, mark private
+  take value, like sql-param
+  like maybe, like text
+
+  sift value
+    case text
+      link raw
+      back make some, bind value, raw
+    case number
+      link raw
+      back make some, bind value, '{raw}'
+    case float
+      link raw
+      back make some, bind value, '{raw}'
+    case boolean
+      link raw
+      fork test, raw
+        hold back make some, bind value, 'true'
+        miss back make some, bind value, 'false'
+    miss back make none
+
+task collect-distinct-relation-keys, mark private
+  take rows, like list, like sql-row
+  take local-column, like text
+  like list, like sql-param
+
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+  flex out, like list, like sql-param
+    make list
+
+  walk rows
+    take row
+
+    sift row.get(local-column)
+      case some
+        link param
+
+        sift sql-param-key-text(param)
+          case some
+            link key-text
+
+            fork test, not(seen.has(key-text))
+              hold
+                hash-set(seen, key-text, true)
+                out.push(param)
+          case none
+            void
+      case none
+        void
+
+  back out
+
+task group-relation-rows, mark private
+  take child-rows, like list, like sql-row
+  take foreign-column, like text
+  like hash
+    like text
+    like list, like sql-row
+
+  flex grouped
+    like hash
+      like text
+      like list, like sql-row
+    make hash
+
+  walk child-rows
+    take child
+
+    sift child.get(foreign-column)
+      case some
+        link fk-param
+
+        sift sql-param-key-text(fk-param)
+          case some
+            link key-text
+
+            fork test, not(grouped.has(key-text))
+              hold
+                flex empty-bucket, like list, like sql-row
+                  make list
+                hash-set(grouped, key-text, empty-bucket)
+
+            firm bucket, grouped.get(key-text)
+
+            bucket.push(child)
+          case none
+            void
+      case none
+        void
+
+  back grouped
+
+# Compile a single bounded `IN (...)` preload SQL query for one
+# `relation-include` given `parent-keys`. Ensures zero N+1 round
+# trips while enforcing `relation.maximum-rows`.
+task compile-relation-preload
+  take relation, like relation-include
+  take parent-keys, like list, like sql-param
+  take dialect, like sql-dialect
+  like compiled-sql
+
+  quote-sql-identifier(relation.target-table)
+  quote-sql-identifier(relation.foreign-column)
+
+  flex select-cols, like list, like text
+    make list
+
+  walk relation.columns
+    take col
+    select-cols.push(quote-sql-identifier(col))
+
+  fork test, not(relation.columns.contains(relation.foreign-column))
+    hold
+      select-cols.push(quote-sql-identifier(relation.foreign-column))
+
+  firm cols-sql, join(select-cols, ', ')
+  firm table-sql, quote-sql-identifier(relation.target-table)
+  firm fk-sql, quote-sql-identifier(relation.foreign-column)
+  flex parameters, like list, like sql-param
+    make list
+
+  fork test, is-equal(parent-keys.length, 0)
+    hold
+      back
+        make compiled-sql
+          bind sql, 'SELECT {cols-sql} FROM {table-sql} WHERE 1 = 0 LIMIT 0'
+          bind parameters, parameters
+          bind dialect, dialect
+
+  flex placeholders, like list, like text
+    make list
+
+  walk parent-keys
+    take key-param
+    parameters.push(key-param)
+    placeholders.push(sql-placeholder(dialect, parameters.length))
+
+  parameters.push(sql-number(relation.maximum-rows))
+
+  firm limit-placeholder, sql-placeholder(dialect, parameters.length)
+  firm in-sql, join(placeholders, ', ')
+
+  back
+    make compiled-sql
+      bind sql
+        'SELECT {cols-sql} FROM {table-sql} WHERE {fk-sql} IN ({in-sql}) LIMIT {limit-placeholder}'
+      bind parameters, parameters
+      bind dialect, dialect
+
+task preload-one-relation-sqlite, mark private
+  take database, like sqlite-db
+  take rows, like list, like sql-row
+  take relation, like relation-include
+  like hash
+    like text
+    like list, like sql-row
+
+  firm keys, collect-distinct-relation-keys(rows, relation.local-column)
+
+  fork test, is-equal(keys.length, 0)
+    hold
+      flex empty-group
+        like hash
+          like text
+          like list, like sql-row
+        make hash
+      back empty-group
+
+  firm compiled, compile-relation-preload(relation, keys, make dialect-sqlite)
+  firm child-rows, database.query-all(compiled.sql, compiled.parameters)
+  back group-relation-rows(child-rows, relation.foreign-column)
+
+# Execute `query` plus every declared `include-relation` against
+# SQLite in 1 + K bounded queries (never N+1).
+task run-select-with-includes-sqlite
+  take database, like sqlite-db
+  take query, like select-query
+  like preloaded-query-result
+
+  firm rows, run-select-sqlite(database, query)
+  flex relations
+    like hash
+      like text
+      like hash
+        like text
+        like list, like sql-row
+    make hash
+
+  walk query.includes
+    take relation
+    hash-set
+      relations
+      relation.relation-name
+      preload-one-relation-sqlite(database, rows, relation)
+
+  back
+    make preloaded-query-result
+      bind rows, rows
+      bind relations, relations
+
+task preload-one-relation-postgres
+  mark private
+  mark async
+  take pool, like postgres-pool
+  take rows, like list, like sql-row
+  take relation, like relation-include
+  like hash
+    like text
+    like list, like sql-row
+
+  firm keys, collect-distinct-relation-keys(rows, relation.local-column)
+
+  fork test, is-equal(keys.length, 0)
+    hold
+      flex empty-group
+        like hash
+          like text
+          like list, like sql-row
+        make hash
+      back empty-group
+
+  firm compiled, compile-relation-preload(relation, keys, make dialect-postgres)
+  firm child-rows, pool.query-all(compiled.sql, compiled.parameters, wait true)
+  back group-relation-rows(child-rows, relation.foreign-column)
+
+task preload-relations-postgres
+  mark private
+  mark async
+  mark roam
+  take pool, like postgres-pool
+  take rows, like list, like sql-row
+  take includes, like list, like relation-include
+  take index, like number
+  take relations
+    like hash
+      like text
+      like hash
+        like text
+        like list, like sql-row
+  like hash
+    like text
+    like hash
+      like text
+      like list, like sql-row
+
+  fork test, is-minimum(index, includes.length)
+    hold back relations
+
+  firm relation, get(includes, index)
+  firm grouped, preload-one-relation-postgres(pool, rows, relation, wait true)
+
+  hash-set(relations, relation.relation-name, grouped)
+  back preload-relations-postgres(pool, rows, includes, add(index, 1), relations, wait true)
+
+# Execute `query` plus every declared `include-relation` against
+# PostgreSQL asynchronously in 1 + K bounded queries.
+task run-select-with-includes-postgres
+  mark async
+  mark roam
+  take pool, like postgres-pool
+  take query, like select-query
+  like preloaded-query-result
+
+  firm rows, run-select-postgres(pool, query, wait true)
+  flex empty-relations
+    like hash
+      like text
+      like hash
+        like text
+        like list, like sql-row
+    make hash
+  firm relations
+    preload-relations-postgres(pool, rows, query.includes, 0, empty-relations, wait true)
+
+  back
+    make preloaded-query-result
+      bind rows, rows
+      bind relations, relations
+
+# ---- Parameterized INSERT / UPDATE / DELETE / RETURNING helpers ----
+# One validated column-to-parameter assignment for INSERT or UPDATE.
+form column-assignment
+  link column, like text
+  link value, like sql-param
+
+# Immutable typed SQL `INSERT` specification with optional `RETURNING`.
+form insert-query
+  link table, like text
+  link allowed-columns, like list, like text
+  link assignments, like list, like column-assignment
+  link returning, like list, like text
+
+# Immutable typed SQL `UPDATE` specification with filters and `RETURNING`.
+form update-query
+  link table, like text
+  link allowed-columns, like list, like text
+  link assignments, like list, like column-assignment
+  link filters, like list, like query-predicate
+  link returning, like list, like text
+
+# Immutable typed SQL `DELETE` specification with filters and `RETURNING`.
+form delete-query
+  link table, like text
+  link allowed-columns, like list, like text
+  link filters, like list, like query-predicate
+  link returning, like list, like text
+
+# Start a typed `INSERT INTO` query over `table`.
+task insert-into
+  take table, like text
+  take allowed-columns, like list, like text
+  like insert-query
+
+  quote-sql-identifier(table)
+
+  walk allowed-columns
+    take col
+    quote-sql-identifier(col)
+
+  back
+    make insert-query
+      bind table, table
+      bind allowed-columns, allowed-columns.copy()
+      bind assignments, make list
+      bind returning, make list
+
+# Append a validated `(column, value)` pair to an `insert-query`.
+task set-insert-column
+  take query, like insert-query
+  take column, like text
+  take value, like sql-param
+  like insert-query
+
+  assert-declared-column(column, query.allowed-columns)
+
+  firm next-assignments, query.assignments.copy()
+
+  next-assignments.push
+    make column-assignment
+      bind column, column
+      bind value, value
+
+  back
+    make insert-query
+      bind table, query.table
+      bind allowed-columns, query.allowed-columns
+      bind assignments, next-assignments
+      bind returning, query.returning
+
+# Attach a validated `RETURNING` column list to an `insert-query`.
+task returning-insert
+  take query, like insert-query
+  take columns, like list, like text
+  like insert-query
+
+  walk columns
+    take col
+    assert-declared-column(col, query.allowed-columns)
+
+  back
+    make insert-query
+      bind table, query.table
+      bind allowed-columns, query.allowed-columns
+      bind assignments, query.assignments
+      bind returning, columns.copy()
+
+# Compile an `insert-query` into strictly parameterized SQL.
+task compile-insert
+  take query, like insert-query
+  take dialect, like sql-dialect
+  like compiled-sql
+
+  fork test, is-equal(query.assignments.length, 0)
+    hold
+      halt defect
+        bind thing, 'assignments'
+        bind expected, 'at least one column assignment for INSERT'
+
+  flex col-parts, like list, like text
+    make list
+  flex val-parts, like list, like text
+    make list
+  flex parameters, like list, like sql-param
+    make list
+
+  walk query.assignments
+    take entry
+    col-parts.push(quote-sql-identifier(entry.column))
+    parameters.push(entry.value)
+    val-parts.push(sql-placeholder(dialect, parameters.length))
+
+  firm table-sql, quote-sql-identifier(query.table)
+  firm cols-sql, join(col-parts, ', ')
+  firm vals-sql, join(val-parts, ', ')
+  flex sql, 'INSERT INTO {table-sql} ({cols-sql}) VALUES ({vals-sql})'
+
+  fork test, is-above(query.returning.length, 0)
+    hold
+      flex ret-parts, like list, like text
+        make list
+
+      walk query.returning
+        take col
+        ret-parts.push(quote-sql-identifier(col))
+
+      save sql, '{sql} RETURNING {join(ret-parts, ', ')}'
+
+  back
+    make compiled-sql
+      bind sql, sql
+      bind parameters, parameters
+      bind dialect, dialect
+
+# Start a typed `UPDATE` query over `table`.
+task update-table
+  take table, like text
+  take allowed-columns, like list, like text
+  like update-query
+
+  quote-sql-identifier(table)
+
+  walk allowed-columns
+    take col
+    quote-sql-identifier(col)
+
+  back
+    make update-query
+      bind table, table
+      bind allowed-columns, allowed-columns.copy()
+      bind assignments, make list
+      bind filters, make list
+      bind returning, make list
+
+# Append a validated `SET column = value` assignment to `update-query`.
+task set-update-column
+  take query, like update-query
+  take column, like text
+  take value, like sql-param
+  like update-query
+
+  assert-declared-column(column, query.allowed-columns)
+
+  firm next-assignments, query.assignments.copy()
+
+  next-assignments.push
+    make column-assignment
+      bind column, column
+      bind value, value
+
+  back
+    make update-query
+      bind table, query.table
+      bind allowed-columns, query.allowed-columns
+      bind assignments, next-assignments
+      bind filters, query.filters
+      bind returning, query.returning
+
+# Append a validated `WHERE` predicate to `update-query`.
+task filter-update
+  take query, like update-query
+  take condition, like query-predicate
+  like update-query
+
+  validate-predicate-columns(condition, query.allowed-columns)
+
+  firm next-filters, query.filters.copy()
+
+  next-filters.push(condition)
+
+  back
+    make update-query
+      bind table, query.table
+      bind allowed-columns, query.allowed-columns
+      bind assignments, query.assignments
+      bind filters, next-filters
+      bind returning, query.returning
+
+# Attach a validated `RETURNING` column list to `update-query`.
+task returning-update
+  take query, like update-query
+  take columns, like list, like text
+  like update-query
+
+  walk columns
+    take col
+    assert-declared-column(col, query.allowed-columns)
+
+  back
+    make update-query
+      bind table, query.table
+      bind allowed-columns, query.allowed-columns
+      bind assignments, query.assignments
+      bind filters, query.filters
+      bind returning, columns.copy()
+
+# Compile an `update-query` into strictly parameterized SQL.
+# Refuses unfiltered whole-table updates fail-closed.
+task compile-update
+  take query, like update-query
+  take dialect, like sql-dialect
+  like compiled-sql
+
+  fork test, is-equal(query.assignments.length, 0)
+    hold
+      halt defect
+        bind thing, 'assignments'
+        bind expected, 'at least one SET column assignment for UPDATE'
+
+  fork test, is-equal(query.filters.length, 0)
+    hold
+      halt defect
+        bind thing, 'filters'
+        bind expected, 'at least one WHERE predicate on UPDATE'
+
+  flex set-parts, like list, like text
+    make list
+  flex parameters, like list, like sql-param
+    make list
+
+  walk query.assignments
+    take entry
+    firm col-sql, quote-sql-identifier(entry.column)
+    parameters.push(entry.value)
+    set-parts.push('{col-sql} = {sql-placeholder(dialect, parameters.length)}')
+
+  flex where-parts, like list, like text
+    make list
+
+  walk query.filters
+    take condition
+    where-parts.push(compile-predicate(condition, dialect, parameters))
+
+  firm table-sql, quote-sql-identifier(query.table)
+  flex sql
+    'UPDATE {table-sql} SET {join(set-parts, ', ')} WHERE {join(where-parts, ' AND ')}'
+
+  fork test, is-above(query.returning.length, 0)
+    hold
+      flex ret-parts, like list, like text
+        make list
+
+      walk query.returning
+        take col
+        ret-parts.push(quote-sql-identifier(col))
+
+      save sql, '{sql} RETURNING {join(ret-parts, ', ')}'
+
+  back
+    make compiled-sql
+      bind sql, sql
+      bind parameters, parameters
+      bind dialect, dialect
+
+# Start a typed `DELETE FROM` query over `table`.
+task delete-from
+  take table, like text
+  take allowed-columns, like list, like text
+  like delete-query
+
+  quote-sql-identifier(table)
+
+  walk allowed-columns
+    take col
+    quote-sql-identifier(col)
+
+  back
+    make delete-query
+      bind table, table
+      bind allowed-columns, allowed-columns.copy()
+      bind filters, make list
+      bind returning, make list
+
+# Append a validated `WHERE` predicate to `delete-query`.
+task filter-delete
+  take query, like delete-query
+  take condition, like query-predicate
+  like delete-query
+
+  validate-predicate-columns(condition, query.allowed-columns)
+
+  firm next-filters, query.filters.copy()
+
+  next-filters.push(condition)
+
+  back
+    make delete-query
+      bind table, query.table
+      bind allowed-columns, query.allowed-columns
+      bind filters, next-filters
+      bind returning, query.returning
+
+# Attach a validated `RETURNING` column list to `delete-query`.
+task returning-delete
+  take query, like delete-query
+  take columns, like list, like text
+  like delete-query
+
+  walk columns
+    take col
+    assert-declared-column(col, query.allowed-columns)
+
+  back
+    make delete-query
+      bind table, query.table
+      bind allowed-columns, query.allowed-columns
+      bind filters, query.filters
+      bind returning, columns.copy()
+
+# Compile a `delete-query` into strictly parameterized SQL.
+# Refuses unfiltered whole-table deletes fail-closed.
+task compile-delete
+  take query, like delete-query
+  take dialect, like sql-dialect
+  like compiled-sql
+
+  fork test, is-equal(query.filters.length, 0)
+    hold
+      halt defect
+        bind thing, 'filters'
+        bind expected, 'at least one WHERE predicate on DELETE'
+
+  flex parameters, like list, like sql-param
+    make list
+  flex where-parts, like list, like text
+    make list
+
+  walk query.filters
+    take condition
+    where-parts.push(compile-predicate(condition, dialect, parameters))
+
+  firm table-sql, quote-sql-identifier(query.table)
+  flex sql, 'DELETE FROM {table-sql} WHERE {join(where-parts, ' AND ')}'
+
+  fork test, is-above(query.returning.length, 0)
+    hold
+      flex ret-parts, like list, like text
+        make list
+
+      walk query.returning
+        take col
+        ret-parts.push(quote-sql-identifier(col))
+
+      save sql, '{sql} RETURNING {join(ret-parts, ', ')}'
+
+  back
+    make compiled-sql
+      bind sql, sql
+      bind parameters, parameters
+      bind dialect, dialect
+
+# Execute a compiled `insert-query` against SQLite (returning `RETURNING` rows when declared).
+task run-insert-sqlite
+  take database, like sqlite-db
+  take query, like insert-query
+  like list, like sql-row
+
+  firm compiled, compile-insert(query, make dialect-sqlite)
+
+  fork test, is-above(query.returning.length, 0)
+    hold back database.query-all(compiled.sql, compiled.parameters)
+
+  database.run(compiled.sql, compiled.parameters)
+  back make list
+
+# Execute a compiled `update-query` against SQLite.
+task run-update-sqlite
+  take database, like sqlite-db
+  take query, like update-query
+  like list, like sql-row
+
+  firm compiled, compile-update(query, make dialect-sqlite)
+
+  fork test, is-above(query.returning.length, 0)
+    hold back database.query-all(compiled.sql, compiled.parameters)
+
+  database.run(compiled.sql, compiled.parameters)
+  back make list
+
+# Execute a compiled `delete-query` against SQLite.
+task run-delete-sqlite
+  take database, like sqlite-db
+  take query, like delete-query
+  like list, like sql-row
+
+  firm compiled, compile-delete(query, make dialect-sqlite)
+
+  fork test, is-above(query.returning.length, 0)
+    hold back database.query-all(compiled.sql, compiled.parameters)
+
+  database.run(compiled.sql, compiled.parameters)
+  back make list
+
+# Execute a compiled `insert-query` against PostgreSQL asynchronously.
+task run-insert-postgres, mark async
+  take pool, like postgres-pool
+  take query, like insert-query
+  like list, like sql-row
+
+  firm compiled, compile-insert(query, make dialect-postgres)
+
+  fork test, is-above(query.returning.length, 0)
+    hold back pool.query-all(compiled.sql, compiled.parameters, wait true)
+
+  pool.run(compiled.sql, compiled.parameters, wait true)
+  back make list
+
+# Execute a compiled `update-query` against PostgreSQL asynchronously.
+task run-update-postgres, mark async
+  take pool, like postgres-pool
+  take query, like update-query
+  like list, like sql-row
+
+  firm compiled, compile-update(query, make dialect-postgres)
+
+  fork test, is-above(query.returning.length, 0)
+    hold back pool.query-all(compiled.sql, compiled.parameters, wait true)
+
+  pool.run(compiled.sql, compiled.parameters, wait true)
+  back make list
+
+# Execute a compiled `delete-query` against PostgreSQL asynchronously.
+task run-delete-postgres, mark async
+  take pool, like postgres-pool
+  take query, like delete-query
+  like list, like sql-row
+
+  firm compiled, compile-delete(query, make dialect-postgres)
+
+  fork test, is-above(query.returning.length, 0)
+    hold back pool.query-all(compiled.sql, compiled.parameters, wait true)
+
+  pool.run(compiled.sql, compiled.parameters, wait true)
+  back make list

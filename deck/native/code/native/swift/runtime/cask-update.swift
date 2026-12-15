@@ -24,6 +24,56 @@ import CryptoKit
 import Foundation
 
 enum caskUpdate {
+    private static let maxManifestBytes = 1024 * 1024
+    private static let maxAssetBytes = 32 * 1024 * 1024
+    private static let fetchTimeoutSeconds: TimeInterval = 30
+
+    private static func allowFileUpdates() -> Bool {
+        ProcessInfo.processInfo.environment["CASK_ALLOW_FILE_UPDATES"] == "1"
+    }
+
+    private static func isValidId(_ id: String) -> Bool {
+        guard !id.isEmpty, id.count <= 128, id != ".", id != "..", !id.hasPrefix(".") else {
+            return false
+        }
+        return id.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 48 && v <= 57) || (v >= 65 && v <= 90) || (v >= 97 && v <= 122) || v == 46 || v == 95 || v == 45
+        }
+    }
+
+    private static func isSafeRelativePath(_ path: String) -> Bool {
+        if path.isEmpty || path.hasPrefix("/") || path.contains("\\") || path.contains("\0") || path.contains(":") {
+            return false
+        }
+        for segment in path.split(separator: "/", omittingEmptySubsequences: false) {
+            if segment.isEmpty || segment == "." || segment == ".." {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func isAllowedUpdateURL(_ url: URL) -> Bool {
+        let raw = url.absoluteString
+        if raw.contains("\0") || raw.contains("\r") || raw.contains("\n") {
+            return false
+        }
+        let scheme = url.scheme?.lowercased()
+        if scheme == "https" {
+            return true
+        }
+        if scheme == "file" && allowFileUpdates() {
+            return true
+        }
+        return false
+    }
+
+    private static func readBuildNumber(_ url: URL) -> Int64? {
+        guard let text = read(url) else { return nil }
+        return Int64(text)
+    }
+
     // what the runtime knows about this binary, all of it shipped inside the app at build time
     private static func embeddedVersion(_ resources: String) -> String {
         (try? String(contentsOfFile: "\(resources)/runtime-version", encoding: .utf8))?
@@ -75,7 +125,7 @@ enum caskUpdate {
         }
 
         // step 2
-        guard let id = read(root.appendingPathComponent("current")), !id.isEmpty, !bad(data).contains(id) else {
+        guard let id = read(root.appendingPathComponent("current")), isValidId(id), !bad(data).contains(id) else {
             return embedded
         }
         let dir = root.appendingPathComponent(id, isDirectory: true)
@@ -119,15 +169,33 @@ enum caskUpdate {
             .replacingOccurrences(of: "=", with: "")
     }
 
-    private static func fetch(_ url: URL) -> Data? {
+    private static func fetch(_ url: URL, maxBytes: Int) -> Data? {
+        guard isAllowedUpdateURL(url) else { return nil }
+        if url.isFileURL {
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let size = (attrs[.size] as? NSNumber)?.intValue,
+                  size <= maxBytes,
+                  let data = try? Data(contentsOf: url),
+                  data.count <= maxBytes
+            else { return nil }
+            return data
+        }
         let done = DispatchSemaphore(value: 0)
         var body: Data?
-        URLSession.shared.dataTask(with: url) { data, response, _ in
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 200
-            body = status == 200 ? data : nil
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: fetchTimeoutSeconds)
+        request.httpMethod = "GET"
+        let task = URLSession.shared.dataTask(with: request) { data, response, _ in
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if status >= 200 && status < 300, let data = data, data.count <= maxBytes {
+                body = data
+            }
             done.signal()
-        }.resume()
-        done.wait()
+        }
+        task.resume()
+        if done.wait(timeout: .now() + fetchTimeoutSeconds + 5) == .timedOut {
+            task.cancel()
+            return nil
+        }
         return body
     }
 
@@ -151,9 +219,15 @@ enum caskUpdate {
         guard !version.isEmpty, let root = URL(string: base.hasSuffix("/") ? base : "\(base)/") else {
             return "refused: no runtime version in the app"
         }
+        guard isValidId(channel) else {
+            return "refused: invalid update channel"
+        }
+        guard isAllowedUpdateURL(root) else {
+            return "refused: insecure update URL"
+        }
         let manifestURL = root.appendingPathComponent("\(platform())/\(version)/\(channel).json")
-        guard let manifest = fetch(manifestURL) else { return "none" }
-        guard let header = fetch(manifestURL.appendingPathExtension("sig")).flatMap({ String(data: $0, encoding: .utf8) }),
+        guard let manifest = fetch(manifestURL, maxBytes: maxManifestBytes) else { return "none" }
+        guard let header = fetch(manifestURL.appendingPathExtension("sig"), maxBytes: maxManifestBytes).flatMap({ String(data: $0, encoding: .utf8) }),
               verified(manifest, header, resources)
         else { return "refused: the signature does not verify" }
         guard let json = try? JSONSerialization.jsonObject(with: manifest) as? [String: Any],
@@ -161,10 +235,26 @@ enum caskUpdate {
               let launch = json["launchAsset"] as? [String: Any],
               let rest = json["assets"] as? [[String: Any]]
         else { return "refused: not a manifest" }
+        guard isValidId(id) else {
+            return "refused: invalid manifest id"
+        }
         guard json["runtimeVersion"] as? String == version else {
             return "refused: built for another runtime version"
         }
+        if let manifestPlatform = json["platform"] as? String, manifestPlatform != platform() {
+            return "refused: built for another platform"
+        }
+        if let manifestChannel = json["channel"] as? String, manifestChannel != channel {
+            return "refused: built for another channel"
+        }
         let store = updates(data)
+        try? FileManager.default.createDirectory(at: store, withIntermediateDirectories: true)
+        let manifestBuild = (json["build"] as? NSNumber)?.int64Value ?? (json["sequence"] as? NSNumber)?.int64Value
+        if let prevBuild = readBuildNumber(store.appendingPathComponent("current-build")) {
+            guard let nextBuild = manifestBuild, nextBuild >= prevBuild else {
+                return "refused: downgrade rejected"
+            }
+        }
         // a bad update is refused before anything else is asked of it
         if bad(data).contains(id) { return "refused: \(id) failed a launch" }
         if read(store.appendingPathComponent("current")) == id { return "current" }
@@ -174,8 +264,8 @@ enum caskUpdate {
         try? FileManager.default.removeItem(at: staging)
         for asset in [launch] + rest {
             guard let key = asset["key"] as? String, let path = asset["url"] as? String, let want = asset["hash"] as? String,
-                  !key.contains(".."), !key.hasPrefix("/"),
-                  let bytes = fetch(root.appendingPathComponent(path))
+                  isSafeRelativePath(key), isSafeRelativePath(path),
+                  let bytes = fetch(root.appendingPathComponent(path), maxBytes: maxAssetBytes)
             else { return "refused: an asset could not be fetched" }
             guard hash(bytes) == want else { return "refused: \(key) does not match its hash" }
             let target = staging.appendingPathComponent(key)
@@ -189,6 +279,9 @@ enum caskUpdate {
             return "refused: the update could not be moved into place"
         }
         try? id.write(to: store.appendingPathComponent("current"), atomically: true, encoding: .utf8)
+        if let nextBuild = manifestBuild {
+            try? String(nextBuild).write(to: store.appendingPathComponent("current-build"), atomically: true, encoding: .utf8)
+        }
         return "applied \(id)"
     }
 }

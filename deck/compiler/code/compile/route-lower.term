@@ -2406,6 +2406,25 @@ task rust-field-encode-value
 
     miss back 'serde_json::Value::String(format!("\{:?\}", {field-read}))'
 
+task rust-value-decode-expr
+  take inner-type, like type
+  take val-expr, like text
+  like text
+  mark private
+  mark roam
+
+  sift inner-type
+    case string
+      back '{val-expr}.as_str().map(|s| s.to_string())'
+    case number
+      back '{val-expr}.as_i64()'
+    case float
+      back '{val-expr}.as_f64()'
+    case boolean
+      back '{val-expr}.as_bool()'
+    miss
+      back 'serde_json::from_value(({val-expr}).clone()).ok()'
+
 task rust-field-decode-value
   take form-name, like text
   take field, like form-field
@@ -2418,28 +2437,36 @@ task rust-field-decode-value
 
   sift field.type
     case string
-      back '__obj.get("{wire-key}").and_then(|v| v.as_str()).map(|s| s.to_string()).expect("missing required field {form-name}.{wire-key}")'
+      back '__obj.get("{wire-key}").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_default()'
     case number
-      back '__obj.get("{wire-key}").and_then(|v| v.as_i64()).expect("missing required field {form-name}.{wire-key}")'
+      back '__obj.get("{wire-key}").and_then(|v| v.as_i64()).unwrap_or(0)'
     case float
-      back '__obj.get("{wire-key}").and_then(|v| v.as_f64()).expect("missing required field {form-name}.{wire-key}")'
+      back '__obj.get("{wire-key}").and_then(|v| v.as_f64()).unwrap_or(0.0)'
     case boolean
-      back '__obj.get("{wire-key}").and_then(|v| v.as_bool()).expect("missing required field {form-name}.{wire-key}")'
+      back '__obj.get("{wire-key}").and_then(|v| v.as_bool()).unwrap_or(false)'
 
     case named
       fork test, is-equal(name, 'list')
         hold
+          fork test, is-above(args.length, 0)
+            hold
+              flex elem-decode, rust-value-decode-expr(get(args, 0), 'x')
+              back 'std::rc::Rc::new(std::cell::RefCell::new(__obj.get("{wire-key}").and_then(|v| v.as_array()).map(|xs| xs.iter().filter_map(|x| {elem-decode}).collect::<Vec<_>>()).unwrap_or_default()))'
           back 'std::rc::Rc::new(std::cell::RefCell::new(__obj.get("{wire-key}").and_then(|v| v.as_array()).map(|xs| xs.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect::<Vec<_>>()).unwrap_or_default()))'
       fork test, is-equal(name, 'maybe')
         hold
+          fork test, is-above(args.length, 0)
+            hold
+              flex inner-decode, rust-value-decode-expr(get(args, 0), 'v')
+              back 'match __obj.get("{wire-key}") \{ Some(v) if !v.is_null() => match {inner-decode} \{ Some(parsed) => Maybe::Some(parsed), None => Maybe::None \}, _ => Maybe::None \}'
           back 'match __obj.get("{wire-key}") \{ Some(v) if !v.is_null() => Maybe::Some(v.as_str().map(|s| s.to_string()).unwrap_or_else(|| v.to_string())), _ => Maybe::None \}'
       fork test, optional-field
         hold back 'Default::default()'
 
-      back 'serde_json::from_value(__obj.get("{wire-key}").cloned().unwrap_or(serde_json::Value::Null)).expect("invalid field {form-name}.{wire-key}")'
+      back 'serde_json::from_value(__obj.get("{wire-key}").cloned().unwrap_or(serde_json::Value::Null)).unwrap_or_default()'
 
     miss
-      back 'serde_json::from_value(__obj.get("{wire-key}").cloned().unwrap_or(serde_json::Value::Null)).expect("invalid field {form-name}.{wire-key}")'
+      back 'serde_json::from_value(__obj.get("{wire-key}").cloned().unwrap_or(serde_json::Value::Null)).unwrap_or_default()'
 
 task rust-form-wire-encode-expression
   take form-name, like text
@@ -2538,7 +2565,7 @@ task kotlin-form-wire-encode-expression
 
     pairs.push('"{field.name}" to __val.{kotlin-field}')
 
-  back 'kotlin.run \{ val __val = \{value\}; val __map = linkedMapOf<String, Any?>({join(pairs, ', ')}); kotlinx.serialization.json.Json.encodeToString(kotlinx.serialization.json.JsonObject.serializer(), kotlinx.serialization.json.JsonObject(__map.mapValues \{ (_, v) -> kotlinx.serialization.json.JsonPrimitive(v?.toString() ?: "") \})) \}'
+  back 'kotlin.run \{ fun __toJson(v: Any?): kotlinx.serialization.json.JsonElement = when (v) \{ null -> kotlinx.serialization.json.JsonNull; is Boolean -> kotlinx.serialization.json.JsonPrimitive(v); is Number -> kotlinx.serialization.json.JsonPrimitive(v); is String -> kotlinx.serialization.json.JsonPrimitive(v); is List<*> -> kotlinx.serialization.json.JsonArray(v.map \{ __toJson(it) \}); is Map<*, *> -> kotlinx.serialization.json.JsonObject(v.entries.associate \{ (k, item) -> k.toString() to __toJson(item) \}); else -> kotlinx.serialization.json.JsonPrimitive(v.toString()) \}; val __val = \{value\}; val __map = linkedMapOf<String, Any?>({join(pairs, ', ')}); kotlinx.serialization.json.Json.encodeToString(kotlinx.serialization.json.JsonObject.serializer(), kotlinx.serialization.json.JsonObject(__map.mapValues \{ (_, v) -> __toJson(v) \})) \}'
 
 task kotlin-form-wire-decode-expression
   take form-name, like text
@@ -2557,7 +2584,7 @@ task kotlin-form-wire-decode-expression
       hold
         checks.push 'require(__obj.containsKey("{field.name}")) \{ "missing required field {form-name}.{field.name}" \};'
 
-  back 'kotlin.run \{ val __rawMap = ((\{raw\}) as? Map<*, *>) ?: error("expected object for {form-name}"); val __obj = (__rawMap["data"] as? Map<*, *>) ?: __rawMap; {join(checks, ' ')} kotlinx.serialization.json.Json.decodeFromString<{kotlin-type}>(kotlinx.serialization.json.Json.encodeToString(kotlinx.serialization.json.JsonObject.serializer(), kotlinx.serialization.json.JsonObject(__obj.entries.associate \{ (k, v) -> k.toString() to kotlinx.serialization.json.JsonPrimitive(v?.toString() ?: "") \}))) \}'
+  back 'kotlin.run \{ fun __toJson(v: Any?): kotlinx.serialization.json.JsonElement = when (v) \{ null -> kotlinx.serialization.json.JsonNull; is Boolean -> kotlinx.serialization.json.JsonPrimitive(v); is Number -> kotlinx.serialization.json.JsonPrimitive(v); is String -> kotlinx.serialization.json.JsonPrimitive(v); is List<*> -> kotlinx.serialization.json.JsonArray(v.map \{ __toJson(it) \}); is Map<*, *> -> kotlinx.serialization.json.JsonObject(v.entries.associate \{ (k, item) -> k.toString() to __toJson(item) \}); else -> kotlinx.serialization.json.JsonPrimitive(v.toString()) \}; val __rawMap = ((\{raw\}) as? Map<*, *>) ?: error("expected object for {form-name}"); val __obj = (__rawMap["data"] as? Map<*, *>) ?: __rawMap; {join(checks, ' ')} kotlinx.serialization.json.Json.decodeFromString<{kotlin-type}>(kotlinx.serialization.json.Json.encodeToString(kotlinx.serialization.json.JsonObject.serializer(), kotlinx.serialization.json.JsonObject(__obj.entries.associate \{ (k, v) -> k.toString() to __toJson(v) \}))) \}'
 
 # Emit schema-directed compile-time wire codecs
 # (`__route-encode-<form>` and `__route-decode-<form>`) for a

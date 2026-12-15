@@ -49,9 +49,15 @@ load ../../websocket
   find websocket-handler
   find is-websocket-upgrade-request
   find find-websocket-handler
+  find is-websocket-origin-allowed
 
 load ./websocket
   find upgrade-cloudflare-websocket
+
+load ../security
+  find is-safe-cloudflare-asset-path
+  find is-safe-upstream-url
+  find is-safe-redirect-location
 
 load ../answer-kind
   find answer-path-extension
@@ -281,13 +287,34 @@ bind cloud-asset-fetch
         assets: { fetch(request: Request): Promise<Response> },
         request: Request,
         url: URL,
-      ): Promise<Response> =>
-        assets.fetch(
-          new Request(
-            new URL((url.pathname.slice('/base'.length) || '/') + url.search, url.origin).toString(),
-            request,
-          ),
-        ))({assets} as { fetch(request: Request): Promise<Response> }, {request}, {url})
+      ): Promise<Response> => {
+        const method = request.method === 'HEAD' ? 'HEAD' : 'GET'
+        const stripped = url.pathname.slice('/base'.length) || '/'
+        if (
+          !stripped.startsWith('/') ||
+          stripped.startsWith('//') ||
+          stripped.startsWith('/\\') ||
+          stripped.includes('\\') ||
+          stripped.includes('..') ||
+          stripped.includes('\0')
+        ) {
+          return Promise.resolve(new Response('Bad Request', { status: 400 }))
+        }
+        const target = new URL(url.origin)
+        target.pathname = stripped
+        target.search = url.search
+        if (target.origin !== url.origin) {
+          return Promise.resolve(new Response('Bad Request', { status: 400 }))
+        }
+        const cleanHeaders = new Headers()
+        for (const allowed of ['accept', 'accept-encoding', 'if-none-match', 'if-modified-since', 'range']) {
+          const val = request.headers.get(allowed)
+          if (val !== null) {
+            cleanHeaders.set(allowed, val)
+          }
+        }
+        return assets.fetch(new Request(target.toString(), { method, headers: cleanHeaders }))
+      })({assets} as { fetch(request: Request): Promise<Response> }, {request}, {url})
 
 bind cloud-is-absent
   take value, like dynamic
@@ -634,6 +661,7 @@ bind cloud-fetch-upstream
         try {
           const upstream = await fetch(targetUrl, {
             method: isHead ? 'HEAD' : method || 'GET',
+            redirect: 'manual',
             signal: controller.signal,
           })
           const out = new Headers()
@@ -1045,12 +1073,35 @@ task answer-fetch
   firm url, cloud-request-url(incoming)
   firm path, cloud-url-path(url)
 
+  firm method, cloud-request-method(incoming)
+
   fork test
     hook test
       or
         is-equal(path, '/base')
         starts-with(path, '/base/')
     hold
+      fork test
+        hook test, not(is-safe-cloudflare-asset-path(path))
+        hold
+          flex none, make hash
+          flex no-extra, like list, like header-pair
+            make list
+
+          back cloud-answer(cloud-text-body('bad request'), 400, none, no-extra)
+
+      fork test
+        hook test
+          and
+            is-unequal(method, 'GET')
+            is-unequal(method, 'HEAD')
+        hold
+          flex none, make hash
+          flex no-extra, like list, like header-pair
+            make list
+
+          back cloud-answer(cloud-text-body('method not allowed'), 405, none, no-extra)
+
       firm assets, cloud-assets(bindings)
 
       fork test
@@ -1068,7 +1119,6 @@ task answer-fetch
   # explicit HEAD routes first and falls back to GET only on
   # method miss; body and stream producers are suppressed when
   # `is-head` is true
-  firm method, cloud-request-method(incoming)
   firm is-head, is-equal(method, 'HEAD')
   firm headers, cloud-request-headers(incoming)
   firm query-map, cloud-url-query(url)
@@ -1091,6 +1141,15 @@ task answer-fetch
 
       sift matched-ws
         case some
+          fork test
+            hook test, not(is-websocket-origin-allowed(matched-ws.value, probe-req))
+            hold
+              flex none, make hash
+              flex no-extra, like list, like header-pair
+                make list
+
+              back cloud-answer(cloud-text-body('forbidden websocket origin'), 403, none, no-extra)
+
           back upgrade-cloudflare-websocket(matched-ws.value, probe-req)
         case none
           read path
@@ -1301,6 +1360,16 @@ task web-answer
   sift answer.upstream
     case some
       link spec
+
+      fork test
+        hook test, not(is-safe-upstream-url(spec.url))
+        hold
+          back
+            cloud-answer cloud-text-body('forbidden upstream url')
+              403
+              one-header('Content-Type', 'text/plain; charset=utf-8')
+              extra
+
       back
         call cloud-fetch-upstream
           bind target-url, spec.url
@@ -1356,6 +1425,15 @@ task web-answer
   fork test
     hook test, and(proxied, is-unequal(out, ''))
     hold
+      fork test
+        hook test, not(is-safe-upstream-url(out))
+        hold
+          back
+            cloud-answer cloud-text-body('forbidden upstream url')
+              403
+              one-header('Content-Type', 'text/plain; charset=utf-8')
+              extra
+
       back
         call cloud-fetch-upstream
           bind target-url, out
@@ -1372,6 +1450,15 @@ task web-answer
   fork test
     hook test, and(redirect, is-unequal(out, ''))
     hold
+      fork test
+        hook test, not(is-safe-redirect-location(out))
+        hold
+          back
+            cloud-answer cloud-text-body('invalid redirect location')
+              400
+              one-header('Content-Type', 'text/plain; charset=utf-8')
+              extra
+
       back
         cloud-answer cloud-no-body()
           read code
@@ -1380,13 +1467,15 @@ task web-answer
 
   # a body carrying a known asset extension gets its content
   # type (parity with node; the ASSETS binding above is the main
-  # asset path, this covers router-served file bytes). Preserves
-  # `read code` instead of hardcoding 200.
+  # asset path, this covers router-served file bytes). Only treat
+  # 2xx payloads as base64-encoded binary assets so 404/error text
+  # responses on `.png`/`.wasm` paths never crash `atob`.
   firm extension, answer-path-extension(path)
   firm type, asset-type(extension)
+  firm is-success-status, and(is-minimum(read(code), 200), is-below(read(code), 300))
 
   fork test
-    hook test, is-unequal(type, '')
+    hook test, and(is-unequal(type, ''), is-success-status)
     hold
       fork test
         hook test, asset-is-binary(extension)

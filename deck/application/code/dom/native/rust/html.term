@@ -55,6 +55,7 @@ form rust-html-stash, mark shared
   link data, like text
   link route, like text
   link contract-version, like text
+  link csp-nonce, like text
   link stylesheets, like list, like text
   link next-suspense-id, like number
   link pending-boundaries, like list, like rust-suspense-boundary
@@ -75,6 +76,7 @@ task make-rust-stash, mark private
       bind data, ''
       bind route, ''
       bind contract-version, '1'
+      bind csp-nonce, ''
       bind stylesheets, make list
       bind next-suspense-id, 0
       bind pending-boundaries, make list
@@ -242,6 +244,7 @@ bind rust-escape-script-json
 # (case-insensitively) inside Suspense resolution chunks so
 # untrusted fragments cannot escape `<template id="term-r-N">`.
 bind rust-sanitize-template-html
+  mark private
   take value, like text
   like text
 
@@ -252,6 +255,7 @@ bind rust-sanitize-template-html
         let bytes = src.as_bytes();
         let len = bytes.len();
         let mut out = String::with_capacity(len);
+        let mut depth: usize = 0;
         let mut i = 0usize;
         while i < len {
           if bytes[i] == b'<' {
@@ -265,13 +269,26 @@ bind rust-sanitize-template-html
                 k += 1;
               }
               if k + 8 <= len && bytes[k..k + 8].eq_ignore_ascii_case(b"template") {
-                out.push_str("&lt;/template");
+                if depth > 0 {
+                  depth -= 1;
+                  out.push_str(&src[i..k + 8]);
+                } else {
+                  out.push_str("&lt;/template");
+                }
                 i = k + 8;
                 continue;
               }
               if k + 6 <= len && bytes[k..k + 6].eq_ignore_ascii_case(b"script") {
                 out.push_str("&lt;/script");
                 i = k + 6;
+                continue;
+              }
+            } else if j + 8 <= len && bytes[j..j + 8].eq_ignore_ascii_case(b"template") {
+              let next_ok = j + 8 == len || bytes[j + 8].is_ascii_whitespace() || bytes[j + 8] == b'>' || bytes[j + 8] == b'/';
+              if next_ok {
+                depth += 1;
+                out.push_str(&src[i..j + 8]);
+                i = j + 8;
                 continue;
               }
             } else if j + 6 <= len && bytes[j..j + 6].eq_ignore_ascii_case(b"script") {
@@ -287,11 +304,29 @@ bind rust-sanitize-template-html
           out.push(ch);
           i += ch.len_utf8();
         }
+        for _ in 0..depth {
+          out.push_str("</template>");
+        }
         out
       }
   case node
     role typescript
-      String({value} ?? '').replace(/<\s*\/\s*template/gi, '&lt;/template').replace(/<\s*\/\s*script/gi, '&lt;/script').replace(/<\s*script(?=\s|>|\/)/gi, '&lt;script')
+      ((raw: string): string => {
+        const s = String(raw ?? '').replace(/<\s*\/\s*script/gi, '&lt;/script').replace(/<\s*script(?=\s|>|\/)/gi, '&lt;script');
+        let depth = 0;
+        const balanced = s.replace(/<\s*(\/?)\s*template(?=\s|>|\/|$)/gi, (match: string, slash: string) => {
+          if (slash) {
+            if (depth > 0) {
+              depth -= 1;
+              return match;
+            }
+            return '&lt;/template';
+          }
+          depth += 1;
+          return match;
+        });
+        return depth > 0 ? balanced + '</template>'.repeat(depth) : balanced;
+      })({value})
 
 firm render-storage, make-rust-render-storage()
 
@@ -619,40 +654,153 @@ task is-void
 
   back false
 
+task stash-csp-nonce
+  take nonce, like text
+
+  firm active, current-stash()
+  save active.csp-nonce, nonce
+
+task current-csp-nonce
+  like text
+
+  firm active, current-stash()
+  back active.csp-nonce
+
+bind rust-sanitize-tag-name
+  mark private
+  take raw, like text
+  like text
+
+  case rust
+    role rust
+      {
+        let clean: String = ({raw}).chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == ':').collect();
+        if clean.is_empty() { String::from("div") } else { clean }
+      }
+  case node
+    role typescript
+      ((t: string) => { const clean = String(t ?? '').replace(/[^a-zA-Z0-9:-]/g, ''); return clean || 'div'; })({raw})
+
+bind rust-sanitize-attr-name
+  mark private
+  take raw, like text
+  like text
+
+  case rust
+    role rust
+      {
+        let clean: String = ({raw}).chars().filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control() && *c != '"' && *c != '\'' && *c != '<' && *c != '>' && *c != '/' && *c != '=').collect();
+        let low = clean.to_ascii_lowercase();
+        if clean.is_empty() || low.starts_with("on") || low == "srcdoc" { String::new() } else { clean }
+      }
+  case node
+    role typescript
+      ((n: string) => { const clean = String(n ?? '').replace(/[\s\u0000-\u001f"'<>\/=]/g, ''); const low = clean.toLowerCase(); if (!clean || low.startsWith('on') || low === 'srcdoc') return ''; return clean; })({raw})
+
+bind rust-sanitize-attr-value
+  mark private
+  take name, like text
+  take value, like text
+  like text
+
+  case rust
+    role rust
+      {
+        let low = ({name}).to_ascii_lowercase();
+        let raw = ({value}).clone();
+        if matches!(low.as_str(), "href" | "src" | "action" | "formaction" | "xlink:href" | "poster" | "cite" | "data" | "ping") {
+          let compact: String = raw.chars().filter(|c| (*c as u32) > 0x20).collect::<String>().to_ascii_lowercase();
+          if compact.starts_with("javascript:") || compact.starts_with("vbscript:") || compact.starts_with("data:text/html") || compact.starts_with("data:application/xhtml") || compact.starts_with("data:image/svg+xml") {
+            return String::from("about:blank");
+          }
+        }
+        raw
+      }
+  case node
+    role typescript
+      ((n: string, v: string) => {
+        const low = String(n ?? '').toLowerCase();
+        const s = String(v ?? '');
+        if (low === 'href' || low === 'src' || low === 'action' || low === 'formaction' || low === 'xlink:href' || low === 'poster' || low === 'cite' || low === 'data' || low === 'ping') {
+          const compact = s.replace(/[\u0000-\u0020]+/g, '').toLowerCase();
+          if (compact.startsWith('javascript:') || compact.startsWith('vbscript:') || compact.startsWith('data:text/html') || compact.startsWith('data:application/xhtml') || compact.startsWith('data:image/svg+xml')) {
+            return 'about:blank';
+          }
+        }
+        return s;
+      })({name}, {value})
+
 task open-tag
   take element, like memory-element
   like text
 
-  flex class-attr, ''
+  firm safe-tag, rust-sanitize-tag-name(element.tag)
+  flex merged-classes, like list, like text
+    make list
 
-  fork test
-    hook test, is-above(element.classes.length, 0)
-    hold
-      save class-attr, ' class="{rust-escape-attribute(join(element.classes, ' '))}"'
-
-  flex style-attr, ''
-
-  fork test
-    hook test, is-above(element.styles.length, 0)
-    hold
-      flex style-parts, like list, like text
-        make list
-
-      walk element.styles
-        take site, name entry
+  walk element.classes
+    take site, name cls
+    fork test
+      hook test, is-unequal(trim(cls), '')
+      hold
         call push
-          bind list, style-parts
-          bind item, '{entry.name}:{entry.value}'
+          bind list, merged-classes
+          bind item, trim(cls)
 
-      save style-attr, ' style="{rust-escape-attribute(join(style-parts, ';'))}"'
+  flex merged-styles, like list, like text
+    make list
+
+  walk element.styles
+    take site, name entry
+    call push
+      bind list, merged-styles
+      bind item, '{entry.name}:{entry.value}'
 
   flex attrs, ''
 
   walk element.attributes
     take site, name attr
-    save attrs, '{attrs} {attr.name}="{rust-escape-attribute(attr.value)}"'
+    firm safe-name, rust-sanitize-attr-name(attr.name)
 
-  back '<{element.tag}{class-attr}{style-attr}{attrs}>'
+    fork test
+      hook test, is-unequal(safe-name, '')
+      hold
+        fork test
+          hook test, is-equal(safe-name, 'class')
+          hold
+            fork test
+              hook test, is-unequal(trim(attr.value), '')
+              hold
+                call push
+                  bind list, merged-classes
+                  bind item, trim(attr.value)
+          hook test, is-equal(safe-name, 'style')
+          hold
+            fork test
+              hook test, is-unequal(trim(attr.value), '')
+              hold
+                call push
+                  bind list, merged-styles
+                  bind item, trim(attr.value)
+          miss
+            firm safe-val, rust-sanitize-attr-value(safe-name, attr.value)
+            save attrs, '{attrs} {safe-name}="{rust-escape-attribute(safe-val)}"'
+
+  flex class-attr, ''
+
+  fork test
+    hook test, is-above(merged-classes.length, 0)
+    hold
+      save class-attr, ' class="{rust-escape-attribute(join(merged-classes, ' '))}"'
+
+  flex style-attr, ''
+
+  fork test
+    hook test, is-above(merged-styles.length, 0)
+    hold
+      save style-attr, ' style="{rust-escape-attribute(join(merged-styles, ';'))}"'
+
+  back '<{safe-tag}{class-attr}{style-attr}{attrs}>'
 
 task compact-node, mark roam
   take element, like memory-element
@@ -792,7 +940,15 @@ task suspense-swap-chunk
   like text
 
   firm safe-html, sanitize-template-html(resolved-html)
-  back '<template id="term-r-{id}">{safe-html}</template><script>(function()\{var r=document.getElementById("term-r-{id}"),b=document.getElementById("term-b-{id}"),s=document.getElementById("term-s-{id}");if(r&&b&&b.parentNode)\{b.replaceWith(r.content);r.remove();if(s)s.remove();\}\})()</script>'
+  firm nonce, current-csp-nonce()
+  flex nonce-attr, ''
+
+  fork test
+    hook test, is-unequal(nonce, '')
+    hold
+      save nonce-attr, ' nonce="{rust-escape-attribute(nonce)}"'
+
+  back '<template id="term-r-{id}">{safe-html}</template><script{nonce-attr}>(function()\{var r=document.getElementById("term-r-{id}"),b=document.getElementById("term-b-{id}"),s=document.getElementById("term-s-{id}");if(r&&b&&b.parentNode)\{b.replaceWith(r.content);r.remove();if(s)s.remove();\}\})()</script>'
 
 task has-suspense-boundaries
   like boolean
@@ -854,6 +1010,19 @@ task rust-build-identity, mark private
 
   back 'boot.js'
 
+task dark-mode-init-script, mark private
+  like text
+
+  firm nonce, current-csp-nonce()
+  flex nonce-attr, ''
+
+  fork test
+    hook test, is-unequal(nonce, '')
+    hold
+      save nonce-attr, ' nonce="{rust-escape-attribute(nonce)}"'
+
+  back '<script{nonce-attr}>(function()\{try\{var m=localStorage.getItem("term-theme");if(m==="dark"||((!m||m==="system")&&window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches))document.documentElement.classList.add("dark");\}catch(e)\{\}\})()</script>'
+
 task document-shell-head
   take fallback-title, like text
     fall ''
@@ -862,6 +1031,7 @@ task document-shell-head
   like text
 
   firm style-tags, active-stylesheet-tags()
+  firm theme-script, dark-mode-init-script()
   firm script-src, '/base/boot.js'
   firm escaped-script-src, rust-escape-attribute(script-src)
   firm active, current-stash()
@@ -934,7 +1104,7 @@ task document-shell-head
   fork test
     hook test, not(pretty-wanted())
     hold
-      back '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">{icon-tag}{title-tag}{join(tags, '')}{join(style-tags, '')}{data-tag}<script type="module" src="{escaped-script-src}"></script>{hmr-tag}</head><body data-term-ssr="1"><div id="term-root" data-term-ssr="1" data-term-route="{escaped-route}" data-term-build="{escaped-build}" data-term-contract="{escaped-contract}">'
+      back '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">{theme-script}{icon-tag}{title-tag}{join(tags, '')}{join(style-tags, '')}{data-tag}<script type="module" src="{escaped-script-src}"></script>{hmr-tag}</head><body data-term-ssr="1"><div id="term-root" data-term-ssr="1" data-term-route="{escaped-route}" data-term-build="{escaped-build}" data-term-contract="{escaped-contract}">'
 
   flex lines, like list, like text
     make list
@@ -955,6 +1125,9 @@ task document-shell-head
     bind list, lines
     bind item
       '    <meta name="viewport" content="width=device-width, initial-scale=1">'
+  call push
+    bind list, lines
+    bind item, '    {theme-script}'
 
   fork test
     hook test, is-unequal(icon-tag, '')

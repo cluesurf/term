@@ -1,0 +1,917 @@
+# Injectable `device-provider` capability port and deterministic
+# in-memory provider (`make-memory-device-provider`) for headless
+# CI testing of `@term/device/*` without touching real hardware
+# or global test-only flags.
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+  find set
+  find get-or
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/bytes
+  find bytes
+
+load @term/base/exception
+  find failure
+
+load ./error
+  find device-error
+
+load ./subscription
+  find subscription
+  find make-subscription
+
+# ---- Shared typed device forms ----
+form permission-kind
+  case camera
+  case microphone
+  case location
+  case notifications
+  case photos
+  case contacts
+  case calendar
+  case motion
+  case biometrics
+  case bluetooth
+
+form permission-status
+  case granted
+  case denied
+  case undetermined
+  case restricted
+  case unavailable
+
+form camera-facing
+  case front
+  case back
+
+form flash-mode
+  case auto
+  case on
+  case off
+
+form capture-options
+  link facing, like camera-facing
+    fall make camera-facing.back
+  link flash, like flash-mode
+    fall make flash-mode.auto
+  link quality, like float, fall 0.9
+
+form captured-photo
+  link path, like text
+  link mime-type, like text
+  link width, like u32
+  link height, like u32
+  link data, like maybe, like bytes
+    fall make none
+
+form recording-options
+  link sample-rate, like u32, fall 44100
+  link channels, like u8, fall 1
+  link maximum-milliseconds, like maybe, like number
+    fall make none
+
+form audio-clip
+  link path, like text
+  link mime-type, like text
+  link duration-milliseconds, like number
+  link data, like maybe, like bytes
+    fall make none
+
+form media-source
+  case file-path
+    link path, like text
+  case remote-url
+    link url, like text
+  case memory-bytes
+    link mime-type, like text
+    link data, like bytes
+
+form vector-3
+  link x, like float
+  link y, like float
+  link z, like float
+
+form coordinates
+  link latitude, like float
+  link longitude, like float
+  link accuracy-meters, like float
+  link timestamp-milliseconds, like number
+
+form location-options
+  link high-accuracy, like boolean, fall false
+  link maximum-age-milliseconds, like number, fall 0
+
+form notification-request
+  link title, like text
+  link body, like text
+  link identifier, like maybe, like text
+    fall make none
+  link delay-milliseconds, like maybe, like number
+    fall make none
+
+form haptic-impact-style
+  case light
+  case medium
+  case heavy
+
+form haptic-notification-kind
+  case success
+  case warning
+  case error
+
+# Injectable provider interface backing all `@term/device/*`
+# modules. Default host provider fails closed with `unavailable`
+# on headless runtimes; tests and native hosts inject their own
+# `device-provider`.
+form device-provider, mark shared
+  link permission-status-fn
+    like task
+      mark async
+      take kind, like permission-kind
+      like permission-status
+  link permission-request-fn
+    like task
+      mark async
+      take kind, like permission-kind
+      like permission-status
+  link camera-available-fn
+    like task
+      mark async
+      like boolean
+  link camera-capture-fn
+    like task
+      mark async
+      take options, like capture-options
+      like result
+        like captured-photo
+        like device-error
+  link camera-torch-fn
+    like task
+      mark async
+      take enabled, like boolean
+      like result
+        like void
+        like device-error
+  link microphone-start-fn
+    like task
+      mark async
+      take options, like recording-options
+      like result
+        like audio-clip
+        like device-error
+  link audio-open-fn
+    like task
+      mark async
+      take source, like media-source
+      like result
+        like number
+        like device-error
+  link clipboard-read-fn
+    like task
+      mark async
+      like result
+        like maybe, like text
+        like device-error
+  link clipboard-write-fn
+    like task
+      mark async
+      take value, like text
+      like result
+        like void
+        like device-error
+  link location-current-fn
+    like task
+      mark async
+      take options, like location-options
+      like result
+        like coordinates
+        like device-error
+  link location-watch-fn
+    like task
+      mark async
+      take options, like location-options
+      take handler
+        like task
+          take position, like coordinates
+          like void
+      like result
+        like subscription
+        like device-error
+  link accelerometer-watch-fn
+    like task
+      mark async
+      take interval-milliseconds, like number
+      take handler
+        like task
+          take sample, like vector-3
+          like void
+      like result
+        like subscription
+        like device-error
+  link gyroscope-watch-fn
+    like task
+      mark async
+      take interval-milliseconds, like number
+      take handler
+        like task
+          take sample, like vector-3
+          like void
+      like result
+        like subscription
+        like device-error
+  link notification-send-fn
+    like task
+      mark async
+      take request, like notification-request
+      like result
+        like text
+        like device-error
+  link notification-cancel-fn
+    like task
+      mark async
+      take identifier, like text
+      like result
+        like void
+        like device-error
+  link notification-cancel-all-fn
+    like task
+      mark async
+      like result
+        like void
+        like device-error
+  link haptic-impact-fn
+    like task
+      mark async
+      take style, like haptic-impact-style
+      like result
+        like void
+        like device-error
+  link haptic-notify-fn
+    like task
+      mark async
+      take kind, like haptic-notification-kind
+      like result
+        like void
+        like device-error
+
+# Inspectable state backing a deterministic CI memory provider.
+form memory-device-state, mark shared
+  link permissions
+    like hash
+      like text
+      like permission-status
+  link camera-available, like boolean
+  link torch-enabled, like boolean
+  link next-photo, like captured-photo
+  link next-clip, like audio-clip
+  link audio-duration-milliseconds, like number
+  link clipboard-text, like maybe, like text
+  link current-location, like coordinates
+  link location-watchers
+    like list
+      like task
+        take position, like coordinates
+        like void
+  link accelerometer-watchers
+    like list
+      like task
+        take sample, like vector-3
+        like void
+  link gyroscope-watchers
+    like list
+      like task
+        take sample, like vector-3
+        like void
+  link sent-notifications, like list, like notification-request
+  link cancelled-notifications, like list, like text
+  link next-notification-index, like number
+  link haptic-impacts, like list, like text
+  link haptic-notifications, like list, like text
+
+# Pair of injectable `device-provider` and inspectable
+# `memory-device-state` for headless unit and integration tests.
+form memory-device-harness
+  link provider, like device-provider
+  link state, like memory-device-state
+
+  # Set the permission status returned for `kind`.
+  task set-permission
+    take self
+    take kind, like permission-kind
+    take status, like permission-status
+    like void
+
+    set(self.state.permissions, permission-kind-key(kind), status)
+
+  # Push a simulated GPS fix to every active `location/watch` subscriber.
+  task emit-location
+    take self
+    take position, like coordinates
+    like void
+
+    save self.state.current-location, position
+
+    walk self.state.location-watchers
+      take listener
+      call listener, position
+
+  # Push a simulated accelerometer reading to active watchers.
+  task emit-accelerometer
+    take self
+    take sample, like vector-3
+    like void
+
+    walk self.state.accelerometer-watchers
+      take listener
+      call listener, sample
+
+  # Push a simulated gyroscope reading to active watchers.
+  task emit-gyroscope
+    take self
+    take sample, like vector-3
+    like void
+
+    walk self.state.gyroscope-watchers
+      take listener
+      call listener, sample
+
+task permission-kind-key, mark private
+  take kind, like permission-kind
+  like text
+
+  sift kind
+    case camera
+      back 'camera'
+    case microphone
+      back 'microphone'
+    case location
+      back 'location'
+    case notifications
+      back 'notifications'
+    case photos
+      back 'photos'
+    case contacts
+      back 'contacts'
+    case calendar
+      back 'calendar'
+    case motion
+      back 'motion'
+    case biometrics
+      back 'biometrics'
+    case bluetooth
+      back 'bluetooth'
+
+task impact-style-label, mark private
+  take style, like haptic-impact-style
+  like text
+
+  sift style
+    case light
+      back 'light'
+    case medium
+      back 'medium'
+    case heavy
+      back 'heavy'
+
+task notification-kind-label, mark private
+  take kind, like haptic-notification-kind
+  like text
+
+  sift kind
+    case success
+      back 'success'
+    case warning
+      back 'warning'
+    case error
+      back 'error'
+
+# Fail-closed default provider used on hosts without native
+# device hardware bindings.
+task make-unavailable-device-provider
+  like device-provider
+
+  back
+    make device-provider
+      bind permission-status-fn
+        task unavailable-permission-status, mark async
+          take kind, like permission-kind
+          like permission-status
+
+          firm ignored, permission-kind-key(kind)
+          read ignored
+          back make permission-status.unavailable
+      bind permission-request-fn
+        task unavailable-permission-request, mark async
+          take kind, like permission-kind
+          like permission-status
+
+          firm ignored, permission-kind-key(kind)
+          read ignored
+          back make permission-status.unavailable
+      bind camera-available-fn
+        task unavailable-camera-available, mark async
+          like boolean
+
+          back false
+      bind camera-capture-fn
+        task unavailable-camera-capture, mark async
+          take options, like capture-options
+          like result
+            like captured-photo
+            like device-error
+
+          read options
+          back make error, bind value, make device-error.unavailable
+      bind camera-torch-fn
+        task unavailable-camera-torch, mark async
+          take enabled, like boolean
+          like result
+            like void
+            like device-error
+
+          read enabled
+          back make error, bind value, make device-error.unavailable
+      bind microphone-start-fn
+        task unavailable-mic-start, mark async
+          take options, like recording-options
+          like result
+            like audio-clip
+            like device-error
+
+          read options
+          back make error, bind value, make device-error.unavailable
+      bind audio-open-fn
+        task unavailable-audio-open, mark async
+          take source, like media-source
+          like result
+            like number
+            like device-error
+
+          read source
+          back make error, bind value, make device-error.unavailable
+      bind clipboard-read-fn
+        task unavailable-clipboard-read, mark async
+          like result
+            like maybe, like text
+            like device-error
+
+          back make error, bind value, make device-error.unavailable
+      bind clipboard-write-fn
+        task unavailable-clipboard-write, mark async
+          take value, like text
+          like result
+            like void
+            like device-error
+
+          read value
+          back make error, bind value, make device-error.unavailable
+      bind location-current-fn
+        task unavailable-location-current, mark async
+          take options, like location-options
+          like result
+            like coordinates
+            like device-error
+
+          read options
+          back make error, bind value, make device-error.unavailable
+      bind location-watch-fn
+        task unavailable-location-watch, mark async
+          take options, like location-options
+          take handler
+            like task
+              take position, like coordinates
+              like void
+          like result
+            like subscription
+            like device-error
+
+          read options
+          read handler
+          back make error, bind value, make device-error.unavailable
+      bind accelerometer-watch-fn
+        task unavailable-accel-watch, mark async
+          take interval-milliseconds, like number
+          take handler
+            like task
+              take sample, like vector-3
+              like void
+          like result
+            like subscription
+            like device-error
+
+          read interval-milliseconds
+          read handler
+          back make error, bind value, make device-error.unavailable
+      bind gyroscope-watch-fn
+        task unavailable-gyro-watch, mark async
+          take interval-milliseconds, like number
+          take handler
+            like task
+              take sample, like vector-3
+              like void
+          like result
+            like subscription
+            like device-error
+
+          read interval-milliseconds
+          read handler
+          back make error, bind value, make device-error.unavailable
+      bind notification-send-fn
+        task unavailable-note-send, mark async
+          take request, like notification-request
+          like result
+            like text
+            like device-error
+
+          read request
+          back make error, bind value, make device-error.unavailable
+      bind notification-cancel-fn
+        task unavailable-note-cancel, mark async
+          take identifier, like text
+          like result
+            like void
+            like device-error
+
+          read identifier
+          back make error, bind value, make device-error.unavailable
+      bind notification-cancel-all-fn
+        task unavailable-note-cancel-all, mark async
+          like result
+            like void
+            like device-error
+
+          back make error, bind value, make device-error.unavailable
+      bind haptic-impact-fn
+        task unavailable-haptic-impact, mark async
+          take style, like haptic-impact-style
+          like result
+            like void
+            like device-error
+
+          read style
+          back make error, bind value, make device-error.unavailable
+      bind haptic-notify-fn
+        task unavailable-haptic-notify, mark async
+          take kind, like haptic-notification-kind
+          like result
+            like void
+            like device-error
+
+          read kind
+          back make error, bind value, make device-error.unavailable
+
+# Build a deterministic in-memory `memory-device-harness` for CI.
+task make-memory-device-provider, mark roam
+  like memory-device-harness
+
+  firm no-bytes, like maybe, like bytes
+    make none
+  firm no-clipboard, like maybe, like text
+    make none
+  firm state
+    make memory-device-state
+      bind permissions, make hash
+      bind camera-available, true
+      bind torch-enabled, false
+      bind next-photo
+        make captured-photo
+          bind path, '/memory/photo-1.jpg'
+          bind mime-type, 'image/jpeg'
+          bind width, 1920
+          bind height, 1080
+          bind data, no-bytes
+      bind next-clip
+        make audio-clip
+          bind path, '/memory/recording-1.wav'
+          bind mime-type, 'audio/wav'
+          bind duration-milliseconds, 1500
+          bind data, no-bytes
+      bind audio-duration-milliseconds, 30000
+      bind clipboard-text, no-clipboard
+      bind current-location
+        make coordinates
+          bind latitude, 37.8715
+          bind longitude, -122.273
+          bind accuracy-meters, 5.0
+          bind timestamp-milliseconds, 1700000000000
+      bind location-watchers, make list
+      bind accelerometer-watchers, make list
+      bind gyroscope-watchers, make list
+      bind sent-notifications, make list
+      bind cancelled-notifications, make list
+      bind next-notification-index, 1
+      bind haptic-impacts, make list
+      bind haptic-notifications, make list
+
+  firm provider
+    make device-provider
+      bind permission-status-fn
+        task mem-permission-status, mark async
+          take kind, like permission-kind
+          like permission-status
+
+          firm key, permission-kind-key(kind)
+
+          fork test, state.permissions.has(key)
+            hold back state.permissions.get(key)
+
+          back make permission-status.undetermined
+      bind permission-request-fn
+        task mem-permission-request, mark async
+          take kind, like permission-kind
+          like permission-status
+
+          firm key, permission-kind-key(kind)
+
+          fork test, state.permissions.has(key)
+            hold back state.permissions.get(key)
+
+          set(state.permissions, key, make permission-status.granted)
+          back make permission-status.granted
+      bind camera-available-fn
+        task mem-camera-available, mark async
+          like boolean
+
+          back state.camera-available
+      bind camera-capture-fn
+        task mem-camera-capture, mark async
+          take options, like capture-options
+          like result
+            like captured-photo
+            like device-error
+
+          read options
+
+          fork test, not(state.camera-available)
+            hold back make error, bind value, make device-error.unavailable
+
+          firm status, get-or(state.permissions, 'camera', make permission-status.granted)
+
+          sift status
+            case denied
+              back make error, bind value, make device-error.permission-denied
+            case restricted
+              back make error, bind value, make device-error.permission-denied
+            miss back make okay, bind value, state.next-photo
+      bind camera-torch-fn
+        task mem-camera-torch, mark async
+          take enabled, like boolean
+          like result
+            like void
+            like device-error
+
+          fork test, not(state.camera-available)
+            hold back make error, bind value, make device-error.unavailable
+
+          save state.torch-enabled, enabled
+          back make okay, bind value, void
+      bind microphone-start-fn
+        task mem-mic-start, mark async
+          take options, like recording-options
+          like result
+            like audio-clip
+            like device-error
+
+          read options
+
+          firm status, get-or(state.permissions, 'microphone', make permission-status.granted)
+
+          sift status
+            case denied
+              back make error, bind value, make device-error.permission-denied
+            miss back make okay, bind value, state.next-clip
+      bind audio-open-fn
+        task mem-audio-open, mark async
+          take source, like media-source
+          like result
+            like number
+            like device-error
+
+          read source
+          back make okay, bind value, state.audio-duration-milliseconds
+      bind clipboard-read-fn
+        task mem-clipboard-read, mark async
+          like result
+            like maybe, like text
+            like device-error
+
+          back make okay, bind value, state.clipboard-text
+      bind clipboard-write-fn
+        task mem-clipboard-write, mark async
+          take value, like text
+          like result
+            like void
+            like device-error
+
+          save state.clipboard-text, make some, bind value, value
+          back make okay, bind value, void
+      bind location-current-fn
+        task mem-location-current, mark async
+          take options, like location-options
+          like result
+            like coordinates
+            like device-error
+
+          read options
+
+          firm status, get-or(state.permissions, 'location', make permission-status.granted)
+
+          sift status
+            case denied
+              back make error, bind value, make device-error.permission-denied
+            miss back make okay, bind value, state.current-location
+      bind location-watch-fn
+        task mem-location-watch, mark async
+          take options, like location-options
+          take handler
+            like task
+              take position, like coordinates
+              like void
+          like result
+            like subscription
+            like device-error
+
+          read options
+
+          firm status, get-or(state.permissions, 'location', make permission-status.granted)
+
+          sift status
+            case denied
+              back make error, bind value, make device-error.permission-denied
+            miss
+              state.location-watchers.push(handler)
+
+              firm sub
+                make-subscription
+                  task stop-location-watch
+                    like void
+
+                    state.location-watchers.clear()
+
+              back make okay, bind value, sub
+      bind accelerometer-watch-fn
+        task mem-accel-watch, mark async
+          take interval-milliseconds, like number
+          take handler
+            like task
+              take sample, like vector-3
+              like void
+          like result
+            like subscription
+            like device-error
+
+          read interval-milliseconds
+          state.accelerometer-watchers.push(handler)
+
+          firm sub
+            make-subscription
+              task stop-accel-watch
+                like void
+
+                state.accelerometer-watchers.clear()
+
+          back make okay, bind value, sub
+      bind gyroscope-watch-fn
+        task mem-gyro-watch, mark async
+          take interval-milliseconds, like number
+          take handler
+            like task
+              take sample, like vector-3
+              like void
+          like result
+            like subscription
+            like device-error
+
+          read interval-milliseconds
+          state.gyroscope-watchers.push(handler)
+
+          firm sub
+            make-subscription
+              task stop-gyro-watch
+                like void
+
+                state.gyroscope-watchers.clear()
+
+          back make okay, bind value, sub
+      bind notification-send-fn
+        task mem-note-send, mark async
+          take request, like notification-request
+          like result
+            like text
+            like device-error
+
+          state.sent-notifications.push(request)
+
+          flex assigned-id, 'note-{state.next-notification-index}'
+          save state.next-notification-index, add(state.next-notification-index, 1)
+
+          sift request.identifier
+            case some
+              link custom-id
+              save assigned-id, custom-id
+            case none
+              void
+
+          back make okay, bind value, assigned-id
+      bind notification-cancel-fn
+        task mem-note-cancel, mark async
+          take identifier, like text
+          like result
+            like void
+            like device-error
+
+          state.cancelled-notifications.push(identifier)
+          back make okay, bind value, void
+      bind notification-cancel-all-fn
+        task mem-note-cancel-all, mark async
+          like result
+            like void
+            like device-error
+
+          state.sent-notifications.clear()
+          back make okay, bind value, void
+      bind haptic-impact-fn
+        task mem-haptic-impact, mark async
+          take style, like haptic-impact-style
+          like result
+            like void
+            like device-error
+
+          state.haptic-impacts.push(impact-style-label(style))
+          back make okay, bind value, void
+      bind haptic-notify-fn
+        task mem-haptic-notify, mark async
+          take kind, like haptic-notification-kind
+          like result
+            like void
+            like device-error
+
+          state.haptic-notifications.push(notification-kind-label(kind))
+          back make okay, bind value, void
+
+  back
+    make memory-device-harness
+      bind provider, provider
+      bind state, state
+
+# Active provider slot (scoped injection via `with-device-provider`).
+form provider-slot, mark shared
+  link active, like device-provider
+
+firm active-provider-slot
+  make provider-slot
+    bind active, make-unavailable-device-provider()
+
+# Return the active `device-provider`.
+task current-device-provider
+  like device-provider
+
+  back active-provider-slot.active
+
+# Install a custom `device-provider` (e.g. a native driver or CI fake).
+task set-device-provider
+  take provider, like device-provider
+  like void
+
+  save active-provider-slot.active, provider
+
+# Restore the fail-closed default `device-provider`.
+task reset-device-provider
+  like void
+
+  save active-provider-slot.active, make-unavailable-device-provider()
+
+# Execute async `work` with `provider` installed, always restoring
+# the previous provider even when `work` raises an exception.
+task with-device-provider, mark async
+  suit output
+  take provider, like device-provider
+  take work
+    like task
+      mark async
+      like output
+      halt exception
+  like output
+
+  firm previous, active-provider-slot.active
+  save active-provider-slot.active, provider
+
+  fork
+    mark unsafe
+    firm answer, work(wait true)
+    save active-provider-slot.active, previous
+    back answer
+
+  halt take
+    take problem
+    save active-provider-slot.active, previous
+    halt failure, bind thing, problem.note
