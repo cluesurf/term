@@ -485,7 +485,7 @@ This repository is a monorepo of modular decks under `deck/`. Each workspace dec
 ├── deck/
 │   ├── base/             @term/base             standard library (collections, text, numbers, IO, async, crypto, proofs)
 │   ├── compiler/         @term/compiler         parser, mill, type checker, proof kernel, IR optimizer, target emitters
-│   ├── cli/              @term/cli              command-line interface, build driver, dev server, test & prove runners
+│   ├── cli/              @term/command              command-line interface, build driver, dev server, test & prove runners
 │   ├── package/          @term/package          package manager, manifests, lockfiles, signed container-registry (OCI) bundles, registry client
 │   ├── language-server/  @term/language-server  LSP server and VS Code extension (diagnostics, hover, Proof View)
 │   ├── grammar/          @term/grammar          tree dialects, text/binary format readers, ahead-of-time grammar compiler

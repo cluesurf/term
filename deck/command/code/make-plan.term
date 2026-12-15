@@ -1,0 +1,1031 @@
+# The build driver's decisions that need no disk: which folder
+# entries the file walk passes over, the flat name a module's
+# unit is written under, and the entry shim that re-exports what
+# the merged build's artifact exported.
+#
+# Ported from deck/command/code/make.ts (self-hosting, 2026-10-06),
+# which stays the build driver: it reads the folders, asks
+# whether a folder holds a manifest or a draft, computes the
+# paths, and hands the names' spellings in.
+load @term/base/list
+  find list
+  find get
+  find join
+  find contains
+
+load @term/base/text
+  find split
+  find starts-with
+  find ends-with
+  find substring
+  find rune-count
+  find rune-code-at
+  find last-index-of
+  find replace-all
+  find contains
+
+load @term/base/text/unicode
+  find to-runes
+  find from-runes
+
+# the per-platform native trees. A build targets ONE of these,
+# and `withNativeEnv` rewrites every abstract
+# `.../native/<name>` import to the concrete
+# `.../native/<platform>/<name>`, so the other platforms'
+# sources are never reachable from it, and compiling them anyway
+# reports errors for code the target never runs
+task native-platforms
+  like list, like text
+
+  flex out, make list
+
+  push(out, 'node')
+  push(out, 'browser')
+  push(out, 'cloudflare')
+  push(out, 'webview')
+  push(out, 'rust')
+  push(out, 'swift')
+  push(out, 'javascript')
+  push(out, 'kotlin')
+
+  back out
+
+# Does the walk pass over this folder entry before looking at
+# it? Generated output and dependencies (`node_modules`, `host`,
+# `.git`); a hidden folder (`.base`, `.build`, `.swiftpm`);
+# scratch (`tmp`); the installed dependencies, `link` at the
+# root only (`deck/grammar/code/code/form/link` is the grammar
+# of the `link` head, real source); and, building for one
+# platform, another platform's native tree, `shared` being every
+# target's. Measured on the Term root, 2026-10-05: 29.6 s in
+# `tmp/` and 7.8 s in `link/` against 0.4 s for the package's
+# own 157 files
+task walk-skips
+  take entry, like text
+  take at-root, like boolean
+  take parent, like text
+  take platform, like text
+  like boolean
+
+  fork test
+    or
+      is-equal(entry, 'node_modules')
+      is-equal(entry, 'host')
+      is-equal(entry, '.git')
+    hold back true
+  fork test, or(starts-with(entry, '.'), is-equal(entry, 'tmp'))
+    hold back true
+  fork test, and(is-equal(entry, 'link'), at-root)
+    hold back true
+
+  back
+    and
+      is-unequal(platform, '')
+      is-equal(parent, 'native')
+      is-unequal(entry, platform)
+      is-unequal(entry, 'shared')
+      contains(native-platforms(), entry)
+
+# sanitize one path segment of a unit path under host/: keep
+# [A-Za-z0-9._-], replace any other character with `-`, collapse
+# replacement runs, and trim leading/trailing `-`
+task sanitize-unit-segment, mark private
+  take segment, like text
+  like text
+
+  flex raw, segment
+
+  walk test
+    hook test, starts-with(raw, '@')
+    hook hold
+      save raw, substring(raw, 1, rune-count(raw))
+
+  flex out, make list
+  flex prev-dash, false
+
+  walk split(raw, '')
+    take point
+    firm code, rune-code-at(point, 0)
+    firm kept
+      or
+        and(is-minimum(code, 65), is-maximum(code, 90))
+        and(is-minimum(code, 97), is-maximum(code, 122))
+        and(is-minimum(code, 48), is-maximum(code, 57))
+        is-equal(code, 46)
+        is-equal(code, 95)
+        is-equal(code, 45)
+
+    fork test, kept
+      hold
+        fork test, and(is-equal(code, 45), is-equal(out.length, 0))
+          hold turn next
+
+        push(out, point)
+
+        save prev-dash, is-equal(code, 45)
+      miss
+        fork test, and(is-above(out.length, 0), not(prev-dash))
+          hold
+            push(out, '-')
+
+            save prev-dash, true
+
+  walk test
+    hook test
+      and(is-above(out.length, 0), is-equal(get(out, subtract(out.length, 1)), '-'))
+    hook hold
+      pop(out)
+
+  back join(out, '')
+
+# a module's nested artifact path under host/ from its deck's
+# name or relative path (`code/boot` or
+# `deck/term/base/code/text`): `.tree` off the end, `\`
+# normalized to `/`, leading `@` and `/` stripped, empty / `.` /
+# `..` segments dropped so no path can escape host/, and each
+# segment sanitized to [A-Za-z0-9._-] with `-` for others
+task unit-slug-of
+  take named, like text
+  like text
+
+  flex base, named
+
+  fork test, or(ends-with(base, '.term'), ends-with(base, '.tree'))
+    hold
+      save base, substring(base, 0, subtract(rune-count(base), 5))
+
+  firm normalized, replace-all(base, '\\', '/')
+  flex segments, make list
+
+  walk split(normalized, '/')
+    take raw
+
+    fork test
+      or
+        is-equal(raw, '')
+        is-equal(raw, '.')
+        is-equal(raw, '..')
+      hold turn next
+
+    firm clean, sanitize-unit-segment(raw)
+
+    fork test
+      or
+        is-equal(clean, '')
+        is-equal(clean, '.')
+        is-equal(clean, '..')
+      hold turn next
+
+    push(segments, clean)
+
+  fork test, is-equal(segments.length, 0)
+    hold back 'unit'
+
+  back join(segments, '/')
+
+# the relative POSIX import path from one unit (`./from-slug`)
+# to another (`./to-slug`) inside host/.unit/. Flat `./slug`
+# paths stay `./to-slug`; nested paths like `./fooo/code/boot`
+# -> `./term/base/code/console` become
+# `../../term/base/code/console`, and `./term/base/code/text` ->
+# `./term/base/code/native/node/text` becomes
+# `./native/node/text`. Non-`./` URLs (such as dev server URLs)
+# are returned unchanged
+task relative-unit-import
+  take from-url, like text
+  take to-url, like text
+  like text
+
+  fork test, or(not(starts-with(from-url, './')), not(starts-with(to-url, './')))
+    hold back to-url
+
+  firm from-slug, substring(from-url, 2, rune-count(from-url))
+  firm to-slug, substring(to-url, 2, rune-count(to-url))
+  firm from-parts, split(from-slug, '/')
+
+  fork test, is-maximum(from-parts.length, 1)
+    hold back to-url
+
+  firm to-parts, split(to-slug, '/')
+  firm from-dir-len, subtract(from-parts.length, 1)
+  firm to-dir-len, subtract(to-parts.length, 1)
+  flex common, 0
+
+  walk test
+    hook test
+      and
+        is-below(common, from-dir-len)
+        is-below(common, to-dir-len)
+        is-equal(get(from-parts, common), get(to-parts, common))
+    hook hold
+      save common, add(common, 1)
+
+  firm ups, subtract(from-dir-len, common)
+  flex out, make list
+
+  fork test, is-equal(ups, 0)
+    hold
+      push(out, '.')
+    miss
+      flex up-at, 0
+
+      walk test
+        hook test, is-below(up-at, ups)
+        hook hold
+          push(out, '..')
+
+          save up-at, add(up-at, 1)
+
+  flex to-at, common
+
+  walk test
+    hook test, is-below(to-at, to-parts.length)
+    hook hold
+      push(out, get(to-parts, to-at))
+
+      save to-at, add(to-at, 1)
+
+  back join(out, '/')
+
+# one top-level TypeScript module specifier span inside its
+# quotes (rune indices)
+form import-specifier-span
+  link start, like number
+  link end, like number
+  link specifier, like text
+
+task is-import-whitespace, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      is-equal(code, 32)
+      is-equal(code, 9)
+      is-equal(code, 10)
+      is-equal(code, 13)
+
+task is-import-identifier-start, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      and(is-minimum(code, 65), is-maximum(code, 90))
+      and(is-minimum(code, 97), is-maximum(code, 122))
+      is-equal(code, 95)
+      is-equal(code, 36)
+
+task is-import-identifier-part, mark private
+  take code, like number
+  like boolean
+
+  back
+    or is-import-identifier-start(code), and(is-minimum(code, 48), is-maximum(code, 57))
+
+task slice-runes-text, mark private
+  take runes, like list, like number
+  take start, like number
+  take end, like number
+  like text
+
+  flex slice, make list
+  flex index, start
+
+  walk test
+    hook test, is-below(index, end)
+    hook hold
+      push(slice, get(runes, index))
+
+      save index, add(index, 1)
+
+  back from-runes(slice)
+
+task skip-ts-quoted
+  mark private
+  mark roam
+  take runes, like list, like number
+  take start, like number
+  take quote-code, like number
+  like number
+
+  firm total, runes.length
+  flex position, add(start, 1)
+
+  walk test
+    hook test, is-below(position, total)
+    hook hold
+      firm code, get(runes, position)
+
+      fork test, is-equal(code, 92)
+        hold
+          save position, add(position, 2)
+          turn next
+
+      fork test, is-equal(code, quote-code)
+        hold back add(position, 1)
+
+      save position, add(position, 1)
+
+  back total
+
+task skip-ts-template
+  mark private
+  mark roam
+  take runes, like list, like number
+  take start, like number
+  like number
+
+  firm total, runes.length
+
+  flex position, add(start, 1)
+  flex expression-depth, 0
+  flex depth-stack, make list
+
+  walk test
+    hook test, is-below(position, total)
+    hook hold
+      firm code, get(runes, position)
+
+      fork test, is-equal(expression-depth, 0)
+        hold
+          fork test, is-equal(code, 92)
+            hold
+              save position, add(position, 2)
+              turn next
+
+          fork test, is-equal(code, 96)
+            hold
+              fork test, is-equal(depth-stack.length, 0)
+                hold back add(position, 1)
+
+              firm last-index, subtract(depth-stack.length, 1)
+              save expression-depth, get(depth-stack, last-index)
+              flex next-stack, make list
+              flex copy-index, 0
+
+              walk test
+                hook test, is-below(copy-index, last-index)
+                hook hold
+                  push(next-stack, get(depth-stack, copy-index))
+
+                  save copy-index, add(copy-index, 1)
+
+              save depth-stack, next-stack
+              save position, add(position, 1)
+
+              turn next
+
+          fork test
+            and
+              is-equal(code, 36)
+              is-below(add(position, 1), total)
+              is-equal(get(runes, add(position, 1)), 123)
+            hold
+              save expression-depth, 1
+              save position, add(position, 2)
+
+              turn next
+
+          save position, add(position, 1)
+          turn next
+
+      fork test, or(is-equal(code, 34), is-equal(code, 39))
+        hold
+          save position, skip-ts-quoted(runes, position, code)
+          turn next
+
+      fork test, is-equal(code, 96)
+        hold
+          push(depth-stack, expression-depth)
+
+          save expression-depth, 0
+          save position, add(position, 1)
+
+          turn next
+
+      fork test, is-equal(code, 123)
+        hold
+          save expression-depth, add(expression-depth, 1)
+          save position, add(position, 1)
+
+          turn next
+
+      fork test, is-equal(code, 125)
+        hold
+          save expression-depth, subtract(expression-depth, 1)
+          save position, add(position, 1)
+
+          turn next
+
+      save position, add(position, 1)
+
+  back total
+
+task skip-ts-trivia
+  mark private
+  mark roam
+  take runes, like list, like number
+  take start, like number
+  like number
+
+  firm total, runes.length
+  flex position, start
+
+  walk test
+    hook test, is-below(position, total)
+    hook hold
+      firm code, get(runes, position)
+
+      fork test, is-import-whitespace(code)
+        hold
+          save position, add(position, 1)
+          turn next
+
+      fork test
+        and
+          is-equal(code, 47)
+          is-below(add(position, 1), total)
+          is-equal(get(runes, add(position, 1)), 47)
+        hold
+          save position, add(position, 2)
+
+          walk test
+            hook test
+              and(is-below(position, total), is-unequal(get(runes, position), 10))
+            hook hold
+              save position, add(position, 1)
+
+          turn next
+
+      fork test
+        and
+          is-equal(code, 47)
+          is-below(add(position, 1), total)
+          is-equal(get(runes, add(position, 1)), 42)
+        hold
+          save position, add(position, 2)
+
+          walk test
+            hook test, is-below(position, total)
+            hook hold
+              fork test
+                and
+                  is-equal(get(runes, position), 42)
+                  is-below(add(position, 1), total)
+                  is-equal(get(runes, add(position, 1)), 47)
+                hold
+                  save position, add(position, 2)
+
+                  halt
+
+              save position, add(position, 1)
+
+          turn next
+
+      halt
+
+  back position
+
+task skip-ts-braces
+  mark private
+  mark roam
+  take runes, like list, like number
+  take start, like number
+  like number
+
+  firm total, runes.length
+
+  flex position, add(start, 1)
+  flex depth, 1
+
+  walk test
+    hook test, and(is-below(position, total), is-above(depth, 0))
+    hook hold
+      save position, skip-ts-trivia(runes, position)
+
+      fork test, is-minimum(position, total)
+        hold back total
+
+      firm code, get(runes, position)
+
+      fork test, or(is-equal(code, 34), is-equal(code, 39))
+        hold
+          save position, skip-ts-quoted(runes, position, code)
+          turn next
+
+      fork test, is-equal(code, 96)
+        hold
+          save position, skip-ts-template(runes, position)
+          turn next
+
+      fork test, is-equal(code, 123)
+        hold
+          save depth, add(depth, 1)
+
+      fork test, is-equal(code, 125)
+        hold
+          save depth, subtract(depth, 1)
+
+      save position, add(position, 1)
+
+  back position
+
+# scan top-level TypeScript `import` / `export ... from` module
+# specifier spans lexically outside comments, strings,
+# templates, and nested blocks
+task scan-import-specifiers
+  mark private
+  mark roam
+  take runes, like list, like number
+  like list, like import-specifier-span
+
+  flex found, make list
+  firm total, runes.length
+
+  flex position, 0
+  flex brace-depth, 0
+  flex paren-depth, 0
+  flex bracket-depth, 0
+  flex statement-boundary, true
+
+  walk test
+    hook test, is-below(position, total)
+    hook hold
+      firm next-position, skip-ts-trivia(runes, position)
+
+      fork test, is-above(next-position, position)
+        hold
+          flex check-index, position
+
+          walk test
+            hook test, is-below(check-index, next-position)
+            hook hold
+              fork test, is-equal(get(runes, check-index), 10)
+                hold
+                  fork test
+                    and
+                      is-equal(brace-depth, 0)
+                      is-equal(paren-depth, 0)
+                      is-equal(bracket-depth, 0)
+                    hold
+                      save statement-boundary, true
+
+                  halt
+
+              save check-index, add(check-index, 1)
+
+          save position, next-position
+          turn next
+
+      firm code, get(runes, position)
+
+      fork test, or(is-equal(code, 34), is-equal(code, 39))
+        hold
+          save position, skip-ts-quoted(runes, position, code)
+          save statement-boundary, false
+
+          turn next
+
+      fork test, is-equal(code, 96)
+        hold
+          save position, skip-ts-template(runes, position)
+          save statement-boundary, false
+
+          turn next
+
+      fork test, is-equal(code, 123)
+        hold
+          save brace-depth, add(brace-depth, 1)
+          save statement-boundary, false
+          save position, add(position, 1)
+
+          turn next
+
+      fork test, is-equal(code, 125)
+        hold
+          fork test, is-above(brace-depth, 0)
+            hold
+              save brace-depth, subtract(brace-depth, 1)
+
+          save statement-boundary, is-equal(brace-depth, 0)
+          save position, add(position, 1)
+
+          turn next
+
+      fork test, is-equal(code, 40)
+        hold
+          save paren-depth, add(paren-depth, 1)
+          save statement-boundary, false
+          save position, add(position, 1)
+
+          turn next
+
+      fork test, is-equal(code, 41)
+        hold
+          fork test, is-above(paren-depth, 0)
+            hold
+              save paren-depth, subtract(paren-depth, 1)
+
+          save statement-boundary, false
+          save position, add(position, 1)
+
+          turn next
+
+      fork test, is-equal(code, 91)
+        hold
+          save bracket-depth, add(bracket-depth, 1)
+          save statement-boundary, false
+          save position, add(position, 1)
+
+          turn next
+
+      fork test, is-equal(code, 93)
+        hold
+          fork test, is-above(bracket-depth, 0)
+            hold
+              save bracket-depth, subtract(bracket-depth, 1)
+
+          save statement-boundary, false
+          save position, add(position, 1)
+
+          turn next
+
+      fork test, is-equal(code, 59)
+        hold
+          save statement-boundary, true
+          save position, add(position, 1)
+
+          turn next
+
+      fork test, is-import-identifier-start(code)
+        hold
+          firm word-start, position
+          save position, add(position, 1)
+
+          walk test
+            hook test
+              and
+                is-below(position, total)
+                is-import-identifier-part(get(runes, position))
+            hook hold
+              save position, add(position, 1)
+
+          firm word, slice-runes-text(runes, word-start, position)
+
+          fork test
+            and
+              statement-boundary
+              is-equal(brace-depth, 0)
+              is-equal(paren-depth, 0)
+              is-equal(bracket-depth, 0)
+              or(is-equal(word, 'import'), is-equal(word, 'export'))
+            hold
+              firm clause-at, skip-ts-trivia(runes, position)
+
+              # side-effect `import "./spec"` or
+              # `import './spec'`
+              fork test
+                and
+                  is-equal(word, 'import')
+                  is-below(clause-at, total)
+                  or
+                    is-equal(get(runes, clause-at), 34)
+                    is-equal(get(runes, clause-at), 39)
+                hold
+                  firm quote-code, get(runes, clause-at)
+                  firm closed, skip-ts-quoted(runes, clause-at, quote-code)
+
+                  fork test, is-above(closed, add(clause-at, 1))
+                    hold
+                      firm spec-start, add(clause-at, 1)
+                      firm spec-end, subtract(closed, 1)
+
+                      push found
+                        make import-specifier-span
+                          bind start, spec-start
+                          bind end, spec-end
+                          bind specifier, slice-runes-text(runes, spec-start, spec-end)
+
+                  save position, closed
+                  save statement-boundary, false
+
+                  turn next
+
+              # `import ... from "..."` or
+              # `export { ... } from "..."` /
+              # `export * from "..."`
+              flex scan-at, clause-at
+              flex matched-specifier, false
+
+              walk test
+                hook test, is-below(scan-at, total)
+                hook hold
+                  save scan-at, skip-ts-trivia(runes, scan-at)
+
+                  fork test, is-minimum(scan-at, total)
+                    hold halt
+
+                  firm scan-code, get(runes, scan-at)
+
+                  fork test, is-equal(scan-code, 123)
+                    hold
+                      save scan-at, skip-ts-braces(runes, scan-at)
+                      turn next
+
+                  fork test
+                    or
+                      is-equal(scan-code, 59)
+                      is-equal(scan-code, 61)
+                      is-equal(scan-code, 40)
+                      is-equal(scan-code, 91)
+                    hold halt
+
+                  fork test, or(is-equal(scan-code, 34), is-equal(scan-code, 39))
+                    hold
+                      save scan-at, skip-ts-quoted(runes, scan-at, scan-code)
+                      turn next
+
+                  fork test, is-import-identifier-start(scan-code)
+                    hold
+                      firm token-start, scan-at
+                      save scan-at, add(scan-at, 1)
+
+                      walk test
+                        hook test
+                          and
+                            is-below(scan-at, total)
+                            is-import-identifier-part(get(runes, scan-at))
+                        hook hold
+                          save scan-at, add(scan-at, 1)
+
+                      firm token, slice-runes-text(runes, token-start, scan-at)
+
+                      fork test, is-equal(token, 'from')
+                        hold
+                          firm target-at, skip-ts-trivia(runes, scan-at)
+
+                          fork test
+                            and
+                              is-below(target-at, total)
+                              or(is-equal(get(runes, target-at), 34), is-equal(get(runes, target-at), 39))
+                            hold
+                              firm quote-code, get(runes, target-at)
+                              firm closed, skip-ts-quoted(runes, target-at, quote-code)
+
+                              fork test, is-above(closed, add(target-at, 1))
+                                hold
+                                  firm spec-start, add(target-at, 1)
+                                  firm spec-end, subtract(closed, 1)
+
+                                  push found
+                                    make import-specifier-span
+                                      bind start, spec-start
+                                      bind end, spec-end
+                                      bind specifier
+                                        slice-runes-text(runes, spec-start, spec-end)
+
+                              save position, closed
+                              save matched-specifier, true
+
+                          halt
+
+                      # non-re-export declarations
+                      # (`export function`, `export const`,
+                      # etc.)
+                      fork test
+                        and
+                          is-equal(word, 'export')
+                          or
+                            is-equal(token, 'function')
+                            is-equal(token, 'async')
+                            is-equal(token, 'const')
+                            is-equal(token, 'let')
+                            is-equal(token, 'class')
+                            is-equal(token, 'interface')
+                            is-equal(token, 'enum')
+                        hold halt
+
+                      turn next
+
+                  save scan-at, add(scan-at, 1)
+
+              fork test, matched-specifier
+                hold
+                  save statement-boundary, false
+                  turn next
+
+          save statement-boundary, false
+          turn next
+
+      save statement-boundary, false
+      save position, add(position, 1)
+
+  back found
+
+# rewrite cross-unit `import` / `export ... from` module
+# specifiers (single or double quotes, single-line or
+# multi-line, LF or CRLF, optional semicolons) from
+# base-relative `./<to-slug>` to paths relative to `from-url`'s
+# folder under host/
+task rewrite-unit-imports, mark roam
+  take code, like text
+  take from-url, like text
+  take deps, like list, like text
+  take url-of
+    like task
+      take file, like text
+      like text
+  like text
+
+  fork test, not(starts-with(from-url, './'))
+    hold back code
+
+  firm from-slug, substring(from-url, 2, rune-count(from-url))
+  firm from-parts, split(from-slug, '/')
+
+  fork test, is-maximum(from-parts.length, 1)
+    hold back code
+
+  flex rewrites, make hash
+  flex changed, false
+
+  walk deps
+    take dep
+    firm to-url, url-of(dep)
+    firm rel, relative-unit-import(from-url, to-url)
+
+    fork test, is-unequal(rel, to-url)
+      hold
+        save rewrites.{to-url}, rel
+        save changed, true
+
+  firm runtime-url, './deck/term/runtime'
+  firm runtime-rel, relative-unit-import(from-url, runtime-url)
+
+  fork test, is-unequal(runtime-rel, runtime-url)
+    hold
+      save rewrites.{runtime-url}, runtime-rel
+      save changed, true
+
+  fork test, not(changed)
+    hold back code
+
+  firm runes, to-runes(code)
+  firm spans, scan-import-specifiers(runes)
+
+  fork test, is-equal(spans.length, 0)
+    hold back code
+
+  flex pieces, make list
+  flex cursor, 0
+  flex any-rewritten, false
+
+  walk spans
+    take span-entry
+
+    fork test, rewrites.has(span-entry.specifier)
+      hold
+        push(pieces, slice-runes-text(runes, cursor, span-entry.start))
+        push(pieces, rewrites.get(span-entry.specifier))
+
+        save cursor, span-entry.end
+        save any-rewritten, true
+
+  fork test, not(any-rewritten)
+    hold back code
+
+  push(pieces, slice-runes-text(runes, cursor, runes.length))
+  back join(pieces, '')
+
+# whether an emitted module imports from the shared
+# `host/deck/term/runtime.ts` runtime helper
+task uses-shared-runtime, mark roam
+  take code, like text
+  like boolean
+
+  fork test
+    and
+      not(contains(code, '__term'))
+      not(contains(code, '__Term'))
+      not(contains(code, 'TermException'))
+    hold back false
+
+  firm spans, scan-import-specifiers(to-runes(code))
+
+  walk spans
+    take span-entry
+
+    fork test
+      or
+        ends-with(span-entry.specifier, '/runtime')
+        is-equal(span-entry.specifier, './deck/term/runtime')
+      hold back true
+
+  back false
+
+# one name of the entry's closure the shim re-exports
+form shim-export
+  link name, like text
+  link exported, like text
+  link file, like text
+  link type, like boolean
+
+# the modules in the order first met, and each one's names in
+# order
+form shim-group
+  # one group, added to where it stands on every backend
+  mark shared
+  link file, like text
+  link names, like list, like text
+
+task add-to-group, mark private
+  take groups, like list, like shim-group
+  take file, like text
+  take name, like text
+  like void
+
+  walk groups
+    take group
+
+    fork test, is-equal(group.file, file)
+      hold
+        push(group.names, name)
+        back
+
+  flex names, make list
+  push(names, name)
+
+  firm made
+    make shim-group
+      bind file, file
+      bind names, names
+
+  push(groups, made)
+
+# THE ENTRY SHIM: the classic host/<path>.ts artifact exports
+# what the merged build's artifact exported, every public task,
+# constant and type of the entry's closure, each from the module
+# that defines it, so a TypeScript importer keeps its import
+# path and its names. A value is spelled camel and a type
+# Pascal, and one exported under another name is renamed back to
+# its own
+task entry-shim-text
+  take exports, like list, like shim-export
+  take value-spelling
+    like task
+      take name, like text
+      like text
+  take type-spelling
+    like task
+      take name, like text
+      like text
+  take unit-of
+    like task
+      take file, like text
+      like text
+  like text
+
+  flex values, make list
+  flex types, make list
+
+  walk exports
+    take one
+    flex local, value-spelling(one.name)
+    flex remote, value-spelling(one.exported)
+
+    fork test, one.type
+      hold
+        save local, type-spelling(one.name)
+        save remote, type-spelling(one.exported)
+
+    flex named, local
+
+    fork test, is-unequal(remote, local)
+      hold
+        save named, '{remote} as {local}'
+
+    fork test, one.type
+      hold
+        add-to-group(types, one.file, named)
+      miss
+        add-to-group(values, one.file, named)
+
+  flex lines, make list
+
+  walk values
+    take group
+    firm names, join(group.names, ', ')
+    firm from, unit-of(group.file)
+
+    push(lines, 'export \{ {names} \} from \'{from}\'')
+
+  walk types
+    take group
+    firm names, join(group.names, ', ')
+    firm from, unit-of(group.file)
+
+    push(lines, 'export type \{ {names} \} from \'{from}\'')
+
+  firm body, join(lines, '\n')
+  back '{body}\n'

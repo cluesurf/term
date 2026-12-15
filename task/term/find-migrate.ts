@@ -64,16 +64,16 @@ import type { Diagnostic } from '@term/compiler/code/parser/diagnostic'
 import type { ParseResult } from '@term/compiler/code/parser/tree'
 import type { Statement } from '@term/compiler/code/compile/node'
 import type { Unimported } from '@term/compiler/code/check/census'
-import { compileSeparateEntry } from '@term/cli/code/work/build/separate-compiling'
-import { makeProjectResolver } from '@term/cli/code/work/build/project-resolving'
-import { makeDeckFinder } from '@term/cli/code/work/build/deck-finding'
-import { makeRoleReader } from '@term/cli/code/work/build/role-reading'
+import { compileSeparateEntry } from '@term/command/code/work/build/separate-compiling'
+import { makeProjectResolver } from '@term/command/code/work/build/project-resolving'
+import { makeDeckFinder } from '@term/command/code/work/build/deck-finding'
+import { makeRoleReader } from '@term/command/code/work/build/role-reading'
 import {
   faceDeckFinder,
   faceLeanReader,
   faceProjectResolver,
   faceRoleReader,
-} from '@term/cli/code/work/build/host-faces'
+} from '@term/command/code/work/build/host-faces'
 import { DECKS, REPO, TERM, packageCensus } from './scope-census'
 import { PARENT_ROOT, parentRoot } from './root'
 

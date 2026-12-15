@@ -22,9 +22,9 @@
 import { readdirSync, readFileSync, existsSync, lstatSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { compileText } from '@term/compiler/host/port/code/compile/program-entry'
-import { makeProjectResolver } from '@term/cli/host/port/code/work/build/project-resolving'
-import { makeRoleReader } from '@term/cli/host/port/code/work/build/role-reading'
-import { projectRequest } from '@term/cli/host/port/code/work/build/project-compiling'
+import { makeProjectResolver } from '@term/command/host/port/code/work/build/project-resolving'
+import { makeRoleReader } from '@term/command/host/port/code/work/build/role-reading'
+import { projectRequest } from '@term/command/host/port/code/work/build/project-compiling'
 import { TERM_ROOT } from './root'
 
 // run from the Term root, the way every other term task is

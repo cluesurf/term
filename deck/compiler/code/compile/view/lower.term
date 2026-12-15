@@ -1,0 +1,3726 @@
+# View lowering: rewrite every `view` (component) Statement into
+# a plain `function` Statement whose body builds the DOM through
+# ordinary calls to the reactive-render runtime (`make-element`
+# / `make-text` / `make-dynamic-text` / `write-attribute` /
+# `attach-event` / `append` / `show` / `render-each`, named in
+# ./render-names.tree) plus component calls. After this pass the
+# program contains NO `view` statements, so every backend emits
+# components for free as ordinary functions: the composition
+# logic lives here, once, instead of being reimplemented in each
+# code generator.
+#
+# The view's attribute / prop / read values are already
+# expressions (the mill produced them), so lowering only
+# assembles `let` / `expression` / `if` statements and `call` /
+# `closure` expressions AROUND those existing nodes.
+#
+# Components compose two ways, both handled here:
+#
+# - a `view <name>` whose name is another component -> a call to that component's
+# function, passing props by name
+#     and the children as a `() => view` thunk.
+# - a `slot` inside a component -> the outlet that builds the caller's children
+# thunk under its parent.
+#
+# Ported from compile/view-lower.ts (self-hosting, 2026-10-05).
+# The statements a step builds are a `mark shared` list, the
+# counter naming each fresh node a `mark shared` record, and a
+# handler written as a closure is a copy of it with its new
+# body, so the view it was read from is left as it was.
+load @term/base/list
+  find list
+  find get
+  find join
+
+load @term/base/hash
+  find hash
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find split
+  find replace-all
+  find starts-with
+  find to-lower-case
+  find substring
+  find rune-at
+  find rune-count
+  find trim
+  find contains
+
+load @term/base/text/unicode
+  find to-runes
+  find rune-to-text
+
+load ../../parser/diagnostic
+  find span
+
+load ../node
+  find bind-param
+  find bind-target
+  find chunk-part
+  find closure-param
+  find expression
+  find function-param
+  find statement
+  find statement-branch
+  find template-part
+  find type
+  find value-part
+  find view-node
+  find catch-clause
+
+load ../node/rewrite
+  find copy-expression
+
+load ../render-names
+  find render-names
+
+# the name a guarded event handler binds what it caught to,
+# before handing it to the render runtime's `keep-raise`
+firm handler-raise, 'raised-in-handler'
+
+# Standard HTML/SVG tags that are ALWAYS rendered as elements,
+# never treated as component calls even if a same-named view
+# exists. Kebab view names have no case to distinguish a
+# component from a tag (unlike React's <Button> vs <button>),
+# and the component registry is program-wide, so without this a
+# module defining `view span` would hijack every `view span`
+# everywhere. This is the curated set of structural / text /
+# form primitives rendered raw inside components. It
+# deliberately EXCLUDES tags that make good component names and
+# are rarely written raw (dialog, select, progress, menu, meter,
+# output, details, summary), so those remain available as
+# components.
+firm html-tag-words
+  'a abbr address area article aside audio b base bdi bdo blockquote body br button canvas caption cite code col colgroup data datalist dd del dfn div dl dt em embed fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 head header hgroup hr html i iframe img input ins kbd label legend li link main map mark meta nav object ol optgroup option p param picture pre q rp rt ruby s samp script section small source span strong style sub sup table tbody td template textarea tfoot th thead time title tr track u ul var video wbr svg path circle rect line polyline polygon g defs use symbol ellipse tspan'
+
+task is-html-tag
+  take name, like text
+  like boolean
+
+  walk split(html-tag-words, ' ')
+    take one
+
+    fork test, is-equal(one, name)
+      hold back true
+
+  back false
+
+# Tags excluded from static <template> HTML lowering: SVG and
+# MathML elements require XML namespace parsing, table elements
+# trigger implicit <tbody> insertion in browser HTML parsers
+# (which would diverge from SSR virtual DOM), <template> parses
+# children into `.content` rather than `.childNodes`, raw-text /
+# scripting elements
+# (script/style/textarea/title/iframe/noscript) have special
+# HTML parser tokenization rules, and auto-closing elements
+# (p/a/button/form/select) split nested markup silently under
+# browser HTML parsing.
+firm static-unsafe-tag-words
+  'svg path circle rect line polyline polygon g defs use symbol ellipse tspan math foreignobject noscript script style textarea title iframe template table tbody thead tfoot tr td th colgroup col caption p a button form select'
+
+firm static-void-tag-words
+  'area base br col embed hr img input link meta param source track wbr'
+
+task is-static-unsafe-tag
+  take name, like text
+  like boolean
+  mark private
+
+  flex lowered, to-lower-case(name)
+
+  walk split(static-unsafe-tag-words, ' ')
+    take one
+
+    fork test, is-equal(one, lowered)
+      hold back true
+
+  back false
+
+task is-static-void-tag
+  take name, like text
+  like boolean
+  mark private
+
+  flex lowered, to-lower-case(name)
+
+  walk split(static-void-tag-words, ' ')
+    take one
+
+    fork test, is-equal(one, lowered)
+      hold back true
+
+  back false
+
+task is-ascii-letter-code
+  take code, like number
+  like boolean
+  mark private
+
+  back
+    or
+      and(is-minimum(code, 65), is-maximum(code, 90))
+      and(is-minimum(code, 97), is-maximum(code, 122))
+
+task is-ascii-digit-code
+  take code, like number
+  like boolean
+  mark private
+
+  back and(is-minimum(code, 48), is-maximum(code, 57))
+
+# Validate a static HTML tag name strictly: starts with an ASCII
+# letter followed only by ASCII letters, digits, or hyphens
+# (never spaces, angle brackets, quotes, or slashes).
+task is-valid-static-tag-name
+  take name, like text
+  like boolean
+  mark private
+
+  flex runes, to-runes(name)
+
+  fork test, is-equal(runes.length, 0)
+    hold back false
+  fork test, not(is-ascii-letter-code(get(runes, 0)))
+    hold back false
+
+  flex index, 1
+
+  walk test
+    hook test, is-below(index, runes.length)
+    hook hold
+      flex code, get(runes, index)
+
+      fork test
+        not
+          or(or(is-ascii-letter-code(code), is-ascii-digit-code(code)), is-equal(code, 45))
+        hold back false
+
+      save index, add(index, 1)
+
+  back true
+
+# Validate a static HTML attribute name strictly and reject
+# inline `on*` event handler attributes so static <template>
+# HTML cannot smuggle scripts or break out of attribute quotes.
+task is-valid-static-attribute-name
+  take name, like text
+  like boolean
+  mark private
+
+  flex runes, to-runes(name)
+
+  fork test, is-equal(runes.length, 0)
+    hold back false
+
+  flex lowered, to-lower-case(name)
+
+  fork test
+    and
+      is-above(runes.length, 2)
+      starts-with(lowered, 'on')
+    hold back false
+
+  flex first-code, get(runes, 0)
+
+  fork test
+    not
+      or(is-ascii-letter-code(first-code), or(is-equal(first-code, 95), is-equal(first-code, 58)))
+    hold back false
+
+  flex index, 1
+
+  walk test
+    hook test, is-below(index, runes.length)
+    hook hold
+      flex code, get(runes, index)
+
+      fork test
+        not
+          or
+            or(is-ascii-letter-code(code), is-ascii-digit-code(code))
+            or
+              or(is-equal(code, 45), is-equal(code, 95))
+              or(is-equal(code, 58), is-equal(code, 46))
+        hold back false
+
+      save index, add(index, 1)
+
+  back true
+
+# Strip ASCII whitespace and control characters (<= 0x20) and
+# lowercase a URI value before checking its scheme, matching
+# HTML URL-parser scheme extraction.
+task normalize-uri-scheme-prefix
+  take raw, like text
+  like text
+  mark private
+
+  flex runes, to-runes(raw)
+  flex out, ''
+  flex emitted, 0
+  flex index, 0
+
+  walk test
+    hook test
+      and
+        is-below(index, runes.length)
+        is-below(emitted, 64)
+    hook hold
+      flex code, get(runes, index)
+
+      fork test, is-above(code, 32)
+        hold
+          save out, '{out}{rune-to-text(code)}'
+          save emitted, add(emitted, 1)
+
+      save index, add(index, 1)
+
+  back to-lower-case(out)
+
+task is-uri-bearing-attribute
+  take attribute-name, like text
+  like boolean
+  mark private
+
+  flex lowered, to-lower-case(attribute-name)
+
+  back
+    or
+      or(is-equal(lowered, 'href'), is-equal(lowered, 'src'))
+      or
+        or(is-equal(lowered, 'action'), is-equal(lowered, 'formaction'))
+        or
+          or(is-equal(lowered, 'xlink:href'), is-equal(lowered, 'poster'))
+          or(is-equal(lowered, 'data'), is-equal(lowered, 'srcdoc'))
+
+# Whether a static literal attribute value uses a dangerous URI
+# scheme (`javascript:`, `vbscript:`, or `data:`) on a
+# URI-bearing attribute. When `allow-raster-data-src` is true
+# (runtime `writeAttribute`), safe raster
+# `data:image/{png,jpeg,gif,webp};` values on `src` remain
+# allowed while all `javascript:`, `vbscript:`, and active
+# `data:` URIs are rejected.
+task has-unsafe-uri-scheme
+  take attribute-name, like text
+  take raw-value, like text
+  take allow-raster-data-src, like boolean
+  like boolean
+  mark private
+
+  flex lowered-name, to-lower-case(attribute-name)
+
+  fork test, is-equal(lowered-name, 'srcdoc')
+    hold back true
+  fork test, not(is-uri-bearing-attribute(lowered-name))
+    hold back false
+
+  flex cleaned, normalize-uri-scheme-prefix(raw-value)
+
+  fork test
+    or
+      starts-with(cleaned, 'javascript:')
+      starts-with(cleaned, 'vbscript:')
+    hold back true
+
+  fork test, starts-with(cleaned, 'data:')
+    hold
+      fork test
+        and
+          allow-raster-data-src
+          is-equal(lowered-name, 'src')
+        hold
+          fork test
+            or
+              or(starts-with(cleaned, 'data:image/png;'), starts-with(cleaned, 'data:image/jpeg;'))
+              or(starts-with(cleaned, 'data:image/gif;'), starts-with(cleaned, 'data:image/webp;'))
+            hold back false
+
+      back true
+
+  back false
+
+task is-string-expr
+  take expr, like expression
+  like boolean
+  mark private
+
+  sift expr
+    case string
+      back true
+    miss back false
+
+task string-expr-value
+  take expr, like expression
+  like text
+  mark private
+
+  sift expr
+    case string
+      back value
+    miss back ''
+
+task is-static-node
+  take node, like view-node
+  take state, like lowering
+  take allow-ref, like boolean
+  like boolean
+  mark private
+
+  sift node
+    case text
+      back true
+
+    case element
+      fork test, is-component-element(node, state)
+        hold back false
+      fork test
+        or
+          not(is-valid-static-tag-name(name))
+          is-static-unsafe-tag(name)
+        hold back false
+      fork test, and(not(allow-ref), is-unequal(ref, ''))
+        hold back false
+
+      walk attributes
+        take attr
+
+        fork test
+          or
+            or(attr.event, not(is-string-expr(attr.value)))
+            or
+              not(is-valid-static-attribute-name(attr.name))
+              has-unsafe-uri-scheme(attr.name, string-expr-value(attr.value), false)
+          hold back false
+
+      walk props
+        take prop
+
+        fork test
+          or
+            not(is-string-expr(prop.value))
+            or
+              not(is-valid-static-attribute-name(prop.name))
+              has-unsafe-uri-scheme(prop.name, string-expr-value(prop.value), false)
+          hold back false
+
+      walk children
+        take child
+
+        fork test, not(is-static-node(child, state, false))
+          hold back false
+
+      back true
+
+    miss back false
+
+task count-static-nodes
+  take node, like view-node
+  like number
+  mark private
+
+  sift node
+    case text
+      back 1
+
+    case element
+      flex total, 1
+
+      walk children
+        take child
+        save total, add(total, count-static-nodes(child))
+
+      back total
+
+    miss back 0
+
+# True when `node` is a pure-static HTML element subtree with >=
+# 2 nodes (no dynamic reads, no events, no fork/walk, no child
+# components, no child refs). On pure CSR
+# `make-element('<...>')` clones a cached <template> in one
+# call; during hydration `make-static-html` walks and adopts
+# matching existing SSR DOM nodes in place.
+task is-static-subtree
+  take node, like view-node
+  take state, like lowering
+  like boolean
+
+  sift node
+    case element
+      fork test, not(is-static-node(node, state, true))
+        hold back false
+
+      back is-minimum(count-static-nodes(node), 2)
+    miss back false
+
+task escape-static-text
+  take raw, like text
+  like text
+  mark private
+
+  flex s1, replace-all(raw, '&', '&amp;')
+  flex s2, replace-all(s1, '\<', '&lt;')
+
+  back replace-all(s2, '\>', '&gt;')
+
+task escape-static-attr
+  take raw, like text
+  like text
+  mark private
+
+  flex s1, replace-all(raw, '&', '&amp;')
+  flex s2, replace-all(s1, '"', '&quot;')
+  flex s3, replace-all(s2, '\<', '&lt;')
+
+  back replace-all(s3, '\>', '&gt;')
+
+task serialize-static-subtree
+  take node, like view-node
+  like text
+
+  sift node
+    case text
+      back escape-static-text(value)
+
+    case element
+      fork test
+        or
+          not(is-valid-static-tag-name(name))
+          is-static-unsafe-tag(name)
+        hold back ''
+
+      flex attrs, ''
+
+      walk attributes
+        take attr
+        flex raw-value, string-expr-value(attr.value)
+        fork test
+          and
+            is-valid-static-attribute-name(attr.name)
+            not(has-unsafe-uri-scheme(attr.name, raw-value, false))
+          hold
+            flex v, escape-static-attr(raw-value)
+            save attrs, '{attrs} {attr.name}="{v}"'
+
+      walk props
+        take prop
+        flex raw-value, string-expr-value(prop.value)
+        fork test
+          and
+            is-valid-static-attribute-name(prop.name)
+            not(has-unsafe-uri-scheme(prop.name, raw-value, false))
+          hold
+            flex v, escape-static-attr(raw-value)
+            save attrs, '{attrs} {prop.name}="{v}"'
+
+      flex open, '\<{name}{attrs}\>'
+
+      fork test, is-static-void-tag(name)
+        hold back open
+
+      flex inner, ''
+
+      walk children
+        take child
+        flex piece, serialize-static-subtree(child)
+        save inner, '{inner}{piece}'
+
+      back '{open}{inner}\</{name}\>'
+
+    miss back ''
+
+# ---- hybrid static-shell <template> cloning ----
+# Deterministic DOM cursor navigation step from the cloned
+# template root element down to a dynamic hole (`firstChild` or
+# `nextSibling`), matching SSR tree order.
+form hybrid-cursor-step, mark text
+  case first-child
+    text 'first-child'
+  case next-sibling
+    text 'next-sibling'
+
+# Kind of dynamic work attached after cloning a hoisted static
+# HTML shell.
+form hybrid-hole-kind, mark text
+  case dynamic-text
+    text 'dynamic-text'
+  case dynamic-attribute
+    text 'dynamic-attribute'
+  case event-listener
+    text 'event-listener'
+  case element-reference
+    text 'element-reference'
+  case dynamic-mount
+    text 'dynamic-mount'
+
+# One dynamic binding hole inside a hybrid static-shell
+# <template>, carrying the exact cursor walk path (`firstChild`
+# / `nextSibling`) from the cloned shell root.
+form hybrid-hole
+  link target-name, like text
+  link kind, like hybrid-hole-kind
+  link steps, like list, like hybrid-cursor-step
+  link attribute-name, like text
+  link value, like maybe, like expression
+  link event, like boolean
+  link replace-placeholder, like boolean
+  link child-node, like maybe, like view-node
+
+# One hoisted module-level <template> declaration deduplicated
+# per HTML shell.
+form hoisted-template
+  link identifier, like text
+  link html, like text
+
+# Complete hybrid template plan for a mixed static+dynamic HTML
+# element subtree.
+form hybrid-template-plan
+  link template-identifier, like text
+  link html, like text
+  link shell-name, like text
+  link holes, like list, like hybrid-hole
+  link static-node-count, like number
+  link dynamic-hole-count, like number
+
+form hybrid-plan-builder, mark shared
+  link holes, like list, like hybrid-hole
+  link static-node-count, like number
+  link dynamic-hole-count, like number
+  link hole-counter, like number
+
+task copy-cursor-steps
+  take source-steps, like list, like hybrid-cursor-step
+  like list, like hybrid-cursor-step
+  mark private
+
+  flex cloned, like list, like hybrid-cursor-step
+    make list
+
+  walk source-steps
+    take step
+    cloned.push(step)
+
+  back cloned
+
+task append-cursor-step
+  take source-steps, like list, like hybrid-cursor-step
+  take next-step, like hybrid-cursor-step
+  like list, like hybrid-cursor-step
+  mark private
+
+  flex cloned, copy-cursor-steps(source-steps)
+
+  cloned.push(next-step)
+  back cloned
+
+task is-hybrid-shell-node
+  take node, like view-node
+  take state, like lowering
+  like boolean
+  mark private
+  mark roam
+
+  sift node
+    case text
+      back true
+    case read
+      back not(is-math-view-call(value))
+    case fork
+      back true
+    case walk
+      back true
+    case slot
+      back true
+    case save
+      back false
+    case call
+      back false
+
+    case element
+      fork test, is-component-element(node, state)
+        hold back true
+      fork test, is-equal(to-lower-case(name), 'math')
+        hold back false
+      fork test
+        or
+          not(is-valid-static-tag-name(name))
+          is-static-unsafe-tag(name)
+        hold back false
+
+      walk attributes
+        take attribute
+
+        fork test, not(attribute.event)
+          hold
+            fork test, not(is-valid-static-attribute-name(attribute.name))
+              hold back false
+            fork test
+              and
+                is-string-expr(attribute.value)
+                has-unsafe-uri-scheme(attribute.name, string-expr-value(attribute.value), false)
+              hold back false
+
+      walk props
+        take prop
+
+        fork test, not(is-valid-static-attribute-name(prop.name))
+          hold back false
+        fork test
+          and
+            is-string-expr(prop.value)
+            has-unsafe-uri-scheme(prop.name, string-expr-value(prop.value), false)
+          hold back false
+
+      walk children
+        take child
+
+        fork test, not(is-hybrid-shell-node(child, state))
+          hold back false
+
+      back true
+
+task count-hybrid-shell-metrics
+  take node, like view-node
+  take state, like lowering
+  take builder, like hybrid-plan-builder
+  like void
+  mark private
+  mark roam
+
+  sift node
+    case text
+      save builder.static-node-count, add(builder.static-node-count, 1)
+    case read
+      save builder.dynamic-hole-count, add(builder.dynamic-hole-count, 1)
+    case fork
+      save builder.dynamic-hole-count, add(builder.dynamic-hole-count, 1)
+    case walk
+      save builder.dynamic-hole-count, add(builder.dynamic-hole-count, 1)
+    case slot
+      save builder.dynamic-hole-count, add(builder.dynamic-hole-count, 1)
+
+    case element
+      fork test, is-component-element(node, state)
+        hold
+          save builder.dynamic-hole-count, add(builder.dynamic-hole-count, 1)
+          back
+
+      save builder.static-node-count, add(builder.static-node-count, 1)
+
+      fork test, is-unequal(ref, '')
+        hold
+          save builder.dynamic-hole-count, add(builder.dynamic-hole-count, 1)
+
+      walk attributes
+        take attribute
+
+        fork test
+          or
+            attribute.event
+            not(is-string-expr(attribute.value))
+          hold
+            save builder.dynamic-hole-count, add(builder.dynamic-hole-count, 1)
+
+      walk props
+        take prop
+
+        fork test, not(is-string-expr(prop.value))
+          hold
+            save builder.dynamic-hole-count, add(builder.dynamic-hole-count, 1)
+
+      walk children
+        take child
+        count-hybrid-shell-metrics(child, state, builder)
+
+    miss back
+
+# True when `node` is a mixed static+dynamic safe HTML subtree
+# with >= 2 static shell nodes and >= 1 dynamic hole (text read,
+# dynamic attribute, event handler, element ref, or nested
+# dynamic mount), eligible for Solid-style hoisted `<template>`
+# cloning with deterministic `firstChild`/`nextSibling` cursor
+# walks.
+task is-hybrid-template-subtree
+  take node, like view-node
+  take state, like lowering
+  like boolean
+  mark roam
+
+  sift node
+    case element
+      fork test, is-component-element(node, state)
+        hold back false
+      fork test, is-static-subtree(node, state)
+        hold back false
+      fork test, not(is-hybrid-shell-node(node, state))
+        hold back false
+
+      flex metrics
+        make hybrid-plan-builder
+          bind holes, make list
+          bind static-node-count, 0
+          bind dynamic-hole-count, 0
+          bind hole-counter, 0
+
+      count-hybrid-shell-metrics(node, state, metrics)
+
+      back
+        and
+          is-minimum(metrics.static-node-count, 2)
+          is-above(metrics.dynamic-hole-count, 0)
+
+    miss back false
+
+task serialize-hybrid-node
+  take node, like view-node
+  take state, like lowering
+  take current-steps, like list, like hybrid-cursor-step
+  take builder, like hybrid-plan-builder
+  take sole-child, like boolean
+  like text
+  mark private
+  mark roam
+
+  sift node
+    case text
+      save builder.static-node-count, add(builder.static-node-count, 1)
+      back escape-static-text(value)
+
+    case read
+      flex hole-index, builder.hole-counter
+      save builder.hole-counter, add(hole-index, 1)
+      save builder.dynamic-hole-count, add(builder.dynamic-hole-count, 1)
+      flex hole-name, 'hole-text-{hole-index}'
+
+      fork test, sole-child
+        hold
+          builder.holes.push
+            make hybrid-hole
+              bind target-name, hole-name
+              bind kind, make hybrid-hole-kind.dynamic-text
+              bind steps, copy-cursor-steps(current-steps)
+              bind attribute-name, ''
+              bind value, make some, value
+              bind event, false
+              bind replace-placeholder, false
+              bind child-node, make none
+
+          back ''
+
+      builder.holes.push
+        make hybrid-hole
+          bind target-name, hole-name
+          bind kind, make hybrid-hole-kind.dynamic-text
+          bind steps, copy-cursor-steps(current-steps)
+          bind attribute-name, ''
+          bind value, make some, value
+          bind event, false
+          bind replace-placeholder, true
+          bind child-node, make none
+
+      back '\<span data-term-hole="{hole-index}"></span>'
+
+    case element
+      fork test, is-component-element(node, state)
+        hold
+          flex hole-index, builder.hole-counter
+          save builder.hole-counter, add(hole-index, 1)
+          save builder.dynamic-hole-count, add(builder.dynamic-hole-count, 1)
+
+          builder.holes.push
+            make hybrid-hole
+              bind target-name, 'hole-mount-{hole-index}'
+              bind kind, make hybrid-hole-kind.dynamic-mount
+              bind steps, copy-cursor-steps(current-steps)
+              bind attribute-name, ''
+              bind value, make none
+              bind event, false
+              bind replace-placeholder, not(sole-child)
+              bind child-node, make some, node
+
+          fork test, sole-child
+            hold back ''
+
+          back '\<span data-term-hole="{hole-index}"></span>'
+
+      save builder.static-node-count, add(builder.static-node-count, 1)
+      flex element-steps, copy-cursor-steps(current-steps)
+
+      fork test, is-unequal(ref, '')
+        hold
+          save builder.dynamic-hole-count, add(builder.dynamic-hole-count, 1)
+
+          builder.holes.push
+            make hybrid-hole
+              bind target-name, ref
+              bind kind, make hybrid-hole-kind.element-reference
+              bind steps, copy-cursor-steps(element-steps)
+              bind attribute-name, ''
+              bind value, make none
+              bind event, false
+              bind replace-placeholder, false
+              bind child-node, make none
+
+      flex static-attributes, ''
+
+      walk attributes
+        take attribute
+
+        fork test, attribute.event
+          hold
+            flex hole-index, builder.hole-counter
+            save builder.hole-counter, add(hole-index, 1)
+            save builder.dynamic-hole-count, add(builder.dynamic-hole-count, 1)
+
+            builder.holes.push
+              make hybrid-hole
+                bind target-name, 'hole-event-{hole-index}'
+                bind kind, make hybrid-hole-kind.event-listener
+                bind steps, copy-cursor-steps(element-steps)
+                bind attribute-name, attribute.name
+                bind value, make some, attribute.value
+                bind event, true
+                bind replace-placeholder, false
+                bind child-node, make none
+          miss
+            fork test, is-string-expr(attribute.value)
+              hold
+                flex raw-value, string-expr-value(attribute.value)
+
+                fork test
+                  and
+                    is-valid-static-attribute-name(attribute.name)
+                    not(has-unsafe-uri-scheme(attribute.name, raw-value, false))
+                  hold
+                    flex escaped, escape-static-attr(raw-value)
+                    save static-attributes
+                      '{static-attributes} {attribute.name}="{escaped}"'
+              miss
+                flex hole-index, builder.hole-counter
+                save builder.hole-counter, add(hole-index, 1)
+                save builder.dynamic-hole-count, add(builder.dynamic-hole-count, 1)
+
+                builder.holes.push
+                  make hybrid-hole
+                    bind target-name, 'hole-attribute-{hole-index}'
+                    bind kind, make hybrid-hole-kind.dynamic-attribute
+                    bind steps, copy-cursor-steps(element-steps)
+                    bind attribute-name, attribute.name
+                    bind value, make some, attribute.value
+                    bind event, false
+                    bind replace-placeholder, false
+                    bind child-node, make none
+
+      walk props
+        take prop
+
+        fork test, is-string-expr(prop.value)
+          hold
+            flex raw-value, string-expr-value(prop.value)
+
+            fork test
+              and
+                is-valid-static-attribute-name(prop.name)
+                not(has-unsafe-uri-scheme(prop.name, raw-value, false))
+              hold
+                flex escaped, escape-static-attr(raw-value)
+                save static-attributes, '{static-attributes} {prop.name}="{escaped}"'
+          miss
+            flex hole-index, builder.hole-counter
+            save builder.hole-counter, add(hole-index, 1)
+            save builder.dynamic-hole-count, add(builder.dynamic-hole-count, 1)
+
+            builder.holes.push
+              make hybrid-hole
+                bind target-name, 'hole-prop-{hole-index}'
+                bind kind, make hybrid-hole-kind.dynamic-attribute
+                bind steps, copy-cursor-steps(element-steps)
+                bind attribute-name, prop.name
+                bind value, make some, prop.value
+                bind event, false
+                bind replace-placeholder, false
+                bind child-node, make none
+
+      flex open-tag, '\<{name}{static-attributes}\>'
+
+      fork test, is-static-void-tag(name)
+        hold back open-tag
+
+      flex inner-html, ''
+      flex single-child, is-equal(children.length, 1)
+      flex child-index, 0
+      flex child-steps
+        append-cursor-step(element-steps, make hybrid-cursor-step.first-child)
+
+      walk children
+        take child
+        flex target-steps, copy-cursor-steps(child-steps)
+        fork test, single-child
+          hold
+            sift child
+              case read
+                save target-steps, copy-cursor-steps(element-steps)
+              case fork
+                save target-steps, copy-cursor-steps(element-steps)
+              case walk
+                save target-steps, copy-cursor-steps(element-steps)
+              case slot
+                save target-steps, copy-cursor-steps(element-steps)
+              case element
+                fork test, is-component-element(child, state)
+                  hold
+                    save target-steps, copy-cursor-steps(element-steps)
+              miss save target-steps, copy-cursor-steps(child-steps)
+
+        flex piece
+          serialize-hybrid-node(child, state, target-steps, builder, single-child)
+        save inner-html, '{inner-html}{piece}'
+
+        fork test, is-unequal(piece, '')
+          hold
+            save child-steps
+              append-cursor-step(child-steps, make hybrid-cursor-step.next-sibling)
+
+        save child-index, add(child-index, 1)
+
+      back '{open-tag}{inner-html}\</{name}\>'
+
+    miss
+      # `fork`, `walk`, or `slot` inside a hybrid static shell
+      flex hole-index, builder.hole-counter
+      save builder.hole-counter, add(hole-index, 1)
+      save builder.dynamic-hole-count, add(builder.dynamic-hole-count, 1)
+
+      builder.holes.push
+        make hybrid-hole
+          bind target-name, 'hole-mount-{hole-index}'
+          bind kind, make hybrid-hole-kind.dynamic-mount
+          bind steps, copy-cursor-steps(current-steps)
+          bind attribute-name, ''
+          bind value, make none
+          bind event, false
+          bind replace-placeholder, not(sole-child)
+          bind child-node, make some, node
+
+      fork test, sole-child
+        hold back ''
+
+      back '\<span data-term-hole="{hole-index}"></span>'
+
+# Plan a mixed static+dynamic HTML element subtree for hoisted
+# `<template>` cloning, returning the serialized static HTML
+# skeleton and every dynamic hole's deterministic `firstChild` /
+# `nextSibling` cursor path.
+task plan-hybrid-template
+  take node, like view-node
+  take state, like lowering
+  take template-identifier, like text
+  like hybrid-template-plan
+  mark roam
+
+  flex builder
+    make hybrid-plan-builder
+      bind holes, make list
+      bind static-node-count, 0
+      bind dynamic-hole-count, 0
+      bind hole-counter, 0
+  flex initial-steps, like list, like hybrid-cursor-step
+    make list
+  flex html, serialize-hybrid-node(node, state, initial-steps, builder, false)
+  flex shell-name, ''
+
+  sift node
+    case element
+      save shell-name, name
+    miss save shell-name, ''
+
+  back
+    make hybrid-template-plan
+      bind template-identifier, template-identifier
+      bind html, html
+      bind shell-name, shell-name
+      bind holes, builder.holes
+      bind static-node-count, builder.static-node-count
+      bind dynamic-hole-count, builder.dynamic-hole-count
+
+task register-hoisted-template
+  take state, like lowering
+  take html, like text
+  like text
+  mark private
+
+  walk state.hoisted-templates
+    take existing
+
+    fork test, is-equal(existing.html, html)
+      hold back existing.identifier
+
+  flex next-index, state.hoisted-templates.length
+  flex identifier, '__term_tpl_{next-index}'
+
+  state.hoisted-templates.push
+    make hoisted-template
+      bind identifier, identifier
+      bind html, html
+
+  back identifier
+
+task cursor-path-key
+  take steps, like list, like hybrid-cursor-step
+  like text
+  mark private
+
+  flex parts, like list, like text
+    make list
+
+  walk steps
+    take step
+    parts.push(to-text(step))
+
+  back join(parts, '.')
+
+task resolve-cursor-variable
+  take shell-variable, like text
+  take steps, like list, like hybrid-cursor-step
+  take cache
+    like hash
+      like text
+      like text
+  take out, like built
+  take state, like lowering
+  like text
+  mark private
+
+  fork test, is-equal(steps.length, 0)
+    hold back shell-variable
+
+  flex full-key, cursor-path-key(steps)
+
+  fork test, cache.has(full-key)
+    hold back cache.get(full-key)
+
+  flex at, state.span
+  flex current-variable, shell-variable
+  flex parent-variable, shell-variable
+  flex prefix, like list, like hybrid-cursor-step
+    make list
+
+  walk steps
+    take step
+    prefix.push(step)
+
+    flex prefix-key, cursor-path-key(prefix)
+
+    fork test, cache.has(prefix-key)
+      hold
+        sift step
+          case first-child
+            save parent-variable, current-variable
+          case next-sibling
+            save parent-variable, parent-variable
+
+        save current-variable, cache.get(prefix-key)
+      miss
+        flex next-variable, fresh(state)
+
+        sift step
+          case first-child
+            save parent-variable, current-variable
+
+            out.items.push
+              let-of(next-variable, call-of('__view-first-child', one-arg(variable-of(current-variable, at)), at), at)
+          case next-sibling
+            out.items.push
+              let-of(next-variable, call-of('__view-next-sibling', two(variable-of(parent-variable, at), variable-of(current-variable, at)), at), at)
+
+        save cache.{prefix-key}, next-variable
+        save current-variable, next-variable
+
+  back current-variable
+
+task emit-hybrid-template-subtree
+  take node, like view-node
+  take made-ref, like text
+  take out, like built
+  take state, like lowering
+  like text
+  mark private
+  mark roam
+
+  flex at, state.span
+  flex names, state.names
+  flex provisional-plan, plan-hybrid-template(node, state, '__term_tpl_pending')
+  flex template-identifier, register-hoisted-template(state, provisional-plan.html)
+  flex fallback-body, like list, like statement
+    make list
+
+  fallback-body.push
+    return-of(call-of(names.element, one-arg(text-of(provisional-plan.html, at)), at), at)
+
+  flex fallback-closure
+    make expression.closure
+      bind params, make list
+      bind body, fallback-body
+      bind span, at
+
+  out.items.push
+    let-of made-ref
+      call-of('__view-clone-template', two(variable-of(template-identifier, at), fallback-closure), at)
+      at
+
+  fork test
+    and
+      state.emit-islands
+      and(state.is-island, not(state.island-marked))
+    hold
+      save state.island-marked, true
+
+      out.items.push
+        attribute-statement(made-ref, 'data-term-island', text-of(state.view-name, at), at, names)
+      out.items.push
+        attribute-statement(made-ref, 'data-term-props', island-props-expression(state.params, at), at, names)
+      out.items.push
+        attribute-statement(made-ref, 'data-term-hydrate', text-of(state.island-strategy, at), at, names)
+
+      fork test, is-unequal(state.island-media, '')
+        hold
+          out.items.push
+            attribute-statement(made-ref, 'data-term-media', text-of(state.island-media, at), at, names)
+
+  flex cursor-cache
+    like hash
+      like text
+      like text
+    make hash
+
+  cursor-cache.set('', made-ref)
+
+  walk provisional-plan.holes
+    take hole
+    flex target-variable
+      resolve-cursor-variable(made-ref, hole.steps, cursor-cache, out, state)
+
+    sift hole.kind
+      case element-reference
+        fork test, is-unequal(hole.target-name, target-variable)
+          hold
+            out.items.push
+              let-of(hole.target-name, variable-of(target-variable, at), at)
+
+      case dynamic-attribute
+        sift hole.value
+          case some
+            link given-expression
+            out.items.push
+              attribute-statement(target-variable, hole.attribute-name, given-expression, at, names)
+          case none
+            flex ignored-attribute, 0
+
+      case event-listener
+        sift hole.value
+          case some
+            link handler-expression
+            out.items.push
+              statement-of
+                call-of names.event
+                  three(variable-of(target-variable, at), text-of(hole.attribute-name, at), handler-of(handler-expression, state))
+                  at
+                at
+
+          case none
+            flex ignored-event, 0
+
+      case dynamic-text
+        sift hole.value
+          case some
+            link text-expression
+            flex dynamic-ref, fresh(state)
+
+            out.items.push
+              let-of(dynamic-ref, call-of(names.dynamic, one-arg(getter(text-expression, at)), at), at)
+
+            fork test, hole.replace-placeholder
+              hold
+                out.items.push
+                  statement-of(call-of('__view-mount-hole', two(variable-of(target-variable, at), variable-of(dynamic-ref, at)), at), at)
+              miss
+                out.items.push
+                  statement-of(call-of(state.append, two(variable-of(target-variable, at), variable-of(dynamic-ref, at)), at), at)
+
+          case none
+            flex ignored-text, 0
+
+      case dynamic-mount
+        sift hole.child-node
+          case some
+            link nested-node
+
+            fork test, hole.replace-placeholder
+              hold
+                flex wrapper-ref, fresh(state)
+
+                out.items.push
+                  let-of(wrapper-ref, call-of(names.element, one-arg(text-of('seed-fragment', at)), at), at)
+                attach(nested-node, wrapper-ref, out, state)
+                out.items.push
+                  statement-of(call-of('__view-mount-hole', two(variable-of(target-variable, at), variable-of(wrapper-ref, at)), at), at)
+              miss
+                attach(nested-node, target-variable, out, state)
+
+          case none
+            flex ignored-mount, 0
+
+  back made-ref
+
+task make-view-bind-param
+  take name, like text
+  take kind, like type
+  like bind-param
+  mark private
+
+  back
+    make bind-param
+      bind name, name
+      bind type, make some, kind
+
+task make-view-bind-target
+  take target-environment, like text
+  take expression-text, like text
+  like bind-target
+  mark private
+
+  back
+    make bind-target
+      bind env, target-environment
+      bind expression, expression-text
+      bind imports, make list
+
+task make-view-helper-bind
+  take name, like text
+  take parameters, like list, like bind-param
+  take result-type, like type
+  take browser-expression, like text
+  take server-expression, like text
+  take rust-expression, like text
+  take swift-expression, like text
+  take kotlin-expression, like text
+  take at, like span
+  like statement
+  mark private
+
+  flex targets, like list, like bind-target
+    make list
+
+  targets.push(make-view-bind-target('browser', browser-expression))
+  targets.push(make-view-bind-target('node', server-expression))
+  targets.push(make-view-bind-target('cloudflare', server-expression))
+  targets.push(make-view-bind-target('rust', rust-expression))
+  targets.push(make-view-bind-target('swift', swift-expression))
+  targets.push(make-view-bind-target('kotlin', kotlin-expression))
+
+  back
+    make
+      bind
+      bind name, name
+      bind params, parameters
+      bind result, make some, result-type
+      bind targets, targets
+      bind span, at
+
+task hybrid-template-runtime-binds
+  take at, like span
+  like list, like statement
+  mark private
+
+  flex out, like list, like statement
+    make list
+  flex view-kind, view-type()
+  flex hoist-parameters, like list, like bind-param
+    make list
+
+  hoist-parameters.push(make-view-bind-param('key', make type.string))
+  hoist-parameters.push(make-view-bind-param('markup', make type.string))
+
+  flex hoist-browser
+    '((key: string, markup: string): string => \{ if (typeof document !== "undefined" && typeof document.createElement === "function") \{ const g = globalThis as Record<string, any>; let cache = g.__term_hybrid_tpl_cache as Map<string, HTMLTemplateElement> | undefined; if (!cache) \{ cache = new Map(); g.__term_hybrid_tpl_cache = cache; \} if (!cache.has(key)) \{ const tpl = document.createElement("template"); tpl.innerHTML = markup; cache.set(key, tpl); \} \} return key; \})(\{key\}, \{markup\})'
+
+  out.push
+    make-view-helper-bind '__view-hoist-template'
+      hoist-parameters
+      make type.string
+      hoist-browser
+      '(\{key\})'
+      '(\{key\}).clone()'
+      '(\{key\})'
+      '(\{key\})'
+      at
+
+  flex fallback-type
+    make type.function
+      bind params, make list
+      bind result, view-kind
+  flex clone-parameters, like list, like bind-param
+    make list
+
+  clone-parameters.push(make-view-bind-param('key', make type.string))
+  clone-parameters.push(make-view-bind-param('fallback', fallback-type))
+
+  flex clone-browser
+    '((key: string, fallback: () => any) => \{ const g = globalThis as Record<string, any>; const cache = g.__term_hybrid_tpl_cache as Map<string, HTMLTemplateElement> | undefined; if (!g.__term_hydrating && cache && cache.has(key)) \{ const tpl = cache.get(key)!; const frag = tpl.content.cloneNode(true) as DocumentFragment; const clonedNode = frag.firstElementChild ?? frag.firstChild; if (clonedNode) return \{ handle: clonedNode \}; \} return fallback(); \})(\{key\}, \{fallback\})'
+
+  out.push
+    make-view-helper-bind '__view-clone-template'
+      clone-parameters
+      view-kind
+      clone-browser
+      '((\{fallback\})())'
+      '((\{fallback\})())'
+      '((\{fallback\})())'
+      '((\{fallback\})())'
+      at
+
+  flex first-child-parameters, like list, like bind-param
+    make list
+
+  first-child-parameters.push(make-view-bind-param('node', view-kind))
+  out.push
+    make-view-helper-bind '__view-first-child'
+      first-child-parameters
+      view-kind
+      '((node: any) => (node && node.handle && node.handle.firstChild ? \{ handle: node.handle.firstChild \} : node))(\{node\})'
+      '((node: any) => (node && node.handle && Array.isArray(node.handle.children) && node.handle.children.length > 0 ? node.handle.children[0] : node))(\{node\})'
+      '(\{ let __n = (\{node\}).clone(); let __k = __n.handle.borrow().children.borrow().clone(); if !__k.is_empty() \{ __k[0].clone() \} else \{ __n \} \})'
+      '(\{ let __n = (\{node\}); return __n.handle.children.items.first ?? __n \}())'
+      'run \{ val __n = (\{node\}); val __kids = __n.handle.children; if (__kids.isNotEmpty()) __kids[0] else __n \}'
+      at
+
+  flex sibling-parameters, like list, like bind-param
+    make list
+
+  sibling-parameters.push(make-view-bind-param('parent', view-kind))
+  sibling-parameters.push(make-view-bind-param('node', view-kind))
+  out.push
+    make-view-helper-bind '__view-next-sibling'
+      sibling-parameters
+      view-kind
+      '((node: any) => (node && node.handle && node.handle.nextSibling ? \{ handle: node.handle.nextSibling \} : node))(\{node\})'
+      '((parent: any, node: any) => \{ const kids = parent && parent.handle && parent.handle.children; if (!Array.isArray(kids)) return node; const idx = kids.findIndex((item: any) => item === node || item.handle === node.handle); return idx >= 0 && idx + 1 < kids.length ? kids[idx + 1] : node; \})(\{parent\}, \{node\})'
+      '(\{ let __p = (\{parent\}).clone(); let __n = (\{node\}).clone(); let __key = __n.handle.borrow().key; let __k = __p.handle.borrow().children.borrow().clone(); let mut __out = __n; for __i in 0..__k.len() \{ if __k[__i].handle.borrow().key == __key && __i + 1 < __k.len() \{ __out = __k[__i + 1].clone(); break; \} \} __out \})'
+      '(\{ let __p = (\{parent\}); let __n = (\{node\}); let __kids = __p.handle.children.items; if let __idx = __kids.firstIndex(where: \{ $0.handle.key == __n.handle.key \}), __idx + 1 < __kids.count \{ return __kids[__idx + 1] \}; return __n \}())'
+      'run \{ val __p = (\{parent\}); val __n = (\{node\}); val __kids = __p.handle.children; val __idx = __kids.indexOfFirst \{ it.handle.key == __n.handle.key \}; if (__idx >= 0 && __idx + 1 < __kids.size) __kids[__idx + 1] else __n \}'
+      at
+
+  flex mount-hole-parameters, like list, like bind-param
+    make list
+
+  mount-hole-parameters.push(make-view-bind-param('anchor', view-kind))
+  mount-hole-parameters.push(make-view-bind-param('replacement', view-kind))
+
+  flex mount-hole-browser
+    '((anchor: any, replacement: any) => \{ const target = anchor && anchor.handle; const next = replacement && replacement.handle; if (target && next && typeof target.replaceWith === "function") \{ target.replaceWith(next); \} \})(\{anchor\}, \{replacement\})'
+  flex mount-hole-server
+    '((anchor: any, replacement: any) => \{ const gone = anchor && anchor.handle; const parent = gone && gone.parent && gone.parent.value && gone.parent.value.handle; if (parent && Array.isArray(parent.children)) \{ const idx = parent.children.findIndex((entry: any) => entry.handle === gone); if (idx >= 0) \{ parent.children[idx] = replacement; if (replacement && replacement.handle) replacement.handle.parent = gone.parent; \} \} \})(\{anchor\}, \{replacement\})'
+  flex mount-hole-rust
+    '(\{ let __a = (\{anchor\}).clone(); let __r = (\{replacement\}).clone(); let __akey = __a.handle.borrow().key; let __pbox = __a.handle.borrow().parent.clone(); if let Maybe::Some \{ value: __pv \} = __pbox \{ let mut __kids = __pv.handle.borrow().children.borrow_mut(); for __i in 0..__kids.len() \{ if __kids[__i].handle.borrow().key == __akey \{ __kids[__i] = __r.clone(); break; \} \} drop(__kids); __r.handle.borrow_mut().parent = Maybe::Some \{ value: __pv \}; \} \})'
+  flex mount-hole-swift
+    '(\{ let __a = (\{anchor\}); let __r = (\{replacement\}); if case let .some(value: __pv) = __a.handle.parent \{ if let __idx = __pv.handle.children.items.firstIndex(where: \{ $0.handle.key == __a.handle.key \}) \{ __pv.handle.children.items[__idx] = __r; __r.handle.parent = .some(value: __pv) \} \} \}())'
+  flex mount-hole-kotlin
+    'run \{ val __a = (\{anchor\}); val __r = (\{replacement\}); val __pbox = __a.handle.parent; if (__pbox is Maybe.Some) \{ val __pv = __pbox.value; val __kids = __pv.handle.children; val __idx = __kids.indexOfFirst \{ it.handle.key == __a.handle.key \}; if (__idx >= 0) \{ __kids[__idx] = __r; __r.handle.parent = Maybe.Some(__pv) \} \} \}'
+
+  out.push
+    make-view-helper-bind '__view-mount-hole'
+      mount-hole-parameters
+      make type.unit
+      mount-hole-browser
+      mount-hole-server
+      mount-hole-rust
+      mount-hole-swift
+      mount-hole-kotlin
+      at
+
+  back out
+
+# ---- interactive math(...) view lowering ----
+# Recognizes `math(...)` calls used directly in view markup
+# (`read math(...)`), lowering them to accessible Presentation
+# MathML (`<math xmlns="..." role="math">`) with live reactive
+# text and attribute bindings for dynamic expressions.
+task is-math-view-call
+  take expression-node, like expression
+  like boolean
+
+  sift expression-node
+    case call
+      sift callee
+        case variable
+          back is-equal(name, 'math')
+        miss back false
+    miss back false
+
+task is-math-operator-text
+  take token, like text
+  like boolean
+  mark private
+
+  back
+    or
+      or(is-equal(token, '='), is-equal(token, '+'))
+      or
+        or(is-equal(token, '-'), is-equal(token, '*'))
+        or
+          or(is-equal(token, '/'), is-equal(token, '^'))
+          or
+            or(is-equal(token, '_'), is-equal(token, '('))
+            or
+              or(is-equal(token, ')'), is-equal(token, ','))
+              or(is-equal(token, '<'), is-equal(token, '>'))
+
+task is-math-digit-text
+  take token, like text
+  like boolean
+  mark private
+
+  flex runes, to-runes(token)
+
+  fork test, is-equal(runes.length, 0)
+    hold back false
+
+  walk runes
+    take code
+
+    fork test
+      and
+        not(is-ascii-digit-code(code))
+        is-unequal(code, 46)
+      hold back false
+
+  back true
+
+task math-operator-symbol
+  take token, like text
+  like text
+  mark private
+
+  fork test, is-equal(token, '-')
+    hold back '−'
+  fork test, is-equal(token, '*')
+    hold back '×'
+
+  back token
+
+task emit-math-leaf
+  take tag, like text
+  take content, like text
+  take parent-ref, like text
+  take out, like built
+  take state, like lowering
+  like void
+  mark private
+
+  flex at, state.span
+  flex names, state.names
+  flex element-ref, fresh(state)
+  flex text-ref, fresh(state)
+
+  out.items.push
+    let-of(element-ref, call-of(names.element, one-arg(text-of(tag, at)), at), at)
+  out.items.push
+    let-of(text-ref, call-of(names.text, one-arg(text-of(content, at)), at), at)
+  out.items.push
+    statement-of(call-of(state.append, two(variable-of(element-ref, at), variable-of(text-ref, at)), at), at)
+  out.items.push
+    statement-of(call-of(state.append, two(variable-of(parent-ref, at), variable-of(element-ref, at)), at), at)
+
+task emit-math-static-tokens
+  take source-text, like text
+  take parent-ref, like text
+  take out, like built
+  take state, like lowering
+  like void
+  mark private
+  mark roam
+
+  flex trimmed, trim(source-text)
+
+  fork test, is-equal(trimmed, '')
+    hold back
+
+  flex at, state.span
+  flex names, state.names
+  flex tokens, split(trimmed, ' ')
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, tokens.length)
+    hook hold
+      flex token, trim(get(tokens, index))
+
+      fork test, is-equal(token, '')
+        hold
+          save index, add(index, 1)
+          turn next
+
+      fork test, contains(token, '^')
+        hold
+          flex pieces, split(token, '^')
+
+          fork test, is-equal(pieces.length, 2)
+            hold
+              flex sup-ref, fresh(state)
+
+              out.items.push
+                let-of(sup-ref, call-of(names.element, one-arg(text-of('msup', at)), at), at)
+              emit-math-static-tokens(get(pieces, 0), sup-ref, out, state)
+              emit-math-static-tokens(get(pieces, 1), sup-ref, out, state)
+              out.items.push
+                statement-of(call-of(state.append, two(variable-of(parent-ref, at), variable-of(sup-ref, at)), at), at)
+
+              save index, add(index, 1)
+              turn next
+
+      fork test, contains(token, '/')
+        hold
+          flex pieces, split(token, '/')
+
+          fork test, is-equal(pieces.length, 2)
+            hold
+              flex frac-ref, fresh(state)
+
+              out.items.push
+                let-of(frac-ref, call-of(names.element, one-arg(text-of('mfrac', at)), at), at)
+              emit-math-static-tokens(get(pieces, 0), frac-ref, out, state)
+              emit-math-static-tokens(get(pieces, 1), frac-ref, out, state)
+              out.items.push
+                statement-of(call-of(state.append, two(variable-of(parent-ref, at), variable-of(frac-ref, at)), at), at)
+
+              save index, add(index, 1)
+              turn next
+
+      fork test, is-math-operator-text(token)
+        hold
+          emit-math-leaf('mo', math-operator-symbol(token), parent-ref, out, state)
+        miss
+          fork test, is-math-digit-text(token)
+            hold
+              emit-math-leaf('mn', token, parent-ref, out, state)
+            miss
+              emit-math-leaf('mi', token, parent-ref, out, state)
+
+      save index, add(index, 1)
+
+task emit-math-dynamic-slot
+  take dynamic-expression, like expression
+  take parent-ref, like text
+  take out, like built
+  take state, like lowering
+  like void
+  mark private
+
+  flex at, state.span
+  flex names, state.names
+  flex slot-ref, fresh(state)
+  flex text-ref, fresh(state)
+
+  out.items.push
+    let-of(slot-ref, call-of(names.element, one-arg(text-of('mrow', at)), at), at)
+  out.items.push
+    attribute-statement(slot-ref, 'data-term-math-dynamic', text-of('1', at), at, names)
+  out.items.push
+    let-of(text-ref, call-of(names.dynamic, one-arg(getter(dynamic-expression, at)), at), at)
+  out.items.push
+    statement-of(call-of(state.append, two(variable-of(slot-ref, at), variable-of(text-ref, at)), at), at)
+  out.items.push
+    statement-of(call-of(state.append, two(variable-of(parent-ref, at), variable-of(slot-ref, at)), at), at)
+
+# Lower a `math(...)` call inside a view into accessible
+# Presentation MathML
+# (`<math xmlns="http://www.w3.org/1998/Math/MathML" role="math">`)
+# with live reactive text and `aria-label` updates for dynamic
+# expressions.
+task lower-math-expression
+  take expression-node, like expression
+  take made-ref, like text
+  take out, like built
+  take state, like lowering
+  like text
+
+  flex at, state.span
+  flex names, state.names
+
+  out.items.push
+    let-of(made-ref, call-of(names.element, one-arg(text-of('math', at)), at), at)
+  out.items.push
+    attribute-statement(made-ref, 'xmlns', text-of('http://www.w3.org/1998/Math/MathML', at), at, names)
+  out.items.push attribute-statement(made-ref, 'role', text-of('math', at), at, names)
+
+  sift expression-node
+    case call
+      fork test, is-above(args.length, 0)
+        hold
+          flex first-argument, get(args, 0)
+
+          out.items.push
+            attribute-statement(made-ref, 'aria-label', first-argument, at, state.names)
+
+          flex row-ref, fresh(state)
+
+          out.items.push
+            let-of(row-ref, call-of(state.names.element, one-arg(text-of('mrow', at)), at), at)
+
+          sift first-argument
+            case string
+              emit-math-static-tokens(value, row-ref, out, state)
+
+            case template
+              walk parts
+                take part
+
+                sift part
+                  case chunk
+                    emit-math-static-tokens(value, row-ref, out, state)
+                  case value
+                    link dynamic-inner
+                    emit-math-dynamic-slot(dynamic-inner, row-ref, out, state)
+
+            miss emit-math-dynamic-slot(first-argument, row-ref, out, state)
+
+          out.items.push
+            statement-of(call-of(state.append, two(variable-of(made-ref, at), variable-of(row-ref, at)), at), at)
+
+    miss flex ignored-non-call, 0
+
+  back made-ref
+
+task lower-math-element
+  take node, like view-node
+  take made-ref, like text
+  take out, like built
+  take state, like lowering
+  like text
+  mark private
+
+  flex at, state.span
+  flex names, state.names
+
+  out.items.push
+    let-of(made-ref, call-of(names.element, one-arg(text-of('math', at)), at), at)
+
+  sift node
+    case element
+      flex has-xmlns, false
+      flex has-role, false
+      flex has-aria-label, false
+
+      walk attributes
+        take attribute
+
+        fork test, is-equal(attribute.name, 'xmlns')
+          hold
+            save has-xmlns, true
+
+        fork test, is-equal(attribute.name, 'role')
+          hold
+            save has-role, true
+
+        fork test, is-equal(attribute.name, 'aria-label')
+          hold
+            save has-aria-label, true
+
+      walk props
+        take prop
+
+        fork test, is-equal(prop.name, 'xmlns')
+          hold
+            save has-xmlns, true
+
+        fork test, is-equal(prop.name, 'role')
+          hold
+            save has-role, true
+
+        fork test, is-equal(prop.name, 'aria-label')
+          hold
+            save has-aria-label, true
+
+      fork test, not(has-xmlns)
+        hold
+          out.items.push
+            attribute-statement(made-ref, 'xmlns', text-of('http://www.w3.org/1998/Math/MathML', at), at, names)
+
+      fork test, not(has-role)
+        hold
+          out.items.push
+            attribute-statement(made-ref, 'role', text-of('math', at), at, names)
+
+      walk attributes
+        take attribute
+
+        fork test, attribute.event
+          hold
+            out.items.push
+              statement-of(call-of(names.event, three(variable-of(made-ref, at), text-of(attribute.name, at), handler-of(attribute.value, state)), at), at)
+          miss
+            out.items.push
+              attribute-statement(made-ref, attribute.name, attribute.value, at, names)
+
+      walk props
+        take prop
+        out.items.push attribute-statement(made-ref, prop.name, prop.value, at, names)
+
+      flex label-parts, like list, like template-part
+        make list
+      flex has-dynamic-label, false
+      flex row-ref, fresh(state)
+
+      out.items.push
+        let-of(row-ref, call-of(names.element, one-arg(text-of('mrow', at)), at), at)
+
+      walk children
+        take child
+
+        sift child
+          case text
+            label-parts.push(chunk-part(value))
+            emit-math-static-tokens(value, row-ref, out, state)
+          case read
+            save has-dynamic-label, true
+
+            label-parts.push(value-part(value))
+            emit-math-dynamic-slot(value, row-ref, out, state)
+          miss attach(child, row-ref, out, state)
+
+      fork test
+        and
+          not(has-aria-label)
+          is-above(label-parts.length, 0)
+        hold
+          fork test, has-dynamic-label
+            hold
+              flex label-expression
+                make expression.template
+                  bind parts, label-parts
+                  bind span, at
+
+              out.items.push
+                attribute-statement(made-ref, 'aria-label', label-expression, at, names)
+            miss
+              flex static-chunks, like list, like text
+                make list
+
+              walk label-parts
+                take part
+
+                sift part
+                  case chunk
+                    static-chunks.push(value)
+                  miss flex skip-chunk, 0
+
+              out.items.push
+                attribute-statement(made-ref, 'aria-label', text-of(trim(join(static-chunks, ' ')), at), at, names)
+
+      out.items.push
+        statement-of(call-of(state.append, two(variable-of(made-ref, at), variable-of(row-ref, at)), at), at)
+
+    miss flex ignored-non-element, 0
+
+  back made-ref
+
+# Extract an explicit `key` expression from a walk's single HTML
+# root element (e.g. `bind key, read item/id`), if any, so
+# `case walk` lowers to O(N) keyed reconciliation
+# (`names/each-keyed`) while unkeyed walks stay on `names/each`.
+task walk-key-of
+  take body, like list, like view-node
+  take state, like lowering
+  like maybe, like expression
+  mark private
+
+  fork test, is-unequal(body.length, 1)
+    hold back make none
+
+  flex only, get(body, 0)
+
+  sift only
+    case element
+      fork test, is-component-element(only, state)
+        hold back make none
+
+      walk props
+        take prop
+
+        fork test, is-equal(prop.name, 'key')
+          hold
+            flex key-expr, prop.value
+            back make some, key-expr
+
+      walk attributes
+        take attr
+
+        fork test, and(not(attr.event), is-equal(attr.name, 'key'))
+          hold
+            flex key-expr, attr.value
+            back make some, key-expr
+
+      back make none
+
+    miss back make none
+
+task strip-walk-key
+  take body, like list, like view-node
+  like list, like view-node
+  mark private
+
+  flex out, make list
+
+  fork test, is-unequal(body.length, 1)
+    hold back body
+
+  flex only, get(body, 0)
+
+  sift only
+    case element
+      flex clean-props, make list
+
+      walk props
+        take prop
+
+        fork test, is-unequal(prop.name, 'key')
+          hold
+            push(clean-props, prop)
+
+      flex clean-attrs, make list
+
+      walk attributes
+        take attr
+
+        fork test, or(attr.event, is-unequal(attr.name, 'key'))
+          hold
+            push(clean-attrs, attr)
+
+      flex rebuilt
+        make view-node.element
+          bind name, name
+          bind attributes, clean-attrs
+          bind props, clean-props
+          bind children, children
+          bind ref, ref
+          bind forced, forced
+          bind span, span
+
+      push(out, rebuilt)
+      back out
+
+    miss back body
+
+# a component: its input params (after the leading `host`),
+# their types, and whether its body has a `slot`
+form component
+  link name, like text
+  link params, like list, like text
+  link types, like list, like maybe, like type
+  link slotted, like boolean
+
+# what a view's lowering carries: the components, the view's own
+# params, its span, and the count naming fresh nodes
+form lowering, mark shared
+  link components, like list, like component
+  link params, like list, like closure-param
+  link span, like span
+  link counter, like number
+  # the render runtime's names as the build bound them (D020),
+  # and `append` the same way
+  link names, like render-names
+  link append, like text
+  # each walk's item type as the main check found it, by
+  # view-walk-key, handed in by views-lowered's check (empty for
+  # the lowering the backends emit)
+  link item-types
+    like hash
+      like text
+      like type
+  # the view's own name, a part of each of its walks' keys
+  link view-name, like text
+  # Single-Graph Full-Stack Islands: whether to emit
+  # `data-term-island`, `data-term-props`, `data-term-hydrate`,
+  # and `data-term-media` attributes on the interactive shell
+  # element
+  link emit-islands, like boolean
+  link is-island, like boolean
+  link island-marked, like boolean
+  link island-strategy, like text
+  link island-media, like text
+  # Shared program-wide list of hoisted hybrid `<template>`
+  # shells
+  link hoisted-templates, like list, like hoisted-template
+
+# a render runtime name, and what the build called it once names
+# were split by file (check/disambiguate.tree bind-runtime).
+# Declared here, where the lowering reads it, because
+# disambiguate.tree loads this file
+form runtime-bound
+  link name, like text
+  link bound, like text
+
+# the statements one step builds, added to as it goes
+form built, mark shared
+  link items, like list, like statement
+
+task fresh
+  take state, like lowering
+  like text
+  mark private
+
+  flex count, state.counter
+  save state.counter, add(count, 1)
+
+  back 'view{count}'
+
+task component-of
+  take state, like lowering
+  take name, like text
+  like maybe, like component
+  mark private
+
+  walk state.components
+    take one
+
+    fork test, is-equal(one.name, name)
+      hold back make some, one
+
+  back make none
+
+task component-accepts-param
+  take candidate, like component
+  take param-name, like text
+  like boolean
+  mark private
+
+  walk candidate.params
+    take declared-param
+
+    fork test, is-equal(declared-param, param-name)
+      hold back true
+
+  back false
+
+# Disambiguate a `view-node/element` between a user-defined
+# component call and an intrinsic HTML/SVG element:
+#
+# - `node <tag>` (`forced = true`) is ALWAYS an intrinsic element.
+# - Any registered non-HTML view name is ALWAYS a component call.
+# - A registered view whose name matches an HTML tag (`main`, `header`, `footer`,
+#   `nav`, `form`, `section`, etc.) renders the intrinsic HTML element inside its
+#   own body (`name == state/view-name`) or when invoked with HTML-only attributes/
+#   props that do not match the component's parameters, and dispatches to the user
+#   component otherwise.
+task is-component-element
+  take node, like view-node
+  take state, like lowering
+  like boolean
+  mark private
+
+  sift node
+    case element
+      fork test, forced
+        hold back false
+
+      sift component-of(state, name)
+        case none
+          back false
+
+        case some
+          link declared
+
+          fork test, not(is-html-tag(name))
+            hold back true
+          fork test, is-equal(name, state.view-name)
+            hold back false
+          fork test, is-above(attributes.length, 0)
+            hold back false
+          fork test, is-equal(props.length, 0)
+            hold back is-equal(ref, '')
+
+          walk props
+            take prop
+
+            fork test, not(component-accepts-param(declared, prop.name))
+              hold back false
+
+          back true
+
+    miss back false
+
+task has-slot
+  take nodes, like list, like view-node
+  like boolean
+  mark private
+
+  walk nodes
+    take one
+
+    sift one
+      case slot
+        back true
+      case element
+        fork test, has-slot(children)
+          hold back true
+
+      case fork
+        walk branches
+          take branch
+
+          fork test, has-slot(branch.body)
+            hold back true
+
+        # copied by a walk, never handed on, so a fork left
+        # without one keeps none
+        flex rest, make list
+        walk otherwise
+          take other
+          push(rest, other)
+
+        fork test, has-slot(rest)
+          hold back true
+
+      case walk
+        fork test, has-slot(body)
+          hold back true
+      miss turn next
+
+  back false
+
+# the value a placement passes for a prop it leaves out: the
+# prop type's own empty (``, 0, false), so a component's
+# optional props type on every backend, where a bare unit is
+# only accepted by TypeScript. Anything else, or an untyped
+# prop, gets the unit
+task empty-for
+  take given, like maybe, like type
+  take at, like span
+  like expression
+  mark private
+
+  flex named, ''
+
+  sift given
+    case some
+      link one
+      save named, one.kind
+
+      sift one
+        case named
+          save named, name
+        miss flex nothing, 0
+
+    case none
+      flex nothing, 0
+
+  fork test
+    or
+      is-equal(named, 'text')
+      is-equal(named, 'string')
+    hold
+      back
+        make expression.string
+          bind value, ''
+          bind span, at
+  fork test
+    or
+      is-equal(named, 'number')
+      or(is-equal(named, 'integer'), or(is-equal(named, 'natural'), is-equal(named, 'size')))
+    hold
+      back
+        make expression.integer
+          bind value, 0
+          bind span, at
+
+  # `decimal` is not a float since D4: a program's own
+  # `form decimal` is that form
+  fork test, is-equal(named, 'float')
+    hold
+      back
+        make expression.float
+          bind value, 0
+          bind span, at
+  fork test, is-equal(named, 'boolean')
+    hold
+      back
+        make expression.boolean
+          bind value, false
+          bind span, at
+
+  back make expression.unit, bind span, at
+
+task variable-of
+  take name, like text
+  take at, like span
+  like expression
+  mark private
+
+  back
+    make expression.variable
+      bind name, name
+      bind span, at
+
+task text-of
+  take value, like text
+  take at, like span
+  like expression
+  mark private
+
+  back
+    make expression.string
+      bind value, value
+      bind span, at
+
+task call-of
+  take name, like text
+  take args, like list, like expression
+  take at, like span
+  like expression
+  mark private
+
+  back
+    make expression.call
+      bind callee, variable-of(name, at)
+      bind args, args
+      bind span, at
+
+task statement-of
+  take value, like expression
+  take at, like span
+  like statement
+  mark private
+
+  back
+    make statement.expression
+      bind expr, value
+      bind span, at
+
+task let-of
+  take name, like text
+  take init, like expression
+  take at, like span
+  like statement
+  mark private
+
+  back
+    make statement.let
+      bind name, name
+      bind init, init
+      bind mutable, false
+      bind span, at
+
+task return-of
+  take value, like expression
+  take at, like span
+  like statement
+  mark private
+
+  back
+    make statement.return
+      bind value, make some, value
+      bind span, at
+
+# `() => value`
+task getter
+  take value, like expression
+  take at, like span
+  like expression
+  mark private
+
+  flex body, make list
+  push(body, return-of(value, at))
+
+  flex no-params, make list
+
+  back
+    make expression.closure
+      bind params, no-params
+      bind body, body
+      bind span, at
+
+task three
+  take first, like expression
+  take second, like expression
+  take third, like expression
+  like list, like expression
+  mark private
+
+  flex out, make list
+
+  push(out, first)
+  push(out, second)
+  push(out, third)
+
+  back out
+
+task four
+  take first, like expression
+  take second, like expression
+  take third, like expression
+  take fourth, like expression
+  like list, like expression
+  mark private
+
+  flex out, three(first, second, third)
+
+  push(out, fourth)
+  back out
+
+task one-arg
+  take first, like expression
+  like list, like expression
+  mark private
+
+  flex out, make list
+  push(out, first)
+
+  back out
+
+# an attribute set on an element. A literal value is set once
+# (`attribute`); a dynamic value (a signal/prop read, call,
+# etc.) is kept in sync via an effect (`bind-attribute` with a
+# getter), so `data-state` / `aria-*` / a signal-bound `class`
+# update reactively: the Solid model for attributes.
+task attribute-statement
+  take ref, like text
+  take name, like text
+  # not `value`: a text literal's own field of that name would
+  # hide it inside its arm
+  take given, like expression
+  take at, like span
+  take names, like render-names
+  like statement
+  mark private
+
+  sift given
+    case string
+      flex safe-value, given
+
+      fork test, has-unsafe-uri-scheme(name, value, true)
+        hold
+          save safe-value, text-of('', at)
+
+      back
+        statement-of
+          call-of(names.attribute, three(variable-of(ref, at), text-of(name, at), safe-value), at)
+          at
+
+    miss
+      back
+        statement-of
+          call-of(names.bind-attribute, three(variable-of(ref, at), text-of(name, at), getter(given, at)), at)
+          at
+
+# build a body list as a `(params) => view` thunk returning
+# exactly one node. A single static node is returned directly
+# (no wrapper) so list/conditional reconciliation sees one node
+# per item; anything else (0 or 2+ nodes, or a component, which
+# mounts into a container) goes under a `seed-fragment`. Used
+# for slots, component children, and fork / walk branch bodies.
+task fragment-thunk
+  take params, like list, like closure-param
+  take body, like list, like view-node
+  take state, like lowering
+  like expression
+  mark private
+
+  flex at, state.span
+  flex inner, make built, bind items, make list
+  flex single, false
+
+  fork test, is-equal(body.length, 1)
+    hold
+      flex only, get(body, 0)
+
+      sift only
+        case text
+          save single, true
+        case read
+          save single, true
+        case element
+          save single, not(is-component-element(only, state))
+        miss save single, false
+
+  fork test, single
+    hold
+      flex ref, build-node(get(body, 0), inner, state)
+
+      push(inner.items, return-of(variable-of(ref, at), at))
+    miss
+      flex frag, fresh(state)
+      flex names, state.names
+
+      push inner.items
+        let-of(frag, call-of(names.element, one-arg(text-of('seed-fragment', at)), at), at)
+
+      walk body
+        take child
+        attach(child, frag, inner, state)
+
+      push(inner.items, return-of(variable-of(frag, at), at))
+
+  back
+    make expression.closure
+      bind params, params
+      bind body, inner.items
+      bind span, at
+
+task thunk
+  take body, like list, like view-node
+  take state, like lowering
+  like expression
+  mark private
+
+  flex no-params, make list
+  back fragment-thunk(no-params, body, state)
+
+task view-type
+  like type
+  mark private
+
+  back make type.named, bind name, 'view'
+
+# a component instance call: name(parent, ...propsByParamOrder,
+# childrenThunk?)
+task component-call
+  take node, like view-node
+  take parent, like text
+  take state, like lowering
+  like expression
+  mark private
+
+  flex at, state.span
+
+  sift node
+    case element
+      flex args, one-arg(variable-of(parent, at))
+
+      sift component-of(state, name)
+        case some
+          link comp
+
+          walk comp.params
+            take param-name
+            take index
+            flex given, make none
+
+            walk props
+              take prop
+
+              sift given
+                case none
+                  fork test, is-equal(prop.name, param-name)
+                    hold
+                      flex found, prop.value
+                      save given, make some, found
+                case some
+                  flex nothing, 0
+
+            sift given
+              case some
+                link value
+                push(args, value)
+              case none
+                push(args, empty-for(get(comp.types, index), at))
+
+          # the children build STRAIGHT INTO the parent the
+          # outlet hands them (`(into) => { ... }`), as a
+          # route's page builds into its layout's: never under a
+          # `seed-fragment` wrapper. The parameter is the view
+          # the outlet hands over, typed
+          fork test, comp.slotted
+            hold
+              fork test, is-above(children.length, 0)
+                hold
+                  flex into, fresh(state)
+                  flex inner, make built, bind items, make list
+
+                  walk children
+                    take child
+                    attach(child, into, inner, state)
+
+                  push(args, children-closure(into, inner.items, at))
+                miss
+                  # no children: a closure that builds nothing,
+                  # never a unit, so the parameter keeps its one
+                  # type
+                  flex none-yet, make list
+
+                  push(args, children-closure(fresh(state), none-yet, at))
+
+          back call-of(name, args, at)
+
+        case none
+          back call-of(name, args, at)
+
+    miss back variable-of(parent, at)
+
+task children-closure
+  take into, like text
+  take body, like list, like statement
+  take at, like span
+  like expression
+  mark private
+
+  flex kind, view-type()
+  flex param
+    make closure-param
+      bind name, into
+      bind type, make some, kind
+  flex params, make list
+
+  push(params, param)
+
+  back
+    make expression.closure
+      bind params, params
+      bind body, body
+      bind span, at
+
+# build a node, appending its statements to `out`, returning the
+# variable name of the built node (for nodes that produce a
+# single element/text).
+task build-node
+  take node, like view-node
+  take out, like built
+  take state, like lowering
+  like text
+  mark private
+
+  flex at, state.span
+  flex names, state.names
+
+  # not `ref`: an element's own field of that name would hide it
+  # inside the element's arm
+  flex made-ref, ''
+
+  sift node
+    case element
+      save made-ref, ref
+    miss flex nothing, 0
+
+  fork test, is-equal(made-ref, '')
+    hold
+      save made-ref, fresh(state)
+
+  sift node
+    case text
+      push out.items
+        let-of(made-ref, call-of(names.text, one-arg(text-of(value, at)), at), at)
+
+    case read
+      fork test, is-math-view-call(value)
+        hold
+          back lower-math-expression(value, made-ref, out, state)
+
+      push out.items
+        let-of(made-ref, call-of(names.dynamic, one-arg(getter(value, at)), at), at)
+
+    case element
+      fork test, is-component-element(node, state)
+        hold
+          # a component where a single returnable node is
+          # required: mount it into a container we can return.
+          push out.items
+            let-of(made-ref, call-of(names.element, one-arg(text-of('seed-part', at)), at), at)
+          push(out.items, statement-of(component-call(node, made-ref, state), at))
+
+          back made-ref
+
+      fork test, is-equal(to-lower-case(name), 'math')
+        hold back lower-math-element(node, made-ref, out, state)
+
+      fork test
+        and
+          is-static-subtree(node, state)
+          not(and(state.emit-islands, and(state.is-island, not(state.island-marked))))
+        hold
+          flex static-html, serialize-static-subtree(node)
+
+          push out.items
+            let-of(made-ref, call-of(names.element, one-arg(text-of(static-html, at)), at), at)
+
+          back made-ref
+
+      fork test, is-hybrid-template-subtree(node, state)
+        hold
+          back emit-hybrid-template-subtree(node, made-ref, out, state)
+
+      push out.items
+        let-of(made-ref, call-of(names.element, one-arg(text-of(name, at)), at), at)
+
+      fork test
+        and
+          state.emit-islands
+          and(state.is-island, not(state.island-marked))
+        hold
+          save state.island-marked, true
+
+          push out.items
+            attribute-statement(made-ref, 'data-term-island', text-of(state.view-name, at), at, names)
+          push out.items
+            attribute-statement(made-ref, 'data-term-props', island-props-expression(state.params, at), at, names)
+          push out.items
+            attribute-statement(made-ref, 'data-term-hydrate', text-of(state.island-strategy, at), at, names)
+
+          fork test, is-unequal(state.island-media, '')
+            hold
+              push out.items
+                attribute-statement(made-ref, 'data-term-media', text-of(state.island-media, at), at, names)
+
+      walk attributes
+        take attribute
+
+        # a handler is a function: a single expression is
+        # wrapped in one, and a body of several statements,
+        # which the mill already made a closure, is passed as it
+        # is. And every handler's body is GUARDED
+        # (swiftui-target-0003): a raise that escapes it goes to
+        # the render runtime's `keep-raise`, which keeps its
+        # note where a view can show it, and the app goes on
+        fork test, attribute.event
+          hold
+            push out.items
+              statement-of(call-of(names.event, three(variable-of(made-ref, at), text-of(attribute.name, at), handler-of(attribute.value, state)), at), at)
+          miss
+            push out.items
+              attribute-statement(made-ref, attribute.name, attribute.value, at, names)
+
+      # `bind <name>, <value>` on an HTML element is an
+      # attribute (on a component it is a prop, handled by
+      # component-call)
+      walk props
+        take prop
+        push out.items, attribute-statement(made-ref, prop.name, prop.value, at, names)
+
+      walk children
+        take child
+        attach(child, made-ref, out, state)
+
+    miss
+      push out.items
+        let-of(made-ref, call-of(names.text, one-arg(text-of('', at)), at), at)
+
+  back made-ref
+
+# an event handler, its body guarded
+task handler-of
+  take value, like expression
+  take state, like lowering
+  like expression
+  mark private
+
+  flex at, state.span
+  flex names, state.names
+
+  # not `body`: a closure's own field of that name would hide it
+  # inside the closure's arm
+  flex handled, make list
+  flex no-params, make list
+
+  sift value
+    case closure
+      save handled, body
+    miss push(handled, statement-of(value, at))
+
+  flex raised
+    make expression.member
+      bind target, variable-of(handler-raise, at)
+      bind name, 'note'
+      bind span, at
+  flex kept, make list
+
+  push(kept, statement-of(call-of(names.raise, one-arg(raised), at), at))
+
+  flex clause
+    make catch-clause
+      bind name, handler-raise
+      bind body, kept
+      bind span, at
+  flex guarded
+    make statement.guard
+      bind body, handled
+      bind catch, make some, clause
+      bind span, at
+  flex guarded-body, make list
+
+  push(guarded-body, guarded)
+
+  sift value
+    case closure
+      flex copy, copy-expression(value)
+
+      sift copy
+        case closure
+          save copy.body, guarded-body
+
+          sift copy.result
+            case none
+              save copy.result, make some, make type.unit
+            case some
+              flex nothing, 0
+
+          back copy
+
+        miss back copy
+
+    miss
+      back
+        make expression.closure
+          bind params, no-params
+          bind result, make some, make type.unit
+          bind body, guarded-body
+          bind span, at
+
+# the element type of a walk over a prop declared
+# `like list, like item`, given to the item. Any other iterable
+# leaves the item to inference
+task element-of
+  take iterable, like expression
+  take state, like lowering
+  like maybe, like type
+  mark private
+
+  sift iterable
+    case variable
+      walk state.params
+        take param
+
+        fork test, is-equal(param.name, name)
+          hold
+            sift param.type
+              case some
+                link given
+
+                sift given
+                  case array
+                    sift element
+                      case variable
+                        back make none
+                      miss back make some, element
+
+                  case named
+                    # a `need false` list, copied where it is
+                    # read: handed to a call it was written into
+                    # the type
+                    flex type-args, make list
+                    walk args
+                      take type-arg
+                      push(type-args, type-arg)
+
+                    fork test
+                      and
+                        is-equal(name, 'list')
+                        is-equal(type-args.length, 1)
+                      hold
+                        flex first, get(type-args, 0)
+                        back make some, first
+
+                    back make none
+
+                  miss back make none
+
+              case none
+                back make none
+
+      back make none
+
+    miss back make none
+
+# where a view walk stands, the key its item type is kept by:
+# the file of its view (a nested node's span carries none, only
+# a statement's does), the view's name, and the walk's own line
+# and column
+task view-walk-key
+  take view-span, like span
+  take view-name, like text
+  take at, like span
+  like text
+
+  flex file, ''
+
+  sift view-span.file
+    case some
+      link known
+      save file, known
+    case none
+      flex nothing, 0
+
+  back '{file}:{view-name}:{at.start.line}:{at.start.column}'
+
+# a walk item's type: what element-of gives, else the type the
+# main check found for this walk (views-lowered hands them in,
+# so its lowered check agrees with the main one), else none,
+# left to inference
+task walk-item-type
+  take iterable, like expression
+  take at, like span
+  take state, like lowering
+  like maybe, like type
+  mark private
+
+  flex written, element-of(iterable, state)
+
+  sift written
+    case some
+      back written
+    case none
+      flex nothing, 0
+
+  flex key, view-walk-key(state.span, state.view-name, at)
+
+  fork test, state.item-types.has(key)
+    hold
+      flex found, state.item-types.{key}
+      back make some, found
+
+  back make none
+
+# attach a node under `parent`: build + append, or lower control
+# flow / slots / component calls (which mount themselves).
+task attach
+  take node, like view-node
+  take parent, like text
+  take out, like built
+  take state, like lowering
+  like void
+  mark private
+
+  flex at, state.span
+  flex names, state.names
+
+  sift node
+    case fork
+      # show(parent, () => cond, () => then, () => else) Lower
+      # ALL `else if` branches (`branches[1..]`) into nested
+      # `show(...)` chains so multi-branch conditionals never
+      # drop trailing branches.
+      flex condition
+        make expression.boolean
+          bind value, false
+          bind span, at
+      flex then-body, make list
+      flex else-body, make list
+
+      fork test, is-above(branches.length, 0)
+        hold
+          flex first, get(branches, 0)
+          save condition, first.cond
+          save then-body, first.body
+
+          fork test, is-above(branches.length, 1)
+            hold
+              flex rest-branches, make list
+              flex branch-index, 1
+
+              walk test
+                hook test, is-below(branch-index, branches.length)
+                hook hold
+                  push(rest-branches, get(branches, branch-index))
+
+                  save branch-index, add(branch-index, 1)
+
+              flex nested-otherwise, make list
+              walk otherwise
+                take other
+                push(nested-otherwise, other)
+
+              push else-body
+                make view-node.fork
+                  bind branches, rest-branches
+                  bind otherwise, nested-otherwise
+                  bind span, span
+            miss
+              walk otherwise
+                take other
+                push(else-body, other)
+        miss
+          walk otherwise
+            take other
+            push(else-body, other)
+
+      push out.items
+        statement-of(call-of(names.show, four(variable-of(parent, at), getter(condition, at), thunk(then-body, state), thunk(else-body, state)), at), at)
+
+    case walk
+      # render-each-keyed(parent, () => iterable, (item) => key,
+      # (item) => view) when a key prop is specified, otherwise
+      # render-each(parent, () => iterable, (item) => view)
+      flex item-param
+        make closure-param
+          bind name, item
+          bind type, walk-item-type(iterable, span, state)
+      flex item-params, make list
+
+      push(item-params, item-param)
+
+      flex walk-key, walk-key-of(body, state)
+
+      sift walk-key
+        case some
+          link key-expr
+          flex key-param
+            make closure-param
+              bind name, item
+              bind type, walk-item-type(iterable, span, state)
+          flex key-params, make list
+
+          push(key-params, key-param)
+
+          flex key-body, make list
+          push(key-body, return-of(key-expr, at))
+
+          flex key-fn
+            make expression.closure
+              bind params, key-params
+              bind body, key-body
+              bind span, at
+          flex clean-body, strip-walk-key(body)
+          flex keyed-item-body, fragment-thunk(item-params, clean-body, state)
+
+          push out.items
+            statement-of(call-of(names.each-keyed, four(variable-of(parent, at), getter(iterable, at), key-fn, keyed-item-body), at), at)
+
+        case none
+          flex item-body, fragment-thunk(item-params, body, state)
+
+          push out.items
+            statement-of(call-of(names.each, three(variable-of(parent, at), getter(iterable, at), item-body), at), at)
+
+    case slot
+      # the slot outlet renders the caller's children into
+      # `parent`: children(parent)
+      push out.items
+        statement-of(call-of('children', one-arg(variable-of(parent, at)), at), at)
+    case save
+      push(out.items, let-of(name, value, at))
+    case call
+      # `call f(x)` in a view body is a STATEMENT that runs as
+      # the view is built (a signal write, an `on-cleanup`, an
+      # effect). A bare call in markup is a `read` node, the
+      # dynamic text of its value, so the head tells them apart
+      push(out.items, statement-of(value, at))
+
+    case element
+      fork test, is-component-element(node, state)
+        hold
+          push(out.items, statement-of(component-call(node, parent, state), at))
+        miss
+          # not `ref`: the element's own field of that name is a
+          # local here
+          flex built-ref, build-node(node, out, state)
+
+          push out.items
+            statement-of(call-of(state.append, two(variable-of(parent, at), variable-of(built-ref, at)), at), at)
+
+    miss
+      flex built-ref, build-node(node, out, state)
+
+      push out.items
+        statement-of(call-of(state.append, two(variable-of(parent, at), variable-of(built-ref, at)), at), at)
+
+task two
+  take first, like expression
+  take second, like expression
+  like list, like expression
+  mark private
+
+  flex out, make list
+
+  push(out, first)
+  push(out, second)
+
+  back out
+
+# what the build called a render runtime name: the bound one,
+# else the name itself
+task bound-of-name
+  take bound, like list, like runtime-bound
+  take name, like text
+  like text
+  mark private
+
+  walk bound
+    take one
+
+    fork test, is-equal(one.name, name)
+      hold back one.bound
+
+  back name
+
+# lower one view into a function
+task lower-view
+  take definition, like statement
+  take components, like list, like component
+  take bound-names, like render-names
+  take bound-append, like text
+  take item-types
+    like hash
+      like text
+      like type
+  take emit-islands, like boolean, fall false
+  take is-island, like boolean, fall false
+  take island-strategy, like text, fall 'immediate'
+  take island-media, like text, fall ''
+  take hoisted-templates, like list, like hoisted-template
+    fall make list
+  like statement
+  mark private
+
+  sift definition
+    case view
+      flex state
+        make lowering
+          bind components, components
+          bind params, params
+          bind span, span
+          bind counter, 0
+          bind names, bound-names
+          bind append, bound-append
+          bind item-types, item-types
+          bind view-name, name
+          bind emit-islands, emit-islands
+          bind is-island, is-island
+          bind island-marked, false
+          bind island-strategy, island-strategy
+          bind island-media, island-media
+          bind hoisted-templates, hoisted-templates
+      flex slotted, has-slot(body)
+
+      sift component-of(state, name)
+        case some
+          link comp
+          save slotted, comp.slotted
+        case none
+          flex nothing, 0
+
+      # the function body: declare top-level `save`s first (so
+      # later nodes can read them), then attach each view node
+      # under `host`.
+      flex host, 'host'
+
+      fork test, is-above(params.length, 0)
+        hold
+          flex first, get(params, 0)
+          save host, first.name
+
+      flex out, make built, bind items, make list
+
+      walk body
+        take one
+
+        sift one
+          case save
+            # the view's span, never the save node's own, which
+            # this arm would read as `span`
+            push(out.items, let-of(name, value, state.span))
+          miss turn next
+
+      walk body
+        take one
+
+        sift one
+          case save
+            turn next
+          miss attach(one, host, out, state)
+
+      flex function-params, make list
+
+      walk params
+        take param
+        flex made
+          make function-param
+            bind name, param.name
+            bind type, param.type
+
+        push(function-params, made)
+
+      fork test, slotted
+        hold
+          # a task that builds into the view it is handed:
+          # typed, so a native backend emits a real function
+          # type
+          flex kinds, make list
+          push(kinds, view-type())
+
+          flex nothing-back, make type.unit
+          flex children-type
+            make type.function
+              bind params, kinds
+              bind result, nothing-back
+          flex children
+            make function-param
+              bind name, 'children'
+              bind type, make some, children-type
+
+          push(function-params, children)
+
+      # a component builds into its host and returns nothing, so
+      # it says so
+      flex unit-result, make type.unit
+      flex no-generics, make list
+
+      back
+        make statement.function
+          bind name, name
+          bind params, function-params
+          bind body, out.items
+          bind result, make some, unit-result
+          bind generics, no-generics
+          bind span, span
+
+    miss back definition
+
+# the pass: replace every view with its lowered function
+task lower-views
+  take program, like list, like statement
+  take bound, like list, like runtime-bound
+  like list, like statement
+
+  flex no-types, make hash
+  back lower-views-typed(program, bound, no-types)
+
+# the same, each walk's item typed as the main check found it
+# where element-of gives none (views-lowered's check)
+task lower-views-typed
+  take program, like list, like statement
+  take bound, like list, like runtime-bound
+  take item-types
+    like hash
+      like text
+      like type
+  take emit-islands, like boolean, fall false
+  like list, like statement
+
+  # Register EVERY top-level `view` declaration (including views
+  # whose names match HTML tags like `main`, `header`, `footer`,
+  # `nav`, `form`, `section`) so they always lower into
+  # functions and can be disambiguated cleanly from intrinsic
+  # tags.
+  flex components, make list
+
+  walk program
+    take one
+
+    sift one
+      case view
+        flex param-names, make list
+        flex param-types, make list
+
+        walk params
+          take param
+          take index
+
+          fork test, is-above(index, 0)
+            hold
+              push(param-names, param.name)
+              push(param-types, param.type)
+
+        flex entry
+          make component
+            bind name, name
+            bind params, param-names
+            bind types, param-types
+            bind slotted, has-slot(body)
+
+        push(components, entry)
+
+      miss turn next
+
+  fork test, is-equal(components.length, 0)
+    hold back program
+
+  flex island-flags
+    like hash
+      like text
+      like boolean
+    make hash
+  flex island-strategies
+    like hash
+      like text
+      like text
+    make hash
+  flex island-medias
+    like hash
+      like text
+      like text
+    make hash
+
+  fork test, emit-islands
+    hold
+      flex classified, classify-view-islands(program)
+
+      walk classified.entries
+        take entry
+
+        fork test, entry.interactive
+          hold
+            save island-flags.{entry.name}, true
+            save island-strategies.{entry.name}, entry.strategy
+            save island-medias.{entry.name}, entry.media-query
+
+  # the last definition of a name answers, as a map keyed by
+  # name kept it
+  flex registry, make list
+  flex at, subtract(components.length, 1)
+
+  walk test
+    hook test, is-minimum(at, 0)
+    hook hold
+      push(registry, get(components, at))
+
+      save at, subtract(at, 1)
+
+  flex plain-names, render-names()
+  flex bound-names
+    make render-names
+      bind element, bound-of-name(bound, plain-names.element)
+      bind text, bound-of-name(bound, plain-names.text)
+      bind dynamic, bound-of-name(bound, plain-names.dynamic)
+      bind attribute, bound-of-name(bound, plain-names.attribute)
+      bind bind-attribute, bound-of-name(bound, plain-names.bind-attribute)
+      bind event, bound-of-name(bound, plain-names.event)
+      bind show, bound-of-name(bound, plain-names.show)
+      bind each, bound-of-name(bound, plain-names.each)
+      bind each-keyed, bound-of-name(bound, plain-names.each-keyed)
+      bind dynamic-view, bound-of-name(bound, plain-names.dynamic-view)
+      bind gate, bound-of-name(bound, plain-names.gate)
+      bind mount, bound-of-name(bound, plain-names.mount)
+      bind portal, bound-of-name(bound, plain-names.portal)
+      bind raise, bound-of-name(bound, plain-names.raise)
+      bind integers, bound-of-name(bound, plain-names.integers)
+  flex bound-append, bound-of-name(bound, 'append')
+  flex hoisted-templates, like list, like hoisted-template
+    make list
+  flex first-view-span, make none
+  flex lowered-items, like list, like statement
+    make list
+
+  walk program
+    take one
+
+    sift one
+      case view
+        sift first-view-span
+          case none
+            save first-view-span, make some, span
+          case some
+            flex already-set, 0
+
+        flex island-view, island-flags.has(name)
+        flex strategy, 'immediate'
+
+        fork test, island-strategies.has(name)
+          hold
+            save strategy, island-strategies.get(name)
+
+        flex media, ''
+
+        fork test, island-medias.has(name)
+          hold
+            save media, island-medias.get(name)
+
+        lowered-items.push
+          lower-view(one, registry, bound-names, bound-append, item-types, emit-islands, island-view, strategy, media, hoisted-templates)
+
+      miss lowered-items.push(one)
+
+  fork test, is-equal(hoisted-templates.length, 0)
+    hold back lowered-items
+
+  flex out, like list, like statement
+    make list
+
+  sift first-view-span
+    case some
+      link view-span
+
+      walk hybrid-template-runtime-binds(view-span)
+        take helper-bind
+        out.push(helper-bind)
+
+      walk hoisted-templates
+        take hoisted
+        out.push
+          make statement.let
+            bind name, hoisted.identifier
+            bind init
+              call-of '__view-hoist-template'
+                two(text-of(hoisted.identifier, view-span), text-of(hoisted.html, view-span))
+                view-span
+            bind mutable, false
+            bind type, make some, make type.string
+            bind span, view-span
+
+    case none
+      flex skip-hoist, 0
+
+  walk lowered-items
+    take lowered-item
+    out.push(lowered-item)
+
+  back out
+
+# ---- Single-Graph Full-Stack Islands classification and manifest ----
+# Per-island entry chunk descriptor emitted for partial
+# hydration bundles.
+form island-chunk
+  link view-name, like text
+  link chunk-path, like text
+  link strategy, like text
+  link media-query, like text
+  link props, like list, like text
+  link export-name, like text
+
+# One classified view in the program: pure static (ships zero
+# client JS) versus interactive island (signals, event handlers,
+# or reactive calls), with hydration trigger strategy
+# (`immediate | idle | visible | interaction | media`) and
+# chunk.
+form island-entry
+  link name, like text
+  link interactive, like boolean
+  link has-events, like boolean
+  link has-signals, like boolean
+  link has-calls, like boolean
+  link props, like list, like text
+  link reasons, like list, like text
+  link strategy, like text
+  link media-query, like text
+  link chunk-path, like text
+
+# Program-wide island manifest emitted alongside lowered views
+# so static-only pages ship zero client hydration JavaScript.
+form island-manifest
+  link entries, like list, like island-entry
+  link islands, like list, like text
+  link static-views, like list, like text
+  link zero-client-js, like boolean
+  link chunks, like list, like island-chunk
+
+# Combined output of island-aware view lowering: lowered
+# statements plus manifest.
+form island-lower-result
+  link program, like list, like statement
+  link manifest, like island-manifest
+
+form island-scan, mark shared
+  link has-events, like boolean
+  link has-signals, like boolean
+  link has-calls, like boolean
+  link reasons, like list, like text
+  link declared-strategy, like text
+  link declared-media, like text
+
+task normalize-island-strategy
+  take raw, like text
+  like text
+  mark private
+
+  flex lowered, to-lower-case(trim(raw))
+
+  fork test
+    or
+      or(is-equal(lowered, 'immediate'), is-equal(lowered, 'idle'))
+      or
+        or(is-equal(lowered, 'visible'), is-equal(lowered, 'interaction'))
+        is-equal(lowered, 'media')
+    hold back lowered
+
+  back ''
+
+task resolve-island-strategy
+  take scan, like island-scan
+  take interactive, like boolean
+  like text
+  mark private
+
+  fork test, not(interactive)
+    hold back 'static'
+  fork test, is-unequal(scan.declared-strategy, '')
+    hold back scan.declared-strategy
+  fork test, is-unequal(scan.declared-media, '')
+    hold back 'media'
+  fork test
+    and
+      scan.has-events
+      and(not(scan.has-signals), not(scan.has-calls))
+    hold back 'interaction'
+
+  back 'immediate'
+
+firm reactive-signal-words
+  'signal make-signal create-signal derived make-derived memo make-memo effect make-effect watch on-mount on-cleanup write-signal read-signal batch untrack device-trait'
+
+task is-reactive-callee
+  take callee-name, like text
+  like boolean
+  mark private
+
+  walk split(reactive-signal-words, ' ')
+    take word
+
+    fork test, is-equal(word, callee-name)
+      hold back true
+
+  back false
+
+task add-island-reason
+  take scan, like island-scan
+  take reason, like text
+  like void
+  mark private
+
+  walk scan.reasons
+    take existing
+
+    fork test, is-equal(existing, reason)
+      hold back
+
+  push(scan.reasons, reason)
+
+task scan-expression-signals
+  take expr, like expression
+  take scan, like island-scan
+  like void
+  mark private
+  mark roam
+
+  sift expr
+    case call
+      sift callee
+        case variable
+          fork test, is-reactive-callee(name)
+            hold
+              save scan.has-signals, true
+
+              add-island-reason(scan, 'signal:{name}')
+        miss 0
+
+      scan-expression-signals(callee, scan)
+
+      walk args
+        take argument
+        scan-expression-signals(argument, scan)
+
+    case binary
+      scan-expression-signals(left, scan)
+      scan-expression-signals(right, scan)
+    case unary
+      scan-expression-signals(operand, scan)
+
+    case member
+      scan-expression-signals(target, scan)
+
+      sift index
+        case some
+          link key-expr
+          scan-expression-signals(key-expr, scan)
+        case none
+          0
+
+    case array
+      walk items
+        take element
+        scan-expression-signals(element, scan)
+
+    case template
+      walk parts
+        take part
+
+        sift part
+          case value
+            link inner-expr
+            scan-expression-signals(inner-expr, scan)
+          miss 0
+
+    case closure
+      walk body
+        take line
+
+        sift line
+          case expression
+            scan-expression-signals(expr, scan)
+          case let
+            scan-expression-signals(init, scan)
+
+          case return
+            sift value
+              case some
+                link inner
+                scan-expression-signals(inner, scan)
+              case none
+                0
+
+          miss 0
+
+    miss 0
+
+task scan-view-nodes-interactivity
+  take nodes, like list, like view-node
+  take scan, like island-scan
+  like void
+  mark private
+  mark roam
+
+  walk nodes
+    take item
+
+    sift item
+      case element
+        walk attributes
+          take attribute
+
+          fork test, attribute.event
+            hold
+              save scan.has-events, true
+
+              add-island-reason(scan, 'event:{attribute.name}')
+            miss
+              fork test
+                and
+                  is-string-expr(attribute.value)
+                  or(is-equal(attribute.name, 'data-term-hydrate'), is-equal(attribute.name, 'hydrate'))
+                hold
+                  flex normalized
+                    normalize-island-strategy(string-expr-value(attribute.value))
+
+                  fork test
+                    and
+                      is-unequal(normalized, '')
+                      is-equal(scan.declared-strategy, '')
+                    hold
+                      save scan.declared-strategy, normalized
+
+              fork test
+                and
+                  is-string-expr(attribute.value)
+                  or(is-equal(attribute.name, 'data-term-media'), is-equal(attribute.name, 'hydrate-media'))
+                hold
+                  fork test, is-equal(scan.declared-media, '')
+                    hold
+                      save scan.declared-media, string-expr-value(attribute.value)
+
+          scan-expression-signals(attribute.value, scan)
+
+        walk props
+          take prop
+
+          fork test
+            and
+              is-string-expr(prop.value)
+              or(is-equal(prop.name, 'data-term-hydrate'), is-equal(prop.name, 'hydrate'))
+            hold
+              flex normalized, normalize-island-strategy(string-expr-value(prop.value))
+
+              fork test
+                and
+                  is-unequal(normalized, '')
+                  is-equal(scan.declared-strategy, '')
+                hold
+                  save scan.declared-strategy, normalized
+
+          fork test
+            and
+              is-string-expr(prop.value)
+              or(is-equal(prop.name, 'data-term-media'), is-equal(prop.name, 'hydrate-media'))
+            hold
+              fork test, is-equal(scan.declared-media, '')
+                hold
+                  save scan.declared-media, string-expr-value(prop.value)
+
+          scan-expression-signals(prop.value, scan)
+
+        scan-view-nodes-interactivity(children, scan)
+
+      case save
+        scan-expression-signals(value, scan)
+      case call
+        save scan.has-calls, true
+
+        add-island-reason(scan, 'call')
+        scan-expression-signals(value, scan)
+      case read
+        scan-expression-signals(value, scan)
+
+      case fork
+        walk branches
+          take branch
+          scan-expression-signals(branch.cond, scan)
+          scan-view-nodes-interactivity(branch.body, scan)
+
+        flex rest, make list
+        walk otherwise
+          take other
+          push(rest, other)
+
+        scan-view-nodes-interactivity(rest, scan)
+
+      case walk
+        scan-expression-signals(iterable, scan)
+        scan-view-nodes-interactivity(body, scan)
+      miss 0
+
+# Build the serialized `data-term-props` hydration boundary
+# attribute expression from the island's props (all parameters
+# after the leading `host` view).
+task island-props-expression
+  take params, like list, like closure-param
+  take at, like span
+  like expression
+  mark private
+
+  flex prop-names, make list
+  flex index, 1
+
+  walk test
+    hook test, is-below(index, params.length)
+    hook hold
+      push(prop-names, get(params, index).name)
+
+      save index, add(index, 1)
+
+  fork test, is-equal(prop-names.length, 0)
+    hold back text-of('\{\}', at)
+
+  flex parts, make list
+  push(parts, chunk-part('\{'))
+
+  flex prop-index, 0
+
+  walk prop-names
+    take prop-name
+    flex prefix, ''
+    fork test, is-above(prop-index, 0)
+      hold
+        save prefix, ','
+
+    push(parts, chunk-part('{prefix}"{prop-name}":"'))
+    push(parts, value-part(variable-of(prop-name, at)))
+    push(parts, chunk-part('"'))
+
+    save prop-index, add(prop-index, 1)
+
+  push(parts, chunk-part('\}'))
+
+  back
+    make expression.template
+      bind parts, parts
+      bind span, at
+
+# Classify every top-level `view` in `program` into pure static
+# views versus interactive islands (views carrying event
+# handlers, reactive signals, or imperative reactive calls) and
+# produce an `island-manifest`.
+task classify-view-islands
+  take program, like list, like statement
+  like island-manifest
+  mark roam
+
+  flex entries, like list, like island-entry
+    make list
+  flex islands, like list, like text
+    make list
+  flex static-views, like list, like text
+    make list
+  flex chunks, like list, like island-chunk
+    make list
+
+  walk program
+    take one
+
+    sift one
+      case view
+        flex scan
+          make island-scan
+            bind has-events, false
+            bind has-signals, false
+            bind has-calls, false
+            bind reasons, make list
+            bind declared-strategy, ''
+            bind declared-media, ''
+
+        scan-view-nodes-interactivity(body, scan)
+
+        flex prop-names, like list, like text
+          make list
+        flex index, 1
+
+        walk test
+          hook test, is-below(index, params.length)
+          hook hold
+            prop-names.push(get(params, index).name)
+
+            save index, add(index, 1)
+
+        flex interactive
+          or
+            scan.has-events
+            or(scan.has-signals, scan.has-calls)
+        flex strategy, resolve-island-strategy(scan, interactive)
+        flex chunk-path, ''
+
+        fork test, interactive
+          hold
+            save chunk-path, '/base/islands/{name}.js'
+
+        flex entry
+          make island-entry
+            bind name, name
+            bind interactive, interactive
+            bind has-events, scan.has-events
+            bind has-signals, scan.has-signals
+            bind has-calls, scan.has-calls
+            bind props, prop-names
+            bind reasons, scan.reasons
+            bind strategy, strategy
+            bind media-query, scan.declared-media
+            bind chunk-path, chunk-path
+
+        entries.push(entry)
+
+        fork test, interactive
+          hold
+            islands.push(name)
+            chunks.push
+              make island-chunk
+                bind view-name, name
+                bind chunk-path, chunk-path
+                bind strategy, strategy
+                bind media-query, scan.declared-media
+                bind props, prop-names
+                bind export-name, name
+          miss
+            static-views.push(name)
+
+      miss turn next
+
+  back
+    make island-manifest
+      bind entries, entries
+      bind islands, islands
+      bind static-views, static-views
+      bind zero-client-js, is-equal(islands.length, 0)
+      bind chunks, chunks
+
+# Lower views with Single-Graph Full-Stack Islands enabled:
+# attaches `data-term-island="<view>"` and `data-term-props`
+# hydration boundary attributes to every interactive root island
+# and returns the `island-manifest`.
+task lower-views-islands
+  take program, like list, like statement
+  take bound, like list, like runtime-bound
+  like island-lower-result
+  mark roam
+
+  flex manifest, classify-view-islands(program)
+  flex no-types, make hash
+  flex lowered, lower-views-typed(program, bound, no-types, true)
+
+  back
+    make island-lower-result
+      bind program, lowered
+      bind manifest, manifest

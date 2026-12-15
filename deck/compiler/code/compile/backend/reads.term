@@ -1,0 +1,1645 @@
+# Which read of a name is its LAST (a move on last use), a list
+# slot taken at its last read (`std::mem::replace` with a
+# field-less case), and the tasks whose every call to themselves
+# is a tail call (a loop).
+#
+# Ported from compile/backend.ts (self-hosting, 2026-10-06),
+# which stays as the face and builds the `WeakSet`s and
+# `WeakMap`s its callers look nodes up in: every answer here is
+# the nodes themselves, the same objects on TypeScript. The
+# `last` set the original took is a test handed in as a task.
+# Two of the original's checks read a node's PARENT
+# (`parent.subject === node`, `parent.target === node`); here
+# the parent's own case visits that child with a flag.
+# `tailTasks` asked whether `JSON.stringify(node)` holds
+# `"name":"<task>"`; here a walk reads every `name` field the
+# node holds, types included.
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find rune-code-at
+  find rune-count
+
+load ../node
+  find type
+  find expression
+  find statement
+  find expression-type
+
+load ../node/children
+  find node-handle
+  find node-children
+  find block-handles
+
+load ./names
+  find names-in
+  find assigns-name
+
+load ../../base/collection-helpers
+  find has-text
+  find text-flags
+
+load ../node/query
+  find variable-name-of
+  find expression-handle-of
+  find statement-handle-of
+
+load ../emit-helpers
+  find type-and-span
+
+# ---- small helpers ----
+task is-digits, mark private
+  take name, like text
+  like boolean
+
+  firm size, rune-count(name)
+
+  fork test, is-equal(size, 0)
+    hold back false
+
+  flex at, 0
+
+  walk test
+    hook test, is-below(at, size)
+    hook hold
+      firm code, rune-code-at(name, at)
+
+      fork test, not(and(is-maximum(48, code), is-maximum(code, 57)))
+        hold back false
+
+      save at, add(at, 1)
+
+  back true
+
+task statement-handles, mark private
+  take body, like list, like statement
+  like list, like node-handle
+
+  back block-handles(body)
+
+task expression-handles, mark private
+  take values, like list, like expression
+  like list, like node-handle
+
+  flex out, make list
+  walk values
+    take one
+    push(out, expression-handle-of(one))
+
+  back out
+
+# ---- the last read of each name ----
+form mention
+  link nodes, like list, like expression
+  link held, like boolean
+
+form mentions-state, mark shared
+  link found
+    like hash
+      like text
+      like mention
+
+task mentions-of, mark private
+  take roots, like list, like node-handle
+  like hash
+    like text
+    like mention
+
+  firm st, make mentions-state, bind found, mention-table()
+
+  walk roots
+    take handle
+    mentions-into(handle, false, st)
+
+  back st.found
+
+task mention-table, mark private
+  like hash
+    like text
+    like mention
+
+  back make hash
+
+# every variable node naming each name, and whether any sits
+# inside a loop, closure or guard
+task mentions-into, mark private
+  take handle, like node-handle
+  take held, like boolean
+  take st, like mentions-state
+
+  flex inner, held
+
+  sift handle
+    case expression-handle
+      link node
+
+      sift node
+        case variable
+          link name, name var-name
+          flex seen
+            make mention
+              bind nodes, make list
+              bind held, false
+
+          fork test, st.found.has(var-name)
+            hold
+              save seen, st.found.get(var-name)
+
+          push(seen.nodes, node)
+
+          fork test, held
+            hold
+              save seen.held, true
+
+          save st.found.{var-name}, seen
+
+        case closure
+          save inner, true
+        miss firm nothing, 0
+
+    case statement-handle
+      link node
+
+      # a closure is a `Fn` (a move out of a capture is
+      # refused), and a loop or a guard's closure re-runs its
+      # reads
+      sift node
+        case while
+          save inner, true
+        case for-each
+          save inner, true
+        case guard
+          save inner, true
+        miss firm nothing, 0
+
+    miss firm nothing, 0
+
+  walk node-children(handle, type-and-span())
+    take child
+    mentions-into(child, inner, st)
+
+task count-lets, mark private
+  take handle, like node-handle
+  take declared
+    like hash
+      like text
+      like number
+
+  sift handle
+    case statement-handle
+      link node
+
+      sift node
+        case let
+          link name, name let-name
+          flex count, 0
+
+          fork test, declared.has(let-name)
+            hold
+              save count, declared.get(let-name)
+
+          save declared.{let-name}, add(count, 1)
+
+        miss firm nothing, 0
+
+    miss firm nothing, 0
+
+  walk node-children(handle, type-and-span())
+    take child
+    count-lets(child, declared)
+
+# the names a loop's body alone declares, once in the task,
+# closures not entered
+task collect-own, mark private
+  take handle, like node-handle
+  take declared
+    like hash
+      like text
+      like number
+  take own
+    like hash
+      like text
+      like boolean
+
+  sift handle
+    case statement-handle
+      link node
+
+      sift node
+        case let
+          link name, name let-name
+
+          fork test
+            and
+              declared.has(let-name)
+              is-equal(declared.get(let-name), 1)
+            hold
+              save own.{let-name}, true
+
+        miss firm nothing, 0
+
+    case expression-handle
+      link node
+
+      sift node
+        case closure
+          back
+        miss firm nothing, 0
+
+    miss firm nothing, 0
+
+  walk node-children(handle, type-and-span())
+    take child
+    collect-own(child, declared, own)
+
+form reads-out, mark shared
+  link last, like list, like expression
+  link many, like list, like expression
+
+task copy-flags, mark private
+  take given
+    like hash
+      like text
+      like boolean
+  like hash
+    like text
+    like boolean
+
+  firm out, text-flags()
+
+  walk given.keys()
+    take name
+    save out.{name}, true
+
+  back out
+
+task last-block, mark private
+  take stmts, like list, like statement
+  take later
+    like hash
+      like text
+      like boolean
+  take declared
+    like hash
+      like text
+      like number
+  take want-many, like boolean
+  take out, like reads-out
+
+  firm after, copy-flags(later)
+  flex k, subtract(stmts.length, 1)
+
+  walk test
+    hook test, is-minimum(k, 0)
+    hook hold
+      firm s, get(stmts, k)
+      firm here, mentions-of(statement-handles(one-statement(s)))
+
+      # a loop's body is a block of its own for the names it
+      # alone declares, each a new binding every turn
+      sift s
+        case while
+          link cond, name while-cond
+          link body, name while-body
+          loop-block(while-body, here, after, declared, want-many, out)
+
+        case for-each
+          link item, name each-item
+          link index, name each-index
+          link iterable, name each-iterable
+          link body, name each-body
+          loop-block(each-body, here, after, declared, want-many, out)
+
+        miss firm nothing, 0
+
+      sift s
+        case if
+          link branches, name if-branches
+          link otherwise, name if-otherwise
+          flex conditions, make list
+          walk if-branches
+            take branch
+            push(conditions, branch.cond)
+
+          firm front, mentions-of(expression-handles(conditions))
+          flex arms, make list
+          walk if-branches
+            take branch
+            push(arms, branch.body)
+
+          sift if-otherwise
+            case some
+              link other
+              push(arms, other)
+            case none
+              firm nothing, 0
+
+          arms-block(arms, front, false, after, declared, want-many, out)
+
+        case match
+          link subject, name match-subject
+          link cases, name match-cases
+          link otherwise, name match-otherwise
+          flex subjects, make list
+
+          push(subjects, match-subject)
+
+          firm front, mentions-of(expression-handles(subjects))
+          flex arms, make list
+          walk match-cases
+            take arm
+            push(arms, arm.body)
+
+          sift match-otherwise
+            case some
+              link other
+              push(arms, other)
+            case none
+              firm nothing, 0
+
+          arms-block(arms, front, true, after, declared, want-many, out)
+
+          # a subject no arm mentions is read last as the
+          # subject: matched by value, its fields move out
+          flex arm-roots, make list
+
+          walk arms
+            take arm
+
+            walk statement-handles(arm)
+              take handle
+              push(arm-roots, handle)
+
+          firm in-arms, mentions-of(arm-roots)
+
+          sift match-subject
+            case variable
+              link name, name subject-name
+
+              fork test
+                and
+                  not(after.has(subject-name))
+                  not(in-arms.has(subject-name))
+                  front.has(subject-name)
+                hold
+                  flex seen, front.get(subject-name)
+
+                  fork test, is-equal(seen.nodes.length, 1)
+                    hold
+                      push(out.last, match-subject)
+
+            miss firm nothing, 0
+
+        case let
+          plain-last(here, mention-table(), after, want-many, out)
+
+        case assign
+          link target, name assign-target
+
+          # an assignment's target is written, never moved: no
+          # name in it moves here
+          flex targets, make list
+
+          push(targets, assign-target)
+          plain-last here
+            mentions-of(expression-handles(targets))
+            after
+            want-many
+            out
+
+        case expression
+          plain-last(here, mention-table(), after, want-many, out)
+        case return
+          plain-last(here, mention-table(), after, want-many, out)
+        miss firm nothing, 0
+
+      walk here.keys()
+        take name
+        save after.{name}, true
+
+      save k, subtract(k, 1)
+
+task one-statement, mark private
+  take s, like statement
+  like list, like statement
+
+  flex out, make list
+  push(out, s)
+
+  back out
+
+task loop-block, mark private
+  take body, like list, like statement
+  take here
+    like hash
+      like text
+      like mention
+  take after
+    like hash
+      like text
+      like boolean
+  take declared
+    like hash
+      like text
+      like number
+  take want-many, like boolean
+  take out, like reads-out
+
+  firm own, text-flags()
+
+  walk statement-handles(body)
+    take handle
+    collect-own(handle, declared, own)
+
+  firm later, copy-flags(after)
+
+  walk here.keys()
+    take name
+
+    fork test, not(own.has(name))
+      hold
+        save later.{name}, true
+
+  last-block(body, later, declared, want-many, out)
+
+# whether any statement inside a block breaks or continues an
+# enclosing loop: an arm ending in `return` or `throw` still
+# reaches what follows the loop when an earlier branch continues
+# or breaks out of it
+task has-loop-exit-handle, mark private
+  take handle, like node-handle
+  like boolean
+
+  sift handle
+    case statement-handle
+      link node
+
+      sift node
+        case break
+          back true
+        case continue
+          back true
+        miss firm nothing, 0
+
+    miss firm nothing, 0
+
+  walk node-children(handle, type-and-span())
+    take child
+
+    fork test, has-loop-exit-handle(child)
+      hold back true
+
+  back false
+
+task has-loop-exit, mark private
+  take arm, like list, like statement
+  like boolean
+
+  walk statement-handles(arm)
+    take handle
+
+    fork test, has-loop-exit-handle(handle)
+      hold back true
+
+  back false
+
+# each arm a block of its own: what is read after an arm is
+# nothing past the statement when the arm ends in a `return` or
+# a raise and holds no loop exit, since the task has left; a
+# match's subject names besides
+task arms-block, mark private
+  take arms, like list, like list, like statement
+  take front
+    like hash
+      like text
+      like mention
+  take is-match, like boolean
+  take after
+    like hash
+      like text
+      like boolean
+  take declared
+    like hash
+      like text
+      like number
+  take want-many, like boolean
+  take out, like reads-out
+
+  firm subject-names, text-flags()
+
+  fork test, is-match
+    hold
+      walk front.keys()
+        take name
+        save subject-names.{name}, true
+
+  walk arms
+    take arm
+    firm later, copy-flags(subject-names)
+    flex leaves, false
+
+    fork test, is-above(arm.length, 0)
+      hold
+        firm end, get(arm, subtract(arm.length, 1))
+
+        sift end
+          case return
+            save leaves, not(has-loop-exit(arm))
+          case throw
+            save leaves, not(has-loop-exit(arm))
+          miss firm nothing, 0
+
+    fork test, not(leaves)
+      hold
+        walk after.keys()
+          take name
+          save later.{name}, true
+
+    last-block(arm, later, declared, want-many, out)
+
+task plain-last, mark private
+  take here
+    like hash
+      like text
+      like mention
+  take written
+    like hash
+      like text
+      like mention
+  take after
+    like hash
+      like text
+      like boolean
+  take want-many, like boolean
+  take out, like reads-out
+
+  walk here.keys()
+    take name
+    flex seen, here.get(name)
+    fork test
+      and
+        not(after.has(name))
+        not(written.has(name))
+        not(seen.held)
+      hold
+        fork test, is-equal(seen.nodes.length, 1)
+          hold
+            push(out.last, get(seen.nodes, 0))
+          miss
+            fork test, and(want-many, is-above(seen.nodes.length, 1))
+              hold
+                push(out.many, get(seen.nodes, subtract(seen.nodes.length, 1)))
+
+form last-reads
+  link last, like list, like expression
+  link many, like list, like expression
+
+# MOVE ON LAST USE, by node: the read that is the only mention
+# of its name in the last statement of a block to mention it,
+# outside any loop, closure or guard inside that statement, with
+# nothing after the block mentioning it either. `many`, when
+# asked for, is each read that is the LAST of several of its
+# name inside one statement
+task last-reads-of
+  take body, like list, like statement
+  take want-many, like boolean
+  like last-reads
+
+  firm declared, text-number-table()
+
+  walk statement-handles(body)
+    take handle
+    count-lets(handle, declared)
+
+  firm out
+    make reads-out
+      bind last, make list
+      bind many, make list
+
+  last-block(body, text-flags(), declared, want-many, out)
+
+  back
+    make last-reads
+      bind last, out.last
+      bind many, out.many
+
+task text-number-table, mark private
+  like hash
+    like text
+    like number
+
+  back make hash
+
+# ---- a slot taken at its last read ----
+form slot-at
+  link list, like text
+  link index, like expression
+
+form placeholder
+  link form, like text
+  link empty, like text
+
+form slot-take
+  link list, like text
+  link index, like expression
+  link form, like text
+  link empty, like text
+
+form let-take
+  link node, like statement
+  link take, like slot-take
+  link kept, like boolean
+
+form read-take
+  link node, like expression
+  link take, like slot-take
+
+form slot-takes
+  link lets, like list, like let-take
+  link takes, like list, like read-take
+
+form takes-scope
+  link body, like list, like statement
+  link held
+    like hash
+      like text
+      like boolean
+
+# a read of a name, and whether a reference serves it: a match's
+# subject, or the target of a field read
+form name-read
+  link node, like expression
+  link served, like boolean
+
+form name-reads, mark shared
+  link found, like list, like name-read
+
+task reads-into, mark private
+  take handle, like node-handle
+  take name, like text
+  take served, like boolean
+  take st, like name-reads
+
+  sift handle
+    case expression-handle
+      link node
+
+      sift node
+        case variable
+          link name, name var-name
+
+          fork test, is-equal(var-name, name)
+            hold
+              firm found
+                make name-read
+                  bind node, node
+                  bind served, served
+
+              push(st.found, found)
+
+          back
+
+        case member
+          link target, name member-target
+          link name, name member-name
+          link index, name member-index
+          flex plain-read, true
+
+          sift member-index
+            case some
+              save plain-read, false
+            case none
+              firm nothing, 0
+
+          reads-into(expression-handle-of(member-target), name, plain-read, st)
+
+          sift member-index
+            case some
+              link index-node
+              reads-into(expression-handle-of(index-node), name, false, st)
+            case none
+              firm nothing, 0
+
+          back
+
+        miss firm nothing, 0
+
+    case statement-handle
+      link node
+
+      sift node
+        case match
+          link subject, name match-subject
+          reads-into(expression-handle-of(match-subject), name, true, st)
+
+          # the subject, read above with its own flag, is the
+          # one expression a match holds directly
+          walk node-children(handle, type-and-span())
+            take child
+
+            sift child
+              case expression-handle
+                firm nothing, 0
+              miss reads-into(child, name, false, st)
+
+          back
+
+        miss firm nothing, 0
+
+    miss firm nothing, 0
+
+  walk node-children(handle, type-and-span())
+    take child
+    reads-into(child, name, false, st)
+
+task reads-of, mark private
+  take roots, like list, like node-handle
+  take name, like text
+  like list, like name-read
+
+  firm st, make name-reads, bind found, make list
+
+  walk roots
+    take handle
+    reads-into(handle, name, false, st)
+
+  back st.found
+
+task has-form-into, mark private
+  take handle, like node-handle
+  take wanted, like text
+  like boolean
+
+  sift handle
+    case expression-handle
+      link node
+
+      sift node
+        case call
+          fork test, is-equal(wanted, 'call')
+            hold back true
+        case await
+          fork test, is-equal(wanted, 'await')
+            hold back true
+        miss firm nothing, 0
+
+    miss firm nothing, 0
+
+  walk node-children(handle, type-and-span())
+    take child
+
+    fork test, has-form-into(child, wanted)
+      hold back true
+
+  back false
+
+task same-index, mark private
+  take a, like expression
+  take b, like expression
+  like boolean
+
+  sift a
+    case variable
+      link name, name a-name
+
+      sift b
+        case variable
+          link name, name b-name
+          back is-equal(a-name, b-name)
+        miss back false
+
+    case integer
+      link value, name a-value
+
+      sift b
+        case integer
+          link value, name b-value
+          back is-equal(a-value, b-value)
+        miss back false
+
+    miss back false
+
+# a list slot `xs/{i}` or `xs/0` off one of the lists, as its
+# list and index
+task slot-of, mark private
+  take node, like expression
+  take lists
+    like task
+      take name, like text
+      like boolean
+  like maybe, like slot-at
+
+  sift node
+    case member
+      link target, name member-target
+      link name, name member-name
+      link index, name member-index
+
+      sift member-target
+        case variable
+          link name, name list-name
+          link span, name list-span
+          link type, name list-type
+
+          sift list-type
+            case some
+              link known
+
+              sift known
+                case array
+                  firm nothing, 0
+                miss back make none
+
+            case none
+              back make none
+
+          fork test, not(lists(list-name))
+            hold back make none
+
+          sift member-index
+            case some
+              link index-node
+
+              sift index-node
+                case variable
+                  firm found
+                    make slot-at
+                      bind list, list-name
+                      bind index, index-node
+
+                  back make some, found
+
+                case integer
+                  firm found
+                    make slot-at
+                      bind list, list-name
+                      bind index, index-node
+
+                  back make some, found
+
+                miss firm nothing, 0
+
+            case none
+              firm nothing, 0
+
+          fork test, is-digits(member-name)
+            hold
+              firm number-known, number-type()
+              firm literal-type, make some, number-known
+              firm literal
+                make expression.integer
+                  bind value, to-number(member-name)
+                  bind span, span
+                  bind type, literal-type
+              firm found
+                make slot-at
+                  bind list, list-name
+                  bind index, literal
+
+              back make some, found
+
+          back make none
+
+        miss back make none
+
+    miss back make none
+
+task number-type, mark private
+  like type
+
+  back make type.number
+
+task to-number, mark private
+  take digits, like text
+  like number
+
+  flex value, 0
+  flex at, 0
+
+  walk test
+    hook test, is-below(at, rune-count(digits))
+    hook hold
+      save value, add(multiply(value, 10), subtract(rune-code-at(digits, at), 48))
+      save at, add(at, 1)
+
+  back value
+
+# the first statement of an arm writing the slot back, with
+# nothing in its value that could raise
+task writes-back, mark private
+  take s, like maybe, like statement
+  take at, like slot-at
+  take lists
+    like task
+      take name, like text
+      like boolean
+  like boolean
+
+  sift s
+    case some
+      link one
+
+      sift one
+        case assign
+          link target, name assign-target
+          link op, name assign-op
+          link value, name assign-value
+
+          sift assign-op
+            case set
+              firm nothing, 0
+            miss back false
+
+          sift slot-of(assign-target, lists)
+            case some
+              link target
+
+              fork test
+                or
+                  is-unequal(target.list, at.list)
+                  not(same-index(target.index, at.index))
+                hold back false
+
+              firm value-handle, expression-handle-of(assign-value)
+
+              fork test
+                or
+                  has-form-into(value-handle, 'call')
+                  has-form-into(value-handle, 'await')
+                hold back false
+
+              flex roots, make list
+              push(roots, value-handle)
+
+              back not(has-text(names-in(roots), at.list))
+
+            case none
+              back false
+
+        miss back false
+
+    case none
+      back false
+
+form takes-state, mark shared
+  link lets, like list, like let-take
+  link takes, like list, like read-take
+
+task takes-block, mark private
+  take stmts, like list, like statement
+  take scope, like takes-scope
+  take lists
+    like task
+      take name, like text
+      like boolean
+  take last
+    like task
+      take node, like expression
+      like boolean
+  take placeholder-of
+    like task
+      take given, like maybe, like type
+      like maybe, like placeholder
+  take st, like takes-state
+
+  flex a, 0
+
+  walk stmts
+    take s
+
+    sift s
+      case let
+        link name, name let-name
+        link init, name let-init
+        link mutable, name let-mutable
+        link span, name let-span
+        link type, name let-type
+
+        sift slot-of(let-init, lists)
+          case some
+            link at
+
+            sift placeholder-of(let-type)
+              case some
+                link fill
+                flex index-fine, true
+
+                sift at.index
+                  case variable
+                    link name, name index-name
+                    save index-fine
+                      and
+                        is-unequal(index-name, let-name)
+                        not(assigns-name(statement-handles(scope.body), index-name))
+
+                  miss firm nothing, 0
+
+                fork test
+                  and
+                    not(scope.held.has(let-name))
+                    not(assigns-name(statement-handles(scope.body), let-name))
+                    index-fine
+                  hold
+                    take-check(stmts, a, s, let-name, at, fill, lists, last, st)
+
+              case none
+                firm nothing, 0
+
+          case none
+            firm nothing, 0
+
+      miss firm nothing, 0
+
+    # the arms of a branch are blocks of their own, and so is a
+    # loop's body for the names it declares
+    sift s
+      case if
+        link branches, name if-branches
+        link otherwise, name if-otherwise
+
+        walk if-branches
+          take branch
+          takes-block(branch.body, scope, lists, last, placeholder-of, st)
+
+        sift if-otherwise
+          case some
+            link other
+            takes-block(other, scope, lists, last, placeholder-of, st)
+          case none
+            firm nothing, 0
+
+      case match
+        link subject, name match-subject
+        link cases, name match-cases
+        link otherwise, name match-otherwise
+
+        walk match-cases
+          take arm
+          takes-block(arm.body, scope, lists, last, placeholder-of, st)
+
+        sift match-otherwise
+          case some
+            link other
+            takes-block(other, scope, lists, last, placeholder-of, st)
+          case none
+            firm nothing, 0
+
+      case while
+        link cond, name while-cond
+        link body, name while-body
+        takes-block(while-body, scope, lists, last, placeholder-of, st)
+
+      case for-each
+        link item, name each-item
+        link index, name each-index
+        link iterable, name each-iterable
+        link body, name each-body
+        takes-block(each-body, scope, lists, last, placeholder-of, st)
+
+      miss firm nothing, 0
+
+    save a, add(a, 1)
+
+task take-check, mark private
+  take stmts, like list, like statement
+  take a, like number
+  take s, like statement
+  take name, like text
+  take at, like slot-at
+  take fill, like placeholder
+  take lists
+    like task
+      take name, like text
+      like boolean
+  take last
+    like task
+      take node, like expression
+      like boolean
+  take st, like takes-state
+
+  flex rest, make list
+  flex k, add(a, 1)
+
+  walk test
+    hook test, is-below(k, stmts.length)
+    hook hold
+      push(rest, get(stmts, k))
+
+      save k, add(k, 1)
+
+  # the statement holding the last read: found by the node
+  # `lastReads` chose, at this block's level
+  flex b, -1
+  save k, 0
+
+  walk rest
+    take t
+
+    fork test, is-equal(b, -1)
+      hold
+        walk reads-of(statement-handles(one-statement(t)), name)
+          take found
+
+          fork test, last(found.node)
+            hold
+              save b, k
+
+    save k, add(k, 1)
+
+  fork test, is-below(b, 0)
+    hold back
+
+  firm end, get(rest, b)
+
+  flex between, make list
+  save k, 0
+
+  walk test
+    hook test, is-below(k, b)
+    hook hold
+      push(between, get(rest, k))
+
+      save k, add(k, 1)
+
+  # nothing between the let and the last read touches the list,
+  # so the slot still holds the value
+  walk between
+    take t
+
+    fork test, has-text(names-in(statement-handles(one-statement(t))), at.list)
+      hold back
+
+  # every earlier read is a match subject or a field read, which
+  # a reference serves
+  firm earlier, reads-of(statement-handles(between), name)
+
+  walk earlier
+    take found
+
+    fork test, not(found.served)
+      hold back
+
+  firm take
+    make slot-take
+      bind list, at.list
+      bind index, at.index
+      bind form, fill.form
+      bind empty, fill.empty
+  firm kept, is-above(earlier.length, 0)
+
+  # the value written back to the slot holds the last read
+  sift end
+    case assign
+      link target, name end-target
+      link op, name end-op
+      link value, name end-value
+
+      fork test
+        writes-back
+          make some, end
+          at
+          lists
+        hold
+          firm found, reads-of(expression-handles(one-expression(end-value)), name)
+
+          fork test, is-equal(found.length, 1)
+            hold
+              firm only, get(found, 0)
+
+              fork test, last(only.node)
+                hold
+                  firm let-taken
+                    make let-take
+                      bind node, s
+                      bind take, take
+                      bind kept, kept
+
+                  push(st.lets, let-taken)
+
+                  firm read-taken
+                    make read-take
+                      bind node, only.node
+                      bind take, take
+
+                  push(st.takes, read-taken)
+
+          back
+
+    miss firm nothing, 0
+
+  # the last read is a match's subject, and every arm is the
+  # placeholder's case or writes the slot first
+  sift end
+    case match
+      link subject, name end-subject
+      link cases, name end-cases
+      link otherwise, name end-otherwise
+
+      sift end-subject
+        case variable
+          link name, name subject-name
+
+          fork test
+            and
+              is-equal(subject-name, name)
+              last(end-subject)
+            hold
+              flex fine, true
+
+              sift end-otherwise
+                case some
+                  save fine, false
+                case none
+                  firm nothing, 0
+
+              walk end-cases
+                take arm
+
+                fork test, is-unequal(arm.label, fill.empty)
+                  hold
+                    flex first, make none
+
+                    fork test, is-above(arm.body.length, 0)
+                      hold
+                        firm opening, get(arm.body, 0)
+                        save first, make some, opening
+
+                    fork test, not(writes-back(first, at, lists))
+                      hold
+                        save fine, false
+
+              fork test, fine
+                hold
+                  firm let-taken
+                    make let-take
+                      bind node, s
+                      bind take, take
+                      bind kept, kept
+
+                  push(st.lets, let-taken)
+
+                  firm read-taken
+                    make read-take
+                      bind node, end-subject
+                      bind take, take
+
+                  push(st.takes, read-taken)
+
+        miss firm nothing, 0
+
+    miss firm nothing, 0
+
+task one-expression, mark private
+  take e, like expression
+  like list, like expression
+
+  flex out, make list
+  push(out, e)
+
+  back out
+
+# A SLOT TAKEN AT ITS LAST READ: the local is the slot itself
+# until its last read, which takes it. compile/backend.ts says
+# each rule
+task slot-takes-of
+  take body, like list, like statement
+  take lists
+    like task
+      take name, like text
+      like boolean
+  take last
+    like task
+      take node, like expression
+      like boolean
+  take placeholder-of
+    like task
+      take given, like maybe, like type
+      like maybe, like placeholder
+  take held
+    like hash
+      like text
+      like boolean
+  like slot-takes
+
+  firm scope
+    make takes-scope
+      bind body, body
+      bind held, held
+  firm st
+    make takes-state
+      bind lets, make list
+      bind takes, make list
+
+  takes-block(body, scope, lists, last, placeholder-of, st)
+
+  back
+    make slot-takes
+      bind lets, st.lets
+      bind takes, st.takes
+
+# ---- the tasks that loop by tail calls ----
+form tail-state, mark shared
+  link ok, like boolean
+  link found, like number
+  link tails, like list, like statement
+
+# whether a node holds a `name` field equal to `name` anywhere,
+# types included: the original's
+# `JSON.stringify(node).includes('"name":"<name>"')`
+task holds-name, mark private
+  take handle, like node-handle
+  take wanted, like text
+  like boolean
+
+  sift handle
+    case expression-handle
+      link node
+
+      sift node
+        case variable
+          link name, name var-name
+
+          fork test, is-equal(var-name, wanted)
+            hold back true
+        case member
+          link target, name member-target
+          link name, name member-name
+
+          fork test, is-equal(member-name, wanted)
+            hold back true
+
+        case record
+          link name, name record-name
+          link fields, name record-fields
+
+          fork test, is-equal(record-name, wanted)
+            hold back true
+
+          walk record-fields
+            take field
+
+            fork test, is-equal(field.name, wanted)
+              hold back true
+
+        case closure
+          link params, name closure-params
+
+          walk closure-params
+            take param
+
+            fork test, is-equal(param.name, wanted)
+              hold back true
+
+        case hole
+          link name, name hole-name
+
+          fork test, is-equal(hole-name, wanted)
+            hold back true
+        miss firm nothing, 0
+
+    case statement-handle
+      link node
+
+      sift node
+        case let
+          link name, name let-name
+
+          fork test, is-equal(let-name, wanted)
+            hold back true
+        case hold
+          link name
+
+          fork test, is-equal(name, wanted)
+            hold back true
+
+        case guard
+          link body, name guard-body
+          link catch, name guard-catch
+
+          sift guard-catch
+            case some
+              link clause
+
+              fork test, is-equal(clause.name, wanted)
+                hold back true
+            case none
+              firm nothing, 0
+
+        case function
+          link name, name fn-name
+          link params, name fn-params
+
+          fork test, is-equal(fn-name, wanted)
+            hold back true
+
+          walk fn-params
+            take param
+
+            fork test, is-equal(param.name, wanted)
+              hold back true
+
+        miss firm nothing, 0
+
+    case type-handle
+      link node
+
+      sift node
+        case named
+          link name, name type-name
+
+          fork test, is-equal(type-name, wanted)
+            hold back true
+        miss firm nothing, 0
+
+    miss firm nothing, 0
+
+  walk node-children(handle, make list)
+    take child
+
+    fork test, holds-name(child, wanted)
+      hold back true
+
+  back false
+
+# a call of the task to itself, with all its arguments
+task self-call, mark private
+  take value, like maybe, like expression
+  take fn-name, like text
+  take arity, like number
+  like boolean
+
+  sift value
+    case some
+      link known
+
+      sift known
+        case call
+          link callee, name call-callee
+          link args, name call-args
+          back
+            and
+              is-equal(variable-name-of(call-callee), fn-name)
+              is-equal(call-args.length, arity)
+
+        miss back false
+
+    case none
+      back false
+
+task tail-visit, mark private
+  take handle, like node-handle
+  take in-loop, like boolean
+  take fn-name, like text
+  take arity, like number
+  take st, like tail-state
+
+  fork test, not(st.ok)
+    hold back
+
+  flex loop, in-loop
+
+  sift handle
+    case expression-handle
+      link node
+
+      sift node
+        # a self call in a closure is not one this can loop;
+        # elsewhere in one nothing matters
+        case closure
+          fork test, holds-name(handle, fn-name)
+            hold
+              save st.ok, false
+
+          back
+        case await
+          fork test, holds-name(handle, fn-name)
+            hold
+              save st.ok, false
+
+          back
+
+        # any other mention of the task: a call not in tail
+        # position, or the task taken as a value
+        case variable
+          link name, name var-name
+
+          fork test, is-equal(var-name, fn-name)
+            hold
+              save st.ok, false
+              back
+
+        miss firm nothing, 0
+
+    case statement-handle
+      link node
+
+      sift node
+        case guard
+          fork test, holds-name(handle, fn-name)
+            hold
+              save st.ok, false
+
+          back
+
+        case return
+          link value, name return-value
+
+          fork test
+            and
+              self-call(return-value, fn-name, arity)
+              not(in-loop)
+            hold
+              push(st.tails, node)
+
+              save st.found, add(st.found, 1)
+
+              # the arguments may not call the task again
+              sift return-value
+                case some
+                  link known
+
+                  sift known
+                    case call
+                      link callee, name call-callee
+                      link args, name call-args
+
+                      walk call-args
+                        take arg
+                        tail-visit expression-handle-of(arg)
+                          in-loop
+                          fn-name
+                          arity
+                          st
+
+                    miss firm nothing, 0
+
+                case none
+                  firm nothing, 0
+
+              back
+
+        case while
+          save loop, true
+        case for-each
+          save loop, true
+        miss firm nothing, 0
+
+    miss firm nothing, 0
+
+  walk node-children(handle, type-and-span())
+    take child
+    tail-visit(child, loop, fn-name, arity, st)
+
+form tail-task
+  link name, like text
+  link returns, like list, like statement
+
+# The tasks whose every call to themselves is a TAIL call,
+# `send back, call <self>(..)`, each to the `return`s that make
+# one: such a task is a loop. Only where that is plain: not
+# async, every self call in a `return` that sits in no loop, no
+# closure and no guard mentioning the task
+task tail-tasks-of
+  take program, like list, like statement
+  like list, like tail-task
+
+  flex out, make list
+
+  walk program
+    take one
+
+    sift one
+      case function
+        link name, name fn-name
+        link params, name fn-params
+        link body, name fn-body
+
+        fork test, and(not(async), is-above(fn-body.length, 0))
+          hold
+            firm st
+              make tail-state
+                bind ok, true
+                bind found, 0
+                bind tails, make list
+
+            walk statement-handles(fn-body)
+              take handle
+              tail-visit(handle, false, fn-name, fn-params.length, st)
+
+            fork test, and(st.ok, is-above(st.found, 0))
+              hold
+                firm found
+                  make tail-task
+                    bind name, fn-name
+                    bind returns, st.tails
+
+                push(out, found)
+
+      miss firm nothing, 0
+
+  back out

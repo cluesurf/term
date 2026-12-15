@@ -1,0 +1,779 @@
+# Content-addressed binary unit cache and optional remote cache
+# hook.
+#
+# Supports two content-addressed remote cache targets with zero
+# external dependencies:
+#
+# - Local or shared directory cache (`--remote-cache /path/to/cache` or `file:///path`)
+#   storing compact zstd-compressed SHA-256-verified TUC1 unit frames sharded by
+#   `<endpoint>/unit/<version-slug>/<2-char-shard>/<key>.tuc` (or `.tuc.b64` for
+#   synchronous multi-backend writes).
+# - HTTP(S) content-addressed cache (`--remote-cache https://cache.example.com`)
+#   speaking GET/PUT `/unit/<version-slug>/<key>.tuc` with optional bearer token.
+#
+# Every read verifies the SHA-256 content digest through
+# `code-unit.term` before accepting a payload and fails open
+# with `none` on any miss, corruption, timeout, or transport
+# error so remote cache hiccups never break a build.
+load @term/base/boolean
+  find not
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/hash
+  find hash
+
+load @term/base/bytes
+  find from-byte-list
+  find length, name byte-length
+  find from-text, name bytes-from-text
+
+load @term/base/text
+  find starts-with
+  find ends-with
+  find substring
+  find trim
+  find rune-count
+
+load @term/base/path
+  find join, name path-join
+  find directory, name path-directory
+
+load @term/base/environment
+  find has-variable
+  find variable
+
+load @term/base/file
+  find write-bytes, name write-file-bytes-async
+
+load @term/base/file/blocking
+  find exists, name path-exists
+  find read, name read-file-text
+  find read-bytes, name read-file-bytes
+  find write-path
+  find rename-path
+
+load @term/base/file/create
+  find make-folder
+
+load @term/base/file/remove
+  find remove-all
+
+load @term/base/process/current
+  find read, name read-current-process
+
+load @term/base/network/http
+  find open-exchange
+  find read-exchange
+  find cancel-exchange
+
+load ../../cache/entry-layout
+  find version-slug
+  find shard-of
+
+load ../code-unit
+  find default-maximum-unit-bytes
+  find encode-unit-frame
+  find decode-unit-frame-detailed
+  find encode-unit-frame-text
+  find decode-unit-frame-text
+
+# Configuration for binary unit serialization and optional
+# remote cache transport.
+form remote-cache-configuration
+  link endpoint, like text
+  link token, like text
+  link read-only, like boolean
+  link compress, like boolean
+  link binary-local, like boolean
+  link maximum-entry-bytes, like number
+
+# Mutable counters tracking local and remote unit cache hit,
+# miss, write, and safety events.
+form unit-cache-metrics, mark shared
+  link local-hits, like number
+  link local-misses, like number
+  link remote-hits, like number
+  link remote-misses, like number
+  link remote-writes, like number
+  link corrupt-rejections, like number
+  link bytes-saved, like number
+
+# Shared per-process counters for unique atomic temporary
+# filenames.
+form unit-cache-process-state, mark shared
+  link write-sequence, like number
+  link process-identifier, like number
+
+firm process-cache-state
+  make unit-cache-process-state
+    bind write-sequence, 0
+    bind process-identifier, 0
+
+# Create a fresh metrics counter record for one build or test
+# run.
+task make-unit-cache-metrics
+  like unit-cache-metrics
+
+  back
+    make unit-cache-metrics
+      bind local-hits, 0
+      bind local-misses, 0
+      bind remote-hits, 0
+      bind remote-misses, 0
+      bind remote-writes, 0
+      bind corrupt-rejections, 0
+      bind bytes-saved, 0
+
+# Disabled default remote-cache configuration.
+task disabled-remote-cache
+  like remote-cache-configuration
+
+  back
+    make remote-cache-configuration
+      bind endpoint, ''
+      bind token, ''
+      bind read-only, false
+      bind compress, true
+      bind binary-local, false
+      bind maximum-entry-bytes, default-maximum-unit-bytes()
+
+# Read an environment variable safely, returning empty text when
+# unset.
+task read-environment-text, mark private
+  take name, like text
+  like text
+
+  fork test, has-variable(name)
+    hold back trim(variable(name))
+
+  back ''
+
+# Whether a flag value disables a boolean setting (`0`, `false`,
+# `off`).
+task is-disabled-setting, mark private
+  take raw-value, like text
+  like boolean
+
+  back
+    or
+      is-equal(raw-value, '0')
+      is-equal(raw-value, 'false')
+      is-equal(raw-value, 'off')
+
+# Strip trailing slashes so endpoint paths join
+# deterministically.
+task trim-trailing-slash, mark private
+  take value, like text
+  like text
+
+  flex current, trim(value)
+
+  walk test
+    hook test
+      and
+        is-above(rune-count(current), 1)
+        ends-with(current, '/')
+    hook hold
+      save current, substring(current, 0, subtract(rune-count(current), 1))
+
+  back current
+
+# Read remote and binary unit cache configuration from
+# environment variables.
+task remote-cache-from-environment
+  like remote-cache-configuration
+
+  flex endpoint, trim-trailing-slash(read-environment-text('TERM_REMOTE_CACHE'))
+  firm token, read-environment-text('TERM_REMOTE_CACHE_TOKEN')
+  firm read-only-raw, read-environment-text('TERM_REMOTE_CACHE_READ_ONLY')
+  firm compress-raw, read-environment-text('TERM_UNIT_CACHE_COMPRESS')
+  firm binary-raw, read-environment-text('TERM_BINARY_UNIT_CACHE')
+  flex read-only
+    or
+      is-equal(read-only-raw, '1')
+      is-equal(read-only-raw, 'true')
+  firm compress, not(is-disabled-setting(compress-raw))
+  firm binary-local
+    or
+      is-equal(binary-raw, '1')
+      is-equal(binary-raw, 'true')
+
+  back
+    make remote-cache-configuration
+      bind endpoint, endpoint
+      bind token, token
+      bind read-only, read-only
+      bind compress, compress
+      bind binary-local, binary-local
+      bind maximum-entry-bytes, default-maximum-unit-bytes()
+
+# Parse `--remote-cache <endpoint>`,
+# `--remote-cache=<endpoint>`, and `--remote-cache-read-only`
+# from CLI arguments, falling back to environment variables when
+# flags are omitted.
+task remote-cache-from-arguments
+  take argument-list, like list, like text
+  like remote-cache-configuration
+
+  firm base-configuration, remote-cache-from-environment()
+
+  flex endpoint, base-configuration.endpoint
+  flex read-only, base-configuration.read-only
+  flex index, 0
+  firm total, argument-list.length
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      flex current, get(argument-list, index)
+
+      fork test, is-equal(current, '--remote-cache')
+        hold
+          fork test, is-below(add(index, 1), total)
+            hold
+              save endpoint, trim-trailing-slash(get(argument-list, add(index, 1)))
+              save index, add(index, 1)
+
+      fork test, starts-with(current, '--remote-cache=')
+        hold
+          save endpoint
+            trim-trailing-slash(substring(current, 15, rune-count(current)))
+
+      fork test, is-equal(current, '--remote-cache-read-only')
+        hold
+          save read-only, true
+
+      save index, add(index, 1)
+
+  back
+    make remote-cache-configuration
+      bind endpoint, endpoint
+      bind token, base-configuration.token
+      bind read-only, read-only
+      bind compress, base-configuration.compress
+      bind binary-local, base-configuration.binary-local
+      bind maximum-entry-bytes, base-configuration.maximum-entry-bytes
+
+# Whether remote caching is configured with a non-empty
+# endpoint.
+task is-remote-cache-enabled
+  take configuration, like remote-cache-configuration
+  like boolean
+
+  back is-unequal(configuration.endpoint, '')
+
+# Whether an endpoint targets an HTTP or HTTPS remote cache
+# server.
+task is-http-remote-cache
+  take endpoint, like text
+  like boolean
+
+  back
+    or
+      starts-with(endpoint, 'http://')
+      starts-with(endpoint, 'https://')
+
+# Resolve a directory or `file://` endpoint to a local
+# filesystem path.
+task directory-endpoint-path
+  take endpoint, like text
+  like text
+
+  fork test, starts-with(endpoint, 'file://')
+    hold back substring(endpoint, 7, rune-count(endpoint))
+
+  back endpoint
+
+# Sharded content-addressed binary entry path
+# `<directory>/unit/<version-slug>/<shard>/<key>.tuc`.
+task unit-cache-binary-path
+  take directory, like text
+  take version, like text
+  take key, like text
+  like text
+
+  firm slug, version-slug(version)
+  firm shard, shard-of(key)
+  firm version-directory, path-join(path-join(directory, 'unit'), slug)
+
+  back path-join(path-join(version-directory, shard), '{key}.tuc')
+
+# Sharded text-framed entry path
+# `<directory>/unit/<version-slug>/<shard>/<key>.tuc.b64`.
+task unit-cache-text-path
+  take directory, like text
+  take version, like text
+  take key, like text
+  like text
+
+  firm slug, version-slug(version)
+  firm shard, shard-of(key)
+  firm version-directory, path-join(path-join(directory, 'unit'), slug)
+
+  back path-join(path-join(version-directory, shard), '{key}.tuc.b64')
+
+# Relative URL path for HTTP remote cache reads and writes.
+task unit-cache-http-url
+  take endpoint, like text
+  take version, like text
+  take key, like text
+  like text
+
+  firm slug, version-slug(version)
+  back '{endpoint}/unit/{slug}/{key}.tuc'
+
+# Monotonic per-process counter for unique atomic temporary
+# filenames.
+task next-write-sequence, mark private
+  like number
+
+  firm next-value, add(process-cache-state.write-sequence, 1)
+  save process-cache-state.write-sequence, next-value
+
+  back next-value
+
+# Cached current process identifier for atomic temporary
+# filenames.
+task current-process-identifier, mark private
+  like number
+
+  fork test, is-above(process-cache-state.process-identifier, 0)
+    hold back process-cache-state.process-identifier
+
+  firm process-record, read-current-process()
+  firm identifier, process-record.id
+  save process-cache-state.process-identifier, identifier
+
+  back identifier
+
+# Atomically write a UTF-8 text file via a unique temporary
+# sibling and rename.
+task write-text-atomic, mark private
+  take target-path, like text
+  take content, like text
+  like boolean
+
+  fork
+    mark unsafe
+    make-folder(path-directory(target-path))
+    firm temporary-path
+      '{target-path}.{current-process-identifier()}.{next-write-sequence()}.part'
+    fork test, write-path(temporary-path, content)
+      hold
+        fork test, rename-path(temporary-path, target-path)
+          hold back true
+    fork
+      mark unsafe
+      remove-all(temporary-path)
+    halt take
+      take cleanup-problem
+      firm ignored, cleanup-problem
+    back false
+
+  halt take
+    take write-problem
+    firm ignored, write-problem
+
+    back false
+
+# Build request headers carrying optional bearer authorization.
+task remote-request-headers, mark private
+  take token, like text
+  take include-content-type, like boolean
+  like hash
+    like text
+    like text
+
+  flex headers, make hash
+
+  fork test, is-unequal(token, '')
+    hold
+      headers.set('authorization', 'Bearer {token}')
+
+  fork test, include-content-type
+    hold
+      headers.set('content-type', 'application/octet-stream')
+
+  back headers
+
+# Whether an HTTP status code indicates a successful 2xx
+# response.
+task is-success-status, mark private
+  take status, like number
+  like boolean
+
+  back
+    and
+      not(is-below(status, 200))
+      is-below(status, 300)
+
+# Synchronously read and hash-verify one unit from a
+# directory-backed cache. Checks both raw binary `.tuc` frames
+# and text-framed `.tuc.b64` entries.
+task read-directory-unit-cache
+  take directory, like text
+  take version, like text
+  take key, like text
+  take maximum-bytes, like number
+  take metrics, like unit-cache-metrics
+  like maybe, like text
+
+  firm binary-path, unit-cache-binary-path(directory, version, key)
+
+  fork test, path-exists(binary-path)
+    hold
+      fork
+        mark unsafe
+        firm raw-bytes, read-file-bytes(binary-path)
+        sift decode-unit-frame-detailed(raw-bytes, maximum-bytes)
+          case some
+            link decoded
+            save metrics.remote-hits, add(metrics.remote-hits, 1)
+
+            back make some, decoded.payload-text
+          case none
+            save metrics.corrupt-rejections, add(metrics.corrupt-rejections, 1)
+            save metrics.remote-misses, add(metrics.remote-misses, 1)
+
+            back make none
+
+      halt take
+        take read-problem
+        firm ignored, read-problem
+        save metrics.remote-misses, add(metrics.remote-misses, 1)
+
+        back make none
+
+  firm text-path, unit-cache-text-path(directory, version, key)
+
+  fork test, path-exists(text-path)
+    hold
+      fork
+        mark unsafe
+        firm framed-text, read-file-text(text-path)
+        sift decode-unit-frame-text(framed-text, maximum-bytes)
+          case some
+            link verified-text
+            save metrics.remote-hits, add(metrics.remote-hits, 1)
+
+            back make some, verified-text
+          case none
+            save metrics.corrupt-rejections, add(metrics.corrupt-rejections, 1)
+            save metrics.remote-misses, add(metrics.remote-misses, 1)
+
+            back make none
+
+      halt take
+        take read-problem
+        firm ignored, read-problem
+        save metrics.remote-misses, add(metrics.remote-misses, 1)
+
+        back make none
+
+  save metrics.remote-misses, add(metrics.remote-misses, 1)
+  back make none
+
+# Synchronously write a compact SHA-256-verified framed unit
+# into a directory cache.
+task write-directory-unit-cache
+  take directory, like text
+  take version, like text
+  take key, like text
+  take payload-text, like text
+  take compress, like boolean
+  take metrics, like unit-cache-metrics
+  like boolean
+
+  firm text-path, unit-cache-text-path(directory, version, key)
+
+  fork test, path-exists(text-path)
+    hold back true
+
+  firm framed-text, encode-unit-frame-text(payload-text, compress)
+  firm raw-size, byte-length(bytes-from-text(payload-text))
+  firm encoded-size, byte-length(bytes-from-text(framed-text))
+  firm wrote, write-text-atomic(text-path, framed-text)
+
+  fork test, wrote
+    hold
+      save metrics.remote-writes, add(metrics.remote-writes, 1)
+
+      fork test, is-above(raw-size, encoded-size)
+        hold
+          save metrics.bytes-saved
+            add(metrics.bytes-saved, subtract(raw-size, encoded-size))
+
+  back wrote
+
+# Asynchronously write a raw binary `.tuc` frame to disk with
+# atomic rename.
+task write-binary-unit-file-async, mark async
+  take target-path, like text
+  take payload-text, like text
+  take compress, like boolean
+  like boolean
+
+  fork
+    mark unsafe
+    make-folder(path-directory(target-path))
+    firm frame-bytes, encode-unit-frame(payload-text, compress)
+    firm temporary-path
+      '{target-path}.{current-process-identifier()}.{next-write-sequence()}.part'
+    write-file-bytes-async(temporary-path, frame-bytes)
+    fork test, rename-path(temporary-path, target-path)
+      hold back true
+    fork
+      mark unsafe
+      remove-all(temporary-path)
+    halt take
+      take cleanup-problem
+      firm ignored, cleanup-problem
+    back false
+
+  halt take
+    take write-problem
+    firm ignored, write-problem
+
+    back false
+
+# Asynchronously pull and SHA-256 verify one compact binary unit
+# from an HTTP or directory remote cache.
+task pull-remote-unit-async, mark async
+  take configuration, like remote-cache-configuration
+  take metrics, like unit-cache-metrics
+  take version, like text
+  take key, like text
+  like maybe, like text
+
+  fork test, not(is-remote-cache-enabled(configuration))
+    hold back make none
+  fork test, not(is-http-remote-cache(configuration.endpoint))
+    hold
+      back
+        read-directory-unit-cache directory-endpoint-path(configuration.endpoint)
+          version
+          key
+          configuration.maximum-entry-bytes
+          metrics
+
+  fork
+    mark unsafe
+    firm url, unit-cache-http-url(configuration.endpoint, version, key)
+    firm exchange
+      open-exchange 'GET'
+        url
+        from-byte-list(make list)
+        remote-request-headers(configuration.token, false)
+    fork test, not(is-success-status(exchange.status))
+      hold
+        cancel-exchange(exchange)
+
+        save metrics.remote-misses, add(metrics.remote-misses, 1)
+        back make none
+    firm frame-bytes, read-exchange(exchange, configuration.maximum-entry-bytes)
+    sift decode-unit-frame-detailed(frame-bytes, configuration.maximum-entry-bytes)
+      case some
+        link decoded
+        save metrics.remote-hits, add(metrics.remote-hits, 1)
+
+        back make some, decoded.payload-text
+      case none
+        save metrics.corrupt-rejections, add(metrics.corrupt-rejections, 1)
+        save metrics.remote-misses, add(metrics.remote-misses, 1)
+
+        back make none
+
+  halt take
+    take transport-problem
+    firm ignored, transport-problem
+    save metrics.remote-misses, add(metrics.remote-misses, 1)
+
+    back make none
+
+# Asynchronously push one compact binary unit frame to an HTTP
+# or directory remote cache.
+task push-remote-unit-async, mark async
+  take configuration, like remote-cache-configuration
+  take metrics, like unit-cache-metrics
+  take version, like text
+  take key, like text
+  take payload-text, like text
+  like boolean
+
+  fork test
+    or
+      not(is-remote-cache-enabled(configuration))
+      configuration.read-only
+    hold back false
+
+  fork test, not(is-http-remote-cache(configuration.endpoint))
+    hold
+      firm directory, directory-endpoint-path(configuration.endpoint)
+      firm binary-path, unit-cache-binary-path(directory, version, key)
+
+      fork test, path-exists(binary-path)
+        hold back true
+
+      firm raw-size, byte-length(bytes-from-text(payload-text))
+      firm frame-bytes, encode-unit-frame(payload-text, configuration.compress)
+      firm encoded-size, byte-length(frame-bytes)
+      firm wrote
+        write-binary-unit-file-async(binary-path, payload-text, configuration.compress)
+
+      fork test, wrote
+        hold
+          save metrics.remote-writes, add(metrics.remote-writes, 1)
+
+          fork test, is-above(raw-size, encoded-size)
+            hold
+              save metrics.bytes-saved
+                add(metrics.bytes-saved, subtract(raw-size, encoded-size))
+
+      back wrote
+
+  fork
+    mark unsafe
+    firm url, unit-cache-http-url(configuration.endpoint, version, key)
+    firm raw-size, byte-length(bytes-from-text(payload-text))
+    firm frame-bytes, encode-unit-frame(payload-text, configuration.compress)
+    firm encoded-size, byte-length(frame-bytes)
+    firm exchange
+      open-exchange 'PUT'
+        url
+        frame-bytes
+        remote-request-headers(configuration.token, true)
+    cancel-exchange(exchange)
+    fork test, is-success-status(exchange.status)
+      hold
+        save metrics.remote-writes, add(metrics.remote-writes, 1)
+
+        fork test, is-above(raw-size, encoded-size)
+          hold
+            save metrics.bytes-saved
+              add(metrics.bytes-saved, subtract(raw-size, encoded-size))
+
+        back true
+    back false
+
+  halt take
+    take transport-problem
+    firm ignored, transport-problem
+
+    back false
+
+# Synchronous fail-open remote cache read hook for
+# `separate-compiling.term`. Serves directory caches directly;
+# HTTP endpoints use async warm-before/push-after hooks so
+# synchronous per-unit lookup never stalls offline builds.
+task read-remote-unit-blocking
+  take configuration, like remote-cache-configuration
+  take metrics, like unit-cache-metrics
+  take version, like text
+  take key, like text
+  like maybe, like text
+
+  fork test, not(is-remote-cache-enabled(configuration))
+    hold back make none
+  fork test, is-http-remote-cache(configuration.endpoint)
+    hold back make none
+
+  fork
+    mark unsafe
+    back
+      read-directory-unit-cache directory-endpoint-path(configuration.endpoint)
+        version
+        key
+        configuration.maximum-entry-bytes
+        metrics
+
+  halt take
+    take problem
+    back make none
+
+# Synchronous fail-open remote cache write hook for
+# `separate-compiling.term`.
+task write-remote-unit-blocking
+  take configuration, like remote-cache-configuration
+  take metrics, like unit-cache-metrics
+  take version, like text
+  take key, like text
+  take payload-text, like text
+  like boolean
+
+  fork test
+    or
+      not(is-remote-cache-enabled(configuration))
+      configuration.read-only
+    hold back false
+  fork test, is-http-remote-cache(configuration.endpoint)
+    hold back false
+
+  fork
+    mark unsafe
+    back
+      write-directory-unit-cache directory-endpoint-path(configuration.endpoint)
+        version
+        key
+        payload-text
+        configuration.compress
+        metrics
+
+  halt take
+    take problem
+    back false
+
+# Encode a unit payload for local cache persistence when binary
+# framing is enabled, or pass through plain text unchanged for
+# backward compatibility.
+task encode-local-unit-payload
+  take configuration, like remote-cache-configuration
+  take payload-text, like text
+  like text
+
+  fork test, configuration.binary-local
+    hold
+      fork
+        mark unsafe
+        back encode-unit-frame-text(payload-text, configuration.compress)
+
+      halt take
+        take problem
+        back payload-text
+
+  back payload-text
+
+# Decode a local cache payload, verifying SHA-256 on TUC1-framed
+# entries and passing legacy plain JSON entries through
+# transparently.
+task decode-local-unit-payload
+  take configuration, like remote-cache-configuration
+  take metrics, like unit-cache-metrics
+  take stored-text, like text
+  like maybe, like text
+
+  fork
+    mark unsafe
+    sift decode-unit-frame-text(stored-text, configuration.maximum-entry-bytes)
+      case some
+        link verified-text
+        save metrics.local-hits, add(metrics.local-hits, 1)
+
+        back make some, verified-text
+      case none
+        save metrics.corrupt-rejections, add(metrics.corrupt-rejections, 1)
+        save metrics.local-misses, add(metrics.local-misses, 1)
+
+        back make none
+
+  halt take
+    take problem
+    save metrics.corrupt-rejections, add(metrics.corrupt-rejections, 1)
+    save metrics.local-misses, add(metrics.local-misses, 1)
+
+    back make none

@@ -1,0 +1,413 @@
+# OTP-style deterministic `supervisor` with `one-for-one`,
+# `one-for-all`, and `rest-for-one` restart strategies,
+# clamped exponential backoff, sliding-window intensity limits,
+# and typed child specifications.
+mark stable
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/compute/error
+  find compute-error
+
+form restart-strategy
+  case one-for-one
+  case one-for-all
+  case rest-for-one
+
+form child-restart-mode
+  case permanent
+  case transient
+  case temporary
+
+form child-status
+  case running
+  case restarting
+  case stopped
+  case failed
+
+form backoff-policy
+  link initial-delay-milliseconds, like number
+  link maximum-delay-milliseconds, like number
+  link multiplier, like number
+  link maximum-restarts, like number
+  link window-milliseconds, like number
+
+form child-spec
+  link name, like text
+  link restart-mode, like child-restart-mode
+  link shutdown-milliseconds, like number
+
+form child-entry, mark shared
+  link specification, like child-spec
+  link status, like child-status
+  link restart-count, like number
+    fall 0
+  link last-delay-milliseconds, like number
+    fall 0
+
+form supervisor-action
+  case restart-children
+    link names, like list, like text
+    link delay-milliseconds, like number
+  case ignore-temporary
+  case escalate-overload
+    link reason, like text
+
+# Build a validated exponential backoff and restart-intensity
+# policy.
+task make-backoff-policy
+  take initial-delay-milliseconds, like number
+  take maximum-delay-milliseconds, like number
+  take multiplier, like number
+  take maximum-restarts, like number
+  take window-milliseconds, like number
+  like result
+    like backoff-policy
+    like compute-error
+
+  fork test
+    hook test
+      or
+        is-below(initial-delay-milliseconds, 0)
+        is-below(maximum-delay-milliseconds, initial-delay-milliseconds)
+        is-below(multiplier, 1)
+        is-below(maximum-restarts, 0)
+        is-maximum(window-milliseconds, 0)
+    hold
+      back
+        make error
+          bind value
+            make compute-error.invalid-argument
+              bind reason, 'invalid supervisor backoff policy parameters'
+
+  back
+    make okay
+      bind value
+        make backoff-policy
+          bind initial-delay-milliseconds, initial-delay-milliseconds
+          bind maximum-delay-milliseconds, maximum-delay-milliseconds
+          bind multiplier, multiplier
+          bind maximum-restarts, maximum-restarts
+          bind window-milliseconds, window-milliseconds
+
+# Compute clamped exponential backoff delay for a 1-based
+# restart `attempt`.
+task compute-backoff-delay
+  take policy, like backoff-policy
+  take attempt, like number
+  like number
+
+  fork test
+    hook test, is-maximum(attempt, 1)
+    hold back policy.initial-delay-milliseconds
+
+  flex delay, policy.initial-delay-milliseconds
+  flex step, 1
+  firm limit, attempt
+
+  walk test
+    hook test, is-below(step, limit)
+    hook hold
+      firm next-delay, multiply(delay, policy.multiplier)
+
+      fork test
+        hook test, is-minimum(next-delay, policy.maximum-delay-milliseconds)
+        hold back policy.maximum-delay-milliseconds
+
+      save delay, next-delay
+      save step, add(step, 1)
+
+  back delay
+
+task make-child-spec
+  take name, like text
+  take restart-mode, like child-restart-mode
+  take shutdown-milliseconds, like number
+    fall 5000
+  like child-spec
+
+  back
+    make child-spec
+      bind name, read name
+      bind restart-mode, restart-mode
+      bind shutdown-milliseconds, shutdown-milliseconds
+
+form supervisor, mark shared
+  link name, like text
+  link strategy, like restart-strategy
+  link policy, like backoff-policy
+  link children, like list, like child-entry
+  link restart-timestamps, like list, like number
+  link escalated, like boolean
+    fall false
+
+  task is-escalated
+    take self
+    like boolean
+
+    back self.escalated
+
+  task child-count
+    take self
+    like number
+
+    back self.children.length
+
+  # Register a child specification in running state.
+  task add-child
+    take self
+    take specification, like child-spec
+    like void
+
+    firm entry
+      make child-entry
+        bind specification, specification
+        bind status, make child-status.running
+        bind restart-count, 0
+        bind last-delay-milliseconds, 0
+
+    self.children.push(entry)
+
+  # Find the index of a registered child by `child-name`.
+  task find-child-index, mark private
+    take self
+    take child-name, like text
+    like maybe, head number
+
+    flex index, 0
+    firm total, self.children.length
+
+    walk test
+      hook test, is-below(index, total)
+      hook hold
+        firm entry, get(self.children, index)
+
+        fork test
+          hook test, is-equal(entry.specification.name, child-name)
+          hold back make some, bind value, index
+
+        save index, add(index, 1)
+
+    back make none
+
+  # Look up a child's current lifecycle status.
+  task child-status-of
+    take self
+    take child-name, like text
+    like maybe, head child-status
+
+    firm found, self.find-child-index(child-name)
+
+    sift found
+      case none
+        back make none
+      case some
+        firm entry, get(self.children, found.value)
+
+        back make some, bind value, entry.status
+
+  # Count how many registered children are currently running.
+  task running-count
+    take self
+    like number
+
+    flex count, 0
+    flex index, 0
+    firm total, self.children.length
+
+    walk test
+      hook test, is-below(index, total)
+      hook hold
+        firm entry, get(self.children, index)
+
+        sift entry.status
+          case running
+            save count, add(count, 1)
+          miss
+            save count, count
+
+        save index, add(index, 1)
+
+    back count
+
+  # Mark a restarting child back to `running` after restart
+  # completes.
+  task mark-recovered
+    take self
+    take child-name, like text
+    like boolean
+
+    firm found, self.find-child-index(child-name)
+
+    sift found
+      case none
+        back false
+      case some
+        firm entry, get(self.children, found.value)
+
+        save entry.status, make child-status.running
+        back true
+
+  # Prune restart timestamps outside the sliding intensity
+  # window ending at `timestamp-milliseconds`.
+  task retain-window-timestamps, mark private
+    take self
+    take timestamp-milliseconds, like number
+    like void
+
+    firm cutoff, subtract(timestamp-milliseconds, self.policy.window-milliseconds)
+    flex kept, make list
+    flex index, 0
+    firm total, self.restart-timestamps.length
+
+    walk test
+      hook test, is-below(index, total)
+      hook hold
+        firm recorded, get(self.restart-timestamps, index)
+
+        fork test
+          hook test, is-above(recorded, cutoff)
+          hold kept.push(recorded)
+
+        save index, add(index, 1)
+
+    save self.restart-timestamps, kept
+
+  # Record a child exit/failure at `timestamp-milliseconds` and
+  # compute the supervisor's restart action according to child
+  # restart mode, sliding-window intensity, and strategy.
+  task record-failure
+    take self
+    take child-name, like text
+    take timestamp-milliseconds, like number
+    take is-abnormal, like boolean
+    like result
+      like supervisor-action
+      like compute-error
+
+    fork test
+      hook test, self.escalated
+      hold
+        back
+          make error
+            bind value
+              make compute-error.overloaded
+                bind reason, 'supervisor has already escalated'
+
+    firm found, self.find-child-index(child-name)
+
+    sift found
+      case none
+        back
+          make error
+            bind value
+              make compute-error.invalid-argument
+                bind reason, 'unknown supervised child name'
+      case some
+        firm target-index, found.value
+        firm target-entry, get(self.children, target-index)
+        flex should-restart, false
+
+        sift target-entry.specification.restart-mode
+          case permanent
+            save should-restart, true
+          case transient
+            save should-restart, is-abnormal
+          case temporary
+            save should-restart, false
+
+        fork test
+          hook test, not(should-restart)
+          hold
+            save target-entry.status, make child-status.stopped
+            back make okay, bind value, make supervisor-action.ignore-temporary
+
+        self.retain-window-timestamps(timestamp-milliseconds)
+        self.restart-timestamps.push(timestamp-milliseconds)
+
+        fork test
+          hook test, is-above(self.restart-timestamps.length, self.policy.maximum-restarts)
+          hold
+            save self.escalated, true
+
+            flex stop-index, 0
+            firm total-children, self.children.length
+
+            walk test
+              hook test, is-below(stop-index, total-children)
+              hook hold
+                firm item, get(self.children, stop-index)
+
+                save item.status, make child-status.failed
+                save stop-index, add(stop-index, 1)
+
+            back
+              make okay
+                bind value
+                  make supervisor-action.escalate-overload
+                    bind reason, 'restart intensity exceeded within policy window'
+
+        firm next-attempt, add(target-entry.restart-count, 1)
+        firm delay, compute-backoff-delay(self.policy, next-attempt)
+        flex affected-names, make list
+        flex start-index, target-index
+        flex end-index, add(target-index, 1)
+
+        sift self.strategy
+          case one-for-one
+            save start-index, target-index
+            save end-index, add(target-index, 1)
+          case one-for-all
+            save start-index, 0
+            save end-index, self.children.length
+          case rest-for-one
+            save start-index, target-index
+            save end-index, self.children.length
+
+        flex cursor, start-index
+
+        walk test
+          hook test, is-below(cursor, end-index)
+          hook hold
+            firm child, get(self.children, cursor)
+
+            save child.status, make child-status.restarting
+            save child.restart-count, add(child.restart-count, 1)
+            save child.last-delay-milliseconds, delay
+            affected-names.push(child.specification.name)
+            save cursor, add(cursor, 1)
+
+        back
+          make okay
+            bind value
+              make supervisor-action.restart-children
+                bind names, affected-names
+                bind delay-milliseconds, delay
+
+# Construct a supervisor with a given strategy and backoff
+# policy.
+task make-supervisor
+  take name, like text
+  take strategy, like restart-strategy
+  take policy, like backoff-policy
+  like supervisor
+
+  flex children, make list
+  flex timestamps, make list
+
+  back
+    make supervisor
+      bind name, read name
+      bind strategy, strategy
+      bind policy, policy
+      bind children, children
+      bind restart-timestamps, timestamps
+      bind escalated, false

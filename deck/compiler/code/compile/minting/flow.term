@@ -1,0 +1,4518 @@
+# The mint bridge, part 3 of 8 (decision 033 section 2): the
+# statement half of the lowering. A body's minted values read as
+# statements: guarded blocks, `save` and its shadowing, returns,
+# holds and their proofs, halts, contracts, the three walks (a
+# counted one written out as a `while`), matches, constants,
+# parameters and whole tasks.
+#
+# Ported from compile/mint-bridge.ts (self-hosting, item 0274),
+# which stays as the face until part 8. The decisions:
+#
+# - `condition-of`, `scoped-flow` and `flow-from-nodes` are part 2's
+# (compile/minting-values.tree): a value fork reaches
+#     them, and part 2 cannot load this file (decision 033 section 4, log.md 0273)
+# - a lowering the original answered as `Statement | Statement[] | undefined`
+# answers a list here, empty for none
+#
+# - the original's `advance` closure, which built a counted walk's step afresh at
+# every `continue`, is a `walk-step` record and `advance-of`
+# builds a fresh node from it at each place (D011 rule 8, traps
+# T049). Its `structuredClone`
+#     of a literal bound or step is node-rewrite's `copy-expression`
+# - a field the original set only when present is written with its default otherwise
+# (decision 034 section 2)
+load @term/base/list
+  find list
+  find get
+  find join
+
+load @term/base/text
+  find contains
+  find to-lower-case
+  find rune-count
+  find rune-at
+
+load @term/base/maybe
+  find maybe
+
+load ../../parser/tree
+  find node
+
+load ../../parser/diagnostic
+  find span
+  find diagnose
+  find diagnostic-input
+  find nearest
+
+load ../../parser/member-path
+  find has-member-separator
+
+load ../node
+  find expression
+  find statement
+  find type
+  find match-case
+  find statement-branch
+  find catch-clause
+  find function-param
+  find generic-param
+  find trait-bound
+  find method-of
+  find proof
+  find assign-op
+  find binary-op
+  find refinement
+  find free-unknown-type
+  find unit-type
+  find string-type
+  find number-type
+  find float-type
+  find statement-span
+  find field-value
+
+load ../node/rewrite
+  find copy-expression
+
+load ../surface
+  find is-halt-word
+
+load ../templates
+  find span-of-whole
+
+load ../mill/running
+  find minted
+  find head-word
+
+load ./reads
+  find mint-state
+  find shadow
+  find is-form
+  find at
+  find first-at
+  find forms-at
+  find need-word
+  find fall-value
+  find text-of
+  find word-at
+  find span-of
+  find is-walk-mode
+  find is-walk-test-part
+  find is-task-mark
+  find is-file-mark
+  find is-width-word
+  find reads-variable
+  find rename-local
+  find mask-self
+
+load ./values
+  find expression-of
+  find call-of
+  find record-of
+  find condition-of
+  find scoped-flow
+  find flow-from-nodes
+  find refuse
+  find unhandled
+  find push-problem
+  find check-mixed-member-path
+  find read-path
+  find plain-name
+  find dynamic-path
+  find type-of
+  find with-head-args
+  find with-outer-takes
+  find refuse-sibling-likes
+  find refuse-nested-tasks
+  find body-steps
+  find marked
+  find waits-true
+  find in-scope
+  find opens-paren
+  find expression-from-node
+  find anonymous-record
+  find minted-form
+  find node-of
+  find copy-names
+  find copy-names-without
+
+load ../node/query
+  find arm-binds
+  find arm-bind-fields
+
+# ---- small readers ----
+task is-named
+  take word, like maybe, like text
+  take expected, like text
+  like boolean
+  mark private
+
+  sift word
+    case some
+      link known
+      back is-equal(known, expected)
+    case none
+      back false
+
+task text-else
+  take word, like maybe, like text
+  take fallback, like text
+  like text
+  mark private
+
+  sift word
+    case some
+      link known
+      back known
+    case none
+      back fallback
+
+task is-defined
+  take word, like maybe, like text
+  like boolean
+  mark private
+
+  sift word
+    case some
+      back true
+    case none
+      back false
+
+task has-minted
+  take value, like maybe, like minted
+  like boolean
+  mark private
+
+  sift value
+    case some
+      back true
+    case none
+      back false
+
+task is-form-named
+  take value, like maybe, like minted
+  take expected, like text
+  like boolean
+  mark private
+
+  sift value
+    case some
+      link known
+      back is-named(minted-form(known), expected)
+    case none
+      back false
+
+task some-minted
+  take value, like minted
+  like maybe, like minted
+  mark private
+
+  back make some, value
+
+# the first of a list, none when it is empty
+task first-of
+  take values, like list, like minted
+  like maybe, like minted
+  mark private
+
+  fork test, is-above(values.length, 0)
+    hold
+      flex found, get(values, 0)
+      back make some, found
+
+  back make none
+
+task no-statements
+  like list, like statement
+  mark private
+
+  back make list
+
+task no-texts
+  like list, like text
+  mark private
+
+  back make list
+
+task no-expressions
+  like list, like expression
+  mark private
+
+  back make list
+
+task no-type
+  like maybe, like type
+  mark private
+
+  back make none
+
+task one-statement
+  take one, like statement
+  like list, like statement
+  mark private
+
+  flex out, make list
+  push(out, one)
+
+  back out
+
+# ---- the nodes this half builds ----
+task expression-statement
+  take expr, like expression
+  take where, like span
+  like statement
+  mark private
+
+  back
+    make expression
+      bind expr, expr
+      bind span, where
+
+task let-statement
+  take name, like text
+  take init, like expression
+  take mutable, like boolean
+  take declared, like maybe, like type
+  take where, like span
+  like statement
+  mark private
+
+  back
+    make let
+      bind name, name
+      bind init, init
+      bind mutable, mutable
+      bind type, declared
+      bind span, where
+
+task assign-statement
+  take target, like expression
+  take value, like expression
+  take where, like span
+  like statement
+  mark private
+
+  flex op, set-op()
+
+  back
+    make assign
+      bind target, target
+      bind op, op
+      bind value, value
+      bind span, where
+
+task set-op
+  like assign-op
+  mark private
+
+  back make set
+
+task return-statement
+  take value, like maybe, like expression
+  take where, like span
+  like statement
+  mark private
+
+  back
+    make return
+      bind value, value
+      bind span, where
+
+task unit-value
+  take where, like span
+  like expression
+  mark private
+
+  back make unit, bind span, where
+
+task integer-value
+  take value, like number
+  take where, like span
+  like expression
+  mark private
+
+  back
+    make integer
+      bind value, value
+      bind span, where
+
+task variable-value
+  take name, like text
+  take where, like span
+  like expression
+  mark private
+
+  back
+    make variable
+      bind name, name
+      bind span, where
+
+task binary-value
+  take op, like binary-op
+  take left, like expression
+  take right, like expression
+  take where, like span
+  like expression
+  mark private
+
+  back
+    make binary
+      bind op, op
+      bind left, left
+      bind right, right
+      bind span, where
+
+task named-type-of
+  take name, like text
+  like type
+  mark private
+
+  flex args, make list
+
+  back
+    make named
+      bind name, name
+      bind args, args
+
+# ---- a body ----
+# A body's statements, in order. A `fork` marked `unsafe` and
+# the `halt take` after it are ONE guarded block, and a `save`
+# that read the name it declared renames every later use of it
+task flow-of
+  take state, like mint-state
+  take values, like list, like minted
+  like list, like statement
+
+  flex body, make list
+  flex renames, make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, values.length)
+    hook hold
+      flex value, get(values, index)
+      flex held, make some, value
+      flex after, make none
+
+      fork test, is-below(add(index, 1), values.length)
+        hold
+          flex next-value, get(values, add(index, 1))
+          save after, make some, next-value
+
+      save index, add(index, 1)
+
+      # A `halt take` NOT consumed as a handler above is a
+      # handler for nothing
+      fork test, is-halt-take(held)
+        hold
+          refuse state
+            value
+            '`halt take` is the handler of a guarded block and must follow one: `fork` with `mark unsafe` as its first line'
+
+          turn next
+
+      # A BLOCK IS A `fork`, never a metadata word:
+      # `mark unsafe` holding statements of its own is refused
+      fork test
+        and
+          is-form-named(held, 'note')
+          and(is-named(word-at(held, 'text'), 'unsafe'), and(not(is-defined(word-at(held, 'opener'))), is-above(at(held, 'flow').length, 0)))
+        hold
+          refuse state
+            value
+            'a guarded block is a `fork` with `mark unsafe` on it: write `fork`, then `mark unsafe` as its first line and the statements under it. `mark unsafe` no longer opens a block'
+
+          # its handler belongs to the refused block, and is not
+          # a second mistake
+          fork test, is-halt-take(after)
+            hold
+              save index, add(index, 1)
+
+          turn next
+
+      # `fork` / `mark unsafe` over a body, with the `halt take`
+      # after it, is ONE guarded block
+      fork test
+        and
+          is-form-named(held, 'note')
+          is-named(word-at(held, 'text'), 'unsafe')
+        hold
+          flex guarded, scoped-flow(state, at(held, 'flow'), no-texts())
+          flex caught, make none
+
+          fork test, is-halt-take(after)
+            hold
+              save index, add(index, 1)
+
+              sift first-of(forms-at(after, 'take'))
+                case some
+                  link bound
+                  flex caught-name
+                    text-else
+                      word-at
+                        make some, bound
+                        'name'
+                      ''
+                  flex names, make list
+
+                  push(names, caught-name)
+
+                  flex handler-body, scoped-flow(state, at(after, 'flow'), names)
+                  flex clause
+                    make catch-clause
+                      bind name, caught-name
+                      bind body, handler-body
+                      bind span, span-of(after)
+                  save caught, make some, clause
+
+                case none
+                  flex nothing, 0
+
+          flex guard
+            make guard
+              bind body, guarded
+              bind catch, caught
+              bind span, span-of(held)
+
+          push(body, guard)
+          turn next
+
+      save state.shadowed, make none
+
+      walk statement-of(state, value)
+        take built
+        push(body, built)
+
+      # a `save` that read the name it declared took a fresh
+      # one: every use after it is renamed
+      sift state.shadowed
+        case some
+          link fresh
+          flex entry
+            make rename-at
+              bind place, body.length
+              bind from, fresh.from
+              bind to, fresh.to
+
+          push(renames, entry)
+
+          save state.shadowed, make none
+
+        case none
+          flex nothing, 0
+
+  # each rename covers the statements after its own `save`, in
+  # order, so a later one sees the earlier one done
+  flex renamed, body
+
+  walk renames
+    take rename
+    flex head, make list
+    flex tail, make list
+    flex position, 0
+
+    walk renamed
+      take one
+
+      fork test, is-below(position, rename.place)
+        hold
+          push(head, one)
+        miss
+          push(tail, one)
+
+      save position, add(position, 1)
+
+    walk rename-local(tail, rename.from, rename.to)
+      take one
+      push(head, one)
+
+    save renamed, head
+
+  back renamed
+
+form rename-at
+  link place, like number
+  link from, like text
+  link to, like text
+
+task is-halt-take
+  take value, like maybe, like minted
+  like boolean
+  mark private
+
+  back
+    and
+      is-form-named(value, 'halt')
+      is-named(word-at(value, 'mode'), 'take')
+
+# ---- one statement ----
+task statement-of
+  take state, like mint-state
+  take value, like minted
+  like list, like statement
+
+  flex held, make some, value
+  flex where, span-of(held)
+
+  sift minted-form(value)
+    case none
+      # a bare literal as a branch body (`hook hold` over
+      # `false`): an expression statement
+      sift expression-of(state, held)
+        case some
+          link built
+          back one-statement(expression-statement(built, where))
+        case none
+          unhandled(state, value, 'a bare value as a statement')
+          back no-statements()
+
+    case some
+      link form
+      back form-statement(state, value, form, where)
+
+task form-statement
+  take state, like mint-state
+  take value, like minted
+  take form, like text
+  take where, like span
+  like list, like statement
+  mark private
+
+  flex held, make some, value
+
+  fork test, is-equal(form, 'task')
+    hold back function-of(state, value)
+
+  # `back <value>` is the shorter spelling of `send back`
+  fork test, is-equal(form, 'back')
+    hold
+      flex returned, make none
+
+      fork test, has-minted(first-at(held, 'seed'))
+        hold
+          save returned, expression-of(state, first-at(held, 'seed'))
+
+      back one-statement(return-statement(returned, where))
+
+  fork test, is-equal(form, 'firm-match')
+    hold back firm-match-of(state, value, where)
+  fork test, is-equal(form, 'firm')
+    hold back firm-of(state, value, where)
+  fork test, is-equal(form, 'flex-match')
+    hold back flex-match-of(state, value, where)
+  fork test, is-equal(form, 'flex')
+    hold back flex-of(state, value, where)
+
+  # `save x, sift <value>`: `x` declared, then the `sift` with
+  # every arm that gives a value assigning it
+  fork test, is-equal(form, 'save-match')
+    hold
+      sift word-at(held, 'name')
+        case none
+          unhandled(state, value, 'a save with no name')
+          back no-statements()
+
+        case some
+          link name
+
+          sift match-of(state, value)
+            case none
+              back no-statements()
+
+            case some
+              link built
+
+              sift built
+                case match
+                  link subject, name match-subject
+                  link cases, name match-cases
+                  link otherwise, name match-otherwise
+                  check-mixed-member-path(state, name, where)
+
+                  flex is-place, has-member-separator(name)
+
+                  fork test, and(not(is-place), state.fixed.has(name))
+                    hold
+                      push-problem state
+                        where
+                        '"{name}" is a fixed binding (`firm`/`host`) and cannot be reassigned'
+                        make some
+                          'change the declaration of `{name}` to `flex` if it needs to change'
+
+                      back no-statements()
+
+                  flex existing, or(is-place, state.declared.has(name))
+
+                  fork test, and(state.strict-bindings, not(existing))
+                    hold
+                      fork test, and(not(is-place), state.module-fixed.has(name))
+                        hold
+                          push-problem state
+                            where
+                            '"{name}" is a module-level fixed binding (`firm`/`host`) and cannot be reassigned'
+                            make some
+                              'declare a local mutable binding with `flex {name}, ...`'
+
+                          back no-statements()
+
+                      refuse-unbound-save(state, name, where)
+                      back no-statements()
+
+                  save state.declared.{name}, true
+                  flex cases, make list
+                  walk match-cases
+                    take arm
+                    push(cases, with-arm-body(arm, ending-assigned(arm.body, name)))
+
+                  flex otherwise, make none
+
+                  sift match-otherwise
+                    case some
+                      link arms
+                      flex assigned, ending-assigned(arms, name)
+                      save otherwise, make some, assigned
+                    case none
+                      flex nothing, 0
+
+                  flex rebuilt
+                    make match
+                      bind subject, match-subject
+                      bind cases, cases
+                      bind otherwise, otherwise
+                      bind span, statement-span(built)
+
+                  fork test, existing
+                    hold back one-statement(rebuilt)
+
+                  flex declared, type-of(state, first-at(held, 'like'))
+                  flex out, make list
+
+                  push out
+                    let-statement(name, unit-value(where), true, declared, where)
+                  push(out, rebuilt)
+
+                  back out
+
+                miss back one-statement(built)
+
+  # `back sift <value>`: the match, each arm returning the value
+  # it ends on
+  fork test, is-equal(form, 'back-match')
+    hold
+      sift match-of(state, value)
+        case none
+          back no-statements()
+
+        case some
+          link built
+
+          sift built
+            case match
+              link subject, name match-subject
+              link cases, name match-cases
+              link otherwise, name match-otherwise
+              flex cases, make list
+              walk match-cases
+                take arm
+                push(cases, with-arm-body(arm, ending-returned(arm.body)))
+
+              flex otherwise, make none
+
+              sift match-otherwise
+                case some
+                  link arms
+                  flex returned, ending-returned(arms)
+                  save otherwise, make some, returned
+                case none
+                  flex nothing, 0
+
+              flex rebuilt
+                make match
+                  bind subject, match-subject
+                  bind cases, cases
+                  bind otherwise, otherwise
+                  bind span, statement-span(built)
+
+              back one-statement(rebuilt)
+
+            miss back one-statement(built)
+
+  fork test, is-equal(form, 'send')
+    hold
+      flex returned, expression-of(state, first-at(held, 'seed'))
+      back one-statement(return-statement(returned, where))
+
+  fork test, is-equal(form, 'save')
+    hold back save-of(state, value, where)
+
+  fork test, is-equal(form, 'call')
+    hold
+      sift call-of(state, value)
+        case some
+          link built
+          back one-statement(expression-statement(built, where))
+        case none
+          back no-statements()
+
+  fork test, is-value-statement(form)
+    hold
+      sift expression-of(state, held)
+        case some
+          link built
+          back one-statement(expression-statement(built, where))
+        case none
+          back no-statements()
+
+  # `wait f(x)` as a STATEMENT: the call awaited and kept
+  fork test, is-equal(form, 'wait')
+    hold
+      sift expression-of(state, first-at(held, 'seed'))
+        case some
+          link awaited
+
+          sift awaited
+            case await
+              back one-statement(expression-statement(awaited, where))
+
+            miss
+              flex waited
+                make await
+                  bind expr, awaited
+                  bind span, where
+
+              back one-statement(expression-statement(waited, where))
+
+        case none
+          refuse state
+            value
+            '`wait` here has nothing to await: write `wait f(x)` with the call after it'
+
+          back no-statements()
+
+  # `move x` in statement position: the same value, spanning the
+  # whole construct
+  fork test, is-equal(form, 'move')
+    hold
+      sift word-at(held, 'name')
+        case some
+          link moved
+          check-mixed-member-path(state, moved, where)
+
+          back one-statement(expression-statement(read-path(moved, where), where))
+        case none
+          back no-statements()
+
+  # `fork roll`: a chain of guards, each arm's body under a
+  # `hook hold` NESTED inside it
+  fork test, is-equal(form, 'fork-roll')
+    hold
+      flex branches, make list
+
+      walk forms-at(held, 'arm')
+        take arm
+        flex arm-held, make some, arm
+
+        sift expression-of(state, first-at(arm-held, 'flow'))
+          case some
+            link cond
+            flex arm-body, no-statements()
+
+            walk forms-at(arm-held, 'arm')
+              take nested
+              flex nested-held, make some, nested
+              fork test, is-named(word-at(nested-held, 'kind'), 'hold')
+                hold
+                  save arm-body, scoped-flow(state, at(nested-held, 'flow'), no-texts())
+
+                  halt
+
+            flex branch
+              make statement-branch
+                bind cond, cond
+                bind body, arm-body
+
+            push(branches, branch)
+
+          case none
+            flex nothing, 0
+
+      flex chain
+        make if
+          bind branches, branches
+          bind span, where
+
+      back one-statement(chain)
+
+  fork test, is-equal(form, 'roll-def')
+    hold
+      flex like-word, word-at(first-at(held, 'like'), 'name')
+
+      sift like-word
+        case none
+          save like-word, word-at(held, 'like')
+        case some
+          flex nothing, 0
+
+      sift word-at(held, 'name')
+        case none
+          refuse state
+            value
+            'roll needs the name of the kind it declares (`roll metric`)'
+
+          back no-statements()
+
+        case some
+          link name
+
+          sift like-word
+            case none
+              refuse state
+                value
+                'roll {name} needs the form of its entries (`like <form>`)'
+
+              back no-statements()
+
+            case some
+              link entry-form
+              flex rolled
+                make roll
+                  bind name, name
+                  bind like, entry-form
+                  bind span, where
+
+              back one-statement(rolled)
+
+  fork test, is-equal(form, 'fork-test')
+    hold
+      sift condition-of(state, value)
+        case some
+          link built
+          back one-statement(built)
+        case none
+          back no-statements()
+
+  # `turn next, name outer` continues the loop named `outer`.
+  # `next` is the one word: any other compiled as a continue
+  # until 2026-10-29 (item 0051, `turn done` ran a search past
+  # its match), and a bare `halt` is the break
+  fork test, is-equal(form, 'turn')
+    hold
+      flex turn-word, text-else(word-at(held, 'term'), '')
+
+      fork test, is-unequal(turn-word, 'next')
+        hold
+          refuse state
+            value
+            '`turn {turn-word}` is not a statement: `turn next` goes on to the loop\'s next turn, and a bare `halt` leaves the loop'
+
+          back no-statements()
+
+      flex turned
+        make continue
+          bind label, text-else(word-at(held, 'name'), '')
+          bind span, where
+
+      back one-statement(turned)
+
+  fork test, is-equal(form, 'halt')
+    hold back halt-of(state, value)
+
+  # `free x` releases a binding: it declares nothing and emits
+  # nothing
+  fork test, is-equal(form, 'free')
+    hold back no-statements()
+
+  fork test, is-equal(form, 'make')
+    hold
+      sift record-of(state, value)
+        case some
+          link built
+          back one-statement(expression-statement(built, where))
+        case none
+          back no-statements()
+
+  fork test, is-equal(form, 'walk')
+    hold back loop-of(state, value)
+
+  fork test, is-equal(form, 'fork-case')
+    hold
+      sift match-of(state, value)
+        case some
+          link built
+          back one-statement(built)
+        case none
+          back no-statements()
+
+  fork test, is-equal(form, 'host')
+    hold back constant-of(state, value)
+  fork test, is-equal(form, 'hold-claim')
+    hold back hold-of(state, value)
+
+  # RETIRED SPELLINGS, still matched so the reader can say what
+  # to write instead
+  fork test, is-equal(form, 'bust')
+    hold
+      refuse state
+        value
+        '`bust` is retired. Write `halt <form>` with `bind` children to raise an exception, `halt <text>` to fail with a message, or `halt` to break out of a loop'
+
+      back no-statements()
+
+  fork test
+    and
+      is-equal(form, 'send-kind')
+      is-named(word-at(held, 'kind'), 'kink')
+    hold
+      refuse state
+        value
+        '`send kink` is retired. Raise with `halt <form>`; pass a callee\'s exception on with `halt kink` under the call'
+
+      back no-statements()
+
+  unhandled(state, value, 'the {form} statement')
+  back no-statements()
+
+# the forms a statement position reads as a value
+task is-value-statement
+  take form, like text
+  like boolean
+  mark private
+
+  walk
+    split-words 'read seed-read seed-text seed-code seed-term seed-call-open seed-meet seed-wait'
+    take one
+
+    fork test, is-equal(one, form)
+      hold back true
+
+  back false
+
+task split-words
+  take words, like text
+  like list, like text
+  mark private
+
+  flex out, make list
+  flex current, ''
+  flex count, rune-count(words)
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      flex one, rune-at(words, index)
+
+      fork test, is-equal(one, ' ')
+        hold
+          push(out, current)
+
+          save current, ''
+        miss
+          save current, '{current}{one}'
+
+      save index, add(index, 1)
+
+  push(out, current)
+  back out
+
+# an arm with another body, its label, binds, bind-fields,
+# bind-spans and type kept
+task with-arm-body
+  take arm, like match-case
+  take body, like list, like statement
+  like match-case
+  mark private
+
+  back
+    make match-case
+      bind label, arm.label
+      bind body, body
+      bind binds, arm-binds(arm)
+      bind bind-fields, arm-bind-fields(arm)
+      bind bind-spans, arm-bind-spans(arm)
+      bind type, arm.type
+
+task arm-bind-spans
+  take arm, like match-case
+  like list, like span
+  mark private
+
+  flex out, make list
+  walk arm.bind-spans
+    take one
+    push(out, one)
+
+  back out
+
+# a body whose last statement gives a value assigns it to `name`
+task ending-assigned
+  take body, like list, like statement
+  take name, like text
+  like list, like statement
+  mark private
+
+  fork test, is-equal(body.length, 0)
+    hold back body
+
+  flex last, get(body, subtract(body.length, 1))
+
+  sift last
+    case expression
+      link expr, name last-expr
+      link span, name last-span
+      flex out, make list
+      flex index, 0
+
+      walk body
+        take one
+
+        fork test, is-below(index, subtract(body.length, 1))
+          hold
+            push(out, one)
+
+        save index, add(index, 1)
+
+      push(out, assign-statement(read-path(name, last-span), last-expr, last-span))
+      back out
+
+    miss back body
+
+# a body whose last statement gives a value returns it
+task ending-returned
+  take body, like list, like statement
+  like list, like statement
+  mark private
+
+  fork test, is-equal(body.length, 0)
+    hold back body
+
+  flex last, get(body, subtract(body.length, 1))
+
+  sift last
+    case expression
+      link expr, name last-expr
+      link span, name last-span
+      flex out, make list
+      flex index, 0
+
+      walk body
+        take one
+
+        fork test, is-below(index, subtract(body.length, 1))
+          hold
+            push(out, one)
+
+        save index, add(index, 1)
+
+      flex returned, make some, last-expr
+
+      push(out, return-statement(returned, last-span))
+      back out
+
+    miss back body
+
+# visible binding names in the current scope for typo
+# suggestions
+task binding-candidates
+  take state, like mint-state
+  like list, like text
+  mark private
+
+  flex out, make list
+  flex seen, make hash
+
+  walk state.declared.keys()
+    take candidate
+
+    fork test, not(seen.has(candidate))
+      hold
+        save seen.{candidate}, true
+
+        push(out, candidate)
+
+  walk state.bound.keys()
+    take candidate
+
+    fork test, not(seen.has(candidate))
+      hold
+        save seen.{candidate}, true
+
+        push(out, candidate)
+
+  walk state.fixed.keys()
+    take candidate
+
+    fork test, not(seen.has(candidate))
+      hold
+        save seen.{candidate}, true
+
+        push(out, candidate)
+
+  walk state.module-fixed.keys()
+    take candidate
+
+    fork test, not(seen.has(candidate))
+      hold
+        save seen.{candidate}, true
+
+        push(out, candidate)
+
+  back out
+
+# refuse an undeclared `save` target in strict mode, offering a
+# Levenshtein typo suggestion first and a deliberate `flex`
+# declaration second
+task refuse-unbound-save
+  take state, like mint-state
+  take name, like text
+  take where, like span
+  like void
+  mark private
+
+  flex close, ''
+
+  fork
+    mark unsafe
+    save close, nearest(name, binding-candidates(state))
+
+  halt take
+    take ignored
+    save close, ''
+
+  flex message, 'no writable binding named `{name}`'
+  flex hint, 'declare a new mutable binding with `flex {name}, <value>`'
+
+  fork test, is-unequal(close, '')
+    hold
+      save message, 'no writable binding named `{name}`. Did you mean `{close}`?'
+      save hint
+        'check the spelling of `{close}`, or declare a new mutable binding with `flex {name}, <value>`'
+
+  push-problem state, where, message, make some, hint
+
+# whether a statement-position `firm(...)`, `flex(...)`, or
+# `host(...)` is a parenthesized call rather than a declaration
+task binding-call-if-paren
+  take state, like mint-state
+  take value, like minted
+  take keyword, like text
+  take where, like span
+  like maybe, like list, like statement
+  mark private
+
+  sift node-of(value)
+    case some
+      link one
+
+      sift one
+        case group
+          flex first, make none
+
+          fork test, is-above(nodes.length, 0)
+            hold
+              flex first-node, get(nodes, 0)
+              save first, make some, first-node
+
+          fork test, opens-paren(first)
+            hold
+              sift expression-from-node(state, one, where)
+                case some
+                  link call
+                  flex built-call, one-statement(expression-statement(call, where))
+
+                  back make some, built-call
+
+                case none
+                  refuse state
+                    value
+                    '`{keyword}(...)` is a call to a task named `{keyword}`, and its arguments could not be read'
+
+                  flex empty-call, no-statements()
+                  back make some, empty-call
+
+        miss flex nothing, 0
+
+    case none
+      flex nothing, 0
+
+  back make none
+
+# shared initializer lowering for `firm`, `flex`, and `host`:
+#
+# - one expression against a non-list type -> that expression
+# - one literal against `like list` -> singleton array
+# - one list-valued expression against `like list` -> that expression directly
+# - several sibling values (including multiline comma rows) -> array in source order
+task initializer-of
+  take state, like mint-state
+  take value, like minted
+  take declared, like maybe, like type
+  take where, like span
+  like maybe, like expression
+  mark private
+
+  flex held, make some, value
+  flex values, make list
+
+  walk at(held, 'seed')
+    take entry
+
+    sift
+      expression-of state, make some, entry
+      case some
+        link built
+        push(values, built)
+      case none
+        flex nothing, 0
+
+  fork test, is-equal(values.length, 0)
+    hold back make none
+
+  flex one-literal, false
+
+  fork test, is-equal(values.length, 1)
+    hold
+      flex only, get(values, 0)
+
+      sift only
+        case string
+          save one-literal, true
+        case integer
+          save one-literal, true
+        case float
+          save one-literal, true
+        case boolean
+          save one-literal, true
+        case record
+          save one-literal, true
+        miss flex nothing, 0
+
+  flex listed, and(is-array-type(declared), one-literal)
+
+  fork test, or(listed, is-above(values.length, 1))
+    hold
+      flex built-array
+        make array
+          bind items, values
+          bind span, where
+
+      back make some, built-array
+
+  flex first-value, get(values, 0)
+  back make some, first-value
+
+# literal type fallback for unannotated module-level fixed
+# bindings
+task literal-type-of
+  take init, like expression
+  like maybe, like type
+  mark private
+
+  sift init
+    case integer
+      back some-type(named-type-of('integer'))
+    case float
+      back some-type(named-type-of('float'))
+    case string
+      back some-type(named-type-of('text'))
+    case boolean
+      back some-type(named-type-of('boolean'))
+    miss back make none
+
+# `firm x, <value>`: fixed binding at module or local scope
+task firm-of
+  take state, like mint-state
+  take value, like minted
+  take where, like span
+  like list, like statement
+  mark private
+
+  sift binding-call-if-paren(state, value, 'firm', where)
+    case some
+      link call-statements
+      back call-statements
+    case none
+      flex nothing, 0
+
+  flex held, make some, value
+
+  sift word-at(held, 'name')
+    case none
+      refuse state, value, '`firm` requires a binding name (`firm <name>, <value>`)'
+      back no-statements()
+
+    case some
+      link name
+
+      fork test
+        or
+          has-member-separator(name)
+          contains(name, '\{')
+        hold
+          push-problem state
+            where
+            'a `firm` declaration needs a plain name, not `{name}`'
+            make some, 'use `save {name}, <value>` to update a writable field or index'
+
+          back no-statements()
+
+      fork test, and(state.in-body, state.local-scope.has(name))
+        hold
+          push-problem state
+            where
+            '`{name}` is already declared in this scope'
+            make some
+              'give the second value its own name, or declare the first with `flex` and update it with `save {name}`'
+
+          back no-statements()
+
+      flex declared, type-of(state, first-at(held, 'like'))
+
+      sift initializer-of(state, value, declared, where)
+        case none
+          push-problem state
+            where
+            '`firm {name}` requires an initial value'
+            make some
+              'provide an initial value (or `make list` for a typed empty list)'
+
+          back no-statements()
+
+        case some
+          link init
+          flex local, name
+
+          fork test, and(state.in-body, reads-variable(init, name))
+            hold
+              save state.shadows, add(state.shadows, 1)
+              save local, '{name}__{state.shadows}'
+              flex fresh
+                make shadow
+                  bind from, name
+                  bind to, local
+              save state.shadowed, make some, fresh
+
+          fork test, state.in-body
+            hold
+              save state.bound.{name}, true
+              save state.fixed.{name}, true
+              save state.local-scope.{name}, true
+            miss
+              save state.module-fixed.{name}, true
+
+              sift declared
+                case none
+                  save declared, literal-type-of(init)
+                case some
+                  flex nothing, 0
+
+          back one-statement(let-statement(local, init, false, declared, where))
+
+# `flex x, <value>`: mutable binding at local scope only
+task flex-of
+  take state, like mint-state
+  take value, like minted
+  take where, like span
+  like list, like statement
+  mark private
+
+  sift binding-call-if-paren(state, value, 'flex', where)
+    case some
+      link call-statements
+      back call-statements
+    case none
+      flex nothing, 0
+
+  flex held, make some, value
+
+  fork test, not(state.in-body)
+    hold
+      push-problem state
+        where
+        '`flex` is only allowed inside a task or closure body, not at module scope'
+        make some, 'use `firm` for a fixed module-level binding'
+
+      back no-statements()
+
+  sift word-at(held, 'name')
+    case none
+      refuse state, value, '`flex` requires a binding name (`flex <name>, <value>`)'
+      back no-statements()
+
+    case some
+      link name
+
+      fork test
+        or
+          has-member-separator(name)
+          contains(name, '\{')
+        hold
+          push-problem state
+            where
+            'a `flex` declaration needs a plain name, not `{name}`'
+            make some, 'use `save {name}, <value>` to update a writable field or index'
+
+          back no-statements()
+
+      fork test, state.local-scope.has(name)
+        hold
+          push-problem state
+            where
+            '`{name}` is already declared in this scope'
+            make some, 'use `save {name}, <value>` to change its value'
+
+          back no-statements()
+
+      flex declared, type-of(state, first-at(held, 'like'))
+
+      sift initializer-of(state, value, declared, where)
+        case none
+          push-problem state
+            where
+            '`flex {name}` requires an initial value'
+            make some
+              'provide an initial value (or `make list` for a typed empty list)'
+
+          back no-statements()
+
+        case some
+          link init
+          flex local, name
+
+          fork test, reads-variable(init, name)
+            hold
+              save state.shadows, add(state.shadows, 1)
+              save local, '{name}__{state.shadows}'
+              flex fresh
+                make shadow
+                  bind from, name
+                  bind to, local
+              save state.shadowed, make some, fresh
+
+          save state.declared.{name}, true
+          save state.local-scope.{name}, true
+
+          fork test, state.fixed.has(name)
+            hold
+              flex remove-list, make list
+              push(remove-list, name)
+
+              save state.fixed, copy-names-without(state.fixed, remove-list)
+
+          back one-statement(let-statement(local, init, true, declared, where))
+
+# `firm x, sift <value>`: evaluate arms into a compiler-private
+# temporary, then bind one fixed `let` (`mutable: false`) so the
+# final `firm` symbol is never written to
+task firm-match-of
+  take state, like mint-state
+  take value, like minted
+  take where, like span
+  like list, like statement
+  mark private
+
+  flex held, make some, value
+
+  sift word-at(held, 'name')
+    case none
+      refuse state
+        value
+        '`firm` requires a binding name (`firm <name>, sift <value>`)'
+
+      back no-statements()
+
+    case some
+      link name
+
+      fork test
+        or
+          has-member-separator(name)
+          contains(name, '\{')
+        hold
+          push-problem state
+            where
+            'a `firm` declaration needs a plain name, not `{name}`'
+            make some, 'use `save {name}, sift ...` to update a writable field'
+
+          back no-statements()
+
+      fork test, and(state.in-body, state.local-scope.has(name))
+        hold
+          push-problem state
+            where
+            '`{name}` is already declared in this scope'
+            make some, 'give the second value its own name'
+
+          back no-statements()
+
+      flex declared, type-of(state, first-at(held, 'like'))
+
+      sift match-of(state, value)
+        case none
+          back no-statements()
+
+        case some
+          link built
+
+          sift built
+            case match
+              link subject, name match-subject
+              link cases, name match-cases
+              link otherwise, name match-otherwise
+              save state.shadows, add(state.shadows, 1)
+              flex temporary-name, '__firm_{name}_{state.shadows}'
+              flex cases, make list
+              walk match-cases
+                take arm
+                push cases
+                  with-arm-body(arm, ending-assigned(arm.body, temporary-name))
+
+              flex otherwise, make none
+
+              sift match-otherwise
+                case some
+                  link arms
+                  flex assigned, ending-assigned(arms, temporary-name)
+                  save otherwise, make some, assigned
+                case none
+                  flex nothing, 0
+
+              flex rebuilt
+                make match
+                  bind subject, match-subject
+                  bind cases, cases
+                  bind otherwise, otherwise
+                  bind span, statement-span(built)
+
+              fork test, state.in-body
+                hold
+                  save state.bound.{name}, true
+                  save state.fixed.{name}, true
+                  save state.local-scope.{name}, true
+                miss
+                  save state.module-fixed.{name}, true
+
+              flex out, make list
+
+              push out
+                let-statement(temporary-name, unit-value(where), true, declared, where)
+              push(out, rebuilt)
+              push out
+                let-statement(name, variable-value(temporary-name, where), false, declared, where)
+
+              back out
+
+            miss back one-statement(built)
+
+# `flex x, sift <value>`: declare one mutable local and assign
+# each value-producing arm
+task flex-match-of
+  take state, like mint-state
+  take value, like minted
+  take where, like span
+  like list, like statement
+  mark private
+
+  flex held, make some, value
+
+  fork test, not(state.in-body)
+    hold
+      push-problem state
+        where
+        '`flex` is only allowed inside a task or closure body, not at module scope'
+        make some, 'use `firm` for a fixed module-level binding'
+
+      back no-statements()
+
+  sift word-at(held, 'name')
+    case none
+      refuse state
+        value
+        '`flex` requires a binding name (`flex <name>, sift <value>`)'
+
+      back no-statements()
+
+    case some
+      link name
+
+      fork test
+        or
+          has-member-separator(name)
+          contains(name, '\{')
+        hold
+          push-problem state
+            where
+            'a `flex` declaration needs a plain name, not `{name}`'
+            make some, 'use `save {name}, sift ...` to update a writable field'
+
+          back no-statements()
+
+      fork test, state.local-scope.has(name)
+        hold
+          push-problem state
+            where
+            '`{name}` is already declared in this scope'
+            make some, 'use `save {name}, sift ...` to change its value'
+
+          back no-statements()
+
+      flex declared, type-of(state, first-at(held, 'like'))
+
+      sift match-of(state, value)
+        case none
+          back no-statements()
+
+        case some
+          link built
+
+          sift built
+            case match
+              link subject, name match-subject
+              link cases, name match-cases
+              link otherwise, name match-otherwise
+              flex cases, make list
+              walk match-cases
+                take arm
+                push(cases, with-arm-body(arm, ending-assigned(arm.body, name)))
+
+              flex otherwise, make none
+
+              sift match-otherwise
+                case some
+                  link arms
+                  flex assigned, ending-assigned(arms, name)
+                  save otherwise, make some, assigned
+                case none
+                  flex nothing, 0
+
+              flex rebuilt
+                make match
+                  bind subject, match-subject
+                  bind cases, cases
+                  bind otherwise, otherwise
+                  bind span, statement-span(built)
+              save state.declared.{name}, true
+              save state.local-scope.{name}, true
+
+              fork test, state.fixed.has(name)
+                hold
+                  flex remove-list, make list
+                  push(remove-list, name)
+
+                  save state.fixed, copy-names-without(state.fixed, remove-list)
+
+              flex out, make list
+
+              push out, let-statement(name, unit-value(where), true, declared, where)
+              push(out, rebuilt)
+
+              back out
+
+            miss back one-statement(built)
+
+# `save x, <value>`: the first declares in Stage 0 legacy mode,
+# and a later one (or a member/indexed path) assigns. In strict
+# mode, `save` only assigns an existing writable binding or
+# place and refuses missing or fixed targets.
+task save-of
+  take state, like mint-state
+  take value, like minted
+  take where, like span
+  like list, like statement
+  mark private
+
+  flex held, make some, value
+  flex init, expression-of(state, first-at(held, 'seed'))
+  flex has-like, has-minted(first-at(held, 'like'))
+
+  sift word-at(held, 'name')
+    case none
+      unhandled(state, value, 'a save with no name')
+      back no-statements()
+
+    case some
+      link name
+
+      sift init
+        case none
+          fork test, state.strict-bindings
+            hold
+              fork test, state.declared.has(name)
+                hold
+                  push-problem state
+                    where
+                    'an assignment to `{name}` needs a value and cannot carry a `like` type annotation'
+                    make some
+                      'move the type annotation to `flex {name}, like ...` and write `save {name}, <value>`'
+
+                  back no-statements()
+
+              refuse-unbound-save(state, name, where)
+              back no-statements()
+
+          # no value: the declared type is still the local's
+          # type, so a later save is checked against it rather
+          # than giving the local its own (item 1208), and
+          # type-of refuses a value written beside the type
+          # (`save x, like text, read
+          # y`, item 1203, trap T-0653)
+          check-mixed-member-path(state, name, where)
+
+          flex declared, type-of(state, first-at(held, 'like'))
+          save state.declared.{name}, true
+          save state.local-scope.{name}, true
+
+          back
+            one-statement(let-statement(name, unit-value(where), true, declared, where))
+
+        case some
+          link known
+
+          fork test, contains(name, '\{')
+            hold
+              fork test, and(state.strict-bindings, has-like)
+                hold
+                  push-problem state
+                    where
+                    'an assignment to `{name}` cannot carry a `like` type annotation'
+                    make some, 'remove `like` from `save {name}`'
+
+                  back no-statements()
+
+              sift dynamic-path(state, value, where)
+                case some
+                  link dynamic
+                  back one-statement(assign-statement(dynamic, known, where))
+                case none
+                  flex nothing, 0
+
+          check-mixed-member-path(state, name, where)
+
+          flex is-place, has-member-separator(name)
+
+          fork test, and(not(is-place), state.fixed.has(name))
+            hold
+              push-problem state
+                where
+                '"{name}" is a fixed binding (`firm`/`host`) and cannot be reassigned'
+                make some
+                  'change the declaration of `{name}` to `flex` if it needs to change'
+
+              back no-statements()
+
+          fork test, or(is-place, state.declared.has(name))
+            hold
+              fork test, and(state.strict-bindings, has-like)
+                hold
+                  push-problem state
+                    where
+                    'an assignment to `{name}` uses the type declared for `{name}` and cannot carry `like`'
+                    make some
+                      'move the `like` annotation to the declaration of `{name}`'
+
+                  back no-statements()
+
+              flex target, read-path(name, where)
+              back one-statement(assign-statement(target, known, where))
+
+          fork test, state.strict-bindings
+            hold
+              fork test, state.module-fixed.has(name)
+                hold
+                  push-problem state
+                    where
+                    '"{name}" is a module-level fixed binding (`firm`/`host`) and cannot be reassigned'
+                    make some
+                      'declare a local mutable binding with `flex {name}, <value>`'
+
+                  back no-statements()
+
+              refuse-unbound-save(state, name, where)
+              back no-statements()
+
+          save state.declared.{name}, true
+          save state.local-scope.{name}, true
+          flex declared, type-of(state, first-at(held, 'like'))
+          flex local, name
+
+          fork test, reads-variable(known, name)
+            hold
+              save state.shadows, add(state.shadows, 1)
+              save local, '{name}__{state.shadows}'
+              flex fresh
+                make shadow
+                  bind from, name
+                  bind to, local
+              save state.shadowed, make some, fresh
+
+          back one-statement(let-statement(local, known, true, declared, where))
+
+# ---- holds and halts ----
+# A readable proof name (`hold <double is add>`) as an
+# identifier, the reader's own slugify
+task slug-of
+  take phrase, like text
+  like text
+
+  flex lower, to-lower-case(phrase)
+  flex out, ''
+  flex dashed, false
+  flex count, rune-count(lower)
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      flex one, rune-at(lower, index)
+
+      fork test, is-slug-char(one)
+        hold
+          fork test, and(dashed, is-unequal(out, ''))
+            hold
+              save out, '{out}-'
+
+          save out, '{out}{one}'
+          save dashed, false
+        miss
+          save dashed, true
+
+      save index, add(index, 1)
+
+  fork test, is-equal(out, '')
+    hold back 'hold'
+
+  back out
+
+task is-slug-char
+  take one, like text
+  like boolean
+  mark private
+
+  back contains('abcdefghijklmnopqrstuvwxyz0123456789', one)
+
+# One step of a proof: a head word, optional single-word
+# argument, optional expression / call args / target hyp, and
+# nested steps
+task proof-of
+  take state, like mint-state
+  take value, like minted
+  like proof
+
+  flex cur, value
+  flex cur-held, make some, cur
+
+  sift first-at(cur-held, 'rich')
+    case some
+      link inner
+      save cur, inner
+      save cur-held, make some, cur
+    case none
+      save cur, cur
+
+  flex children, make list
+
+  sift minted-form(cur)
+    case some
+      walk at(cur-held, 'child')
+        take child
+        push(children, proof-of(state, child))
+
+      flex head, text-else(word-at(cur-held, 'head'), '')
+      flex arg, text-else(word-at(cur-held, 'arg'), '')
+      flex expr, expression-of(state, first-at(cur-held, 'expr'))
+      flex args, make list
+
+      sift first-at(cur-held, 'call')
+        case some
+          link call-val
+          flex call-held, make some, call-val
+          flex call-arg, text-else(word-at(call-held, 'arg'), '')
+
+          fork test, is-unequal(call-arg, '')
+            hold
+              save arg, call-arg
+
+          walk at(call-held, 'expr')
+            take ae
+
+            sift
+              expression-of state, make some, ae
+              case some
+                link a-expr
+                push(args, a-expr)
+              case none
+                flex nothing, 0
+
+        case none
+          flex nothing, 0
+
+      flex target, ''
+
+      sift first-at(cur-held, 'in-target')
+        case some
+          link in-val
+          save target
+            text-else
+              word-at
+                make some, in-val
+                'target'
+              ''
+
+        case none
+          sift first-at(cur-held, 'call')
+            case some
+              link call-val
+
+              sift
+                first-at
+                  make some, call-val
+                  'in-target'
+
+                case some
+                  link in-val
+                  save target
+                    text-else
+                      word-at
+                        make some, in-val
+                        'target'
+                      ''
+
+                case none
+                  flex nothing, 0
+
+            case none
+              flex nothing, 0
+
+      back
+        make proof
+          bind head, head
+          bind arg, arg
+          bind children, children
+          bind span, span-of(cur-held)
+          bind expr, expr
+          bind args, args
+          bind target, target
+
+    case none
+      back
+        make proof
+          bind head, text-else(text-of(cur-held), '')
+          bind children, children
+          bind span, span-of(cur-held)
+
+# `hold <claim>` states something for the kernel to verify,
+# `hold <name>, <claim>` names it, the steps under it prove it
+task hold-of
+  take state, like mint-state
+  take value, like minted
+  like list, like statement
+
+  flex held, make some, value
+
+  sift expression-of(state, first-at(held, 'claim'))
+    case none
+      back no-statements()
+
+    case some
+      link claim
+      flex name, ''
+
+      sift first-at(held, 'name')
+        case some
+          link named
+
+          sift named
+            case text
+              link value, name named-text
+              save name, slug-of(named-text)
+            miss
+              save name
+                text-else
+                  text-of(make some, named)
+                  ''
+
+        case none
+          flex nothing, 0
+
+      flex steps, make list
+      walk at(held, 'step')
+        take one
+        push(steps, proof-of(state, one))
+
+      flex holding
+        make hold
+          bind expr, claim
+          bind name, name
+          bind proof, steps
+          bind span, span-of(held)
+
+      back one-statement(holding)
+
+# `halt` is the one word for stopping a flow: a bare `halt`
+# breaks a loop, `halt flow` ends the program, `halt code` is a
+# breakpoint, and anything else raises
+task halt-of
+  take state, like mint-state
+  take value, like minted
+  like list, like statement
+
+  flex held, make some, value
+  flex where, span-of(held)
+  flex mode, word-at(held, 'mode')
+  flex label, word-at(held, 'name')
+
+  fork test
+    and
+      is-defined(label)
+      or(is-defined(mode), has-minted(first-at(held, 'seed')))
+    hold
+      refuse state
+        value
+        '`halt, name <loop>` breaks out of a named loop and takes nothing else. Raise with `halt <form>` on its own line'
+
+      back no-statements()
+
+  sift mode
+    case none
+      sift expression-of(state, first-at(held, 'seed'))
+        case some
+          link raised
+          flex thrown
+            make throw
+              bind value, raised
+              bind span, where
+
+          back one-statement(thrown)
+
+        case none
+          flex broken
+            make break
+              bind label, text-else(label, '')
+              bind span, where
+
+          back one-statement(broken)
+
+    case some
+      link word
+
+      fork test, is-equal(word, 'flow')
+        hold
+          flex ended, make exit, bind span, where
+          back one-statement(ended)
+
+      fork test, is-equal(word, 'code')
+        hold
+          flex stopped, make debug, bind span, where
+          back one-statement(stopped)
+
+      # `halt kink` under a call passes the callee's exception
+      # on. As a statement, `halt kink, e` raises the caught `e`
+      # again, unchanged, and never breaks a loop (term/compiler
+      # decision 023): the checker refuses a value not typed
+      # `exception`, and a bare one has nothing to raise
+      fork test, is-equal(word, 'kink')
+        hold
+          sift expression-of(state, first-at(held, 'again'))
+            case some
+              link caught
+              flex raised-again
+                make throw
+                  bind value, caught
+                  bind span, where
+                  bind again, true
+
+              back one-statement(raised-again)
+
+            case none
+              # a text or a number after it is the literal a
+              # `halt <text>` raises, never a caught value
+              fork test, has-minted(first-at(held, 'seed'))
+                hold
+                  refuse state
+                    value
+                    'again-not-caught: `halt kink` raises a caught value again, and a literal is not one. `halt <text>` raises a new `failure`'
+
+                  back no-statements()
+
+              refuse state
+                value
+                '`halt kink` with nothing after it has nothing to raise. Under a call it passes the callee\'s exception on, and as a statement it raises a caught value again: `halt kink, e` in a handler'
+
+              back no-statements()
+
+      # the caught value's site is the halt mill's child right
+      # after the mode, which only `kink` reads
+      fork test, has-minted(first-at(held, 'again'))
+        hold
+          refuse state
+            value
+            '`halt {word}` takes no value after it: only `halt kink, e` raises a caught value again. A form raise gives its props as `bind` lines'
+
+          back no-statements()
+
+      # `halt <form>` with `bind` children RAISES that
+      # exception, the form built from the binds
+      flex binds, forms-at(held, 'bind')
+
+      fork test, is-above(binds.length, 0)
+        hold
+          flex fields, make list
+
+          walk binds
+            take bind-form
+            flex bound, make some, bind-form
+            flex built, expression-of(state, first-at(bound, 'seed'))
+
+            sift word-at(bound, 'name')
+              case some
+                link field
+
+                sift built
+                  case some
+                    link known
+                    flex entry
+                      make field-value
+                        bind name, field
+                        bind value, known
+
+                    push(fields, entry)
+
+                  case none
+                    flex nothing, 0
+
+              case none
+                flex nothing, 0
+
+          flex record
+            make record
+              bind name, word
+              bind fields, fields
+              bind span, where
+          flex thrown
+            make throw
+              bind value, record
+              bind raise, word
+              bind span, where
+
+          back one-statement(thrown)
+
+      flex raised
+        make string
+          bind value, word
+          bind span, where
+
+      sift expression-of(state, first-at(held, 'seed'))
+        case some
+          link known
+          save raised, known
+        case none
+          flex nothing, 0
+
+      flex thrown
+        make throw
+          bind value, raised
+          bind raise, word
+          bind span, where
+
+      back one-statement(thrown)
+
+# ---- contracts ----
+# a task's or a walk's contract lines: every `have` and `must`,
+# and the first `down`
+form contract
+  link have, like list, like expression
+  link must, like list, like expression
+  link down, like maybe, like expression
+    need false
+
+task contract-of
+  take state, like mint-state
+  take value, like minted
+  like contract
+
+  flex have, contract-lines(state, value, 'have')
+  flex must, contract-lines(state, value, 'must')
+  flex downs, contract-lines(state, value, 'down')
+  flex down, make none
+
+  fork test, is-above(downs.length, 0)
+    hold
+      flex first, get(downs, 0)
+      save down, make some, first
+
+  back
+    make contract
+      bind have, have
+      bind must, must
+      bind down, down
+
+task contract-lines
+  take state, like mint-state
+  take value, like minted
+  take site, like text
+  like list, like expression
+  mark private
+
+  flex out, make list
+
+  walk
+    forms-at
+      make some, value
+      site
+    take line
+
+    sift
+      expression-of state
+        first-at
+          make some, line
+          'seed'
+      case some
+        link built
+        push(out, built)
+      case none
+        flex nothing, 0
+
+  back out
+
+# ---- loops ----
+# the name a `take` gives: its alias's name, its alias's text,
+# else its own name
+task taken-name
+  take binder, like maybe, like minted
+  like maybe, like text
+  mark private
+
+  flex alias, first-at(binder, 'alias')
+
+  sift word-at(alias, 'name')
+    case some
+      back word-at(alias, 'name')
+    case none
+      flex nothing, 0
+
+  sift text-of(alias)
+    case some
+      back text-of(alias)
+    case none
+      flex nothing, 0
+
+  back word-at(binder, 'name')
+
+# the hook named `name`, else the first hook
+task hook-named
+  take hooks, like list, like minted
+  take name, like text
+  take fallback, like boolean
+  like maybe, like minted
+  mark private
+
+  walk hooks
+    take one
+
+    fork test
+      is-named
+        word-at
+          make some, one
+          'name'
+        name
+      hold back make some, one
+
+  fork test, fallback
+    hold back first-of(hooks)
+
+  back make none
+
+task loop-of
+  take state, like mint-state
+  take value, like minted
+  like list, like statement
+
+  flex held, make some, value
+  flex where, span-of(held)
+  flex written, word-at(held, 'mode')
+  flex hooks, forms-at(held, 'hook')
+
+  walk hooks
+    take one
+    refuse-nested-tasks(state, one)
+
+  flex contract, contract-of(state, value)
+
+  # `walk ..., name outer`: the loop's name, for a `turn next`
+  # or `halt` in a nested loop to mean this one
+  flex label, text-else(word-at(held, 'name'), '')
+
+  # `walk xs, mark parallel`: the turns may run side by side
+  # (decision 021 section 1). Any other word is refused by name
+  flex parallel, false
+
+  walk at(held, 'mark')
+    take mark-site
+    flex mark-word
+      text-else
+        text-of(make some, mark-site)
+        ''
+
+    fork test, is-equal(mark-word, 'parallel')
+      hold
+        save parallel, true
+      miss
+        refuse-walk-mark state
+          value
+          '`mark {mark-word}` is no walk\'s mark: the one word a walk takes is `parallel`'
+
+  # The mode is a closed set, so anything outside it is the
+  # SEQUENCE: `walk one.stem` is `walk list, ...`
+  flex mode, 'list'
+  flex named, make none
+
+  sift written
+    case some
+      link word
+
+      fork test, is-walk-mode(word)
+        hold
+          save mode, word
+        miss
+          flex plain, plain-name(word)
+
+          check-mixed-member-path(state, plain, where)
+
+          fork test, contains(word, '\{')
+            hold
+              flex path, read-path(plain, where)
+              save named, make some, path
+            miss
+              flex variable, variable-value(plain, where)
+              save named, make some, variable
+
+    case none
+      flex nothing, 0
+
+  fork test, is-equal(mode, 'list')
+    hold
+      flex iterable, expression-of(state, first-at(held, 'seed'))
+
+      sift iterable
+        case none
+          save iterable, named
+        case some
+          flex nothing, 0
+
+      # `hook next` is the long form; the `take` and `flow`
+      # sites carry the short one
+      flex next, hook-named(hooks, 'next', true)
+
+      # the takes in written order: the first names the item, a
+      # SECOND the turn's index. With a `hook next`, ITS take is
+      # the item and a take on the walk itself is the index
+      flex takes, make list
+
+      sift next
+        case some
+          link next-hook
+
+          walk
+            forms-at
+              make some, next-hook
+              'take'
+            take one
+            push(takes, one)
+
+        case none
+          flex nothing, 0
+
+      walk forms-at(held, 'take')
+        take one
+        push(takes, one)
+
+      flex item, ''
+      flex index-name, make none
+
+      fork test, is-above(takes.length, 0)
+        hold
+          flex binder, get(takes, 0)
+          save item
+            text-else
+              taken-name(make some, binder)
+              ''
+
+      fork test, is-above(takes.length, 1)
+        hold
+          flex counter, get(takes, 1)
+          save index-name, taken-name make some, counter
+
+      flex binds, make list
+      push(binds, item)
+
+      sift index-name
+        case some
+          link known
+          push(binds, known)
+        case none
+          flex nothing, 0
+
+      flex flow, at(held, 'flow')
+
+      sift next
+        case some
+          link next-hook
+          save flow
+            at
+              make some, next-hook
+              'flow'
+
+        case none
+          flex nothing, 0
+
+      flex body, scoped-flow(state, flow, binds)
+
+      sift iterable
+        case none
+          firm walk-sequence-hint
+            'write `walk <list>` with indented `take <item>`, or `walk test` with indented `hook test, <cond>` and `hook hold`'
+
+          push-problem state
+            where
+            'the mint bridge does not build a walk with no sequence yet'
+            make some, walk-sequence-hint
+
+          back no-statements()
+
+        case some
+          link known
+
+          fork test
+            and
+              not(has-minted(next))
+              is-equal(body.length, 0)
+            hold
+              firm walk-body-hint
+                'indent loop body lines under `walk <list>` after `take <item>`'
+
+              push-problem state
+                where
+                'the mint bridge does not build a walk with no body yet'
+                make some, walk-body-hint
+
+              back no-statements()
+
+          flex looped
+            make for-each
+              bind item, item
+              bind index, text-else(index-name, '')
+              bind iterable, known
+              bind body, body
+              bind must, contract.must
+              bind label, label
+              bind span, where
+
+          # written only when marked, so an unmarked walk mints
+          # exactly what it minted before
+          fork test, parallel
+            hold
+              sift looped
+                case for-each
+                  save looped.parallel, true
+                miss flex nothing, 0
+
+          back one-statement(looped)
+
+  # a parallel walk walks a list: its turns are its items
+  fork test, and(parallel, is-unequal(mode, 'list'))
+    hold
+      refuse-walk-mark state
+        value
+        '`mark parallel` is on a `walk {mode}`, and a parallel walk walks a list'
+
+  fork test, is-equal(mode, 'test')
+    hold
+      flex test, hook-named(hooks, 'test', false)
+      flex hooked, make list
+
+      walk hooks
+        take one
+        flex hook-name
+          word-at
+            make some, one
+            'name'
+
+        fork test
+          or
+            is-named(hook-name, 'step')
+            is-named(hook-name, 'hold')
+          hold
+            push(hooked, one)
+
+      # A BARE `hold` (or `step`) is the body. ANY OTHER line
+      # directly under the walk is refused
+      flex bare, make list
+
+      sift node-of(value)
+        case some
+          link one
+
+          sift one
+            case group
+              flex position, 0
+
+              walk nodes
+                take child
+
+                fork test, is-above(position, 1)
+                  hold
+                    sift child
+                      case group
+                        flex head, head-word(child)
+
+                        fork test
+                          or
+                            is-named(head, 'hold')
+                            is-named(head, 'step')
+                          hold
+                            push(bare, child)
+                          miss
+                            fork test, not(is-walk-test-part(text-else(head, '')))
+                              hold
+                                firm walk-test-body-hint
+                                  'write `walk test` with indented `hook test, <cond>` and loop body lines under `hook hold`'
+
+                                push-problem state
+                                  span-of-whole(child)
+                                  'this line is directly under a `walk test`, which reads only `hook test`, its body under `hold`, and `must` / `down`. Put it in the body, under `hold`'
+                                  make some, walk-test-body-hint
+
+                      miss flex nothing, 0
+
+                save position, add(position, 1)
+
+            miss flex nothing, 0
+
+        case none
+          flex nothing, 0
+
+      flex body-count, add(hooked.length, bare.length)
+
+      sift test
+        case none
+          firm missing-walk-test-hint
+            'write `walk test` with indented `hook test, <cond>` and `hook hold`'
+
+          push-problem state
+            where
+            'this `walk test` has no `hook test`, so it has no condition and would never run. Write the condition under `hook test` and the body under `hook hold`'
+            make some, missing-walk-test-hint
+
+        case some
+          flex nothing, 0
+
+      fork test, is-above(body-count, 1)
+        hold
+          firm two-walk-bodies-hint
+            'keep one `hook hold` body under `walk test` after `hook test, <cond>`'
+
+          push-problem state
+            where
+            'this `walk test` has two bodies (`hook step`, `hook hold` or `hold`), and only the first would run. Keep one'
+            make some, two-walk-bodies-hint
+
+      flex cond
+        make boolean
+          bind value, false
+          bind span, where
+
+      sift test
+        case some
+          link test-hook
+
+          sift
+            expression-of state
+              first-at
+                make some, test-hook
+                'flow'
+            case some
+              link known
+              save cond, known
+            case none
+              flex nothing, 0
+
+        case none
+          flex nothing, 0
+
+      flex body, no-statements()
+
+      fork test, is-above(hooked.length, 0)
+        hold
+          flex step, get(hooked, 0)
+          save body
+            scoped-flow state
+              at
+                make some, step
+                'flow'
+              no-texts()
+        miss
+          fork test, is-above(bare.length, 0)
+            hold
+              flex bare-body, get(bare, 0)
+
+              sift bare-body
+                case group
+                  flex lines, make list
+                  flex position, 0
+
+                  walk nodes
+                    take line
+
+                    fork test, is-above(position, 0)
+                      hold
+                        push(lines, line)
+
+                    save position, add(position, 1)
+
+                  save body
+                    scoped-flow(state, flow-from-nodes(state, lines), no-texts())
+
+                miss flex nothing, 0
+
+      flex looped
+        make while
+          bind cond, cond
+          bind body, body
+          bind must, contract.must
+          bind down, contract.down
+          bind label, label
+          bind span, where
+
+      back one-statement(looped)
+
+  fork test, is-equal(mode, 'size')
+    hold
+      back counted-walk(state, value, hooks, contract, label, where)
+
+  # any other mode is one the mill has no lowering for: refused
+  # rather than compiled into a loop that never runs
+  firm walk-mode-hint
+    'use `walk <list>` with indented `take <item>`, `walk test` with indented `hook test, <cond>` and `hook hold`, or `walk size` with `bind base`, `bind head`, and `hook next`'
+
+  push-problem state
+    where
+    'the mint bridge does not build a `walk {mode}` yet'
+    make some, walk-mode-hint
+
+  back no-statements()
+
+# a walk's `mark` refused, as `parallel-walk-mode`: a word that
+# is not `parallel`, or `parallel` on a walk that is not over a
+# list
+task refuse-walk-mark
+  take state, like mint-state
+  take value, like minted
+  take message, like text
+  mark private
+
+  flex input
+    make diagnostic-input
+      bind file, state.file
+      bind span, span-of make some, value
+      bind message, make some, message
+      bind hint, make none
+  flex name, make parallel-walk-mode
+
+  push(state.diagnostics, diagnose(name, input))
+
+# the value a counted walk's `bind <name>` gives
+task walk-bound
+  take state, like mint-state
+  take value, like minted
+  take name, like text
+  like maybe, like expression
+  mark private
+
+  flex found, make none
+
+  walk
+    forms-at
+      make some, value
+      'bind'
+    take bind-form
+
+    fork test
+      is-named
+        word-at
+          make some, bind-form
+          'name'
+        name
+      hold
+        save found, make some, bind-form
+
+        halt
+
+  back expression-of(state, first-at(found, 'seed'))
+
+# what a counted walk's step is, kept so its node is built
+# afresh at every place it stands
+form walk-step
+  link counter, like text
+  link by, like expression
+  link in-place, like boolean
+  link step-name, like text
+  link span, like span
+
+task stepping-of
+  take step, like walk-step
+  like expression
+  mark private
+
+  fork test, step.in-place
+    hold back copy-expression(step.by)
+
+  back variable-value(step.step-name, step.span)
+
+# the counter stepped: built fresh at the end of the body and
+# before every `continue` of this loop
+task advance-of
+  take step, like walk-step
+  like statement
+
+  flex plus, make plus
+  flex stepped
+    binary-value plus
+      variable-value(step.counter, step.span)
+      stepping-of(step)
+      step.span
+
+  back assign-statement(variable-value(step.counter, step.span), stepped, step.span)
+
+# A counted walk: `bind base` and `bind head` bound the counter,
+# `bind step` counts by that much, and the loop is the count
+# written out as a `while`
+task counted-walk
+  take state, like mint-state
+  take value, like minted
+  take hooks, like list, like minted
+  take contract, like contract
+  take label, like text
+  take where, like span
+  like list, like statement
+  mark private
+
+  flex held, make some, value
+  flex from, integer-value(0, where)
+
+  sift walk-bound(state, value, 'base')
+    case some
+      link known
+      save from, known
+    case none
+      flex nothing, 0
+
+  flex to, walk-bound(state, value, 'head')
+  flex by, integer-value(1, where)
+
+  sift walk-bound(state, value, 'step')
+    case some
+      link known
+      save by, known
+    case none
+      flex nothing, 0
+
+  # a literal step decides the comparison here; zero never ends,
+  # so it is refused
+  flex literal, make none
+
+  sift by
+    case integer
+      link value, name by-value
+      save literal, make some, by-value
+
+    case unary
+      link op, name by-op
+      link operand, name by-operand
+
+      sift by-op
+        case negate
+          sift by-operand
+            case integer
+              link value, name operand-value
+              flex negated, subtract(0, operand-value)
+              save literal, make some, negated
+            miss flex nothing, 0
+
+        miss flex nothing, 0
+
+    miss flex nothing, 0
+
+  sift literal
+    case some
+      link known
+
+      fork test, is-equal(known, 0)
+        hold
+          refuse state
+            value
+            'a `walk size` with `step 0` never ends: count by a step other than zero'
+
+          back no-statements()
+
+    case none
+      flex nothing, 0
+
+  flex next, hook-named(hooks, 'next', true)
+
+  # the counter is named by a `take` inside `hook next`, or by
+  # one beside the `bind` lines
+  flex binder, make none
+
+  sift next
+    case some
+      link next-hook
+      save binder
+        first-of
+          forms-at
+            make some, next-hook
+            'take'
+
+    case none
+      flex nothing, 0
+
+  sift binder
+    case none
+      save binder, first-of(forms-at(held, 'take'))
+    case some
+      flex nothing, 0
+
+  flex item, text-else(taken-name(binder), 'i')
+
+  sift to
+    case none
+      firm walk-size-hint
+        'write `walk size` with indented `take <index>`, `bind base, 0`, `bind head, <count>`, and `hook next` (or use `walk <list>` with `take <item>`, or `walk test` with `hook test, <cond>` and `hook hold`)'
+
+      push-problem state
+        where
+        'the mint bridge does not build a walk size with no bound yet'
+        make some, walk-size-hint
+
+      back no-statements()
+
+    case some
+      flex nothing, 0
+
+  sift next
+    case none
+      firm walk-size-body-hint
+        'write `walk size` with indented `take <index>`, `bind base, 0`, `bind head, <count>`, and `hook next`'
+
+      push-problem state
+        where
+        'the mint bridge does not build a walk size with no bound yet'
+        make some, walk-size-body-hint
+
+      back no-statements()
+
+    case some
+      flex nothing, 0
+
+  flex bound-value, unit-value(where)
+
+  sift to
+    case some
+      link known
+      save bound-value, known
+    case none
+      flex nothing, 0
+
+  flex next-hook, get(hooks, 0)
+
+  sift next
+    case some
+      link known
+      save next-hook, known
+    case none
+      flex nothing, 0
+
+  # this walk's place among the file's walks, which names its
+  # temporaries
+  flex ordinal, state.walks.count
+  save state.walks.count, add(ordinal, 1)
+
+  # A counter whose name is already a local here gets a name of
+  # its own, unique by the walk's ordinal
+  flex name, item
+
+  fork test, in-scope(state, item)
+    hold
+      save name, '{item}-walk-{ordinal}'
+
+  # the head is read ONCE, before the first turn. A name or a
+  # literal is left in place, a copy of it at each place
+  flex steady, false
+
+  sift bound-value
+    case variable
+      save steady, true
+    case integer
+      save steady, true
+    miss flex nothing, 0
+
+  flex head-name, 'walk-head-{ordinal}'
+
+  # a step that is not a literal is read once too, and the
+  # condition follows its sign
+  flex step-name, 'walk-step-{ordinal}'
+  flex in-place, has-number(literal)
+
+  sift by
+    case variable
+      save in-place, true
+    miss flex nothing, 0
+
+  flex step
+    make walk-step
+      bind counter, name
+      bind by, by
+      bind in-place, in-place
+      bind step-name, step-name
+      bind span, where
+  flex bound-name, head-name
+  flex cond
+    counted-condition(name, bound-value, steady, bound-name, step, literal, where)
+  flex item-binds, make list
+
+  push(item-binds, item)
+
+  flex flow
+    scoped-flow state
+      at
+        make some, next-hook
+        'flow'
+      item-binds
+  flex renamed, flow
+
+  fork test, is-unequal(name, item)
+    hold
+      save renamed, rename-local(flow, item, name)
+
+  flex loop-body, advanced-before-continue(renamed, step, label, false)
+
+  push(loop-body, advance-of(step))
+
+  flex out, make list
+
+  fork test, not(steady)
+    hold
+      push(out, let-statement(head-name, bound-value, false, no-type(), where))
+
+  fork test, not(in-place)
+    hold
+      push(out, let-statement(step-name, by, false, no-type(), where))
+
+  push(out, let-statement(name, from, true, no-type(), where))
+
+  flex looped
+    make while
+      bind cond, cond
+      bind body, loop-body
+      bind must, contract.must
+      bind down, contract.down
+      bind label, label
+      bind span, where
+
+  push(out, looped)
+  back out
+
+task has-number
+  take value, like maybe, like number
+  like boolean
+  mark private
+
+  sift value
+    case some
+      back true
+    case none
+      back false
+
+# the bound at one place: a copy of a name or a literal, else
+# the name it was read into
+task bound-at
+  take bound-value, like expression
+  take steady, like boolean
+  take head-name, like text
+  take where, like span
+  like expression
+  mark private
+
+  fork test, steady
+    hold back copy-expression(bound-value)
+
+  back variable-value(head-name, where)
+
+task counted-condition
+  take name, like text
+  take bound-value, like expression
+  take steady, like boolean
+  take head-name, like text
+  take step, like walk-step
+  take literal, like maybe, like number
+  take where, like span
+  like expression
+  mark private
+
+  flex below, make below
+  flex above, make above
+
+  sift literal
+    case some
+      link known
+
+      fork test, is-above(known, 0)
+        hold
+          back
+            binary-value below
+              variable-value(name, where)
+              bound-at(bound-value, steady, head-name, where)
+              where
+
+      back
+        binary-value above
+          variable-value(name, where)
+          bound-at(bound-value, steady, head-name, where)
+          where
+
+    case none
+      flex both, make both
+      flex either, make either
+      flex rising
+        binary-value(above, stepping-of(step), integer-value(0, where), where)
+      flex under
+        binary-value below
+          variable-value(name, where)
+          bound-at(bound-value, steady, head-name, where)
+          where
+      flex falling
+        binary-value(below, stepping-of(step), integer-value(0, where), where)
+      flex over
+        binary-value above
+          variable-value(name, where)
+          bound-at(bound-value, steady, head-name, where)
+          where
+      flex left, binary-value(both, rising, under, where)
+      flex right, binary-value(both, falling, over, where)
+
+      back binary-value(either, left, right, where)
+
+# A counted walk's `continue` jumps past the step at the end of
+# its body, so every `continue` that belongs to THIS loop steps
+# the counter first: an unnamed one in its own body, and one
+# naming this loop from however deep it sits. An unnamed one
+# inside a nested loop belongs to that loop
+task advanced-before-continue
+  take body, like list, like statement
+  take step, like walk-step
+  take label, like text
+  take nested, like boolean
+  like list, like statement
+
+  flex out, make list
+
+  walk body
+    take one
+
+    sift one
+      case continue
+        link label, name continue-label
+        flex ours, false
+
+        fork test, is-equal(continue-label, '')
+          hold
+            save ours, not(nested)
+          miss
+            save ours
+              and
+                is-unequal(label, '')
+                is-equal(continue-label, label)
+
+        fork test, ours
+          hold
+            push(out, advance-of(step))
+
+        push(out, one)
+
+      case if
+        link branches, name if-branches
+        link otherwise, name if-otherwise
+        link span, name if-span
+        flex branches, make list
+
+        walk if-branches
+          take branch
+          flex rebuilt
+            make statement-branch
+              bind cond, branch.cond
+              bind body, advanced-before-continue(branch.body, step, label, nested)
+
+          push(branches, rebuilt)
+
+        flex otherwise, make none
+
+        sift if-otherwise
+          case some
+            link arms
+            flex advanced, advanced-before-continue(arms, step, label, nested)
+            save otherwise, make some, advanced
+          case none
+            flex nothing, 0
+
+        flex chain
+          make if
+            bind branches, branches
+            bind otherwise, otherwise
+            bind span, if-span
+
+        push(out, chain)
+
+      case match
+        link subject, name match-subject
+        link cases, name match-cases
+        link otherwise, name match-otherwise
+        link span, name match-span
+        flex cases, make list
+        walk match-cases
+          take arm
+          push cases
+            with-arm-body(arm, advanced-before-continue(arm.body, step, label, nested))
+
+        flex otherwise, make none
+
+        sift match-otherwise
+          case some
+            link arms
+            flex advanced, advanced-before-continue(arms, step, label, nested)
+            save otherwise, make some, advanced
+          case none
+            flex nothing, 0
+
+        flex rebuilt
+          make match
+            bind subject, match-subject
+            bind cases, cases
+            bind otherwise, otherwise
+            bind span, match-span
+
+        push(out, rebuilt)
+
+      case guard
+        link body, name guard-body
+        link catch, name guard-catch
+        link span, name guard-span
+        flex caught, make none
+
+        sift guard-catch
+          case some
+            link clause
+            flex clause-body, advanced-before-continue(clause.body, step, label, nested)
+            flex rebuilt-clause
+              make catch-clause
+                bind name, clause.name
+                bind body, clause-body
+                bind span, clause.span
+            save caught, make some, rebuilt-clause
+
+          case none
+            flex nothing, 0
+
+        flex rebuilt
+          make guard
+            bind body, advanced-before-continue(guard-body, step, label, nested)
+            bind catch, caught
+            bind span, guard-span
+
+        push(out, rebuilt)
+
+      # a nested loop: only a `continue` naming this one is this
+      # loop's
+      case while
+        link cond, name while-cond
+        link body, name while-body
+        link span, name while-span
+        link must, name while-must
+        link down, name while-down
+        link label, name while-label
+
+        fork test, is-equal(label, '')
+          hold
+            push(out, one)
+          miss
+            flex musts, make list
+            walk while-must
+              take claim
+              push(musts, claim)
+
+            flex rebuilt
+              make while
+                bind cond, while-cond
+                bind body, advanced-before-continue(while-body, step, label, true)
+                bind must, musts
+                bind down, while-down
+                bind label, while-label
+                bind span, while-span
+
+            push(out, rebuilt)
+
+      case for-each
+        link item, name each-item
+        link index, name each-index
+        link iterable, name each-iterable
+        link body, name each-body
+        link span, name each-span
+        link must, name each-must
+        link label, name each-label
+
+        fork test, is-equal(label, '')
+          hold
+            push(out, one)
+          miss
+            flex musts, make list
+            walk each-must
+              take claim
+              push(musts, claim)
+
+            flex rebuilt
+              make for-each
+                bind item, each-item
+                bind index, each-index
+                bind iterable, each-iterable
+                bind body, advanced-before-continue(each-body, step, label, true)
+                bind must, musts
+                bind label, each-label
+                bind span, each-span
+
+            push(out, rebuilt)
+
+      miss push(out, one)
+
+  back out
+
+# ---- matches ----
+# `fork case, <subject>` with one `case <label>` arm per variant
+task match-of
+  take state, like mint-state
+  take value, like minted
+  like maybe, like statement
+
+  flex held, make some, value
+  flex where, span-of(held)
+
+  sift expression-of(state, first-at(held, 'seed'))
+    case none
+      unhandled(state, value, 'a fork case with no subject')
+      back make none
+
+    case some
+      link subject
+      flex cases, make list
+      flex otherwise, make none
+
+      walk forms-at(held, 'arm')
+        take arm
+        flex arm-held, make some, arm
+        flex raw-label, first-at(arm-held, 'name')
+        flex label, text-of(raw-label)
+        flex literal-type, make none
+
+        sift raw-label
+          case some
+            link lbl-minted
+
+            sift lbl-minted
+              case text
+                link value, name lbl-text
+                link span, name lbl-span
+                link node, name lbl-node
+
+                sift lbl-node
+                  case some
+                    link text-node
+
+                    sift text-node
+                      case text
+                        walk parts
+                          take part
+
+                          sift part
+                            case interpolation
+                              refuse state
+                                arm
+                                'a `case` pattern must be a plain literal, not an interpolated text'
+                            miss flex nothing, 0
+
+                      miss flex nothing, 0
+
+                  case none
+                    flex nothing, 0
+
+                save literal-type, make some, string-type()
+
+              case number
+                link value, name lbl-num
+                link decimal, name lbl-decimal
+
+                fork test, lbl-decimal
+                  hold
+                    save literal-type, make some, float-type()
+                  miss
+                    save literal-type, make some, number-type()
+
+              miss flex nothing, 0
+
+          case none
+            flex nothing, 0
+
+        # a leading run of `link <field>`,
+        # `link <field>, name <local>`, or
+        # `link <field1>, <field2>, ...` lines selects or
+        # renames variant fields
+        flex binds, make list
+        flex bind-fields, make list
+        flex bind-spans, make list
+
+        walk at(arm-held, 'link')
+          take link-form
+          flex link-held, make some, link-form
+          flex field-name
+            text-else(word-at(link-held, 'name'), text-else(text-of(link-held), ''))
+          flex alias-name, text-else(word-at(link-held, 'alias'), '')
+          flex local-name, field-name
+
+          fork test, is-unequal(alias-name, '')
+            hold
+              save local-name, alias-name
+
+          fork test, is-unequal(field-name, '')
+            hold
+              push(binds, local-name)
+              push(bind-fields, field-name)
+              push(bind-spans, span-of(link-held))
+
+          walk at(link-held, 'extra')
+            take extra-item
+            flex extra-held, make some, extra-item
+            flex extra-name, text-else(text-of(extra-held), '')
+
+            fork test, is-unequal(extra-name, '')
+              hold
+                push(binds, extra-name)
+                push(bind-fields, extra-name)
+                push(bind-spans, span-of(extra-held))
+
+        flex body, scoped-flow(state, at(arm-held, 'flow'), binds)
+
+        # `like` lines under the arm are the arguments of the
+        # type it names, which an arm over an `unknown` tests
+        # for
+        flex args, make list
+
+        walk at(arm-held, 'like')
+          take like-form
+          flex argument, free-unknown-type()
+
+          sift
+            type-of state, make some, like-form
+            case some
+              link known
+              save argument, known
+            case none
+              flex nothing, 0
+
+          push(args, argument)
+
+        sift label
+          case none
+            # `miss` (or legacy `hook miss`) is the catch-all,
+            # and a second one is two answers for the same cases
+            flex kind, word-at(arm-held, 'kind')
+
+            fork test
+              and
+                is-defined(kind)
+                not(is-named(kind, 'miss'))
+              hold
+                flex kind-text, text-else(kind, '')
+
+                refuse state
+                  arm
+                  '`hook {kind-text}` is not an arm of a `sift`, whose arms are `case <name>` and one `miss` for every case they do not list'
+              miss
+                sift otherwise
+                  case some
+                    refuse state
+                      arm
+                      'this match has two `miss` arms, and one answers every case the others do not list'
+                  case none
+                    flex nothing, 0
+
+            save otherwise, make some, body
+
+          case some
+            link known
+
+            sift otherwise
+              case some
+                push-problem state
+                  span-of(make some, arm)
+                  'unreachable `case {known}` arm after `miss`: the `miss` arm above already catches every remaining case'
+                  make some, 'move `case {known}` above `miss`, or remove it'
+              case none
+                flex nothing, 0
+
+            flex arm-type, arm-type-of(known, args)
+
+            sift literal-type
+              case some
+                link lit-ty
+
+                fork test, is-above(args.length, 0)
+                  hold
+                    refuse state
+                      arm
+                      'a literal `case` arm cannot carry `like` type arguments'
+
+                save arm-type, make some, lit-ty
+
+              case none
+                flex nothing, 0
+
+            flex entry
+              make match-case
+                bind label, known
+                bind body, body
+                bind binds, binds
+                bind bind-fields, bind-fields
+                bind bind-spans, bind-spans
+                bind type, arm-type
+
+            push(cases, entry)
+
+      flex built
+        make match
+          bind subject, subject
+          bind cases, cases
+          bind otherwise, otherwise
+          bind span, where
+
+      back make some, built
+
+task arm-type-of
+  take label, like text
+  take args, like list, like type
+  like maybe, like type
+  mark private
+
+  fork test, is-equal(args.length, 0)
+    hold back make none
+
+  fork test, is-equal(label, 'list')
+    hold
+      flex element, get(args, 0)
+      flex listed, make array, bind element, element
+
+      back make some, listed
+
+  fork test, is-equal(label, 'hash')
+    hold
+      flex key, get(args, 0)
+      flex mapped-value, free-unknown-type()
+
+      fork test, is-above(args.length, 1)
+        hold
+          save mapped-value, get(args, 1)
+
+      flex mapped
+        make map
+          bind key, key
+          bind value, mapped-value
+
+      back make some, mapped
+
+  flex named
+    make named
+      bind name, label
+      bind args, args
+
+  back make some, named
+
+# ---- constants ----
+# `host x, <value>` is a constant, and a value-less `host` with
+# a foreign `name <X>` an ambient host global. `host(` with the
+# parenthesis straight after the word is a CALL to a task named
+# `host`
+task constant-of
+  take state, like mint-state
+  take value, like minted
+  like list, like statement
+
+  flex held, make some, value
+  flex where, span-of(held)
+  flex name-word, word-at(held, 'name')
+
+  sift binding-call-if-paren(state, value, 'host', where)
+    case some
+      link call-statements
+      back call-statements
+    case none
+      flex nothing, 0
+
+  sift name-word
+    case none
+      unhandled(state, value, 'a host with no name')
+      back no-statements()
+    case some
+      flex nothing, 0
+
+  flex name, text-else(name-word, '')
+
+  fork test, and(state.in-body, in-scope(state, name))
+    hold
+      refuse state
+        value
+        '`host {name}` declares a constant named `{name}`, and `{name}` is already bound here. To call a task named `host`, write `host({name}, ...)` or `call host` over its arguments. To change `{name}`, write `save {name}`'
+
+      back no-statements()
+
+  fork test, and(state.in-body, state.host-task)
+    hold
+      refuse state
+        value
+        'this file has a task named `host`, so `host {name}` reads both as a constant and as a call. Write `host({name}, ...)` or `call host` for the call, or `flex {name}` for a local'
+
+      back no-statements()
+
+  fork test, state.in-body
+    hold
+      save state.bound.{name}, true
+      save state.fixed.{name}, true
+      save state.local-scope.{name}, true
+    miss
+      save state.bound.{name}, true
+      save state.module-fixed.{name}, true
+
+  flex seed, first-at(held, 'seed')
+  flex declared, type-of(state, first-at(held, 'like'))
+
+  # `host document, name <document>`: the seed is the
+  # foreign-name annotation, not a value
+  fork test
+    and
+      is-form-named(seed, 'seed-call-open')
+      is-named(word-at(seed, 'name'), 'name')
+    hold
+      flex foreign, text-else(word-at(seed, 'seed'), name)
+      flex ambient
+        make let
+          bind name, name
+          bind init, unit-value(where)
+          bind mutable, false
+          bind foreign, foreign
+          bind type, declared
+          bind span, where
+
+      back one-statement(ambient)
+
+  # A `host` whose children are more `host` lines is an
+  # anonymous record. Otherwise delegate to shared
+  # `initializer-of` (handling scalars, singletons under
+  # `like list`, and multiline list rows identically to `firm`
+  # and `flex`).
+  flex nested, forms-at(held, 'host')
+  flex init, unit-value(where)
+
+  fork test, is-above(nested.length, 0)
+    hold
+      save init, anonymous-record(state, nested, where)
+    miss
+      sift initializer-of(state, value, declared, where)
+        case some
+          link built-init
+          save init, built-init
+        case none
+          flex nothing, 0
+
+  # With no `like`, the constant's type is the one its LITERAL
+  # names
+  sift declared
+    case none
+      save declared, literal-type-of(init)
+    case some
+      flex nothing, 0
+
+  back one-statement(let-statement(name, init, false, declared, where))
+
+task some-type
+  take value, like type
+  like maybe, like type
+  mark private
+
+  back make some, value
+
+task is-array-type
+  take value, like maybe, like type
+  like boolean
+  mark private
+
+  sift value
+    case some
+      link known
+
+      sift known
+        case array
+          back true
+        miss back false
+
+    case none
+      back false
+
+# ---- tasks ----
+# one `take` line (single `take x, like T` or grouped same-type
+# `take a, b, like T`) lowered into one or more identical
+# `function-param` entries
+task params-of
+  take state, like mint-state
+  take take-form, like minted
+  take owner, like maybe, like text
+  take positional, like boolean
+  like list, like function-param
+
+  flex out, make list
+  flex first, param-of(state, take-form, owner, positional)
+
+  push(out, first)
+
+  flex held, make some, take-form
+  flex extras, at(held, 'extra')
+
+  fork test, is-equal(extras.length, 0)
+    hold back out
+
+  fork test, first.rest
+    hold
+      refuse state
+        take-form
+        'grouped `take` parameters cannot carry `mark rest`; write the rest parameter on its own final `take` line'
+
+  fork test, has-expression(first.fallback)
+    hold
+      refuse state
+        take-form
+        'grouped `take` parameters cannot carry a `fall` default; write each defaulted parameter on its own `take` line'
+
+  walk extras
+    take extra-item
+    flex extra-held, make some, extra-item
+    flex extra-name, text-else(text-of(extra-held), '')
+
+    fork test, is-unequal(extra-name, '')
+      hold
+        flex extra-span, span-of(extra-held)
+        flex entry
+          make function-param
+            bind name, extra-name
+            bind type, first.type
+            bind refine, first.refine
+            bind width, first.width
+            bind optional, first.optional
+            bind fallback, first.fallback
+            bind positional, positional
+            bind span, make some, extra-span
+
+        push(out, entry)
+
+  back out
+
+# one `take` line: its name, declared type, `need false`
+# (optional) and `fall <value>` (default)
+task param-of
+  take state, like mint-state
+  take take-form, like minted
+  take owner, like maybe, like text
+  take positional, like boolean
+  like function-param
+
+  flex held, make some, take-form
+  flex name, text-else(word-at(held, 'name'), '')
+  flex declared
+    with-head-args state
+      with-outer-takes(state, type-of(state, first-at(held, 'like')), take-form)
+      take-form
+
+  refuse-sibling-likes(state, take-form, declared)
+
+  # a form's method takes its own form as `self` when nothing
+  # else is written
+  flex param-type, declared
+
+  sift declared
+    case none
+      fork test
+        and
+          is-defined(owner)
+          and(not(is-named(owner, '')), is-equal(name, 'self'))
+        hold
+          save param-type, state.self-type
+
+    case some
+      flex nothing, 0
+
+  flex like-value, first-at(held, 'like')
+  flex need, need-word(held)
+
+  sift need
+    case none
+      save need, need-word(like-value)
+    case some
+      flex nothing, 0
+
+  flex fall, first-at(held, 'fall')
+
+  sift fall
+    case none
+      save fall, first-at(like-value, 'fall')
+    case some
+      flex nothing, 0
+
+  flex fallback, expression-of(state, fall-value(fall))
+
+  # a parameter with a default is optional too
+  flex optional
+    or
+      is-named(need, 'false')
+      has-expression(fallback)
+
+  # `like natural-number` refines the number to the naturals
+  flex refine, make none
+
+  fork test, is-named(word-at(like-value, 'name'), 'natural-number')
+    hold
+      flex natural, make natural
+      save refine, make some, natural
+
+  # `like u8` and the other width aliases are a `number`, the
+  # width kept so a literal outside it is refused
+  flex width, ''
+
+  sift like-value
+    case some
+      flex word, text-of(like-value)
+
+      sift word
+        case none
+          save word, word-at(like-value, 'name')
+        case some
+          flex nothing, 0
+
+      sift word
+        case some
+          link known
+
+          fork test, is-width-word(known)
+            hold
+              save width, known
+        case none
+          flex nothing, 0
+
+    case none
+      flex nothing, 0
+
+  flex param-span, span-of(held)
+  flex is-rest, marked(take-form, 'rest')
+
+  back
+    make function-param
+      bind name, name
+      bind type, param-type
+      bind refine, refine
+      bind width, width
+      bind optional, optional
+      bind fallback, fallback
+      bind positional, positional
+      bind span, make some, param-span
+      bind rest, is-rest
+
+task has-expression
+  take value, like maybe, like expression
+  like boolean
+  mark private
+
+  sift value
+    case some
+      back true
+    case none
+      back false
+
+# The line of a `note private` on a task that does not also say
+# `mark private`: the old spelling, warned and honored
+task private-note-of
+  take value, like minted
+  like maybe, like span
+
+  flex held, make some, value
+
+  walk forms-at(held, 'mark')
+    take mark-form
+
+    fork test
+      is-named
+        word-at
+          make some, mark-form
+          'kind'
+        'private'
+      hold back make none
+
+  walk at(held, 'note')
+    take note-form
+    flex noted, make some, note-form
+    fork test
+      or
+        is-named(text-of(noted), 'private')
+        is-named(word-at(noted, 'text'), 'private')
+      hold
+        flex line, span-of(noted)
+        back make some, line
+
+  back make none
+
+task function-of
+  take state, like mint-state
+  take value, like minted
+  like list, like statement
+
+  back function-built(state, value, make none)
+
+# A task as a function statement. `default-of`, a mask's name,
+# builds the task as that mask's DEFAULT (compile/ minting.tree,
+# `mask`): no `method`, and the mask's self parameter needs the
+# mask
+task function-built
+  take state, like mint-state
+  take value, like minted
+  take default-of, like maybe, like text
+  like list, like statement
+
+  flex held, make some, value
+
+  sift word-at(held, 'name')
+    case none
+      # a top-level `task` with no name builds nothing
+      back no-statements()
+    case some
+      flex nothing, 0
+
+  flex bare, text-else(word-at(held, 'name'), '')
+  flex owner, state.owner
+  flex name, bare
+
+  sift owner
+    case some
+      link known
+      save name, '{known}_{bare}'
+    case none
+      flex nothing, 0
+
+  # `take <name>` is callable by position or by name,
+  # `slot <name>` POSITIONAL ONLY
+  flex params, make list
+
+  walk forms-at(held, 'take')
+    take take-form
+
+    walk params-of(state, take-form, owner, false)
+      take entry
+      push(params, entry)
+
+  walk forms-at(held, 'slot')
+    take slot-form
+    push(params, param-of(state, slot-form, owner, true))
+
+  # A `free x, like T` inside the body supplies the TASK's
+  # result type when the task declares none (quirk 3)
+  flex freed, make none
+
+  walk at(held, 'flow')
+    take step
+    flex stepped, make some, step
+    fork test
+      and
+        is-form-named(stepped, 'free')
+        has-minted(first-at(stepped, 'like'))
+      hold
+        save freed, stepped
+
+        halt
+
+  flex result, type-of(state, first-at(held, 'like'))
+
+  sift result
+    case none
+      sift freed
+        case some
+          save result, type-of(state, first-at(freed, 'like'))
+        case none
+          flex nothing, 0
+
+    case some
+      flex nothing, 0
+
+  # `like u8` and `like natural-number` on the result, kept as a
+  # parameter's width/refinement is
+  flex result-width, ''
+  flex result-like, first-at(held, 'like')
+
+  sift result-like
+    case some
+      flex result-word, text-of(result-like)
+
+      sift result-word
+        case none
+          save result-word, word-at(result-like, 'name')
+        case some
+          flex nothing, 0
+
+      sift result-word
+        case some
+          link known
+
+          fork test
+            or
+              is-width-word(known)
+              is-equal(known, 'natural-number')
+            hold
+              save result-width, known
+
+        case none
+          flex nothing, 0
+
+    case none
+      flex nothing, 0
+
+  # a function body is its own scope: a `save` inside it
+  # declares, whatever the enclosing body has bound
+  flex enclosing, state.declared
+  flex outer, state.bound
+  flex enclosing-fixed, state.fixed
+  flex enclosing-local, state.local-scope
+  flex enclosing-body, state.in-body
+  flex own, make hash
+  flex own-local, make hash
+
+  walk params
+    take param
+    save own.{param.name}, true
+    save own-local.{param.name}, true
+
+  save state.declared, own
+  save state.bound, make hash
+  save state.fixed, make hash
+  save state.local-scope, own-local
+  save state.in-body, true
+
+  # `task read-synchronously, name <read-file>` annotates the
+  # task with its host name: not a body statement
+  flex written, make list
+
+  walk body-steps(state, value)
+    take step
+    flex stepped, make some, step
+    fork test
+      not
+        and(is-form-named(stepped, 'seed-call-open'), is-named(word-at(stepped, 'name'), 'name'))
+      hold
+        push(written, step)
+
+  # A LEADING RUN of childless `halt <form>` lines is a BOUND on
+  # what the task may raise, not a raise
+  flex raises, make list
+  flex first-step, 0
+
+  walk test
+    hook test, is-below(first-step, written.length)
+    hook hold
+      flex step, get(written, first-step)
+      flex stepped, make some, step
+      flex mode, make none
+
+      fork test, is-form-named(stepped, 'halt')
+        hold
+          save mode, word-at(stepped, 'mode')
+
+      sift mode
+        case none
+          halt
+
+        case some
+          link known
+
+          fork test
+            or
+              is-halt-word(known)
+              or(is-above(at(stepped, 'seed').length, 0), or(is-above(at(stepped, 'bind').length, 0), or(is-above(at(stepped, 'take').length, 0), is-above(at(stepped, 'flow').length, 0))))
+            hold halt
+
+          push(raises, known)
+
+          save first-step, add(first-step, 1)
+
+  flex steps, make list
+  flex position, 0
+
+  walk written
+    take step
+
+    fork test, is-minimum(position, first-step)
+      hold
+        push(steps, step)
+
+    save position, add(position, 1)
+
+  flex body, flow-of(state, steps)
+
+  fork test
+    and
+      is-above(forms-at(held, 'fall').length, 0)
+      and(is-equal(at(held, 'flow').length, 0), is-equal(body.length, 1))
+    hold
+      flex only-step, get(body, 0)
+
+      sift only-step
+        case expression
+          link expr
+          link span, name expr-span
+          flex ret-stmt
+            make statement.return
+              bind value, make some, expr
+              bind span, expr-span
+          save body, make list
+
+          push(body, ret-stmt)
+
+        miss save only-step, only-step
+
+  # the contract is read with the parameters in scope, which is
+  # where its claims are stated
+  flex contract, contract-of(state, value)
+  save state.declared, enclosing
+  save state.bound, outer
+  save state.fixed, enclosing-fixed
+  save state.local-scope, enclosing-local
+  save state.in-body, enclosing-body
+  flex generics, make list
+
+  sift state.owner-params
+    case some
+      link owner-params
+
+      walk owner-params
+        take param-name
+        flex need-name, mask-need(default-of, param-name, '')
+        flex owner-bounds, make list
+
+        fork test, is-unequal(need-name, '')
+          hold
+            flex bound-args, make list
+            flex b
+              make trait-bound
+                bind mask, need-name
+                bind args, bound-args
+
+            push(owner-bounds, b)
+
+        flex generic
+          make generic-param
+            bind name, param-name
+            bind need, need-name
+            bind bounds, owner-bounds
+
+        push(generics, generic)
+
+    case none
+      flex nothing, 0
+
+  walk forms-at(held, 'head')
+    take head-form
+    push(generics, generic-from-head(state, head-form, default-of))
+
+  refuse-nested-tasks(state, value)
+
+  # every `mark` word on a task is one something reads
+  walk forms-at(held, 'mark')
+    take mark-form
+    flex marking, make some, mark-form
+
+    refuse-task-mark(state, marking, word-at(marking, 'kind'))
+
+  walk at(held, 'note')
+    take note-form
+    flex note-held, make some, note-form
+    flex word, make none
+
+    sift first-at(note-held, 'text')
+      case some
+        link written-word
+
+        sift written-word
+          case word
+            link value, name word-value
+            save word, make some, word-value
+          miss flex nothing, 0
+
+      case none
+        flex nothing, 0
+
+    refuse-task-mark(state, note-held, word)
+
+  flex method, make none
+
+  sift owner
+    case some
+      link known
+      flex owning
+        make method-of
+          bind form, known
+          bind name, bare
+      save method, make some, owning
+
+    case none
+      flex nothing, 0
+
+  # a mask's default carries no `method`
+  sift default-of
+    case some
+      save method, make none
+    case none
+      flex nothing, 0
+
+  flex twin-meta, twin-info-of(value, 'mark')
+  flex task-capabilities, make list
+
+  walk forms-at(held, 'need')
+    take need-form
+    flex need-held, make some, need-form
+    flex cap-text, text-else(word-at(need-held, 'capability'), '')
+
+    fork test, is-equal(cap-text, '')
+      hold
+        save cap-text, text-else(text-of(first-at(need-held, 'capability')), '')
+
+    fork test, is-unequal(cap-text, '')
+      hold
+        push(task-capabilities, cap-text)
+
+  fork test, marked(value, 'arithmetic')
+    hold
+      push(task-capabilities, 'arithmetic')
+
+  fork test, marked(value, 'deterministic')
+    hold
+      push(task-capabilities, 'deterministic')
+
+  flex built
+    make function
+      bind name, name
+      bind params, params
+      bind body, body
+      bind deprecated, marked(value, 'deprecated')
+      bind result, result
+      bind result-width, result-width
+      bind generics, generics
+      bind raises, raises
+      bind have, contract.have
+      bind must, contract.must
+      bind down, contract.down
+      bind async, or(marked(value, 'async'), waits-true(value))
+      bind private, marked(value, 'private')
+      bind private-note, private-note-of(value)
+      bind roam, marked(value, 'roam')
+      bind method, method
+      bind span, span-of(held)
+      bind simp, marked(value, 'simp')
+      bind twin-name, twin-meta.name
+      bind twin-sort, twin-meta.sort
+      # a worker entry (ruling 1747)
+      bind worker, marked(value, 'worker')
+      bind declared-pure, marked(value, 'pure')
+      bind declared-capabilities, task-capabilities
+      bind declared-unsafe, marked(value, 'unsafe')
+
+  back one-statement(built)
+
+# `mark twin, name <target>, bind sort, additive|dual` metadata
+# read from site `<mark>` or `<attr>`
+form twin-info
+  link name, like text
+  link sort, like text
+
+task twin-info-of
+  take value, like minted
+  take site-name, like text
+  like twin-info
+
+  flex out-name, ''
+  flex out-sort, ''
+  flex held, make some, value
+
+  walk forms-at(held, site-name)
+    take mark-form
+    flex marking, make some, mark-form
+    fork test, is-equal(text-else(word-at(marking, 'kind'), ''), 'twin')
+      hold
+        flex nm, text-else(word-at(first-at(marking, 'name'), 'name'), '')
+
+        fork test, is-unequal(nm, '')
+          hold
+            save out-name, nm
+
+        walk forms-at(marking, 'bind')
+          take bind-form
+          flex bh, make some, bind-form
+          fork test, is-equal(text-else(word-at(bh, 'key'), ''), 'sort')
+            hold
+              flex raw-v, first-at(bh, 'value')
+              flex v-text, text-else(text-of(raw-v), '')
+
+              fork test, is-equal(v-text, '')
+                hold
+                  save v-text, text-else(word-at(raw-v, 'name'), '')
+
+              fork test, is-unequal(v-text, '')
+                hold
+                  save out-sort, v-text
+
+        fork test, is-equal(out-sort, '')
+          hold
+            save out-sort, 'additive'
+
+  back
+    make twin-info
+      bind name, out-name
+      bind sort, out-sort
+
+# whether a declaration carries `mark <wanted>` at the given
+# site (`<mark>` or `<attr>`)
+task has-site-mark
+  take value, like minted
+  take site-name, like text
+  take wanted, like text
+  like boolean
+
+  walk
+    forms-at
+      make some, value
+      site-name
+    take mark-form
+
+    fork test
+      is-equal
+        text-else
+          word-at
+            make some, mark-form
+            'kind'
+          ''
+        wanted
+      hold back true
+
+  back false
+
+# read one `head` into a `generic-param`, preserving multiple
+# `need` bounds (with optional type args) and `mark` modes
+task generic-from-head
+  take state, like mint-state
+  take head-form, like minted
+  take default-of, like maybe, like text
+  like generic-param
+
+  flex headed, make some, head-form
+  flex generic-name, text-else(word-at(headed, 'name'), '')
+  flex index-name, text-else(word-at(first-at(headed, 'like'), 'name'), '')
+  flex bounds, make list
+  flex first-need, ''
+
+  walk forms-at(headed, 'need')
+    take need-form
+    flex needed, make some, need-form
+    flex mask-name, text-else(word-at(needed, 'name'), '')
+
+    fork test, is-unequal(mask-name, '')
+      hold
+        fork test, is-equal(first-need, '')
+          hold
+            save first-need, mask-name
+
+        flex need-args, make list
+
+        walk forms-at(needed, 'like')
+          take arg-form
+
+          sift
+            type-of state, make some, arg-form
+            case some
+              link arg-type
+              push(need-args, arg-type)
+            case none
+              flex nothing, 0
+
+        flex b
+          make trait-bound
+            bind mask, mask-name
+            bind args, need-args
+
+        push(bounds, b)
+
+  flex need-text, mask-need(default-of, generic-name, first-need)
+
+  fork test
+    and
+      is-unequal(need-text, '')
+      is-equal(bounds.length, 0)
+    hold
+      flex bound-args, make list
+      flex b
+        make trait-bound
+          bind mask, need-text
+          bind args, bound-args
+
+      push(bounds, b)
+
+  flex mode, ''
+
+  walk forms-at(headed, 'mark')
+    take mark-form
+    flex mk
+      text-else
+        word-at
+          make some, mark-form
+          'kind'
+        ''
+
+    fork test
+      or
+        is-equal(mk, 'out')
+        or(is-equal(mk, 'semi-out'), is-equal(mk, 'hold'))
+      hold
+        save mode, mk
+
+  fork test
+    and
+      is-equal(mode, 'hold')
+      is-equal(index-name, '')
+    hold
+      save index-name, 'hold'
+
+  back
+    make generic-param
+      bind name, generic-name
+      bind need, need-text
+      bind index, index-name
+      bind bounds, bounds
+      bind mode, mode
+
+bind float-to-number
+  take value, like float
+  like number
+
+  case node
+    role typescript
+      Math.trunc({value})
+  case browser
+    role typescript
+      Math.trunc({value})
+  case rust
+    role rust
+      (({value}) as i64)
+  case swift
+    role swift
+      Int({value})
+  case kotlin
+    role kotlin
+      ({value}).toLong()
+
+# read `mark priority, bind priority, <number>` (or
+# `bind value, <number>`) on a `suit` or `wear`; 0 when absent
+task priority-of
+  take value, like minted
+  like number
+
+  flex held, make some, value
+
+  walk forms-at(held, 'mark')
+    take mark-form
+    flex marking, make some, mark-form
+    fork test, is-equal(text-else(word-at(marking, 'kind'), ''), 'priority')
+      hold
+        walk forms-at(marking, 'bind')
+          take bind-form
+
+          sift
+            first-at
+              make some, bind-form
+              'value'
+
+            case some
+              link val
+
+              sift val
+                case number
+                  link value, name num
+                  back float-to-number(num)
+                miss flex nothing, 0
+
+            case none
+              flex nothing, 0
+
+  back 0
+
+# the need of a generic: a mask's self parameter in a default
+# needs the mask, every other keeps its own
+task mask-need
+  take default-of, like maybe, like text
+  take name, like text
+  take own, like text
+  like text
+  mark private
+
+  sift default-of
+    case some
+      link mask-name
+
+      fork test, is-equal(name, mask-self())
+        hold back mask-name
+    case none
+      flex nothing, 0
+
+  back own
+
+task refuse-task-mark
+  take state, like mint-state
+  take marking, like maybe, like minted
+  take kind, like maybe, like text
+  mark private
+
+  sift kind
+    case some
+      link known
+
+      fork test, is-task-mark(known)
+        hold back
+
+      fork test, is-file-mark(known)
+        hold
+          push-problem state
+            span-of(marking)
+            '`mark {known}` marks a file, not a task: write it unindented at the top level of the file'
+            make none
+
+          back
+
+      push-problem state
+        span-of(marking)
+        '`mark {known}` is not a mark a task takes. The marks are async, private, roam, open, unsafe, deprecated, worker, pure, arithmetic, deterministic'
+        make none
+
+    case none
+      flex nothing, 0

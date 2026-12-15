@@ -1,0 +1,1514 @@
+# `term test --env rust|swift|kotlin`: a project's tests run on
+# a native backend.
+#
+# A test file builds for every backend, and a test that holds on
+# node and not on Rust is a defect nobody sees until the program
+# ships there. Each test file is built on the backend with one
+# more task beside its tests, the REPORT, which calls each test
+# in order inside a guard and answers one letter per test: `P`
+# it held, `F` it did not, `E` it raised. The program is built
+# exactly as `term make --emit <env> --build` builds one
+# (call/code/native-build.ts), with the same main, and run as a
+# child reporting to a file (decision 022 T5,
+# call/code/test-run-words.tree `report-text`).
+#
+# The report is a module of its own under the project's
+# `.base/`, loading the test file, so a lean test file is read
+# lean and the report is read as it is written. The resolver
+# hands it the test file as `term test` rewrote it (its `test`
+# blocks made tasks), since the file on disk still has them.
+#
+# Ported from deck/command/code/test-native.ts
+# (term-cli-in-term-0019). The compiler and the native prelude
+# go through their Term ports
+# (@term/compiler/compile/program/entry,
+# compile/runtime-prelude, compile/native-env,
+# compile/swift-program, package-paths-disk and
+# work/build/project-search, item term-self-host-001-2015). The
+# disk, the paths and the `which` children go through @term/base
+# (item 1744). The project resolver and the cache folder are the
+# build and cache lanes' ports, loaded since
+# term-cli-in-term-0065.
+load @term/base/list
+  find list
+  find join
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/truth
+  find is-truthy
+
+load @term/base/json
+  find get-field, name json-field
+  find is-null, name json-is-null
+  find make-object, name json-object
+  find set-field, name json-set
+  find from-text, name json-from-text
+
+load @term/base/text
+  find starts-with
+  find ends-with
+  find substring
+  find rune-count
+  find rune-code-at
+  find split
+  find trim
+  find contains
+
+load @term/base/path
+  find join, name join-path
+  find directory
+  find file-name, name path-file-name
+  find relative-path
+
+load @term/base/environment
+  find variable
+  find has-variable
+
+load @term/base/file/blocking
+  find exists
+  find read, name read-path
+  find stat
+  find resolve-real
+  find rename-path
+  find write-path
+
+load @term/command/work/small/tool-asking
+  find has-on-path
+
+load @term/base/file/create
+  find make-folder
+  find write-new
+
+load @term/base/file/remove
+  find remove-all
+
+load @term/base/process/current
+  find read, name own-process
+
+load @term/base/process/probe
+  find is-alive
+
+load @term/base/process/run
+  find run, name run-command
+
+load @term/base/time
+  find now-instant
+
+# the Swift, Rust and Kotlin emitters, where compile/swift.ts
+# was docked until term-self-host-001-0960 and compile/rust.ts
+# and compile/kotlin.ts until term-self-host-001-1008: handed
+# the wake the compile made and one program, as the faces handed
+# them. The Rust and Kotlin emitters take a `fail` slot that
+# declares `halt failure`, and are handed one that halts, as the
+# faces' fail threw (decision 086 rule 3, ruling 0979)
+load @term/compiler/compile/swift/program
+  find emit-swift
+  find swift-map-text
+  find swift-list-text
+
+load @term/compiler/compile/rust/program
+  find emit-rust
+
+load @term/compiler/compile/kotlin/program
+  find emit-kotlin
+
+load @term/compiler/compile/program/warnings
+  find wake-group
+
+load @term/compiler/parser/diagnostic
+  find diagnostic
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find parse-result
+
+load @term/compiler/compile/node
+  find statement
+  find twin
+
+load @term/compiler/compile/rolling
+  find roll-deck
+
+load @term/compiler/compile/loading
+  find source, name module-source
+  find load-how
+  find walked-module
+
+load @term/compiler/compile/cache/store
+  find compile-cache
+
+load @term/compiler/ir/selection
+  find task-choice
+
+load @term/compiler/compile/program/entry
+  find compile-request
+  find compile-result
+  find caller-hands
+  find compile-text
+
+load @term/compiler/compile/runtime-prelude
+  find native-prelude
+
+load @term/compiler/compile/native-env
+  find native-env-of
+
+load @term/compiler/package/paths-disk
+  find read-file-on-disk
+
+load @term/command/work/build/project/search
+  find running-stdlib-base
+
+load @term/compiler/term/hash
+  find hash-text
+
+load ./running
+  find test-run
+  find test-result
+  find listed-test
+
+load @term/command/test/run-words
+  find report-name
+  find report-test
+  find report-text
+  find settle-report
+  find settled-test
+  find skip-reason
+  find labeled-case
+  find case-matches
+
+load ./report-running
+  find run-reported
+  find run-reported-with-environment
+  find environment-pair
+
+load ../build/project/resolving
+  find make-project-resolver
+  find source, name resolved-source
+
+load ../build/deck-finding
+  find deck-place
+
+load ../build/host-faces
+  find face-project-resolver
+
+load ../cache/compile-store
+  find project-cache-dir
+  find process-cache
+  find process-parse
+
+load ../cache/node-compile-cache
+  find compile-cache-state
+  find compile-cache-clean
+
+# the native build: the native lane's port of native-build.ts
+# (work/native/building.tree), where it was docked until
+# term-cli-in-term-0069
+load ../native/building
+  find build-native-typed
+  find native-build-ask
+
+# the backends this command runs a project's tests on (the
+# original's NATIVE_TEST_ENVS)
+task native-test-envs
+  like list, like text
+
+  flex envs, make list
+
+  envs.push('rust')
+  envs.push('swift')
+  envs.push('kotlin')
+
+  back envs
+
+# Shared Cargo target directory for native Rust test builds
+# across all leased slots so dependencies and `term_runtime`
+# compile once per project (or once globally when
+# `CARGO_TARGET_DIR` is set).
+task native-test-cargo-target-dir
+  take work, like text
+  like text
+
+  fork test, has-variable('CARGO_TARGET_DIR')
+    hold
+      firm env-dir, trim(variable('CARGO_TARGET_DIR'))
+
+      fork test, is-unequal(env-dir, '')
+        hold back env-dir
+
+  back join-path(work, 'target')
+
+# Default Rust build profile for `term test --env rust`: fast
+# incremental `dev` unless `TERM_RUST_PROFILE=release` is
+# explicitly requested.
+task native-test-rust-profile
+  like text
+
+  fork test, has-variable('TERM_RUST_PROFILE')
+    hold
+      firm env-profile, trim(variable('TERM_RUST_PROFILE'))
+
+      fork test, is-equal(env-profile, 'release')
+        hold back 'release'
+
+  back 'dev'
+
+# what `term test` (test-command.tree) hands a file's native run
+form native-ask
+  link root, like text
+  link file, like text
+  link text, like text
+  link source, like text
+  link tests, like list, like listed-test
+  link env, like text
+  link role-of, like dynamic
+  link lean-of, like dynamic
+  link deck-of, like dynamic
+  link limit, like number
+  # what `--case` said, the empty text for nothing
+  link chosen, like text, fall ''
+  # the run's pool turn, as `run-ask` has it: called once the
+  # file is built, it answers the run slot, whose folder the
+  # program is built in
+  link gate
+    like task
+      mark async
+      like number
+  # deterministic simulation environment variables injected into
+  # the test child
+  link simulation-environment, like list, like environment-pair
+    need false
+  # run native test child in a deterministic virtual world
+  link deterministic, like boolean
+    need false
+
+# a failing `want`'s report note as
+# `^want:(\d+)(?: sampled at (.*))?$` reads it: the line it
+# names, and where it was sampled, the empty text for nowhere
+form want-note
+  link line, like number
+  link at, like text
+
+# ---- the compiler and prelude Term entries for native tests (item
+# term-self-host-001-2015) ----
+task text-or-empty, mark private
+  take value, like unknown
+  like text
+
+  sift value
+    case text
+      back value
+    miss back ''
+
+task boolean-or-false, mark private
+  take value, like unknown
+  like boolean
+
+  sift value
+    case boolean
+      back value
+    miss back false
+
+task host-lookup-of, mark private
+  take value, like dynamic
+  like task
+    take path, like text
+    like unknown
+
+  back value
+
+bind call-text-lookup
+  take lookup, like dynamic
+  take path, like text
+  like text
+
+  case node
+    role typescript
+      (typeof {lookup}({path}) === "string" ? {lookup}({path}) : "")
+  case browser
+    role typescript
+      (typeof {lookup}({path}) === "string" ? {lookup}({path}) : "")
+  case rust
+    role rust
+      if let Some(f) = ({lookup}).downcast_ref::<std::rc::Rc<dyn Fn(String) -> std::rc::Rc<dyn std::any::Any>>>() {
+        let v = f(({path}).clone());
+        v.downcast_ref::<String>().cloned().unwrap_or_default()
+      } else if let Some(f) = ({lookup}).downcast_ref::<std::rc::Rc<dyn Fn(String) -> String>>() { f(({path}).clone()) } else { String::new() }
+  case swift
+    role swift
+      String(describing: ({lookup} as? (String) -> Any)?({path}) ?? "")
+  case kotlin
+    role kotlin
+      ((({lookup} as? ((String) -> Any))?.invoke({path}) as? String) ?: "")
+
+bind call-boolean-lookup
+  take lookup, like dynamic
+  take path, like text
+  like boolean
+
+  case node
+    role typescript
+      Boolean({lookup}({path}))
+  case browser
+    role typescript
+      Boolean({lookup}({path}))
+  case rust
+    role rust
+      if let Some(f) = ({lookup}).downcast_ref::<std::rc::Rc<dyn Fn(String) -> bool>>() { f(({path}).clone()) } else if let Some(f) = ({lookup}).downcast_ref::<std::rc::Rc<dyn Fn(String) -> std::rc::Rc<dyn std::any::Any>>>() {
+        let v = f(({path}).clone());
+        v.downcast_ref::<bool>().copied().unwrap_or(false)
+      } else { false }
+  case swift
+    role swift
+      Bool(({lookup} as? (String) -> Bool)?({path}) ?? false)
+  case kotlin
+    role kotlin
+      ((({lookup} as? ((String) -> Boolean))?.invoke({path})) ?: ((({lookup} as? ((String) -> Any))?.invoke({path})) as? Boolean) ?: false)
+
+task host-deck-lookup-of, mark private
+  take value, like dynamic
+  like task
+    take path, like text
+    like dynamic
+
+  back value
+
+task host-resolver-of, mark private
+  take value, like dynamic
+  like task
+    take path, like text
+    take from, like text
+    take how, like dynamic
+    like dynamic
+
+  back value
+
+task module-parse-task-of, mark private
+  take value, like dynamic
+  like task
+    take unit, like module-source
+    like parse-result
+
+  back value
+
+bind host-is-present
+  take value, like dynamic
+  like boolean
+
+  case node
+    role typescript
+      ({value} !== undefined && {value} !== null)
+  case browser
+    role typescript
+      ({value} !== undefined && {value} !== null)
+  case rust
+    role rust
+      (!({value}).is::<()>() )
+  case swift
+    role swift
+      (!({value} is Void))
+  case kotlin
+    role kotlin
+      ({value} !== Unit)
+
+task as-resolved-source, mark private
+  take value, like dynamic
+  like resolved-source
+
+  back value
+
+task as-deck-place, mark private
+  take value, like dynamic
+  like deck-place
+
+  back value
+
+task parse-task-of, mark private
+  take value, like dynamic
+  like task
+    take unit, like token-source
+    like parse-result
+
+  firm parse-fn, module-parse-task-of(value)
+
+  back
+    task
+      take unit, like token-source
+      like parse-result
+
+      back
+        parse-fn
+          make module-source
+            bind file, unit.file
+            bind text, unit.text
+
+# the project resolver in the shape caller-hands expects
+# (`maybe<module-source>`), handing back the rewritten test file
+# wherever the report's load lands on it
+task resolve-for-native-hands, mark private
+  take resolve, like dynamic
+  take file, like text
+  take real, like text
+  take rewritten, like text
+  like task
+    take path, like text
+    take from, like text
+    take how, like maybe, like load-how
+    like maybe, like module-source
+
+  firm call-resolve, host-resolver-of(resolve)
+
+  back
+    task
+      take import-path, like text
+      take from, like text
+      take how, like maybe, like load-how
+      like maybe, like module-source
+
+      fork
+        mark unsafe
+        flex host-how, like dynamic
+          void
+        sift how
+          case some
+            link asked
+            firm base, text-or-empty(asked.base)
+
+            fork test, is-equal(base, '')
+              hold
+                save host-how, json-object()
+              miss
+                save host-how, json-set(json-object(), 'base', json-from-text(base))
+
+          case none
+            save host-how, void
+        flex found, call-resolve(import-path, from, host-how)
+        fork test, not(host-is-present(found))
+          hold back make none
+        firm src, as-resolved-source(found)
+        firm found-file, src.file
+        fork test
+          or
+            is-equal(found-file, file)
+            is-equal(found-file, real)
+          hold
+            back
+              make some
+                make module-source
+                  bind file, found-file
+                  bind text, rewritten
+        firm found-text, src.text
+        firm found-shadowed, text-or-empty(src.shadowed)
+        fork test, is-unequal(found-shadowed, '')
+          hold
+            back
+              make some
+                make module-source
+                  bind file, found-file
+                  bind text, found-text
+                  bind shadowed, found-shadowed
+        back
+          make some
+            make module-source
+              bind file, found-file
+              bind text, found-text
+
+      halt take
+        take problem
+        back make none
+
+# the wake a compile made, none when it made none
+# (compile/swift.ts `options?.wake ?? []`)
+task wake-of, mark private
+  take value, like dynamic
+  like list, like wake-group
+
+  fork test, is-truthy(value)
+    hold back value
+
+  back make list
+
+# the file a diagnostic blames: its span's file when set, else
+# its own file (`d.span.file ?? d.file`)
+task diagnostic-file, mark private
+  take one, like diagnostic
+  like text
+
+  sift one.span.file
+    case some
+      link named
+      back named
+    case none
+      back one.file
+
+# the diagnostics that are not in the report itself:
+# `(d.span.file ?? d.file) !== reportFile`
+task own-diagnostics, mark private
+  take diagnostics, like list, like diagnostic
+  take report, like text
+  like list, like diagnostic
+
+  flex kept, make list
+
+  walk diagnostics
+    take one, like diagnostic
+
+    fork test, is-unequal(diagnostic-file(one), report)
+      hold
+        kept.push(one)
+
+  back kept
+
+# the report module compiled through compile/program-entry.tree
+# `compile-text`, with the rewritten test file handed in
+# wherever the report's load lands on it
+task compile-native-report, mark private
+  take report-file, like text
+  take asked-report, like text
+  take file, like text
+  take real, like text
+  take rewritten, like text
+  take root, like text
+  take env, like text
+  take raw-role-of, like dynamic
+  take raw-lean-of, like dynamic
+  take raw-deck-of, like dynamic
+  like compile-result
+
+  firm resolving, face-project-resolver(make-project-resolver(root, env))
+  firm resolve, resolve-for-native-hands(resolving, file, real, rewritten)
+  firm roles
+    task
+      take path, like text
+      like text
+
+      fork test, not(is-truthy(raw-role-of))
+        hold back ''
+
+      back call-text-lookup(raw-role-of, path)
+  firm leans
+    task
+      take path, like text
+      like boolean
+
+      fork test, not(is-truthy(raw-lean-of))
+        hold back true
+
+      back call-boolean-lookup(raw-lean-of, path)
+  firm decks
+    task
+      take path, like text
+      like maybe, like roll-deck
+
+      fork test, not(is-truthy(raw-deck-of))
+        hold back make none
+
+      firm lookup, host-deck-lookup-of(raw-deck-of)
+      flex found, lookup(path)
+
+      fork test, not(host-is-present(found))
+        hold back make none
+
+      firm place, as-deck-place(found)
+      firm deck
+        make roll-deck
+          bind name, place.name
+          bind root, place.root
+
+      back make some, deck
+  firm marks
+    task
+      take path, like text
+      like text
+
+      fork test, not(is-truthy(raw-deck-of))
+        hold back ''
+
+      firm lookup, host-deck-lookup-of(raw-deck-of)
+      flex found, lookup(path)
+
+      fork test, not(host-is-present(found))
+        hold back ''
+
+      firm place, as-deck-place(found)
+      back place.mark
+  firm adjust
+    task
+      take twins, like list, like twin
+      like list, like twin
+
+      back twins
+  firm host-cache, process-cache(root)
+  firm cache-clean, compile-cache-clean(host-cache)
+  firm clean
+    task
+      take path, like text
+      like boolean
+
+      fork test
+        or
+          is-equal(path, report-file)
+          is-equal(path, file)
+          is-equal(path, real)
+        hold back false
+
+      back cache-clean(path)
+  firm on-load
+    task
+      take path, like text
+      take graph, like dynamic
+      like boolean
+
+      back true
+
+  flex walked
+    like hash
+      like text
+      like walked-module
+    make hash
+  flex no-twins, like list, like task-choice
+    make list
+  firm shared-cache, like maybe, like compile-cache
+    make some, bind value, compile-cache-state(host-cache)
+  firm hands
+    make caller-hands
+      bind has-resolve, true
+      bind resolve, resolve
+      bind parse, parse-task-of(process-parse())
+      bind walked, walked
+      bind keeps-walked, false
+      bind adjusted, false
+      bind adjust, adjust
+      bind clean, clean
+      bind on-load, on-load
+  firm request
+    make compile-request
+      bind file, report-file
+      bind source, make some, asked-report
+      bind deck-of, decks
+      bind role-of, roles
+      bind lean-of, leans
+      bind mark-of, marks
+      bind env, env
+      bind twins, no-twins
+      bind cache, shared-cache
+      bind hands, make some, hands
+
+  back compile-text(request)
+
+task safe-read-on-disk, mark private
+  take path, like text
+  like maybe, like text
+
+  flex out, like maybe, like text
+    make none
+
+  fork
+    mark unsafe
+    save out, read-file-on-disk(path)
+
+  halt take
+    take problem
+    save out, make none
+
+  back out
+
+# the native runtime prelude through
+# compile/runtime-prelude.tree `native-prelude`, handing
+# swift-program's map and list runtimes for Swift shims
+task native-prelude-for, mark private
+  take program, like list, like statement
+  take env-name, like text
+  take used-in, like text
+  like text
+
+  firm read-runtime
+    task
+      take path, like text
+      like maybe, like text
+
+      back safe-read-on-disk(path)
+  firm stdlib-base
+    task
+      like maybe, like text
+
+      back running-stdlib-base()
+  firm swift-map
+    task
+      like text
+
+      back swift-map-text()
+  firm swift-list
+    task
+      like text
+
+      back swift-list-text()
+
+  sift native-env-of(env-name)
+    case some
+      link target-env
+
+      sift
+        native-prelude program
+          target-env
+          read-runtime
+          make some, used-in
+          stdlib-base
+          swift-map
+          swift-list
+
+        case built
+          link prelude
+          back prelude
+        case refused
+          link reason
+
+          halt '{reason}'
+
+    case none
+      halt 'unknown native env {env-name}'
+
+# the fail an emitter is handed here: a refused emit stops the
+# build, as the faces' fail threw
+task emit-refused, mark private
+  take reason, like text
+  like boolean
+
+  halt '{reason}'
+
+# the first line of a build's reason, cut at 240 code points
+task reason-line, mark private
+  take reason, like text
+  like text
+
+  firm first, split(reason, '\n').0
+  back substring(first, 0, 240)
+
+# ---- the tools ----
+# the tools a backend needs that this machine lacks: exactly
+# what the native build (work/native/building.tree) spawns for
+# every program of that backend. Rust's `cargo` is spawned only
+# for a program that names a crate, and the build refuses that
+# program itself, naming the crates, so it is not asked here. A
+# tool is missing when `which` does not find it, or when there
+# is no `which` to ask
+task missing-tools, mark async
+  take env, like text
+  like list, like text
+
+  flex tools, make list
+
+  fork test, is-equal(env, 'rust')
+    hold
+      tools.push('rustc')
+
+  fork test, is-equal(env, 'swift')
+    hold
+      tools.push('swiftc')
+
+  fork test, is-equal(env, 'kotlin')
+    hold
+      tools.push('kotlinc')
+      tools.push('jar')
+      tools.push('java')
+
+  flex missing, make list
+
+  walk tools
+    take tool, like text
+
+    fork test, not(has-on-path(tool))
+      hold
+        missing.push(tool)
+
+  back missing
+
+# ---- the run ----
+# a file's run that failed before any test ran
+task failed, mark private
+  take failure, like text
+  take diagnostics, like list, like diagnostic
+  like test-run
+
+  firm run
+    make test-run
+      bind ok, false
+      bind results, make list
+      bind failure, failure
+  save run.diagnostics, diagnostics
+
+  back run
+
+# One test file run on a native backend. `input` holds the
+# original's record: root, file, text (the file as `term
+# test` rewrote it, its tests in source order), source (the file as written, which a
+# failing `want`'s line is read from), tests ({ name, label,
+# line? }), env, and when given roleOf, leanOf, deckOf
+task run-native-test-file, mark async
+  take input, like native-ask
+  like test-run
+
+  firm root, input.root
+  firm file, input.file
+  firm env, input.env
+  firm cache-dir, project-cache-dir(root)
+  firm work, join-path(join-path(cache-dir, 'test-native'), env)
+
+  make-folder(work)
+
+  # the report, beside the cache, loading the test file by its
+  # path from there (inside the package, as a relative load must
+  # be)
+  firm report-file
+    join-path(join-path(cache-dir, 'test-native'), '{hash-text(file)}.term')
+
+  flex load, load-path-of(report-file, file)
+  flex names, make list
+  flex asked, make list
+
+  # what `--case` asked, which an enumerated test the phrase did
+  # not choose whole hands its cases (decision 022 T6)
+  firm phrase, input.chosen
+
+  walk input.tests
+    take one, like listed-test
+    names.push(one.name)
+
+    flex line, 0
+
+    fork test, is-above(one.line, 0)
+      hold
+        save line, one.line
+
+    flex chosen, ''
+
+    fork test
+      and
+        is-unequal(phrase, '')
+        not(case-matches(phrase, one.name, one.label))
+      hold
+        save chosen, phrase
+
+    asked.push
+      make report-test
+        bind name, one.name
+        bind line, line
+        bind cases, one.cases
+        bind label, one.label
+        bind chosen, chosen
+
+  # one report path per test file, which another `term test`
+  # process running the same file writes too: written whole by a
+  # rename, and compiled from this run's own text, never read
+  # back, so a run never compiles another's report
+  firm asked-report, report-text(load, asked)
+
+  native-report-written(report-file, asked-report)
+
+  firm result
+    compile-native-report report-file
+      asked-report
+      file
+      resolve-real(file)
+      input.text
+      root
+      env
+      input.role-of
+      input.lean-of
+      input.deck-of
+
+  fork test, not(result.ok)
+    hold
+      # a diagnostic in the report itself is the runner's, and
+      # only one in the program is the file's
+      firm own, own-diagnostics(result.diagnostics, report-file)
+
+      fork test, is-above(own.length, 0)
+        hold back failed('did not compile for {env}', own)
+
+      back failed('did not compile for {env}', result.diagnostics)
+
+  flex emitted, ''
+
+  fork test, is-equal(env, 'rust')
+    hold
+      save emitted, emit-rust(result.program, wake-of(result.wake), false, emit-refused)
+    miss
+      fork test, is-equal(env, 'swift')
+        hold
+          save emitted, emit-swift(result.program, wake-of(result.wake), false)
+        miss
+          save emitted
+            emit-kotlin(result.program, wake-of(result.wake), false, emit-refused)
+
+  firm prelude, native-prelude-for(result.program, env, emitted)
+
+  # compiled: the run pool's next file may build, and this one
+  # waits for a run slot (item 0158). The toolchain builds into
+  # a folder this run leases across processes (item
+  # term-self-host-001-1363, T-1288b): slot-1, slot-2 ... under
+  # cache/test-native/<env>, the first whose '<folder>.lease' it
+  # creates, from the run slot on. A second `term test` of the
+  # package on the env builds in another folder, never over this
+  # program, and the folders stay a small pool whose toolchain
+  # caches stay warm
+  firm gate, input.gate
+  firm run-slot, gate()
+  firm folder, native-folder-leased(work, run-slot)
+
+  # built as `term make --emit <env> --build` builds a program,
+  # with the same main, so a test runs on the 1 GiB stack thread
+  # a program runs on, under the same driver for an async or
+  # raising entry. Rust tests default to the fast incremental
+  # dev profile sharing one Cargo target dir across slots, with
+  # one exclusive crate/binary name per leased slot so parallel
+  # `-j` workers never collide.
+  flex target-dir, ''
+  flex binary-name, 'term-test'
+
+  fork test, is-equal(env, 'rust')
+    hold
+      save target-dir, native-test-cargo-target-dir(work)
+      firm slot-label, path-file-name(folder)
+
+      fork test, is-unequal(slot-label, '')
+        hold
+          save binary-name, 'term-test-{slot-label}'
+
+  firm built
+    build-native-typed
+      make native-build-ask
+        bind source, '{prelude}\n{emitted}'
+        bind target, env
+        bind folder, folder
+        bind name, binary-name
+        bind entry, report-name()
+        bind profile, native-test-rust-profile()
+        bind target-dir, target-dir
+
+  fork test, not(built.ok)
+    hold
+      native-folder-freed(folder)
+
+      flex none, make list
+      back failed('the {env} build failed: {reason-line(built.reason)}', none)
+
+  # THE CHILD, its report the file every target writes, and what
+  # it reported stands however it ended. The folder's lease is
+  # given back once the child has ended
+  flex extra-environment, like list, like environment-pair
+    make list
+  flex has-deterministic-env, false
+
+  fork test, is-truthy(input.simulation-environment)
+    hold
+      walk input.simulation-environment
+        take pair
+        extra-environment.push(pair)
+
+        fork test, is-equal(pair.name, 'TERM_DETERMINISTIC')
+          hold
+            save has-deterministic-env, true
+
+  fork test
+    and
+      is-truthy(input.deterministic)
+      not(has-deterministic-env)
+    hold
+      extra-environment.push
+        make environment-pair
+          bind name, 'TERM_DETERMINISTIC'
+          bind value, '1'
+      extra-environment.push
+        make environment-pair
+          bind name, 'TERM_SEED'
+          bind value, '0'
+      extra-environment.push
+        make environment-pair
+          bind name, 'TERM_CLOCK_EPOCH_MS'
+          bind value, '1704067200000'
+      extra-environment.push
+        make environment-pair
+          bind name, 'TERM_DENY_NET'
+          bind value, '1'
+
+  firm ran
+    run-reported-with-environment built.command
+      root
+      file
+      input.limit
+      extra-environment
+
+  native-folder-freed(folder)
+
+  flex results, make list
+  flex all-held, true
+
+  walk settle-report(names, ran.report.entries, ran.stop)
+    take settled, like settled-test
+
+    # the asked test this entry is of: an enumerated test
+    # settles as one entry per case
+    flex asked-test, input.tests.0
+
+    walk input.tests
+      take one, like listed-test
+
+      fork test, is-equal(one.name, settled.test)
+        hold
+          save asked-test, one
+
+    firm one, result-of(asked-test, settled, env, input.source)
+
+    fork test, and(not(one.held), not(one.skipped))
+      hold
+        save all-held, false
+
+    results.push(one)
+
+  firm run
+    make test-run
+      bind ok, all-held
+      bind results, results
+  save run.printed, ran.printed
+
+  back run
+
+# one test's entry read back: its line as written when a `want`
+# names it, what it raised when it did. A test with no line of
+# its own and no `want` line has the line 0, which `term test`
+# reads as none
+task result-of, mark private
+  take test-asked, like listed-test
+  take settled, like settled-test
+  take env, like text
+  take source, like text
+  like test-result
+
+  flex line, 0
+
+  fork test, is-above(test-asked.line, 0)
+    hold
+      save line, test-asked.line
+
+  firm want, want-match(settled.note)
+  flex wanted, false
+
+  sift want
+    case some
+      link found
+      save line, found.line
+      save wanted, true
+    case none
+      firm nothing, 0
+
+  firm held, is-equal(settled.verdict, 'held')
+  firm skipped, is-equal(settled.verdict, 'skipped')
+  firm one
+    make test-result
+      bind name, test-asked.name
+      bind label, labeled-case(test-asked.label, settled.case-label)
+      bind held, held
+      bind skipped, skipped
+      bind ms, settled.ms
+      bind line, line
+
+  fork test, skipped
+    hold
+      save one.reason, skip-reason(settled.note)
+      back one
+
+  fork test, and(not(held), settled.said)
+    hold
+      save one.error, settled.note
+      back one
+
+  fork test
+    and
+      not(held)
+      or(is-equal(settled.verdict, 'raised'), wanted)
+    hold
+      save one.error, why-of(want, settled.note, env, source)
+
+  back one
+
+# a failing `want`'s report note,
+# `^want:(\d+)(?: sampled at (.*))?$` as JavaScript reads it:
+# ASCII digits, and the rest on the same line to the end of the
+# note
+task want-match, mark private
+  take note, like text
+  like maybe, like want-note
+
+  fork test, not(starts-with(note, 'want:'))
+    hold back make none
+
+  firm size, rune-count(note)
+
+  flex at, 5
+  flex line, 0
+
+  walk test
+    hook test, and(is-below(at, size), digit-at(note, at))
+    hook hold
+      save line, add(multiply(line, 10), subtract(rune-code-at(note, at), 48))
+      save at, add(at, 1)
+
+  fork test, is-equal(at, 5)
+    hold back make none
+  fork test, is-equal(at, size)
+    hold
+      back
+        make some
+          make want-note
+            bind line, line
+            bind at, ''
+
+  firm rest, substring(note, at)
+  firm lead, ' sampled at '
+
+  fork test, not(starts-with(rest, lead))
+    hold back make none
+
+  firm sampled, substring(rest, rune-count(lead))
+
+  fork test
+    or
+      contains(sampled, '\n')
+      contains(sampled, '\r')
+    hold back make none
+
+  back
+    make some
+      make want-note
+        bind line, line
+        bind at, sampled
+
+# whether the code point at `at` is an ASCII digit, as `\d`
+# reads one
+task digit-at, mark private
+  take note, like text
+  take at, like number
+  like boolean
+
+  firm code, rune-code-at(note, at)
+  back and(is-above(code, 47), is-below(code, 58))
+
+# what a test that did not hold says: its line as written when a
+# `want` names it, else what it raised
+task why-of, mark private
+  take want, like maybe, like want-note
+  take note, like text
+  take env, like text
+  take source, like text
+  like text
+
+  sift want
+    case some
+      link found
+      firm lines, split(source, '\n')
+      flex text, ''
+      flex at, subtract(found.line, 1)
+
+      fork test
+        and
+          is-above(at, -1)
+          is-below(at, lines.length)
+        hold
+          save text, trim(lines.{at})
+
+      flex where, ''
+
+      fork test, is-unequal(found.at, '')
+        hold
+          save where, ', at {found.at}'
+
+      back 'line {found.line} did not hold on {env}: {text}{where}'
+
+    case none
+      fork test, is-equal(note, '')
+        hold back 'it raised on {env}'
+
+      back 'it raised on {env}: {note}'
+
+# ---- the leased build folders ----
+# The folder a native test's build runs in, leased across
+# processes (item term-self-host-001-1363): `<work>/slot-<n>`
+# for the first n from `start` (1 at least) whose
+# `slot-<n>.lease` this process creates new (write-new, node's
+# `wx`), the lease holding its pid. A lease whose pid is gone
+# (process/probe, a process of another user counted there), or
+# that holds no pid and is older than 10 s (a creator that died
+# between the create and the write), is taken over, under a
+# `<lease>.take` guard made the same way, so two processes never
+# both take one stale lease; a guard older than 30 s is a taker
+# that died and is cleared. A lease this process holds is held,
+# so two runs inside one process never share a folder either.
+# Nothing waits: a held folder is passed over for the next
+task native-folder-leased
+  take work, like text
+  take start, like number
+  like text
+
+  make-folder(work)
+
+  flex slot, 1
+
+  fork test, is-above(start, 1)
+    hold
+      save slot, start
+
+  firm own, '{own-process().id}'
+
+  walk test
+    hook test, true
+    hook hold
+      firm folder, join-path(work, 'slot-{slot}')
+
+      fork test, lease-claimed('{folder}.lease', own)
+        hold back folder
+
+      save slot, add(slot, 1)
+
+  back ''
+
+# whether a lease is held: there, by a pid that is there, or
+# with no pid and younger than 10 s. A lease that cannot be read
+# for another reason than its absence is held
+task lease-held, mark private
+  take lease, like text
+  like boolean
+
+  fork test, not(exists(lease))
+    hold back false
+
+  flex text, ''
+
+  fork
+    mark unsafe
+    save text, trim(read-path(lease))
+
+  halt take
+    take problem
+    back true
+
+  firm pid, pid-of(text)
+
+  fork test, is-above(pid, 0)
+    hold back is-alive(pid)
+
+  flex young, false
+
+  fork
+    mark unsafe
+    save young
+      is-below subtract(now-instant().to-epoch-milliseconds(), stat(lease).changed)
+        10000
+
+  halt take
+    take problem
+    save young, false
+
+  back young
+
+# a lease's text as a pid: its ASCII digits, at most 15 and not
+# all zero, else 0
+task pid-of, mark private
+  take text, like text
+  like number
+
+  firm size, rune-count(text)
+
+  fork test, or(is-equal(size, 0), is-above(size, 15))
+    hold back 0
+
+  flex value, 0
+  flex at, 0
+
+  walk test
+    hook test, is-below(at, size)
+    hook hold
+      fork test, not(digit-at(text, at))
+        hold back 0
+
+      save value, add(multiply(value, 10), subtract(rune-code-at(text, at), 48))
+      save at, add(at, 1)
+
+  back value
+
+# a lease made new with this process's pid in it: false when
+# something is already there
+task lease-made, mark private
+  take lease, like text
+  take own, like text
+  like boolean
+
+  back write-new(lease, own)
+
+# whether a file is older than `limit` milliseconds, false when
+# it cannot be asked
+task older-than, mark private
+  take path, like text
+  take limit, like number
+  like boolean
+
+  flex old, false
+
+  fork
+    mark unsafe
+    save old
+      is-above subtract(now-instant().to-epoch-milliseconds(), stat(path).changed)
+        limit
+
+  halt take
+    take problem
+    save old, false
+
+  back old
+
+# a path removed, whatever stands in the way left as it is
+task removed-quietly, mark private
+  take path, like text
+  like void
+
+  fork
+    mark unsafe
+    remove-all(path)
+
+  halt take
+    take problem
+    firm nothing, 0
+
+# the lease made, or a stale one taken over under its guard
+task lease-claimed, mark private
+  take lease, like text
+  take own, like text
+  like boolean
+
+  fork test, lease-made(lease, own)
+    hold back true
+  fork test, lease-held(lease)
+    hold back false
+
+  firm guard, '{lease}.take'
+
+  fork test, not(lease-made(guard, own))
+    hold
+      fork test, older-than(guard, 30000)
+        hold
+          removed-quietly(guard)
+
+      back false
+
+  flex taken, false
+
+  fork
+    mark unsafe
+    fork test, not(lease-held(lease))
+      hold
+        removed-quietly(lease)
+
+        save taken, lease-made(lease, own)
+
+  halt take
+    take problem
+    removed-quietly(guard)
+
+    halt kink, problem
+
+  removed-quietly(guard)
+  back taken
+
+# a leased folder given back: its lease removed when it still
+# holds this process's pid, true when it was
+task native-folder-freed
+  take folder, like text
+  like boolean
+
+  firm lease, '{folder}.lease'
+  firm own, '{own-process().id}'
+  flex mine, false
+
+  fork
+    mark unsafe
+    save mine, is-equal(trim(read-path(lease)), own)
+
+  halt take
+    take problem
+    back false
+
+  fork test, not(mine)
+    hold back false
+
+  flex gone, false
+
+  fork
+    mark unsafe
+    remove-all(lease)
+    save gone, true
+
+  halt take
+    take problem
+    save gone, false
+
+  back gone
+
+# a report written whole: to a file of this process's own beside
+# it, then renamed over it, so a reader in another process sees
+# one run's report or another's, never a cut one. Skips writing
+# when existing content is identical so mtime stays stable. True
+# when written, false when unchanged.
+task native-report-written
+  take path, like text
+  take text, like text
+  like boolean
+
+  fork test, exists(path)
+    hold
+      flex same, false
+
+      fork
+        mark unsafe
+        save same, is-equal(read-path(path), text)
+
+      halt take
+        take problem
+        save same, false
+
+      fork test, same
+        hold back false
+
+  firm own, '{path}.{own-process().id}.writing'
+
+  fork test, not(write-path(own, text))
+    hold halt 'the report {own} could not be written'
+  fork test, not(rename-path(own, path))
+    hold halt 'the report {own} could not be renamed to {path}'
+
+  back true
+
+# the report's load of the test file, relative to the report's
+# folder, without `.tree`, with forward slashes, and starting
+# with a dot
+task load-path-of, mark private
+  take report-file, like text
+  take file, like text
+  like text
+
+  firm relative, relative-path(directory(report-file), file)
+  flex load, relative
+
+  fork test
+    or
+      ends-with(relative, '.term')
+      ends-with(relative, '.tree')
+    hold
+      save load, substring(relative, 0, subtract(rune-count(relative), 5))
+
+  fork test, starts-with(load, '.')
+    hold back load
+
+  back './{load}'
