@@ -14,9 +14,9 @@ Literals (`'...'`, `42`) and closed calls `f(a, b)` open no depth level, so a co
 
 ```term
 # These two forms parse to the exact same tree:
-save x, add(a, b)
+firm x, add(a, b)
 
-save x
+firm x
   add
     a
     b
@@ -26,13 +26,12 @@ Inline call nesting rule: `add double n, 1` pops only `n`, parsing as `add(doubl
 
 Comments start with `#` (full-line or trailing after two spaces).
 
-## Concise vs base syntax
+## Concise default vs base syntax
 
 Term has one AST with two spellings:
 
-- **Concise spelling** omits words unambiguous by position (`text`, `code`, `read`, `call`, `send back`, `meet`, `hook`).
-- **`mark concise`** (enabled per glob in `role.term`) adds named-label call/record shorthands and `list T` type shorthands.
-- **Base spelling** writes every tree node head explicitly and works inside any file, even under `mark concise`.
+- **Concise spelling** is the default everywhere and omits words unambiguous by position (`text`, `code`, `read`, `call`, `send back`, `meet`, `hook`), plus supports named-label call/record shorthands and `list T` type shorthands.
+- **Base spelling** (`mark base` inside `role code`) writes every tree node head explicitly and stays valid inside any file.
 
 | Concise | Base longhand | Notes |
 | --- | --- | --- |
@@ -41,17 +40,17 @@ Term has one AST with two spellings:
 | `x`, `p.x` | `read x`, `read p.x` | Variable or field read |
 | `add(a, b)` | `call add, read(a), read b` | Task call |
 | `answer()` | `call answer` | Zero-arg call (`answer` bare is task value) |
-| `greet(who).text` | `save g, call greet, read who` then `read g.text` | Field read off call result |
+| `greet(who).text` | `firm g, call greet, read who` then `read g.text` | Field read off call result |
 | `back x` | `send back, read x` | Return from task |
-| `and(a, b)`, `or(a, b)` | `meet and` / `meet or` with children | Short-circuiting boolean calls |
+| `and(a, b)`, `or(a, b)` | `meet and` / `meet or` with children | Short-circuiting boolean calls (variadic 2+ operands) |
 | `wait fs.read-file(p)` | `call fs.read-file, read p` + indented `wait true` | Await unmarked host promise |
-| `fork test, is-above x, 0` | `fork test` + indented `hook test` | Branch condition |
-| `hold`, `miss` | `hook hold`, `hook miss` | Arm heads (`hook test` stays explicit) |
+| `fork test, is-above(x, 0)` | `fork test` + indented `hook test` | Branch condition |
+| `hold`, `miss` | `hook hold`, `hook miss` | Arm heads (`hook test` stays explicit, legacy `hook miss` still accepted) |
 | `walk xs` + `take x` | `walk list, read xs` + `hook next` + `take site, name x` | List iteration |
 
 ### Labels and Zsh-style globs in `role.term`
 
-Enable `mark concise` and match file paths with Zsh-style globs in `role.term`:
+Match file paths with Zsh-style globs in `role.term` (concise syntax is active by default, add `mark base` only to opt into legacy verbose spelling):
 
 ```term
 role book
@@ -59,7 +58,6 @@ role book
     miss @/book/**/(code|view)/**/*.term
 
 role code
-  mark concise
   take @/code/**/*.term
   take @/book/**/(code|view)/**/*.term
   take @/test/**/*.term
@@ -75,7 +73,7 @@ Zsh-style glob operators supported in `role.term` and `glob(...)`:
 - Backslash escapes (`\*`, `\?`, `\(`, `\)`, `\|`, `\[`, `\]`, `\+`, `\\`) match metacharacters literally
 - Curly braces `{` and `}` are plain literal characters in globs (not alternation), so they never conflict with Term interpolation
 
-| Under `mark concise` | Base equivalent | Rule |
+| Concise default | Base equivalent | Rule |
 | --- | --- | --- |
 | `gap height(3), width 4` | `call gap` with `bind height, 3` and `bind width, 4` | Parameter label |
 | `tags 'a', 'b'` | `bind tags` with indented `make list, 'a', 'b'` | Multi-value label into `list T` field |
@@ -83,7 +81,7 @@ Zsh-style glob operators supported in `role.term` and `glob(...)`:
 | `point x(0), y 0` | `make point` with `bind x, 0` and `bind y, 0` | Form name as head constructs record |
 | `list text` | `like list, like text` | Type shorthand in `link`/`take`/`like` |
 
-Built-in value head words (`term`, `text`, `code`, `read`, `make`, `bind`, `link`, `wait`, `hook`) are recognized first even under `mark concise`. To reference a variable or field named `text`, write `read text` or `bind text, <val>`.
+Built-in value head words (`term`, `text`, `code`, `read`, `make`, `bind`, `link`, `wait`, `hook`) are recognized first. To reference a variable or field named `text`, write `read text` or `bind text, <val>`.
 
 ## Literals, text scopes, and interpolation
 
@@ -197,9 +195,9 @@ task pipeline
       link step-up
 ```
 
-- `take` declares named inputs (optional default via `fall <val>`). `slot` declares positional-only inputs.
+- `take` declares named inputs (optional default via `fall <val>`, or trailing `mark rest` on a `like list` parameter for variadics with call-site `rest xs`). `slot` declares positional-only inputs.
 - Standalone `like <type>` declares the return type (omit for `void`).
-- Named arguments require explicit `call`: `call step-up` with `bind step, 10` (unless `mark concise` is active).
+- Named arguments use `bind <param>, <value>` directly under a call (`step-up` with `bind step, 10`).
 - Overloading is allowed by parameter count or types within a module. Two identical signatures in one file fail as `duplicate-definition`.
 - First-class tasks: parameter type uses nested `like task` (`take`..., `like`, optional `mark async`). Pass bare name `double` for the task value, `double()` for a zero-arg call.
 - Chaining via `link` under a call threads the previous result as the first argument of the next task.
@@ -207,8 +205,8 @@ task pipeline
 
 ### Variables, constants, and paths
 
-- `save total, 0` declares `total` on first write and reassigns `total` on any later `save total` in the task (even from inside `hold`/`miss` branches, no shadowing). A never-read `save` within 1 edit distance of a read local fails as `stray-save`.
-- `host tax, 2` declares an immutable binding (top-level module constant or local constant). Top-level `host` constants made from constants fold at compile time.
+- `firm tax, 2` declares an immutable binding (top-level module constant or local constant). Top-level `firm` constants made from constants fold at compile time.
+- `flex total, 0` declares a mutable local binding, and `save total, 1` reassigns an existing `flex` binding (even from inside `hold`/`miss` branches, never shadowing). A never-read `save` within 1 edit distance of a read local fails as `stray-save`.
 - `.` traverses fields, methods, and indices: `user.email`, `config.host.port`, `items.0`, `items.{idx}` (while `/` stays for import paths, file paths, globs, URL routes, and math division). Literal indices never use braces (`items.0`, not `items.{0}`).
 - `make hash` initializes map entries with `save <key>, <value>` lines (these write map keys, never local variables).
 
@@ -223,7 +221,7 @@ sift item.state
 ```
 
 - Exhaustive on variant forms, `unknown`/`dynamic` (must include `miss`), and caught exceptions. `text` (`case foo`) and `boolean` (`case true`) do not enforce exhaustiveness checks.
-- Value expression form: `back sift s` or `save x, sift s` with one expression per arm.
+- Value expression form: `back sift s` or `firm x, sift s` with one expression per arm.
 - `link` at the top of a variant arm: if ALL `link <name>` lines match declared fields of that case, only those fields are bound in scope. If ANY `link <name>` is not a declared field, ALL fields are renamed positionally in declaration order.
 - Nested patterns and match guards are not supported yet. Nest another `sift` or `fork test` inside the arm.
 
@@ -231,10 +229,10 @@ sift item.state
 
 ```term
 fork test
-  hook test, is-minimum score, 90
+  hook test, is-minimum(score, 90)
   hold
     back 'A'
-  hook test, is-minimum score, 80
+  hook test, is-minimum(score, 80)
   hold
     back 'B'
   miss
@@ -242,7 +240,7 @@ fork test
 ```
 
 - Single-condition form: `fork test, <bool-expr>` followed by `hold` and optional `miss`. Condition must have type `boolean`.
-- Value expression form (`back` / `save`): each arm holds exactly one expression, and `miss` is mandatory.
+- Value expression form (`back` / `firm` / `flex` / `save`): each arm holds exactly one expression, and `miss` is mandatory.
 - Multi-branch conditions always write `hook test`.
 
 ### Loops (`walk`)
@@ -333,8 +331,8 @@ fuse is-tag, green, 1
 
 - `take` hole constraints: `like name`, `like number`, `like text`, `like boolean`, plus optional `fall`. Inside `hook fuse`, write `code {tag}` when a hole supplies a numeric literal.
 - Splice indented blocks with `site <slot>` inside `hook fuse` and `beam <slot>` inside `fuse`.
-- Unroll compile-time enumerations with `walk list, read <enum>` over a `host` of `term` entries, or dynamic dispatch `fuse read <param>`.
-- Expansion runs on CST before milling and is unhygienic: pick distinct internal `save` names inside templates.
+- Unroll compile-time enumerations with `walk list, read <enum>` over a `firm` of `term` entries, or dynamic dispatch `fuse read <param>`.
+- Expansion runs on CST before milling and is unhygienic: pick distinct internal `firm`/`flex` names inside templates.
 
 ## Naming and emitted target casing
 
@@ -344,7 +342,7 @@ All Term identifiers, files, and directories use `kebab-case` (`term lint` check
 | --- | --- | --- | --- | --- |
 | `task fits-in-page` | `fitsInPage` | `fits_in_page` | `fitsInPage` | `fitsInPage` |
 | `form command-flag` | `CommandFlag` | `CommandFlag` | `CommandFlag` | `CommandFlag` |
-| `host max-size` | `maxSize` | `MODULE_MAX_SIZE` | `maxSize` | `maxSize` |
+| `firm max-size` | `maxSize` | `MODULE_MAX_SIZE` | `maxSize` | `maxSize` |
 | reserved word `match` | `match` | `match_` | `match` | `match` |
 
 ## Top 15 syntax gotchas
@@ -352,15 +350,15 @@ All Term identifiers, files, and directories use `kebab-case` (`term lint` check
 1. **Comma inside nested calls**: `add double n, 1` parses as `add(double(n, 1))`. Write `add(double(n), 1)` or stack children.
 2. **`add` on text fails**: `add(a, b)` is numeric/mask-only. Concatenate text with `'{a}{b}'`.
 3. **Import alias uses `name`, not `as`**: `find get as x` fails. Write `find get, name x`.
-4. **`save` does not shadow**: `save x, 2` inside `hold`/`miss`/`walk` overwrites an outer `save x`. Use a new name for a branch-local variable.
+4. **`save` updates `flex` and does not shadow**: `save x, 2` inside `hold`/`miss`/`walk` overwrites an outer `flex x`. Use a new `firm` or `flex` name for a branch-local variable.
 5. **`sift` `link` typo trap**: if all `link` lines match fields, it filters fields. If even one `link` misspells a field name, Term silently treats ALL `link` lines as positional renames.
-6. **Value-position `fork test`**: under `back` or `save`, each arm holds one expression only and `miss` is required.
+6. **Value-position `fork test`**: under `back`, `firm`, `flex`, or `save`, each arm holds one expression only and `miss` is required.
 7. **Task value vs zero-arg call**: `foo` passes the task function itself. `foo()` calls it with zero arguments.
-8. **Value head words as names**: locals or fields named `term`, `text`, `code`, `read`, `make`, `bind`, `link`, `wait`, `hook` require explicit `read <name>` or `bind <name>, <val>` even under `mark concise`.
+8. **Value head words as names**: locals or fields named `term`, `text`, `code`, `read`, `make`, `bind`, `link`, `wait`, `hook` require explicit `read <name>` or `bind <name>, <val>`.
 9. **`make hash` entries use `save`, not `bind`**: `make hash` children are `save key, value` (which populate the map without creating local variables).
 10. **`bind` vs `slot` construction**: `form` fields declared with `link` reject positional `make`, and `slot` fields reject named `bind`.
 11. **`walk size` upper bound and step**: `bind head` is exclusive, and `bind step, 0` is refused.
 12. **Construct variants by case name**: write `make circle, bind radius, 2`, never `make shape`.
-13. **Value-position `tick`**: `save h, tick f()` requires `load @term/base/task` with `find spawn`, awaited via `h.wait()`.
+13. **Value-position `tick`**: `firm h, tick f()` requires `load @term/base/task` with `find spawn`, awaited via `h.wait()`.
 14. **Numeric literals cannot receive methods**: write `subtract(24, x)` or `add(n, 1)`, never `24.subtract(x)`.
 15. **Multi-branch chains keep `hook test`**: `hold` and `miss` drop `hook`, while `else if` arms write `hook test`.

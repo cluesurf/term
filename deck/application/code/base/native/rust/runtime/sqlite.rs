@@ -94,7 +94,7 @@ mod sqlite {
                     return;
                 }
             };
-            let names: Vec<String> = statement.column_names().iter().map(|name| name.to_string()).collect();
+            let names: Vec<String> = statement.column_names().into_iter().map(|name| name.to_string()).collect();
             let bound = params_of(&params);
             let mut answered = match statement.query(rusqlite::params_from_iter(bound.iter())) {
                 Ok(answered) => answered,

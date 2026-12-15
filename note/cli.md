@@ -1,6 +1,6 @@
 # Term CLI and Manifests Specification
 
-`term` is a single native binary (zero Node.js required) implementing the Term 3.6.0 CLI. Status items stream to standard error while requested outputs, lists, converted payloads, and `--json` results stream cleanly to standard output.
+`term` is a single native binary (zero Node.js required) implementing the Term 4.0.0 CLI. Status items stream to standard error while requested outputs, lists, converted payloads, and `--json` results stream cleanly to standard output.
 
 ## Manifests and project configuration
 
@@ -15,7 +15,7 @@ deck @alice/tools
   mind 'Alice Example', base 'alice@example.com'
   make 'text'
   boot ./code/boot
-  need @term/code, mark '3.6.x'
+  need @term/code, mark '4.0.x'
 
   base bob, 'ghcr.io/bobs-place/term'
   link @alice/format, mark '0.2.x'
@@ -44,18 +44,16 @@ Never declare `test ./test` in `deck.term` (`term test` auto-discovers `test/`, 
 
 ```term
 role host
-  mark concise
   take @/code/data/**/*.term
 
 role code
-  mark concise
   take @/code/**/*.term
     miss @/code/data/**/*.term
 ```
 
 - Roles: `code` (default), `host` (data files), `view` (sandboxed UI documents), `site` (HTTP routes), `call` (CLI `hook` commands), `mill` (`mine`/`mint` grammars checked without emitting), `book` (docs, currently compiled as code).
 - Rules match top-to-bottom (`take <glob>` includes, `miss <glob>` excludes, `@` is package root). First match wins.
-- `mark concise` enables concise named labels and `list T` syntax on matched files.
+- Concise syntax is the default everywhere. Add `mark base` under `role code` only to opt matched files into explicit verbose base spelling.
 
 ### `lock.term` (pinned lockfile)
 
@@ -63,7 +61,7 @@ role code
 lock '1'
 
 need @term/code
-  code '3.6.0'
+  code '4.0.0'
   hash 'sha256:15b82c51ab61513e6c19e370ff4a57dda24309b2f270443fa7ded431821b8318'
 
 deck @alice/tools
@@ -81,7 +79,7 @@ Used at the Term toolchain root to pin the verified stage0 compiler OCI artifact
 
 ```term
 boot
-  code '3.6.0'
+  code '4.0.0'
   site 'oci://ghcr.io/cluesurf/term/code@sha256:...'
 ```
 
@@ -114,19 +112,19 @@ Accepted by every `term` command (minimal quiet output by default, or pass `-v` 
 | `--service` | | text | Filter combined multi-service output to one service |
 | `--limit` | `-a` / `--all` *(unlimited)* | number or `all` | Cap shown diagnostics/list entries (`--all` shows all) |
 
-## Term 3.6.0 canonical commands
+## Term 4.0.0 canonical commands
 
 ### Project lifecycle
 
 | Command | Hidden Aliases | Key Flags & Purpose |
 | --- | --- | --- |
 | `term create [name]` | `init`, `new` | Scaffold project (`deck.term`, `code/boot.term`, `test/boot.term`, `.gitignore`) without overwriting existing files |
-| `term run [mode] [entry]` | `r` | Compile and run (pure raw stdout/stderr for one-shot scripts, or pass `-v` for framed trace). Supports `--port`/`-p`, `--environment`/`-e`, `--remote`, `--output`/`-o`, `--source-map`, `--sandbox` |
+| `term run [mode] [entry]` | `r` | Compile and run natively by default (pure raw stdout/stderr for one-shot scripts, or pass `-v` for framed trace). Supports `--port`/`-p`, `--environment`/`-e <rust\|node\|swift\|kotlin>`, `--remote`, `--output`/`-o`, `--source-map`, `--sandbox` |
 | `term develop` | `dev` | Long-lived HTTP compiler worker or hot-reloading native app dev loop (`--target`, `--page`, `--entry`, `--port`) |
 | `term stop` | | Stop running `term run` / `term develop` processes (`--port`/`-p` comma list, else all) |
 | `term serve mcp` | | Start the Model Context Protocol (MCP) server over stdio for coding agents |
 | `term serve language` | | Start the Language Server Protocol (LSP) server over stdio for editor diagnostics, hover, goto-definition, completion, and formatting |
-| `term interact` | `repl` | Start interactive evaluation shell (`help`, `defs`, `clear`, `exit`/`quit`, supporting inline `host`/`save`/`task`/`form`) |
+| `term interact` | `repl` | Start interactive evaluation shell (`help`, `defs`, `clear`, `exit`/`quit`, supporting inline `firm`/`flex`/`save`/`task`/`form`) |
 | `term build [file]` | `b` | Compile project (default separate compilation to `host/code/` + `host/deck/` with single-line summary, or `-v` verbose). `--merged`, `--watch`/`-w`, `--source-map`, `--explain`, `--trees`, `--emit <node\|rust\|swift\|kotlin\|wgsl\|hvm\|llvm\|wasm>`, `--output`/`-o`, `--units`, `--environment`/`-e`, `--compile`, `--run`, `--main`, `--target <macos\|ios\|android\|linux\|windows\|compose\|compose-android\|uikit\|expo>`, `--page`, `--entry`, `--url`, `--sign`, `--team`, `--link` |
 | `term bundle [entry]` | | Bundle SSR app into deployable target (`--target cloudflare`) |
 | `term package` | `pack` | Package native app (`--target` required, `--entry`, `--page`, `--team`, `--link`, `--sign`, `--dmg`, `--output`) |
@@ -141,7 +139,7 @@ Accepted by every `term` command (minimal quiet output by default, or pass `-v` 
 | `term check view [path]` | | Validate sandboxed `view` documents (`--find` outputs extracted query manifest) |
 | `term format [paths...]` | `fmt` | Format `.term` files in place (`--check` read-only exit 1 if unformatted, `--list` stdout) |
 | `term lint [paths...]` | | Style, unused bindings, and manifest lints (`--fix` applies safe edits) |
-| `term test [filter]` | `t` | Run tests and proof laws (`--case <phrase>`, `--update` snapshots, `--environment`/`-e <node\|rust\|swift\|kotlin>`, `--watch`/`-w`, `--merged`, `--timeout <s>`, `--jobs`/`-j <n>`) |
+| `term test [filter]` | `t` | Run tests and proof laws natively by default (`--case <phrase>`, `--update` snapshots, `--environment`/`-e <rust\|node\|swift\|kotlin>`, `--watch`/`-w`, `--merged`, `--timeout <s>`, `--jobs`/`-j <n>`) |
 | `term prove [paths...]` | `p` | Proof gate (`--write` updates `hold.json`, `--lean`, `--cross`, `--report` via `laws.term`, `--no-cache`, `--force`/`-f`, `--json`) |
 | `term fuzz [glob]` | | Differential compiler fuzzing and oracles (`--runs`, `--seeds`, `--timeout`, `--budget <ms>`, `--json`) |
 | `term synthesize [spec...]` | `synth` | Spec-driven verified synthesis until `term prove` passes (`--specification-file`/`--spec-file`, `--port`, `--law`, `--max-cost`, `--max-rounds`, `--max-turns`, `--minutes`, `--max-tokens`, `--no-lean`, `--no-example`) |
@@ -154,7 +152,7 @@ Accepted by every `term` command (minimal quiet output by default, or pass `-v` 
 
 | Command | Hidden Aliases | Key Flags & Purpose |
 | --- | --- | --- |
-| `term install [target]` | `i`, `add` | With no args, install `lock.term` deps into `link/` (`--clean`, `--offline`). With `@scope/pkg [ver]`, add to `deck.term` and install (`-g` installs CLI globally). With `<semver>` (e.g. `3.6.0`), install that Term toolchain release without switching active launcher |
+| `term install [target]` | `i`, `add` | With no args, install `lock.term` deps into `link/` (`--clean`, `--offline`). With `@scope/pkg [ver]`, add to `deck.term` and install (`-g` installs CLI globally). With `<semver>` (e.g. `4.0.0`), install that Term toolchain release without switching active launcher |
 | `term remove <target>` | `rm`, `uninstall` | Remove a dependency (`@scope/pkg`, `--dry-run`, `-g`) or an unused installed Term toolchain release (`<semver>`) |
 | `term upgrade [target]` | `up`, `update` | Upgrade Term to the newest verified release (or upgrade a `@scope/pkg` dependency, passing `--check` for a dry-run check) |
 | `term link [path]` | | Symlink local deck for development |
@@ -191,7 +189,7 @@ Accepted by every `term` command (minimal quiet output by default, or pass `-v` 
 | `term prune` | | Dry-run unused versions older than `--days` (default 90), `--apply` deletes |
 | `term verify` | | Verify active install against the signed release manifest |
 | `term search [range]` | | Query available releases (`--all` for every platform) |
-| `term teach` | | Write coding-agent skill file to `.claude/skills/term/SKILL.md` |
+| `term teach [topic]` | | Write coding-agent skill file to `.claude/skills/term/SKILL.md`, or pass `--print` to print the embedded spec (`syntax`, `proofs`, `dsl`, `stdlib`, `mcp`, `cli`) |
 | `term remember <fact>` | | Save git-tracked project fact (`--name`, `--kind <decision\|convention\|constraint\|reference\|note>`, `--format`) |
 | `term recall [query]` | | List (`--kind`), search, or show one (`--exact` / `-e`) `.base/@term/code/memory/` fact |
 | `term forget <name>` | | Remove a remembered `.base/@term/code/memory/` fact by name |

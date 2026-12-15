@@ -70,7 +70,7 @@ Manage multiple versions side by side per project:
 
 ```sh
 term --version          # print the active release version
-term use 3.6.0          # pin the project's toolchain (or --local / -g)
+term use 4.0.0          # pin the project's toolchain (or --local / -g)
 term upgrade            # upgrade to the newest verified release (or --check)
 term show versions      # list installed releases and active pins
 ```
@@ -120,13 +120,13 @@ What ships in the toolchain for agents:
 
 ### Runtime and OS confinement requirements
 
-The standalone native `term` CLI runs `check`, `prove`, `format`, `teach`, `build`, `inspect`, `diff`, and the read-only/patching MCP tools with zero Node.js required. Executing emitted JavaScript/TypeScript or running OS-confined processes via `term_run` and `term run --sandbox` depends on the target runtime and host confinement provider:
+The standalone native `term` CLI runs `check`, `prove`, `format`, `teach`, `build`, `inspect`, `diff`, native-default `run`/`test`, and the MCP tools with zero Node.js required. Executing emitted JavaScript/TypeScript (`--environment node`) or running OS-confined processes via `term_run` and `term run --sandbox` depends on the target runtime and host confinement provider:
 
 | command or tool | runtime dependency | OS confinement provider | when provider is absent |
 | --- | --- | --- | --- |
 | `term check`, `prove`, `build`, `teach`, `format`, `term_context`, `term_speculate`, `term_patch` | standalone native `term` binary (no Node.js) | compile-time capability and sandbox checks only | not applicable |
-| `term run` / `term_run` (`node` target, macOS) | Node.js 22.3+ | macOS Seatbelt (`/usr/bin/sandbox-exec`) | fails closed (never runs unconfined) |
-| `term run` / `term_run` (`node` target, Linux) | Node.js 22.3+ | Bubblewrap (`bwrap --unshare-all --clearenv`) | fails closed (never runs unconfined) |
+| `term run` / `term test` / `term_run` (default native target) | standalone native `term` binary (no Node.js) | macOS Seatbelt (`/usr/bin/sandbox-exec`) or Linux Bubblewrap (`bwrap`) | fails closed (never runs unconfined) |
+| `term run --environment node` (macOS / Linux) | Node.js 22.3+ | macOS Seatbelt (`/usr/bin/sandbox-exec`) or Linux Bubblewrap (`bwrap --unshare-all --clearenv`) | fails closed (never runs unconfined) |
 | `term run --sandbox=wasm` | `wasmtime` | Wasmtime WASI capability sandbox | fails closed (never runs unconfined) |
 | `term run --sandbox` (other OS) | target runtime | unsupported | fails closed with actionable error |
 
@@ -247,7 +247,7 @@ Xcode's `swiftc` builds the Swift directly, `kotlinc` (with Android build tools 
 
 ## Proofs before code runs
 
-A unit test checks a program on the inputs someone thought to write. `term prove` checks whether any input at all can make a list read fall out of bounds, divide by zero, or fail to terminate a loop. Here `items.0` reads index 0 of `items`, and `save` binds a local variable:
+A unit test checks a program on the inputs someone thought to write. `term prove` checks whether any input at all can make a list read fall out of bounds, divide by zero, or fail to terminate a loop. Here `items.0` reads index 0 of `items`, and `firm` binds an immutable local variable:
 
 ```term
 task first
@@ -260,7 +260,7 @@ task first
 task newest
   like number
 
-  save scores, make list
+  firm scores, make list
   back first(scores)
 ```
 
@@ -270,7 +270,7 @@ task newest
 ✗ prove This read is not shown to be inside the list: it does not follow from
   what is known here unproven
   file code/scores.term:12:8
-  11 │   save scores, make list
+  11 │   firm scores, make list
   12 │   back first(scores)
      │        ━━━━━━━━━━━━
   next add the assumption it needs (e.g. a natural-number bound), or weaken the
@@ -293,7 +293,7 @@ task first
 task newest
   like number
 
-  save scores, make list, 80, 92
+  firm scores, make list, 80, 92
   back first(scores)
 ```
 
@@ -423,7 +423,7 @@ Translating familiar concepts from TypeScript, Rust, or Python:
 | concept | Term spelling | example |
 | --- | --- | --- |
 | function and return | `task`, `take`, `back` | `task double` / `take n, like number` / `back add(n, n)` |
-| variable and constant | `save`, `host` | `save total, 0` / `host tax, 2` |
+| bindings and mutation | `firm`, `flex`, `save` | `firm tax, 2` / `flex total, 0` / `save total, 1` |
 | struct or tagged union | `form` with `link` or `case` | `form user` / `link name, like text` |
 | construct and match | `make`, `bind`, `sift` | `make user` / `bind name, 'ada'` / `sift s` |
 | branch (if / then / else-if / else) | `fork test`, `hold`, `hook test`, `miss` | `fork test, is-above(n, 0)` |
@@ -436,7 +436,7 @@ Translating familiar concepts from TypeScript, Rust, or Python:
 | proofs and contracts | `rule` (theorem), `have` (precondition), `must` (guarantee), `show` (claim) | `have is-above(n, 0)` |
 | compile-time templates | `tree`, `fuse` | `fuse is-tag, green, 1` |
 
-Concise spelling (shown above) is the default everywhere in Term. Explicit **Base** spelling (`mark base` inside `role code`) writes every tree node verbosely (`save sum, code 0`, `send back, read sum`). Both compile to identical output. See [Syntax](https://term.surf/guides/language/syntax).
+Concise spelling (shown above) is the default everywhere in Term. Explicit **Base** spelling (`mark base` inside `role code`) writes every tree node verbosely (`flex sum, code 0`, `send back, read sum`). Both compile to identical output. See [Syntax](https://term.surf/guides/language/syntax).
 
 ## How the compiler works
 

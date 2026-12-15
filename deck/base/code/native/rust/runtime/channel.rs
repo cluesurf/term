@@ -102,12 +102,15 @@ mod channel {
                 if let Some(ticket) = &self.ticket {
                     state.waiters.push_back(ticket.clone());
                 }
+                drop(state);
             } else if self.ticket.is_none() {
                 let ticket = Rc::new(RefCell::new(Some(cx.waker().clone())));
                 state.waiters.push_back(ticket.clone());
+                drop(state);
                 self.ticket = Some(ticket);
+            } else {
+                drop(state);
             }
-            drop(state);
             Poll::Pending
         }
     }
