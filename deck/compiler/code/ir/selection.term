@@ -1493,3 +1493,427 @@ task apply-twins
     make selected
       bind program, program
       bind diagnostics, refused.out
+
+# ---- Layer 3: F5 Automatic Collection and Representation Selection ----
+
+form collection-representation, mark text
+  case order-free-hash
+    text 'fx-hash-map'
+  case deque-ring
+    text 'deque-ring'
+  case small-vector
+    text 'small-vec'
+  case dense-bitset
+    text 'dense-bitset'
+  case zero-copy-cow
+    text 'zero-copy-cow'
+  case standard-collection
+    text 'standard'
+
+form collection-selection-entry
+  link function-name, like text
+  link binding-name, like text
+  link declared-kind, like text
+  link selected, like collection-representation
+  link reason, like text
+
+form collection-selection-report
+  link entries, like list, like collection-selection-entry
+  link specialized-count, like number
+
+form collection-usage-flags, mark shared
+  link observes-order, like boolean
+  link front-mutated, like boolean
+  link back-mutated, like boolean
+  link mutated, like boolean
+  link small-integer-keys-only, like boolean
+  link has-integer-key, like boolean
+
+task make-usage-flags, mark private
+  like collection-usage-flags
+
+  back
+    make collection-usage-flags
+      bind observes-order, false
+      bind front-mutated, false
+      bind back-mutated, false
+      bind mutated, false
+      bind small-integer-keys-only, true
+      bind has-integer-key, false
+
+task variable-name-of, mark private
+  take node, like expression
+  like text
+
+  sift node
+    case variable
+      link name
+      back name
+    miss back ''
+
+task is-small-dense-integer, mark private
+  take node, like expression
+  like boolean
+
+  sift node
+    case integer
+      link value
+      back and(is-minimum(value, 0), is-maximum(value, 255))
+    miss back false
+
+task scan-collection-uses-expr
+  mark private
+  mark roam
+  take node, like expression
+  take binding-name, like text
+  take flags, like collection-usage-flags
+
+  sift node
+    case call
+      link callee
+      link args
+      firm callee-name, variable-name-of(callee)
+
+      # Method-style call `binding.method(...)`
+      sift callee
+        case member
+          link target
+          link name, name method-name
+
+          fork test, is-equal(variable-name-of(target), binding-name)
+            hold
+              fork test
+                or
+                  is-equal(method-name, 'keys')
+                  is-equal(method-name, 'values')
+                  is-equal(method-name, 'entries')
+                  is-equal(method-name, 'to-text')
+                hold
+                  save flags.observes-order, true
+
+              fork test
+                or
+                  is-equal(method-name, 'shift')
+                  is-equal(method-name, 'unshift')
+                  is-equal(method-name, 'pop-first')
+                  is-equal(method-name, 'push-first')
+                hold
+                  save flags.front-mutated, true
+                  save flags.mutated, true
+
+              fork test
+                or
+                  is-equal(method-name, 'push')
+                  is-equal(method-name, 'pop')
+                  is-equal(method-name, 'set')
+                  is-equal(method-name, 'delete')
+                hold
+                  save flags.back-mutated, true
+                  save flags.mutated, true
+
+              fork test
+                and
+                  or(is-equal(method-name, 'set'), is-equal(method-name, 'has'), is-equal(method-name, 'get'))
+                  is-above(args.length, 0)
+                hold
+                  fork test, is-small-dense-integer(get(args, 0))
+                    hold
+                      save flags.has-integer-key, true
+                    miss
+                      save flags.small-integer-keys-only, false
+        miss
+          # Free-function call `keys(binding)`, `print(binding)`, `shift(binding)`, etc.
+          fork test, and(is-above(args.length, 0), is-equal(variable-name-of(get(args, 0)), binding-name))
+            hold
+              fork test
+                or
+                  is-equal(callee-name, 'keys')
+                  is-equal(callee-name, 'values')
+                  is-equal(callee-name, 'entries')
+                  is-equal(callee-name, 'print')
+                  is-equal(callee-name, 'inspect-form')
+                hold
+                  save flags.observes-order, true
+
+              fork test
+                or
+                  is-equal(callee-name, 'shift')
+                  is-equal(callee-name, 'unshift')
+                  is-equal(callee-name, 'pop-first')
+                  is-equal(callee-name, 'push-first')
+                hold
+                  save flags.front-mutated, true
+                  save flags.mutated, true
+
+              fork test
+                or
+                  is-equal(callee-name, 'push')
+                  is-equal(callee-name, 'pop')
+                  is-equal(callee-name, 'set')
+                  is-equal(callee-name, 'delete')
+                hold
+                  save flags.back-mutated, true
+                  save flags.mutated, true
+
+      walk args
+        take argument
+        scan-collection-uses-expr(argument, binding-name, flags)
+
+    case binary
+      link left
+      link right
+      scan-collection-uses-expr(left, binding-name, flags)
+      scan-collection-uses-expr(right, binding-name, flags)
+
+    case unary
+      link operand
+      scan-collection-uses-expr(operand, binding-name, flags)
+
+    case member
+      link target
+      scan-collection-uses-expr(target, binding-name, flags)
+
+    case array
+      link items
+
+      walk items
+        take item
+        scan-collection-uses-expr(item, binding-name, flags)
+
+    case map
+      link entries
+
+      walk entries
+        take entry
+        scan-collection-uses-expr(entry.key, binding-name, flags)
+        scan-collection-uses-expr(entry.value, binding-name, flags)
+
+    miss back
+
+task scan-collection-uses-block
+  mark private
+  mark roam
+  take statements, like list, like statement
+  take binding-name, like text
+  take flags, like collection-usage-flags
+
+  walk statements
+    take stmt
+
+    sift stmt
+      case let
+        link init
+        scan-collection-uses-expr(init, binding-name, flags)
+      case assign
+        link target
+        link value
+
+        fork test, is-equal(variable-name-of(target), binding-name)
+          hold
+            save flags.mutated, true
+
+        scan-collection-uses-expr(target, binding-name, flags)
+        scan-collection-uses-expr(value, binding-name, flags)
+      case expression
+        link expr
+        scan-collection-uses-expr(expr, binding-name, flags)
+      case return
+        link value
+
+        sift value
+          case some
+            link returned
+            scan-collection-uses-expr(returned, binding-name, flags)
+          case none
+            turn next
+      case for-each
+        link iterable
+        link body
+
+        fork test, is-equal(variable-name-of(iterable), binding-name)
+          hold
+            save flags.observes-order, true
+
+        scan-collection-uses-expr(iterable, binding-name, flags)
+        scan-collection-uses-block(body, binding-name, flags)
+      case if
+        link branches
+        link otherwise
+
+        walk branches
+          take branch
+          scan-collection-uses-expr(branch.cond, binding-name, flags)
+          scan-collection-uses-block(branch.body, binding-name, flags)
+
+        sift otherwise
+          case some
+            link fallback-body
+            scan-collection-uses-block(fallback-body, binding-name, flags)
+          case none
+            turn next
+      case while
+        link cond
+        link body
+        scan-collection-uses-expr(cond, binding-name, flags)
+        scan-collection-uses-block(body, binding-name, flags)
+      case match
+        link subject
+        link cases
+        link otherwise
+        scan-collection-uses-expr(subject, binding-name, flags)
+
+        walk cases
+          take arm
+          scan-collection-uses-block(arm.body, binding-name, flags)
+
+        sift otherwise
+          case some
+            link fallback-body
+            scan-collection-uses-block(fallback-body, binding-name, flags)
+          case none
+            turn next
+      miss turn next
+
+# F5 Automatic Collection & Representation Selection across a program:
+# selects `fx-hash-map` for order-free hashes, `deque-ring` for front-popped
+# lists, `small-vec` for fixed small lists (<= 4 elements), `dense-bitset`
+# for small integer sets/maps (0..255), and `zero-copy-cow` for read-only strings.
+task select-collections
+  mark roam
+  take program, like list, like statement
+  like collection-selection-report
+
+  flex entries, like list, like collection-selection-entry
+    make list
+  flex specialized-count, 0
+
+  walk program
+    take top
+
+    sift top
+      case function
+        link name, name function-name
+        link body
+
+        walk body
+          take stmt
+
+          sift stmt
+            case let
+              link name, name binding-name
+              link init
+              link mutable
+
+              firm flags, make-usage-flags()
+              scan-collection-uses-block(body, binding-name, flags)
+
+              sift init
+                case map
+                  link entries, name map-entries
+                  flex all-small-int-keys, is-above(map-entries.length, 0)
+
+                  walk map-entries
+                    take pair
+
+                    fork test, not(is-small-dense-integer(pair.key))
+                      hold
+                        save all-small-int-keys, false
+
+                  fork test
+                    and
+                      not(flags.observes-order)
+                      or(all-small-int-keys, and(flags.has-integer-key, flags.small-integer-keys-only))
+                    hold
+                      save specialized-count, add(specialized-count, 1)
+                      push entries
+                        make collection-selection-entry
+                          bind function-name, function-name
+                          bind binding-name, binding-name
+                          bind declared-kind, 'hash'
+                          bind selected, make dense-bitset
+                          bind reason, 'order-free integer map over small dense range 0..255'
+                    miss
+                      fork test, not(flags.observes-order)
+                        hold
+                          save specialized-count, add(specialized-count, 1)
+                          push entries
+                            make collection-selection-entry
+                              bind function-name, function-name
+                              bind binding-name, binding-name
+                              bind declared-kind, 'hash'
+                              bind selected, make order-free-hash
+                              bind reason, 'insertion order never observed: lower to FxHashMap'
+                        miss
+                          push entries
+                            make collection-selection-entry
+                              bind function-name, function-name
+                              bind binding-name, binding-name
+                              bind declared-kind, 'hash'
+                              bind selected, make standard-collection
+                              bind reason, 'insertion order observed by walk/keys/values/print'
+
+                case array
+                  link items
+
+                  fork test, flags.front-mutated
+                    hold
+                      save specialized-count, add(specialized-count, 1)
+                      push entries
+                        make collection-selection-entry
+                          bind function-name, function-name
+                          bind binding-name, binding-name
+                          bind declared-kind, 'list'
+                          bind selected, make deque-ring
+                          bind reason, 'front push/pop detected: lower to VecDeque / ArrayDeque'
+                    miss
+                      fork test
+                        and
+                          is-maximum(items.length, 4)
+                          not(flags.back-mutated)
+                          not(flags.mutated)
+                        hold
+                          save specialized-count, add(specialized-count, 1)
+                          push entries
+                            make collection-selection-entry
+                              bind function-name, function-name
+                              bind binding-name, binding-name
+                              bind declared-kind, 'list'
+                              bind selected, make small-vector
+                              bind reason, 'bounded <= 4 elements without growth: stack-inline SmallVec'
+                        miss
+                          push entries
+                            make collection-selection-entry
+                              bind function-name, function-name
+                              bind binding-name, binding-name
+                              bind declared-kind, 'list'
+                              bind selected, make standard-collection
+                              bind reason, 'general growable list'
+
+                case string
+                  fork test, and(not(mutable), not(flags.mutated))
+                    hold
+                      save specialized-count, add(specialized-count, 1)
+                      push entries
+                        make collection-selection-entry
+                          bind function-name, function-name
+                          bind binding-name, binding-name
+                          bind declared-kind, 'string'
+                          bind selected, make zero-copy-cow
+                          bind reason, 'unmodified string literal: borrow static slice or Cow'
+                    miss
+                      push entries
+                        make collection-selection-entry
+                          bind function-name, function-name
+                          bind binding-name, binding-name
+                          bind declared-kind, 'string'
+                          bind selected, make standard-collection
+                          bind reason, 'mutable string binding'
+
+                miss turn next
+            miss turn next
+      miss turn next
+
+  back
+    make collection-selection-report
+      bind entries, entries
+      bind specialized-count, specialized-count

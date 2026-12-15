@@ -1897,3 +1897,528 @@ task reusable-form-slots
       miss firm idle, 0
 
   back slots
+
+# ---- Layer 3: Escape-Driven Scoped Bump-Arena Inference & Alignment-Sorted Struct Layout ----
+
+form bump-arena-region
+  link function-name, like text
+  link arena-bindings, like list, like text
+  link escaped-bindings, like list, like text
+  link eligible, like boolean
+  link estimated-allocations, like number
+  link reason, like text
+
+form bump-arena-report
+  link regions, like list, like bump-arena-region
+  link eligible-count, like number
+
+form field-layout-entry
+  link field-name, like text
+  link original-index, like number
+  link optimized-index, like number
+  link size-bytes, like number
+  link alignment-bytes, like number
+  link offset-bytes, like number
+  link bit-packed, like boolean
+  link has-niche, like boolean
+
+form form-layout-plan
+  link form-name, like text
+  link original-bytes, like number
+  link optimized-bytes, like number
+  link bytes-saved, like number
+  link packed-boolean-count, like number
+  link niche-eligible, like boolean
+  link niche-kind, like text
+  link fields, like list, like field-layout-entry
+
+task expr-allocates-heap, mark private
+  take node, like expression
+  like boolean
+
+  sift node
+    case record
+      back true
+    case array
+      back true
+    case map
+      back true
+    miss back false
+
+task collect-arena-escapes-expr
+  mark private
+  mark roam
+  take node, like expression
+  take escaped
+    like hash
+      like text
+      like boolean
+
+  sift node
+    case variable
+      link name
+      escaped.set(name, true)
+    case unary
+      link operand
+      collect-arena-escapes-expr(operand, escaped)
+    case binary
+      link left
+      link right
+      collect-arena-escapes-expr(left, escaped)
+      collect-arena-escapes-expr(right, escaped)
+    case call
+      link args
+
+      walk args
+        take argument
+        collect-arena-escapes-expr(argument, escaped)
+    case array
+      link items
+
+      walk items
+        take item
+        collect-arena-escapes-expr(item, escaped)
+    case map
+      link entries
+
+      walk entries
+        take entry
+        collect-arena-escapes-expr(entry.key, escaped)
+        collect-arena-escapes-expr(entry.value, escaped)
+    case record
+      link fields
+      link positional
+
+      walk fields
+        take field
+        collect-arena-escapes-expr(field.value, escaped)
+
+      walk positional
+        take item
+        collect-arena-escapes-expr(item, escaped)
+    case closure
+      link body
+      collect-arena-escapes-block(body, escaped)
+    miss back
+
+task collect-arena-escapes-block
+  mark private
+  mark roam
+  take statements, like list, like statement
+  take escaped
+    like hash
+      like text
+      like boolean
+
+  walk statements
+    take stmt
+
+    sift stmt
+      case return
+        link value
+
+        sift value
+          case some
+            link returned
+            collect-arena-escapes-expr(returned, escaped)
+          case none
+            turn next
+      case throw
+        link value
+        collect-arena-escapes-expr(value, escaped)
+      case assign
+        link value
+        collect-arena-escapes-expr(value, escaped)
+      case expression
+        link expr
+        collect-arena-escapes-expr(expr, escaped)
+      case if
+        link branches
+        link otherwise
+
+        walk branches
+          take branch
+          collect-arena-escapes-block(branch.body, escaped)
+
+        sift otherwise
+          case some
+            link fallback-body
+            collect-arena-escapes-block(fallback-body, escaped)
+          case none
+            turn next
+      case while
+        link body
+        collect-arena-escapes-block(body, escaped)
+      case for-each
+        link body
+        collect-arena-escapes-block(body, escaped)
+      case match
+        link cases
+        link otherwise
+
+        walk cases
+          take arm
+          collect-arena-escapes-block(arm.body, escaped)
+
+        sift otherwise
+          case some
+            link fallback-body
+            collect-arena-escapes-block(fallback-body, escaped)
+          case none
+            turn next
+      miss turn next
+
+# Infer functions whose non-escaping local allocations can be placed in a
+# scoped bump arena freed in O(1) at lexical region exit.
+task infer-bump-arenas
+  mark roam
+  take program, like list, like statement
+  like bump-arena-report
+
+  flex regions, like list, like bump-arena-region
+    make list
+  flex eligible-count, 0
+
+  walk program
+    take top
+
+    sift top
+      case function
+        link name
+        link body
+        flex escaped
+          like hash
+            like text
+            like boolean
+          make hash
+
+        collect-arena-escapes-block(body, escaped)
+
+        flex arena-bindings, like list, like text
+          make list
+        flex escaped-bindings, like list, like text
+          make list
+
+        walk body
+          take stmt
+
+          sift stmt
+            case let
+              link name, name binding-name
+              link init
+
+              fork test, expr-allocates-heap(init)
+                hold
+                  fork test, escaped.has(binding-name)
+                    hold
+                      push(escaped-bindings, binding-name)
+                    miss
+                      push(arena-bindings, binding-name)
+            miss turn next
+
+        firm eligible, is-above(arena-bindings.length, 0)
+        flex reason, 'no local non-escaping allocations'
+
+        fork test, eligible
+          hold
+            save eligible-count, add(eligible-count, 1)
+            save reason, 'non-escaping phase allocations eligible for O(1) bump arena reset'
+
+        push regions
+          make bump-arena-region
+            bind function-name, name
+            bind arena-bindings, arena-bindings
+            bind escaped-bindings, escaped-bindings
+            bind eligible, eligible
+            bind estimated-allocations, arena-bindings.length
+            bind reason, reason
+      miss turn next
+
+  back
+    make bump-arena-report
+      bind regions, regions
+      bind eligible-count, eligible-count
+
+# ---- Alignment-Sorted Struct Layout, Bit-Packing & Niche Optimization ----
+task type-size-bytes, mark private
+  take given, like type
+  take width-word, like text
+  like number
+
+  fork test, or(is-equal(width-word, 'u8'), is-equal(width-word, 'i8'))
+    hold back 1
+  fork test, or(is-equal(width-word, 'u16'), is-equal(width-word, 'i16'))
+    hold back 2
+  fork test, or(is-equal(width-word, 'u32'), is-equal(width-word, 'i32'))
+    hold back 4
+
+  sift given
+    case boolean
+      back 1
+    case unit
+      back 0
+    case number
+      link width
+
+      fork test, or(is-equal(width, 'u8'), is-equal(width, 'i8'))
+        hold back 1
+      fork test, or(is-equal(width, 'u16'), is-equal(width, 'i16'))
+        hold back 2
+      fork test, or(is-equal(width, 'u32'), is-equal(width, 'i32'))
+        hold back 4
+
+      back 8
+    miss back 8
+
+task type-is-boolean, mark private
+  take given, like type
+  like boolean
+
+  sift given
+    case boolean
+      back true
+    miss back false
+
+task type-has-niche, mark private
+  take given, like type
+  like text
+
+  sift given
+    case boolean
+      back 'boolean-unused-tag-bits'
+    case string
+      back 'non-null-pointer-niche'
+    case array
+      back 'non-null-pointer-niche'
+    case map
+      back 'non-null-pointer-niche'
+    case bytes
+      back 'non-null-pointer-niche'
+    miss back ''
+
+task align-up, mark private
+  take offset, like number
+  take alignment, like number
+  like number
+
+  fork test, is-maximum(alignment, 1)
+    hold back offset
+
+  firm remainder, modulo(offset, alignment)
+
+  fork test, is-equal(remainder, 0)
+    hold back offset
+
+  back add(offset, subtract(alignment, remainder))
+
+task compute-padded-struct-size, mark private
+  take entries, like list, like field-layout-entry
+  like number
+
+  flex cursor, 0
+  flex maximum-alignment, 1
+
+  walk entries
+    take entry
+
+    fork test, is-above(entry.alignment-bytes, maximum-alignment)
+      hold
+        save maximum-alignment, entry.alignment-bytes
+
+    save cursor, align-up(cursor, entry.alignment-bytes)
+    save cursor, add(cursor, entry.size-bytes)
+
+  back align-up(cursor, maximum-alignment)
+
+task sort-fields-by-alignment-desc, mark private
+  take entries, like list, like field-layout-entry
+  like list, like field-layout-entry
+
+  flex sorted, like list, like field-layout-entry
+    make list
+
+  walk entries
+    take entry
+    flex placed, false
+    flex next-list, like list, like field-layout-entry
+      make list
+
+    walk sorted
+      take existing
+
+      fork test
+        and
+          not(placed)
+          or
+            is-above(entry.alignment-bytes, existing.alignment-bytes)
+            and
+              is-equal(entry.alignment-bytes, existing.alignment-bytes)
+              is-above(entry.size-bytes, existing.size-bytes)
+        hold
+          push(next-list, entry)
+          save placed, true
+
+      push(next-list, existing)
+
+    fork test, not(placed)
+      hold
+        push(next-list, entry)
+
+    save sorted, next-list
+
+  back sorted
+
+# Compute alignment-sorted, bit-packed, niche-aware struct layout plans for
+# every declared record/variant form in `program`.
+task optimize-form-layouts
+  take program, like list, like statement
+  like list, like form-layout-plan
+
+  flex plans, like list, like form-layout-plan
+    make list
+
+  walk program
+    take top
+
+    sift top
+      case record-type
+        link name
+        link fields
+        link variants
+
+        # Enum variant forms with < 256 cases always carry unused discriminant niches.
+        fork test, is-above(variants.length, 0)
+          hold
+            flex empty-fields, like list, like field-layout-entry
+              make list
+            firm has-enum-niche, is-below(variants.length, 255)
+            flex enum-niche-kind, ''
+
+            fork test, has-enum-niche
+              hold
+                save enum-niche-kind, 'enum-discriminant-niche'
+
+            push plans
+              make form-layout-plan
+                bind form-name, name
+                bind original-bytes, 16
+                bind optimized-bytes, 16
+                bind bytes-saved, 0
+                bind packed-boolean-count, 0
+                bind niche-eligible, has-enum-niche
+                bind niche-kind, enum-niche-kind
+                bind fields, empty-fields
+            turn next
+
+        flex raw-entries, like list, like field-layout-entry
+          make list
+        flex field-index, 0
+        flex boolean-count, 0
+        flex best-niche, ''
+
+        walk fields
+          take field
+          firm size, type-size-bytes(field.type, field.width)
+          flex alignment, size
+
+          fork test, is-below(alignment, 1)
+            hold
+              save alignment, 1
+
+          firm niche-reason, type-has-niche(field.type)
+
+          fork test, and(is-equal(best-niche, ''), is-unequal(niche-reason, ''))
+            hold
+              save best-niche, niche-reason
+
+          firm is-bool, type-is-boolean(field.type)
+
+          fork test, is-bool
+            hold
+              save boolean-count, add(boolean-count, 1)
+
+          push raw-entries
+            make field-layout-entry
+              bind field-name, field.name
+              bind original-index, field-index
+              bind optimized-index, field-index
+              bind size-bytes, size
+              bind alignment-bytes, alignment
+              bind offset-bytes, 0
+              bind bit-packed, is-bool
+              bind has-niche, is-unequal(niche-reason, '')
+
+          save field-index, add(field-index, 1)
+
+        firm original-bytes, compute-padded-struct-size(raw-entries)
+        firm sorted, sort-fields-by-alignment-desc(raw-entries)
+
+        # Assign exact offsets after alignment sorting + boolean bit-packing (8 bools per byte).
+        flex finalized, like list, like field-layout-entry
+          make list
+        flex cursor, 0
+        flex maximum-alignment, 1
+        flex packed-bools-in-byte, 0
+        flex out-index, 0
+
+        walk sorted
+          take entry
+
+          fork test, is-above(entry.alignment-bytes, maximum-alignment)
+            hold
+              save maximum-alignment, entry.alignment-bytes
+
+          flex field-offset, cursor
+
+          fork test, and(entry.bit-packed, is-above(boolean-count, 1))
+            hold
+              fork test, is-equal(packed-bools-in-byte, 0)
+                hold
+                  save field-offset, cursor
+                  save cursor, add(cursor, 1)
+                  save packed-bools-in-byte, 1
+                miss
+                  save field-offset, subtract(cursor, 1)
+                  save packed-bools-in-byte, add(packed-bools-in-byte, 1)
+
+                  fork test, is-minimum(packed-bools-in-byte, 8)
+                    hold
+                      save packed-bools-in-byte, 0
+            miss
+              save cursor, align-up(cursor, entry.alignment-bytes)
+              save field-offset, cursor
+              save cursor, add(cursor, entry.size-bytes)
+
+          push finalized
+            make field-layout-entry
+              bind field-name, entry.field-name
+              bind original-index, entry.original-index
+              bind optimized-index, out-index
+              bind size-bytes, entry.size-bytes
+              bind alignment-bytes, entry.alignment-bytes
+              bind offset-bytes, field-offset
+              bind bit-packed, and(entry.bit-packed, is-above(boolean-count, 1))
+              bind has-niche, entry.has-niche
+
+          save out-index, add(out-index, 1)
+
+        firm optimized-bytes, align-up(cursor, maximum-alignment)
+        flex saved, subtract(original-bytes, optimized-bytes)
+
+        fork test, is-below(saved, 0)
+          hold
+            save saved, 0
+
+        push plans
+          make form-layout-plan
+            bind form-name, name
+            bind original-bytes, original-bytes
+            bind optimized-bytes, optimized-bytes
+            bind bytes-saved, saved
+            bind packed-boolean-count, boolean-count
+            bind niche-eligible, is-unequal(best-niche, '')
+            bind niche-kind, best-niche
+            bind fields, finalized
+      miss turn next
+
+  back plans
