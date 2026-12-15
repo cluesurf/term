@@ -117,7 +117,7 @@ object watchFile {
       }
 
       Watcher(service, roots)
-    } catch (error: java.lang.Exception) {
+    } catch (error: Throwable) {
       refusedWatcher(error)
     }
   }
@@ -185,7 +185,7 @@ object watchFile {
 
       @Suppress("UNREACHABLE_CODE")
       WatchEvent("", "")
-    } catch (error: kotlin.Exception) {
+    } catch (error: Throwable) {
       WatchEvent("", "")
     }
   }
@@ -196,7 +196,7 @@ object watchFile {
 
       try {
         watcher.service?.close()
-      } catch (error: kotlin.Exception) {
+      } catch (error: Throwable) {
         null
       }
     }

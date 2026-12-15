@@ -149,6 +149,7 @@ load ./proof-elide
   find elision-facts
   find empty-elision-facts
   find is-arith-elided
+  find is-div-elided
   find is-index-elided
   find bit-and-lowering
   find bit-and-rule-of
@@ -2216,12 +2217,13 @@ task empty-for
   walk declared
     take field
 
-    fork test
-      and
-        not(given-set.has(field.name))
-        not(field.optional)
+    fork test, not(given-set.has(field.name))
       hold
-        push(out, '{to-member(field.name)}: {ts-empty-of(make some, field.type)}')
+        fork test, field.optional
+          hold
+            push(out, '{to-member(field.name)}: undefined')
+          miss
+            push(out, '{to-member(field.name)}: {ts-empty-of(make some, field.type)}')
 
   back out
 
@@ -2365,8 +2367,10 @@ task in-declared-order
       hold
         push(out, by-name.get(field.name))
       miss
-        fork test, not(field.optional)
+        fork test, field.optional
           hold
+            push(out, '{to-member(field.name)}: undefined')
+          miss
             push out, '{to-member(field.name)}: {ts-empty-of(make some, field.type)}'
 
   back out
@@ -3810,7 +3814,12 @@ task emit-call
                 miss
                   save size, 'Math.max({emit-expression(fill.size, 0, st, facts)}, 0)'
 
-              back 'new Array<{ts-type-of(element-of(node-type), facts)}\>({size}).fill({emit-expression(fill.item, 0, st, facts)})'
+              # Dense push loop keeps V8 element kind PACKED (SMI/DOUBLE/ELEMENTS)
+              # instead of `new Array(n).fill(v)` which permanently marks the array HOLEY.
+              fork test, is-equal(size, '0')
+                hold back '([] as {ts-type-of(element-of(node-type), facts)}[])'
+
+              back '((__n: number, __v: {ts-type-of(element-of(node-type), facts)}) => \{ const __a: {ts-type-of(element-of(node-type), facts)}[] = []; for (let __i = 0; __i < __n; __i++) __a.push(__v); return __a \})({size}, {emit-expression(fill.item, 0, st, facts)})'
 
             case none
               flex nothing, 0
@@ -3929,6 +3938,15 @@ task emit-call
                     hold back '{target}.findIndex({test})'
 
                   back '{target}.findLastIndex({test})'
+
+              # Non-structural `includes`: use `indexOf(...) !== -1` so IEEE `NaN`
+              # matches `indexOf` (-1) and Rust/Swift (`[NaN].contains(NaN) === false`,
+              # `[0.0].contains(-0.0) === true`).
+              fork test, is-equal(member-name, 'includes')
+                hold
+                  flex target, emit-member-target(member-target, st, facts)
+                  flex item, emit-expression(get(args, 0), 0, st, facts)
+                  back '({target}.indexOf({item}) !== -1)'
 
         miss flex nothing, 0
 
@@ -4175,6 +4193,17 @@ task emit-call
 
           fork test, not(found)
             hold back bind-gap(callee-name)
+
+          # Cross-backend `float.to-number(NaN)` / `Infinity` parity: saturate
+          # non-finite floats to `0` (matching Rust `as i64` and Kotlin `.toLong()`),
+          # and normalize `-0` to `0`, so `NaN` never leaks into `number` slots.
+          fork test
+            and
+              is-equal(callee-name, 'to-number')
+              and(is-equal(rendered-args.length, 1), starts-with(rendered, 'Math.trunc('))
+            hold
+              save rendered
+                '((__f) => Number.isFinite(__f) ? (Math.trunc(__f) || 0) : 0)({get(rendered-args, 0)})'
 
           fork test
             or
@@ -4589,17 +4618,23 @@ task emit-record
             case none
               flex nothing, 0
 
+          flex variant-owner, fieldless-owner(record-name, node-type, facts)
+          flex is-shared-variant
+            or
+              facts.shared-forms.has(record-name)
+              and(is-unequal(variant-owner, ''), facts.shared-forms.has(variant-owner))
+
           # a variant with no fields at all, and not
           # `mark shared`: the module's one frozen constant for
           # it
           fork test
             and
               and(is-equal(kept-record-fields.length, 0), is-equal(kept-declared.length, 0))
-              not(facts.shared-forms.has(record-name))
+              not(is-shared-variant)
             hold
               back
                 fieldless-for record-name
-                  fieldless-owner(record-name, node-type, facts)
+                  variant-owner
                   st
                   facts
 
@@ -4612,7 +4647,16 @@ task emit-record
             take one
             push(members, one)
 
-          back join-items(members, '\{', '\}', ' ')
+          flex variant-made, join-items(members, '\{', '\}', ' ')
+
+          fork test, is-shared-variant
+            hold
+              save st.equal-used, true
+
+              note-runtime-symbol(st, '__termShare')
+              back '__termShare({variant-made})'
+
+          back variant-made
 
       flex made
         join-items in-declared-order(kept-declared, kept-record-fields, fields)
@@ -5040,7 +5084,7 @@ task emit-binary
               note-runtime-symbol(st, '__termInt')
               note-runtime-symbol(st, '__termIntStop')
 
-              back '((__b) => __b === 0n ? __termIntStop(0, true) : __termInt(Number(({left-big}) {op} __b)))({right-big})'
+              back '((__a, __b) => __b === 0n ? __termIntStop(0, true) : __termInt(Number(__a {op} __b)))({left-big}, {right-big})'
 
           fork test
             or
@@ -5074,15 +5118,26 @@ task emit-binary
 
       # an integer quotient truncates toward zero, separates
       # zero-divisor defects from overflow stops, and normalizes
-      # `-0` to `0`
+      # `-0` to `0`. Never elide the zero-divisor trap unless
+      # the divisor is proven non-zero (`is-div-elided` or a
+      # non-zero integer literal).
       flex elided-arith, is-arith-elided(st.elision, expression-span(node))
+      flex safe-divisor, is-div-elided(st.elision, expression-span(node))
+
+      fork test, not(safe-divisor)
+        hold
+          sift right
+            case integer
+              link value, name right-int
+              save safe-divisor, is-unequal(right-int, 0)
+            miss flex nothing, 0
 
       fork test, and(is-equal(op, '/'), integer-division(node))
         hold
           fork test
-            or
-              or(st.unchecked-ints, facts.is-proven(node))
-              elided-arith
+            and
+              safe-divisor
+              or(or(st.unchecked-ints, facts.is-proven(node)), elided-arith)
             hold
               flex quotient, 'Math.trunc({text}) || 0'
 
@@ -5097,13 +5152,14 @@ task emit-binary
           back '__termDiv({emit-expression(left, 0, st, facts)}, {emit-expression(right, 0, st, facts)})'
 
       # integer remainder separates zero-divisor defects from
-      # overflow and normalizes `-0` to `0`
+      # overflow and normalizes `-0` to `0`. Never silently turn
+      # `x % 0` into `0` via `(NaN) || 0`.
       fork test, and(is-equal(op, '%'), integer-division(node))
         hold
           fork test
-            or
-              or(st.unchecked-ints, facts.is-proven(node))
-              elided-arith
+            and
+              safe-divisor
+              or(or(st.unchecked-ints, facts.is-proven(node)), elided-arith)
             hold
               flex remainder, '({text}) || 0'
 

@@ -21,8 +21,14 @@ enum imath {
         }
         return result
     }
+    private static func doubleToInt(_ value: Double) -> Int {
+        if value.isNaN { return 0 }
+        if value >= Double(Int.max) { return Int.max }
+        if value <= Double(Int.min) { return Int.min }
+        return Int(value)
+    }
     static func signum(_ value: Int) -> Int { return value.signum() }
-    static func sqrt(_ value: Int) -> Int { return Int(Double(value).squareRoot()) }
-    static func log(_ value: Int) -> Int { return Int(Foundation.log(Double(value))) }
-    static func sin(_ value: Int) -> Int { return Int(Foundation.sin(Double(value))) }
+    static func sqrt(_ value: Int) -> Int { return value < 0 ? 0 : doubleToInt(Double(value).squareRoot()) }
+    static func log(_ value: Int) -> Int { return value <= 0 ? 0 : doubleToInt(Foundation.log(Double(value))) }
+    static func sin(_ value: Int) -> Int { return doubleToInt(Foundation.sin(Double(value))) }
 }

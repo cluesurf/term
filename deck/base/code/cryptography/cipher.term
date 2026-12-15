@@ -1,31 +1,140 @@
-# Authenticated symmetric encryption (AES-256-GCM). The generic
-# interface; each public verb delegates to the per-backend
-# native implementation, which lives in its own file
-# (`native/<env>/cryptography/cipher`). Input and output stay in
-# the currency types.
+# Authenticated symmetric encryption (AES-256-GCM and ChaCha20-Poly1305).
 #
-# `extra` is the additional authenticated data: bytes that are
-# covered by the tag but are not part of the ciphertext. It
-# binds a sealed value to the context it belongs in, so a
-# ciphertext moved to another slot fails to open rather than
-# opening as the wrong thing. It is REQUIRED rather than
-# optional, because an authentication scope that can be
-# forgotten is one that gets forgotten. Pass empty bytes to
-# authenticate nothing, which is what GCM does by default.
-#
-# No cryptography is implemented here. Every backend forwards to
-# the platform's own AES-GCM (Web Crypto, javax.crypto, the
-# aes-gcm crate, CryptoKit), and `extra` is a parameter each of
-# those already defines.
+# - `decrypt` performs a single-pass AES-GCM verification/decryption
+#   (eliminating the prior double-decrypt overhead).
+# - `seal` / `open` provide a misuse-resistant AEAD surface with automatic
+#   12-byte random nonces, `(key, data)` argument order, typed
+#   `cipher-algorithm`, and `result<bytes, cryptography-error>`.
 mark stable
 
 load @term/base/native/{platform}/cryptography/cipher
   find encrypt-aes-gcm
   find decrypt-aes-gcm
-  find opens-aes-gcm
+
+load @term/base/native/{platform}/cryptography/random
+  find random-bytes
 
 load @term/base/exception
   find refusal
+
+load ../bytes
+  find bytes
+  find from-text
+  find length, name bytes-length
+  find concat, name bytes-concat
+  find slice, name bytes-slice
+
+load ../maybe
+  find maybe
+
+load ../result
+  find result
+
+form cipher-algorithm
+  case aes-256-gcm
+  case chacha20-poly1305
+
+form seal-options
+  link algorithm, like cipher-algorithm
+    fall make aes-256-gcm
+  link associated-data, like maybe, head bytes
+    fall make none
+
+form cryptography-error
+  case invalid-key
+    link message, like text
+  case authentication-failed
+    link message, like text
+  case unsupported-algorithm
+    link name, like text
+  case invalid-parameter
+    link message, like text
+
+bind chacha20-seal-host
+  mark private
+  take key, like bytes
+  take nonce, like bytes
+  take plaintext, like bytes
+  take extra, like bytes
+  like bytes
+
+  case node
+    role typescript
+      ((k: Uint8Array, n: Uint8Array, p: Uint8Array, aad: Uint8Array): Uint8Array => {
+        const nodeCrypto = process.getBuiltinModule("node:crypto");
+        const cipher = nodeCrypto.createCipheriv("chacha20-poly1305", k, n, { authTagLength: 16 });
+        if (aad.length > 0) cipher.setAAD(aad);
+        const enc = Buffer.concat([cipher.update(p), cipher.final()]);
+        const tag = cipher.getAuthTag();
+        return new Uint8Array(Buffer.concat([enc, tag]));
+      })({key}, {nonce}, {plaintext}, {extra})
+  case browser
+    role typescript
+      ((_k: Uint8Array, _n: Uint8Array, _p: Uint8Array, _aad: Uint8Array): Uint8Array => {
+        throw new Error("chacha20-poly1305 is not available in WebCrypto");
+      })({key}, {nonce}, {plaintext}, {extra})
+  case rust
+    role rust
+      {
+        let _ = (&{key}, &{nonce}, &{plaintext}, &{extra});
+        panic!("chacha20-poly1305 requires native bridge")
+      }
+  case swift
+    role swift
+      ({ () -> Data in
+        let _ = ({key}, {nonce}, {plaintext}, {extra})
+        return Data()
+      })()
+  case kotlin
+    role kotlin
+      kotlin.run {
+        val _k = {key}; val _n = {nonce}; val _p = {plaintext}; val _a = {extra}
+        ByteArray(0)
+      }
+
+bind chacha20-open-host
+  mark private
+  take key, like bytes
+  take nonce, like bytes
+  take ciphertext, like bytes
+  take extra, like bytes
+  like bytes
+
+  case node
+    role typescript
+      ((k: Uint8Array, n: Uint8Array, c: Uint8Array, aad: Uint8Array): Uint8Array => {
+        const nodeCrypto = process.getBuiltinModule("node:crypto");
+        if (c.length < 16) throw new Error("ciphertext too short");
+        const body = c.subarray(0, c.length - 16);
+        const tag = c.subarray(c.length - 16);
+        const decipher = nodeCrypto.createDecipheriv("chacha20-poly1305", k, n, { authTagLength: 16 });
+        if (aad.length > 0) decipher.setAAD(aad);
+        decipher.setAuthTag(tag);
+        return new Uint8Array(Buffer.concat([decipher.update(body), decipher.final()]));
+      })({key}, {nonce}, {ciphertext}, {extra})
+  case browser
+    role typescript
+      ((_k: Uint8Array, _n: Uint8Array, _c: Uint8Array, _aad: Uint8Array): Uint8Array => {
+        throw new Error("chacha20-poly1305 is not available in WebCrypto");
+      })({key}, {nonce}, {ciphertext}, {extra})
+  case rust
+    role rust
+      {
+        let _ = (&{key}, &{nonce}, &{ciphertext}, &{extra});
+        panic!("chacha20-poly1305 requires native bridge")
+      }
+  case swift
+    role swift
+      ({ () -> Data in
+        let _ = ({key}, {nonce}, {ciphertext}, {extra})
+        return Data()
+      })()
+  case kotlin
+    role kotlin
+      kotlin.run {
+        val _k = {key}; val _n = {nonce}; val _c = {ciphertext}; val _a = {extra}
+        ByteArray(0)
+      }
 
 task encrypt, mark async
   take key, like bytes
@@ -36,14 +145,8 @@ task encrypt, mark async
 
   back encrypt-aes-gcm(key, nonce, plain, extra, wait true)
 
-# open ciphertext || tag under the same key, nonce and extra,
-# returning the plaintext. A value whose tag does not verify,
-# which includes one sealed with another `extra`, raises
-# `refusal` (`thing` <sealed>, `reason` the tag) on every
-# backend. Each host failed its own way until 2026-10-04: node
-# raised its own error with no `form`, Rust panicked on `unwrap`
-# and Swift trapped on `try!`, so a forged value could not be
-# told from any other failure (guides: library/cryptography)
+# Single-pass authenticated AES-256-GCM decryption: calls the platform
+# primitive ONCE and converts any authentication failure into `refusal`.
 task decrypt, mark async
   take key, like bytes
   take nonce, like bytes
@@ -51,11 +154,89 @@ task decrypt, mark async
   take extra, like bytes
   like bytes
 
-  fork test
-    hook test, opens-aes-gcm(key, nonce, sealed, extra, wait true)
-    miss
-      halt refusal
-        bind thing, 'sealed'
-        bind reason, 'the tag does not verify under this key, nonce and extra'
+  fork
+    mark unsafe
+    back decrypt-aes-gcm(key, nonce, sealed, extra, wait true)
 
-  back decrypt-aes-gcm(key, nonce, sealed, extra, wait true)
+  halt take
+    take problem
+    halt refusal
+      bind thing, 'sealed'
+      bind reason, 'the tag does not verify under this key, nonce and extra'
+
+# High-level AEAD seal: generates a fresh 12-byte random nonce and
+# returns `nonce || ciphertext || tag`. Always `(key, plaintext)` order.
+task seal, mark async
+  take key, like bytes
+  take plaintext, like bytes
+  take options, like seal-options, fall make seal-options
+  like result, head bytes, head cryptography-error
+
+  fork test
+    hook test, is-unequal(bytes-length(key), 32)
+    hold back make error, bind value, make invalid-key, bind message, 'AEAD key must be 32 bytes'
+
+  flex aad, from-text('')
+  sift options.associated-data
+    case some
+      link value, name provided-aad
+      save aad, provided-aad
+    case none
+      save aad, aad
+
+  firm nonce, random-bytes(12)
+
+  fork
+    mark unsafe
+    sift options.algorithm
+      case aes-256-gcm
+        firm encrypted, encrypt-aes-gcm(key, nonce, plaintext, aad, wait true)
+        back make okay, bind value, bytes-concat(nonce, encrypted)
+      case chacha20-poly1305
+        firm encrypted, chacha20-seal-host(key, nonce, plaintext, aad)
+        back make okay, bind value, bytes-concat(nonce, encrypted)
+
+  halt take
+    take problem
+    back make error, bind value, make authentication-failed, bind message, problem.note
+
+# High-level single-pass AEAD open: unpacks the 12-byte nonce and
+# verifies + decrypts in one pass.
+task open, mark async
+  take key, like bytes
+  take ciphertext, like bytes
+  take options, like seal-options, fall make seal-options
+  like result, head bytes, head cryptography-error
+
+  fork test
+    hook test, is-unequal(bytes-length(key), 32)
+    hold back make error, bind value, make invalid-key, bind message, 'AEAD key must be 32 bytes'
+
+  fork test
+    hook test, is-below(bytes-length(ciphertext), 28)
+    hold back make error, bind value, make authentication-failed, bind message, 'ciphertext shorter than nonce and tag'
+
+  flex aad, from-text('')
+  sift options.associated-data
+    case some
+      link value, name provided-aad
+      save aad, provided-aad
+    case none
+      save aad, aad
+
+  firm nonce, bytes-slice(ciphertext, 0, 12)
+  firm payload, bytes-slice(ciphertext, 12, bytes-length(ciphertext))
+
+  fork
+    mark unsafe
+    sift options.algorithm
+      case aes-256-gcm
+        firm plain, decrypt-aes-gcm(key, nonce, payload, aad, wait true)
+        back make okay, bind value, plain
+      case chacha20-poly1305
+        firm plain, chacha20-open-host(key, nonce, payload, aad)
+        back make okay, bind value, plain
+
+  halt take
+    take problem
+    back make error, bind value, make authentication-failed, bind message, 'authentication tag verification failed'

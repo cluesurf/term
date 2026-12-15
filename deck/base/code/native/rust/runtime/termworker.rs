@@ -50,7 +50,7 @@ mod termworker {
         let (outbox_write, outbox) = mpsc::channel::<String>();
         let thread = std::thread::Builder::new()
             .name(format!("term-worker {}", entry))
-            .stack_size(1 << 30)
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 OWN.with(|own| {
                     *own.borrow_mut() = Some(Own { inbox: inbox_read, outbox: outbox_write, taken: None, closed: false })

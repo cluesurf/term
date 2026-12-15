@@ -21,7 +21,6 @@ import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
-import java.nio.file.attribute.PosixFilePermissions
 
 object aio {
   // An open file: the channel, cursor, append mode, streaming UTF-8 tail, and last OS refusal.
@@ -274,7 +273,7 @@ object aio {
 
   // ---- permission and owner ----
 
-  // the raw unix mode, the same number chmod takes, rebuilt from the POSIX permission set the JVM reports
+  // the raw unix mode, falling back cleanly to java.io.File permission flags on Windows NTFS / Android storage
   suspend fun permissionRead(path: String): Long = termLoop.handBack {
     try {
       var mode = 0L
@@ -295,8 +294,15 @@ object aio {
       }
 
       mode
-    } catch (error: kotlin.Exception) {
-      0L
+    } catch (_: Throwable) {
+      val file = java.io.File(path)
+      if (!file.exists()) {
+        0L
+      } else {
+        (if (file.canRead()) 0x100L else 0L) or
+          (if (file.canWrite()) 0x80L else 0L) or
+          (if (file.canExecute()) 0x40L else 0L)
+      }
     }
   }
 
@@ -307,10 +313,15 @@ object aio {
         val octal = java.lang.Long.toOctalString(mode and 0x1ffL).padStart(3, '0')
         Files.setPosixFilePermissions(
           at(path),
-          PosixFilePermissions.fromString(octalToText(octal)),
+          java.nio.file.attribute.PosixFilePermissions.fromString(octalToText(octal)),
         )
-      } catch (error: kotlin.Exception) {
-        null
+      } catch (_: Throwable) {
+        val file = java.io.File(path)
+        if (file.exists()) {
+          file.setReadable((mode and 0x100L) != 0L, (mode and 0x24L) == 0L)
+          file.setWritable((mode and 0x80L) != 0L, (mode and 0x12L) == 0L)
+          file.setExecutable((mode and 0x40L) != 0L, (mode and 0x9L) == 0L)
+        }
       }
     }
   }
@@ -329,7 +340,7 @@ object aio {
   suspend fun ownerUser(path: String): Long = termLoop.handBack {
     try {
       (Files.getAttribute(at(path), "unix:uid") as Number).toLong()
-    } catch (error: kotlin.Exception) {
+    } catch (_: Throwable) {
       0L
     }
   }
@@ -337,7 +348,7 @@ object aio {
   suspend fun ownerGroup(path: String): Long = termLoop.handBack {
     try {
       (Files.getAttribute(at(path), "unix:gid") as Number).toLong()
-    } catch (error: kotlin.Exception) {
+    } catch (_: Throwable) {
       0L
     }
   }
@@ -347,7 +358,7 @@ object aio {
       try {
         Files.setAttribute(at(path), "unix:uid", user.toInt())
         Files.setAttribute(at(path), "unix:gid", group.toInt())
-      } catch (error: kotlin.Exception) {
+      } catch (_: Throwable) {
         null
       }
     }

@@ -3255,8 +3255,21 @@ task kotlin-text-text
   back
     role kotlin
       object TermText {
+          // Fast check whether s[0..<end] contains any UTF-16 surrogate pair
+          private fun hasSurrogate(s: String, end: Int = s.length): Boolean {
+              var i = 0
+              while (i < end) {
+                  val ch = s[i]
+                  if (ch >= '\uD800' && ch <= '\uDFFF') return true
+                  i++
+              }
+              return false
+          }
           // the UTF-16 offset of code point i, the length when i is the count, -1 past that
           private fun unit(s: String, i: Long): Int {
+              if (i < 0L) return -1
+              if (i == 0L) return 0
+              if (i <= s.length.toLong() && !hasSurrogate(s, s.length)) return i.toInt()
               var u = 0
               var k = 0L
               while (k < i) {
@@ -3267,7 +3280,7 @@ task kotlin-text-text
               return if (u <= s.length) u else -1
           }
           private fun white(c: Int): Boolean = c in 9..13 || c == 32 || c == 133 || c == 160 || c == 5760 || c in 8192..8202 || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
-          fun length(s: String): Long = s.codePointCount(0, s.length).toLong()
+          fun length(s: String): Long = if (!hasSurrogate(s)) s.length.toLong() else s.codePointCount(0, s.length).toLong()
           fun charAt(s: String, i: Long): String {
               if (i < 0) return ""
               val u = unit(s, i)
@@ -3576,6 +3589,32 @@ task kotlin-longs-text
               count = 0
               modCount++
           }
+          override fun equals(other: Any?): Boolean {
+              if (this === other) return true
+              if (other is TermLongs) {
+                  if (count != other.count) return false
+                  val a = data
+                  val b = other.data
+                  var i = 0
+                  while (i < count) {
+                      if (a[i] != b[i]) return false
+                      i++
+                  }
+                  return true
+              }
+              return super.equals(other)
+          }
+          override fun hashCode(): Int {
+              var h = 1
+              val a = data
+              var i = 0
+              while (i < count) {
+                  val v = a[i]
+                  h = 31 * h + (v xor (v ushr 32)).toInt()
+                  i++
+              }
+              return h
+          }
       }
 
       fun mutableLongListOf(vararg items: Long): MutableList<Long> {
@@ -3779,6 +3818,19 @@ task kotlin-exception-text
 
       fun termException(thrown: Any?): TermException = if (thrown is TermException) thrown else TermException("", "failure", thrown?.toString() ?: "", "", 0L, null, thrown)
 
+      // Outlined cold defect builders keeping hot tasks well below Hotspot C2 FreqInlineSize (325 bytes)
+      fun termListReadDefect(index: Int, size: Int): Nothing =
+          throw TermException("@term/base", "defect", "Invalid", "", 0L, kotlin.collections.mapOf("thing" to "a list read at $index of $size"), null)
+
+      fun termListWriteDefect(index: Int, size: Int): Nothing =
+          throw TermException("@term/base", "defect", "Invalid", "", 0L, kotlin.collections.mapOf("thing" to "a list write at $index of $size"), null)
+
+      fun termListEmptyDefect(op: String): Nothing =
+          throw TermException("@term/base", "defect", "Invalid", "", 0L, kotlin.collections.mapOf("thing" to "a $op of an empty list"), null)
+
+      fun termMapMissingDefect(): Nothing =
+          throw TermException("@term/base", "defect", "Invalid", "", 0L, kotlin.collections.mapOf("thing" to "missing map key"), null)
+
       fun termUnhandled(thrown: Throwable) {
           val raised = (if (thrown is ExceptionInInitializerError) thrown.cause else thrown) as? TermException ?: return
           val handler = termUnhandledHandler
@@ -3800,51 +3852,134 @@ task kotlin-start-text
   back
     role kotlin
       fun termStart(body: suspend () -> Unit) {
+          val target = termLoop.activeScope()
+          target.registerCoroutine()
           body.startCoroutine(object : kotlin.coroutines.Continuation<Unit> {
               override val context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext
               override fun resumeWith(result: kotlin.Result<Unit>) {
-                  result.getOrThrow()
+                  target.unregisterCoroutine()
+                  if (result.isFailure) {
+                      val ex = result.exceptionOrNull()
+                      if (ex !is java.util.concurrent.CancellationException) {
+                          result.getOrThrow()
+                      }
+                  }
               }
           })
       }
 
       object termLoop {
-          private class LoopInstance {
+          class LoopInstance {
               val queue = java.util.concurrent.LinkedBlockingQueue<() -> Unit>()
               val pending = java.util.concurrent.atomic.AtomicInteger()
               val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+              val activeCoroutines = java.util.concurrent.atomic.AtomicInteger()
+              val timers = java.util.concurrent.ConcurrentHashMap.newKeySet<java.util.concurrent.ScheduledFuture<*>>()
+              val cancelHooks = java.util.concurrent.ConcurrentLinkedQueue<() -> Unit>()
+
+              fun registerCoroutine() { activeCoroutines.incrementAndGet() }
+              fun unregisterCoroutine() { activeCoroutines.decrementAndGet() }
+
+              fun cancelAll() {
+                  cancelled.set(true)
+                  for (timer in timers) {
+                      timer.cancel(false)
+                  }
+                  timers.clear()
+                  while (true) {
+                      val hook = cancelHooks.poll() ?: break
+                      try { hook() } catch (_: Throwable) {}
+                  }
+                  queue.offer {}
+              }
           }
 
           private val defaultLoop = LoopInstance()
           private val localLoop = ThreadLocal<LoopInstance?>()
-          private val clock = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r -> Thread(r).apply { isDaemon = true } }
-          private val pool by kotlin.lazy { java.util.concurrent.Executors.newCachedThreadPool { r -> Thread(r).apply { isDaemon = true } } }
+          private val clock = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "term-clock").apply { isDaemon = true } }
+          private val pool by kotlin.lazy {
+              val cpus = kotlin.comparisons.maxOf(2, Runtime.getRuntime().availableProcessors())
+              val core = kotlin.comparisons.maxOf(4, cpus)
+              val maximum = kotlin.comparisons.maxOf(16, cpus * 4)
+              val executor = java.util.concurrent.ThreadPoolExecutor(
+                  core,
+                  maximum,
+                  60L,
+                  java.util.concurrent.TimeUnit.SECONDS,
+                  java.util.concurrent.LinkedBlockingQueue<Runnable>(4096),
+                  { r -> Thread(r, "term-worker").apply { isDaemon = true } },
+                  java.util.concurrent.ThreadPoolExecutor.CallerRunsPolicy(),
+              )
+              executor.allowCoreThreadTimeOut(true)
+              executor
+          }
 
-          private fun active(): LoopInstance = localLoop.get() ?: defaultLoop
+          internal fun activeScope(): LoopInstance = localLoop.get() ?: defaultLoop
+          private fun active(): LoopInstance = activeScope()
 
           fun post(work: () -> Unit) {
               active().queue.put(work)
           }
 
           fun cancel() {
-              val loop = active()
-              loop.cancelled.set(true)
-              loop.queue.offer {}
+              active().cancelAll()
           }
 
-          // `work` on the loop once `ms` have passed
-          fun after(ms: Long, work: () -> Unit) {
+          // `work` on the loop once `ms` have passed; returns cancellable ScheduledFuture tracked by LoopInstance
+          fun after(ms: Long, work: () -> Unit): java.util.concurrent.ScheduledFuture<*> {
               val target = active()
               target.pending.incrementAndGet()
-              clock.schedule({
-                  target.queue.put {
-                      target.pending.decrementAndGet()
-                      if (!target.cancelled.get()) work()
+              val fired = java.util.concurrent.atomic.AtomicBoolean(false)
+              val holder = java.util.concurrent.atomic.AtomicReference<java.util.concurrent.ScheduledFuture<*>?>(null)
+              val future = clock.schedule({
+                  holder.get()?.let { target.timers.remove(it) }
+                  if (fired.compareAndSet(false, true)) {
+                      target.queue.put {
+                          target.pending.decrementAndGet()
+                          if (!target.cancelled.get()) work()
+                      }
                   }
               }, kotlin.comparisons.maxOf(ms, 0L), java.util.concurrent.TimeUnit.MILLISECONDS)
+              holder.set(future)
+              target.timers.add(future)
+              return future
           }
 
-          // a blocking call run on the pool, the waiting coroutine resumed with its answer on the loop
+          // cancellable sleep: cancels timer and resumes with CancellationException when loop is cancelled
+          suspend fun sleep(ms: Long) {
+              val target = active()
+              if (target.cancelled.get()) throw java.util.concurrent.CancellationException("loop cancelled")
+              suspendCoroutine<Unit> { waiting ->
+                  val resumed = java.util.concurrent.atomic.AtomicBoolean(false)
+                  target.pending.incrementAndGet()
+                  val holder = java.util.concurrent.atomic.AtomicReference<java.util.concurrent.ScheduledFuture<*>?>(null)
+                  val future = clock.schedule({
+                      holder.get()?.let { target.timers.remove(it) }
+                      if (resumed.compareAndSet(false, true)) {
+                          target.queue.put {
+                              target.pending.decrementAndGet()
+                              if (target.cancelled.get()) {
+                                  waiting.resumeWith(kotlin.Result.failure(java.util.concurrent.CancellationException("loop cancelled")))
+                              } else {
+                                  waiting.resume(Unit)
+                              }
+                          }
+                      }
+                  }, kotlin.comparisons.maxOf(ms, 0L), java.util.concurrent.TimeUnit.MILLISECONDS)
+                  holder.set(future)
+                  target.timers.add(future)
+                  target.cancelHooks.add {
+                      future.cancel(false)
+                      target.timers.remove(future)
+                      if (resumed.compareAndSet(false, true)) {
+                          target.pending.decrementAndGet()
+                          waiting.resumeWith(kotlin.Result.failure(java.util.concurrent.CancellationException("loop cancelled")))
+                      }
+                  }
+              }
+          }
+
+          // a blocking call run on the bounded pool, the waiting coroutine resumed with its answer on the loop
           suspend fun <T> handBack(work: () -> T): T = suspendCoroutine { waiting ->
               val target = active()
               target.pending.incrementAndGet()
@@ -3900,7 +4035,7 @@ task kotlin-start-text
                           try {
                               loop.queue.take()
                           } catch (interrupted: InterruptedException) {
-                              loop.cancelled.set(true)
+                              loop.cancelAll()
                               Thread.currentThread().interrupt()
                               throw java.util.concurrent.CancellationException("loop interrupted")
                           }
@@ -3909,6 +4044,7 @@ task kotlin-start-text
                   }
                   return outcome.get()!!.getOrThrow()
               } finally {
+                  loop.cancelAll()
                   if (previous == null) localLoop.remove() else localLoop.set(previous)
               }
           }
@@ -3923,8 +4059,8 @@ task kotlin-start-text
           }
       }
 
-      // a wait that blocks nothing: the coroutine resumes on the loop once `ms` have passed
-      suspend fun termSleep(ms: Long) { suspendCoroutine<Unit> { waiting -> termLoop.after(ms) { waiting.resume(Unit) } } }
+      // a wait that blocks nothing: cancellable coroutine sleep on the loop
+      suspend fun termSleep(ms: Long) { termLoop.sleep(ms) }
 
 # the two equalities a float needs told apart
 task kotlin-key-text
@@ -3946,7 +4082,12 @@ task kotlin-key-text
       @Suppress("UNCHECKED_CAST")
       fun <T> termKey(v: T): T = when (v) {
           is Double -> { val d: Double = v; (if (d == 0.0) 0.0 else d) as T }
-          is List<*> -> if (v.any { termFolds(it) }) v.map { termKey(it) }.toMutableList() as T else v
+          is List<*> -> v.map { termKey(it) }.toMutableList() as T
+          is Map<*, *> -> {
+              val copy = LinkedHashMap<Any?, Any?>(v.size)
+              for ((k, item) in v) copy[termKey(k)] = termKey(item)
+              copy as T
+          }
           else -> v
       }
 
@@ -3970,10 +4111,21 @@ task kotlin-key-text
           else -> a == b
       }
 
+      private fun termDoubleHash(d: Double): Int {
+          if (d.isNaN()) return 0x7ff80000
+          if (d == 0.0) return 0L.hashCode()
+          if (d.isFinite() && d >= -9223372036854775808.0 && d < 9223372036854775808.0 && d % 1.0 == 0.0) {
+              return d.toLong().hashCode()
+          }
+          return d.hashCode()
+      }
+
       fun termKeyHash(a: Any?): Int = when (a) {
           null -> 0
-          is Double -> { val d: Double = a; if (d.isNaN()) 0x7ff80000 else if (d == 0.0) 0 else d.hashCode() }
-          is Float -> { val d: Double = a.toDouble(); if (d.isNaN()) 0x7ff80000 else if (d == 0.0) 0 else d.hashCode() }
+          is Int -> a.toLong().hashCode()
+          is Long -> a.hashCode()
+          is Double -> termDoubleHash(a)
+          is Float -> termDoubleHash(a.toDouble())
           is DoubleArray -> a.fold(1) { h, x -> 31 * h + termKeyHash(x) }
           is FloatArray -> a.fold(1) { h, x -> 31 * h + termKeyHash(x) }
           is LongArray -> a.contentHashCode()
@@ -3984,7 +4136,7 @@ task kotlin-key-text
           is BooleanArray -> a.contentHashCode()
           is Array<*> -> a.fold(1) { h, x -> 31 * h + termKeyHash(x) }
           is List<*> -> a.fold(1) { h, x -> 31 * h + termKeyHash(x) }
-          is Map<*, *> -> a.entries.fold(0) { h, (k, v) -> h + (termKeyHash(k) xor termKeyHash(v)) }
+          is Map<*, *> -> a.entries.fold(0) { h, (k, v) -> h + (termKeyHash(k) * 31 + termKeyHash(v) * 17 + 0x9e3779b9.toInt()) }
           else -> a.hashCode()
       }
 
