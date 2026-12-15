@@ -43,6 +43,12 @@
 load @term/base/list
   find list
   find get
+  find sort
+  find join
+
+load @term/base/ordering
+  find ordering
+  find from-numbers
 
 load @term/base/text
   find trim
@@ -52,6 +58,8 @@ load @term/base/maybe
 
 load @term/base/hash
   find hash
+  find keys
+  find values
 
 load @term/base/json
   find get-field
@@ -71,6 +79,7 @@ load ../version
   find parse
   find parse-code-hold
   find format
+  find compare
   find code-match
   find pick-best-code
   find best-code
@@ -96,8 +105,8 @@ load ./registry-naming
 
 load ./registry-fetching
   find registry-meta
-  find cached-package-meta
-  find remember-package-meta
+  find cached-package-meta-for
+  find remember-package-meta-for
   find fetch-package-meta-uncached
   find get-version-list
   find get-version-meta
@@ -470,7 +479,7 @@ task look-up-from-meta, mark private
       flex dep-links, make hash
       flex follow, make list
 
-      walk version-meta.dependencies.keys()
+      walk keys(version-meta.dependencies)
         take dep-name
         firm dep-hold, version-meta.dependencies.get(dep-name)
 
@@ -504,10 +513,458 @@ task look-up-from-meta, mark private
           bind deck, deck
           bind links, follow
 
-# One version of a deck is installed, the first link's pick.
-# Every other link to it must accept that version: Term refuses,
-# naming both
-task check-holds, mark private
+# One candidate version of a package in the backtracking solver
+form candidate-version
+  link version, like code
+  link dependencies, like list, like deck-link
+  link hash, like text, fall ''
+  link site, like text, fall ''
+  link key, like text, fall ''
+  link local, like text, fall ''
+
+# A learned incompatibility clause (PubGrub-style): a package
+# assignment that conflicts with a downstream requirement
+form incompatibility
+  link package-name, like text
+  link version-text, like text
+  link conflict-target, like text
+  link reason, like text
+
+# Outcome of conflict-driven backtracking dependency resolution
+form solve-outcome
+  case solved
+    link selected
+      like hash
+        like text
+        like candidate-version
+    link incompatibilities, like list, like incompatibility
+  case unsatisfied
+    link reason, like text
+    link incompatibilities, like list, like incompatibility
+
+task candidate-desc-order, mark private
+  take left, like candidate-version
+  take right, like candidate-version
+  like ordering
+
+  # highest version first
+  back from-numbers(compare(right.version, left.version), 0)
+
+task satisfies-all-holds, mark private
+  take candidate, like candidate-version
+  take requirements, like list, like asked-hold
+  like boolean
+
+  walk requirements
+    take requirement
+
+    fork test, not(code-match(candidate.version, requirement.hold))
+      hold back false
+
+  back true
+
+task copy-assigned, mark private
+  take assigned
+    like hash
+      like text
+      like candidate-version
+  like hash
+    like text
+    like candidate-version
+
+  flex cloned, make hash
+
+  walk keys(assigned)
+    take name
+    cloned.set(name, assigned.get(name))
+
+  back cloned
+
+task copy-constraints, mark private
+  take constraints
+    like hash
+      like text
+      like list, like asked-hold
+  like hash
+    like text
+    like list, like asked-hold
+
+  flex cloned, make hash
+
+  walk keys(constraints)
+    take name
+    flex copied-list, make list
+
+    walk constraints.get(name)
+      take item
+      copied-list.push(item)
+
+    cloned.set(name, copied-list)
+
+  back cloned
+
+task matching-candidates, mark private
+  take catalog
+    like hash
+      like text
+      like list, like candidate-version
+  take name, like text
+  take requirements, like list, like asked-hold
+  like list, like candidate-version
+
+  flex matches, make list
+
+  fork test, not(catalog.has(name))
+    hold back matches
+
+  walk sort(catalog.get(name), candidate-desc-order)
+    take candidate
+
+    fork test, satisfies-all-holds(candidate, requirements)
+      hold
+        matches.push(candidate)
+
+  back matches
+
+task format-conflict-reason, mark private
+  take name, like text
+  take requirements, like list, like asked-hold
+  like text
+
+  fork test, is-minimum(requirements.length, 2)
+    hold
+      firm first, get(requirements, 0)
+      firm second, get(requirements, subtract(requirements.length, 1))
+
+      back '{name}: {first.from} accepts {write-code-hold(first.hold)} and {second.from} accepts {write-code-hold(second.hold)}, with no version satisfying both'
+
+  fork test, is-equal(requirements.length, 1)
+    hold
+      firm only, get(requirements, 0)
+
+      back '{name}: no version satisfies {only.from} requirement {write-code-hold(only.hold)}'
+
+  back '{name}: no compatible version found'
+
+# Recursive conflict-driven backtracking solver (PubGrub-style):
+# chooses the most constrained unassigned package next (fewest
+# compatible candidates, i.e. unit propagation first), tries
+# versions highest-first, learns incompatibilities on conflict,
+# and backtracks cleanly on solvable diamonds.
+task backtrack-solve, mark private
+  take catalog
+    like hash
+      like text
+      like list, like candidate-version
+  take assigned
+    like hash
+      like text
+      like candidate-version
+  take constraints
+    like hash
+      like text
+      like list, like asked-hold
+  take incompatibilities, like list, like incompatibility
+  take depth, like number
+  like solve-outcome
+
+  fork test, is-above(depth, 512)
+    hold
+      back
+        make unsatisfied
+          bind reason, 'dependency resolution exceeded maximum backtracking depth (512)'
+          bind incompatibilities, incompatibilities
+
+  # Check whether every already-assigned package still satisfies
+  # all accumulated constraints
+  walk keys(assigned)
+    take name
+    firm chosen, assigned.get(name)
+
+    fork test, constraints.has(name)
+      hold
+        firm requirements, constraints.get(name)
+
+        fork test, not(satisfies-all-holds(chosen, requirements))
+          hold
+            firm reason, format-conflict-reason(name, requirements)
+
+            incompatibilities.push
+              make incompatibility
+                bind package-name, name
+                bind version-text, format(chosen.version)
+                bind conflict-target, name
+                bind reason, reason
+
+            back
+              make unsatisfied
+                bind reason, reason
+                bind incompatibilities, incompatibilities
+
+  # Pick the unassigned required package with the fewest
+  # compatible candidates (unit propagation + fail-first)
+  flex next-name, ''
+  flex next-candidates, make list
+  flex best-count, 2147483647
+
+  walk keys(constraints)
+    take name
+
+    fork test, not(assigned.has(name))
+      hold
+        firm requirements, constraints.get(name)
+        firm candidates, matching-candidates(catalog, name, requirements)
+
+        fork test, is-equal(candidates.length, 0)
+          hold
+            firm reason, format-conflict-reason(name, requirements)
+
+            incompatibilities.push
+              make incompatibility
+                bind package-name, name
+                bind version-text, '*'
+                bind conflict-target, name
+                bind reason, reason
+
+            back
+              make unsatisfied
+                bind reason, reason
+                bind incompatibilities, incompatibilities
+
+        fork test, is-below(candidates.length, best-count)
+          hold
+            save best-count, candidates.length
+            save next-name, name
+            save next-candidates, candidates
+
+  # All required packages are assigned and mutually consistent!
+  fork test, is-equal(next-name, '')
+    hold
+      back
+        make solved
+          bind selected, assigned
+          bind incompatibilities, incompatibilities
+
+  flex last-reason, ''
+
+  walk next-candidates
+    take candidate
+    firm branch-assigned, copy-assigned(assigned)
+    firm branch-constraints, copy-constraints(constraints)
+
+    branch-assigned.set(next-name, candidate)
+
+    # Propagate this candidate's transitive dependencies
+    walk candidate.dependencies
+      take dep
+      flex dep-reqs, make list
+
+      fork test, branch-constraints.has(dep.name)
+        hold
+          save dep-reqs, branch-constraints.get(dep.name)
+
+      dep-reqs.push
+        make asked-hold
+          bind hold, dep.mark
+          bind from, '{next-name}@{format(candidate.version)}'
+
+      branch-constraints.set(dep.name, dep-reqs)
+
+    firm attempt
+      backtrack-solve
+        bind catalog, catalog
+        bind assigned, branch-assigned
+        bind constraints, branch-constraints
+        bind incompatibilities, incompatibilities
+        bind depth, add(depth, 1)
+
+    sift attempt
+      case solved
+        back attempt
+
+      case unsatisfied
+        link reason
+        save last-reason, reason
+        incompatibilities.push
+          make incompatibility
+            bind package-name, next-name
+            bind version-text, format(candidate.version)
+            bind conflict-target, next-name
+            bind reason, reason
+
+  back
+    make unsatisfied
+      bind reason, last-reason
+      bind incompatibilities, incompatibilities
+
+# Public pure PubGrub-style conflict-driven dependency solver
+task solve-constraints
+  take roots, like list, like deck-link
+  take catalog
+    like hash
+      like text
+      like list, like candidate-version
+  like solve-outcome
+
+  flex assigned, make hash
+  flex constraints, make hash
+  flex incompatibilities, make list
+
+  walk roots
+    take root
+    flex reqs, make list
+
+    fork test, constraints.has(root.name)
+      hold
+        save reqs, constraints.get(root.name)
+
+    reqs.push
+      make asked-hold
+        bind hold, root.mark
+        bind from, 'deck.term'
+
+    constraints.set(root.name, reqs)
+
+  back
+    backtrack-solve
+      bind catalog, catalog
+      bind assigned, assigned
+      bind constraints, constraints
+      bind incompatibilities, incompatibilities
+      bind depth, 0
+
+# Build a candidate catalog from fetched registry metadata and
+# workspace decks so backtracking can resolve diamond conflicts
+task build-candidate-catalog, mark private
+  take manifest, like deck-manifest
+  take config, like fetch-config
+  take workspaces
+    like hash
+      like text
+      like workspace-deck
+  take fetched-metas
+    like hash
+      like text
+      like registry-meta
+  like hash
+    like text
+    like list, like candidate-version
+
+  flex catalog, make hash
+
+  walk keys(workspaces)
+    take name
+    firm ws, workspaces.get(name)
+    flex local-folder, ''
+
+    sift ws.dir
+      case some
+        link folder
+        save local-folder, folder
+      case none
+        firm nothing, 0
+
+    flex list-of-one, make list
+
+    list-of-one.push
+      make candidate-version
+        bind version, ws.manifest.mark
+        bind dependencies, ws.manifest.link
+        bind local, local-folder
+
+    catalog.set(name, list-of-one)
+
+  walk keys(fetched-metas)
+    take name
+
+    fork test, not(catalog.has(name))
+      hold
+        firm meta, fetched-metas.get(name)
+        firm versions, get-version-list(meta)
+        flex candidates, make list
+
+        walk versions
+          take ver
+          firm ver-text, format(ver)
+          firm found-meta, get-version-meta(meta, ver-text)
+
+          sift found-meta
+            case some
+              link vm
+              flex deps, make list
+
+              walk keys(vm.dependencies)
+                take dep-name
+                firm dep-hold, vm.dependencies.get(dep-name)
+
+                fork
+                  mark unsafe
+                  deps.push
+                    make deck-link
+                      bind name, dep-name
+                      bind mark, parse-code-hold(dep-hold)
+
+                halt take
+                  take bad-range
+                  firm skipped, bad-range
+
+              candidates.push
+                make candidate-version
+                  bind version, ver
+                  bind dependencies, deps
+                  bind hash, vm.integrity
+                  bind site, vm.tarball
+
+            case none
+              firm nothing, 0
+
+        catalog.set(name, candidates)
+
+  back catalog
+
+task resolved-from-solved, mark private
+  take selected
+    like hash
+      like text
+      like candidate-version
+  like hash
+    like text
+    like resolved-deck
+
+  flex resolved, make hash
+
+  walk keys(selected)
+    take name
+    firm chosen, selected.get(name)
+    flex link-map, make hash
+
+    walk chosen.dependencies
+      take dep
+      link-map.set(dep.name, write-code-hold(dep.mark))
+
+    firm deck
+      make resolved-deck
+        bind name, name
+        bind code, chosen.version
+        bind hash, chosen.hash
+        bind site, chosen.site
+        bind link, link-map
+
+    fork test, not(is-equal(chosen.key, ''))
+      hold
+        save deck.key, chosen.key
+
+    fork test, not(is-equal(chosen.local, ''))
+      hold
+        save deck.local, chosen.local
+
+    resolved.set('{name}@{format(chosen.version)}', deck)
+
+  back resolved
+
+# Check whether any constraint disagrees with the BFS pick; return
+# the first conflict message, or `''` when all holds are met
+task find-hold-conflict, mark private
   take holds
     like hash
       like text
@@ -516,13 +973,13 @@ task check-holds, mark private
     like hash
       like text
       like resolved-deck
-  like void
+  like text
 
-  walk holds.keys()
+  walk keys(holds)
     take name
     flex picked, make none
 
-    walk resolved.values()
+    walk values(resolved)
       take deck
 
       fork test, is-equal(deck.name, name)
@@ -560,13 +1017,69 @@ task check-holds, mark private
 
                   halt
 
-            halt '{name}: {first.from} accepts {write-code-hold(first.hold)} and {refused-hold.from} accepts {write-code-hold(refused-hold.hold)}, and one version of a deck is installed. {format(picked-deck.code)} fits only the first. Widen one of the two ranges'
+            back '{name}: {first.from} accepts {write-code-hold(first.hold)} and {refused-hold.from} accepts {write-code-hold(refused-hold.hold)}, and one version of a deck is installed. {format(picked-deck.code)} fits only the first. Widen one of the two ranges'
 
           case none
             firm nothing, 0
 
       case none
         firm nothing, 0
+
+  back ''
+
+# Filter a lockfile to drop pinned entries for packages being
+# upgraded (when `upgrade-names` is empty, drop all pinned entries)
+task filter-lock-for-upgrade
+  take lock, like maybe, like lockfile
+  take upgrade-names, like list, like text
+  like maybe, like lockfile
+
+  sift lock
+    case none
+      back make none
+
+    case some
+      link locked
+
+      fork test, is-equal(upgrade-names.length, 0)
+        hold back make none
+
+      flex kept, make list
+
+      walk locked.decks
+        take entry
+
+        fork test, not(upgrade-names.contains(entry.name))
+          hold
+            kept.push(entry)
+
+      flex filtered
+        make lockfile
+          bind version, locked.version
+          bind decks, kept
+
+      sift locked.need
+        case some
+          link need
+          save filtered.need, make some, need
+        case none
+          firm nothing, 0
+
+      back make some, filtered
+
+task resolve-upgrading, mark async
+  take manifest, like deck-manifest
+  take config, like fetch-config
+  take lock, like maybe, like lockfile
+  take workspaces
+    like hash
+      like text
+      like workspace-deck
+  take upgrade-names, like list, like text
+  like resolution
+
+  firm effective-lock, filter-lock-for-upgrade(lock, upgrade-names)
+  back resolve(manifest, config, effective-lock, workspaces)
 
 task resolve, mark async
   take manifest, like deck-manifest
@@ -581,6 +1094,7 @@ task resolve, mark async
   flex resolved, make hash
   flex seen, make hash
   flex holds, make hash
+  flex fetched-metas, make hash
   flex level, make list
 
   walk manifest.link
@@ -640,7 +1154,7 @@ task resolve, mark async
             firm loaded-transport, transport-for(route.registry.host, config.offline)
             save preloaded-transport, make some, loaded-transport
           case none
-            save preloaded-meta, cached-package-meta(one.link.name)
+            save preloaded-meta, cached-package-meta-for(one.link.name, config)
 
         works.push
           tick
@@ -665,7 +1179,8 @@ task resolve, mark async
             sift got.fetched-meta
               case some
                 link cached-data
-                remember-package-meta(cached-name, cached-data)
+                remember-package-meta-for(cached-name, config, cached-data)
+                fetched-metas.set(cached-name, cached-data)
               case none
                 firm nothing, 0
 
@@ -689,7 +1204,38 @@ task resolve, mark async
 
       save level, next
 
-  check-holds(holds, resolved)
+  firm conflict, find-hold-conflict(holds, resolved)
+
+  fork test, not(is-equal(conflict, ''))
+    hold
+      # Attempt conflict-driven backtracking over all available
+      # candidate versions before giving up
+      walk keys(holds)
+        take name
+
+        fork test
+          and
+            not(fetched-metas.has(name))
+            not(workspaces.has(name))
+          hold
+            sift cached-package-meta-for(name, config)
+              case some
+                link cached
+                fetched-metas.set(name, cached)
+              case none
+                firm nothing, 0
+
+      firm catalog, build-candidate-catalog(manifest, config, workspaces, fetched-metas)
+      firm solved, solve-constraints(manifest.link, catalog)
+
+      sift solved
+        case solved
+          link selected
+          back make resolution, bind decks, resolved-from-solved(selected)
+
+        case unsatisfied
+          halt conflict
+
   back make resolution, bind decks, resolved
 
 task build-lockfile
@@ -698,7 +1244,7 @@ task build-lockfile
 
   flex decks, make list
 
-  walk resolved.decks.values()
+  walk values(resolved.decks)
     take deck
     flex links, make list
 

@@ -3,14 +3,19 @@
 // three words). The parsed value is the opaque dynamic value (Any: a LinkedHashMap<String, Any> keeping key order,
 // a MutableList<Any>, a String, a Double, a Boolean, or JsonNull for null).
 
-object JsonNull
+object JsonNull {
+    override fun toString(): String = "\u0000term.JsonNull"
+}
 
 object json {
-    fun parse(text: String): Any = JsonReader(text).read()
+    private const val MAX_DEPTH = 512
+
+    fun parse(text: String): Any = JsonReader(text, MAX_DEPTH).read()
 
     fun stringify(value: Any): String {
         val out = StringBuilder()
-        write(value, out)
+        val active = java.util.IdentityHashMap<Any, Boolean>()
+        write(value, out, 0, active)
         return out.toString()
     }
 
@@ -19,17 +24,26 @@ object json {
     // toString wrote `1.2345678901234567E19` and `1.0E-7`. Negative zero is `0`, and NaN or an infinity is `null`
     // Unit is Kotlin's loose empty value (an absent prop read by its name, `problem/link/{key}`), so it writes as null,
     // as compiler decision 015 rule 3 has it on all four. It wrote its toString, the text `kotlin.Unit` (item 0939)
-    private fun write(value: Any?, out: StringBuilder) {
+    private fun write(value: Any?, out: StringBuilder, depth: Int, active: java.util.IdentityHashMap<Any, Boolean>) {
+        if (depth > MAX_DEPTH) {
+            out.append("null")
+            return
+        }
         when (value) {
             null, JsonNull, Unit -> out.append("null")
             is Boolean -> out.append(if (value) "true" else "false")
             is Double -> out.append(number(value))
             is Float -> out.append(number(value.toDouble()))
-            is Long -> out.append(if (Math.abs(value) <= SAFE) value.toString() else number(value.toDouble()))
+            is Long -> out.append(if (value >= -SAFE && value <= SAFE) value.toString() else number(value.toDouble()))
             is Int -> out.append(value.toString())
             is Number -> out.append(number(value.toDouble()))
             is String -> writeText(value, out)
             is Map<*, *> -> {
+                if (active.containsKey(value)) {
+                    out.append("null")
+                    return
+                }
+                active[value] = true
                 out.append('{')
                 var first = true
                 for ((key, item) in value) {
@@ -37,21 +51,28 @@ object json {
                     first = false
                     writeText(key.toString(), out)
                     out.append(':')
-                    write(item, out)
+                    write(item, out, depth + 1, active)
                 }
                 out.append('}')
+                active.remove(value)
             }
             is List<*> -> {
+                if (active.containsKey(value)) {
+                    out.append("null")
+                    return
+                }
+                active[value] = true
                 out.append('[')
                 var first = true
                 for (item in value) {
                     if (!first) out.append(',')
                     first = false
-                    write(item, out)
+                    write(item, out, depth + 1, active)
                 }
                 out.append(']')
+                active.remove(value)
             }
-            else -> writeText(value.toString(), out)
+            else -> out.append("null")
         }
     }
 
@@ -143,9 +164,10 @@ object json {
     fun objectKeys(value: Any): MutableList<String> = (value as? Map<*, *>)?.keys?.map { it.toString() }?.toMutableList() ?: kotlin.collections.mutableListOf()
 }
 
-// a recursive-descent reader over the text. Malformed text reads as JsonNull, the way the other shims answer.
-private class JsonReader(private val text: String) {
+// a recursive-descent reader over the text. Malformed text or depth past maxDepth reads as JsonNull, the way the other shims answer.
+private class JsonReader(private val text: String, private val maxDepth: Int = 512) {
     private var at = 0
+    private var depth = 0
 
     fun read(): Any {
         return try {
@@ -180,10 +202,12 @@ private class JsonReader(private val text: String) {
     }
 
     private fun obj(): Any {
+        depth++
+        if (depth > maxDepth) throw RuntimeException("depth")
         val out = LinkedHashMap<String, Any>()
         at++
         skip()
-        if (at < text.length && text[at] == '}') { at++; return out }
+        if (at < text.length && text[at] == '}') { at++; depth--; return out }
         while (true) {
             skip()
             val key = string()
@@ -195,23 +219,25 @@ private class JsonReader(private val text: String) {
             skip()
             if (at >= text.length) throw RuntimeException("end")
             if (text[at] == ',') { at++; continue }
-            if (text[at] == '}') { at++; return out }
+            if (text[at] == '}') { at++; depth--; return out }
             throw RuntimeException("object")
         }
     }
 
     private fun array(): Any {
+        depth++
+        if (depth > maxDepth) throw RuntimeException("depth")
         val out = kotlin.collections.mutableListOf<Any>()
         at++
         skip()
-        if (at < text.length && text[at] == ']') { at++; return out }
+        if (at < text.length && text[at] == ']') { at++; depth--; return out }
         while (true) {
             skip()
             out.add(value())
             skip()
             if (at >= text.length) throw RuntimeException("end")
             if (text[at] == ',') { at++; continue }
-            if (text[at] == ']') { at++; return out }
+            if (text[at] == ']') { at++; depth--; return out }
             throw RuntimeException("array")
         }
     }

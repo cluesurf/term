@@ -387,10 +387,27 @@ task read-process-table
 
   back out
 
-# the process table, or none when `ps` cannot be run. Not
-# private: test/call/halting-run.tree reads it on every backend
+# the process table, or none when the OS query cannot be run.
+# Uses `ps` on POSIX and PowerShell `Get-CimInstance Win32_Process`
+# on Windows (never assumes POSIX `ps -ax` on Windows).
 task process-table, mark async
   like list, like process-row
+
+  fork test, is-equal(platform-name(), 'win32')
+    hold
+      flex ps-args, make list
+      ps-args.push('-NoProfile')
+      ps-args.push('-Command')
+      ps-args.push('Get-CimInstance Win32_Process | ForEach-Object \{ "$($_.ProcessId) $($_.ParentProcessId) $($_.CommandLine)" \}')
+
+      fork
+        mark unsafe
+        firm text, run-output('powershell.exe', ps-args, leash())
+        back read-process-table(text)
+
+      halt take
+        take error
+        back make list
 
   flex args, make list
 
@@ -741,8 +758,8 @@ task cwd-of
 
   fork test, is-equal(platform, 'linux')
     hold back linux-cwd(pid)
-  fork test, and(is-equal(platform, 'darwin'), file-exists('/usr/bin/perl'))
-    hold back darwin-cwd(pid)
+  fork test, is-equal(platform, 'win32')
+    hold back ''
 
   back lsof-cwd(pid)
 
@@ -755,29 +772,6 @@ task linux-cwd
   fork
     mark unsafe
     flex found, read-link('/proc/{pid}/cwd')
-    back found
-
-  halt take
-    take error
-    back ''
-
-task darwin-cwd
-  mark async
-  mark private
-  take pid, like number
-  like text
-
-  firm script
-    'my $b = "\\0" x 2352; syscall(336, 2, $ARGV[0] + 0, 9, 0, $b, 2352) == 2352 or exit 1; print unpack("Z*", substr($b, 152, 1024));'
-  flex args, make list
-
-  args.push('-e')
-  args.push(script)
-  args.push('{pid}')
-
-  fork
-    mark unsafe
-    flex found, run-output('/usr/bin/perl', args, 0)
     back found
 
   halt take
@@ -1111,6 +1105,66 @@ bind halt-port-free
 # network mount that stopped answering (a NAS share, once) holds
 # it in the kernel past any signal, so it is only the last
 # resort, on a short leash
+task windows-netstat-pids
+  mark async
+  mark private
+  take port, like number
+  like maybe, like list, like number
+
+  flex args, make list
+  args.push('-ano')
+
+  fork
+    mark unsafe
+    firm text, run-output('netstat.exe', args, leash())
+    flex pids, like list, like number
+      make list
+    firm port-suffix, ':{port}'
+
+    walk split(text, '\n')
+      take raw-line
+      firm line, trim(raw-line)
+      fork test, text-starts-with(line, 'TCP')
+        hold
+          flex cols, like list, like text
+            make list
+          walk split(line, ' ')
+            take tok
+            firm clean, trim(tok)
+            fork test, is-unequal(clean, '')
+              hold
+                cols.push(clean)
+
+          fork test, is-minimum(cols.length, 5)
+            hold
+              firm local-addr, get(cols, 1)
+              firm state, get(cols, 3)
+              firm pid-text, get(cols, 4)
+
+              fork test
+                and
+                  text-ends-with(local-addr, port-suffix)
+                  is-equal(state, 'LISTENING')
+                hold
+                  fork
+                    mark unsafe
+                    firm parsed-pid, parse-integer(pid-text)
+                    fork test
+                      and
+                        is-above(parsed-pid, 0)
+                        not(contains(pids, parsed-pid))
+                      hold
+                        pids.push(parsed-pid)
+                  halt take
+                    take ignored
+                    firm skip, 0
+
+    back make some, pids
+
+  halt take
+    take error
+    back make none
+
 task pids-on-port
   mark async
   mark private
@@ -1131,12 +1185,19 @@ task pids-on-port
     hold
       save found, ss-pids(port)
 
+  fork test, is-equal(platform, 'win32')
+    hold
+      save found, windows-netstat-pids(port)
+
   sift found
     case some
       link pids
       back pids
     case none
       firm asked, true
+
+  fork test, is-equal(platform, 'win32')
+    hold back make list
 
   back lsof-pids(port)
 

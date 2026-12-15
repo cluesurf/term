@@ -59,7 +59,7 @@ form taint-sink
   link method, like text
 
 # a callee whose name signals escaping or validation: whatever
-# passes through one is clean
+# passes directly through one as the top-level call is clean
 task taint-is-sanitizer, mark private
   take name, like text
   like boolean
@@ -83,7 +83,7 @@ task taint-is-sanitizer, mark private
       contains(lower, 'allowlist')
       contains(lower, 'whitelist')
 
-# a host module whose methods execute commands or code
+# a host or stdlib module whose methods execute commands, code, or raw SQL
 task taint-is-sink-module, mark private
   take module, like text
   like boolean
@@ -93,6 +93,10 @@ task taint-is-sink-module, mark private
       is-equal(module, 'child_process')
       ends-with(module, ':child_process')
       ends-with(module, '/child_process')
+      is-equal(module, '@term/base/process/run')
+      is-equal(module, '@term/base/process/run-wait')
+      is-equal(module, '@term/base/process/spawn')
+      is-equal(module, '@term/base/process/child')
     hold back true
 
   back
@@ -100,9 +104,11 @@ task taint-is-sink-module, mark private
       is-equal(module, 'vm')
       ends-with(module, ':vm')
       ends-with(module, '/vm')
+      is-equal(module, '@term/base/database/sqlite')
+      is-equal(module, '@term/base/database/postgres')
 
-# a method that is a sink on any native handle (query builders,
-# dynamic evaluation)
+# a method or imported task that is a sink (command execution,
+# dynamic eval, or raw SQL query)
 task taint-is-sink-method, mark private
   take method, like text
   like boolean
@@ -113,6 +119,8 @@ task taint-is-sink-method, mark private
       is-equal(method, 'execSync')
       is-equal(method, 'execFile')
       is-equal(method, 'execFileSync')
+      is-equal(method, 'run-wait')
+      is-equal(method, 'run-command')
     hold back true
   fork test
     or
@@ -128,6 +136,7 @@ task taint-is-sink-method, mark private
       is-equal(method, 'runInNewContext')
       is-equal(method, 'runInContext')
       is-equal(method, 'query')
+      is-equal(method, 'execute')
 
 # the finding, scan-shapes.tree's (term-self-host-001-1403): the
 # original's `{ kind: "code", ruleId: "scan/taint", severity:
@@ -209,32 +218,23 @@ task mentions-any, mark private
   walk-expression(expression, look)
   back is-above(hits.length, 0)
 
-# is a sanitizer called anywhere in the expression?
-task has-sanitizer, mark private
+# Only treat a sanitizer as cleaning an expression when the
+# expression ITSELF is a call to a sanitizer (or a wrapped
+# await of one), so an unrelated nested `encode(safe)` inside
+# `concat(encode(safe), untrusted)` never hides taint.
+task is-wrapped-by-sanitizer, mark private
   take expression, like expression
   like boolean
 
-  flex hits, like list, like boolean
-    make list
-  firm look
-    task
-      take node, like expression
-      like void
+  sift expression
+    case call
+      back taint-is-sanitizer(callee-name(callee))
+    case await
+      back is-wrapped-by-sanitizer(expr)
+    miss back false
 
-      sift node
-        case call
-          firm name, callee-name(callee)
-
-          fork test, taint-is-sanitizer(name)
-            hold
-              hits.push(true)
-        miss firm nothing, 0
-
-  walk-expression(expression, look)
-  back is-above(hits.length, 0)
-
-# an expression carries taint when it reads a tainted name and
-# is not sanitized within
+# an expression carries taint when it reads a tainted name
+# outside of a wrapping sanitizer call
 task is-tainted, mark private
   take expression, like expression
   take tainted
@@ -243,10 +243,88 @@ task is-tainted, mark private
       like boolean
   like boolean
 
-  back and(mentions-any(expression, tainted), not(has-sanitizer(expression)))
+  fork test, is-wrapped-by-sanitizer(expression)
+    hold back false
 
-# a call onto a native handle that is a sink, as its handle and
-# method; none otherwise
+  # Check sub-expressions recursively so `safe(tainted)` is clean
+  # while `template('sh -c {tainted}')` or `add(escape(a), b)`
+  # still reports taint on `b`
+  sift expression
+    case variable
+      back tainted.has(name)
+
+    case template
+      walk parts
+        take part
+
+        sift part
+          case value
+            link inner
+
+            fork test, is-tainted(inner, tainted)
+              hold back true
+          case chunk
+            firm nothing, 0
+
+      back false
+
+    case binary
+      back or(is-tainted(left, tainted), is-tainted(right, tainted))
+
+    case unary
+      back is-tainted(operand, tainted)
+
+    case call
+      walk args
+        take arg
+
+        fork test, is-tainted(arg, tainted)
+          hold back true
+
+      back is-tainted(callee, tainted)
+
+    case member
+      fork test, is-tainted(target, tainted)
+        hold back true
+
+      sift index
+        case some
+          link idx
+          back is-tainted(idx, tainted)
+        case none
+          back false
+
+    case array
+      walk items
+        take item
+
+        fork test, is-tainted(item, tainted)
+          hold back true
+
+      back false
+
+    case record
+      walk fields
+        take field
+
+        fork test, is-tainted(field.value, tainted)
+          hold back true
+
+      walk positional
+        take pos
+
+        fork test, is-tainted(pos, tainted)
+          hold back true
+
+      back false
+
+    case await
+      back is-tainted(expr, tainted)
+
+    miss back mentions-any(expression, tainted)
+
+# a call onto a native handle OR a direct call to an imported
+# process/exec/SQL sink task, as its handle and method; none otherwise
 task as-sink, mark private
   take expression, like expression
   take natives
@@ -258,6 +336,20 @@ task as-sink, mark private
   sift expression
     case call
       sift callee
+        case variable
+          firm direct-name, name
+
+          fork test, taint-is-sink-method(direct-name)
+            hold
+              back
+                make some
+                  bind value
+                    make taint-sink
+                      bind handle, 'base'
+                      bind method, direct-name
+
+          back make none
+
         case member
           firm method, name
 

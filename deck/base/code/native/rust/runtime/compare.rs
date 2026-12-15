@@ -43,8 +43,22 @@ mod compare_runtime {
         None
     }
 
+    // Exact cross-type equality between i64 and f64 without losing precision past 2^53.
+    fn int_float_equal(i: i64, f: f64) -> bool {
+        if !f.is_finite() || f.fract() != 0.0 {
+            return false;
+        }
+        // -2^63 is exact in f64; 2^63 is exact in f64 and strictly above i64::MAX.
+        if f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+            (f as i64) == i
+        } else {
+            false
+        }
+    }
+
     pub fn deep_equal<A: 'static, B: 'static>(a: A, b: B) -> bool {
-        equal_held(as_dyn(&a), as_dyn(&b))
+        let mut seen = Vec::new();
+        equal_held(as_dyn(&a), as_dyn(&b), &mut seen)
     }
 
     // `==` where the emitter holds a loose type. Rust knows more than the emitter's type can say: an inlined identity or an
@@ -69,12 +83,38 @@ mod compare_runtime {
 
     impl<'a, A: 'static, B: 'static> ByBox for &Pair<'a, A, B> {
         fn loose_equal(&self) -> bool {
-            equal_held(as_dyn(self.0), as_dyn(self.1))
+            let mut seen = Vec::new();
+            equal_held(as_dyn(self.0), as_dyn(self.1), &mut seen)
         }
     }
 
-    fn equal_held(a: &dyn Any, b: &dyn Any) -> bool {
-        if std::ptr::eq(a as *const dyn Any as *const (), b as *const dyn Any as *const ()) {
+    fn equal_held(a: &dyn Any, b: &dyn Any, seen: &mut Vec<(usize, usize)>) -> bool {
+        // Check floats BEFORE ptr::eq so aliased NaN never compares equal to itself.
+        if let (Some(x), Some(y)) = (a.downcast_ref::<f64>(), b.downcast_ref::<f64>()) {
+            return x == y;
+        }
+
+        if let (Some(x), Some(y)) = (whole_of(a), whole_of(b)) {
+            return x == y;
+        }
+
+        if let (Some(x), Some(y)) = (whole_of(a), b.downcast_ref::<f64>()) {
+            return int_float_equal(x, *y);
+        }
+
+        if let (Some(x), Some(y)) = (a.downcast_ref::<f64>(), whole_of(b)) {
+            return int_float_equal(y, *x);
+        }
+
+        if let (Some(x), Some(y)) = (a.downcast_ref::<String>(), b.downcast_ref::<String>()) {
+            return x == y;
+        }
+
+        if let (Some(x), Some(y)) = (a.downcast_ref::<bool>(), b.downcast_ref::<bool>()) {
+            return x == y;
+        }
+
+        if a.is::<()>() && b.is::<()>() {
             return true;
         }
 
@@ -90,68 +130,128 @@ mod compare_runtime {
             let plain_a = a.downcast_ref::<serde_json::Value>();
             let plain_b = b.downcast_ref::<serde_json::Value>();
             match (json_a, json_b, plain_a, plain_b) {
-                (Some(x), Some(y), _, _) => return *x.borrow() == *y.borrow(),
-                (Some(x), None, _, Some(y)) => return *x.borrow() == *y,
-                (None, Some(y), Some(x), _) => return *x == *y.borrow(),
+                (Some(x), Some(y), _, _) => {
+                    if std::ptr::eq(x, y) {
+                        return true;
+                    }
+                    return match (x.try_borrow(), y.try_borrow()) {
+                        (Ok(xb), Ok(yb)) => *xb == *yb,
+                        _ => false,
+                    };
+                }
+                (Some(x), None, _, Some(y)) => return x.try_borrow().map(|xb| *xb == *y).unwrap_or(false),
+                (None, Some(y), Some(x), _) => return y.try_borrow().map(|yb| *x == *yb).unwrap_or(false),
                 _ => {}
             }
-        }
-
-        if let (Some(x), Some(y)) = (a.downcast_ref::<String>(), b.downcast_ref::<String>()) {
-            return x == y;
-        }
-
-        if let (Some(x), Some(y)) = (whole_of(a), whole_of(b)) {
-            return x == y;
-        }
-
-        if let (Some(x), Some(y)) = (number_of(a), number_of(b)) {
-            return x == y;
-        }
-
-        if let (Some(x), Some(y)) = (a.downcast_ref::<bool>(), b.downcast_ref::<bool>()) {
-            return x == y;
-        }
-
-        if a.is::<()>() && b.is::<()>() {
-            return true;
         }
 
         if let (Some(x), Some(y)) = (
             a.downcast_ref::<Rc<RefCell<Vec<Rc<dyn Any>>>>>(),
             b.downcast_ref::<Rc<RefCell<Vec<Rc<dyn Any>>>>>(),
         ) {
-            let x = x.borrow();
-            let y = y.borrow();
-
-            if x.len() != y.len() {
-                return false;
+            let pair = (Rc::as_ptr(x) as usize, Rc::as_ptr(y) as usize);
+            if seen.contains(&pair) {
+                return true;
             }
-
-            for i in 0..x.len() {
-                if !equal_held(as_dyn(x[i].as_ref()), as_dyn(y[i].as_ref())) {
-                    return false;
+            seen.push(pair);
+            let result = if Rc::ptr_eq(x, y) {
+                match x.try_borrow() {
+                    Ok(items) => items.iter().all(|item| equal_held(as_dyn(item.as_ref()), as_dyn(item.as_ref()), seen)),
+                    Err(_) => true,
                 }
-            }
-
-            return true;
+            } else {
+                match (x.try_borrow(), y.try_borrow()) {
+                    (Ok(xb), Ok(yb)) => {
+                        if xb.len() != yb.len() {
+                            false
+                        } else {
+                            let mut same = true;
+                            for i in 0..xb.len() {
+                                if !equal_held(as_dyn(xb[i].as_ref()), as_dyn(yb[i].as_ref()), seen) {
+                                    same = false;
+                                    break;
+                                }
+                            }
+                            same
+                        }
+                    }
+                    _ => false,
+                }
+            };
+            seen.pop();
+            return result;
         }
 
         if let (Some(x), Some(y)) = (
             a.downcast_ref::<Rc<RefCell<Vec<i64>>>>(),
             b.downcast_ref::<Rc<RefCell<Vec<i64>>>>(),
         ) {
-            return *x.borrow() == *y.borrow();
+            if Rc::ptr_eq(x, y) {
+                return true;
+            }
+            return match (x.try_borrow(), y.try_borrow()) {
+                (Ok(xb), Ok(yb)) => *xb == *yb,
+                _ => false,
+            };
+        }
+
+        if let (Some(x), Some(y)) = (
+            a.downcast_ref::<Rc<RefCell<Vec<f64>>>>(),
+            b.downcast_ref::<Rc<RefCell<Vec<f64>>>>(),
+        ) {
+            if Rc::ptr_eq(x, y) {
+                return x.try_borrow().map(|xb| xb.iter().all(|v| v == v)).unwrap_or(false);
+            }
+            return match (x.try_borrow(), y.try_borrow()) {
+                (Ok(xb), Ok(yb)) => *xb == *yb,
+                _ => false,
+            };
+        }
+
+        if let (Some(x), Some(y)) = (
+            a.downcast_ref::<Rc<RefCell<Vec<bool>>>>(),
+            b.downcast_ref::<Rc<RefCell<Vec<bool>>>>(),
+        ) {
+            if Rc::ptr_eq(x, y) {
+                return true;
+            }
+            return match (x.try_borrow(), y.try_borrow()) {
+                (Ok(xb), Ok(yb)) => *xb == *yb,
+                _ => false,
+            };
         }
 
         if let (Some(x), Some(y)) = (
             a.downcast_ref::<Rc<RefCell<Vec<String>>>>(),
             b.downcast_ref::<Rc<RefCell<Vec<String>>>>(),
         ) {
-            return *x.borrow() == *y.borrow();
+            if Rc::ptr_eq(x, y) {
+                return true;
+            }
+            return match (x.try_borrow(), y.try_borrow()) {
+                (Ok(xb), Ok(yb)) => *xb == *yb,
+                _ => false,
+            };
         }
 
-        false
+        if let (Some(x), Some(y)) = (a.downcast_ref::<Vec<u8>>(), b.downcast_ref::<Vec<u8>>()) {
+            return x == y;
+        }
+
+        if let (Some(x), Some(y)) = (
+            a.downcast_ref::<Rc<RefCell<Vec<u8>>>>(),
+            b.downcast_ref::<Rc<RefCell<Vec<u8>>>>(),
+        ) {
+            if Rc::ptr_eq(x, y) {
+                return true;
+            }
+            return match (x.try_borrow(), y.try_borrow()) {
+                (Ok(xb), Ok(yb)) => *xb == *yb,
+                _ => false,
+            };
+        }
+
+        std::ptr::eq(a as *const dyn Any as *const (), b as *const dyn Any as *const ())
     }
 
     fn numeric(v: &dyn Any) -> f64 {
@@ -159,12 +259,61 @@ mod compare_runtime {
     }
 
     pub fn contains(list: Rc<dyn Any>, value: Rc<dyn Any>) -> bool {
+        let target = as_dyn(value.as_ref());
         if let Some(items) = list.downcast_ref::<Rc<RefCell<Vec<Rc<dyn Any>>>>>() {
-            for item in items.borrow().iter() {
-                if equal_held(as_dyn(item.as_ref()), as_dyn(value.as_ref())) {
-                    return true;
+            if let Ok(borrowed) = items.try_borrow() {
+                for item in borrowed.iter() {
+                    let mut seen = Vec::new();
+                    if equal_held(as_dyn(item.as_ref()), target, &mut seen) {
+                        return true;
+                    }
                 }
             }
+            return false;
+        }
+        if let Some(items) = list.downcast_ref::<Rc<RefCell<Vec<i64>>>>() {
+            if let Ok(borrowed) = items.try_borrow() {
+                for item in borrowed.iter() {
+                    let mut seen = Vec::new();
+                    if equal_held(item, target, &mut seen) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if let Some(items) = list.downcast_ref::<Rc<RefCell<Vec<f64>>>>() {
+            if let Ok(borrowed) = items.try_borrow() {
+                for item in borrowed.iter() {
+                    let mut seen = Vec::new();
+                    if equal_held(item, target, &mut seen) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if let Some(items) = list.downcast_ref::<Rc<RefCell<Vec<String>>>>() {
+            if let Ok(borrowed) = items.try_borrow() {
+                for item in borrowed.iter() {
+                    let mut seen = Vec::new();
+                    if equal_held(item, target, &mut seen) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if let Some(items) = list.downcast_ref::<Rc<RefCell<Vec<bool>>>>() {
+            if let Ok(borrowed) = items.try_borrow() {
+                for item in borrowed.iter() {
+                    let mut seen = Vec::new();
+                    if equal_held(item, target, &mut seen) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
 
         false
@@ -175,6 +324,7 @@ mod compare_runtime {
     }
 
     pub fn is_truthy(v: Rc<dyn Any>) -> bool {
+        let v = as_dyn(v.as_ref());
         if let Some(b) = v.downcast_ref::<bool>() {
             return *b;
         }
@@ -183,8 +333,12 @@ mod compare_runtime {
             return *n != 0;
         }
 
+        if let Some(n) = v.downcast_ref::<i32>() {
+            return *n != 0;
+        }
+
         if let Some(n) = v.downcast_ref::<f64>() {
-            return *n != 0.0;
+            return *n != 0.0 && !n.is_nan();
         }
 
         if let Some(s) = v.downcast_ref::<String>() {

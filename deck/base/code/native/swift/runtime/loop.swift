@@ -89,6 +89,51 @@ final class TermLoopThread: TaskExecutor, @unchecked Sendable {
   }
 }
 
+// Serial actor fallback for macOS 14 / iOS 17 where TaskExecutor is unavailable,
+// keeping Term's single-threaded non-Sendable data structures race-free across tasks.
+@globalActor
+actor TermLegacyLoopActor {
+  static let shared = TermLegacyLoopActor()
+
+  private final class CallBox<T>: @unchecked Sendable {
+    let run: () async throws -> T
+    init(_ run: @escaping () async throws -> T) { self.run = run }
+  }
+
+  private final class ResultBox<T>: @unchecked Sendable {
+    let outcome: Result<T, Error>
+    init(_ outcome: Result<T, Error>) { self.outcome = outcome }
+  }
+
+  static func runThrowing<T>(_ body: () async throws -> T) async throws -> T {
+    let box = withoutActuallyEscaping(body) { escaping in
+      CallBox(escaping)
+    }
+    let result = await runBoxed(box)
+    return try result.outcome.get()
+  }
+
+  static func runNonThrowing<T>(_ body: () async -> T) async -> T {
+    let box = withoutActuallyEscaping(body) { escaping in
+      CallBox<T>(escaping)
+    }
+    let result = await runBoxed(box)
+    switch result.outcome {
+    case .success(let value): return value
+    case .failure: preconditionFailure("non-throwing task threw unexpectedly")
+    }
+  }
+
+  @TermLegacyLoopActor
+  private static func runBoxed<T>(_ box: CallBox<T>) async -> ResultBox<T> {
+    do {
+      return ResultBox(.success(try await box.run()))
+    } catch {
+      return ResultBox(.failure(error))
+    }
+  }
+}
+
 enum termLoop {
   @TaskLocal static var counted = false
 
@@ -98,23 +143,40 @@ enum termLoop {
   nonisolated(unsafe) private static var running = 0
   nonisolated(unsafe) private static var pending = 0
 
-  // held as AnyObject, since a stored property cannot carry the executor's availability. Made on first use
-  private static let made: AnyObject? = {
+  // held as (any AnyObject & Sendable)?, since a stored property cannot carry the executor's availability. Made on first use
+  private static let made: (any AnyObject & Sendable)? = {
     if #available(macOS 15, iOS 18, tvOS 18, watchOS 11, visionOS 2, *) { return TermLoopThread() }
     return nil
   }()
 
   // the one thread every task of the program runs on (runtime/job.swift starts each job on it)
   @available(macOS 15, iOS 18, tvOS 18, watchOS 11, visionOS 2, *)
-  static var thread: TermLoopThread { made as! TermLoopThread }
+  static var thread: TermLoopThread {
+    if let existing = made as? TermLoopThread { return existing }
+    return TermLoopThread()
+  }
 
   // the asynchronous entry, counted as the first running task, run on the program's one thread
-  static func entry<T>(_ body: () async throws -> T) async rethrows -> T {
+  static func entry<T>(_ body: () async throws -> T) async throws -> T {
     begin()
     if #available(macOS 15, iOS 18, tvOS 18, watchOS 11, visionOS 2, *) {
       return try await withTaskExecutorPreference(thread) { try await $counted.withValue(true) { try await body() } }
     }
-    return try await $counted.withValue(true) { try await body() }
+    return try await TermLegacyLoopActor.runThrowing { try await $counted.withValue(true) { try await body() } }
+  }
+
+  // non-throwing overload so callers without `try` stay source-compatible
+  static func entry<T>(_ body: () async -> T) async -> T {
+    begin()
+    if #available(macOS 15, iOS 18, tvOS 18, watchOS 11, visionOS 2, *) {
+      return await withTaskExecutorPreference(thread) { await $counted.withValue(true) { await body() } }
+    }
+    return await TermLegacyLoopActor.runNonThrowing { await $counted.withValue(true) { await body() } }
+  }
+
+  // run a spawned task on the legacy serial actor when TaskExecutor is unavailable
+  static func runLegacy(_ body: @escaping () async -> Void) async {
+    await TermLegacyLoopActor.runNonThrowing { await body() }
   }
 
   // an NSLock is not taken in an asynchronous function itself
@@ -139,8 +201,9 @@ enum termLoop {
     guard was else { return }
     lock.lock()
     running -= 1
-    stall()
+    let stalled = isStalledLocked()
     lock.unlock()
+    if stalled { exitStalled() }
   }
 
   // the current task waits on another task. Answers whether it was counted, which its waker passes to `wake`
@@ -148,8 +211,9 @@ enum termLoop {
     guard counted else { return false }
     lock.lock()
     running -= 1
-    stall()
+    let stalled = isStalledLocked()
     lock.unlock()
+    if stalled { exitStalled() }
     return true
   }
 
@@ -196,15 +260,19 @@ enum termLoop {
     guard was else { return }
     lock.lock()
     pending -= 1
-    stall()
+    let stalled = isStalledLocked()
     lock.unlock()
+    if stalled { exitStalled() }
   }
 
-  // nothing running, no timer, nothing handed out: nothing can ever wake the program. Called holding the lock
-  private static func stall() {
-    if on && running <= 0 && pending == 0 {
-      FileHandle.standardError.write(Data("defect: the program waits on work that nothing can finish\n".utf8))
-      exit(1)
-    }
+  // nothing running, no timer, nothing handed out: nothing can ever wake the program.
+  // Check while holding `lock`, then release `lock` before exiting.
+  private static func isStalledLocked() -> Bool {
+    on && running <= 0 && pending == 0
+  }
+
+  private static func exitStalled() -> Never {
+    FileHandle.standardError.write(Data("defect: the program waits on work that nothing can finish\n".utf8))
+    exit(1)
   }
 }

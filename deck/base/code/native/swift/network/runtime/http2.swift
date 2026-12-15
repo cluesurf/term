@@ -22,11 +22,57 @@ import NIOSSL
 
 enum http2 {
   final class Running: @unchecked Sendable {
-    var stop: (() -> Void)?
-    let port: Int
-    init(stop: (() -> Void)?, port: Int) {
-      self.stop = stop
+    private let lock = NSLock()
+    private var stopHandler: (() async -> Void)?
+    var port: Int
+    init(stop: (() async -> Void)?, port: Int) {
+      self.stopHandler = stop
       self.port = port
+    }
+    func setStop(_ handler: (() async -> Void)?) {
+      lock.lock()
+      stopHandler = handler
+      lock.unlock()
+    }
+    func takeStop() -> (() async -> Void)? {
+      lock.lock()
+      let handler = stopHandler
+      stopHandler = nil
+      lock.unlock()
+      return handler
+    }
+  }
+
+  private final class Bound: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiting: CheckedContinuation<Void, Never>?
+    private var done = false
+    var port: Int?
+
+    func wait() async {
+      await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+        lock.lock()
+        if done {
+          lock.unlock()
+          continuation.resume()
+        } else {
+          waiting = continuation
+          lock.unlock()
+        }
+      }
+    }
+
+    func signal() {
+      lock.lock()
+      if done {
+        lock.unlock()
+        return
+      }
+      done = true
+      let continuation = waiting
+      waiting = nil
+      lock.unlock()
+      continuation?.resume()
     }
   }
 
@@ -50,7 +96,7 @@ enum http2 {
     let waiting = DispatchSemaphore(value: 0)
 
     Task {
-      await run(port, host, Held(handler), secure, certificate, key)
+      await run(port, host, Held(handler), secure, certificate, key, nil)
       waiting.signal()
     }
 
@@ -67,21 +113,29 @@ enum http2 {
   ) async -> Running {
     let running = Running(stop: nil, port: port)
     let held = Held(handler)
+    let bound = Bound()
     let task = Task {
-      await run(port, host, held, secure, certificate, key)
+      await run(port, host, held, secure, certificate, key, bound)
+      bound.signal()
     }
 
-    running.stop = { task.cancel() }
+    running.setStop {
+      task.cancel()
+      await task.value
+    }
 
-    // let the listener bind, so the port is taken by the time this answers
-    try? await Task.sleep(nanoseconds: 50_000_000)
+    await bound.wait()
+    if let boundPort = bound.port {
+      running.port = boundPort
+    }
 
     return running
   }
 
   static func stop(_ server: Running) async {
-    server.stop?()
-    server.stop = nil
+    if let stopper = server.takeStop() {
+      await stopper()
+    }
   }
 
   private static func run(
@@ -90,7 +144,8 @@ enum http2 {
     _ handler: Held,
     _ secure: Bool,
     _ certificate: String,
-    _ key: String
+    _ key: String,
+    _ bound: Bound?
   ) async {
     let router = Router()
     let every: [HTTPRequest.Method] = [
@@ -100,6 +155,11 @@ enum http2 {
     // ONE catch-all route per method: the Term API routes inside the handler, so Hummingbird's router is not
     // used for dispatch. Two routers in one stack is how a request is matched twice and answered once.
     for method in every {
+      router.on("/", method: method) {
+        (request: Hummingbird.Request, _: BasicRequestContext) async throws
+          -> Hummingbird.Response in
+        try await answer(request, handler, secure ? "https" : "http")
+      }
       router.on("/**", method: method) {
         (request: Hummingbird.Request, _: BasicRequestContext) async throws
           -> Hummingbird.Response in
@@ -134,7 +194,11 @@ enum http2 {
       server: builder,
       configuration: ApplicationConfiguration(
         address: .hostname(host, port: port)
-      )
+      ),
+      onServerRunning: { channel in
+        bound?.port = channel.localAddress?.port
+        bound?.signal()
+      }
     )
 
     do {

@@ -83,8 +83,8 @@ object byteCopy {
         }
         try {
           java.nio.file.Files.setPosixFilePermissions(target, java.nio.file.Files.getPosixFilePermissions(source))
-        } catch (unsupported: java.lang.UnsupportedOperationException) {
-          // a file system with no POSIX modes keeps the JVM's own
+        } catch (_: Throwable) {
+          // a file system with no POSIX modes (Windows NTFS, Android storage) keeps the platform default
         }
         carried()
       } catch (error: kotlin.Exception) {

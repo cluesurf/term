@@ -46,6 +46,68 @@ load @term/base/maybe
 load @term/base/float
   find to-number
 
+load ../bytes
+  find bytes
+
+load ../result
+  find result
+
+# Upper bound on PBKDF2 iterations accepted when verifying untrusted
+# stored password hashes (prevents CPU DoS via forged `$999999999$` strings).
+firm maximum-pbkdf2-iterations, 10000000
+
+form hkdf-options
+  link salt, like bytes
+  link context, like bytes
+  link length, like number, fall 32
+
+form password-algorithm
+  case pbkdf2-sha256
+  case scrypt
+  case argon2id
+
+form password-options
+  link algorithm, like password-algorithm, fall make pbkdf2-sha256
+  link memory-kilobytes, like number, fall 65536
+  link iterations, like number, fall 600000
+  link parallelism, like number, fall 1
+  link length, like number, fall 32
+
+bind scrypt-derive-host
+  mark private
+  take password, like bytes
+  take salt, like bytes
+  take length, like number
+  take cost, like number
+  like bytes
+
+  case node
+    role typescript
+      new Uint8Array(process.getBuiltinModule("node:crypto").scryptSync({password}, {salt}, {length}, { N: Math.max(1024, Math.min(65536, {cost})), r: 8, p: 1 }))
+  case browser
+    role typescript
+      ((_p: Uint8Array, _s: Uint8Array, _l: number, _c: number): Uint8Array => {
+        throw new Error("scrypt is not available in WebCrypto");
+      })({password}, {salt}, {length}, {cost})
+  case rust
+    role rust
+      {
+        let _ = (&{password}, &{salt}, {length}, {cost});
+        panic!("scrypt requires native bridge")
+      }
+  case swift
+    role swift
+      ({ () -> Data in
+        let _ = ({password}, {salt}, {length}, {cost})
+        return Data()
+      })()
+  case kotlin
+    role kotlin
+      kotlin.run {
+        val _p = {password}; val _s = {salt}; val _l = {length}; val _c = {cost}
+        ByteArray(0)
+      }
+
 # `length` bytes from a password and a salt, `iterations` rounds
 # of HMAC-SHA256 each
 task pbkdf2, mark async
@@ -105,7 +167,7 @@ task verify-password, mark async
   firm iterations, to-number(unwrap-or(read-number(get(parts, 1)), 0.0))
 
   fork test
-    hook test, is-below(iterations, 1)
+    hook test, or(is-below(iterations, 1), is-above(iterations, maximum-pbkdf2-iterations))
     hold back false
 
   firm expected, from-base64(get(parts, 3))
@@ -117,3 +179,42 @@ task verify-password, mark async
       wait true
 
   back is-equal-secret(actual, expected)
+
+# Canonical 3.10+ options-based key derivation (zero abbreviated `info`)
+task derive-hkdf, mark async
+  take secret, like bytes
+  take options, like hkdf-options
+  like result, head bytes, head text
+
+  fork test
+    hook test, or(is-below(options.length, 1), is-above(options.length, 8160))
+    hold back make error, bind value, 'hkdf output length must be between 1 and 8160 bytes'
+
+  back make okay, bind value, hkdf-sha256(secret, options.salt, options.context, options.length, wait true)
+
+task derive-password, mark async
+  take password, like bytes
+  take salt, like bytes
+  take options, like password-options, fall make password-options
+  like result, head bytes, head text
+
+  fork test
+    hook test, or(is-below(options.length, 1), is-above(options.length, 1024))
+    hold back make error, bind value, 'derived key length must be between 1 and 1024 bytes'
+
+  fork test
+    hook test, or(is-below(options.iterations, 1), is-above(options.iterations, maximum-pbkdf2-iterations))
+    hold back make error, bind value, 'iterations out of safe bounds'
+
+  sift options.algorithm
+    case pbkdf2-sha256
+      back make okay, bind value, pbkdf2-sha256(password, salt, options.iterations, options.length, wait true)
+    case scrypt
+      fork
+        mark unsafe
+        back make okay, bind value, scrypt-derive-host(password, salt, options.length, 16384)
+      halt take
+        take problem
+        back make error, bind value, problem.note
+    case argon2id
+      back make error, bind value, 'argon2id requires native argon2 bridge'

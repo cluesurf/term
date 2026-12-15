@@ -492,7 +492,14 @@ task audit-elf64-octets, mark private
 
   fork test, is-equal(section-count, 0)
     hold
-      save report.passed, true
+      report.findings.push
+        make-finding
+          bind kind, 'stripped-sections'
+          bind target, target-label
+          bind detail
+            'ELF64 binary has zero section headers (stripped); constructor and symbol allowlist checks cannot be verified'
+
+      save report.passed, false
       back report
 
   fork test
@@ -1216,6 +1223,205 @@ task audit-ar-archive-octets
   save report.passed, is-equal(report.findings.length, 0)
   back report
 
+# ---- Windows PE (PE32 / PE32+) binary parser ----
+
+task has-pe-magic, mark private
+  take octets, like list, like number
+  like boolean
+
+  fork test, is-below(octets.length, 64)
+    hold back false
+
+  # DOS MZ header magic: 'M' (0x4D = 77), 'Z' (0x5A = 90)
+  back
+    and
+      is-equal(get(octets, 0), 77)
+      is-equal(get(octets, 1), 90)
+
+task is-forbidden-pe-section, mark private
+  take section-name, like text
+  like boolean
+
+  fork test
+    or
+      is-equal(section-name, '.tls')
+      is-equal(section-name, '.CRT')
+      starts-with(section-name, '.CRT$')
+      is-equal(section-name, '.init')
+      is-equal(section-name, '.ctors')
+    hold back true
+
+  back is-forbidden-constructor-section(section-name)
+
+task audit-pe-octets, mark private
+  take octets, like list, like number
+  take allowed-exports, like list, like text
+  take target-label, like text
+  like dock-binary-report
+
+  flex report, make-empty-report('pe')
+
+  fork test, is-below(octets.length, 64)
+    hold
+      report.findings.push
+        make-finding
+          bind kind, 'truncated-binary'
+          bind target, target-label
+          bind detail, 'PE binary shorter than 64-byte DOS header'
+
+      save report.passed, false
+      back report
+
+  firm pe-offset, read-u32(octets, 60, true)
+
+  fork test
+    or
+      is-below(pe-offset, 64)
+      is-above(add(pe-offset, 24), octets.length)
+    hold
+      report.findings.push
+        make-finding
+          bind kind, 'truncated-binary'
+          bind target, target-label
+          bind detail, 'PE header offset e_lfanew exceeds binary bounds'
+
+      save report.passed, false
+      back report
+
+  # Verify 'PE\0\0' signature (80, 69, 0, 0)
+  fork test
+    not
+      and
+        is-equal(get(octets, pe-offset), 80)
+        is-equal(get(octets, add(pe-offset, 1)), 69)
+        is-equal(get(octets, add(pe-offset, 2)), 0)
+        is-equal(get(octets, add(pe-offset, 3)), 0)
+    hold
+      report.findings.push
+        make-finding
+          bind kind, 'invalid-magic'
+          bind target, target-label
+          bind detail, 'Missing PE\\0\\0 signature at e_lfanew'
+
+      save report.passed, false
+      back report
+
+  firm coff-offset, add(pe-offset, 4)
+  firm section-count, read-u16(octets, add(coff-offset, 2), true)
+  firm optional-header-size, read-u16(octets, add(coff-offset, 16), true)
+  firm optional-offset, add(coff-offset, 20)
+  firm section-table-offset, add(optional-offset, optional-header-size)
+
+  fork test, is-equal(section-count, 0)
+    hold
+      report.findings.push
+        make-finding
+          bind kind, 'stripped-sections'
+          bind target, target-label
+          bind detail, 'PE binary has zero section headers (stripped)'
+
+      save report.passed, false
+      back report
+
+  # Validate optional header magic when present (0x10b PE32, 0x20b PE32+)
+  fork test, is-minimum(optional-header-size, 2)
+    hold
+      fork test, is-above(add(optional-offset, optional-header-size), octets.length)
+        hold
+          report.findings.push
+            make-finding
+              bind kind, 'truncated-binary'
+              bind target, target-label
+              bind detail, 'PE optional header exceeds binary bounds'
+
+          save report.passed, false
+          back report
+
+      firm opt-magic, read-u16(octets, optional-offset, true)
+
+      fork test
+        and
+          is-unequal(opt-magic, 267)
+          is-unequal(opt-magic, 523)
+        hold
+          report.findings.push
+            make-finding
+              bind kind, 'invalid-magic'
+              bind target, target-label
+              bind detail, 'Unsupported PE optional header magic {opt-magic}'
+
+          save report.passed, false
+          back report
+
+  firm section-table-end, add(section-table-offset, multiply(section-count, 40))
+
+  fork test, is-above(section-table-end, octets.length)
+    hold
+      report.findings.push
+        make-finding
+          bind kind, 'truncated-binary'
+          bind target, target-label
+          bind detail, 'PE section header table exceeds binary bounds'
+
+      save report.passed, false
+      back report
+
+  flex section-index, 0
+
+  walk test
+    hook test, is-below(section-index, section-count)
+    hook hold
+      firm entry-offset, add(section-table-offset, multiply(section-index, 40))
+      firm section-name, read-cstring(octets, entry-offset, add(entry-offset, 8))
+
+      fork test, not(contains-text-value(report.sections, section-name))
+        hold
+          report.sections.push(section-name)
+
+      fork test, is-forbidden-pe-section(section-name)
+        hold
+          fork test, not(contains-text-value(report.constructors, section-name))
+            hold
+              report.constructors.push(section-name)
+
+          report.findings.push
+            make-finding
+              bind kind, 'static-constructor'
+              bind target, target-label
+              bind detail
+                'Forbidden PE constructor or TLS callback section {section-name}'
+
+      save section-index, add(section-index, 1)
+
+  # Check export directory if optional header has data directories
+  # (PE32 data dirs start at opt+96, PE32+ at opt+112)
+  fork test, is-minimum(optional-header-size, 120)
+    hold
+      firm opt-magic, read-u16(octets, optional-offset, true)
+      flex data-dir-offset, add(optional-offset, 96)
+
+      fork test, is-equal(opt-magic, 523)
+        hold
+          save data-dir-offset, add(optional-offset, 112)
+
+      # TLS Directory is DataDirectory[9] (offset + 9 * 8 = +72)
+      fork test, is-maximum(add(data-dir-offset, 80), add(optional-offset, optional-header-size))
+        hold
+          firm tls-rva, read-u32(octets, add(data-dir-offset, 72), true)
+          firm tls-size, read-u32(octets, add(data-dir-offset, 76), true)
+
+          fork test, and(is-above(tls-rva, 0), is-above(tls-size, 0))
+            hold
+              report.findings.push
+                make-finding
+                  bind kind, 'static-constructor'
+                  bind target, target-label
+                  bind detail, 'PE binary declares a non-empty TLS callback directory'
+
+  check-export-allowlist(report, allowed-exports, target-label, false)
+  save report.passed, is-equal(report.findings.length, 0)
+  back report
+
 # ---- format dispatcher ----
 
 task audit-octets-dispatch
@@ -1266,6 +1472,9 @@ task audit-octets-dispatch
           allowed-exports
           target-label
           subtract(remaining-depth, 1)
+  fork test, has-pe-magic(octets)
+    hold
+      back audit-pe-octets(octets, allowed-exports, target-label)
   fork test, has-ar-magic(octets)
     hold
       back

@@ -322,6 +322,10 @@ form swift-facts
     like hash
       like text
       like boolean
+  link tail-calls
+    like hash
+      like text
+      like boolean
   link mask-methods
     like hash
       like text
@@ -635,6 +639,12 @@ form swift-state, mark shared
     like hash
       like text
       like boolean
+  # active self-tail-call optimization context (`while true`)
+  link tail-fn-name, like text
+  link tail-fn-params, like list, like text
+  # cycle-breaking `[weak]` capture target for closures stored on
+  # `mark shared` class instances
+  link weak-capture-target, like text
 
 task new-swift-state
   take needs
@@ -694,6 +704,9 @@ task new-swift-state
       bind parallel-slots, make hash
       bind elision, empty-elision-facts()
       bind local-raising-slots, make hash
+      bind tail-fn-name, ''
+      bind tail-fn-params, make list
+      bind weak-capture-target, ''
 
 # ---- zero-cost proof / Prop / mult-0 erasure predicates ----
 task swift-is-erased-record-type
@@ -4598,7 +4611,14 @@ task collection-expr
       fork test, is-equal(name, 'has')
         hold back '({target}.data[{first}] != nil)'
       fork test, is-equal(name, 'get')
-        hold back '{target}.data[{first}]!'
+        hold
+          fork test, or(and(st.current-throws, not(st.current-rethrows)), is-above(st.guard-depth, 0))
+            hold
+              mark-need(st, 'exception')
+              back '(try (\{ if let __v = {target}.data[{first}] \{ return __v \}; throw TermException(host: "@term/base", form: "defect", note: "Invalid", code: "", time: 0, link: ["thing": "missing map key"], base: nil) \})())'
+
+          mark-need(st, 'stop')
+          back '({target}.data[{first}] ?? termStop("defect: missing map key"))'
       fork test, is-equal(name, 'set')
         hold back '{target}.setting({first}, {second})'
       fork test, is-equal(name, 'delete')
@@ -4690,12 +4710,26 @@ task collection-expr
 
       back '{target}.storing({first}, {second})'
 
+  flex element-search-kind, kind-of(element-of(expression-type(op.target)))
+
   fork test, is-equal(name, 'includes')
-    hold back '{data}.contains({first})'
+    hold
+      fork test, is-equal(element-search-kind, 'string')
+        hold back '{data}.contains(where: \{ $0.utf8.elementsEqual(({first}).utf8) \})'
+
+      back '{data}.contains({first})'
   fork test, is-equal(name, 'indexOf')
-    hold back 'Int({data}.firstIndex(of: {first}) ?? -1)'
+    hold
+      fork test, is-equal(element-search-kind, 'string')
+        hold back 'Int({data}.firstIndex(where: \{ $0.utf8.elementsEqual(({first}).utf8) \}) ?? -1)'
+
+      back 'Int({data}.firstIndex(of: {first}) ?? -1)'
   fork test, is-equal(name, 'lastIndexOf')
-    hold back 'Int({data}.lastIndex(of: {first}) ?? -1)'
+    hold
+      fork test, is-equal(element-search-kind, 'string')
+        hold back 'Int({data}.lastIndex(where: \{ $0.utf8.elementsEqual(({first}).utf8) \}) ?? -1)'
+
+      back 'Int({data}.lastIndex(of: {first}) ?? -1)'
   fork test, is-equal(name, 'concat')
     hold back 'SeedList({data} + {first}.data)'
 
@@ -5749,6 +5783,12 @@ task emit-closure
       flex outer-guard, st.guard-depth
       flex outer-bound, st.bound-names
       flex outer-spares, st.spares
+      flex outer-tail-name, st.tail-fn-name
+      flex outer-tail-params, st.tail-fn-params
+      flex weak-target, st.weak-capture-target
+      save st.weak-capture-target, ''
+      save st.tail-fn-name, ''
+      save st.tail-fn-params, make list
       save st.spares, make list
 
       # an asynchronous closure throws (its task type does), so
@@ -5826,6 +5866,8 @@ task emit-closure
               save tail, emit-statement-in(last, 0, field-scope, st, facts)
 
       save st.spares, outer-spares
+      save st.tail-fn-name, outer-tail-name
+      save st.tail-fn-params, outer-tail-params
       save st.current-throws, outer-throws
       save st.current-rethrows, outer-rethrows
       save st.current-async, outer-async
@@ -5924,7 +5966,38 @@ task emit-closure
         hold
           push(parts, tail)
 
-      back '\{ {signature}{join-texts(parts, '; ')} \}'
+      # Break ARC retain cycles when a closure assigned onto a
+      # `mark shared` class captures that same shared instance.
+      flex capture-prefix, ''
+
+      fork test
+        and
+          is-unequal(weak-target, '')
+          and
+            not(has-text(names, camel(weak-target)))
+            has-text(names-in(block-handles(closure-body)), weak-target)
+        hold
+          flex weak-spelled, vname(weak-target)
+          flex res-kind, kind-of(result-type)
+          flex weak-fallback, 'return'
+
+          fork test
+            and
+              is-unequal(res-kind, '')
+              is-unequal(res-kind, 'unit')
+            hold
+              mark-need(st, 'stop')
+              save weak-fallback, 'termStop("defect: weak capture released")'
+
+          save capture-prefix, '[weak {weak-spelled}] '
+          flex guarded-parts, make list
+          push(guarded-parts, 'guard let {weak-spelled} else \{ {weak-fallback} \}')
+          walk parts
+            take part
+            push(guarded-parts, part)
+          save parts, guarded-parts
+
+      back '\{ {capture-prefix}{signature}{join-texts(parts, '; ')} \}'
 
     miss back ''
 
@@ -6298,7 +6371,9 @@ task collect-swift-contiguous-locals
 
         fork test
           not
-            or(is-equal(elem-kind, 'number'), is-equal(elem-kind, 'float'))
+            or
+              or(is-equal(elem-kind, 'number'), is-equal(elem-kind, 'float'))
+              or(is-equal(elem-kind, 'boolean'), is-equal(elem-kind, 'string'))
           hold turn next
 
         flex elem-swift, 'Int'
@@ -6306,6 +6381,14 @@ task collect-swift-contiguous-locals
         fork test, is-equal(elem-kind, 'float')
           hold
             save elem-swift, 'Double'
+          miss
+            fork test, is-equal(elem-kind, 'boolean')
+              hold
+                save elem-swift, 'Bool'
+              miss
+                fork test, is-equal(elem-kind, 'string')
+                  hold
+                    save elem-swift, 'String'
 
         flex init-ok, swift-empty-list(decl-init)
 
@@ -7064,8 +7147,15 @@ task emit-let
             hold
               flex word, binding-word(let-name, let-mutable, st, facts)
               flex value-text, emit-expr(let-init, field-scope, st, facts)
+              flex target-ty, swift-type(let-type, st, facts)
 
-              back '{word} {vname(let-name)} = {value-text} as! {swift-type(let-type, st, facts)}'
+              fork test, or(and(st.current-throws, not(st.current-rethrows)), is-above(st.guard-depth, 0))
+                hold
+                  mark-need(st, 'exception')
+                  back '{word} {vname(let-name)}: {target-ty} = (try (\{ if let __v = ({value-text}) as? {target-ty} \{ return __v \}; throw TermException(host: "@term/base", form: "defect", note: "Invalid", code: "", time: 0, link: ["thing": "type mismatch"], base: nil) \})())'
+
+              mark-need(st, 'stop')
+              back '{word} {vname(let-name)}: {target-ty} = (({value-text}) as? {target-ty} ?? termStop("defect: type mismatch"))'
 
         miss flex nothing, 0
 
@@ -7615,7 +7705,32 @@ task emit-assign
         and
           is-equal(op, '=')
           is-case-made(assign-value, facts)
+
+      # Break ARC retain cycles when storing a closure on a
+      # `mark shared` class instance that the closure captures.
+      flex prev-weak-target, st.weak-capture-target
+
+      fork test, is-equal(op, '=')
+        hold
+          sift assign-target
+            case member
+              link target, name shared-target
+              flex shared-var, variable-name-of(shared-target)
+
+              fork test
+                and
+                  is-unequal(shared-var, '')
+                  facts.shared-forms.has(named-of(expression-type(shared-target)))
+                hold
+                  sift assign-value
+                    case closure
+                      save st.weak-capture-target, shared-var
+                    miss flex nothing, 0
+
+            miss flex nothing, 0
+
       flex value-text, emit-expr(assign-value, field-scope, st, facts)
+      save st.weak-capture-target, prev-weak-target
       save st.contextual, false
 
       back '{target-text} {op} {value-text}'
@@ -7827,6 +7942,43 @@ task emit-return
         case some
           link value
 
+          # Self-tail-call optimization: rewrite tail self-recursion
+          # into temporary bindings + parameter updates + `continue`
+          # inside the enclosing `while true` loop.
+          fork test, is-unequal(st.tail-fn-name, '')
+            hold
+              sift value
+                case call
+                  link callee, name tail-callee
+                  link args, name tail-args
+
+                  fork test
+                    and
+                      is-equal(variable-name-of(tail-callee), st.tail-fn-name)
+                      is-equal(tail-args.length, st.tail-fn-params.length)
+                    hold
+                      flex tco-steps, make list
+                      flex tco-index, 0
+
+                      walk tail-args
+                        take tail-arg
+                        push tco-steps
+                          'let __tco{tco-index} = {emit-expr(tail-arg, field-scope, st, facts)}'
+                        save tco-index, add(tco-index, 1)
+
+                      save tco-index, 0
+
+                      walk st.tail-fn-params
+                        take tail-param
+                        push tco-steps
+                          '{vname(tail-param)} = __tco{tco-index}'
+                        save tco-index, add(tco-index, 1)
+
+                      push(tco-steps, 'continue')
+                      back join-texts(tco-steps, '; ')
+
+                miss flex nothing, 0
+
           # an owned list local leaves whole: the array itself
           # from a fresh task, otherwise into a SeedList
           flex value-name, variable-name-of(value)
@@ -7888,23 +8040,37 @@ task emit-return
             and
               and(is-unequal(result-kind, ''), is-unequal(result-kind, 'unknown'))
               and(and(is-unequal(result-kind, 'dynamic'), is-unequal(result-kind, 'unit')), not(generic))
-          flex cast, ''
+          flex needs-cast, false
 
           fork test
             and
               and(and(unknown-value, concrete-result), not(is-native-call(value, facts)))
               not(st.emitting-fresh)
             hold
-              save cast, ' as! {swift-type(st.current-result, st, facts)}'
+              save needs-cast, true
             miss
               fork test
                 and
                   and(unknown-value, shim-call(value, facts))
                   generic
                 hold
-                  save cast, ' as! {swift-type(st.current-result, st, facts)}'
+                  save needs-cast, true
 
-          back 'return {emit-expr(value, field-scope, st, facts)}{cast}'
+          flex emitted-value, emit-expr(value, field-scope, st, facts)
+
+          fork test, needs-cast
+            hold
+              flex target-ty, swift-type(st.current-result, st, facts)
+
+              fork test, or(and(st.current-throws, not(st.current-rethrows)), is-above(st.guard-depth, 0))
+                hold
+                  mark-need(st, 'exception')
+                  back 'return (try (\{ if let __v = ({emitted-value}) as? {target-ty} \{ return __v \}; throw TermException(host: "@term/base", form: "defect", note: "Invalid", code: "", time: 0, link: ["thing": "type mismatch"], base: nil) \})())'
+
+              mark-need(st, 'stop')
+              back 'return (({emitted-value}) as? {target-ty} ?? termStop("defect: type mismatch"))'
+
+          back 'return {emitted-value}'
 
     miss back ''
 
@@ -8315,6 +8481,64 @@ task swift-collect-parallel-slots
 
       miss flex nothing, 0
 
+# whether a loop body has no non-local control flow (`return`,
+# `break`, `continue`, `throw`) or `await`, safe to wrap inside
+# `withUnsafeBufferPointer { __buf in ... }` for vectorization
+task swift-handle-simple-loop
+  take handle, like node-handle
+  like boolean
+  mark private
+
+  sift handle
+    case statement-handle
+      link node
+
+      sift node
+        case return
+          back false
+        case break
+          back false
+        case continue
+          back false
+        case throw
+          back false
+        case guard
+          back false
+        miss flex nothing, 0
+
+    case expression-handle
+      link node
+
+      sift node
+        case await
+          back false
+        case closure
+          back true
+        miss flex nothing, 0
+
+    miss flex nothing, 0
+
+  walk node-children(handle, type-and-span())
+    take child
+
+    fork test, not(swift-handle-simple-loop(child))
+      hold back false
+
+  back true
+
+task swift-block-simple-loop
+  take body, like list, like statement
+  like boolean
+  mark private
+
+  walk block-handles(body)
+    take handle
+
+    fork test, not(swift-handle-simple-loop(handle))
+      hold back false
+
+  back true
+
 task emit-for-each
   take node, like statement
   take depth, like number
@@ -8663,6 +8887,70 @@ task emit-for-each
           push(loop-lines, '{pad(depth)}\}')
 
           back join-texts(loop-lines, '\n')
+
+      # Bounds-guarded numeric `ContiguousArray<Int>` /
+      # `ContiguousArray<Double>` loops without non-local jumps
+      # lower through `withUnsafeBufferPointer` for NEON SIMD.
+      flex is-numeric-contiguous, false
+
+      fork test
+        and
+          and(on-list, is-unequal(iterable-name, ''))
+          st.contiguous-names.has(iterable-name)
+        hold
+          flex contig-elem, st.contiguous-names.get(iterable-name)
+          fork test, or(is-equal(contig-elem, 'Int'), is-equal(contig-elem, 'Double'))
+            hold
+              save is-numeric-contiguous, true
+
+      fork test
+        and
+          and(is-numeric-contiguous, not(mutates-self))
+          and(not(may-mutate), and(not(st.current-throws), swift-block-simple-loop(walk-body)))
+        hold
+          flex buf-id, st.walk-count
+          save st.walk-count, add(buf-id, 1)
+          flex buf-var, '__buf{buf-id}'
+          flex idx-var, '__idx{buf-id}'
+          flex label-prefix, open-loop(walk-label, walk-body, st)
+          flex body-text, emit-block(walk-body, add(depth, 2), field-scope, st, facts)
+
+          pop(st.loop-labels)
+
+          save st.bound-names, outer-bound
+          save st.plain-names, outer-plain
+
+          fork test
+            and
+              is-equal(index-of(body-text, 'try '), -1)
+              is-equal(index-of(body-text, 'await '), -1)
+            hold
+              flex inner-pad, pad(add(depth, 2))
+              flex index-line, ''
+
+              fork test, is-unequal(walk-index, '')
+                hold
+                  save index-line, '\n{inner-pad}let {vname(walk-index)} = {idx-var}'
+
+              flex buf-lines, make list
+
+              push(buf-lines, '{iterable}.withUnsafeBufferPointer \{ {buf-var} in')
+              push(buf-lines, '{pad(add(depth, 1))}{label-prefix}for {idx-var} in 0..<{buf-var}.count \{')
+              push(buf-lines, '{inner-pad}let {vname(walk-item)} = {buf-var}[{idx-var}]{index-line}')
+              push(buf-lines, body-text)
+              push(buf-lines, '{pad(add(depth, 1))}\}')
+              push(buf-lines, '{pad(depth)}\}')
+
+              back join-texts(buf-lines, '\n')
+
+          # fallback if body contained `try` or `await`
+          flex fallback-body, emit-block(walk-body, add(depth, 1), field-scope, st, facts)
+
+          fork test, is-unequal(walk-index, '')
+            hold
+              back '{label-prefix}for ({vname(walk-index)}, {vname(walk-item)}) in {iterable}.enumerated() \{\n{fallback-body}\n{pad(depth)}\}'
+
+          back '{label-prefix}for {vname(walk-item)} in {iterable} \{\n{fallback-body}\n{pad(depth)}\}'
 
       # a walk that names its INDEX enumerates, lazily
       flex label-prefix, open-loop(walk-label, walk-body, st)
@@ -9933,11 +10221,11 @@ task emit-function
         fork test, and(lend.has(at), is-equal(param-kind, 'array'))
           hold
             flex how, lend.get(at)
-            flex inout-word, ''
+            flex mode-word, 'borrowing '
 
             fork test, is-equal(how, 'write')
               hold
-                save inout-word, 'inout '
+                save mode-word, 'inout '
 
             flex element-text, ''
 
@@ -9948,7 +10236,7 @@ task emit-function
               case none
                 flex nothing, 0
 
-            push(params, labeled(param.name, '{inout-word}[{element-text}]'))
+            push(params, labeled(param.name, '{mode-word}[{element-text}]'))
           miss
             flex escape-word, ''
 
@@ -10118,6 +10406,22 @@ task emit-function
           case none
             flex nothing, 0
 
+      # Self-tail-call optimization: lower eligible synchronous
+      # tail-recursive tasks into `while true` loops with mutable
+      # parameter shadows.
+      flex has-write-lend, false
+
+      walk lend.keys()
+        take lend-idx
+        fork test, is-equal(lend.get(lend-idx), 'write')
+          hold
+            save has-write-lend, true
+
+      flex is-tail-tco
+        and
+          and(facts.tail-calls.has(fn-name), not(async))
+          and(and(not(has-write-lend), is-equal(filled-inputs.length, 0)), is-equal(erased-param-indices.keys().length, 0))
+
       walk fn-params
         take param
         take idx
@@ -10127,7 +10431,7 @@ task emit-function
 
         fork test
           and
-            has-text(mutated, param.name)
+            or(has-text(mutated, param.name), is-tail-tco)
             not(has-text(filled-names, param.name))
           hold
             push shadows
@@ -10205,8 +10509,21 @@ task emit-function
             push lines
               '{pad(add(depth, 1))}var {spare-name(form)}: {facts.node-classes.get(form).name}? = nil'
 
-          push(lines, emit-block(fn-body, add(depth, 1), empty-scope(), st, facts))
-          push(lines, unreachable)
+          fork test, is-tail-tco
+            hold
+              flex prev-tail-name, st.tail-fn-name
+              flex prev-tail-params, st.tail-fn-params
+              save st.tail-fn-name, fn-name
+              save st.tail-fn-params, inputs
+              flex tco-body, emit-block(fn-body, add(depth, 2), empty-scope(), st, facts)
+              save st.tail-fn-name, prev-tail-name
+              save st.tail-fn-params, prev-tail-params
+              push(lines, '{pad(add(depth, 1))}while true \{')
+              push(lines, tco-body)
+              push(lines, '{pad(add(depth, 1))}\}')
+            miss
+              push(lines, emit-block(fn-body, add(depth, 1), empty-scope(), st, facts))
+              push(lines, unreachable)
 
           flex kept, make list
 
