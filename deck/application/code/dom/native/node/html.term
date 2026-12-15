@@ -71,6 +71,7 @@ form html-stash, mark shared
   link data, like text
   link route, like text
   link contract-version, like text
+  link csp-nonce, like text
   link stylesheets, like list, like text
   link next-suspense-id, like number
   link pending-boundaries, like list, like suspense-boundary
@@ -87,6 +88,7 @@ task make-stash
       bind data, ''
       bind route, ''
       bind contract-version, '1'
+      bind csp-nonce, ''
       bind stylesheets, make list
       bind next-suspense-id, 0
       bind pending-boundaries, make list
@@ -172,6 +174,8 @@ form html-memo, mark shared
   link manifest, like dynamic
   link import-map-read, like boolean
   link import-map, like text
+  link scoped-sheets-read, like boolean
+  link scoped-sheets, like list, like text
   link default-stylesheets, like list, like text
 
 firm memo
@@ -180,6 +184,8 @@ firm memo
     bind manifest, host-null()
     bind import-map-read, false
     bind import-map, ''
+    bind scoped-sheets-read, false
+    bind scoped-sheets, make list
     bind default-stylesheets, make list
 
 # ---- the host's answers ----
@@ -490,9 +496,88 @@ task resolve-stylesheet-href
 
   back asset-url(entry)
 
+task stash-csp-nonce
+  take nonce, like text
+
+  firm active, current-stash()
+  save active.csp-nonce, nonce
+
+task current-csp-nonce
+  like text
+
+  firm active, current-stash()
+  back active.csp-nonce
+
+bind read-scoped-sheet-list
+  mark private
+  take raw, like dynamic
+  like list, like text
+
+  case node
+    role typescript
+      ((val: any): string[] => {
+        if (Array.isArray(val)) return val.map((x: any) => (typeof x === 'string' ? x : (x && typeof x.href === 'string' ? x.href : (x && typeof x.file === 'string' ? x.file : '')))).filter(Boolean);
+        if (val && typeof val === 'object') {
+          const out: string[] = [];
+          for (const k of Object.keys(val)) {
+            const v = val[k];
+            if (typeof v === 'string' && v) out.push(v);
+            else if (v && typeof v.href === 'string') out.push(v.href);
+            else if (v && typeof v.file === 'string') out.push(v.file);
+          }
+          return out;
+        }
+        return [];
+      })({raw})
+  case cloudflare
+    role typescript
+      ((val: any): string[] => {
+        if (Array.isArray(val)) return val.map((x: any) => (typeof x === 'string' ? x : (x && typeof x.href === 'string' ? x.href : (x && typeof x.file === 'string' ? x.file : '')))).filter(Boolean);
+        if (val && typeof val === 'object') {
+          const out: string[] = [];
+          for (const k of Object.keys(val)) {
+            const v = val[k];
+            if (typeof v === 'string' && v) out.push(v);
+            else if (v && typeof v.href === 'string') out.push(v.href);
+            else if (v && typeof v.file === 'string') out.push(v.file);
+          }
+          return out;
+        }
+        return [];
+      })({raw})
+
+task scoped-stylesheets, mark private
+  like list, like text
+
+  fork test
+    hook test, memo.scoped-sheets-read
+    hold back memo.scoped-sheets
+
+  save memo.scoped-sheets-read, true
+  firm baked, baked-global('__SEED_SCOPED_SHEETS__')
+
+  fork test
+    hook test, is-present(baked)
+    hold
+      save memo.scoped-sheets, read-scoped-sheet-list(baked)
+      back memo.scoped-sheets
+
+  fork
+    mark unsafe
+    firm file, node-path.join(working-directory(), 'build', 'style', 'sheets.json')
+    firm parsed, parse-json(node-fs.read-file-sync(file, 'utf8'))
+    save memo.scoped-sheets, read-scoped-sheet-list(parsed)
+
+  halt take
+    take problem
+    read problem
+    save memo.scoped-sheets, make list
+
+  back memo.scoped-sheets
+
 # Build `<link rel="stylesheet" href="...">` tags from
-# configured + per-request stylesheets, defaulting to
-# `style/look.css` when none are registered.
+# configured + per-request + scoped `*.look.term` stylesheets,
+# defaulting to `style/look.css` when none are registered.
 task active-stylesheet-tags
   like list, like text
 
@@ -526,6 +611,16 @@ task active-stylesheet-tags
       call push
         bind list, hrefs
         bind item, asset-url('style/look.css')
+
+  walk scoped-stylesheets()
+    take site, name sheet-entry
+
+    fork test
+      hook test, not(contains(hrefs, sheet-entry))
+      hold
+        call push
+          bind list, hrefs
+          bind item, sheet-entry
 
   flex out, like list, like text
     make list
@@ -642,20 +737,51 @@ task escape-script-json
 
   back escape-script-json-host(raw)
 
-# Neutralize `</template` and `<script`/`</script` tags
-# (case-insensitively) so resolved Suspense chunks can never
-# break out of `<template id="term-r-N">` or inject executable
-# script blocks.
+# Balance nested `<template>` boundaries and neutralize
+# unmatched `</template>` plus `<script`/`</script` tags so
+# resolved Suspense chunks can never break out of
+# `<template id="term-r-N">` or inject executable script blocks.
 bind sanitize-template-html-host
+  mark private
   take value, like text
   like text
 
   case node
     role typescript
-      String({value} ?? '').replace(/<\s*\/\s*template/gi, '&lt;/template').replace(/<\s*\/\s*script/gi, '&lt;/script').replace(/<\s*script(?=\s|>|\/)/gi, '&lt;script')
+      ((raw: string): string => {
+        const s = String(raw ?? '').replace(/<\s*\/\s*script/gi, '&lt;/script').replace(/<\s*script(?=\s|>|\/)/gi, '&lt;script');
+        let depth = 0;
+        const balanced = s.replace(/<\s*(\/?)\s*template(?=\s|>|\/|$)/gi, (match: string, slash: string) => {
+          if (slash) {
+            if (depth > 0) {
+              depth -= 1;
+              return match;
+            }
+            return '&lt;/template';
+          }
+          depth += 1;
+          return match;
+        });
+        return depth > 0 ? balanced + '</template>'.repeat(depth) : balanced;
+      })({value})
   case cloudflare
     role typescript
-      String({value} ?? '').replace(/<\s*\/\s*template/gi, '&lt;/template').replace(/<\s*\/\s*script/gi, '&lt;/script').replace(/<\s*script(?=\s|>|\/)/gi, '&lt;script')
+      ((raw: string): string => {
+        const s = String(raw ?? '').replace(/<\s*\/\s*script/gi, '&lt;/script').replace(/<\s*script(?=\s|>|\/)/gi, '&lt;script');
+        let depth = 0;
+        const balanced = s.replace(/<\s*(\/?)\s*template(?=\s|>|\/|$)/gi, (match: string, slash: string) => {
+          if (slash) {
+            if (depth > 0) {
+              depth -= 1;
+              return match;
+            }
+            return '&lt;/template';
+          }
+          depth += 1;
+          return match;
+        });
+        return depth > 0 ? balanced + '</template>'.repeat(depth) : balanced;
+      })({value})
 
 task sanitize-template-html
   take raw, like text
@@ -714,7 +840,15 @@ task suspense-swap-chunk
   like text
 
   firm safe-html, sanitize-template-html(resolved-html)
-  back '<template id="term-r-{id}">{safe-html}</template><script>(function()\{var r=document.getElementById("term-r-{id}"),b=document.getElementById("term-b-{id}"),s=document.getElementById("term-s-{id}");if(r&&b&&b.parentNode)\{b.replaceWith(r.content);r.remove();if(s)s.remove();\}\})()</script>'
+  firm nonce, current-csp-nonce()
+  flex nonce-attr, ''
+
+  fork test
+    hook test, is-unequal(nonce, '')
+    hold
+      save nonce-attr, ' nonce="{escape-attribute(nonce)}"'
+
+  back '<template id="term-r-{id}">{safe-html}</template><script{nonce-attr}>(function()\{var r=document.getElementById("term-r-{id}"),b=document.getElementById("term-b-{id}"),s=document.getElementById("term-s-{id}");if(r&&b&&b.parentNode)\{b.replaceWith(r.content);r.remove();if(s)s.remove();\}\})()</script>'
 
 # Build an in-memory DOM node wrapper (`view`) without circular
 # dependency on `./dom`.
@@ -999,25 +1133,137 @@ task is-void
 
   back false
 
+bind sanitize-ssr-tag-name
+  mark private
+  take raw, like text
+  like text
+
+  case node
+    role typescript
+      ((t: string) => { const clean = String(t ?? '').replace(/[^a-zA-Z0-9:-]/g, ''); return clean || 'div'; })({raw})
+  case cloudflare
+    role typescript
+      ((t: string) => { const clean = String(t ?? '').replace(/[^a-zA-Z0-9:-]/g, ''); return clean || 'div'; })({raw})
+
+bind sanitize-ssr-attr-name
+  mark private
+  take raw, like text
+  like text
+
+  case node
+    role typescript
+      ((n: string) => { const clean = String(n ?? '').replace(/[\s\u0000-\u001f"'<>\/=]/g, ''); const low = clean.toLowerCase(); if (!clean || low.startsWith('on') || low === 'srcdoc') return ''; return clean; })({raw})
+  case cloudflare
+    role typescript
+      ((n: string) => { const clean = String(n ?? '').replace(/[\s\u0000-\u001f"'<>\/=]/g, ''); const low = clean.toLowerCase(); if (!clean || low.startsWith('on') || low === 'srcdoc') return ''; return clean; })({raw})
+
+bind sanitize-ssr-attr-value
+  mark private
+  take name, like text
+  take value, like text
+  like text
+
+  case node
+    role typescript
+      ((n: string, v: string) => {
+        const low = String(n ?? '').toLowerCase();
+        const s = String(v ?? '');
+        if (low === 'href' || low === 'src' || low === 'action' || low === 'formaction' || low === 'xlink:href' || low === 'poster' || low === 'cite' || low === 'data' || low === 'ping') {
+          const compact = s.replace(/[\u0000-\u0020]+/g, '').toLowerCase();
+          if (compact.startsWith('javascript:') || compact.startsWith('vbscript:') || compact.startsWith('data:text/html') || compact.startsWith('data:application/xhtml') || compact.startsWith('data:image/svg+xml')) {
+            return 'about:blank';
+          }
+        }
+        return s;
+      })({name}, {value})
+  case cloudflare
+    role typescript
+      ((n: string, v: string) => {
+        const low = String(n ?? '').toLowerCase();
+        const s = String(v ?? '');
+        if (low === 'href' || low === 'src' || low === 'action' || low === 'formaction' || low === 'xlink:href' || low === 'poster' || low === 'cite' || low === 'data' || low === 'ping') {
+          const compact = s.replace(/[\u0000-\u0020]+/g, '').toLowerCase();
+          if (compact.startsWith('javascript:') || compact.startsWith('vbscript:') || compact.startsWith('data:text/html') || compact.startsWith('data:application/xhtml') || compact.startsWith('data:image/svg+xml')) {
+            return 'about:blank';
+          }
+        }
+        return s;
+      })({name}, {value})
+
 task open-tag
   take element, like page-element
   like text
 
-  flex class-attribute, ''
+  firm safe-tag, sanitize-ssr-tag-name(element.tag)
+  flex merged-classes, like list, like text
+    make list
 
-  fork test
-    hook test, is-above(element.classes.length, 0)
-    hold
-      save class-attribute, ' class="{escape-attribute(join(element.classes, ' '))}"'
+  walk element.classes
+    take site, name cls
+    fork test
+      hook test, is-unequal(trim(cls), '')
+      hold
+        call push
+          bind list, merged-classes
+          bind item, trim(cls)
+
+  flex merged-styles, like list, like text
+    make list
+
+  walk element.styles
+    take site, name entry
+    call push
+      bind list, merged-styles
+      bind item, '{entry.name}:{entry.value}'
 
   flex attributes, ''
 
   walk element.attributes
     take site, name attribute
-    save attributes
-      '{attributes} {attribute.name}="{escape-attribute(attribute.value)}"'
+    firm safe-name, sanitize-ssr-attr-name(attribute.name)
 
-  back '\<{element.tag}{class-attribute}{attributes}\>'
+    fork test
+      hook test, is-equal(safe-name, '')
+      hold
+        firm skip-attr, 0
+      miss
+        fork test
+          hook test, is-equal(safe-name, 'class')
+          hold
+            fork test
+              hook test, is-unequal(trim(attribute.value), '')
+              hold
+                call push
+                  bind list, merged-classes
+                  bind item, trim(attribute.value)
+          hook test, is-equal(safe-name, 'style')
+          hold
+            fork test
+              hook test, is-unequal(trim(attribute.value), '')
+              hold
+                call push
+                  bind list, merged-styles
+                  bind item, trim(attribute.value)
+          miss
+            firm safe-val, sanitize-ssr-attr-value(safe-name, attribute.value)
+            save attributes
+              '{attributes} {safe-name}="{escape-attribute(safe-val)}"'
+
+  flex class-attribute, ''
+
+  fork test
+    hook test, is-above(merged-classes.length, 0)
+    hold
+      save class-attribute, ' class="{escape-attribute(join(merged-classes, ' '))}"'
+
+  flex style-attribute, ''
+
+  fork test
+    hook test, is-above(merged-styles.length, 0)
+    hold
+      save style-attribute, ' style="{escape-attribute(join(merged-styles, ';'))}"'
+
+  back '\<{safe-tag}{class-attribute}{style-attribute}{attributes}\>'
 
 # no added whitespace: right for inline content and for prod
 task compact-node
@@ -1307,6 +1553,22 @@ task build-identity
 # title, meta tags, configured + per-request stylesheets, import
 # map, initial hydration JSON, module script, and dev HMR hook.
 # Used as Chunk 1 of streaming SSR.
+# Pre-paint dark-mode initializer: applies `.dark` synchronously
+# before first paint from `localStorage['term-theme']` or
+# `prefers-color-scheme: dark` so there is zero FOUC.
+task dark-mode-init-script, mark private
+  like text
+
+  firm nonce, current-csp-nonce()
+  flex nonce-attr, ''
+
+  fork test
+    hook test, is-unequal(nonce, '')
+    hold
+      save nonce-attr, ' nonce="{escape-attribute(nonce)}"'
+
+  back '<script{nonce-attr}>(function()\{try\{var m=localStorage.getItem("term-theme");if(m==="dark"||((!m||m==="system")&&window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches))document.documentElement.classList.add("dark");\}catch(e)\{\}\})()</script>'
+
 task document-shell-head
   take fallback-title, like text
     fall ''
@@ -1315,6 +1577,7 @@ task document-shell-head
   like text
 
   firm style-tags, active-stylesheet-tags()
+  firm theme-script, dark-mode-init-script()
   firm script-src, asset-url('boot.js')
   firm escaped-script-src, escape-attribute(script-src)
   firm import-map, import-map-script()
@@ -1385,7 +1648,7 @@ task document-shell-head
   fork test
     hook test, not(pretty)
     hold
-      back '\<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">{icon-tag}{title-tag}{join(tags, '')}{join(style-tags, '')}{import-map}{data-tag}\<script type="module" src="{escaped-script-src}"></script>{dev-reload-script()}\</head><body data-term-ssr="1"><div id="term-root" data-term-ssr="1" data-term-route="{escaped-route}" data-term-build="{escaped-build}" data-term-contract="{escaped-contract}">'
+      back '\<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">{theme-script}{icon-tag}{title-tag}{join(tags, '')}{join(style-tags, '')}{import-map}{data-tag}\<script type="module" src="{escaped-script-src}"></script>{dev-reload-script()}\</head><body data-term-ssr="1"><div id="term-root" data-term-ssr="1" data-term-route="{escaped-route}" data-term-build="{escaped-build}" data-term-contract="{escaped-contract}">'
 
   flex lines, make list
 
@@ -1405,6 +1668,9 @@ task document-shell-head
     bind list, lines
     bind item
       '    <meta name="viewport" content="width=device-width, initial-scale=1">'
+  call push
+    bind list, lines
+    bind item, '    {theme-script}'
 
   fork test
     hook test, is-unequal(icon-tag, '')

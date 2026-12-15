@@ -100,7 +100,7 @@ form branch-list, mark shared
 
 # an owner nothing is registered to and that is not open: the
 # slot's value before the first build
-task make-idle-owner
+task make-idle-owner, mark private
   like owner
 
   back
@@ -108,7 +108,7 @@ task make-idle-owner
       bind effects, make list
       bind cleanups, make list
 
-task make-empty-owners
+task make-empty-owners, mark private
   like list, like owner
 
   back make list
@@ -128,7 +128,7 @@ task make-branch-slot
 
 # a holder for a list's item owners, disposed with the owner
 # open now
-task make-branch-list
+task make-branch-list, mark private
   like branch-list
 
   firm held, make branch-list, bind scopes, make-empty-owners()
@@ -165,6 +165,7 @@ firm hydration
     bind mismatches, 0
 
 bind host-can-hydrate
+  mark private
   like boolean
 
   case browser
@@ -179,6 +180,54 @@ bind host-can-hydrate
     text 'false'
   case kotlin
     text 'false'
+
+bind host-set-hydrating
+  mark private
+  take active, like boolean
+  like boolean
+
+  case browser
+    role typescript
+      (((globalThis as Record<string, unknown>).__term_hydrating = {active}), {active})
+  case node
+    role typescript
+      (((globalThis as Record<string, unknown>).__term_hydrating = {active}), {active})
+  case cloudflare
+    role typescript
+      (((globalThis as Record<string, unknown>).__term_hydrating = {active}), {active})
+  case rust
+    role rust
+      {active}
+  case swift
+    role swift
+      {active}
+  case kotlin
+    role kotlin
+      {active}
+
+bind host-utf16-length
+  mark private
+  take value, like text
+  like number
+
+  case browser
+    role typescript
+      ({value}).length
+  case node
+    role typescript
+      ({value}).length
+  case cloudflare
+    role typescript
+      ({value}).length
+  case rust
+    role rust
+      ({value}).encode_utf16().count() as i64
+  case swift
+    role swift
+      Int64(({value}).utf16.count)
+  case kotlin
+    role kotlin
+      ({value}).length.toLong()
 
 bind host-has-first-child
   take node, like view
@@ -462,12 +511,23 @@ bind host-read-attr
     text '""'
 
 bind host-read-control-value
+  mark private
   take node, like view
   like text
 
   case browser
     role typescript
-      ((n: any) => (n && typeof n.value === "string" ? n.value : ""))(({node}).handle)
+      ((n: any) => {
+        if (!n) return "";
+        const tag = String(n.nodeName || "").toLowerCase();
+        if (tag === "input") {
+          const kind = String(n.type || "").toLowerCase();
+          if (kind === "checkbox" || kind === "radio") {
+            return n.checked ? "__checked:true" : "__checked:false";
+          }
+        }
+        return typeof n.value === "string" ? n.value : "";
+      })(({node}).handle)
   case node
     role typescript
       ((n: any) => (n && typeof n.value === "string" ? n.value : ""))(({node}).handle)
@@ -481,6 +541,7 @@ bind host-read-control-value
     text '""'
 
 bind host-write-control-value
+  mark private
   take node, like view
   take value, like text
   like boolean
@@ -489,6 +550,16 @@ bind host-write-control-value
     role typescript
       ((n: any, v: string) => {
         if (!n) return false;
+        const tag = String(n.nodeName || "").toLowerCase();
+        if (tag === "input") {
+          const kind = String(n.type || "").toLowerCase();
+          if (kind === "checkbox" || kind === "radio") {
+            if (v === "__checked:true" || v === "__checked:false") {
+              n.checked = v === "__checked:true";
+              return true;
+            }
+          }
+        }
         if (typeof n.value === "string" || "value" in n) {
           n.value = v;
           return true
@@ -1143,6 +1214,8 @@ task begin-hydration
         bind item, frame
 
       save hydration.active, true
+      firm synced-on, host-set-hydrating(true)
+      read synced-on
       back true
     miss back false
 
@@ -1160,10 +1233,14 @@ task end-hydration
         hook test, is-equal(hydration.depths.length, 0)
         hold
           save hydration.active, false
+          firm synced-off, host-set-hydrating(false)
+          read synced-off
     miss
       trim-hydration-stack(0)
 
       save hydration.active, false
+      firm synced-off, host-set-hydrating(false)
+      read synced-off
 
 # Hydrate `target` in place when it already holds SSR children,
 # preserving live DOM nodes, input values, focus, scroll, and
@@ -1255,7 +1332,14 @@ task control-identity-key, mark private
 
   fork test
     hook test, is-unequal(element-name, '')
-    hold back 'name:{tag}:{element-name}'
+    hold
+      fork test
+        hook test
+          and
+            is-equal(tag, 'input')
+            is-equal(to-lower-case(host-read-attr(node, 'type')), 'radio')
+        hold back 'radio:{element-name}:{host-read-attr(node, 'value')}'
+      back 'name:{tag}:{element-name}'
 
   back 'pos:{tag}:{ordinal}'
 
@@ -2259,8 +2343,8 @@ task adopt-or-create-text, mark private
 
                   back empty-tn
 
-              firm want-len, rune-count(value)
-              firm cur-len, rune-count(cur-text)
+              firm want-len, host-utf16-length(value)
+              firm cur-len, host-utf16-length(cur-text)
 
               fork test
                 hook test
@@ -2364,10 +2448,95 @@ task append
     bind parent, parent
     bind child, child
 
+# Block inline event handler (`on*`) and `srcdoc` attributes
+# from being written through dynamic attribute bindings.
+task is-blocked-attribute-name
+  take name, like text
+  like boolean
+
+  firm lower, to-lower-case(trim(read name))
+
+  fork test
+    hook test, is-equal(lower, '')
+    hold back true
+  fork test
+    hook test, is-equal(lower, 'srcdoc')
+    hold back true
+  fork test
+    hook test, starts-with(lower, 'on')
+    hold back true
+
+  back false
+
+task is-uri-attribute-name, mark private
+  take lower, like text
+  like boolean
+
+  back
+    or
+      is-equal(lower, 'href')
+      is-equal(lower, 'src')
+      is-equal(lower, 'action')
+      is-equal(lower, 'formaction')
+      is-equal(lower, 'xlink:href')
+      is-equal(lower, 'poster')
+      is-equal(lower, 'cite')
+      is-equal(lower, 'data')
+      is-equal(lower, 'ping')
+
+# Strip ASCII whitespace and control characters from a URI
+# prefix before inspecting its scheme so obfuscated payloads
+# like `  java\tscript:alert(1)` cannot bypass scheme checks.
+task strip-uri-control-chars, mark private
+  take raw, like text
+  like text
+
+  flex cleaned, replace-all(raw, ' ', '')
+
+  save cleaned, replace-all(cleaned, '\t', '')
+  save cleaned, replace-all(cleaned, '\n', '')
+  save cleaned, replace-all(cleaned, '\r', '')
+
+  back to-lower-case(cleaned)
+
+# Runtime XSS guard for dynamic URI attributes (`href`, `src`,
+# `action`, `formaction`, `xlink:href`, etc.): neutralizes
+# `javascript:`, `vbscript:`, and active `data:` HTML/SVG URIs.
+task sanitize-attribute-value
+  take name, like text
+  take value, like text
+  like text
+
+  firm lower, to-lower-case(trim(read name))
+
+  fork test
+    hook test, not(is-uri-attribute-name(lower))
+    hold back value
+
+  firm normalized, strip-uri-control-chars(value)
+
+  fork test
+    hook test
+      or
+        starts-with(normalized, 'javascript:')
+        starts-with(normalized, 'vbscript:')
+        starts-with(normalized, 'data:text/html')
+        starts-with(normalized, 'data:application/xhtml')
+        starts-with(normalized, 'data:image/svg+xml')
+    hold back 'about:blank'
+
+  back value
+
 task write-attribute
   take node, like view
   take name, like text
   take value, like text
+
+  fork test
+    hook test, is-blocked-attribute-name(read name)
+    hold back
+
+  firm safe-value, sanitize-attribute-value(read(name), value)
 
   fork test
     hook test
@@ -2381,13 +2550,13 @@ task write-attribute
     hook test
       and
         hydration.active
-        host-attr-equals(node, read(name), value)
+        host-attr-equals(node, read(name), safe-value)
     hold back
 
   call set-attribute
     bind node, node
     bind name, read name
-    bind value, value
+    bind value, safe-value
 
 task attach-event
   take node, like view
@@ -2412,6 +2581,10 @@ task bind-attribute
       like text
       halt exception
 
+  fork test
+    hook test, is-blocked-attribute-name(read name)
+    hold back
+
   flex first-hydrated-pass, hydration.active
 
   call make-effect
@@ -2429,6 +2602,8 @@ task bind-attribute
           take problem
           report-raise('bind-attribute/source', problem)
 
+        firm safe-shown, sanitize-attribute-value(read(name), shown)
+
         fork test
           hook test, first-hydrated-pass
           hold
@@ -2443,12 +2618,12 @@ task bind-attribute
               hold back
 
         fork test
-          hook test, not(host-attr-equals(node, read(name), shown))
+          hook test, not(host-attr-equals(node, read(name), safe-shown))
           hold
             call set-attribute
               bind node, node
               bind name, read name
-              bind value, shown
+              bind value, safe-shown
 
 # a text node kept in sync with a reactive getter
 task make-dynamic-text

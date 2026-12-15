@@ -58,6 +58,10 @@ load ../answer-kind
   find asset-type
   find asset-is-binary
 
+load ../security
+  find is-safe-upstream-url
+  find is-safe-redirect-location
+
 load @term/base/list
   find list
 
@@ -112,10 +116,18 @@ bind node-incoming-url
   case node
     role typescript
       ((incoming: { url?: string; headers: { host?: string } }): URL => {
-        const path = incoming.url || ''
-        return /^https?:\/\//.test(path)
-          ? new URL(path)
-          : new URL(`http://${incoming.headers.host || 'localhost'}${path}`)
+        const path = incoming.url || '/'
+        try {
+          if (/^https?:\/\//.test(path)) {
+            return new URL(path)
+          }
+          const rawHost = String(incoming.headers?.host || 'localhost')
+          const safeHost = /[\r\n\0\s@\/\\]/.test(rawHost) ? 'localhost' : rawHost
+          const safePath = path.startsWith('/') && !path.startsWith('//') ? path : '/'
+          return new URL(safePath, `http://${safeHost}`)
+        } catch {
+          return new URL('http://localhost/')
+        }
       })({incoming})
 
 bind node-url-path
@@ -171,14 +183,21 @@ bind node-incoming-headers
   case node
     role typescript
       ((raw: string[]): Map<string, string> => {
-        const headers = new Headers()
-        for (let at = 0; at < raw.length; at += 2) {
-          if (!raw[at]!.startsWith(':')) {
-            headers.append(raw[at]!, raw[at + 1]!)
+        const out = new Map<string, string>()
+        for (let at = 0; at + 1 < raw.length; at += 2) {
+          const name = raw[at]!
+          if (name.startsWith(':')) {
+            continue
+          }
+          const lower = name.toLowerCase()
+          const value = raw[at + 1]!
+          const existing = out.get(lower)
+          if (existing !== undefined) {
+            out.set(lower, lower === 'cookie' ? `${existing}; ${value}` : `${existing}, ${value}`)
+          } else {
+            out.set(lower, value)
           }
         }
-        const out = new Map<string, string>()
-        headers.forEach((value, name) => out.set(name.toLowerCase(), value))
         return out
       })(({incoming} as { rawHeaders: string[] }).rawHeaders)
 
@@ -413,6 +432,7 @@ bind node-write-upstream
         try {
           const upstream = await fetch(targetUrl, {
             method: isHead ? 'HEAD' : method || 'GET',
+            redirect: 'manual',
             signal: controller.signal,
           })
           const record: Record<string, string | string[]> = {}
@@ -572,6 +592,9 @@ bind node-write
       ((
         outgoing: {
           req?: { method?: string }
+          headersSent?: boolean
+          writableEnded?: boolean
+          destroyed?: boolean
           writeHead: (status: number, headers: Record<string, string | string[]>) => void
           end: (body?: string | Uint8Array) => void
         },
@@ -580,6 +603,9 @@ bind node-write
         extra: Array<{ name: string; value: string }>,
         given: string | Uint8Array | null,
       ): void => {
+        if (outgoing.headersSent || outgoing.writableEnded || outgoing.destroyed) {
+          return
+        }
         const body = outgoing.req?.method === 'HEAD' ? null : given
         const record: Record<string, string | string[]> = {}
         const pushHeader = (name: string, value: string): void => {
@@ -1514,6 +1540,13 @@ task write-answer
   sift answer.upstream
     case some
       link spec
+
+      fork test
+        hook test, not(is-safe-upstream-url(spec.url))
+        hold
+          node-write(outgoing, 403, typed-dev('text/plain; charset=UTF-8'), extra, node-text-body('forbidden upstream url'))
+          back 403
+
       back
         call node-write-upstream
           bind incoming, incoming
@@ -1531,6 +1564,7 @@ task write-answer
   firm proxied, is-equal(read(code), 1)
   firm extension, answer-path-extension(path)
   firm type, asset-type(extension)
+  firm is-success-status, and(is-minimum(read(code), 200), is-below(read(code), 300))
 
   fork test
     # tree/code: the body is base64 inside the program and bytes
@@ -1561,6 +1595,12 @@ task write-answer
     # migration fallback for legacy status-1 proxy producers
     hook test, and(proxied, is-unequal(out, ''))
     hold
+      fork test
+        hook test, not(is-safe-upstream-url(out))
+        hold
+          node-write(outgoing, 403, typed-dev('text/plain; charset=UTF-8'), extra, node-text-body('forbidden upstream url'))
+          back 403
+
       back
         call node-write-upstream
           bind incoming, incoming
@@ -1576,6 +1616,12 @@ task write-answer
     # Set-Cookie on login redirects) alongside Location
     hook test, and(redirect, is-unequal(out, ''))
     hold
+      fork test
+        hook test, not(is-safe-redirect-location(out))
+        hold
+          node-write(outgoing, 400, typed-dev('text/plain; charset=UTF-8'), extra, node-text-body('invalid redirect location'))
+          back 400
+
       flex loc, make hash
 
       loc.set('Location', out)
@@ -1587,8 +1633,10 @@ task write-answer
     # a static asset (served from /base/...) gets a content type
     # by extension, so a browser accepts a `.js` module script
     # and applies a `.css`; a binary one was carried as base64
-    # and goes out as its bytes
-    hook test, is-unequal(type, '')
+    # and goes out as its bytes. Only classify 2xx bodies as
+    # binary assets so 404/error text bodies on `.png`/`.wasm`
+    # paths are not corrupted by base64 decoding.
+    hook test, and(is-unequal(type, ''), is-success-status)
     hold
       fork test
         hook test, asset-is-binary(extension)

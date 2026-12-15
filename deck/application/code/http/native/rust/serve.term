@@ -35,6 +35,7 @@ load ../../http
 load ../../logging
   find begin-http-request-scope
   find end-http-request-scope
+  find make-http-log-error
 
 load @term/base/log/event
   find no-log-error
@@ -48,6 +49,7 @@ load ../../websocket
   find websocket-socket
   find websocket-handler
   find find-websocket-handler
+  find is-websocket-origin-allowed
   find dispatch-websocket-message
   find dispatch-websocket-binary
   find dispatch-websocket-close
@@ -65,6 +67,10 @@ load ../answer-kind
   find answer-is-redirect
   find asset-type
   find asset-is-binary
+
+load ../security
+  find is-safe-upstream-url
+  find is-safe-redirect-location
 
 load @term/base/list
   find list
@@ -163,6 +169,11 @@ bind rust-http-listen
           like text
           like text
       like request
+  take ws-check-origin
+    like task
+      take upgrade, like websocket-handler
+      take req, like request
+      like boolean
   take ws-open
     like task
       take upgrade, like websocket-handler
@@ -236,6 +247,7 @@ bind rust-http-listen
           let ws_list = ({ws-handlers}).clone();
           let ws_matcher = ({match-ws}).clone();
           let ws_req_builder = ({make-ws-req}).clone();
+          let ws_origin_checker = ({ws-check-origin}).clone();
           let ws_opener = ({ws-open}).clone();
           let ws_on_text = ({ws-text}).clone();
           let ws_on_bin = ({ws-bin}).clone();
@@ -270,6 +282,7 @@ bind rust-http-listen
                   let conn_ws_list = ws_list.clone();
                   let conn_ws_matcher = ws_matcher.clone();
                   let conn_ws_req_builder = ws_req_builder.clone();
+                  let conn_ws_origin_checker = ws_origin_checker.clone();
                   let conn_ws_opener = ws_opener.clone();
                   let conn_ws_on_text = ws_on_text.clone();
                   let conn_ws_on_bin = ws_on_bin.clone();
@@ -287,6 +300,7 @@ bind rust-http-listen
                       let req_ws_list = conn_ws_list.clone();
                       let req_ws_matcher = conn_ws_matcher.clone();
                       let req_ws_req_builder = conn_ws_req_builder.clone();
+                      let req_ws_origin_checker = conn_ws_origin_checker.clone();
                       let req_ws_opener = conn_ws_opener.clone();
                       let req_ws_on_text = conn_ws_on_text.clone();
                       let req_ws_on_bin = conn_ws_on_bin.clone();
@@ -338,6 +352,7 @@ bind rust-http-listen
                           let key = name.as_str().to_ascii_lowercase();
                           let val = String::from_utf8_lossy(value.as_bytes()).into_owned();
                           let next_val = match header_map.get(key.as_str()) {
+                            Some(existing) if key == "cookie" => format!("{}; {}", existing, val),
                             Some(existing) => format!("{}, {}", existing, val),
                             None => val,
                           };
@@ -359,16 +374,30 @@ bind rust-http-listen
                             if let Maybe::Some { value: ws_upgrade } =
                               req_ws_matcher(req_ws_list.clone(), path.clone())
                             {
-                              let accept_key =
-                                tokio_tungstenite::tungstenite::handshake::derive_accept_key(
-                                  client_key.as_bytes(),
-                                );
                               let term_req = req_ws_req_builder(
                                 method.clone(),
                                 path.clone(),
                                 raw_query.clone(),
                                 header_rc.clone(),
                               );
+                              if !req_ws_origin_checker(ws_upgrade.clone(), term_req.clone()) {
+                                let reply = hyper::Response::builder()
+                                  .status(hyper::StatusCode::FORBIDDEN)
+                                  .header(hyper::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                                  .body(http_body_util::Either::Left(http_body_util::Full::new(
+                                    bytes::Bytes::from_static(b"forbidden websocket origin"),
+                                  )))
+                                  .unwrap_or_else(|_| {
+                                    hyper::Response::new(http_body_util::Either::Left(
+                                      http_body_util::Full::new(bytes::Bytes::new()),
+                                    ))
+                                  });
+                                return Ok::<_, std::convert::Infallible>(reply);
+                              }
+                              let accept_key =
+                                tokio_tungstenite::tungstenite::handshake::derive_accept_key(
+                                  client_key.as_bytes(),
+                                );
                               let on_upgrade = hyper::upgrade::on(req);
                               tokio::task::spawn_local(async move {
                                 if let Ok(upgraded) = on_upgrade.await {
@@ -531,6 +560,7 @@ bind rust-http-listen
                         if method != "GET" && method != "HEAD" {
                           let mut incoming_body = req.into_body();
                           let mut too_large = false;
+                          let mut body_read_failed = false;
                           while let Some(frame_res) =
                             http_body_util::BodyExt::frame(&mut incoming_body).await
                           {
@@ -546,8 +576,25 @@ bind rust-http-listen
                                   body_bytes.extend_from_slice(data);
                                 }
                               }
-                              Err(_) => break,
+                              Err(_) => {
+                                body_read_failed = true;
+                                break;
+                              }
                             }
+                          }
+                          if body_read_failed {
+                            let reply = hyper::Response::builder()
+                              .status(hyper::StatusCode::BAD_REQUEST)
+                              .header(hyper::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                              .body(http_body_util::Either::Left(http_body_util::Full::new(
+                                bytes::Bytes::from_static(b"incomplete request body"),
+                              )))
+                              .unwrap_or_else(|_| {
+                                hyper::Response::new(http_body_util::Either::Left(
+                                  http_body_util::Full::new(bytes::Bytes::new()),
+                                ))
+                              });
+                            return Ok::<_, std::convert::Infallible>(reply);
                           }
                           if too_large {
                             let reply = hyper::Response::builder()
