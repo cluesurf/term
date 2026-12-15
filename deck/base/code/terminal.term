@@ -17,6 +17,23 @@ load @term/base/environment
 load @term/base/text/unicode
   find rune-to-text
 
+load ./list
+  find list
+  find get
+
+load ./text
+  find rune-count
+  find pad-right
+
+load ./maybe
+  find maybe
+
+load ./result
+  find result
+
+load ./mask
+  find io-error
+
 # whether standard output is a terminal. On node the descriptor
 # is asked, as chalk asks it, never process.stdout, which a
 # worker thread holds as a pipe to its parent whatever the
@@ -439,3 +456,338 @@ task paint
     hold back paint-always(value, color)
 
   back value
+
+# ---- Canonical 3.10+ terminal styling, layout, progress, and raw-mode guard ----
+
+form terminal-size
+  link columns, like number
+  link rows, like number
+
+form tree-node
+  link label, like text
+  link children, like list, like tree-node
+
+task clamp-byte, mark private
+  take value, like number
+  like number
+
+  fork test
+    hook test, is-below(value, 0)
+    hold back 0
+    hook test, is-above(value, 255)
+    hold back 255
+    miss back value
+
+task paint-256
+  take value, like text
+  take color-index, like number
+  like text
+
+  firm escape, rune-to-text(27)
+  firm clamped, clamp-byte(color-index)
+  back '{escape}[38;5;{clamped}m{value}{escape}[0m'
+
+task background-256
+  take value, like text
+  take color-index, like number
+  like text
+
+  firm escape, rune-to-text(27)
+  firm clamped, clamp-byte(color-index)
+  back '{escape}[48;5;{clamped}m{value}{escape}[0m'
+
+task paint-rgb
+  take value, like text
+  take red, like number
+  take green, like number
+  take blue, like number
+  like text
+
+  firm escape, rune-to-text(27)
+  firm r, clamp-byte(red)
+  firm g, clamp-byte(green)
+  firm b, clamp-byte(blue)
+  back '{escape}[38;2;{r};{g};{b}m{value}{escape}[0m'
+
+task background-rgb
+  take value, like text
+  take red, like number
+  take green, like number
+  take blue, like number
+  like text
+
+  firm escape, rune-to-text(27)
+  firm r, clamp-byte(red)
+  firm g, clamp-byte(green)
+  firm b, clamp-byte(blue)
+  back '{escape}[48;2;{r};{g};{b}m{value}{escape}[0m'
+
+task style-bold
+  take value, like text
+  like text
+
+  firm escape, rune-to-text(27)
+  back '{escape}[1m{value}{escape}[0m'
+
+task style-dim
+  take value, like text
+  like text
+
+  firm escape, rune-to-text(27)
+  back '{escape}[2m{value}{escape}[0m'
+
+task style-underline
+  take value, like text
+  like text
+
+  firm escape, rune-to-text(27)
+  back '{escape}[4m{value}{escape}[0m'
+
+task is-interactive
+  like boolean
+
+  back is-terminal()
+
+task size
+  like maybe, head terminal-size
+
+  fork test
+    hook test, not(is-terminal())
+    hold back make none
+
+  back
+    make some
+      bind value
+        make terminal-size
+          bind columns, terminal-columns()
+          bind rows, terminal-rows()
+
+# Scoped raw-mode guard: always restores sane terminal mode even if `action` halts.
+task with-raw
+  suit output
+  take action
+    like task
+      like output
+  like result, head output, head io-error
+
+  firm entered, set-raw(true)
+
+  fork
+    mark unsafe
+    firm value, action()
+    fork test
+      hook test, entered
+      hold set-raw(false)
+    back make okay, bind value, value
+
+  halt take
+    take problem
+    fork test
+      hook test, entered
+      hold set-raw(false)
+    back make error, bind value, make failed, bind message, problem.note
+
+task repeat-text, mark private
+  take piece, like text
+  take count, like number
+  like text
+
+  flex out, ''
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      save out, '{out}{piece}'
+      save index, add(index, 1)
+
+  back out
+
+# Render an aligned Unicode box-rule table from column headers and rows.
+task format-table
+  take headers, like list, like text
+  take rows, like list, like list, like text
+  like text
+
+  firm column-count, headers.length
+  fork test
+    hook test, is-equal(column-count, 0)
+    hold back ''
+
+  flex widths, make list
+  flex col, 0
+  walk test
+    hook test, is-below(col, column-count)
+    hook hold
+      widths.push(rune-count(get(headers, col)))
+      save col, add(col, 1)
+
+  flex row-index, 0
+  walk test
+    hook test, is-below(row-index, rows.length)
+    hook hold
+      firm row, get(rows, row-index)
+      flex c, 0
+      walk test
+        hook test, and(is-below(c, column-count), is-below(c, row.length))
+        hook hold
+          firm cell-width, rune-count(get(row, c))
+          fork test
+            hook test, is-above(cell-width, get(widths, c))
+            hold widths.set(c, cell-width)
+          save c, add(c, 1)
+      save row-index, add(row-index, 1)
+
+  flex lines, make list
+
+  flex header-line, ''
+  flex separator-line, ''
+  save col, 0
+  walk test
+    hook test, is-below(col, column-count)
+    hook hold
+      firm w, get(widths, col)
+      firm padded, pad-right(get(headers, col), w, ' ')
+      firm rule, repeat-text('─', w)
+      fork test
+        hook test, is-above(col, 0)
+        hold
+          save header-line, '{header-line}  {padded}'
+          save separator-line, '{separator-line}  {rule}'
+        miss
+          save header-line, padded
+          save separator-line, rule
+      save col, add(col, 1)
+
+  lines.push(header-line)
+  lines.push(separator-line)
+
+  save row-index, 0
+  walk test
+    hook test, is-below(row-index, rows.length)
+    hook hold
+      firm row, get(rows, row-index)
+      flex line, ''
+      flex c, 0
+      walk test
+        hook test, is-below(c, column-count)
+        hook hold
+          flex cell, ''
+          fork test
+            hook test, is-below(c, row.length)
+            hold save cell, get(row, c)
+          firm padded, pad-right(cell, get(widths, c), ' ')
+          fork test
+            hook test, is-above(c, 0)
+            hold save line, '{line}  {padded}'
+            miss save line, padded
+          save c, add(c, 1)
+      lines.push(line)
+      save row-index, add(row-index, 1)
+
+  flex result-text, ''
+  flex line-index, 0
+  walk test
+    hook test, is-below(line-index, lines.length)
+    hook hold
+      fork test
+        hook test, is-above(line-index, 0)
+        hold save result-text, '{result-text}\n{get(lines, line-index)}'
+        miss save result-text, get(lines, line-index)
+      save line-index, add(line-index, 1)
+
+  back result-text
+
+task format-tree-children
+  mark private
+  mark roam
+  take children, like list, like tree-node
+  take prefix, like text
+  like text
+
+  flex out, ''
+  flex index, 0
+  firm total, children.length
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm child, get(children, index)
+      firm is-last, is-equal(add(index, 1), total)
+      flex branch, '├── '
+      flex next-prefix, '{prefix}│   '
+      fork test
+        hook test, is-last
+        hold
+          save branch, '└── '
+          save next-prefix, '{prefix}    '
+      save out, '{out}\n{prefix}{branch}{child.label}'
+      fork test
+        hook test, is-above(child.children.length, 0)
+        hold save out, '{out}{format-tree-children(child.children, next-prefix)}'
+      save index, add(index, 1)
+
+  back out
+
+# Render a hierarchical tree using clean Unicode box-drawing connectors.
+task format-tree, mark roam
+  take root, like tree-node
+  like text
+
+  fork test
+    hook test, is-equal(root.children.length, 0)
+    hold back root.label
+
+  firm empty-prefix, ''
+  back '{root.label}{format-tree-children(root.children, empty-prefix)}'
+
+# Render a deterministic progress bar string (`[████████░░░░] 67%`).
+task format-progress
+  take current, like number
+  take total, like number
+  take bar-width, like number, fall 24
+  like text
+
+  flex safe-total, total
+  fork test
+    hook test, is-below(safe-total, 1)
+    hold save safe-total, 1
+
+  flex clamped, current
+  fork test
+    hook test, is-below(clamped, 0)
+    hold save clamped, 0
+    hook test, is-above(clamped, safe-total)
+    hold save clamped, safe-total
+
+  firm filled, divide(subtract(multiply(clamped, bar-width), modulo(multiply(clamped, bar-width), safe-total)), safe-total)
+  firm empty, subtract(bar-width, filled)
+  firm percent, divide(subtract(multiply(clamped, 100), modulo(multiply(clamped, 100), safe-total)), safe-total)
+  firm filled-part, repeat-text('█', filled)
+  firm empty-part, repeat-text('░', empty)
+  back '[{filled-part}{empty-part}] {percent}%'
+
+# Braille spinner frame for step index `step`.
+task spinner-frame
+  take step, like number
+  like text
+
+  firm frames
+    make list
+      '⠋'
+      '⠙'
+      '⠹'
+      '⠸'
+      '⠼'
+      '⠴'
+      '⠦'
+      '⠧'
+      '⠇'
+      '⠏'
+
+  flex positive, step
+  fork test
+    hook test, is-below(positive, 0)
+    hold save positive, subtract(0, positive)
+
+  back get(frames, modulo(positive, 10))

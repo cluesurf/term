@@ -1,6 +1,5 @@
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
-import java.util.Base64
 
 class TermByteBuilder(initialCapacity: Int = 256) {
     private var buffer = ByteArray(if (initialCapacity < 256) 256 else initialCapacity)
@@ -127,7 +126,25 @@ object octets {
 
     fun fromHex(text: String): ByteArray = tryFromHex(text) ?: ByteArray(0)
 
-    fun toBase64(value: ByteArray): String = Base64.getEncoder().encodeToString(value)
+    private const val base64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+    fun toBase64(value: ByteArray): String {
+        val len = value.size
+        if (len == 0) return ""
+        val out = CharArray(((len + 2) / 3) * 4)
+        var i = 0
+        var o = 0
+        while (i < len) {
+            val b0 = value[i++].toInt() and 0xff
+            val b1 = if (i < len) value[i++].toInt() and 0xff else -1
+            val b2 = if (i < len) value[i++].toInt() and 0xff else -1
+            out[o++] = base64Alphabet[b0 ushr 2]
+            out[o++] = base64Alphabet[((b0 and 0x03) shl 4) or (if (b1 >= 0) b1 ushr 4 else 0)]
+            out[o++] = if (b1 >= 0) base64Alphabet[((b1 and 0x0f) shl 2) or (if (b2 >= 0) b2 ushr 6 else 0)] else '='
+            out[o++] = if (b2 >= 0) base64Alphabet[b2 and 0x3f] else '='
+        }
+        return String(out)
+    }
 
     fun isValidBase64(text: String): Boolean {
         val len = text.length
@@ -170,11 +187,24 @@ object octets {
         if (!isValidBase64(text)) {
             return null
         }
-        return try {
-            Base64.getDecoder().decode(text)
-        } catch (e: Throwable) {
-            null
+        val len = text.length
+        val pad = if (text[len - 1] == '=') (if (text[len - 2] == '=') 2 else 1) else 0
+        val out = ByteArray((len / 4) * 3 - pad)
+        var i = 0
+        var o = 0
+        while (i < len) {
+            val v0 = base64Table[text[i++].code]
+            val v1 = base64Table[text[i++].code]
+            val c2 = text[i++]
+            val c3 = text[i++]
+            val v2 = if (c2 == '=') 0 else base64Table[c2.code]
+            val v3 = if (c3 == '=') 0 else base64Table[c3.code]
+            val triple = (v0 shl 18) or (v1 shl 12) or (v2 shl 6) or v3
+            if (o < out.size) out[o++] = ((triple ushr 16) and 0xff).toByte()
+            if (o < out.size) out[o++] = ((triple ushr 8) and 0xff).toByte()
+            if (o < out.size) out[o++] = (triple and 0xff).toByte()
         }
+        return out
     }
 
     fun fromBase64(text: String): ByteArray = tryFromBase64(text) ?: ByteArray(0)

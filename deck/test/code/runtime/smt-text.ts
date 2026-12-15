@@ -130,12 +130,28 @@ function stripLeadingReset(script: string): { body: string; hasInnerReset: boole
 function frameIncrementalScript(script: string, timeoutMs: number): string {
   const { body, hasInnerReset } = stripLeadingReset(script)
   if (hasInnerReset) {
-    return `(set-option :timeout ${timeoutMs})\n${body}\n(echo "${FRAME_SENTINEL}")\n`
+    return `(set-option :timeout ${timeoutMs})\n${body}\n(reset)\n(echo "${FRAME_SENTINEL}")\n`
   }
+  const bodyLines = body.split('\n')
+  const hoistedOptions: string[] = []
+  let firstNonOption = 0
+  while (firstNonOption < bodyLines.length) {
+    const trimmed = bodyLines[firstNonOption]!.trim()
+    if (trimmed === '' || trimmed.startsWith('(set-option ')) {
+      if (trimmed.startsWith('(set-option ')) {
+        hoistedOptions.push(trimmed)
+      }
+      firstNonOption += 1
+    } else {
+      break
+    }
+  }
+  const innerBody = bodyLines.slice(firstNonOption).join('\n')
   return [
     `(set-option :timeout ${timeoutMs})`,
+    ...hoistedOptions,
     '(push 1)',
-    body,
+    innerBody,
     '(pop 1)',
     `(echo "${FRAME_SENTINEL}")`,
     '',

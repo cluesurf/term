@@ -199,6 +199,7 @@ task parse-json-number
           read-text-cursor(cursor)
 
       flex exponent, 0
+      flex saw-exponent-digit, false
 
       walk test
         hook test
@@ -206,24 +207,38 @@ task parse-json-number
             not(is-text-cursor-at-end(cursor))
             is-json-digit(peek-text-cursor-code(cursor))
         hook hold
-          save exponent
-            add(multiply(exponent, 10), subtract(peek-text-cursor-code(cursor), 48))
+          save saw-exponent-digit, true
+          fork test, is-below(exponent, 1000)
+            hold
+              save exponent
+                add(multiply(exponent, 10), subtract(peek-text-cursor-code(cursor), 48))
 
           read-text-cursor(cursor)
 
-      flex index, 0
+      fork test, not(saw-exponent-digit)
+        hold halt 'expected exponent digits in JSON number'
 
-      walk test
-        hook test, is-below(index, exponent)
-        hook hold
-          fork test
-            hook test, exponent-negative
+      fork test, is-above(exponent, 325)
+        hold
+          fork test, exponent-negative
             hold
-              save value, divide(value, 10.0)
+              save value, 0.0
             miss
-              save value, multiply(value, 10.0)
+              halt 'JSON number exponent overflow'
+        miss
+          flex index, 0
 
-          save index, add(index, 1)
+          walk test
+            hook test, is-below(index, exponent)
+            hook hold
+              fork test
+                hook test, exponent-negative
+                hold
+                  save value, divide(value, 10.0)
+                miss
+                  save value, multiply(value, 10.0)
+
+              save index, add(index, 1)
 
   fork test
     hook test, negative
@@ -284,7 +299,38 @@ task parse-json-string-escape
     hold back '\t'
   fork test
     hook test, is-equal(marker, 'u')
-    hold back rune-to-text(parse-json-hex-4(cursor))
+    hold
+      firm code-unit, parse-json-hex-4(cursor)
+      # Combine UTF-16 surrogate pairs (`\uD800..\uDBFF` followed by `\uDC00..\uDFFF`)
+      # into a single Unicode scalar value so emoji round-trip cleanly on Rust/Swift/Kotlin.
+      fork test, and(is-minimum(code-unit, 55296), is-maximum(code-unit, 56319))
+        hold
+          fork test
+            and
+              not(is-text-cursor-at-end(cursor))
+              is-equal(peek-text-cursor(cursor), '\\')
+            hold
+              read-text-cursor(cursor)
+              fork test
+                and
+                  not(is-text-cursor-at-end(cursor))
+                  is-equal(peek-text-cursor(cursor), 'u')
+                hold
+                  read-text-cursor(cursor)
+                  firm low-unit, parse-json-hex-4(cursor)
+                  fork test, and(is-minimum(low-unit, 56320), is-maximum(low-unit, 57343))
+                    hold
+                      firm combined
+                        add
+                          65536
+                          add
+                            multiply(subtract(code-unit, 55296), 1024)
+                            subtract(low-unit, 56320)
+                      back rune-to-text(combined)
+          halt 'unpaired high UTF-16 surrogate in JSON string'
+      fork test, and(is-minimum(code-unit, 56320), is-maximum(code-unit, 57343))
+        hold halt 'unpaired low UTF-16 surrogate in JSON string'
+      back rune-to-text(code-unit)
 
   halt 'invalid JSON escape'
 
@@ -324,9 +370,15 @@ task parse-json-string
 
   back join(chars, '')
 
+firm maximum-json-depth, 256
+
 task parse-json-value
   take cursor, like text-cursor
+  take depth, like number, fall 0
   like json-value
+
+  fork test, is-above(depth, maximum-json-depth)
+    hold halt 'JSON nesting depth limit exceeded'
 
   skip-json-whitespace(cursor)
 
@@ -337,9 +389,9 @@ task parse-json-value
     hold
       back make json-string, bind value, parse-json-string(cursor)
     hook test, is-equal(read(next), '{')
-    hold back parse-json-object(cursor)
+    hold back parse-json-object(cursor, add(depth, 1))
     hook test, is-equal(read(next), '[')
-    hold back parse-json-array(cursor)
+    hold back parse-json-array(cursor, add(depth, 1))
     hook test, is-equal(read(next), 't')
     hold
       parse-json-literal(cursor, 'true')
@@ -355,8 +407,9 @@ task parse-json-value
 
   back make json-number, bind value, parse-json-number(cursor)
 
-task parse-json-object
+task parse-json-object, mark private
   take cursor, like text-cursor
+  take depth, like number, fall 1
   like json-value
 
   expect-json-char(cursor, '{')
@@ -380,7 +433,7 @@ task parse-json-object
           expect-json-char(cursor, ':')
           skip-json-whitespace(cursor)
 
-          firm entry-value, parse-json-value(cursor)
+          firm entry-value, parse-json-value(cursor, depth)
 
           push entries
             make json-entry
@@ -400,8 +453,9 @@ task parse-json-object
 
   back make json-object, bind entries, entries
 
-task parse-json-array
+task parse-json-array, mark private
   take cursor, like text-cursor
+  take depth, like number, fall 1
   like json-value
 
   expect-json-char(cursor, '[')
@@ -418,7 +472,7 @@ task parse-json-array
         hook test, continue
         hook hold
           skip-json-whitespace(cursor)
-          push(items, parse-json-value(cursor))
+          push(items, parse-json-value(cursor, depth))
           skip-json-whitespace(cursor)
 
           fork test
@@ -481,6 +535,24 @@ task read-json-stream
 # surrogate. See the index-space table on `form text-cursor` in
 # ../base.tree; "read until `char-at` is empty" is the one
 # boundary all four backends agree on.
+task hex-nibble, mark private
+  take value, like number
+  like text
+
+  firm digits, '0123456789abcdef'
+  firm index, subtract(value, multiply(divide(value, 16), 16))
+  back rune-at(digits, index)
+
+task escape-control-rune, mark private
+  take code, like number
+  like text
+
+  firm high, divide(code, 16)
+  firm low, subtract(code, multiply(high, 16))
+  firm h, hex-nibble(high)
+  firm l, hex-nibble(low)
+  back '\\u00{h}{l}'
+
 task write-json-string
   take value, like text
   like text
@@ -494,6 +566,7 @@ task write-json-string
     hook test, not(is-equal(rune-at(value, index), ''))
     hook hold
       firm ch, rune-at(value, index)
+      firm code, rune-code-at(value, index)
 
       fork test
         hook test, is-equal(ch, '"')
@@ -501,7 +574,25 @@ task write-json-string
           push(chars, '\\"')
         hook test, is-equal(ch, '\\')
         hold
-          push(chars, '\\')
+          push(chars, '\\\\')
+        hook test, is-equal(code, 8)
+        hold
+          push(chars, '\\b')
+        hook test, is-equal(code, 12)
+        hold
+          push(chars, '\\f')
+        hook test, is-equal(code, 10)
+        hold
+          push(chars, '\\n')
+        hook test, is-equal(code, 13)
+        hold
+          push(chars, '\\r')
+        hook test, is-equal(code, 9)
+        hold
+          push(chars, '\\t')
+        hook test, is-below(code, 32)
+        hold
+          push(chars, escape-control-rune(code))
         miss
           push(chars, ch)
 

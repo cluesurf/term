@@ -1940,3 +1940,509 @@ task is-local, mark private
 
     case none
       back false
+
+# ---- Layer 2: Unified Bottom-Up SCC Cost-Guided Inliner ----
+
+form inline-target-budget
+  link target, like text
+  link base-threshold, like number
+  link wrapper-threshold, like number
+  link single-call-bonus, like number
+  link constant-argument-bonus, like number
+  link cold-penalty, like number
+  link caller-growth-cap, like number
+
+form call-graph-scc
+  link members, like list, like text
+  link is-recursive, like boolean
+
+form inline-cost-decision
+  link caller, like text
+  link callee, like text
+  link callee-nodes, like number
+  link effective-cost, like number
+  link threshold, like number
+  link should-inline, like boolean
+  link reason, like text
+
+form scc-inline-plan
+  link target, like text
+  link sccs-bottom-up, like list, like call-graph-scc
+  link decisions, like list, like inline-cost-decision
+  link accepted-count, like number
+  link rejected-count, like number
+
+# Per-target inlining cost budget aligned with backend JIT / L1 instruction-cache limits.
+task inline-budget-for-target
+  take target, like text
+  like inline-target-budget
+
+  fork test, is-equal(target, 'kotlin')
+    hold
+      back
+        make inline-target-budget
+          bind target, 'kotlin'
+          bind base-threshold, 35
+          bind wrapper-threshold, 6
+          bind single-call-bonus, 80
+          bind constant-argument-bonus, 30
+          bind cold-penalty, 120
+          bind caller-growth-cap, 325
+
+  fork test, is-equal(target, 'typescript')
+    hold
+      back
+        make inline-target-budget
+          bind target, 'typescript'
+          bind base-threshold, 45
+          bind wrapper-threshold, 6
+          bind single-call-bonus, 90
+          bind constant-argument-bonus, 35
+          bind cold-penalty, 100
+          bind caller-growth-cap, 400
+
+  fork test, is-equal(target, 'swift')
+    hold
+      back
+        make inline-target-budget
+          bind target, 'swift'
+          bind base-threshold, 50
+          bind wrapper-threshold, 8
+          bind single-call-bonus, 100
+          bind constant-argument-bonus, 35
+          bind cold-penalty, 120
+          bind caller-growth-cap, 450
+
+  back
+    make inline-target-budget
+      bind target, 'rust'
+      bind base-threshold, 55
+      bind wrapper-threshold, 8
+      bind single-call-bonus, 120
+      bind constant-argument-bonus, 40
+      bind cold-penalty, 140
+      bind caller-growth-cap, 500
+
+task direct-callee-name-of, mark private
+  take node, like expression
+  like text
+
+  sift node
+    case variable
+      link name
+      back name
+    miss back ''
+
+task call-has-constant-or-closure-argument, mark private
+  take arguments, like list, like expression
+  like boolean
+
+  walk arguments
+    take argument
+
+    sift argument
+      case integer
+        back true
+      case boolean
+        back true
+      case string
+        back true
+      case closure
+        back true
+      miss turn next
+
+  back false
+
+task body-node-cost, mark private
+  take body, like list, like statement
+  like number
+
+  firm statements, statements-in(body)
+  firm expressions, expressions-in(body)
+  back add(statements.length, expressions.length)
+
+task call-graph-reaches, mark private
+  take start, like text
+  take goal, like text
+  take edges
+    like hash
+      like text
+      like list, like text
+  take limit, like number
+  like boolean
+
+  fork test, not(edges.has(start))
+    hold back false
+
+  flex visited, like list, like text
+    make list
+  flex queue, like list, like text
+    make list
+
+  walk edges.get(start)
+    take next-name
+
+    fork test, is-equal(next-name, goal)
+      hold back true
+
+    fork test, not(has-text(visited, next-name))
+      hold
+        push(visited, next-name)
+        push(queue, next-name)
+
+  flex cursor, 0
+
+  walk test
+    hook test, and(is-below(cursor, queue.length), is-below(cursor, limit))
+    hook hold
+      firm current, get(queue, cursor)
+
+      fork test, edges.has(current)
+        hold
+          walk edges.get(current)
+            take neighbor
+
+            fork test, is-equal(neighbor, goal)
+              hold back true
+
+            fork test, not(has-text(visited, neighbor))
+              hold
+                push(visited, neighbor)
+                push(queue, neighbor)
+
+      save cursor, add(cursor, 1)
+
+  back false
+
+# Compute call-graph strongly connected components ordered bottom-up
+# (callees before callers) so leaf helpers inline first.
+task compute-call-graph-sccs
+  take program, like list, like statement
+  like list, like call-graph-scc
+
+  flex function-names, like list, like text
+    make list
+  flex edges
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  walk program
+    take top
+
+    sift top
+      case function
+        link name
+        fork test, not(has-text(function-names, name))
+          hold
+            push(function-names, name)
+      miss turn next
+
+  walk program
+    take top
+
+    sift top
+      case function
+        link name
+        link body
+        flex callees, like list, like text
+          make list
+
+        walk expressions-in(body)
+          take expr
+
+          sift expr
+            case call
+              link callee
+              firm target, direct-callee-name-of(callee)
+
+              fork test
+                and
+                  is-unequal(target, '')
+                  has-text(function-names, target)
+                  not(has-text(callees, target))
+                hold
+                  push(callees, target)
+            miss turn next
+
+        edges.set(name, callees)
+      miss turn next
+
+  flex sccs, like list, like call-graph-scc
+    make list
+  flex assigned, like list, like text
+    make list
+  firm limit, add(multiply(function-names.length, function-names.length), 8)
+
+  walk function-names
+    take source-name
+
+    fork test, has-text(assigned, source-name)
+      hold turn next
+
+    flex members, like list, like text
+      make list
+    push(members, source-name)
+
+    walk function-names
+      take peer-name
+
+      fork test, is-equal(peer-name, source-name)
+        hold turn next
+
+      fork test
+        and
+          call-graph-reaches(source-name, peer-name, edges, limit)
+          call-graph-reaches(peer-name, source-name, edges, limit)
+        hold
+          push(members, peer-name)
+
+    flex is-recursive-scc, is-above(members.length, 1)
+
+    fork test, and(not(is-recursive-scc), edges.has(source-name))
+      hold
+        fork test, has-text(edges.get(source-name), source-name)
+          hold
+            save is-recursive-scc, true
+
+    walk members
+      take member
+      push(assigned, member)
+
+    push sccs
+      make call-graph-scc
+        bind members, members
+        bind is-recursive, is-recursive-scc
+
+  # Order bottom-up: leaf SCCs with no unplaced outgoing edges first.
+  flex ordered, like list, like call-graph-scc
+    make list
+  flex placed, like list, like text
+    make list
+  flex pass, 0
+  firm maximum-passes, add(sccs.length, 2)
+
+  walk test
+    hook test, is-below(pass, maximum-passes)
+    hook hold
+      walk sccs
+        take component
+        firm representative, get(component.members, 0)
+
+        fork test, has-text(placed, representative)
+          hold turn next
+
+        flex ready, true
+
+        walk component.members
+          take member
+
+          fork test, edges.has(member)
+            hold
+              walk edges.get(member)
+                take target
+
+                fork test
+                  and
+                    not(has-text(component.members, target))
+                    not(has-text(placed, target))
+                  hold
+                    save ready, false
+
+        fork test, ready
+          hold
+            push(ordered, component)
+
+            walk component.members
+              take member
+              push(placed, member)
+
+      save pass, add(pass, 1)
+
+  # Append any remaining SCCs defensively.
+  walk sccs
+    take component
+    firm representative, get(component.members, 0)
+
+    fork test, not(has-text(placed, representative))
+      hold
+        push(ordered, component)
+
+  back ordered
+
+# Compute a target-calibrated bottom-up SCC inlining plan covering
+# zero-cost wrappers, single-call helpers, constant-argument specialization,
+# cold-block penalties, and caller growth caps.
+task plan-scc-inlining
+  take program, like list, like statement
+  take target, like text
+  like scc-inline-plan
+
+  firm budget, inline-budget-for-target(target)
+  firm sccs, compute-call-graph-sccs(program)
+
+  flex function-costs
+    like hash
+      like text
+      like number
+    make hash
+  flex call-counts
+    like hash
+      like text
+      like number
+    make hash
+  flex recursive-set
+    like hash
+      like text
+      like boolean
+    make hash
+  flex function-bodies
+    like hash
+      like text
+      like list, like statement
+    make hash
+
+  walk sccs
+    take component
+
+    fork test, component.is-recursive
+      hold
+        walk component.members
+          take member
+          recursive-set.set(member, true)
+
+  walk program
+    take top
+
+    sift top
+      case function
+        link name
+        link body
+        function-costs.set(name, body-node-cost(body))
+        function-bodies.set(name, body)
+      miss turn next
+
+  walk program
+    take top
+
+    sift top
+      case function
+        link body
+
+        walk expressions-in(body)
+          take expr
+
+          sift expr
+            case call
+              link callee
+              firm target-name, direct-callee-name-of(callee)
+
+              fork test, function-costs.has(target-name)
+                hold
+                  firm previous, get-or(call-counts, target-name, 0)
+                  call-counts.set(target-name, add(previous, 1))
+            miss turn next
+      miss turn next
+
+  flex decisions, like list, like inline-cost-decision
+    make list
+  flex accepted, 0
+  flex rejected, 0
+
+  walk sccs
+    take component
+
+    walk component.members
+      take caller-name
+
+      fork test, not(function-bodies.has(caller-name))
+        hold turn next
+
+      flex caller-size, get-or(function-costs, caller-name, 0)
+      firm caller-body, function-bodies.get(caller-name)
+
+      walk expressions-in(caller-body)
+        take expr
+
+        sift expr
+          case call
+            link callee
+            link args
+            firm callee-name, direct-callee-name-of(callee)
+
+            fork test, not(function-costs.has(callee-name))
+              hold turn next
+
+            firm callee-cost, get-or(function-costs, callee-name, 0)
+            firm is-recursive-callee, get-or(recursive-set, callee-name, false)
+
+            fork test, is-recursive-callee
+              hold
+                push decisions
+                  make inline-cost-decision
+                    bind caller, caller-name
+                    bind callee, callee-name
+                    bind callee-nodes, callee-cost
+                    bind effective-cost, callee-cost
+                    bind threshold, budget.base-threshold
+                    bind should-inline, false
+                    bind reason, 'recursive SCC callee'
+                save rejected, add(rejected, 1)
+                turn next
+
+            flex threshold, budget.base-threshold
+            flex reason, 'cost within target budget'
+
+            fork test, is-maximum(callee-cost, budget.wrapper-threshold)
+              hold
+                save threshold, add(threshold, budget.single-call-bonus)
+                save reason, 'zero-cost wrapper always-inline'
+
+            firm total-calls, get-or(call-counts, callee-name, 0)
+
+            fork test, is-equal(total-calls, 1)
+              hold
+                save threshold, add(threshold, budget.single-call-bonus)
+                save reason, 'single-call private helper'
+
+            fork test, call-has-constant-or-closure-argument(args)
+              hold
+                save threshold, add(threshold, budget.constant-argument-bonus)
+                save reason, 'constant or closure argument specialization'
+
+            firm projected-caller, add(caller-size, callee-cost)
+            firm within-cap, is-maximum(projected-caller, budget.caller-growth-cap)
+            firm admit, and(is-maximum(callee-cost, threshold), within-cap)
+
+            fork test, admit
+              hold
+                save caller-size, projected-caller
+                save accepted, add(accepted, 1)
+              miss
+                save rejected, add(rejected, 1)
+                fork test, not(within-cap)
+                  hold
+                    save reason, 'caller growth cap exceeded'
+                  miss
+                    save reason, 'callee exceeds target inline threshold'
+
+            push decisions
+              make inline-cost-decision
+                bind caller, caller-name
+                bind callee, callee-name
+                bind callee-nodes, callee-cost
+                bind effective-cost, callee-cost
+                bind threshold, threshold
+                bind should-inline, admit
+                bind reason, reason
+
+          miss turn next
+
+  back
+    make scc-inline-plan
+      bind target, budget.target
+      bind sccs-bottom-up, sccs
+      bind decisions, decisions
+      bind accepted-count, accepted
+      bind rejected-count, rejected

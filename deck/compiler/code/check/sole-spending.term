@@ -57,6 +57,7 @@ load @term/base/maybe
 
 load @term/base/text
   find index-of
+  find starts-with
   find substring
   find rune-count
   find rune-at
@@ -205,6 +206,10 @@ form sole-forms
     like hash
       like text
       like list, like type
+  link variant-field-names
+    like hash
+      like text
+      like list, like text
   link variant-form-params
     like hash
       like text
@@ -1821,9 +1826,86 @@ task loop-continuation-names
 
   back union-text-lists(live-after, back-edge-names)
 
+# whether `name` is referenced in `statements[from-index .. end]`
+# before any same-block `let` shadows `name`; if a same-block
+# `let` shadows `name` without referencing it in its initializer,
+# returns `false` (and reports whether the shadowing occurred)
+form slice-liveness
+  link used, like boolean
+  link shadowed, like boolean
+
+task name-liveness-in-slice
+  take name, like text
+  take statements, like list, like statement
+  take from-index, like number
+  like slice-liveness
+  mark private
+
+  flex position, from-index
+
+  walk test
+    hook test, is-below(position, statements.length)
+    hook hold
+      flex one, get(statements, position)
+
+      sift one
+        case let
+          link name, name let-name
+          link init
+          flex seen-init, reach-expression(init, skipped-keys())
+          flex init-names, collect-mentioned-names-from-expressions(seen-init.expressions, make list)
+
+          fork test, contains(init-names, name)
+            hold
+              back
+                make slice-liveness
+                  bind used, true
+                  bind shadowed, false
+
+          fork test, is-equal(let-name, name)
+            hold
+              back
+                make slice-liveness
+                  bind used, false
+                  bind shadowed, true
+
+        miss
+          flex single, make list
+          push(single, one)
+          flex seen-stmt, reach-statements(single, skipped-keys())
+          flex stmt-names, collect-mentioned-names-from-expressions(seen-stmt.expressions, make list)
+
+          fork test, contains(stmt-names, name)
+            hold
+              back
+                make slice-liveness
+                  bind used, true
+                  bind shadowed, false
+
+      save position, add(position, 1)
+
+  back
+    make slice-liveness
+      bind used, false
+      bind shadowed, false
+
+# base variable name for a shadowed synthetic loan entry
+# (`r#loan@2` -> `r`), or `''` if not a shadowed loan entry
+task shadowed-loan-base-name
+  take key, like text
+  like text
+  mark private
+
+  flex marker-at, index-of(key, '#loan@')
+
+  fork test, is-minimum(marker-at, 0)
+    hold back substring(key, 0, marker-at)
+
+  back ''
+
 # release any local scoped loans whose binding is no longer
 # referenced in `statements[from-index .. end]` AND not in the
-# enclosing `live-after` continuation
+# enclosing `live-after` continuation, respecting shadowing
 task release-dead-loans
   take path, like sole-path
   take statements, like list, like statement
@@ -1847,40 +1929,63 @@ task release-dead-loans
   fork test, not(has-active-local)
     hold back path
 
-  flex still-live, continuation-names(live-after, statements, from-index)
   flex vars, make list
 
   walk path.vars
     take entry
     flex slot, entry.slot
-    fork test
+    flex is-active-local
       and
         is-above(slot-loan-owners(slot).length, 0)
-        and
-          not(slot-is-parameter-only-loan(slot))
-          and(not(slot.loan-released), not(contains(still-live, entry.name)))
-      hold
-        flex freed
-          make sole-slot
-            bind count, slot.count
-            bind first, slot.first
-            bind depth, slot.depth
-            bind linear, slot.linear
-            bind oneshot, slot.oneshot
-            bind loan-of, slot.loan-of
-            bind loan-owners, slot.loan-owners
-            bind loan-mut, slot.loan-mut
-            bind loan-released, true
-            bind loan-span, slot.loan-span
-            bind decl-span, slot.decl-span
-            bind sort, slot.sort
-            bind moved-fields, slot.moved-fields
-            bind field-first, slot.field-first
+        and(not(slot-is-parameter-only-loan(slot)), not(slot.loan-released))
 
-        push vars
-          make sole-var
-            bind name, entry.name
-            bind slot, freed
+    fork test, is-active-local
+      hold
+        flex shadowed-base, shadowed-loan-base-name(entry.name)
+        flex keep-alive, false
+
+        fork test, is-unequal(shadowed-base, '')
+          hold
+            # shadowed outer loan: remains active whenever the
+            # outer continuation after this block still uses its
+            # base name
+            save keep-alive, contains(live-after, shadowed-base)
+          miss
+            flex slice-info, name-liveness-in-slice(entry.name, statements, from-index)
+
+            fork test, slice-info.used
+              hold
+                save keep-alive, true
+              miss
+                fork test, not(slice-info.shadowed)
+                  hold
+                    save keep-alive, contains(live-after, entry.name)
+
+        fork test, not(keep-alive)
+          hold
+            flex freed
+              make sole-slot
+                bind count, slot.count
+                bind first, slot.first
+                bind depth, slot.depth
+                bind linear, slot.linear
+                bind oneshot, slot.oneshot
+                bind loan-of, slot.loan-of
+                bind loan-owners, slot.loan-owners
+                bind loan-mut, slot.loan-mut
+                bind loan-released, true
+                bind loan-span, slot.loan-span
+                bind decl-span, slot.decl-span
+                bind sort, slot.sort
+                bind moved-fields, slot.moved-fields
+                bind field-first, slot.field-first
+
+            push vars
+              make sole-var
+                bind name, entry.name
+                bind slot, freed
+          miss
+            push(vars, entry)
       miss
         push(vars, entry)
 
@@ -2149,6 +2254,90 @@ task direct-variable-name
       link name, name variable-name
       back variable-name
     miss back ''
+
+# static member access path rooted at a variable (e.g. `a.b.c`
+# -> owner `'a'`, field-path `'b.c'`); returns empty owner if
+# any intermediate step is non-static or dynamically indexed
+form member-chain
+  link owner, like text
+  link path, like text
+
+task static-member-path
+  take node, like expression
+  like member-chain
+  mark private
+
+  sift node
+    case variable
+      link name, name variable-name
+      back
+        make member-chain
+          bind owner, variable-name
+          bind path, ''
+    case member
+      link target
+      link name, name member-name
+      link index
+
+      sift index
+        case some
+          back
+            make member-chain
+              bind owner, ''
+              bind path, ''
+        case none
+          flex base, static-member-path(target)
+
+          fork test, is-equal(base.owner, '')
+            hold back base
+
+          fork test, is-equal(base.path, '')
+            hold
+              back
+                make member-chain
+                  bind owner, base.owner
+                  bind path, member-name
+
+          back
+            make member-chain
+              bind owner, base.owner
+              bind path, '{base.path}.{member-name}'
+    miss
+      back
+        make member-chain
+          bind owner, ''
+          bind path, ''
+
+# whether two dotted field paths overlap (equal, or one is a
+# strict field prefix of the other, e.g. `a` and `a.b`)
+task field-paths-overlap
+  take left, like text
+  take right, like text
+  like boolean
+  mark private
+
+  fork test, is-equal(left, right)
+    hold back true
+  fork test, starts-with(left, '{right}.')
+    hold back true
+
+  back starts-with(right, '{left}.')
+
+# first moved field path in `moved-fields` overlapping `target`,
+# or `''` if none
+task overlapping-moved-field
+  take moved-fields, like list, like text
+  take target, like text
+  like text
+  mark private
+
+  walk moved-fields
+    take moved
+
+    fork test, field-paths-overlap(moved, target)
+      hold back moved
+
+  back ''
 
 # whether a call targets an async native dock (`alias/fn` or
 # `mark async` dock)
@@ -2446,19 +2635,21 @@ task record-partial-field-move
     case none
       flex owner-alive, 0
 
-  # field already moved
-  fork test, slot.moved-fields.contains field-name
+  # field (or an ancestor/descendant sub-field) already moved
+  flex overlapped, overlapping-moved-field(slot.moved-fields, field-name)
+
+  fork test, is-unequal(overlapped, '')
     hold
       flex earlier, at
 
-      fork test, slot.field-first.has field-name
+      fork test, slot.field-first.has overlapped
         hold
-          save earlier, slot.field-first.get field-name
+          save earlier, slot.field-first.get overlapped
 
       flex message
         'field "{field-name}" of "{owner}" ({sort}) was already moved at line {add(earlier.start.line, 1)}'
       flex hint
-        're-initialize "{owner}.{field-name}" before using it again, or move another still-initialized field'
+        're-initialize "{owner}.{overlapped}" before using it again, or move another still-initialized field'
 
       tell-once walk-in.found
         '{owner}.{field-name}'
@@ -2540,21 +2731,22 @@ task touch-field-read
   sift slot-on(path, owner)
     case some
       link bound
+      flex overlapped, overlapping-moved-field(bound.moved-fields, field-name)
 
-      fork test, bound.moved-fields.contains(field-name)
+      fork test, is-unequal(overlapped, '')
         hold
           flex from, walk-in.from
           flex here, with-file(at, from)
           flex earlier, at
 
-          fork test, bound.field-first.has(field-name)
+          fork test, bound.field-first.has(overlapped)
             hold
-              save earlier, bound.field-first.get(field-name)
+              save earlier, bound.field-first.get(overlapped)
 
           flex message
-            'field "{field-name}" of "{owner}" cannot be read after it was moved at line {add(earlier.start.line, 1)}'
+            'field "{field-name}" of "{owner}" cannot be read after "{overlapped}" was moved at line {add(earlier.start.line, 1)}'
           flex hint
-            'read "{owner}.{field-name}" before moving it, or re-initialize it first'
+            'read "{owner}.{field-name}" before moving it, or re-initialize "{owner}.{overlapped}" first'
 
           tell-once walk-in.found
             '{owner}.{field-name}'
@@ -2567,9 +2759,10 @@ task touch-field-read
       back
 
 # Pass 2 clean re-initialization: assigning a fresh value to
-# `owner.field` restores `field` from `moved-fields`, allowing
-# it (and `owner` once all moved fields are restored) to be used
-# again.
+# `owner.field` (or `owner.a.b`) restores `field` and any
+# nested descendant moved paths under it from `moved-fields`,
+# allowing it (and `owner` once all moved fields are restored)
+# to be used again.
 task reinitialize-moved-field
   take path, like sole-path
   take owner, like text
@@ -2581,36 +2774,48 @@ task reinitialize-moved-field
     case some
       link bound
 
-      fork test
-        and
-          is-equal(bound.count, 0)
-          bound.moved-fields.contains(field-name)
+      fork test, is-equal(bound.count, 0)
         hold
-          flex next-moved, remove-text-item(bound.moved-fields, field-name)
+          flex next-moved, make list
           flex next-first, clone-span-hash(bound.field-first)
+          flex removed-any, false
 
-          fork test, next-first.has(field-name)
+          walk bound.moved-fields
+            take moved
+
+            fork test
+              or
+                is-equal(moved, field-name)
+                starts-with(moved, '{field-name}.')
+              hold
+                save removed-any, true
+
+                fork test, next-first.has(moved)
+                  hold
+                    next-first.remove(moved)
+              miss
+                push(next-moved, moved)
+
+          fork test, removed-any
             hold
-              next-first.remove(field-name)
+              flex restored
+                make sole-slot
+                  bind count, bound.count
+                  bind first, bound.first
+                  bind depth, bound.depth
+                  bind linear, bound.linear
+                  bind oneshot, bound.oneshot
+                  bind loan-of, bound.loan-of
+                  bind loan-owners, bound.loan-owners
+                  bind loan-mut, bound.loan-mut
+                  bind loan-released, bound.loan-released
+                  bind loan-span, bound.loan-span
+                  bind decl-span, bound.decl-span
+                  bind sort, bound.sort
+                  bind moved-fields, next-moved
+                  bind field-first, next-first
 
-          flex restored
-            make sole-slot
-              bind count, bound.count
-              bind first, bound.first
-              bind depth, bound.depth
-              bind linear, bound.linear
-              bind oneshot, bound.oneshot
-              bind loan-of, bound.loan-of
-              bind loan-owners, bound.loan-owners
-              bind loan-mut, bound.loan-mut
-              bind loan-released, bound.loan-released
-              bind loan-span, bound.loan-span
-              bind decl-span, bound.decl-span
-              bind sort, bound.sort
-              bind moved-fields, next-moved
-              bind field-first, next-first
-
-          back with-slot(path, owner, restored)
+              back with-slot(path, owner, restored)
 
     case none
       back path
@@ -4292,21 +4497,15 @@ task spend-expression
           back at
 
       flex target-is-carrier, is-linear-carrier-type(expression-type(target))
-      flex direct-owner, direct-variable-name(target)
-      flex has-dynamic-index, false
+      flex member-chain-info, static-member-path(node)
 
-      sift index
-        case some
-          save has-dynamic-index, true
-        case none
-          flex no-dynamic-index, 0
-
-      # Field-level partial move on a direct owned record
-      # variable (`bundle.first`): moves only `member-name`
-      # while keeping sibling unmoved fields usable.
+      # Field-level partial move on a static owned member path
+      # (`bundle.first` or nested `outer.inner.first`): moves
+      # only `member-chain-info.path` while keeping sibling
+      # unmoved fields usable.
       fork test
         and
-          and(is-unequal(direct-owner, ''), not(has-dynamic-index))
+          and(is-unequal(member-chain-info.owner, ''), is-unequal(member-chain-info.path, ''))
           and(not(target-is-loan), not(target-is-carrier))
         hold
           flex field-is-sole-move, and(consuming, is-sole-type(given, forms))
@@ -4316,8 +4515,8 @@ task spend-expression
               flex moved-after
                 record-partial-field-move walk-in
                   at
-                  direct-owner
-                  member-name
+                  member-chain-info.owner
+                  member-chain-info.path
                   expression-span(node)
                   given
                   depth
@@ -4329,8 +4528,8 @@ task spend-expression
             miss
               touch-field-read walk-in
                 at
-                direct-owner
-                member-name
+                member-chain-info.owner
+                member-chain-info.path
                 expression-span(node)
                 given
 
@@ -5240,23 +5439,50 @@ task spend-statement
                         here
                         single-refusal(kind, from, here, message, hint)
 
-          flex is-direct-field, true
+          flex assign-chain, static-member-path(assign-target)
+          flex overwritten-type, expression-type(assign-target)
 
-          sift assigned-field-index
-            case some
-              save is-direct-field, false
-            case none
-              flex no-assigned-index, 0
+          # overwriting an unconsumed strict linear (`mult 1`)
+          # field drops it unused unless it was already moved out
+          fork test
+            and
+              is-unequal(assign-chain.owner, '')
+              and(is-unequal(assign-chain.path, ''), is-linear-type(overwritten-type, forms))
+            hold
+              sift slot-on(at, assign-chain.owner)
+                case some
+                  link owner-slot
 
-          flex direct-field-owner, direct-variable-name(field-owner-expression)
+                  fork test
+                    and
+                      is-equal(owner-slot.count, 0)
+                      is-equal(overlapping-moved-field(owner-slot.moved-fields, assign-chain.path), '')
+                    hold
+                      flex from, walk-in.from
+                      flex here, with-file(assign-span, from)
+                      flex sort, sole-type-name(overwritten-type)
+                      flex message
+                        'linear field "{assign-chain.owner}.{assign-chain.path}" (mult 1 {sort}) was overwritten before being consumed'
+                      flex hint
+                        'move and consume "{assign-chain.owner}.{assign-chain.path}" before assigning a new value to it'
+                      flex kind, make sole-reused
+
+                      tell-once walk-in.found
+                        '{assign-chain.owner}.{assign-chain.path}'
+                        'linear-field-overwrite'
+                        from
+                        here
+                        single-refusal(kind, from, here, message, hint)
+                case none
+                  flex no-owner-slot, 0
 
           fork test
             and
-              is-direct-field
-              is-unequal(direct-field-owner, '')
+              is-unequal(assign-chain.owner, '')
+              is-unequal(assign-chain.path, '')
             hold
               save at
-                reinitialize-moved-field(at, direct-field-owner, assigned-field-name)
+                reinitialize-moved-field(at, assign-chain.owner, assign-chain.path)
 
           back clear-last(at)
 
@@ -5308,7 +5534,6 @@ task spend-statement
       walk branches
         take branch
         save at, spend-expression(walk-in, at, branch.cond, true, depth)
-        save before, at
 
         push(arms, spend-block(walk-in, at, branch.body, depth, live-after))
 
@@ -5345,11 +5570,16 @@ task spend-statement
         take arm
         flex one, at
         flex field-types, make list
+        flex vfield-names, make list
         flex form-params, make list
 
         fork test, forms.variant-fields.has(arm.label)
           hold
             save field-types, forms.variant-fields.get(arm.label)
+
+            fork test, forms.variant-field-names.has(arm.label)
+              hold
+                save vfield-names, forms.variant-field-names.get(arm.label)
 
             fork test, forms.variant-form-params.has(arm.label)
               hold
@@ -5359,10 +5589,45 @@ task spend-statement
           take each-name
           take bind-index
           flex bound-type, make none
+          flex declared-field, each-name
 
-          fork test, is-below(bind-index, field-types.length)
+          fork test, is-below(bind-index, arm.bind-fields.length)
             hold
-              flex raw-field, get(field-types, bind-index)
+              flex explicit-field, get(arm.bind-fields, bind-index)
+
+              fork test, is-unequal(explicit-field, '')
+                hold
+                  save declared-field, explicit-field
+
+          # Look up variant field type strictly by declared field
+          # name (never silently by positional index on
+          # multi-field variants); allow single-field shorthand
+          # only when the variant has 1 field and the arm binds 1
+          # field without a mismatched explicit alias.
+          flex matched-index, -1
+          flex name-index, 0
+
+          walk vfield-names
+            take vname
+
+            fork test, and(is-below(matched-index, 0), is-equal(vname, declared-field))
+              hold
+                save matched-index, name-index
+
+            save name-index, add(name-index, 1)
+
+          fork test
+            and
+              is-below(matched-index, 0)
+              and
+                is-equal(field-types.length, 1)
+                and(is-equal(arm.binds.length, 1), is-equal(declared-field, each-name))
+            hold
+              save matched-index, 0
+
+          fork test, and(is-minimum(matched-index, 0), is-below(matched-index, field-types.length))
+            hold
+              flex raw-field, get(field-types, matched-index)
               flex substituted
                 substitute-type-params(raw-field, form-params, subject-args)
               save bound-type, make some, substituted
@@ -6785,6 +7050,7 @@ task analyze-sole-typestate
   flex shared-names, make hash
   flex field-names, make hash
   flex variant-fields, make hash
+  flex variant-field-names, make hash
   flex variant-form-params, make hash
   flex task-params, make hash
   flex async-task-names, make hash
@@ -6820,11 +7086,13 @@ task analyze-sole-typestate
         walk variants
           take variant
           flex v-types, make list
+          flex v-names, make list
 
           walk variant.fields
             take field
             push(names, field.name)
             push(v-types, field.type)
+            push(v-names, field.name)
 
             fork test, type-needs-check(field.type)
               hold
@@ -6837,9 +7105,11 @@ task analyze-sole-typestate
           fork test, is-above(v-types.length, 0)
             hold
               save variant-fields.{variant.name}, v-types
+              save variant-field-names.{variant.name}, v-names
               save variant-form-params.{variant.name}, form-params
               flex qualified-key, '{name}.{variant.name}'
               save variant-fields.{qualified-key}, v-types
+              save variant-field-names.{qualified-key}, v-names
               save variant-form-params.{qualified-key}, form-params
 
         save field-names.{name}, names
@@ -7009,6 +7279,7 @@ task analyze-sole-typestate
       bind shared, shared-names
       bind fields, field-names
       bind variant-fields, variant-fields
+      bind variant-field-names, variant-field-names
       bind variant-form-params, variant-form-params
       bind tasks, task-params
       bind async-tasks, async-task-names

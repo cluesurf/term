@@ -1,0 +1,1388 @@
+# Stage 3 Generator 1: Typed, effect-aware egglog-style e-graph
+# with e-class lattice analyses (type, constant, interval,
+# known-bits, purity, alias group), guard-checked rewrite rules,
+# congruence rebuilding, and calibrated per-target shared-DAG
+# cost extraction.
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find bitwise-not
+  find bitwise-or
+  find shift-left
+  find shift-right
+
+load @term/base/float
+  find to-number
+
+load @term/base/hash
+  find get-or
+  find has
+  find hash
+  find keys
+
+load @term/base/list
+  find get
+  find join
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find starts-with
+  find substring
+
+load @term/base/text/number
+  find read-number
+
+# An e-node references canonical child e-classes by identifier
+# alongside its static type tag, purity flag, and alias group.
+form e-node
+  link operator, like text
+  link children, like list, like number
+  link type-tag, like text
+  link is-pure, like boolean
+  link alias-group, like number
+
+# Abstract domain facts maintained per e-class during insertion
+# and congruence merging.
+form e-class-analysis
+  link type-tag, like text
+  link constant-value, like maybe, head number
+  link interval-low, like maybe, head number
+  link interval-high, like maybe, head number
+  link known-ones, like number
+  link known-zeros, like number
+  link is-pure, like boolean
+  link alias-group, like number
+
+# Snapshot view of one canonical equivalence class.
+form e-class
+  link identifier, like number
+  link nodes, like list, like e-node
+  link analysis, like e-class-analysis
+
+# Pattern AST used in rewrite rules (`left` and `right`).
+form rewrite-pattern
+  case variable
+    link name, like text
+  case literal
+    link value, like number
+  case apply
+    link operator, like text
+    link arguments, like list, like rewrite-pattern
+
+# Precondition guard checked directly against e-class analyses
+# before firing a rewrite rule (`have` guard).
+form rule-guard
+  case always
+  case require-pure
+    link variable-name, like text
+  case require-non-zero
+    link variable-name, like text
+  case require-non-negative
+    link variable-name, like text
+  case require-power-of-two
+    link variable-name, like text
+  case require-type
+    link variable-name, like text
+    link expected-type, like text
+  case require-constant
+    link variable-name, like text
+    link expected-value, like number
+
+# Guarded rewrite rule over typed effect-aware e-classes.
+form rewrite-rule
+  link name, like text
+  link left, like rewrite-pattern
+  link right, like rewrite-pattern
+  link guards, like list, like rule-guard
+  link require-all-pure, like boolean
+
+# Calibrated per-target operation cost table for DAG extraction.
+form target-cost-model
+  link target-name, like text
+  link operator-costs
+    like hash
+      like text
+      like number
+  link default-operator-cost, like number
+  link shared-reference-cost, like number
+
+# Extracted shared-DAG expression node with per-target DAG cost.
+form extracted-expression
+  link operator, like text
+  link children, like list, like extracted-expression
+  link class-identifier, like number
+  link shared-cost, like number
+  link is-shared-reference, like boolean
+
+# Shared mutable union-find e-graph with hashconsing, e-class
+# lattice analyses, congruence worklist, and resource caps.
+form e-graph, mark shared
+  link parent, like list, like number
+  link hashcons
+    like hash
+      like text
+      like number
+  link classes
+    like hash
+      like number
+      like list, like text
+  link nodes
+    like hash
+      like text
+      like e-node
+  link analyses
+    like hash
+      like number
+      like e-class-analysis
+  link pending, like list, like number
+  link node-cap, like number
+  link step-limit, like number
+
+# Construct a default empty `e-class-analysis` for `type-tag`.
+task default-analysis
+  take type-tag, like text
+  take is-pure, like boolean
+  take alias-group, like number
+  like e-class-analysis
+
+  firm no-constant, like maybe, head number
+    make none
+  firm no-low, like maybe, head number
+    make none
+  firm no-high, like maybe, head number
+    make none
+
+  back
+    make e-class-analysis
+      bind type-tag, type-tag
+      bind constant-value, no-constant
+      bind interval-low, no-low
+      bind interval-high, no-high
+      bind known-ones, 0
+      bind known-zeros, 0
+      bind is-pure, is-pure
+      bind alias-group, alias-group
+
+# Construct an analysis carrying an exact known integer
+# constant.
+task constant-analysis
+  take type-tag, like text
+  take value, like number
+  take alias-group, like number
+  like e-class-analysis
+
+  back
+    make e-class-analysis
+      bind type-tag, type-tag
+      bind constant-value, make some, bind value, value
+      bind interval-low, make some, bind value, value
+      bind interval-high, make some, bind value, value
+      bind known-ones, value
+      bind known-zeros, bitwise-not(value)
+      bind is-pure, true
+      bind alias-group, alias-group
+
+# Create an empty typed e-graph bounded by `node-cap` and
+# `step-limit`.
+task create-e-graph
+  take node-cap, like number
+  take step-limit, like number
+  like e-graph
+
+  back
+    make e-graph
+      bind parent, make list
+      bind hashcons, make hash
+      bind classes, make hash
+      bind nodes, make hash
+      bind analyses, make hash
+      bind pending, make list
+      bind node-cap, node-cap
+      bind step-limit, step-limit
+
+# Calibrated operation cost model for one compilation target.
+task default-cost-model
+  take target-name, like text
+  like target-cost-model
+
+  flex costs
+    like hash
+      like text
+      like number
+    make hash
+
+  costs.set('add', 1)
+  costs.set('subtract', 1)
+  costs.set('bitwise-and', 1)
+  costs.set('bitwise-or', 1)
+  costs.set('bitwise-exclusive-or', 1)
+  costs.set('shift-left', 1)
+  costs.set('shift-right', 1)
+  costs.set('select', 2)
+
+  fork test, is-equal(target-name, 'rust')
+    hold
+      costs.set('multiply', 3)
+      costs.set('divide', 14)
+      costs.set('modulo', 15)
+      costs.set('call', 6)
+
+  fork test, is-equal(target-name, 'typescript')
+    hold
+      costs.set('multiply', 4)
+      costs.set('divide', 18)
+      costs.set('modulo', 20)
+      costs.set('call', 10)
+
+  fork test, is-equal(target-name, 'swift')
+    hold
+      costs.set('multiply', 3)
+      costs.set('divide', 15)
+      costs.set('modulo', 16)
+      costs.set('call', 7)
+
+  fork test, is-equal(target-name, 'kotlin')
+    hold
+      costs.set('multiply', 4)
+      costs.set('divide', 16)
+      costs.set('modulo', 17)
+      costs.set('call', 8)
+
+  back
+    make target-cost-model
+      bind target-name, target-name
+      bind operator-costs, costs
+      bind default-operator-cost, 3
+      bind shared-reference-cost, 1
+
+# Build a canonical hashcons key for an e-node.
+task node-key-of, mark private
+  take node, like e-node
+  like text
+
+  flex parts, like list, like text
+    make list
+
+  walk node.children
+    take child-identifier
+    parts.push('{child-identifier}')
+
+  fork test, node.is-pure
+    hold
+      back '{node.operator}[{node.type-tag}:pure:{node.alias-group}]({join(parts, ',')})'
+
+  back '{node.operator}[{node.type-tag}:impure:{node.alias-group}]({join(parts, ',')})'
+
+# Append `key` to `entries` only when not already present.
+task append-unique-key, mark private
+  take entries, like list, like text
+  take key, like text
+  like list, like text
+
+  walk entries
+    take existing
+
+    fork test, is-equal(existing, key)
+      hold back entries
+
+  entries.push(key)
+  back entries
+
+# Path-compressing union-find canonical e-class representative.
+task find-canonical
+  take graph, like e-graph
+  take start-identifier, like number
+  like number
+
+  fork test
+    hook test
+      or
+        is-below(start-identifier, 0)
+        is-minimum(start-identifier, graph.parent.length)
+    hold back start-identifier
+
+  flex current, start-identifier
+  firm maximum-hops, graph.parent.length
+  flex hops, 0
+
+  walk test
+    hook test, is-below(hops, maximum-hops)
+    hook hold
+      firm parent-identifier, get(graph.parent, current)
+
+      fork test, is-equal(parent-identifier, current)
+        hold back current
+
+      firm grandparent, get(graph.parent, parent-identifier)
+      save graph.parent.{current}, grandparent
+      save current, grandparent
+      save hops, add(hops, 1)
+
+  back current
+
+# Read the lattice analysis attached to canonical class
+# `identifier`.
+task get-class-analysis
+  take graph, like e-graph
+  take identifier, like number
+  like e-class-analysis
+
+  firm canonical, find-canonical(graph, identifier)
+  back get-or(graph.analyses, canonical, default-analysis('unknown', true, 0))
+
+# Return a snapshot `e-class` for `identifier`.
+task get-e-class
+  take graph, like e-graph
+  take identifier, like number
+  like e-class
+
+  firm canonical, find-canonical(graph, identifier)
+  flex empty-keys, like list, like text
+    make list
+  firm key-list, get-or(graph.classes, canonical, empty-keys)
+  flex node-list, like list, like e-node
+    make list
+
+  walk key-list
+    take key
+    firm fallback
+      make e-node
+        bind operator, ''
+        bind children, make list
+        bind type-tag, 'unknown'
+        bind is-pure, true
+        bind alias-group, 0
+
+    node-list.push(get-or(graph.nodes, key, fallback))
+
+  back
+    make e-class
+      bind identifier, canonical
+      bind nodes, node-list
+      bind analysis, get-class-analysis(graph, canonical)
+
+# Return the larger of two optional lower bounds (tighter
+# interval).
+task tighten-lower-bound, mark private
+  take left, like maybe, head number
+  take right, like maybe, head number
+  like maybe, head number
+
+  sift left
+    case none
+      back right
+
+    case some
+      link value, name left-bound
+
+      sift right
+        case none
+          back left
+        case some
+          link value, name right-bound
+
+          fork test, is-above(right-bound, left-bound)
+            hold back right
+            miss back left
+
+# Return the smaller of two optional upper bounds (tighter
+# interval).
+task tighten-upper-bound, mark private
+  take left, like maybe, head number
+  take right, like maybe, head number
+  like maybe, head number
+
+  sift left
+    case none
+      back right
+
+    case some
+      link value, name left-bound
+
+      sift right
+        case none
+          back left
+        case some
+          link value, name right-bound
+
+          fork test, is-below(right-bound, left-bound)
+            hold back right
+            miss back left
+
+# Prefer `left` when present, otherwise `right`.
+task first-present-number, mark private
+  take left, like maybe, head number
+  take right, like maybe, head number
+  like maybe, head number
+
+  sift left
+    case some
+      back left
+    case none
+      back right
+
+# Join two e-class analyses when two equivalent classes merge.
+task join-analysis
+  take left, like e-class-analysis
+  take right, like e-class-analysis
+  like e-class-analysis
+
+  flex merged-type, left.type-tag
+
+  fork test, is-equal(merged-type, 'unknown')
+    hold
+      save merged-type, right.type-tag
+
+  firm merged-constant, first-present-number(left.constant-value, right.constant-value)
+  firm merged-low, tighten-lower-bound(left.interval-low, right.interval-low)
+  firm merged-high, tighten-upper-bound(left.interval-high, right.interval-high)
+  firm merged-ones, bitwise-or(left.known-ones, right.known-ones)
+  firm merged-zeros, bitwise-or(left.known-zeros, right.known-zeros)
+  firm merged-pure, and(left.is-pure, right.is-pure)
+  flex merged-alias, left.alias-group
+
+  fork test, is-equal(merged-alias, 0)
+    hold
+      save merged-alias, right.alias-group
+
+  back
+    make e-class-analysis
+      bind type-tag, merged-type
+      bind constant-value, merged-constant
+      bind interval-low, merged-low
+      bind interval-high, merged-high
+      bind known-ones, merged-ones
+      bind known-zeros, merged-zeros
+      bind is-pure, merged-pure
+      bind alias-group, merged-alias
+
+# Fold a binary integer operator on two known constants when
+# valid.
+task fold-binary-constant, mark private
+  take operator, like text
+  take left-value, like number
+  take right-value, like number
+  like maybe, head number
+
+  fork test, is-equal(operator, 'add')
+    hold
+      back make some, bind value, add(left-value, right-value)
+  fork test, is-equal(operator, 'subtract')
+    hold
+      back make some, bind value, subtract(left-value, right-value)
+  fork test, is-equal(operator, 'multiply')
+    hold
+      back make some, bind value, multiply(left-value, right-value)
+  fork test
+    and
+      is-equal(operator, 'divide')
+      is-unequal(right-value, 0)
+    hold
+      back make some, bind value, divide(left-value, right-value)
+  fork test
+    and
+      is-equal(operator, 'modulo')
+      is-unequal(right-value, 0)
+    hold
+      back make some, bind value, modulo(left-value, right-value)
+  fork test, is-equal(operator, 'bitwise-and')
+    hold
+      back make some, bind value, bitwise-and(left-value, right-value)
+  fork test, is-equal(operator, 'bitwise-or')
+    hold
+      back make some, bind value, bitwise-or(left-value, right-value)
+  fork test, is-equal(operator, 'bitwise-exclusive-or')
+    hold
+      back make some, bind value, bitwise-exclusive-or(left-value, right-value)
+  fork test, is-equal(operator, 'shift-left')
+    hold
+      back make some, bind value, shift-left(left-value, right-value)
+  fork test, is-equal(operator, 'shift-right')
+    hold
+      back make some, bind value, shift-right(left-value, right-value)
+
+  back make none
+
+# Try folding a binary e-node from its two child analyses.
+task try-fold-binary-analysis, mark private
+  take node, like e-node
+  take left-analysis, like e-class-analysis
+  take right-analysis, like e-class-analysis
+  like maybe, head e-class-analysis
+
+  sift left-analysis.constant-value
+    case none
+      back make none
+
+    case some
+      link value, name left-number
+
+      sift right-analysis.constant-value
+        case none
+          back make none
+
+        case some
+          link value, name right-number
+          firm folded, fold-binary-constant(node.operator, left-number, right-number)
+
+          sift folded
+            case none
+              back make none
+
+            case some
+              link value, name folded-number
+              back
+                make some
+                  bind value
+                    constant-analysis(node.type-tag, folded-number, node.alias-group)
+
+# Compute exact constant, interval, known-bits, and purity facts
+# for a newly inserted e-node from its canonical child class
+# analyses.
+task compute-node-analysis, mark private
+  take graph, like e-graph
+  take node, like e-node
+  like e-class-analysis
+
+  fork test, starts-with(node.operator, 'const:')
+    hold
+      firm parsed, read-number(substring(node.operator, 6))
+
+      sift parsed
+        case some
+          back
+            constant-analysis(node.type-tag, to-number(parsed.value), node.alias-group)
+        case none
+          back default-analysis(node.type-tag, node.is-pure, node.alias-group)
+
+  flex children-pure, node.is-pure
+
+  walk node.children
+    take child-identifier
+    firm child-analysis, get-class-analysis(graph, child-identifier)
+    fork test, not(child-analysis.is-pure)
+      hold
+        save children-pure, false
+
+  fork test, is-equal(node.children.length, 2)
+    hold
+      firm left-analysis, get-class-analysis(graph, get(node.children, 0))
+      firm right-analysis, get-class-analysis(graph, get(node.children, 1))
+      firm folded
+        try-fold-binary-analysis
+          bind node, node
+          bind left-analysis, left-analysis
+          bind right-analysis, right-analysis
+
+      sift folded
+        case some
+          back folded.value
+
+        case none
+          # Propagate bitwise known-ones and known-zeros even
+          # without constants.
+          fork test, is-equal(node.operator, 'bitwise-and')
+            hold
+              firm no-constant, like maybe, head number
+                make none
+              firm no-low, like maybe, head number
+                make none
+              firm no-high, like maybe, head number
+                make none
+
+              back
+                make e-class-analysis
+                  bind type-tag, node.type-tag
+                  bind constant-value, no-constant
+                  bind interval-low, no-low
+                  bind interval-high, no-high
+                  bind known-ones
+                    bitwise-and(left-analysis.known-ones, right-analysis.known-ones)
+                  bind known-zeros
+                    bitwise-or(left-analysis.known-zeros, right-analysis.known-zeros)
+                  bind is-pure, children-pure
+                  bind alias-group, node.alias-group
+
+          fork test, is-equal(node.operator, 'bitwise-or')
+            hold
+              firm no-constant, like maybe, head number
+                make none
+              firm no-low, like maybe, head number
+                make none
+              firm no-high, like maybe, head number
+                make none
+
+              back
+                make e-class-analysis
+                  bind type-tag, node.type-tag
+                  bind constant-value, no-constant
+                  bind interval-low, no-low
+                  bind interval-high, no-high
+                  bind known-ones
+                    bitwise-or(left-analysis.known-ones, right-analysis.known-ones)
+                  bind known-zeros
+                    bitwise-and(left-analysis.known-zeros, right-analysis.known-zeros)
+                  bind is-pure, children-pure
+                  bind alias-group, node.alias-group
+
+  back default-analysis(node.type-tag, children-pure, node.alias-group)
+
+# Insert `node` into `graph`, returning its canonical e-class
+# id.
+task add-node
+  take graph, like e-graph
+  take node, like e-node
+  like number
+
+  flex canonical-children, like list, like number
+    make list
+
+  walk node.children
+    take child-identifier
+    canonical-children.push(find-canonical(graph, child-identifier))
+
+  firm canonical-node
+    make e-node
+      bind operator, node.operator
+      bind children, canonical-children
+      bind type-tag, node.type-tag
+      bind is-pure, node.is-pure
+      bind alias-group, node.alias-group
+  firm key, node-key-of(canonical-node)
+
+  fork test, has(graph.hashcons, key)
+    hold
+      back find-canonical(graph, get-or(graph.hashcons, key, 0))
+
+  firm identifier, graph.parent.length
+
+  graph.parent.push(identifier)
+  graph.hashcons.set(key, identifier)
+  graph.nodes.set(key, canonical-node)
+
+  flex class-keys, like list, like text
+    make list
+
+  class-keys.push(key)
+  graph.classes.set(identifier, class-keys)
+  graph.analyses.set(identifier, compute-node-analysis(graph, canonical-node))
+
+  back identifier
+
+# Convenience helper to add a pure integer constant e-node.
+task add-constant-node
+  take graph, like e-graph
+  take value, like number
+  like number
+
+  back
+    add-node
+      bind graph, graph
+      bind node
+        make e-node
+          bind operator, 'const:{value}'
+          bind children, make list
+          bind type-tag, 'number'
+          bind is-pure, true
+          bind alias-group, 0
+
+# Merge two equivalence classes, joining their node sets and
+# lattice analyses, and enqueueing congruence repair.
+task merge-classes
+  take graph, like e-graph
+  take left-identifier, like number
+  take right-identifier, like number
+  like boolean
+
+  firm left-root, find-canonical(graph, left-identifier)
+  firm right-root, find-canonical(graph, right-identifier)
+
+  fork test, is-equal(left-root, right-root)
+    hold back false
+
+  save graph.parent.{right-root}, left-root
+  flex empty-keys, like list, like text
+    make list
+  flex left-keys, get-or(graph.classes, left-root, empty-keys)
+  firm right-keys, get-or(graph.classes, right-root, empty-keys)
+
+  walk right-keys
+    take key
+    save left-keys, append-unique-key(left-keys, key)
+
+  graph.classes.set(left-root, left-keys)
+  graph.classes.remove(right-root)
+
+  firm left-analysis, get-class-analysis(graph, left-root)
+  firm right-analysis, get-class-analysis(graph, right-root)
+
+  graph.analyses.set(left-root, join-analysis(left-analysis, right-analysis))
+  graph.analyses.remove(right-root)
+  graph.pending.push(left-root)
+
+  back true
+
+# Restore the congruence invariant across all e-nodes and
+# propagate e-class analyses to a fixed point. Returns merge
+# count.
+task rebuild
+  take graph, like e-graph
+  like number
+
+  flex total-merges, 0
+  firm maximum-passes, add(graph.parent.length, 1)
+  flex pass, 0
+
+  walk test
+    hook test, is-below(pass, maximum-passes)
+    hook hold
+      flex pass-merged, false
+      save graph.pending, make list
+      flex fresh-hashcons
+        like hash
+          like text
+          like number
+        make hash
+      flex fresh-nodes
+        like hash
+          like text
+          like e-node
+        make hash
+      flex pending-left, like list, like number
+        make list
+      flex pending-right, like list, like number
+        make list
+
+      walk keys(graph.classes)
+        take raw-class-identifier
+        firm canonical-class, find-canonical(graph, raw-class-identifier)
+        flex empty-keys, like list, like text
+          make list
+        firm existing-keys, get-or(graph.classes, raw-class-identifier, empty-keys)
+        flex updated-keys, like list, like text
+          make list
+
+        walk existing-keys
+          take old-key
+          firm fallback
+            make e-node
+              bind operator, ''
+              bind children, make list
+              bind type-tag, 'unknown'
+              bind is-pure, true
+              bind alias-group, 0
+          firm old-node, get-or(graph.nodes, old-key, fallback)
+          flex canonical-children, like list, like number
+            make list
+
+          walk old-node.children
+            take child-identifier
+            canonical-children.push(find-canonical(graph, child-identifier))
+
+          firm canonical-node
+            make e-node
+              bind operator, old-node.operator
+              bind children, canonical-children
+              bind type-tag, old-node.type-tag
+              bind is-pure, old-node.is-pure
+              bind alias-group, old-node.alias-group
+          firm new-key, node-key-of(canonical-node)
+
+          fresh-nodes.set(new-key, canonical-node)
+
+          save updated-keys, append-unique-key(updated-keys, new-key)
+
+          fork test, has(fresh-hashcons, new-key)
+            hold
+              firm existing-owner
+                find-canonical(graph, get-or(fresh-hashcons, new-key, canonical-class))
+
+              fork test, is-unequal(existing-owner, canonical-class)
+                hold
+                  pending-left.push(existing-owner)
+                  pending-right.push(canonical-class)
+            miss
+              fresh-hashcons.set(new-key, canonical-class)
+
+          firm node-analysis, compute-node-analysis(graph, canonical-node)
+          firm current-analysis, get-class-analysis(graph, canonical-class)
+
+          graph.analyses.set canonical-class
+            join-analysis(current-analysis, node-analysis)
+
+        graph.classes.set(canonical-class, updated-keys)
+
+      save graph.hashcons, fresh-hashcons
+      save graph.nodes, fresh-nodes
+      flex merge-cursor, 0
+      firm merge-limit, pending-left.length
+
+      walk test
+        hook test, is-below(merge-cursor, merge-limit)
+        hook hold
+          firm merged
+            merge-classes
+              bind graph, graph
+              bind left-identifier, get(pending-left, merge-cursor)
+              bind right-identifier, get(pending-right, merge-cursor)
+
+          fork test, merged
+            hold
+              save total-merges, add(total-merges, 1)
+              save pass-merged, true
+
+          save merge-cursor, add(merge-cursor, 1)
+
+      fork test, not(pass-merged)
+        hold back total-merges
+
+      save pass, add(pass, 1)
+
+  back total-merges
+
+# Check whether an integer is a positive power of two.
+task is-power-of-two, mark private
+  take value, like number
+  like boolean
+
+  fork test, is-maximum(value, 0)
+    hold back false
+
+  back is-equal(bitwise-and(value, subtract(value, 1)), 0)
+
+# Match a `rewrite-pattern` against a canonical e-class,
+# extending `bindings` (variable name -> canonical e-class id).
+task match-pattern, mark private
+  take graph, like e-graph
+  take pattern, like rewrite-pattern
+  take class-identifier, like number
+  take bindings
+    like hash
+      like text
+      like number
+  take remaining-depth, like number
+  like boolean
+
+  have is-minimum(remaining-depth, 0)
+
+  down remaining-depth
+
+  fork test, is-maximum(remaining-depth, 0)
+    hold back false
+
+  firm canonical, find-canonical(graph, class-identifier)
+
+  sift pattern
+    case variable
+      fork test, has(bindings, pattern.name)
+        hold
+          back
+            is-equal find-canonical(graph, get-or(bindings, pattern.name, -1))
+              canonical
+
+      bindings.set(pattern.name, canonical)
+      back true
+
+    case literal
+      link value, name expected-literal
+      firm analysis, get-class-analysis(graph, canonical)
+
+      sift analysis.constant-value
+        case some
+          link value, name actual-constant
+          back is-equal(actual-constant, expected-literal)
+        case none
+          back false
+
+    case apply
+      firm class-view, get-e-class(graph, canonical)
+
+      walk class-view.nodes
+        take candidate-node
+
+        fork test
+          hook test
+            and
+              is-equal(candidate-node.operator, pattern.operator)
+              is-equal(candidate-node.children.length, pattern.arguments.length)
+          hold
+            flex snapshot
+              like hash
+                like text
+                like number
+              make hash
+
+            walk keys(bindings)
+              take existing-name
+              snapshot.set(existing-name, get-or(bindings, existing-name, 0))
+
+            flex matched-all, true
+            flex index, 0
+            firm argument-count, pattern.arguments.length
+
+            walk test
+              hook test, is-below(index, argument-count)
+              hook hold
+                fork test, matched-all
+                  hold
+                    firm child-ok
+                      match-pattern
+                        bind graph, graph
+                        bind pattern, get(pattern.arguments, index)
+                        bind class-identifier, get(candidate-node.children, index)
+                        bind bindings, snapshot
+                        bind remaining-depth, subtract(remaining-depth, 1)
+
+                    fork test, not(child-ok)
+                      hold
+                        save matched-all, false
+
+                save index, add(index, 1)
+
+            fork test, matched-all
+              hold
+                walk keys(snapshot)
+                  take bound-name
+                  bindings.set(bound-name, get-or(snapshot, bound-name, 0))
+
+                back true
+
+      back false
+
+# Check whether an analysis guarantees a non-zero integer value.
+task analysis-is-non-zero, mark private
+  take analysis, like e-class-analysis
+  like boolean
+
+  sift analysis.constant-value
+    case some
+      back is-unequal(analysis.constant-value.value, 0)
+
+    case none
+      sift analysis.interval-low
+        case some
+          fork test, is-above(analysis.interval-low.value, 0)
+            hold back true
+        case none
+          back false
+
+      sift analysis.interval-high
+        case some
+          back is-below(analysis.interval-high.value, 0)
+        case none
+          back false
+
+# Verify one `rule-guard` against bound e-class analyses.
+task check-rule-guard, mark private
+  take graph, like e-graph
+  take guard, like rule-guard
+  take bindings
+    like hash
+      like text
+      like number
+  like boolean
+
+  sift guard
+    case always
+      back true
+    case require-pure
+      fork test, not(has(bindings, guard.variable-name))
+        hold back false
+
+      firm analysis, get-class-analysis(graph, get-or(bindings, guard.variable-name, 0))
+      back analysis.is-pure
+    case require-non-zero
+      fork test, not(has(bindings, guard.variable-name))
+        hold back false
+
+      firm analysis, get-class-analysis(graph, get-or(bindings, guard.variable-name, 0))
+      back analysis-is-non-zero(analysis)
+
+    case require-non-negative
+      fork test, not(has(bindings, guard.variable-name))
+        hold back false
+
+      firm analysis, get-class-analysis(graph, get-or(bindings, guard.variable-name, 0))
+
+      sift analysis.constant-value
+        case some
+          back is-minimum(analysis.constant-value.value, 0)
+
+        case none
+          sift analysis.interval-low
+            case some
+              back is-minimum(analysis.interval-low.value, 0)
+            case none
+              back false
+
+    case require-power-of-two
+      fork test, not(has(bindings, guard.variable-name))
+        hold back false
+
+      firm analysis, get-class-analysis(graph, get-or(bindings, guard.variable-name, 0))
+
+      sift analysis.constant-value
+        case some
+          back is-power-of-two(analysis.constant-value.value)
+        case none
+          back false
+
+    case require-type
+      fork test, not(has(bindings, guard.variable-name))
+        hold back false
+
+      firm analysis, get-class-analysis(graph, get-or(bindings, guard.variable-name, 0))
+      back is-equal(analysis.type-tag, guard.expected-type)
+
+    case require-constant
+      fork test, not(has(bindings, guard.variable-name))
+        hold back false
+
+      firm analysis, get-class-analysis(graph, get-or(bindings, guard.variable-name, 0))
+
+      sift analysis.constant-value
+        case some
+          back is-equal(analysis.constant-value.value, guard.expected-value)
+        case none
+          back false
+
+# Instantiate a rule's right-hand `rewrite-pattern` into
+# `graph`.
+task instantiate-pattern, mark private
+  take graph, like e-graph
+  take pattern, like rewrite-pattern
+  take bindings
+    like hash
+      like text
+      like number
+  take inherited-type, like text
+  take inherited-alias, like number
+  like number
+
+  sift pattern
+    case variable
+      back find-canonical(graph, get-or(bindings, pattern.name, 0))
+    case literal
+      back add-constant-node(graph, pattern.value)
+
+    case apply
+      flex child-identifiers, like list, like number
+        make list
+
+      walk pattern.arguments
+        take argument-pattern
+        child-identifiers.push
+          instantiate-pattern
+            bind graph, graph
+            bind pattern, argument-pattern
+            bind bindings, bindings
+            bind inherited-type, inherited-type
+            bind inherited-alias, inherited-alias
+
+      back
+        add-node
+          bind graph, graph
+          bind node
+            make e-node
+              bind operator, pattern.operator
+              bind children, child-identifiers
+              bind type-tag, inherited-type
+              bind is-pure, true
+              bind alias-group, inherited-alias
+
+# Apply one guarded rewrite rule across all current e-classes,
+# honoring purity, guards, and `graph.node-cap`.
+task apply-rewrite-rule
+  take graph, like e-graph
+  take rule, like rewrite-rule
+  like number
+
+  flex applied, 0
+  firm class-identifiers, keys(graph.classes)
+
+  walk class-identifiers
+    take class-identifier
+
+    fork test, is-minimum(graph.nodes.length, graph.node-cap)
+      hold back applied
+
+    firm canonical, find-canonical(graph, class-identifier)
+    firm class-analysis, get-class-analysis(graph, canonical)
+
+    fork test
+      or
+        not(rule.require-all-pure)
+        class-analysis.is-pure
+      hold
+        flex bindings
+          like hash
+            like text
+            like number
+          make hash
+
+        fork test
+          hook test
+            match-pattern
+              bind graph, graph
+              bind pattern, rule.left
+              bind class-identifier, canonical
+              bind bindings, bindings
+              bind remaining-depth, 32
+          hold
+            flex guards-passed, true
+
+            walk rule.guards
+              take guard
+
+              fork test
+                hook test
+                  not
+                    check-rule-guard
+                      bind graph, graph
+                      bind guard, guard
+                      bind bindings, bindings
+                hold
+                  save guards-passed, false
+
+            fork test, guards-passed
+              hold
+                firm rewritten-identifier
+                  instantiate-pattern
+                    bind graph, graph
+                    bind pattern, rule.right
+                    bind bindings, bindings
+                    bind inherited-type, class-analysis.type-tag
+                    bind inherited-alias, class-analysis.alias-group
+
+                fork test, merge-classes(graph, canonical, rewritten-identifier)
+                  hold
+                    save applied, add(applied, 1)
+
+  back applied
+
+# Saturate `graph` under `rules` up to `graph.step-limit` or
+# fixpoint.
+task saturate-e-graph
+  take graph, like e-graph
+  take rules, like list, like rewrite-rule
+  like number
+
+  flex total-merges, 0
+  flex step, 0
+  firm maximum-steps, graph.step-limit
+
+  walk test
+    hook test, is-below(step, maximum-steps)
+    hook hold
+      flex step-merges, 0
+
+      walk rules
+        take rule
+        save step-merges, add(step-merges, apply-rewrite-rule(graph, rule))
+
+      save step-merges, add(step-merges, rebuild(graph))
+      save total-merges, add(total-merges, step-merges)
+
+      fork test, is-equal(step-merges, 0)
+        hold back total-merges
+      fork test, is-minimum(graph.nodes.length, graph.node-cap)
+        hold back total-merges
+
+      save step, add(step, 1)
+
+  back total-merges
+
+# Operator base cost lookup for calibrated target extraction.
+task operator-cost, mark private
+  take model, like target-cost-model
+  take operator, like text
+  like number
+
+  fork test
+    or
+      starts-with(operator, 'const:')
+      starts-with(operator, 'var:')
+    hold back 1
+
+  back get-or(model.operator-costs, operator, model.default-operator-cost)
+
+# Shared-DAG extraction helper counting each shared e-class
+# once.
+task extract-shared-class, mark private
+  take graph, like e-graph
+  take class-identifier, like number
+  take best-nodes
+    like hash
+      like number
+      like e-node
+  take model, like target-cost-model
+  take selected
+    like hash
+      like number
+      like boolean
+  take remaining-depth, like number
+  like extracted-expression
+
+  have is-minimum(remaining-depth, 0)
+
+  down remaining-depth
+
+  fork test, is-maximum(remaining-depth, 0)
+    hold
+      back
+        make extracted-expression
+          bind operator, 'ref:{class-identifier}'
+          bind children, make list
+          bind class-identifier, class-identifier
+          bind shared-cost, model.shared-reference-cost
+          bind is-shared-reference, true
+
+  firm canonical, find-canonical(graph, class-identifier)
+
+  fork test, has(selected, canonical)
+    hold
+      back
+        make extracted-expression
+          bind operator, 'ref:{canonical}'
+          bind children, make list
+          bind class-identifier, canonical
+          bind shared-cost, model.shared-reference-cost
+          bind is-shared-reference, true
+
+  selected.set(canonical, true)
+
+  firm fallback
+    make e-node
+      bind operator, 'unknown'
+      bind children, make list
+      bind type-tag, 'unknown'
+      bind is-pure, true
+      bind alias-group, 0
+  firm chosen, get-or(best-nodes, canonical, fallback)
+
+  flex child-expressions, like list, like extracted-expression
+    make list
+  flex total-cost, operator-cost(model, chosen.operator)
+
+  walk chosen.children
+    take child-identifier
+    firm extracted-child
+      extract-shared-class
+        bind graph, graph
+        bind class-identifier, child-identifier
+        bind best-nodes, best-nodes
+        bind model, model
+        bind selected, selected
+        bind remaining-depth, subtract(remaining-depth, 1)
+
+    child-expressions.push(extracted-child)
+
+    save total-cost, add(total-cost, extracted-child.shared-cost)
+
+  back
+    make extracted-expression
+      bind operator, chosen.operator
+      bind children, child-expressions
+      bind class-identifier, canonical
+      bind shared-cost, total-cost
+      bind is-shared-reference, false
+
+# Calibrated per-target shared-DAG cost extractor. Computes
+# minimum per-class costs to a fixed point, then extracts a DAG
+# where shared subexpressions are priced once instead of
+# double-counted as separate trees.
+task extract-best
+  take graph, like e-graph
+  take root-identifier, like number
+  take cost-model, like target-cost-model
+  like extracted-expression
+
+  firm infinite-cost, 1000000000
+
+  flex class-costs
+    like hash
+      like number
+      like number
+    make hash
+  flex best-nodes
+    like hash
+      like number
+      like e-node
+    make hash
+  flex pass-count, 0
+  flex still-changing, true
+
+  walk test
+    hook test, is-below(pass-count, 64)
+    hook hold
+      fork test, still-changing
+        hold
+          flex changed, false
+
+          walk keys(graph.classes)
+            take raw-identifier
+            firm canonical, find-canonical(graph, raw-identifier)
+            firm class-view, get-e-class(graph, canonical)
+
+            walk class-view.nodes
+              take candidate-node
+              flex candidate-cost, operator-cost(cost-model, candidate-node.operator)
+              flex reachable, true
+              flex seen-children
+                like hash
+                  like number
+                  like boolean
+                make hash
+
+              walk candidate-node.children
+                take child-identifier
+                firm child-canonical, find-canonical(graph, child-identifier)
+                fork test, not(has(class-costs, child-canonical))
+                  hold
+                    save reachable, false
+                  miss
+                    fork test, has(seen-children, child-canonical)
+                      hold
+                        save candidate-cost
+                          add(candidate-cost, cost-model.shared-reference-cost)
+                      miss
+                        seen-children.set(child-canonical, true)
+
+                        save candidate-cost
+                          add candidate-cost
+                            get-or(class-costs, child-canonical, infinite-cost)
+
+              fork test, reachable
+                hold
+                  firm previous-cost, get-or(class-costs, canonical, infinite-cost)
+
+                  fork test, is-below(candidate-cost, previous-cost)
+                    hold
+                      class-costs.set(canonical, candidate-cost)
+                      best-nodes.set(canonical, candidate-node)
+
+                      save changed, true
+
+          save still-changing, changed
+
+      save pass-count, add(pass-count, 1)
+
+  flex selected
+    like hash
+      like number
+      like boolean
+    make hash
+
+  back
+    extract-shared-class
+      bind graph, graph
+      bind class-identifier, root-identifier
+      bind best-nodes, best-nodes
+      bind model, cost-model
+      bind selected, selected
+      bind remaining-depth, add(graph.parent.length, 1)

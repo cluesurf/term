@@ -1,18 +1,16 @@
-// X25519 ECDH over java.security (built into the JDK since 11, no extra dependency). Keys and the shared secret are
-// raw bytes (ByteArray): a key-pair is the 32-byte private key and 32-byte public key concatenated (64 bytes); the
-// shared secret is the raw 32-byte X25519 output. To rebuild a key from raw bytes the fixed X25519 DER prefixes are
-// prepended (PKCS8 for private, X.509 for public). Fully qualified (no top-level imports) so the file can be prepended
-// as a runtime prelude. Reached only through the public key-agreement API.
+// X25519 ECDH over java.security (Android-safe: avoids API-33-only java.security.interfaces.XECPrivateKey).
+// Extracts raw 32-byte keys directly from RFC 8410 PKCS#8 / X.509 DER encodings.
 object x25519 {
     private const val PKCS8_PREFIX = "302e020100300506032b656e04220420"
     private const val SPKI_PREFIX = "302a300506032b656e032100"
     private fun fromHex(hex: String): ByteArray = ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
     fun makeKeyPair(): ByteArray {
         val pair = java.security.KeyPairGenerator.getInstance("X25519").generateKeyPair()
-        val scalar = (pair.private as java.security.interfaces.XECPrivateKey).scalar.get()
-        val encoded = pair.public.encoded
-        val public = encoded.copyOfRange(encoded.size - 32, encoded.size)
-        return scalar + public
+        val privEncoded = pair.private.encoded
+        val scalar = privEncoded.copyOfRange(privEncoded.size - 32, privEncoded.size)
+        val pubEncoded = pair.public.encoded
+        val publicKey = pubEncoded.copyOfRange(pubEncoded.size - 32, pubEncoded.size)
+        return scalar + publicKey
     }
     fun sharedSecret(privateKey: ByteArray, publicKey: ByteArray): ByteArray {
         val priv = java.security.KeyFactory.getInstance("X25519")

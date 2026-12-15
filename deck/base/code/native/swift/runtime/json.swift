@@ -1,10 +1,13 @@
 import Foundation
+#if canImport(CoreFoundation)
+import CoreFoundation
+#endif
 
 // A JSON object or array is a REFERENCE here, as it is on TypeScript (a JS object) and Kotlin (a MutableMap): `setField`
 // and `pushItem` write into the value they are given and hand it back. They copied a Swift Dictionary or Array on every
 // write until 2026-10-02, which made building an object of n fields O(n^2) and, worse, left a value read through a second
 // name unchanged where every other backend changed it. Parsed values are boxed the same way, so a parsed object can be
-// written into, and `stringify` unboxes them for JSONSerialization.
+// written into, and `stringify` unboxes them directly in pure Swift without CoreFoundation traps.
 final class JsonObject {
     var fields: [String: Any] = [:]
     var order: [String] = []
@@ -16,6 +19,17 @@ final class JsonObject {
 final class JsonArray {
     var items: [Any] = []
     init(_ items: [Any] = []) { self.items = items }
+}
+
+private let jsonMaxDepth = 512
+
+private func jsonIsBoolValue(_ value: Any) -> Bool {
+    #if canImport(CoreFoundation)
+    if let number = value as? NSNumber {
+        return CFGetTypeID(number) == CFBooleanGetTypeID()
+    }
+    #endif
+    return value is Bool
 }
 
 // Walks the text JSONSerialization already accepted, so an object's keys come out in the document's order. Foundation
@@ -37,7 +51,7 @@ struct JsonOrder {
             if bytes[at] == 0x5C { escaped = true; at += 1 }
             at += 1
         }
-        at += 1
+        if at < bytes.count { at += 1 }
         return escaped
     }
     // past any one value starting at `at`
@@ -51,7 +65,10 @@ struct JsonOrder {
             while at < bytes.count {
                 let byte = bytes[at]
                 if byte == 0x22 { _ = skipText(); continue }
-                if byte == 0x7B || byte == 0x5B { depth += 1 }
+                if byte == 0x7B || byte == 0x5B {
+                    depth += 1
+                    if depth > jsonMaxDepth { at = bytes.count; return }
+                }
                 if byte == 0x7D || byte == 0x5D {
                     depth -= 1
                     if depth == 0 { at += 1; return }
@@ -66,12 +83,14 @@ struct JsonOrder {
     mutating func key() -> String {
         let start = at
         let escaped = skipText()
+        guard at > start + 1 else { return "" }
         if !escaped { return String(decoding: bytes[(start + 1)..<(at - 1)], as: UTF8.self) }
         let data = Data(bytes[start..<at])
         return (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) as? String ?? ""
     }
     // Foundation's value at `at` into boxes, an object's keys in the text's order
-    mutating func box(_ value: Any) -> Any {
+    mutating func box(_ value: Any, depth: Int = 0) -> Any {
+        if depth > jsonMaxDepth { return NSNull() }
         space()
         if let dict = value as? [String: Any] {
             // each key at its first place with its last member's value, as JSON.parse keeps a repeated key. Foundation
@@ -79,12 +98,12 @@ struct JsonOrder {
             var order: [String] = []
             var last: [String: Range<Int>] = [:]
             var repeated: Set<String> = []
-            at += 1
+            if at < bytes.count { at += 1 }
             space()
             while at < bytes.count, bytes[at] == 0x22 {
                 let name = key()
                 space()
-                at += 1
+                if at < bytes.count { at += 1 }
                 space()
                 let start = at
                 skip()
@@ -96,29 +115,31 @@ struct JsonOrder {
             let end = at
             let object = JsonObject()
             for name in order {
-                let range = last[name]!
+                guard let range = last[name] else { continue }
                 if repeated.contains(name) {
                     let data = Data(bytes[range])
                     guard let field = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else { continue }
                     var walk = JsonOrder(bytes: Array(data))
-                    object.set(name, walk.box(field))
+                    object.set(name, walk.box(field, depth: depth + 1))
                     continue
                 }
                 guard let field = dict[name] else { continue }
                 at = range.lowerBound
-                object.set(name, box(field))
+                object.set(name, box(field, depth: depth + 1))
             }
             // a key the walk did not find keeps Foundation's value, after the rest
-            for name in dict.keys.sorted() where object.fields[name] == nil { object.set(name, JsonOrder.plainBox(dict[name]!)) }
+            for name in dict.keys.sorted() where object.fields[name] == nil {
+                if let entry = dict[name] { object.set(name, JsonOrder.plainBox(entry, depth: depth + 1)) }
+            }
             at = end
             return object
         }
         if let array = value as? [Any] {
-            at += 1
+            if at < bytes.count { at += 1 }
             var items: [Any] = []
             for item in array {
                 space()
-                items.append(box(item))
+                items.append(box(item, depth: depth + 1))
                 space()
                 if at < bytes.count, bytes[at] == 0x2C { at += 1 }
             }
@@ -134,18 +155,22 @@ struct JsonOrder {
     // seventeen digits as a Decimal, whose doubleValue can be one float off (`123456789012345680000`, item 1696), while
     // Double(String) rounds right. A number Foundation already read right, and every other value, is kept as it is
     static func nearest(_ value: Any, _ text: ArraySlice<UInt8>) -> Any {
-        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+        if jsonIsBoolValue(value) { return value }
+        guard let number = value as? NSNumber,
               let double = Double(String(decoding: text, as: UTF8.self)), double != number.doubleValue else { return value }
         return NSNumber(value: double)
     }
     // boxes with no text to read the order from
-    static func plainBox(_ value: Any) -> Any {
+    static func plainBox(_ value: Any, depth: Int = 0) -> Any {
+        if depth > jsonMaxDepth { return NSNull() }
         if let dict = value as? [String: Any] {
             let object = JsonObject()
-            for key in dict.keys.sorted() { object.set(key, plainBox(dict[key]!)) }
+            for key in dict.keys.sorted() {
+                if let entry = dict[key] { object.set(key, plainBox(entry, depth: depth + 1)) }
+            }
             return object
         }
-        if let array = value as? [Any] { return JsonArray(array.map(plainBox)) }
+        if let array = value as? [Any] { return JsonArray(array.map { plainBox($0, depth: depth + 1) }) }
         return value
     }
 }
@@ -157,15 +182,38 @@ enum json {
         if let array = value as? JsonArray { return array.items.map(plain) }
         return value
     }
+    private static func exceedsDepth(_ bytes: [UInt8]) -> Bool {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for byte in bytes {
+            if inString {
+                if escaped { escaped = false; continue }
+                if byte == 0x5C { escaped = true; continue }
+                if byte == 0x22 { inString = false }
+                continue
+            }
+            if byte == 0x22 { inString = true; continue }
+            if byte == 0x7B || byte == 0x5B {
+                depth += 1
+                if depth > jsonMaxDepth { return true }
+            } else if byte == 0x7D || byte == 0x5D {
+                depth -= 1
+            }
+        }
+        return false
+    }
     static func parse(_ text: String) -> Any {
-        guard let data = text.data(using: .utf8),
-              let value = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else { return NSNull() }
-        var walk = JsonOrder(bytes: Array(data))
+        guard let data = text.data(using: .utf8) else { return NSNull() }
+        let bytes = Array(data)
+        if exceedsDepth(bytes) { return NSNull() }
+        guard let value = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else { return NSNull() }
+        var walk = JsonOrder(bytes: bytes)
         // a byte order mark Foundation reads past
         if walk.bytes.starts(with: [0xEF, 0xBB, 0xBF]) { walk.at = 3 }
         return walk.box(value)
     }
-    static func stringify(_ value: Any) -> String { return written(value) }
+    static func stringify(_ value: Any) -> String { return written(value, depth: 0) }
     // a number is spelled as JSON.stringify spells it, bare or at any depth (item 1854): ECMAScript's Number toString
     // layout over the shortest digits that read back to the same float (Double's description), so `0.3` inside an
     // object where JSONSerialization wrote its seventeen digits `0.29999999999999999`, and `1e-7` where a bare one was
@@ -198,27 +246,102 @@ enum json {
         }
         return x < 0 ? "-" + body : body
     }
-    // an object is written in its own key order, as on TypeScript and Kotlin. Through a Swift Dictionary the order was
-    // the hash's, which differs from one run to the next (`{"y":2,"x":"a"}` one run in two); each scalar and key is still
-    // spelled by JSONSerialization, with a slash left plain as JSON.stringify writes it (`"a/b"`, never `"a\/b"`, item 0939)
-    static func written(_ value: Any) -> String {
+    private static func escapeText(_ text: String) -> String {
+        var out = "\""
+        out.reserveCapacity(text.count + 2)
+        for scalar in text.unicodeScalars {
+            switch scalar.value {
+            case 0x22: out += "\\\""
+            case 0x5C: out += "\\\\"
+            case 0x08: out += "\\b"
+            case 0x0C: out += "\\f"
+            case 0x0A: out += "\\n"
+            case 0x0D: out += "\\r"
+            case 0x09: out += "\\t"
+            case 0x00..<0x20:
+                let hex = String(scalar.value, radix: 16)
+                out += "\\u" + String(repeating: "0", count: max(0, 4 - hex.count)) + hex
+            default:
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        out += "\""
+        return out
+    }
+    // an object is written in its own key order, as on TypeScript and Kotlin. Handles JsonObject, JsonArray, Swift
+    // collections, scalars, Bool vs NSNumber cleanly, and never emits invalid empty text.
+    static func written(_ value: Any, depth: Int = 0) -> String {
+        if depth > jsonMaxDepth { return "null" }
+        if value is NSNull || value is Void { return "null" }
         if let object = value as? JsonObject {
-            let parts = object.order.map { key in "\(written(key)):\(written(object.fields[key]!))" }
+            let parts: [String] = object.order.compactMap { key in
+                guard let field = object.fields[key] else { return nil }
+                return "\(escapeText(key)):\(written(field, depth: depth + 1))"
+            }
             return "{\(parts.joined(separator: ","))}"
         }
-        if let array = value as? JsonArray { return "[\(array.items.map(written).joined(separator: ","))]" }
-        if let held = value as? NSNumber, CFGetTypeID(held) != CFBooleanGetTypeID() { return number(held.doubleValue) }
-        guard let data = try? JSONSerialization.data(withJSONObject: plain(value), options: [.fragmentsAllowed, .withoutEscapingSlashes]) else { return "" }
-        return String(data: data, encoding: .utf8) ?? ""
+        if let array = value as? JsonArray {
+            return "[\(array.items.map { written($0, depth: depth + 1) }.joined(separator: ","))]"
+        }
+        if let text = value as? String { return escapeText(text) }
+        if jsonIsBoolValue(value) {
+            if let flag = value as? Bool { return flag ? "true" : "false" }
+            if let held = value as? NSNumber { return held.boolValue ? "true" : "false" }
+        }
+        if let integer = value as? Int {
+            return (integer >= -9007199254740992 && integer <= 9007199254740992) ? String(integer) : number(Double(integer))
+        }
+        if let integer64 = value as? Int64 {
+            return (integer64 >= -9007199254740992 && integer64 <= 9007199254740992) ? String(integer64) : number(Double(integer64))
+        }
+        if let double = value as? Double { return number(double) }
+        if let float = value as? Float { return number(Double(float)) }
+        if let held = value as? NSNumber { return number(held.doubleValue) }
+        if let list = value as? [Any] {
+            return "[\(list.map { written($0, depth: depth + 1) }.joined(separator: ","))]"
+        }
+        if let dict = value as? [String: Any] {
+            let parts = dict.keys.sorted().compactMap { key -> String? in
+                guard let field = dict[key] else { return nil }
+                return "\(escapeText(key)):\(written(field, depth: depth + 1))"
+            }
+            return "{\(parts.joined(separator: ","))}"
+        }
+        let mirror = Mirror(reflecting: value)
+        if mirror.displayStyle == .optional {
+            guard let first = mirror.children.first else { return "null" }
+            return written(first.value, depth: depth + 1)
+        }
+        if mirror.displayStyle == .collection {
+            return "[\(mirror.children.map { written($0.value, depth: depth + 1) }.joined(separator: ","))]"
+        }
+        if mirror.displayStyle == .struct || mirror.displayStyle == .class {
+            let parts: [String] = mirror.children.compactMap { child in
+                guard let label = child.label else { return nil }
+                return "\(escapeText(label)):\(written(child.value, depth: depth + 1))"
+            }
+            if !parts.isEmpty { return "{\(parts.joined(separator: ","))}" }
+        }
+        return "null"
     }
     static func getField(_ value: Any, _ key: String) -> Any { return (value as? JsonObject)?.fields[key] ?? NSNull() }
     static func getItem(_ value: Any, _ index: Int) -> Any {
         guard let array = value as? JsonArray, index >= 0, index < array.items.count else { return NSNull() }
         return array.items[index]
     }
-    static func asNumber(_ value: Any) -> Double { return (value as? NSNumber)?.doubleValue ?? 0 }
+    static func asNumber(_ value: Any) -> Double {
+        if jsonIsBoolValue(value) { return 0 }
+        if let double = value as? Double { return double }
+        if let integer = value as? Int { return Double(integer) }
+        if let integer64 = value as? Int64 { return Double(integer64) }
+        return (value as? NSNumber)?.doubleValue ?? 0
+    }
     static func asText(_ value: Any) -> String { return value as? String ?? "" }
-    static func asBoolean(_ value: Any) -> Bool { return (value as? NSNumber)?.boolValue ?? false }
+    static func asBoolean(_ value: Any) -> Bool {
+        guard jsonIsBoolValue(value) else { return false }
+        if let flag = value as? Bool { return flag }
+        return (value as? NSNumber)?.boolValue ?? false
+    }
     static func isNull(_ value: Any) -> Bool { return value is NSNull }
     static func makeObject() -> Any { return JsonObject() }
     static func setField(_ value: Any, _ key: String, _ field: Any) -> Any {
@@ -241,10 +364,7 @@ enum json {
     static func isArray(_ value: Any) -> Bool { return value is JsonArray }
     static func isObject(_ value: Any) -> Bool { return value is JsonObject }
     static func isText(_ value: Any) -> Bool { return value is String }
-    static func isBoolean(_ value: Any) -> Bool {
-        guard let number = value as? NSNumber else { return false }
-        return CFGetTypeID(number) == CFBooleanGetTypeID()
-    }
+    static func isBoolean(_ value: Any) -> Bool { return jsonIsBoolValue(value) }
     static func arraySize(_ value: Any) -> Int { return (value as? JsonArray)?.items.count ?? 0 }
     static func arrayItem(_ value: Any, _ index: Int) -> Any { return getItem(value, index) }
     static func objectKeys(_ value: Any) -> [String] { return (value as? JsonObject)?.order ?? [] }

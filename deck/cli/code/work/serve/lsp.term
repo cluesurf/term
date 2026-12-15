@@ -17,6 +17,7 @@ load @term/base/maybe
 
 load @term/base/hash
   find hash
+  find keys
 
 load @term/base/boolean
   find not
@@ -42,6 +43,7 @@ load @term/base/text
   find trim
   find replace-all
   find index-of
+  find to-lower-case
 
 load @term/base/text/unicode
   find to-runes
@@ -49,11 +51,13 @@ load @term/base/text/unicode
 
 load @term/base/path
   find join, name path-join
+  find directory, name path-directory
   find resolve-path
 
 load @term/base/file/blocking
   find exists, name path-exists
   find read, name read-file-text
+  find list, name list-directory
 
 load @term/base/json
   find parse, name json-parse
@@ -167,6 +171,8 @@ form lsp-configuration, mark shared
   link inlay-parameters, like boolean
   link lint-enable, like boolean
   link format-enable, like boolean
+  link debounce-milliseconds, like number
+    fall 0
 
 # Extracted declaration or binding inside a document for hover,
 # definition, document symbols, completion, and semantic tokens.
@@ -203,6 +209,14 @@ form lsp-document, mark shared
   link lint-findings, like list, like lint-finding
   link program, like list, like statement
   link symbols, like list, like lsp-symbol-record
+  link revision, like number
+    fall 0
+  link analyzed-revision, like number
+    fall -1
+  link last-token-id, like text
+    fall ''
+  link last-tokens, like list, like number
+    fall make list
 
 # Incremental stdio Content-Length reader holding trailing
 # partial bytes.
@@ -254,6 +268,10 @@ form native-lsp, mark shared
     like hash
       like text
       like boolean
+  link token-counter, like number
+    fall 0
+  link workspace-folders, like list, like text
+    fall make list
 
 # ---- 1. Content-Length Wire Framing ----
 
@@ -2209,6 +2227,341 @@ task provide-hover
     case none
       back json-null()
 
+task file-path-to-uri
+  take file-path, like text
+  like text
+  mark private
+
+  fork test, starts-with(file-path, 'file://')
+    hold back file-path
+
+  flex normalized, replace-all(file-path, '\\', '/')
+  save normalized, replace-all(normalized, ' ', '%20')
+
+  fork test, starts-with(normalized, '/')
+    hold back 'file://{normalized}'
+
+  back 'file:///{normalized}'
+
+task is-valid-term-identifier
+  take candidate, like text
+  like boolean
+  mark private
+
+  firm runes, to-runes(candidate)
+
+  fork test, is-equal(runes.length, 0)
+    hold back false
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, runes.length)
+    hook hold
+      firm code, get(runes, index)
+      firm is-letter
+        or
+          and(is-minimum(code, 65), is-maximum(code, 90))
+          and(is-minimum(code, 97), is-maximum(code, 122))
+
+      fork test, is-equal(index, 0)
+        hold
+          fork test, not(is-letter)
+            hold back false
+        miss
+          fork test
+            not
+              or
+                is-letter
+                and(is-minimum(code, 48), is-maximum(code, 57))
+                is-equal(code, 45)
+            hold back false
+
+      save index, add(index, 1)
+
+  back true
+
+task collect-relative-import-paths
+  take document, like lsp-document
+  like list, like text
+  mark private
+
+  flex targets, like list, like text
+    make list
+
+  fork test, is-equal(document.file-path, '')
+    hold back targets
+
+  firm folder, path-directory(document.file-path)
+
+  walk split(document.content, '\n')
+    take raw-line
+    firm trimmed, trim(raw-line)
+    fork test, starts-with(trimmed, 'load ')
+      hold
+        flex spec, trim(substring(trimmed, 5))
+        firm comma-at, index-of(spec, ',')
+
+        fork test, is-minimum(comma-at, 0)
+          hold
+            save spec, trim(substring(spec, 0, comma-at))
+
+        fork test
+          or
+            starts-with(spec, './')
+            starts-with(spec, '../')
+          hold
+            firm resolved, resolve-path(folder, spec)
+            flex candidates, make list
+
+            candidates.push('{resolved}.term')
+            candidates.push(path-join(resolved, 'base.term'))
+            candidates.push('{resolved}.tree')
+            candidates.push(path-join(resolved, 'base.tree'))
+
+            walk candidates
+              take candidate
+
+              fork test, path-exists(candidate)
+                hold
+                  targets.push(candidate)
+
+                  halt
+
+  back targets
+
+task scan-workspace-files-bounded
+  mark roam
+  take folder, like text
+  take depth, like number
+  take collected, like list, like text
+  take limit, like number
+  like void
+  mark private
+
+  fork test
+    or
+      is-equal(folder, '')
+      is-above(depth, 4)
+      is-minimum(collected.length, limit)
+      not(path-exists(folder))
+    hold back
+
+  fork
+    mark unsafe
+    walk list-directory(folder)
+      take entry
+
+      fork test, is-minimum(collected.length, limit)
+        hold halt
+
+      firm name, entry.name
+
+      fork test
+        or
+          is-equal(name, 'node_modules')
+          is-equal(name, '.git')
+          is-equal(name, 'host')
+          is-equal(name, '.base')
+          is-equal(name, 'tmp')
+          is-equal(name, 'target')
+          is-equal(name, 'link')
+        hold turn next
+
+      firm full-path, path-join(folder, name)
+
+      sift entry.kind
+        case directory
+          scan-workspace-files-bounded(full-path, add(depth, 1), collected, limit)
+
+        case file
+          fork test
+            or
+              ends-with(name, '.term')
+              ends-with(name, '.tree')
+            hold
+              collected.push(full-path)
+
+        miss skip-empty()
+
+  halt take
+    take problem
+    skip-empty()
+
+task collect-workspace-documents
+  take server, like native-lsp
+  take primary, like lsp-document
+  like list, like lsp-document
+  mark private
+
+  flex documents, like list, like lsp-document
+    make list
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  seen.set(primary.uri, true)
+  documents.push(primary)
+
+  walk keys(server.documents)
+    take uri
+
+    fork test, not(seen.has(uri))
+      hold
+        seen.set(uri, true)
+        documents.push(server.documents.get(uri))
+
+  walk collect-relative-import-paths(primary)
+    take target-path
+    firm target-uri, file-path-to-uri(target-path)
+    fork test, not(seen.has(target-uri))
+      hold
+        sift lookup-or-load-document(server, target-uri)
+          case some
+            link loaded
+            seen.set(loaded.uri, true)
+            documents.push(loaded)
+          case none
+            skip-empty()
+
+  flex scanned, like list, like text
+    make list
+
+  scan-workspace-files-bounded(server.workspace-root, 0, scanned, 128)
+
+  walk scanned
+    take file-path
+    firm file-uri, file-path-to-uri(file-path)
+    fork test, not(seen.has(file-uri))
+      hold
+        sift lookup-or-load-document(server, file-uri)
+          case some
+            link loaded
+            seen.set(loaded.uri, true)
+            documents.push(loaded)
+          case none
+            skip-empty()
+
+  back documents
+
+task location-json-for-symbol
+  take uri, like text
+  take record, like lsp-symbol-record
+  like dynamic
+  mark private
+
+  flex location, json-object()
+  save location, json-set(location, 'uri', json-text(uri))
+
+  back
+    json-set location
+      'range'
+      make-range-json
+        bind start-line, record.name-line
+        bind start-character, record.name-column
+        bind end-line, record.name-line
+        bind end-character, add(record.name-column, record.name-length)
+
+task find-symbol-in-workspace
+  take server, like native-lsp
+  take primary, like lsp-document
+  take symbol-name, like text
+  like maybe, like dynamic
+  mark private
+
+  walk collect-workspace-documents(server, primary)
+    take candidate
+    analyze-document(server, candidate)
+
+    walk candidate.symbols
+      take record, like lsp-symbol-record
+
+      fork test
+        and
+          is-equal(record.owner, '')
+          is-equal(record.name, symbol-name)
+        hold
+          back make some, location-json-for-symbol(candidate.uri, record)
+
+  back make none
+
+task find-word-occurrences-in-document
+  take document, like lsp-document
+  take target-name, like text
+  like list, like dynamic
+  mark private
+
+  flex ranges, like list, like dynamic
+    make list
+  firm target-runes, to-runes(target-name)
+  firm target-length, target-runes.length
+
+  fork test, is-equal(target-length, 0)
+    hold back ranges
+
+  firm lines, split(document.content, '\n')
+  flex line-index, 0
+
+  walk test
+    hook test, is-below(line-index, lines.length)
+    hook hold
+      firm line-text, get(lines, line-index)
+      firm line-runes, to-runes(line-text)
+      flex column, 0
+
+      walk test
+        hook test, is-maximum(add(column, target-length), line-runes.length)
+        hook hold
+          # Stop at inline `#` comments outside strings
+          fork test, is-equal(get(line-runes, column), 35)
+            hold halt
+
+          flex matched, true
+          flex offset, 0
+
+          walk test
+            hook test, and(matched, is-below(offset, target-length))
+            hook hold
+              fork test
+                is-unequal get(line-runes, add(column, offset))
+                  get(target-runes, offset)
+                hold
+                  save matched, false
+
+              save offset, add(offset, 1)
+
+          fork test, matched
+            hold
+              flex before-ok, true
+
+              fork test, is-above(column, 0)
+                hold
+                  save before-ok
+                    not(is-identifier-rune(get(line-runes, subtract(column, 1))))
+
+              flex after-ok, true
+              firm end-column, add(column, target-length)
+
+              fork test, is-below(end-column, line-runes.length)
+                hold
+                  save after-ok, not(is-identifier-rune(get(line-runes, end-column)))
+
+              fork test, and(before-ok, after-ok)
+                hold
+                  ranges.push
+                    make-range-json(line-index, column, line-index, end-column)
+
+                  save column, end-column
+                  turn next
+
+          save column, add(column, 1)
+
+      save line-index, add(line-index, 1)
+
+  back ranges
+
 task provide-definition
   take server, like native-lsp
   take document, like lsp-document
@@ -2224,21 +2577,915 @@ task provide-definition
   sift find-symbol-for-cursor(document, word, line-number)
     case some
       link record
-      flex location, json-object()
-      save location, json-set(location, 'uri', json-text(document.uri))
-      save location
-        json-set location
+      back location-json-for-symbol(document.uri, record)
+    case none
+      skip-empty()
+
+  fork test, is-unequal(word.text, '')
+    hold
+      sift find-symbol-in-workspace(server, document, word.text)
+        case some
+          link found-location
+          back found-location
+        case none
+          skip-empty()
+
+  back json-null()
+
+task provide-type-definition
+  take server, like native-lsp
+  take document, like lsp-document
+  take line-number, like number
+  take character, like number
+  like dynamic
+  mark private
+
+  analyze-document(server, document)
+
+  firm word, word-at-position(document.content, line-number, character)
+
+  sift find-symbol-for-cursor(document, word, line-number)
+    case some
+      link record
+      flex wanted-type, trim(record.type-name)
+
+      fork test, is-equal(wanted-type, '')
+        hold
+          save wanted-type, record.name
+
+      sift find-symbol-in-workspace(server, document, wanted-type)
+        case some
+          link found-location
+          back found-location
+        case none
+          back json-null()
+
+    case none
+      fork test, is-unequal(word.text, '')
+        hold
+          sift find-symbol-in-workspace(server, document, word.text)
+            case some
+              link found-location
+              back found-location
+            case none
+              back json-null()
+
+      back json-null()
+
+task provide-implementation
+  take server, like native-lsp
+  take document, like lsp-document
+  take line-number, like number
+  take character, like number
+  like dynamic
+  mark private
+
+  analyze-document(server, document)
+
+  firm word, word-at-position(document.content, line-number, character)
+  flex results, json-array()
+
+  fork test, is-equal(word.text, '')
+    hold back results
+
+  firm mask-needle, 'wear {word.text}'
+  firm suit-needle, 'suit {word.text}'
+
+  walk collect-workspace-documents(server, document)
+    take candidate
+    firm lines, split(candidate.content, '\n')
+    flex line-index, 0
+
+    walk test
+      hook test, is-below(line-index, lines.length)
+      hook hold
+        firm trimmed, trim(get(lines, line-index))
+
+        fork test
+          or
+            starts-with(trimmed, mask-needle)
+            starts-with(trimmed, suit-needle)
+            text-contains(trimmed, ', wear {word.text}')
+          hold
+            flex location, json-object()
+            save location, json-set(location, 'uri', json-text(candidate.uri))
+            save location
+              json-set location
+                'range'
+                make-range-json(line-index, 0, line-index, to-runes(get(lines, line-index)).length)
+            save results, json-push(results, location)
+
+        save line-index, add(line-index, 1)
+
+  back results
+
+task provide-references
+  take server, like native-lsp
+  take document, like lsp-document
+  take line-number, like number
+  take character, like number
+  take include-declaration, like boolean
+  like dynamic
+  mark private
+
+  analyze-document(server, document)
+
+  firm word, word-at-position(document.content, line-number, character)
+  flex results, json-array()
+
+  fork test, is-equal(word.text, '')
+    hold back results
+
+  flex declaration-uri, ''
+  flex declaration-line, -1
+
+  sift find-symbol-for-cursor(document, word, line-number)
+    case some
+      link record
+      save declaration-uri, document.uri
+      save declaration-line, record.name-line
+    case none
+      skip-empty()
+
+  walk collect-workspace-documents(server, document)
+    take candidate
+
+    walk find-word-occurrences-in-document(candidate, word.text)
+      take range-json
+      flex skip-entry, false
+      fork test
+        and
+          not(include-declaration)
+          is-equal(candidate.uri, declaration-uri)
+          is-minimum(declaration-line, 0)
+        hold
+          firm start-obj, json-field(range-json, 'start')
+
+          fork test
+            is-equal(optional-number-field(start-obj, 'line', -2), declaration-line)
+            hold
+              save skip-entry, true
+
+      fork test, not(skip-entry)
+        hold
+          flex location, json-object()
+          save location, json-set(location, 'uri', json-text(candidate.uri))
+          save location, json-set(location, 'range', range-json)
+          save results, json-push(results, location)
+
+  back results
+
+task provide-prepare-rename
+  take server, like native-lsp
+  take document, like lsp-document
+  take line-number, like number
+  take character, like number
+  like dynamic
+  mark private
+
+  analyze-document(server, document)
+
+  firm word, word-at-position(document.content, line-number, character)
+
+  fork test
+    or
+      is-equal(word.text, '')
+      contains(term-keywords-list(), word.text)
+    hold back json-null()
+
+  flex result, json-object()
+  save result
+    json-set result
+      'range'
+      make-range-json(line-number, word.start-column, line-number, word.end-column)
+
+  back json-set(result, 'placeholder', json-text(word.text))
+
+task provide-rename
+  take server, like native-lsp
+  take document, like lsp-document
+  take line-number, like number
+  take character, like number
+  take new-name, like text
+  like dynamic
+  mark private
+
+  analyze-document(server, document)
+
+  firm word, word-at-position(document.content, line-number, character)
+
+  fork test, is-equal(word.text, '')
+    hold back json-null()
+
+  flex changes, json-object()
+
+  walk collect-workspace-documents(server, document)
+    take candidate
+    firm occurrences, find-word-occurrences-in-document(candidate, word.text)
+    fork test, is-above(occurrences.length, 0)
+      hold
+        flex edits, json-array()
+
+        walk occurrences
+          take range-json
+          flex edit-json, json-object()
+          save edit-json, json-set(edit-json, 'range', range-json)
+          save edit-json, json-set(edit-json, 'newText', json-text(new-name))
+          save edits, json-push(edits, edit-json)
+
+        save changes, json-set(changes, candidate.uri, edits)
+
+  flex workspace-edit, json-object()
+  back json-set(workspace-edit, 'changes', changes)
+
+task provide-document-highlight
+  take server, like native-lsp
+  take document, like lsp-document
+  take line-number, like number
+  take character, like number
+  like dynamic
+  mark private
+
+  analyze-document(server, document)
+
+  firm word, word-at-position(document.content, line-number, character)
+  flex highlights, json-array()
+
+  fork test, is-equal(word.text, '')
+    hold back highlights
+
+  walk find-word-occurrences-in-document(document, word.text)
+    take range-json
+    flex entry, json-object()
+    save entry, json-set(entry, 'range', range-json)
+    save entry, json-set(entry, 'kind', json-number(1))
+    save highlights, json-push(highlights, entry)
+
+  back highlights
+
+task provide-workspace-symbol
+  take server, like native-lsp
+  take query, like text
+  like dynamic
+  mark private
+
+  flex lowered, to-lower-case(trim(query))
+  flex results, json-array()
+  flex documents, like list, like lsp-document
+    make list
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk keys(server.documents)
+    take uri
+    seen.set(uri, true)
+    documents.push(server.documents.get(uri))
+
+  flex scanned, like list, like text
+    make list
+
+  scan-workspace-files-bounded(server.workspace-root, 0, scanned, 128)
+
+  walk scanned
+    take file-path
+    firm file-uri, file-path-to-uri(file-path)
+    fork test, not(seen.has(file-uri))
+      hold
+        sift lookup-or-load-document(server, file-uri)
+          case some
+            link loaded
+            seen.set(loaded.uri, true)
+            documents.push(loaded)
+          case none
+            skip-empty()
+
+  walk documents
+    take candidate
+    analyze-document(server, candidate)
+
+    walk candidate.symbols
+      take record, like lsp-symbol-record
+
+      fork test, is-equal(record.owner, '')
+        hold
+          fork test
+            or
+              is-equal(lowered, '')
+              text-contains(to-lower-case(record.name), lowered)
+            hold
+              flex item, json-object()
+              save item, json-set(item, 'name', json-text(record.name))
+              save item
+                json-set item
+                  'kind'
+                  json-number(to-decimal(symbol-kind-to-lsp-number(record.kind)))
+              save item
+                json-set item
+                  'location'
+                  location-json-for-symbol(candidate.uri, record)
+              save results, json-push(results, item)
+
+  back results
+
+task provide-signature-help
+  take server, like native-lsp
+  take document, like lsp-document
+  take line-number, like number
+  take character, like number
+  like dynamic
+  mark private
+
+  analyze-document(server, document)
+
+  firm row, line-at-index(document.content, line-number)
+  firm row-runes, to-runes(row)
+  flex limit, character
+
+  fork test, is-above(limit, row-runes.length)
+    hold
+      save limit, row-runes.length
+
+  # Scan backward from cursor for enclosing `callee(` and count
+  # commas
+  flex depth, 0
+  flex commas, 0
+  flex open-paren, -1
+  flex scan, subtract(limit, 1)
+
+  walk test
+    hook test, is-minimum(scan, 0)
+    hook hold
+      firm code, get(row-runes, scan)
+
+      fork test, is-equal(code, 41)
+        hold
+          save depth, add(depth, 1)
+        miss
+          fork test, is-equal(code, 40)
+            hold
+              fork test, is-equal(depth, 0)
+                hold
+                  save open-paren, scan
+
+                  halt
+                miss
+                  save depth, subtract(depth, 1)
+            miss
+              fork test, and(is-equal(code, 44), is-equal(depth, 0))
+                hold
+                  save commas, add(commas, 1)
+
+      save scan, subtract(scan, 1)
+
+  fork test, is-below(open-paren, 1)
+    hold back json-null()
+
+  flex name-end, open-paren
+
+  walk test
+    hook test
+      and
+        is-above(name-end, 0)
+        is-ascii-space(get(row-runes, subtract(name-end, 1)))
+    hook hold
+      save name-end, subtract(name-end, 1)
+
+  flex name-start, name-end
+
+  walk test
+    hook test
+      and
+        is-above(name-start, 0)
+        is-identifier-rune(get(row-runes, subtract(name-start, 1)))
+    hook hold
+      save name-start, subtract(name-start, 1)
+
+  firm callee-name, slice-runes(row-runes, name-start, name-end)
+
+  fork test, is-equal(callee-name, '')
+    hold back json-null()
+
+  flex matched-record, like maybe, like lsp-symbol-record
+    make none
+
+  walk collect-workspace-documents(server, document)
+    take candidate
+    analyze-document(server, candidate)
+
+    walk candidate.symbols
+      take record, like lsp-symbol-record
+
+      fork test
+        and
+          is-equal(record.name, callee-name)
+          or(is-equal(record.kind, 'task'), is-equal(record.kind, 'rule'))
+        hold
+          save matched-record, make some, record
+
+          halt
+
+    sift matched-record
+      case some
+        halt
+      case none
+        skip-empty()
+
+  sift matched-record
+    case none
+      back json-null()
+
+    case some
+      link record
+      flex parameters-json, json-array()
+
+      walk record.parameter-names
+        take parameter-name
+        flex parameter-info, json-object()
+        save parameter-info
+          json-set(parameter-info, 'label', json-text(parameter-name))
+        save parameters-json, json-push(parameters-json, parameter-info)
+
+      flex signature-info, json-object()
+      save signature-info, json-set(signature-info, 'label', json-text(record.detail))
+      save signature-info, json-set(signature-info, 'parameters', parameters-json)
+      flex signatures, json-array()
+      save signatures, json-push(signatures, signature-info)
+      flex active-parameter, commas
+
+      fork test
+        and
+          is-above(record.parameter-names.length, 0)
+          is-minimum(active-parameter, record.parameter-names.length)
+        hold
+          save active-parameter, subtract(record.parameter-names.length, 1)
+
+      flex answer, json-object()
+      save answer, json-set(answer, 'signatures', signatures)
+      save answer, json-set(answer, 'activeSignature', json-number(0))
+
+      back
+        json-set(answer, 'activeParameter', json-number(to-decimal(active-parameter)))
+
+task leading-indent-width
+  take row, like text
+  like number
+  mark private
+
+  firm runes, to-runes(row)
+  flex width, 0
+
+  walk test
+    hook test, is-below(width, runes.length)
+    hook hold
+      fork test, is-equal(get(runes, width), 32)
+        hold
+          save width, add(width, 1)
+        miss halt
+
+  back width
+
+task provide-folding-range
+  take document, like lsp-document
+  like dynamic
+  mark private
+
+  firm lines, split(document.content, '\n')
+
+  flex ranges, json-array()
+  flex line-index, 0
+
+  walk test
+    hook test, is-below(line-index, lines.length)
+    hook hold
+      firm current, get(lines, line-index)
+      firm trimmed, trim(current)
+
+      fork test
+        and
+          is-unequal(trimmed, '')
+          not(starts-with(trimmed, '#'))
+        hold
+          firm base-indent, leading-indent-width(current)
+          flex end-line, line-index
+          flex probe, add(line-index, 1)
+
+          walk test
+            hook test, is-below(probe, lines.length)
+            hook hold
+              firm next-line, get(lines, probe)
+              firm next-trimmed, trim(next-line)
+
+              fork test, is-equal(next-trimmed, '')
+                hold
+                  save probe, add(probe, 1)
+                  turn next
+
+              fork test, is-above(leading-indent-width(next-line), base-indent)
+                hold
+                  save end-line, probe
+                  save probe, add(probe, 1)
+                miss halt
+
+          fork test, is-above(end-line, line-index)
+            hold
+              flex fold, json-object()
+              save fold
+                json-set(fold, 'startLine', json-number(to-decimal(line-index)))
+              save fold, json-set(fold, 'endLine', json-number(to-decimal(end-line)))
+              save ranges, json-push(ranges, fold)
+
+      save line-index, add(line-index, 1)
+
+  back ranges
+
+task provide-selection-range
+  take server, like native-lsp
+  take document, like lsp-document
+  take positions-array, like dynamic
+  like dynamic
+  mark private
+
+  analyze-document(server, document)
+
+  firm lines, split(document.content, '\n')
+  flex last-line, 0
+
+  fork test, is-above(lines.length, 0)
+    hold
+      save last-line, subtract(lines.length, 1)
+
+  firm document-range
+    make-range-json 0
+      0
+      last-line
+      to-runes(line-at-index(document.content, last-line)).length
+  flex results, json-array()
+
+  fork test, not(json-is-array(positions-array))
+    hold back results
+
+  firm count, json-array-size(positions-array)
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      firm position, json-array-item(positions-array, index)
+      firm line-number, optional-number-field(position, 'line', 0)
+      firm character, optional-number-field(position, 'character', 0)
+      firm word, word-at-position(document.content, line-number, character)
+      firm row-length, to-runes(line-at-index(document.content, line-number)).length
+      flex outer, json-object()
+      save outer, json-set(outer, 'range', document-range)
+      flex current-parent, outer
+
+      walk document.symbols
+        take record, like lsp-symbol-record
+
+        fork test
+          and
+            is-equal(record.owner, '')
+            is-minimum(line-number, record.start-line)
+            is-maximum(line-number, record.end-line)
+          hold
+            flex symbol-selection, json-object()
+            save symbol-selection
+              json-set(symbol-selection, 'range', symbol-range-json(record))
+            save symbol-selection, json-set(symbol-selection, 'parent', current-parent)
+            save current-parent, symbol-selection
+
+            halt
+
+      flex line-selection, json-object()
+      save line-selection
+        json-set line-selection
           'range'
+          make-range-json(line-number, 0, line-number, row-length)
+      save line-selection, json-set(line-selection, 'parent', current-parent)
+      flex word-selection, json-object()
+      save word-selection
+        json-set word-selection
+          'range'
+          make-range-json(line-number, word.start-column, line-number, word.end-column)
+      save word-selection, json-set(word-selection, 'parent', line-selection)
+      save results, json-push(results, word-selection)
+      save index, add(index, 1)
+
+  back results
+
+task provide-code-lens
+  take server, like native-lsp
+  take document, like lsp-document
+  like dynamic
+  mark private
+
+  analyze-document(server, document)
+
+  flex lenses, json-array()
+  firm proof-state, provide-proof-state(server, document, false, 0, 0)
+  firm proof-goals, json-field(proof-state, 'goals')
+
+  walk document.symbols
+    take record, like lsp-symbol-record
+
+    fork test, is-equal(record.owner, '')
+      hold
+        firm range-json
           make-range-json
             bind start-line, record.name-line
             bind start-character, record.name-column
             bind end-line, record.name-line
             bind end-character, add(record.name-column, record.name-length)
 
-      back location
+        fork test, is-equal(record.kind, 'rule')
+          hold
+            flex badge-title, '○ Open · Show Proof'
 
+            fork test, json-is-array(proof-goals)
+              hold
+                firm total, json-array-size(proof-goals)
+                flex index, 0
+
+                walk test
+                  hook test, is-below(index, total)
+                  hook hold
+                    firm goal, json-array-item(proof-goals, index)
+
+                    fork test, is-equal(optional-text-field(goal, 'name'), record.name)
+                      hold
+                        firm status, optional-text-field(goal, 'status')
+
+                        fork test, is-equal(status, 'proved')
+                          hold
+                            save badge-title, '✓ Proved · Show Proof'
+                          miss
+                            fork test, is-equal(status, 'refuted')
+                              hold
+                                save badge-title, '✗ Refuted · Show Proof'
+
+                        halt
+
+                    save index, add(index, 1)
+
+            flex command-object, json-object()
+            save command-object
+              json-set(command-object, 'title', json-text(badge-title))
+            save command-object
+              json-set(command-object, 'command', json-text('term.showProof'))
+            flex lens, json-object()
+            save lens, json-set(lens, 'range', range-json)
+            save lens, json-set(lens, 'command', command-object)
+            save lenses, json-push(lenses, lens)
+          miss
+            flex total-references, 0
+
+            walk collect-workspace-documents(server, document)
+              take candidate
+              firm hits, find-word-occurrences-in-document(candidate, record.name)
+              save total-references, add(total-references, hits.length)
+
+            flex usage-count, subtract(total-references, 1)
+
+            fork test, is-below(usage-count, 0)
+              hold
+                save usage-count, 0
+
+            flex label, '{usage-count} references'
+
+            fork test, is-equal(usage-count, 1)
+              hold
+                save label, '1 reference'
+
+            flex command-object, json-object()
+            save command-object, json-set(command-object, 'title', json-text(label))
+            save command-object
+              json-set command-object
+                'command'
+                json-text('editor.action.showReferences')
+            flex lens, json-object()
+            save lens, json-set(lens, 'range', range-json)
+            save lens, json-set(lens, 'command', command-object)
+            save lenses, json-push(lenses, lens)
+
+  back lenses
+
+task provide-prepare-call-hierarchy
+  take server, like native-lsp
+  take document, like lsp-document
+  take line-number, like number
+  take character, like number
+  like dynamic
+  mark private
+
+  analyze-document(server, document)
+
+  firm word, word-at-position(document.content, line-number, character)
+
+  sift find-symbol-for-cursor(document, word, line-number)
     case none
       back json-null()
+
+    case some
+      link record
+
+      fork test
+        not
+          or
+            is-equal(record.kind, 'task')
+            is-equal(record.kind, 'rule')
+        hold back json-null()
+
+      flex data, json-object()
+      save data, json-set(data, 'name', json-text(record.name))
+      save data, json-set(data, 'uri', json-text(document.uri))
+      flex item, json-object()
+      save item, json-set(item, 'name', json-text(record.name))
+      save item, json-set(item, 'kind', json-number(12))
+      save item, json-set(item, 'uri', json-text(document.uri))
+      save item, json-set(item, 'range', symbol-range-json(record))
+      save item
+        json-set item
+          'selectionRange'
+          make-range-json
+            bind start-line, record.name-line
+            bind start-character, record.name-column
+            bind end-line, record.name-line
+            bind end-character, add(record.name-column, record.name-length)
+      save item, json-set(item, 'data', data)
+      flex items, json-array()
+
+      back json-push(items, item)
+
+task provide-incoming-calls
+  take server, like native-lsp
+  take item, like dynamic
+  like dynamic
+  mark private
+
+  flex calls, json-array()
+
+  fork test, not(json-is-object(item))
+    hold back calls
+
+  firm target-name, optional-text-field(item, 'name')
+  firm target-uri, optional-text-field(item, 'uri')
+
+  fork test, is-equal(target-name, '')
+    hold back calls
+
+  sift lookup-or-load-document(server, target-uri)
+    case none
+      back calls
+
+    case some
+      link primary
+
+      walk collect-workspace-documents(server, primary)
+        take candidate
+        analyze-document(server, candidate)
+
+        walk candidate.symbols
+          take caller, like lsp-symbol-record
+
+          fork test
+            and
+              is-equal(caller.owner, '')
+              or(is-equal(caller.kind, 'task'), is-equal(caller.kind, 'rule'))
+              not(and(is-equal(candidate.uri, target-uri), is-equal(caller.name, target-name)))
+            hold
+              flex from-ranges, json-array()
+              flex hit-count, 0
+
+              walk find-word-occurrences-in-document(candidate, target-name)
+                take range-json
+                firm start-obj, json-field(range-json, 'start')
+                firm hit-line, optional-number-field(start-obj, 'line', -1)
+
+                fork test
+                  and
+                    is-minimum(hit-line, caller.start-line)
+                    is-maximum(hit-line, caller.end-line)
+                  hold
+                    save from-ranges, json-push(from-ranges, range-json)
+                    save hit-count, add(hit-count, 1)
+
+              fork test, is-above(hit-count, 0)
+                hold
+                  flex from-item, json-object()
+                  save from-item, json-set(from-item, 'name', json-text(caller.name))
+                  save from-item, json-set(from-item, 'kind', json-number(12))
+                  save from-item, json-set(from-item, 'uri', json-text(candidate.uri))
+                  save from-item
+                    json-set(from-item, 'range', symbol-range-json(caller))
+                  save from-item
+                    json-set from-item
+                      'selectionRange'
+                      make-range-json
+                        bind start-line, caller.name-line
+                        bind start-character, caller.name-column
+                        bind end-line, caller.name-line
+                        bind end-character, add(caller.name-column, caller.name-length)
+                  flex entry, json-object()
+                  save entry, json-set(entry, 'from', from-item)
+                  save entry, json-set(entry, 'fromRanges', from-ranges)
+                  save calls, json-push(calls, entry)
+
+  back calls
+
+task provide-outgoing-calls
+  take server, like native-lsp
+  take item, like dynamic
+  like dynamic
+  mark private
+
+  flex calls, json-array()
+
+  fork test, not(json-is-object(item))
+    hold back calls
+
+  firm caller-name, optional-text-field(item, 'name')
+  firm caller-uri, optional-text-field(item, 'uri')
+
+  sift lookup-or-load-document(server, caller-uri)
+    case none
+      back calls
+
+    case some
+      link primary
+      analyze-document(server, primary)
+
+      flex caller-start, -1
+      flex caller-end, -1
+
+      walk primary.symbols
+        take record, like lsp-symbol-record
+
+        fork test
+          and
+            is-equal(record.owner, '')
+            is-equal(record.name, caller-name)
+          hold
+            save caller-start, record.start-line
+            save caller-end, record.end-line
+
+            halt
+
+      fork test, is-below(caller-start, 0)
+        hold back calls
+
+      walk collect-workspace-documents(server, primary)
+        take candidate
+        analyze-document(server, candidate)
+
+        walk candidate.symbols
+          take callee, like lsp-symbol-record
+
+          fork test
+            and
+              is-equal(callee.owner, '')
+              or(is-equal(callee.kind, 'task'), is-equal(callee.kind, 'rule'))
+              is-unequal(callee.name, caller-name)
+            hold
+              flex from-ranges, json-array()
+              flex hit-count, 0
+
+              walk find-word-occurrences-in-document(primary, callee.name)
+                take range-json
+                firm start-obj, json-field(range-json, 'start')
+                firm hit-line, optional-number-field(start-obj, 'line', -1)
+
+                fork test
+                  and
+                    is-above(hit-line, caller-start)
+                    is-maximum(hit-line, caller-end)
+                  hold
+                    save from-ranges, json-push(from-ranges, range-json)
+                    save hit-count, add(hit-count, 1)
+
+              fork test, is-above(hit-count, 0)
+                hold
+                  flex to-item, json-object()
+                  save to-item, json-set(to-item, 'name', json-text(callee.name))
+                  save to-item, json-set(to-item, 'kind', json-number(12))
+                  save to-item, json-set(to-item, 'uri', json-text(candidate.uri))
+                  save to-item, json-set(to-item, 'range', symbol-range-json(callee))
+                  save to-item
+                    json-set to-item
+                      'selectionRange'
+                      make-range-json
+                        bind start-line, callee.name-line
+                        bind start-character, callee.name-column
+                        bind end-line, callee.name-line
+                        bind end-character, add(callee.name-column, callee.name-length)
+                  flex entry, json-object()
+                  save entry, json-set(entry, 'to', to-item)
+                  save entry, json-set(entry, 'fromRanges', from-ranges)
+                  save calls, json-push(calls, entry)
+
+  back calls
 
 task symbol-kind-to-lsp-number
   take kind, like text
@@ -2413,8 +3660,11 @@ task term-keywords-list
   keywords.push('like')
   keywords.push('link')
   keywords.push('case')
+  keywords.push('firm')
+  keywords.push('flex')
   keywords.push('save')
   keywords.push('host')
+  keywords.push('rest')
   keywords.push('back')
   keywords.push('send')
   keywords.push('fork')
@@ -3082,10 +4332,10 @@ task sort-semantic-tokens
 
   back sorted
 
-task provide-semantic-tokens
+task compute-semantic-token-numbers
   take server, like native-lsp
   take document, like lsp-document
-  like dynamic
+  like list, like number
   mark private
 
   analyze-document(server, document)
@@ -3106,7 +4356,8 @@ task provide-semantic-tokens
             bind token-modifier, 1
 
   flex sorted, sort-semantic-tokens(raw-tokens)
-  flex encoded, json-array()
+  flex numbers, like list, like number
+    make list
   flex previous-line, 0
   flex previous-character, 0
 
@@ -3124,16 +4375,128 @@ task provide-semantic-tokens
         is-minimum(delta-line, 0)
         is-minimum(delta-character, 0)
       hold
-        save encoded, json-push(encoded, json-number(to-decimal(delta-line)))
-        save encoded, json-push(encoded, json-number(to-decimal(delta-character)))
-        save encoded, json-push(encoded, json-number(to-decimal(entry.length)))
-        save encoded, json-push(encoded, json-number(to-decimal(entry.token-type)))
-        save encoded, json-push(encoded, json-number(to-decimal(entry.token-modifier)))
+        numbers.push(delta-line)
+        numbers.push(delta-character)
+        numbers.push(entry.length)
+        numbers.push(entry.token-type)
+        numbers.push(entry.token-modifier)
+
         save previous-line, entry.line
         save previous-character, entry.character
 
+  back numbers
+
+task number-list-to-json
+  take values, like list, like number
+  like dynamic
+  mark private
+
+  flex array, json-array()
+
+  walk values
+    take number-value
+    save array, json-push(array, json-number(to-decimal(number-value)))
+
+  back array
+
+task provide-semantic-tokens
+  take server, like native-lsp
+  take document, like lsp-document
+  like dynamic
+  mark private
+
+  firm numbers, compute-semantic-token-numbers(server, document)
+  save server.token-counter, add(server.token-counter, 1)
+  firm result-id, '{server.token-counter}'
+
+  save document.last-token-id, result-id
+  save document.last-tokens, numbers
   flex result, json-object()
-  back json-set(result, 'data', encoded)
+  save result, json-set(result, 'resultId', json-text(result-id))
+
+  back json-set(result, 'data', number-list-to-json(numbers))
+
+task provide-semantic-tokens-delta
+  take server, like native-lsp
+  take document, like lsp-document
+  take previous-result-id, like text
+  like dynamic
+  mark private
+
+  firm after, compute-semantic-token-numbers(server, document)
+  firm previous-id, document.last-token-id
+  firm before, document.last-tokens
+  save server.token-counter, add(server.token-counter, 1)
+  firm next-id, '{server.token-counter}'
+
+  save document.last-token-id, next-id
+  save document.last-tokens, after
+
+  fork test
+    and
+      is-unequal(previous-id, '')
+      is-equal(previous-id, previous-result-id)
+    hold
+      flex start, 0
+
+      walk test
+        hook test
+          and
+            is-below(start, before.length)
+            is-below(start, after.length)
+            is-equal(get(before, start), get(after, start))
+        hook hold
+          save start, add(start, 1)
+
+      flex edits, json-array()
+
+      fork test
+        not
+          and(is-equal(start, before.length), is-equal(start, after.length))
+        hold
+          flex end-before, before.length
+          flex end-after, after.length
+
+          walk test
+            hook test
+              and
+                is-above(end-before, start)
+                is-above(end-after, start)
+                is-equal(get(before, subtract(end-before, 1)), get(after, subtract(end-after, 1)))
+            hook hold
+              save end-before, subtract(end-before, 1)
+              save end-after, subtract(end-after, 1)
+
+          flex inserted, like list, like number
+            make list
+          flex cursor, start
+
+          walk test
+            hook test, is-below(cursor, end-after)
+            hook hold
+              inserted.push(get(after, cursor))
+
+              save cursor, add(cursor, 1)
+
+          flex edit-object, json-object()
+          save edit-object
+            json-set(edit-object, 'start', json-number(to-decimal(start)))
+          save edit-object
+            json-set edit-object
+              'deleteCount'
+              json-number(to-decimal(subtract(end-before, start)))
+          save edit-object, json-set(edit-object, 'data', number-list-to-json(inserted))
+          save edits, json-push(edits, edit-object)
+
+      flex delta-result, json-object()
+      save delta-result, json-set(delta-result, 'resultId', json-text(next-id))
+
+      back json-set(delta-result, 'edits', edits)
+
+  flex full-result, json-object()
+  save full-result, json-set(full-result, 'resultId', json-text(next-id))
+
+  back json-set(full-result, 'data', number-list-to-json(after))
 
 task provide-code-actions
   take server, like native-lsp
@@ -3339,13 +4702,75 @@ task provide-proof-state
                       miss
                         save solved-count, add(solved-count, 1)
 
+            flex gutter-badge, '○ open'
+
+            fork test, is-equal(status, 'proved')
+              hold
+                save gutter-badge, '✓ proved'
+              miss
+                fork test, is-equal(status, 'refuted')
+                  hold
+                    save gutter-badge, '✗ refuted'
+
             flex goal-json, json-object()
             save goal-json, json-set(goal-json, 'name', json-text(name))
             save goal-json, json-set(goal-json, 'status', json-text(status))
+            save goal-json, json-set(goal-json, 'gutter', json-text(gutter-badge))
 
             fork test, is-unequal(detail, '')
               hold
                 save goal-json, json-set(goal-json, 'detail', json-text(detail))
+
+            fork test, starts-with(detail, 'this rule is FALSE: at ')
+              hold
+                flex tail, substring(detail, 23)
+                firm stop-paren, index-of(tail, ' (')
+
+                fork test, is-minimum(stop-paren, 0)
+                  hold
+                    save tail, substring(tail, 0, stop-paren)
+
+                firm stop-newline, index-of(tail, '\n')
+
+                fork test, is-minimum(stop-newline, 0)
+                  hold
+                    save tail, substring(tail, 0, stop-newline)
+
+                flex bindings-json, json-array()
+                flex plain-parts, make list
+
+                walk split(tail, ',')
+                  take chunk
+                  firm trimmed-chunk, trim(chunk)
+                  firm equals-at, index-of(trimmed-chunk, '=')
+
+                  fork test, is-above(equals-at, 0)
+                    hold
+                      firm variable-name, trim(substring(trimmed-chunk, 0, equals-at))
+                      firm variable-value
+                        trim(substring(trimmed-chunk, add(equals-at, 1)))
+
+                      fork test
+                        and
+                          is-unequal(variable-name, '')
+                          is-unequal(variable-value, '')
+                        hold
+                          flex binding-json, json-object()
+                          save binding-json
+                            json-set(binding-json, 'variable', json-text(variable-name))
+                          save binding-json
+                            json-set(binding-json, 'value', json-text(variable-value))
+                          save bindings-json, json-push(bindings-json, binding-json)
+
+                          plain-parts.push('{variable-name} = {variable-value}')
+
+                fork test, is-above(plain-parts.length, 0)
+                  hold
+                    save goal-json, json-set(goal-json, 'counterexample', bindings-json)
+                    save goal-json
+                      json-set goal-json
+                        'explanation'
+                        json-text('Rule "{name}" fails when {join(plain-parts, ', ')}.')
 
             save goal-json, json-set(goal-json, 'range', span-to-range-json(span))
             save goals, json-push(goals, goal-json)
@@ -3443,20 +4868,38 @@ task build-initialize-result
   flex legend, json-object()
   save legend, json-set(legend, 'tokenTypes', text-list-to-json(token-types))
   save legend, json-set(legend, 'tokenModifiers', text-list-to-json(token-modifiers))
+  flex delta-options, json-object()
+  save delta-options, json-set(delta-options, 'delta', json-boolean(true))
   flex semantic-tokens-options, json-object()
   save semantic-tokens-options, json-set(semantic-tokens-options, 'legend', legend)
-  save semantic-tokens-options
-    json-set(semantic-tokens-options, 'full', json-boolean(true))
+  save semantic-tokens-options, json-set(semantic-tokens-options, 'full', delta-options)
+  flex signature-triggers, make list
+
+  signature-triggers.push(' ')
+  signature-triggers.push('(')
+  signature-triggers.push(',')
+
+  flex signature-help-options, json-object()
+  save signature-help-options
+    json-set signature-help-options
+      'triggerCharacters'
+      text-list-to-json(signature-triggers)
+  flex rename-options, json-object()
+  save rename-options, json-set(rename-options, 'prepareProvider', json-boolean(true))
+  flex code-lens-options, json-object()
+  save code-lens-options
+    json-set(code-lens-options, 'resolveProvider', json-boolean(false))
   flex action-kinds, make list
 
   action-kinds.push('quickfix')
+  action-kinds.push('source.fixAll')
 
   flex code-action-options, json-object()
   save code-action-options
     json-set(code-action-options, 'codeActionKinds', text-list-to-json(action-kinds))
   flex diagnostic-options, json-object()
   save diagnostic-options
-    json-set(diagnostic-options, 'interFileDependencies', json-boolean(false))
+    json-set(diagnostic-options, 'interFileDependencies', json-boolean(true))
   save diagnostic-options
     json-set(diagnostic-options, 'workspaceDiagnostics', json-boolean(false))
   flex capabilities, json-object()
@@ -3465,7 +4908,24 @@ task build-initialize-result
   save capabilities, json-set(capabilities, 'hoverProvider', json-boolean(true))
   save capabilities, json-set(capabilities, 'definitionProvider', json-boolean(true))
   save capabilities
+    json-set(capabilities, 'typeDefinitionProvider', json-boolean(true))
+  save capabilities
+    json-set(capabilities, 'implementationProvider', json-boolean(true))
+  save capabilities, json-set(capabilities, 'referencesProvider', json-boolean(true))
+  save capabilities, json-set(capabilities, 'renameProvider', rename-options)
+  save capabilities
+    json-set(capabilities, 'documentHighlightProvider', json-boolean(true))
+  save capabilities
     json-set(capabilities, 'documentSymbolProvider', json-boolean(true))
+  save capabilities
+    json-set(capabilities, 'workspaceSymbolProvider', json-boolean(true))
+  save capabilities, json-set(capabilities, 'foldingRangeProvider', json-boolean(true))
+  save capabilities
+    json-set(capabilities, 'selectionRangeProvider', json-boolean(true))
+  save capabilities
+    json-set(capabilities, 'signatureHelpProvider', signature-help-options)
+  save capabilities, json-set(capabilities, 'codeLensProvider', code-lens-options)
+  save capabilities, json-set(capabilities, 'callHierarchyProvider', json-boolean(true))
   save capabilities, json-set(capabilities, 'completionProvider', completion-options)
   save capabilities
     json-set(capabilities, 'documentFormattingProvider', json-boolean(true))
@@ -3642,9 +5102,15 @@ task handle-did-change
 
               save index, add(index, 1)
 
+  save document.revision, add(document.revision, 1)
   save document.analyzed, false
 
-  outgoing.push(publish-diagnostics-message(server, document))
+  fork test, is-equal(server.configuration.debounce-milliseconds, 0)
+    hold
+      outgoing.push(publish-diagnostics-message(server, document))
+
+      save document.analyzed-revision, document.revision
+
   back outgoing
 
 task handle-did-save
@@ -3745,7 +5211,14 @@ task handle-did-change-configuration
                       'enable'
                       configuration.format-enable
 
-  walk server.documents.keys()
+              fork test, json-has-key(term-settings, 'debounceMs')
+                hold
+                  save configuration.debounce-milliseconds
+                    optional-number-field term-settings
+                      'debounceMs'
+                      configuration.debounce-milliseconds
+
+  walk keys(server.documents)
     take uri
     flex document, server.documents.get(uri)
     save document.analyzed, false
@@ -3946,6 +5419,263 @@ task handle-lsp-message
             outgoing.push(json-rpc-result(request-id, json-null()))
 
         back outgoing
+    fork test, is-equal(method, 'textDocument/typeDefinition')
+      hold
+        flex line-number, 0
+        flex character, 0
+
+        fork test, json-has-key(parameters, 'position')
+          hold
+            flex cursor, json-field(parameters, 'position')
+            save line-number, optional-number-field(cursor, 'line', 0)
+            save character, optional-number-field(cursor, 'character', 0)
+
+        sift lookup-or-load-document(server, uri)
+          case some
+            link document
+            outgoing.push
+              json-rpc-result request-id
+                provide-type-definition(server, document, line-number, character)
+          case none
+            outgoing.push(json-rpc-result(request-id, json-null()))
+
+        back outgoing
+    fork test, is-equal(method, 'textDocument/implementation')
+      hold
+        flex line-number, 0
+        flex character, 0
+
+        fork test, json-has-key(parameters, 'position')
+          hold
+            flex cursor, json-field(parameters, 'position')
+            save line-number, optional-number-field(cursor, 'line', 0)
+            save character, optional-number-field(cursor, 'character', 0)
+
+        sift lookup-or-load-document(server, uri)
+          case some
+            link document
+            outgoing.push
+              json-rpc-result request-id
+                provide-implementation(server, document, line-number, character)
+          case none
+            outgoing.push(json-rpc-result(request-id, json-array()))
+
+        back outgoing
+    fork test, is-equal(method, 'textDocument/references')
+      hold
+        flex line-number, 0
+        flex character, 0
+        flex include-declaration, true
+
+        fork test, json-has-key(parameters, 'position')
+          hold
+            flex cursor, json-field(parameters, 'position')
+            save line-number, optional-number-field(cursor, 'line', 0)
+            save character, optional-number-field(cursor, 'character', 0)
+
+        fork test, json-has-key(parameters, 'context')
+          hold
+            flex context-object, json-field(parameters, 'context')
+            save include-declaration
+              optional-boolean-field(context-object, 'includeDeclaration', true)
+
+        sift lookup-or-load-document(server, uri)
+          case some
+            link document
+            outgoing.push
+              json-rpc-result request-id
+                provide-references server
+                  document
+                  line-number
+                  character
+                  include-declaration
+
+          case none
+            outgoing.push(json-rpc-result(request-id, json-array()))
+
+        back outgoing
+    fork test, is-equal(method, 'textDocument/prepareRename')
+      hold
+        flex line-number, 0
+        flex character, 0
+
+        fork test, json-has-key(parameters, 'position')
+          hold
+            flex cursor, json-field(parameters, 'position')
+            save line-number, optional-number-field(cursor, 'line', 0)
+            save character, optional-number-field(cursor, 'character', 0)
+
+        sift lookup-or-load-document(server, uri)
+          case some
+            link document
+            outgoing.push
+              json-rpc-result request-id
+                provide-prepare-rename(server, document, line-number, character)
+          case none
+            outgoing.push(json-rpc-result(request-id, json-null()))
+
+        back outgoing
+    fork test, is-equal(method, 'textDocument/rename')
+      hold
+        firm new-name, optional-text-field(parameters, 'newName')
+
+        fork test, not(is-valid-term-identifier(new-name))
+          hold
+            outgoing.push
+              json-rpc-error request-id
+                -32602
+                'newName must be a Term name (letters, digits and dashes, starting with a letter)'
+
+            back outgoing
+
+        flex line-number, 0
+        flex character, 0
+
+        fork test, json-has-key(parameters, 'position')
+          hold
+            flex cursor, json-field(parameters, 'position')
+            save line-number, optional-number-field(cursor, 'line', 0)
+            save character, optional-number-field(cursor, 'character', 0)
+
+        sift lookup-or-load-document(server, uri)
+          case some
+            link document
+            outgoing.push
+              json-rpc-result request-id
+                provide-rename(server, document, line-number, character, new-name)
+          case none
+            outgoing.push(json-rpc-result(request-id, json-null()))
+
+        back outgoing
+    fork test, is-equal(method, 'textDocument/documentHighlight')
+      hold
+        flex line-number, 0
+        flex character, 0
+
+        fork test, json-has-key(parameters, 'position')
+          hold
+            flex cursor, json-field(parameters, 'position')
+            save line-number, optional-number-field(cursor, 'line', 0)
+            save character, optional-number-field(cursor, 'character', 0)
+
+        sift lookup-or-load-document(server, uri)
+          case some
+            link document
+            outgoing.push
+              json-rpc-result request-id
+                provide-document-highlight(server, document, line-number, character)
+          case none
+            outgoing.push(json-rpc-result(request-id, json-array()))
+
+        back outgoing
+    fork test, is-equal(method, 'workspace/symbol')
+      hold
+        firm query, optional-text-field(parameters, 'query')
+
+        outgoing.push
+          json-rpc-result(request-id, provide-workspace-symbol(server, query))
+
+        back outgoing
+    fork test, is-equal(method, 'textDocument/signatureHelp')
+      hold
+        flex line-number, 0
+        flex character, 0
+
+        fork test, json-has-key(parameters, 'position')
+          hold
+            flex cursor, json-field(parameters, 'position')
+            save line-number, optional-number-field(cursor, 'line', 0)
+            save character, optional-number-field(cursor, 'character', 0)
+
+        sift lookup-or-load-document(server, uri)
+          case some
+            link document
+            outgoing.push
+              json-rpc-result request-id
+                provide-signature-help(server, document, line-number, character)
+          case none
+            outgoing.push(json-rpc-result(request-id, json-null()))
+
+        back outgoing
+    fork test, is-equal(method, 'textDocument/foldingRange')
+      hold
+        sift lookup-or-load-document(server, uri)
+          case some
+            link document
+            outgoing.push(json-rpc-result(request-id, provide-folding-range(document)))
+          case none
+            outgoing.push(json-rpc-result(request-id, json-array()))
+
+        back outgoing
+    fork test, is-equal(method, 'textDocument/selectionRange')
+      hold
+        flex positions, json-array()
+
+        fork test, json-has-key(parameters, 'positions')
+          hold
+            save positions, json-field(parameters, 'positions')
+
+        sift lookup-or-load-document(server, uri)
+          case some
+            link document
+            outgoing.push
+              json-rpc-result(request-id, provide-selection-range(server, document, positions))
+          case none
+            outgoing.push(json-rpc-result(request-id, json-array()))
+
+        back outgoing
+    fork test, is-equal(method, 'textDocument/codeLens')
+      hold
+        sift lookup-or-load-document(server, uri)
+          case some
+            link document
+            outgoing.push
+              json-rpc-result(request-id, provide-code-lens(server, document))
+          case none
+            outgoing.push(json-rpc-result(request-id, json-array()))
+
+        back outgoing
+    fork test, is-equal(method, 'textDocument/prepareCallHierarchy')
+      hold
+        flex line-number, 0
+        flex character, 0
+
+        fork test, json-has-key(parameters, 'position')
+          hold
+            flex cursor, json-field(parameters, 'position')
+            save line-number, optional-number-field(cursor, 'line', 0)
+            save character, optional-number-field(cursor, 'character', 0)
+
+        sift lookup-or-load-document(server, uri)
+          case some
+            link document
+            outgoing.push
+              json-rpc-result request-id
+                provide-prepare-call-hierarchy(server, document, line-number, character)
+          case none
+            outgoing.push(json-rpc-result(request-id, json-null()))
+
+        back outgoing
+    fork test, is-equal(method, 'callHierarchy/incomingCalls')
+      hold
+        flex item, json-object()
+
+        fork test, json-has-key(parameters, 'item')
+          hold
+            save item, json-field(parameters, 'item')
+
+        outgoing.push(json-rpc-result(request-id, provide-incoming-calls(server, item)))
+        back outgoing
+    fork test, is-equal(method, 'callHierarchy/outgoingCalls')
+      hold
+        flex item, json-object()
+
+        fork test, json-has-key(parameters, 'item')
+          hold
+            save item, json-field(parameters, 'item')
+
+        outgoing.push(json-rpc-result(request-id, provide-outgoing-calls(server, item)))
+        back outgoing
     fork test, is-equal(method, 'textDocument/documentSymbol')
       hold
         sift lookup-or-load-document(server, uri)
@@ -4034,6 +5764,23 @@ task handle-lsp-message
             save empty-tokens, json-set(empty-tokens, 'data', json-array())
 
             outgoing.push(json-rpc-result(request-id, empty-tokens))
+
+        back outgoing
+    fork test, is-equal(method, 'textDocument/semanticTokens/full/delta')
+      hold
+        firm previous-id, optional-text-field(parameters, 'previousResultId')
+
+        sift lookup-or-load-document(server, uri)
+          case some
+            link document
+            outgoing.push
+              json-rpc-result request-id
+                provide-semantic-tokens-delta(server, document, previous-id)
+          case none
+            flex empty-delta, json-object()
+            save empty-delta, json-set(empty-delta, 'data', json-array())
+
+            outgoing.push(json-rpc-result(request-id, empty-delta))
 
         back outgoing
     fork test, is-equal(method, 'textDocument/codeAction')

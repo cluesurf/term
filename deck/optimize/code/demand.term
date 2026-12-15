@@ -1,0 +1,504 @@
+# Backward demand-driven compilation and representation-conversion
+# cancellation.
+#
+# Implements Layer 4 demand analysis and representation fusion:
+#
+# - Tracks the minimal downstream observation (`exists`, `count`,
+#   `first`, `selected-fields`, `full`) and pushes projections backward
+#   into producers (`decode-json`, `parse-record`, `sort`, `map`) to
+#   skip unused fields and eliminate dead stages.
+# - Cancels adjacent inverse lossless representation conversions
+#   (`bytes <-> list<number> <-> text`, `json <-> data`,
+#   `list<number> <-> walk`) while refusing to drop lossy conversions.
+mark stable
+
+load @term/base/hash
+  find get, name hash-get
+  find hash
+  find keys
+
+load @term/base/list
+  find contains
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+# Minimal downstream demand imposed by consumers on a producer node.
+form demand-kind
+  case exists
+  case count
+  case first
+  case selected-fields
+    link field-names, like list, like text
+  case full
+
+# Producer or transformer node inside a demand propagation pipeline.
+form demand-node
+  link node-identifier, like text
+  link operation-kind, like text
+  link input-identifier, like maybe, like text
+  link available-fields, like list, like text
+  link referenced-fields, like list, like text
+  link is-pure, like boolean
+
+# Output of backward demand propagation across a pipeline.
+form demand-result
+  link node-demands
+    like hash
+      like text
+      like demand-kind
+  link eliminated-operations, like list, like text
+  link skipped-fields-by-node
+    like hash
+      like text
+      like list, like text
+
+# Data representation kind tracked by conversion cancellation.
+form representation-kind
+  case bytes-representation
+  case number-list-representation
+  case text-representation
+  case json-representation
+  case data-representation
+  case walk-representation
+
+# Single representation conversion step in a pipeline.
+form conversion-step
+  link step-identifier, like text
+  link from-representation, like representation-kind
+  link to-representation, like representation-kind
+  link is-lossless, like boolean
+  link preserves-validation, like boolean
+
+# Ordered sequence of representation conversions applied to a value.
+form conversion-chain
+  link steps, like list, like conversion-step
+
+# Outcome of canceling lossless inverse conversion pairs in a chain.
+form cancellation-report
+  link remaining-steps, like list, like conversion-step
+  link cancelled-step-identifiers, like list, like text
+  link cancelled-pair-count, like number
+  link is-identity, like boolean
+
+# Return true when two representation kinds are identical.
+task is-same-representation
+  take left, like representation-kind
+  take right, like representation-kind
+  like boolean
+
+  sift left
+    case bytes-representation
+      sift right
+        case bytes-representation
+          back true
+        miss
+          back false
+    case number-list-representation
+      sift right
+        case number-list-representation
+          back true
+        miss
+          back false
+    case text-representation
+      sift right
+        case text-representation
+          back true
+        miss
+          back false
+    case json-representation
+      sift right
+        case json-representation
+          back true
+        miss
+          back false
+    case data-representation
+      sift right
+        case data-representation
+          back true
+        miss
+          back false
+    case walk-representation
+      sift right
+        case walk-representation
+          back true
+        miss
+          back false
+
+# Merge two unique text lists preserving first-seen order.
+task union-field-lists, mark private
+  take left, like list, like text
+  take right, like list, like text
+  like list, like text
+
+  flex merged, make list
+
+  walk left
+    take name
+    fork test
+      hook test, not(contains(merged, name))
+      hold
+        merged.push(name)
+
+  walk right
+    take name
+    fork test
+      hook test, not(contains(merged, name))
+      hold
+        merged.push(name)
+
+  back merged
+
+# Compute the least upper bound (join) of two downstream demands.
+task merge-demands
+  take left, like demand-kind
+  take right, like demand-kind
+  like demand-kind
+
+  sift left
+    case full
+      back make full
+    case exists
+      back right
+    case count
+      sift right
+        case exists
+          back make count
+        case count
+          back make count
+        miss
+          back right
+    case first
+      sift right
+        case exists
+          back make first
+        case first
+          back make first
+        case count
+          back make full
+        miss
+          back right
+    case selected-fields
+      link field-names, name left-fields
+      sift right
+        case full
+          back make full
+        case selected-fields
+          link field-names, name right-fields
+          back
+            make selected-fields
+              bind field-names, union-field-lists(left-fields, right-fields)
+        case exists
+          back
+            make selected-fields
+              bind field-names, left-fields
+        case count
+          back
+            make selected-fields
+              bind field-names, left-fields
+        case first
+          back
+            make selected-fields
+              bind field-names, left-fields
+
+# Compute the demand placed on `node`'s input given `outgoing-demand`.
+task input-demand-for-node, mark private
+  take node, like demand-node
+  take outgoing-demand, like demand-kind
+  like demand-kind
+
+  fork test
+    hook test, is-equal(node.operation-kind, 'is-empty')
+    hold back make exists
+
+  fork test
+    hook test, is-equal(node.operation-kind, 'count')
+    hold back make count
+
+  fork test
+    hook test, is-equal(node.operation-kind, 'head')
+    hold back make first
+
+  fork test
+    hook test, is-equal(node.operation-kind, 'project')
+    hold
+      sift outgoing-demand
+        case exists
+          back make exists
+        case count
+          back make count
+        case selected-fields
+          back
+            make selected-fields
+              bind field-names, union-field-lists(node.referenced-fields, field-names)
+        miss
+          back
+            make selected-fields
+              bind field-names, node.referenced-fields
+
+  fork test
+    hook test, is-equal(node.operation-kind, 'sort')
+    hold
+      sift outgoing-demand
+        case exists
+          back make exists
+        case count
+          back make count
+        miss
+          back make full
+
+  fork test
+    hook test, is-equal(node.operation-kind, 'map')
+    hold
+      sift outgoing-demand
+        case exists
+          fork test
+            hook test, node.is-pure
+            hold back make exists
+            miss back make full
+        case count
+          fork test
+            hook test, node.is-pure
+            hold back make count
+            miss back make full
+        case selected-fields
+          fork test
+            hook test, is-above(node.referenced-fields.length, 0)
+            hold
+              back
+                make selected-fields
+                  bind field-names, union-field-lists(node.referenced-fields, field-names)
+            miss
+              back
+                make selected-fields
+                  bind field-names, field-names
+        miss
+          back outgoing-demand
+
+  back outgoing-demand
+
+# Return true when `node` becomes completely dead under `outgoing-demand`.
+task is-eliminable-under-demand, mark private
+  take node, like demand-node
+  take outgoing-demand, like demand-kind
+  like boolean
+
+  fork test
+    hook test, not(node.is-pure)
+    hold back false
+
+  fork test
+    hook test
+      or
+        is-equal(node.operation-kind, 'sort')
+        is-equal(node.operation-kind, 'map')
+    hold
+      sift outgoing-demand
+        case exists
+          back true
+        case count
+          back true
+        miss
+          back false
+
+  back false
+
+# Compute skipped fields when a schema-guided decoder (`decode-json` or
+# `parse-record`) is only queried for `selected-fields`.
+task compute-skipped-fields, mark private
+  take node, like demand-node
+  take outgoing-demand, like demand-kind
+  like list, like text
+
+  fork test
+    hook test
+      and
+        is-unequal(node.operation-kind, 'decode-json')
+        is-unequal(node.operation-kind, 'parse-record')
+    hold back make list
+
+  sift outgoing-demand
+    case selected-fields
+      firm needed-fields, field-names
+      flex skipped, make list
+
+      walk node.available-fields
+        take available-field
+        fork test
+          hook test, not(contains(needed-fields, available-field))
+          hold
+            skipped.push(available-field)
+
+      back skipped
+    miss
+      back make list
+
+# Record merged demand for `node-identifier` into `demands`.
+task record-node-demand, mark private
+  take demands
+    like hash
+      like text
+      like demand-kind
+  take node-identifier, like text
+  take incoming-demand, like demand-kind
+  like hash
+    like text
+    like demand-kind
+
+  firm existing, hash-get(demands, node-identifier)
+
+  sift existing
+    case some
+      demands.set(node-identifier, merge-demands(value, incoming-demand))
+    case none
+      demands.set(node-identifier, incoming-demand)
+
+  back demands
+
+# Propagate downstream demand backward through a topologically ordered
+# producer-to-consumer pipeline (`nodes`), recording per-node demands,
+# eliminated dead operations, and skipped fields for demand codecs.
+task propagate-backward-demand
+  take nodes, like list, like demand-node
+  take entry-node-identifier, like text
+  take entry-demand, like demand-kind
+  like demand-result
+
+  flex demands
+    like hash
+      like text
+      like demand-kind
+    make hash
+  flex eliminated, make list
+  flex skipped-by-node
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  save demands
+    record-node-demand
+      bind demands, demands
+      bind node-identifier, entry-node-identifier
+      bind incoming-demand, entry-demand
+
+  flex reverse-index, subtract(nodes.length, 1)
+
+  walk test
+    hook test, is-minimum(reverse-index, 0)
+    hook hold
+      firm node, get(nodes, reverse-index)
+      firm current-demand, hash-get(demands, node.node-identifier)
+
+      sift current-demand
+        case some
+          link value, name active-demand
+          fork test
+            hook test, is-eliminable-under-demand(node, active-demand)
+            hold
+              eliminated.push(node.node-identifier)
+
+          firm skipped, compute-skipped-fields(node, active-demand)
+
+          fork test
+            hook test, is-above(skipped.length, 0)
+            hold
+              skipped-by-node.set(node.node-identifier, skipped)
+
+          firm propagated, input-demand-for-node(node, active-demand)
+
+          sift node.input-identifier
+            case some
+              link value, name upstream-identifier
+              save demands
+                record-node-demand
+                  bind demands, demands
+                  bind node-identifier, upstream-identifier
+                  bind incoming-demand, propagated
+            case none
+              save demands, demands
+        case none
+          save demands, demands
+
+      save reverse-index, subtract(reverse-index, 1)
+
+  back
+    make demand-result
+      bind node-demands, demands
+      bind eliminated-operations, eliminated
+      bind skipped-fields-by-node, skipped-by-node
+
+# Count how many nodes in `result` received a recorded demand.
+task demanded-node-count
+  take result-record, like demand-result
+  like number
+
+  firm all-keys, keys(result-record.node-demands)
+
+  back all-keys.length
+
+# Return true when two adjacent conversion steps are exact lossless
+# inverses (`A -> B` followed by `B -> A`) and safe to cancel.
+task can-cancel-pair, mark private
+  take first-step, like conversion-step
+  take second-step, like conversion-step
+  like boolean
+
+  back
+    and
+      first-step.is-lossless
+      second-step.is-lossless
+      first-step.preserves-validation
+      second-step.preserves-validation
+      is-same-representation(first-step.to-representation, second-step.from-representation)
+      is-same-representation(first-step.from-representation, second-step.to-representation)
+
+# Cancel redundant lossless self-conversions and adjacent inverse pairs
+# across `chain` (such as `bytes <-> list<number> <-> text` and
+# `json <-> data`) until reaching a fixpoint. Never drops lossy or
+# validation-changing conversions.
+task cancel-representation-conversions
+  take chain, like conversion-chain
+  like cancellation-report
+
+  flex stack, make list
+  flex cancelled-identifiers, make list
+  flex pair-count, 0
+
+  walk chain.steps
+    take step
+    firm is-noop
+      and
+        step.is-lossless
+        step.preserves-validation
+        is-same-representation(step.from-representation, step.to-representation)
+
+    fork test
+      hook test, is-noop
+      hold
+        cancelled-identifiers.push(step.step-identifier)
+      miss
+        fork test
+          hook test, is-above(stack.length, 0)
+          hold
+            firm previous, get(stack, subtract(stack.length, 1))
+            fork test
+              hook test, can-cancel-pair(previous, step)
+              hold
+                stack.pop()
+                cancelled-identifiers.push(previous.step-identifier)
+                cancelled-identifiers.push(step.step-identifier)
+                save pair-count, add(pair-count, 1)
+              miss
+                stack.push(step)
+          miss
+            stack.push(step)
+
+  back
+    make cancellation-report
+      bind remaining-steps, stack
+      bind cancelled-step-identifiers, cancelled-identifiers
+      bind cancelled-pair-count, pair-count
+      bind is-identity, is-equal(stack.length, 0)

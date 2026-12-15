@@ -348,11 +348,45 @@ task has-escaped-brace
 # next: three round trips for one sitting's work. The lexer
 # knows how to carry on past every error it can raise, so it
 # does.
+# Normalize CRLF line endings and strip a leading UTF-8 BOM
+# (`U+FEFF`) so line-based scanning and block scopes behave
+# identically across LF and CRLF sources.
+task normalize-source-lines
+  take content, like text
+  like list, like text
+  mark private
+
+  flex raw-lines, split(content, '\n')
+  flex out, make list
+  flex index, 0
+
+  walk raw-lines
+    take raw-line
+    flex cleaned, raw-line
+
+    fork test, is-equal(index, 0)
+      hold
+        flex head-runes, to-runes(cleaned)
+
+        fork test, and(is-above(head-runes.length, 0), is-equal(get(head-runes, 0), 65279))
+          hold
+            save cleaned, from-runes(head-runes.slice(1))
+
+    fork test, ends-with(cleaned, '\r')
+      hold
+        flex line-runes, to-runes(cleaned)
+        save cleaned, from-runes(line-runes.slice(0, subtract(line-runes.length, 1)))
+
+    push(out, cleaned)
+    save index, add(index, 1)
+
+  back out
+
 task tokenize
   take source, like token-source
   like token-result
 
-  flex lines, split(source.text, '\n')
+  flex lines, normalize-source-lines(source.text)
   flex list, make list
   flex found, make list
   flex orders, mode-orders-of()
@@ -380,9 +414,10 @@ task tokenize
   # scope can look back along its own line only
   flex line-start, 0
 
-  # the open interpolations' brace runs, the modes, and where
-  # each open text literal started
+  # the open interpolations' brace runs, their open positions,
+  # the modes, and where each open text literal started
   flex braces, make list
+  flex brace-opens, make list
   flex modes, make list
 
   push(modes, make plain)
@@ -414,14 +449,22 @@ task tokenize
     flex runes, to-runes('{raw-line}\n')
 
     # POSIX shebang on line 0 (`#!/usr/bin/env -S term boot`):
-    # skip the first line through its newline (`\n` or `\r\n`),
-    # advancing to line 1 column 0 without loosening ordinary
-    # `#` comment rules on any other line.
+    # preserve as a leading comment token so formatting and CST
+    # round-trips keep the shebang intact without loosening
+    # ordinary `#` comment rules on any other line.
     fork test
       and
         is-equal(line, 0)
         and(is-equal(rune-at(runes, 0), 35), is-equal(rune-at(runes, 1), 33))
       hold
+        flex shebang-end, subtract(runes.length, 1)
+        flex shebang-width, width-of(runes, 0, shebang-end)
+
+        push list
+          token-of(make(hash-comment), 0, 0, shebang-width, raw-line)
+        push list
+          token-of(make(newline), 0, shebang-width, add(shebang-width, 1), '\n')
+
         save line, 1
         save column, 0
 
@@ -436,6 +479,60 @@ task tokenize
       hook hold
         flex mode, top-mode(modes)
         flex one, get(runes, pos)
+
+        # An unclosed `{...}` interpolation inside a single-quoted
+        # literal `'...'` must not leak across lines: when `\n`
+        # arrives in `hole` mode while a single-quoted literal is
+        # open, close the unclosed interpolation(s) and the literal
+        # on this line and emit one diagnostic.
+        fork test
+          and
+            is-hole(mode)
+            and(is-equal(one, 10), is-above(text-opens.length, 0))
+          hold
+            flex at, get(text-opens, subtract(text-opens.length, 1))
+            flex input
+              make diagnostic-input
+                bind file, source.file
+                bind span, span-of(at.line, at.column, add(at.column, 1))
+                bind message
+                  make some
+                    'a single-quoted text literal `\'...\'` must close on the same line'
+                bind hint
+                  make some
+                    'close the open interpolation `\}` and `\'` on the same line, or use a `text` block'
+
+            push found
+              diagnose(make(syntax-error), input)
+
+            walk test
+              hook test, and(is-above(modes.length, 1), is-hole(top-mode(modes)))
+              hook hold
+                flex close-text, '}'
+
+                fork test, is-above(braces.length, 0)
+                  hold
+                    flex opened-brace, braces.pop()
+                    save close-text, close-braces-for(opened-brace)
+
+                fork test, is-above(brace-opens.length, 0)
+                  hold
+                    brace-opens.pop()
+
+                push list
+                  token-of(make(close-brace), line, column, column, close-text)
+
+                modes.pop()
+
+            fork test, and(is-above(modes.length, 1), is-literal(top-mode(modes)))
+              hold
+                push list
+                  token-of(make(close-angle), line, column, column, '\'')
+                modes.pop()
+
+            text-opens.pop()
+
+            turn next
 
         # inside a single-quoted text literal (`'...'`):
         # single-line only, `{expr}` interpolates, `\'` and full
@@ -504,6 +601,7 @@ task tokenize
                 push list
                   token-of(make(open-brace), line, column, add(column, qbrace), btext)
                 push(braces, btext)
+                push(brace-opens, position-of(line, column))
                 push(modes, make hole)
 
                 save pos, add(pos, qbrace)
@@ -643,6 +741,28 @@ task tokenize
             flex size, hit-size
             flex text, from-runes(runes.slice(pos, add(pos, size)))
 
+            # A stray `}` with no matching `{` is a lexer error and
+            # must never pop the base `plain` mode or unwind outer
+            # groups in the event builder.
+            fork test, and(is-close-brace(hit-kind), is-equal(braces.length, 0))
+              hold
+                flex stray-width, width-of(runes, pos, add(pos, hit-size))
+                flex stray-input
+                  make diagnostic-input
+                    bind file, source.file
+                    bind span, span-of(line, column, add(column, stray-width))
+                    bind message
+                      make some
+                        'unexpected closing brace `\}` without a matching `\{`'
+
+                push found
+                  diagnose(make(syntax-error), stray-input)
+
+                save pos, add(pos, hit-size)
+                save column, add(column, stray-width)
+
+                turn next
+
             # a closing run only consumes as many braces as the
             # matching opener pushed, and never more than the
             # run it matched: `{{{y}` closes a `{{{` with one
@@ -691,6 +811,7 @@ task tokenize
                 save column, 0
               case open-brace
                 push(braces, read(text))
+                push(brace-opens, position-of(line, subtract(column, width)))
                 push(modes, make hole)
 
               case close-brace
@@ -698,7 +819,11 @@ task tokenize
                   hold
                     braces.pop()
 
-                fork test, is-above(modes.length, 0)
+                fork test, is-above(brace-opens.length, 0)
+                  hold
+                    brace-opens.pop()
+
+                fork test, is-above(modes.length, 1)
                   hold
                     modes.pop()
 
@@ -779,30 +904,21 @@ task tokenize
 
             turn next
 
-        # RECORD IT AND SKIP ONE CHARACTER. Returning here
+        # RECORD IT AND SKIP ONE CODE POINT. Returning here
         # abandons the rest of the file, so a second mistake
-        # three lines down is never seen. Advancing guarantees
-        # progress, which is what the loop needs, and lets the
-        # remaining lines be lexed and checked. A character past
-        # U+FFFF is two units, and is reported once for each, as
-        # before
+        # three lines down is never seen. Point at the offending
+        # code point itself (never the prior token's span) and
+        # emit one diagnostic even for non-BMP characters.
         flex units, width-of(runes, pos, add(pos, 1))
-        flex unit, 0
+        flex bad-input
+          make diagnostic-input
+            bind file, source.file
+            bind span, span-of(line, column, add(column, units))
 
-        walk test
-          hook test, is-below(unit, units)
-          hook hold
-            flex at
-              make diagnostic-input
-                bind file, source.file
-                bind span, last-span(list, line, column)
+        push found
+          diagnose(make(syntax-error), bad-input)
 
-            push found
-              diagnose(make(syntax-error), at)
-
-            save column, add(column, 1)
-            save unit, add(unit, 1)
-
+        save column, add(column, units)
         save pos, add(pos, 1)
 
   # A TEXT LITERAL LEFT OPEN AT THE END OF THE FILE IS AN ERROR.
@@ -816,6 +932,29 @@ task tokenize
           bind hint
             make some
               'this text literal is never closed; close it with `\'` on the same line, or use a `text` block for multi-line text'
+
+      push found
+        diagnose(make(syntax-error), input)
+
+  # AN INTERPOLATION BRACE LEFT OPEN AT EOF IS ALSO AN ERROR.
+  fork test, is-above(braces.length, 0)
+    hold
+      flex at, position-of(line, column)
+
+      fork test, is-above(brace-opens.length, 0)
+        hold
+          save at, get(brace-opens, subtract(brace-opens.length, 1))
+
+      flex input
+        make diagnostic-input
+          bind file, source.file
+          bind span, span-of(at.line, at.column, add(at.column, 1))
+          bind message
+            make some
+              'this interpolation `\{` is never closed'
+          bind hint
+            make some
+              'close it with a matching `\}`'
 
       push found
         diagnose(make(syntax-error), input)
@@ -878,22 +1017,59 @@ task grammar-names-of
   # the path of the load whose finds are being read, or empty
   # outside one
   flex path, ''
+  flex last-was-grammar, false
 
   walk lines
     take one
 
+    fork test, is-equal(trim(one), '')
+      hold turn next
+
     fork test, starts-with(one, 'load ')
       hold
-        save path, first-word(trim(substring(one, 5)))
+        flex body, trim(substring(one, 5))
+        save path, first-word(body)
+        save last-was-grammar, false
+
+        # inline `load ./mill, find foo` or `load ./mill, find role foo`
+        flex inline-parts, split(body, ', find ')
+
+        fork test, is-above(inline-parts.length, 1)
+          hold
+            flex rest, trim(get(inline-parts, 1))
+            flex role, starts-with(rest, 'role ')
+
+            fork test, role
+              hold
+                save rest, trim(substring(rest, 5))
+
+            fork test, or(role, is-grammar-load(path, first-word(rest)))
+              hold
+                push(names, alias-of(rest))
+                save last-was-grammar, true
+
         turn next
 
     fork test, not(starts-with(one, ' '))
       hold
         save path, ''
+        save last-was-grammar, false
+        turn next
+
+    # multiline `find note\n    name n`
+    fork test
+      and
+        last-was-grammar
+        and(is-above(names.length, 0), starts-with(one, '    name '))
+      hold
+        save names.{subtract(names.length, 1)}, first-word(trim(substring(one, 9)))
+        save last-was-grammar, false
         turn next
 
     fork test, or(is-equal(path, ''), not(starts-with(one, '  find ')))
-      hold turn next
+      hold
+        save last-was-grammar, false
+        turn next
 
     flex rest, trim(substring(one, 7))
     flex role, starts-with(rest, 'role ')
@@ -905,6 +1081,9 @@ task grammar-names-of
     fork test, or(role, is-grammar-load(path, first-word(rest)))
       hold
         push(names, alias-of(rest))
+        save last-was-grammar, true
+      miss
+        save last-was-grammar, false
 
   back names
 
@@ -964,6 +1143,74 @@ task indent-width
   mark private
 
   back run-of(to-runes(value), 0, 32)
+
+# Visual indentation width for multiline `text` and `role`
+# blocks: spaces count as 1 column and leading tabs count as 4
+# columns so tab-indented lines inside `role shell` / Makefiles
+# / `text` blocks never close the block prematurely.
+task block-indent-width
+  take value, like text
+  like number
+  mark private
+
+  flex runes, to-runes(value)
+  flex at, 0
+  flex columns, 0
+
+  walk test
+    hook test, is-below(at, runes.length)
+    hook hold
+      flex code, get(runes, at)
+
+      fork test, is-equal(code, 32)
+        hold
+          save columns, add(columns, 1)
+          save at, add(at, 1)
+          turn next
+
+      fork test, is-equal(code, 9)
+        hold
+          save columns, add(columns, 4)
+          save at, add(at, 1)
+          turn next
+
+      halt
+
+  back columns
+
+# Strip up to `columns` leading visual columns from a block
+# line, preserving remaining leading tabs/spaces and preserving
+# intentional trailing whitespace on the line.
+task strip-block-indent
+  take value, like text
+  take columns, like number
+  like text
+  mark private
+
+  flex runes, to-runes(value)
+  flex at, 0
+  flex stripped, 0
+
+  walk test
+    hook test, and(is-below(at, runes.length), is-below(stripped, columns))
+    hook hold
+      flex code, get(runes, at)
+
+      fork test, is-equal(code, 32)
+        hold
+          save stripped, add(stripped, 1)
+          save at, add(at, 1)
+          turn next
+
+      fork test, and(is-equal(code, 9), is-maximum(add(stripped, 4), columns))
+        hold
+          save stripped, add(stripped, 4)
+          save at, add(at, 1)
+          turn next
+
+      halt
+
+  back from-runes(runes.slice(at))
 
 # the seven roles a file has (call/code/role-check.tree):
 # `role <one of these>` is a role.tree's rule, never a scope
@@ -1050,7 +1297,7 @@ task is-builtin-scope
   take name, like text
   like boolean
 
-  back one-of-words(name, 'text glob pattern math schedule query sql')
+  back one-of-words(name, 'text glob pattern math schedule query sql xml html latex')
 
 # extended catalog grammar literals that accept bare `name(...)`
 # (paren form only, never at statement head, and excluding names
@@ -1069,15 +1316,16 @@ task is-paren-catalog-scope
 # complete built-in grammar-literal catalog (every name accepted
 # via `role <name>` and by `scope.term`), including verbatim
 # embedded language roles (`typescript`, `javascript`, `rust`,
-# `swift`, `kotlin`, `term`, `code`, `json`, `html`, `css`,
-# `shell`) for `bind` host blocks and multi-language embedding
+# `swift`, `kotlin`, `term`, `code`, `json`, `html`, `xml`,
+# `latex`, `css`, `shell`) for `bind` host blocks and
+# multi-language embedding
 task is-catalog-scope
   take name, like text
   like boolean
 
   back
     one-of-words name
-      'text glob pattern math schedule query sql path color rune binary octal hex hexadecimal decimal bits bytes base64 unit money date time datetime instant span period zone interval link email domain address network hardware identity version versions typescript javascript rust swift kotlin term code json html css shell'
+      'text glob pattern math schedule query sql xml latex path color rune binary octal hex hexadecimal decimal bits bytes base64 unit money date time datetime instant span period zone interval link email domain address network hardware identity version versions typescript javascript rust swift kotlin term code json html css shell'
 
 # minimum brace count that opens an interpolation inside a
 # built-in scope: 1 for `text`, `math`, `pattern`, `query`,
@@ -1171,7 +1419,7 @@ task opens-builtin-here
   fork test
     and
       is-unequal(name, 'text')
-      not(and(is-equal(name, 'sql'), is-equal(next, 10)))
+      not(and(one-of-words(name, 'sql xml html latex'), is-equal(next, 10)))
       is-line-head(list, at, line-start)
     hold back false
   fork test, is-maximum(at, line-start)
@@ -1193,7 +1441,7 @@ task opens-builtin-here
 
   back
     not
-      one-of-words(word.text, 'like save link slot host bind find load form task case read loan move name site term hook role make walk pick sift')
+      one-of-words(word.text, 'like firm flex save link slot host bind find load form task case read loan move name site term hook role make walk pick sift suit wear mask head')
 
 # whether `$` at the current position opens a `$...$` math
 # shorthand (start of line or after space/comma/paren/brace)
@@ -2072,7 +2320,7 @@ task block-scope
   fork test, not(may)
     hold back no-scope(at, column)
 
-  flex own, indent-width(get(lines, line))
+  flex own, block-indent-width(get(lines, line))
   flex last, -1
   flex least, -1
   flex k, add(line, 1)
@@ -2087,7 +2335,7 @@ task block-scope
           save k, add(k, 1)
           turn next
 
-      flex width, indent-width(one)
+      flex width, block-indent-width(one)
 
       fork test, is-maximum(width, own)
         hold halt
@@ -2115,7 +2363,7 @@ task block-scope
         hold
           push(parts, '')
         miss
-          push(parts, trim-end(substring(one, least)))
+          push(parts, strip-block-indent(one, least))
 
       save k, add(k, 1)
 
@@ -2211,9 +2459,9 @@ task block-scope
 # `brace-mode = 'plain'`; `math` with `min-braces = 1`,
 # `raw-chunks = true`, `brace-mode = 'math'`; `pattern` with
 # `min-braces = 1`, `raw-chunks = true`,
-# `brace-mode = 'pattern'`; or `query` / `schedule` with
-# `min-braces = 2`, `raw-chunks = true`,
-# `brace-mode = 'plain'`).
+# `brace-mode = 'pattern'`; or `query` / `sql` / `schedule`
+# with `min-braces = 1`, `raw-chunks = true`,
+# `brace-mode = 'query'` / `'schedule'`).
 task lex-interpolated
   take content, like text
   take start-line, like number
@@ -2480,7 +2728,7 @@ task lex-interpolated
                 hold
                   braces.pop()
 
-              fork test, is-above(modes.length, 0)
+              fork test, is-above(modes.length, 1)
                 hold
                   modes.pop()
 
@@ -2755,6 +3003,7 @@ task math-open-brace-size
         hold back 0
 
       flex in-quote, false
+      flex brace-depth, 0
 
       walk test
         hook test, is-below(j, runes.length)
@@ -2786,10 +3035,19 @@ task math-open-brace-size
               turn next
 
           fork test, is-equal(rune, 123)
-            hold back 0
+            hold
+              save brace-depth, add(brace-depth, 1)
+              save j, add(j, 1)
+              turn next
 
           fork test, is-equal(rune, 125)
             hold
+              fork test, is-above(brace-depth, 0)
+                hold
+                  save brace-depth, subtract(brace-depth, 1)
+                  save j, add(j, 1)
+                  turn next
+
               flex close-run, run-of(runes, j, 125)
 
               fork test, is-minimum(close-run, 2)
@@ -2805,7 +3063,7 @@ task math-open-brace-size
     hold back 0
 
   # single `{`: interpolate ONLY when trimmed body is a bare
-  # Term identifier `[a-zA-Z_][a-zA-Z0-9-]*` not ending in `-`
+  # Term identifier `[a-zA-Z_][a-zA-Z0-9_-]*` not ending in `-`
   flex j, add(at, 1)
 
   walk test
@@ -2830,7 +3088,7 @@ task math-open-brace-size
     hook hold
       flex rune, get(runes, j)
 
-      fork test, or(is-letter-code(rune), is-digit-code(rune))
+      fork test, or(is-letter-code(rune), or(is-digit-code(rune), is-equal(rune, 95)))
         hold
           save prev-dash, false
           save j, add(j, 1)
@@ -2898,7 +3156,7 @@ task open-brace-size-min
     miss
       fork test, or(is-equal(brace-mode, 'query'), is-equal(brace-mode, 'schedule'))
         hold
-          flex qafter, skip-spaces(runes, add(at, run))
+          flex qafter, skip-horizontal-spaces(runes, add(at, run))
 
           fork test, is-minimum(qafter, runes.length)
             hold back 0
@@ -2918,7 +3176,7 @@ task open-brace-size-min
               fork test, opens-number(runes, at, run, true)
                 hold back run
 
-  flex after, skip-spaces(runes, add(at, run))
+  flex after, skip-horizontal-spaces(runes, add(at, run))
 
   fork test
     and
@@ -2956,7 +3214,7 @@ task open-brace-size-from
     miss
       fork test, or(is-equal(brace-mode, 'query'), is-equal(brace-mode, 'schedule'))
         hold
-          flex qafter, skip-spaces(runes, add(at, run))
+          flex qafter, skip-horizontal-spaces(runes, add(at, run))
 
           fork test, is-minimum(qafter, runes.length)
             hold back 0
@@ -2982,7 +3240,7 @@ task open-brace-size-from
               fork test, and(apart, is-braced-number(runes, add(at, run)))
                 hold back run
 
-  flex after, skip-spaces(runes, add(at, run))
+  flex after, skip-horizontal-spaces(runes, add(at, run))
 
   fork test
     and
@@ -3013,6 +3271,12 @@ task quote-chunk-size
       fork test, is-equal(one, 92)
         hold
           flex next, rune-at(runes, add(end, 1))
+          flex uesc, unicode-escape-size(runes, end)
+
+          fork test, is-above(uesc, 0)
+            hold
+              save end, add(end, uesc)
+              turn next
 
           fork test, and(is-unequal(next, 10), is-chunk-escape(next))
             hold
@@ -3065,6 +3329,13 @@ task scope-chunk-size
                   turn next
 
               save end, add(end, 1)
+              turn next
+
+          flex uesc, unicode-escape-size(runes, end)
+
+          fork test, is-above(uesc, 0)
+            hold
+              save end, add(end, uesc)
               turn next
 
           fork test, is-chunk-escape(next)
@@ -3553,6 +3824,89 @@ task skip-spaces
 
   back end
 
+# the first position from `at` that is not horizontal whitespace
+# (space or tab only; never crosses `\n` or `\r`)
+task skip-horizontal-spaces
+  take runes, like list, like number
+  take at, like number
+  like number
+  mark private
+
+  flex end, at
+
+  walk test
+    hook test
+      or
+        is-equal(rune-at(runes, end), 32)
+        is-equal(rune-at(runes, end), 9)
+    hook hold
+      save end, add(end, 1)
+
+  back end
+
+# Length of a `\u{hex...}` Unicode scalar escape starting at `\`
+# (at least 1 hex digit and a closing `}` on the same line), or 0.
+# Consuming the whole escape prevents `{a0}` / `{feff}` from being
+# hijacked as an interpolation opener.
+task unicode-escape-size
+  take runes, like list, like number
+  take at, like number
+  like number
+  mark private
+
+  fork test
+    not
+      and
+        is-equal(rune-at(runes, at), 92)
+        and(is-equal(rune-at(runes, add(at, 1)), 117), is-equal(rune-at(runes, add(at, 2)), 123))
+    hold back 0
+
+  flex k, add(at, 3)
+  flex digits, 0
+
+  walk test
+    hook test, and(is-below(k, runes.length), is-hex-digit-code(get(runes, k)))
+    hook hold
+      save digits, add(digits, 1)
+      save k, add(k, 1)
+
+  fork test, and(is-above(digits, 0), is-equal(rune-at(runes, k), 125))
+    hold back subtract(add(k, 1), at)
+
+  back 0
+
+task is-hex-digit-code
+  take code, like number
+  like boolean
+  mark private
+
+  back
+    or
+      is-digit-code(code)
+      or
+        and(is-minimum(code, 65), is-maximum(code, 70))
+        and(is-minimum(code, 97), is-maximum(code, 102))
+
+task close-braces-for
+  take opened, like text
+  like text
+  mark private
+
+  flex count, char-count-of(opened)
+  flex out, make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      push(out, 125)
+      save index, add(index, 1)
+
+  fork test, is-equal(out.length, 0)
+    hold back '}'
+
+  back from-runes(out)
+
 # how many UTF-16 units the code points from `from` to `to` are
 task width-of
   take runes, like list, like number
@@ -3604,7 +3958,7 @@ task is-digit-code
 
   back and(is-minimum(code, 48), is-maximum(code, 57))
 
-task is-letter-code
+task is-ascii-letter-code
   take code, like number
   like boolean
   mark private
@@ -3613,6 +3967,67 @@ task is-letter-code
     or
       and(is-minimum(code, 65), is-maximum(code, 90))
       and(is-minimum(code, 97), is-maximum(code, 122))
+
+# UAX #31 Unicode identifier start characters (letters and
+# letterlikes across Latin, Greek, Cyrillic, Hebrew, Arabic,
+# Devanagari, CJK, Hangul, Kana, and supplementary ideographs,
+# excluding ASCII/Unicode spaces, math multiplication/division
+# symbols, BOM, and emoji/symbol blocks U+1F000..U+1FFFF).
+task is-unicode-id-start
+  take code, like number
+  like boolean
+  mark private
+
+  fork test, is-below(code, 192)
+    hold back false
+  fork test, or(is-equal(code, 215), is-equal(code, 247))
+    hold back false
+  fork test, is-maximum(code, 767)
+    hold back true
+  fork test, and(is-minimum(code, 880), is-maximum(code, 8191))
+    hold back is-unequal(code, 894)
+  fork test, and(is-minimum(code, 8304), is-maximum(code, 8591))
+    hold back true
+  fork test, and(is-minimum(code, 11264), is-maximum(code, 12271))
+    hold back true
+  fork test, and(is-minimum(code, 12289), is-maximum(code, 55295))
+    hold back true
+  fork test, and(is-minimum(code, 63744), is-maximum(code, 64975))
+    hold back true
+  fork test, and(is-minimum(code, 65008), is-maximum(code, 65278))
+    hold back true
+  fork test, and(is-minimum(code, 65280), is-maximum(code, 65533))
+    hold back true
+  fork test, and(is-minimum(code, 65536), is-maximum(code, 122879))
+    hold back true
+
+  back and(is-minimum(code, 131072), is-maximum(code, 206000))
+
+# UAX #31 Unicode identifier continuation marks (combining
+# diacritics and joiners)
+task is-unicode-id-continue
+  take code, like number
+  like boolean
+  mark private
+
+  fork test, and(is-minimum(code, 768), is-maximum(code, 879))
+    hold back true
+  fork test, or(is-equal(code, 8204), is-equal(code, 8205))
+    hold back true
+  fork test, or(is-equal(code, 8255), is-equal(code, 8256))
+    hold back true
+
+  back and(is-minimum(code, 65056), is-maximum(code, 65071))
+
+task is-letter-code
+  take code, like number
+  like boolean
+  mark private
+
+  fork test, is-ascii-letter-code(code)
+    hold back true
+
+  back is-unicode-id-start(code)
 
 # `\w`: a letter, a digit or `_`
 task is-word-code
@@ -3628,19 +4043,45 @@ task is-base-letter
   like boolean
   mark private
 
-  back one-of-codes(code, '88 120 66 98 79 111 85 117')
+  back
+    or
+      is-equal(code, 88)
+      is-equal(code, 120)
+      is-equal(code, 66)
+      is-equal(code, 98)
+      is-equal(code, 79)
+      is-equal(code, 111)
+      is-equal(code, 85)
+      is-equal(code, 117)
 
-# a name's own characters: `@~$%^&*":.`, letters, digits, `_`,
-# `-`, `?`, `!` and `/` (`'` opens a text literal)
+# a name's own characters: `@~$%^&*":.`, letters (ASCII + UAX 31),
+# combining marks, digits, `_`, `-`, `?`, `!` and `/` (`'` opens a
+# text literal)
 task is-name-code
   take code, like number
   like boolean
   mark private
 
-  fork test, or(is-letter-code(code), is-digit-code(code))
+  fork test, or(is-letter-code(code), or(is-digit-code(code), is-unicode-id-continue(code)))
     hold back true
 
-  back one-of-codes(code, '64 126 36 37 94 38 42 34 58 46 95 45 63 33 47')
+  back
+    or
+      is-equal(code, 64)
+      is-equal(code, 126)
+      is-equal(code, 36)
+      is-equal(code, 37)
+      is-equal(code, 94)
+      is-equal(code, 38)
+      is-equal(code, 42)
+      is-equal(code, 34)
+      is-equal(code, 58)
+      is-equal(code, 46)
+      is-equal(code, 95)
+      is-equal(code, 45)
+      is-equal(code, 63)
+      is-equal(code, 33)
+      is-equal(code, 47)
 
 # after a backslash in a chunk, the known escapes:
 # `<>{}nrte\'"[]()0abvfux`

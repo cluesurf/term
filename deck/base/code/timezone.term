@@ -21,6 +21,21 @@ load @term/base/calendar/civil
 load @term/base/exception
   find absence
 
+load ./duration
+  find duration
+  find from-minutes
+
+load ./time
+  find instant
+  find from-epoch-milliseconds
+
+load ./result
+  find result
+
+load ./mask
+  find equatable
+  find display
+
 form zone-absence
   like absence
     bind note, 'No such time zone'
@@ -65,6 +80,7 @@ bind is-known-zone
 # a locale string back into a Date, as it used to, lost the
 # answer near a transition
 bind zone-offset-minutes
+  mark private
   take millis, like number
   take zone, like text
   like number
@@ -98,7 +114,7 @@ bind zone-offset-minutes
     load 'chrono::Offset'
     load 'chrono::TimeZone'
     role rust
-      {zone}.parse::<chrono_tz::Tz>().unwrap().offset_from_utc_datetime(&chrono::DateTime::from_timestamp_millis({millis}).unwrap().naive_utc()).fix().local_minus_utc() as i64 / 60
+      {zone}.parse::<chrono_tz::Tz>().ok().and_then(|tz| chrono::DateTime::from_timestamp_millis({millis}).map(|dt| tz.offset_from_utc_datetime(&dt.naive_utc()).fix().local_minus_utc() as i64 / 60)).unwrap_or(0)
 
 # the zone's offset from UTC in minutes at the instant, the same
 # on every backend; a zone the database does not name raises
@@ -234,3 +250,137 @@ task from-local
 
   # skipped: the offset from before the change
   back early
+
+# Canonical 3.10+ structured civil date/time and timezone handle
+form civil-date-time
+  link year, like number
+  link month, like number
+  link day, like number
+  link hour, like number, fall 0
+  link minute, like number, fall 0
+  link second, like number, fall 0
+  link nanosecond, like number, fall 0
+
+form disambiguation
+  case earlier
+  case later
+  case reject
+
+form timezone-error
+  case unknown-zone
+    link name, like text
+  case ambiguous-time
+    link zone, like text
+  case nonexistent-time
+    link zone, like text
+
+form timezone
+  link name, like text
+
+  wear equatable
+    task is-equal
+      take self
+      take other, like timezone
+      like boolean
+
+      back is-equal(self.name, other.name)
+
+  wear display
+    task format
+      take self
+      like text
+
+      back self.name
+
+  task offset-at
+    take self
+    take moment, like instant
+    like duration
+
+    firm minutes, zone-offset-minutes(moment.to-epoch-milliseconds(), self.name)
+    back from-minutes(minutes)
+
+  task civil-at
+    take self
+    take moment, like instant
+    like civil-date-time
+
+    firm minutes, zone-offset-minutes(moment.to-epoch-milliseconds(), self.name)
+    firm shifted, add(moment.to-epoch-milliseconds(), multiply(minutes, 60000))
+    firm parts, to-parts(shifted)
+    back
+      make civil-date-time
+        bind year, parts.year
+        bind month, parts.month
+        bind day, parts.day
+        bind hour, parts.hour
+        bind minute, parts.minute
+        bind second, parts.second
+        bind nanosecond, 0
+
+  task resolve
+    take self
+    take civil, like civil-date-time
+    take policy, like disambiguation, fall make earlier
+    like result, head instant, head timezone-error
+
+    firm wall, make-utc(civil.year, civil.month, civil.day, civil.hour, civil.minute, civil.second)
+    firm before, zone-offset-minutes(subtract(wall, 86400000), self.name)
+    firm after, zone-offset-minutes(add(wall, 86400000), self.name)
+    firm early, subtract(wall, multiply(before, 60000))
+    firm late, subtract(wall, multiply(after, 60000))
+    firm early-fits, is-equal(zone-offset-minutes(early, self.name), before)
+    firm late-fits, is-equal(zone-offset-minutes(late, self.name), after)
+
+    fork test
+      hook test, and(early-fits, late-fits)
+      hold
+        fork test
+          hook test, is-equal(early, late)
+          hold back make okay, bind value, from-epoch-milliseconds(early)
+
+        flex first-instant, early
+        flex second-instant, late
+        fork test
+          hook test, is-below(late, early)
+          hold
+            save first-instant, late
+            save second-instant, early
+
+        sift policy
+          case earlier
+            back make okay, bind value, from-epoch-milliseconds(first-instant)
+          case later
+            back make okay, bind value, from-epoch-milliseconds(second-instant)
+          case reject
+            back make error, bind value, make ambiguous-time, bind zone, self.name
+
+    fork test
+      hook test, early-fits
+      hold back make okay, bind value, from-epoch-milliseconds(early)
+
+    fork test
+      hook test, late-fits
+      hold back make okay, bind value, from-epoch-milliseconds(late)
+
+    sift policy
+      case reject
+        back make error, bind value, make nonexistent-time, bind zone, self.name
+      case earlier
+        back make okay, bind value, from-epoch-milliseconds(early)
+      case later
+        back make okay, bind value, from-epoch-milliseconds(late)
+
+task utc
+  like timezone
+
+  back make timezone, bind name, 'UTC'
+
+task parse
+  take name, like text
+  like result, head timezone, head timezone-error
+
+  fork test
+    hook test, is-known-zone(name)
+    hold back make okay, bind value, make timezone, bind name, name
+    miss back make error, bind value, make unknown-zone, bind name, name

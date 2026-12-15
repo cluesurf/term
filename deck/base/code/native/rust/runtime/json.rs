@@ -101,10 +101,16 @@ mod json {
         }
         out.push_str(&float_text(x));
     }
+    const MAX_JSON_DEPTH: usize = 512;
+
     // the value as JSON.stringify writes it: each key in its own order, each text and word as serde_json spells it, and
     // each number in ECMAScript's Number toString form (item 1854), where serde_json wrote `1e21` and a parsed integer
     // past 2 to the 53 in full (`12345678901234567890`, which JavaScript reads as a float, `12345678901234567000`)
-    fn written(value: &Value, out: &mut String) {
+    fn written(value: &Value, out: &mut String, depth: usize) {
+        if depth > MAX_JSON_DEPTH {
+            out.push_str("null");
+            return;
+        }
         match value {
             Value::Null => out.push_str("null"),
             Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -114,7 +120,7 @@ mod json {
                 out.push('[');
                 for (at, item) in items.iter().enumerate() {
                     if at > 0 { out.push(',') }
-                    written(item, out);
+                    written(item, out, depth + 1);
                 }
                 out.push(']');
             }
@@ -124,20 +130,28 @@ mod json {
                     if at > 0 { out.push(',') }
                     write_json_str(key, out);
                     out.push(':');
-                    written(item, out);
+                    written(item, out, depth + 1);
                 }
                 out.push('}');
             }
         }
     }
-    fn written_any(v: &dyn Any, out: &mut String) {
+    fn written_any(v: &dyn Any, out: &mut String, depth: usize) {
+        if depth > MAX_JSON_DEPTH {
+            out.push_str("null");
+            return;
+        }
         let v = unwrap_any(v);
         if let Some(cell) = v.downcast_ref::<RefCell<Value>>() {
-            written(&cell.borrow(), out);
+            if let Ok(borrowed) = cell.try_borrow() {
+                written(&borrowed, out, depth + 1);
+            } else {
+                out.push_str("null");
+            }
             return;
         }
         if let Some(val) = v.downcast_ref::<Value>() {
-            written(val, out);
+            written(val, out, depth + 1);
             return;
         }
         if let Some(s) = v.downcast_ref::<String>() {
@@ -158,27 +172,55 @@ mod json {
         }
         if let Some(items) = v.downcast_ref::<Rc<RefCell<Vec<Boxed>>>>() {
             out.push('[');
-            for (at, item) in items.borrow().iter().enumerate() {
-                if at > 0 { out.push(',') }
-                written_any(item, out);
+            if let Ok(borrowed) = items.try_borrow() {
+                for (at, item) in borrowed.iter().enumerate() {
+                    if at > 0 { out.push(',') }
+                    written_any(item, out, depth + 1);
+                }
             }
             out.push(']');
             return;
         }
         if let Some(items) = v.downcast_ref::<Rc<RefCell<Vec<String>>>>() {
             out.push('[');
-            for (at, item) in items.borrow().iter().enumerate() {
-                if at > 0 { out.push(',') }
-                write_json_str(item, out);
+            if let Ok(borrowed) = items.try_borrow() {
+                for (at, item) in borrowed.iter().enumerate() {
+                    if at > 0 { out.push(',') }
+                    write_json_str(item, out);
+                }
             }
             out.push(']');
             return;
         }
         if let Some(items) = v.downcast_ref::<Rc<RefCell<Vec<i64>>>>() {
             out.push('[');
-            for (at, item) in items.borrow().iter().enumerate() {
-                if at > 0 { out.push(',') }
-                write_i64(*item, out);
+            if let Ok(borrowed) = items.try_borrow() {
+                for (at, item) in borrowed.iter().enumerate() {
+                    if at > 0 { out.push(',') }
+                    write_i64(*item, out);
+                }
+            }
+            out.push(']');
+            return;
+        }
+        if let Some(items) = v.downcast_ref::<Rc<RefCell<Vec<f64>>>>() {
+            out.push('[');
+            if let Ok(borrowed) = items.try_borrow() {
+                for (at, item) in borrowed.iter().enumerate() {
+                    if at > 0 { out.push(',') }
+                    write_f64(*item, out);
+                }
+            }
+            out.push(']');
+            return;
+        }
+        if let Some(items) = v.downcast_ref::<Rc<RefCell<Vec<bool>>>>() {
+            out.push('[');
+            if let Ok(borrowed) = items.try_borrow() {
+                for (at, item) in borrowed.iter().enumerate() {
+                    if at > 0 { out.push(',') }
+                    out.push_str(if *item { "true" } else { "false" });
+                }
             }
             out.push(']');
             return;
@@ -226,22 +268,48 @@ mod json {
         };
         if x < 0.0 { format!("-{}", body) } else { body }
     }
-    fn json_of(v: &dyn Any) -> Value {
+    fn json_of(v: &dyn Any, depth: usize) -> Value {
+        if depth > MAX_JSON_DEPTH {
+            return Value::Null;
+        }
         let v = unwrap_any(v);
-        if let Some(json) = v.downcast_ref::<RefCell<Value>>() { return json.borrow().clone() }
+        if let Some(json) = v.downcast_ref::<RefCell<Value>>() {
+            return json.try_borrow().map(|b| b.clone()).unwrap_or(Value::Null);
+        }
         if let Some(json) = v.downcast_ref::<Value>() { return json.clone() }
         if let Some(s) = v.downcast_ref::<String>() { return Value::String(s.clone()) }
         if let Some(n) = v.downcast_ref::<i64>() { return Value::from(*n) }
         if let Some(n) = v.downcast_ref::<f64>() { return number_value(*n) }
         if let Some(b) = v.downcast_ref::<bool>() { return Value::Bool(*b) }
         if let Some(items) = v.downcast_ref::<Rc<RefCell<Vec<Boxed>>>>() {
-            return Value::Array(items.borrow().iter().map(|item| json_of(item)).collect())
+            return items
+                .try_borrow()
+                .map(|b| Value::Array(b.iter().map(|item| json_of(item, depth + 1)).collect()))
+                .unwrap_or(Value::Null);
         }
         if let Some(items) = v.downcast_ref::<Rc<RefCell<Vec<String>>>>() {
-            return Value::Array(items.borrow().iter().map(|item| Value::String(item.clone())).collect())
+            return items
+                .try_borrow()
+                .map(|b| Value::Array(b.iter().map(|item| Value::String(item.clone())).collect()))
+                .unwrap_or(Value::Null);
         }
         if let Some(items) = v.downcast_ref::<Rc<RefCell<Vec<i64>>>>() {
-            return Value::Array(items.borrow().iter().map(|item| Value::from(*item)).collect())
+            return items
+                .try_borrow()
+                .map(|b| Value::Array(b.iter().map(|item| Value::from(*item)).collect()))
+                .unwrap_or(Value::Null);
+        }
+        if let Some(items) = v.downcast_ref::<Rc<RefCell<Vec<f64>>>>() {
+            return items
+                .try_borrow()
+                .map(|b| Value::Array(b.iter().map(|item| number_value(*item)).collect()))
+                .unwrap_or(Value::Null);
+        }
+        if let Some(items) = v.downcast_ref::<Rc<RefCell<Vec<bool>>>>() {
+            return items
+                .try_borrow()
+                .map(|b| Value::Array(b.iter().map(|item| Value::Bool(*item)).collect()))
+                .unwrap_or(Value::Null);
         }
         Value::Null
     }
@@ -249,17 +317,21 @@ mod json {
     fn take_json(field: Boxed) -> Value {
         if Rc::strong_count(&field) == 1 {
             if let Some(cell) = field.as_ref().downcast_ref::<RefCell<Value>>() {
-                return std::mem::replace(&mut *cell.borrow_mut(), Value::Null);
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    return std::mem::replace(&mut *guard, Value::Null);
+                }
             }
             if let Some(inner) = field.as_ref().downcast_ref::<Boxed>() {
                 if Rc::strong_count(inner) == 1 {
                     if let Some(cell) = inner.as_ref().downcast_ref::<RefCell<Value>>() {
-                        return std::mem::replace(&mut *cell.borrow_mut(), Value::Null);
+                        if let Ok(mut guard) = cell.try_borrow_mut() {
+                            return std::mem::replace(&mut *guard, Value::Null);
+                        }
                     }
                 }
             }
         }
-        json_of(&field)
+        json_of(&field, 0)
     }
     pub fn try_parse(text: &str) -> Boxed {
         match serde_json::from_str::<Value>(text) {
@@ -273,7 +345,7 @@ mod json {
     pub fn parse(text: String) -> Boxed { boxed(serde_json::from_str(&text).unwrap_or(Value::Null)) }
     pub fn stringify<T: 'static>(value: T) -> String {
         let mut out = String::new();
-        written_any(&value, &mut out);
+        written_any(&value, &mut out, 0);
         out
     }
     pub fn get_field<T: 'static>(value: T, key: String) -> Boxed {
@@ -322,7 +394,7 @@ mod json {
         }
         if let Some(items) = v.downcast_ref::<Rc<RefCell<Vec<Boxed>>>>() {
             return match items.borrow().get(idx) {
-                Some(item) => boxed(json_of(item)),
+                Some(item) => boxed(json_of(item, 0)),
                 None => Rc::new(()),
             };
         }
@@ -335,6 +407,18 @@ mod json {
         if let Some(items) = v.downcast_ref::<Rc<RefCell<Vec<i64>>>>() {
             return match items.borrow().get(idx) {
                 Some(n) => Rc::new(*n),
+                None => Rc::new(()),
+            };
+        }
+        if let Some(items) = v.downcast_ref::<Rc<RefCell<Vec<f64>>>>() {
+            return match items.borrow().get(idx) {
+                Some(n) => Rc::new(*n),
+                None => Rc::new(()),
+            };
+        }
+        if let Some(items) = v.downcast_ref::<Rc<RefCell<Vec<bool>>>>() {
+            return match items.borrow().get(idx) {
+                Some(b) => Rc::new(*b),
                 None => Rc::new(()),
             };
         }
@@ -368,7 +452,12 @@ mod json {
         if let Some(val) = v.downcast_ref::<Value>() { return val.is_null(); }
         if v.is::<String>() || v.is::<i64>() || v.is::<bool>() { return false; }
         if let Some(n) = v.downcast_ref::<f64>() { return !n.is_finite(); }
-        if v.is::<Rc<RefCell<Vec<Boxed>>>>() || v.is::<Rc<RefCell<Vec<String>>>>() || v.is::<Rc<RefCell<Vec<i64>>>>() {
+        if v.is::<Rc<RefCell<Vec<Boxed>>>>()
+            || v.is::<Rc<RefCell<Vec<String>>>>()
+            || v.is::<Rc<RefCell<Vec<i64>>>>()
+            || v.is::<Rc<RefCell<Vec<f64>>>>()
+            || v.is::<Rc<RefCell<Vec<bool>>>>()
+        {
             return false;
         }
         true
@@ -382,10 +471,12 @@ mod json {
     pub fn set_field(value: Boxed, key: String, field: Boxed) -> Boxed {
         let inner = take_json(field);
         if let Some(cell) = cell_of(&value) {
-            if let Value::Object(map) = &mut *cell.borrow_mut() { map.insert(key, inner); }
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                if let Value::Object(map) = &mut *guard { map.insert(key, inner); }
+            }
             return value
         }
-        let mut held = json_of(&value);
+        let mut held = json_of(&value, 0);
         if let Value::Object(map) = &mut held { map.insert(key, inner); }
         Rc::new(RefCell::new(held))
     }
@@ -393,10 +484,12 @@ mod json {
     pub fn push_item(value: Boxed, item: Boxed) -> Boxed {
         let inner = take_json(item);
         if let Some(cell) = cell_of(&value) {
-            if let Value::Array(items) = &mut *cell.borrow_mut() { items.push(inner); }
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                if let Value::Array(items) = &mut *guard { items.push(inner); }
+            }
             return value
         }
-        let mut held = json_of(&value);
+        let mut held = json_of(&value, 0);
         if let Value::Array(items) = &mut held { items.push(inner); }
         Rc::new(RefCell::new(held))
     }
@@ -418,7 +511,11 @@ mod json {
         let v = unwrap_any(&value);
         if let Some(cell) = v.downcast_ref::<RefCell<Value>>() { return cell.borrow().is_array(); }
         if let Some(val) = v.downcast_ref::<Value>() { return val.is_array(); }
-        v.is::<Rc<RefCell<Vec<Boxed>>>>() || v.is::<Rc<RefCell<Vec<String>>>>() || v.is::<Rc<RefCell<Vec<i64>>>>()
+        v.is::<Rc<RefCell<Vec<Boxed>>>>()
+            || v.is::<Rc<RefCell<Vec<String>>>>()
+            || v.is::<Rc<RefCell<Vec<i64>>>>()
+            || v.is::<Rc<RefCell<Vec<f64>>>>()
+            || v.is::<Rc<RefCell<Vec<bool>>>>()
     }
     pub fn is_object(value: Boxed) -> bool {
         let v = unwrap_any(&value);
@@ -451,6 +548,8 @@ mod json {
         if let Some(items) = v.downcast_ref::<Rc<RefCell<Vec<Boxed>>>>() { return items.borrow().len() as i64; }
         if let Some(items) = v.downcast_ref::<Rc<RefCell<Vec<String>>>>() { return items.borrow().len() as i64; }
         if let Some(items) = v.downcast_ref::<Rc<RefCell<Vec<i64>>>>() { return items.borrow().len() as i64; }
+        if let Some(items) = v.downcast_ref::<Rc<RefCell<Vec<f64>>>>() { return items.borrow().len() as i64; }
+        if let Some(items) = v.downcast_ref::<Rc<RefCell<Vec<bool>>>>() { return items.borrow().len() as i64; }
         0
     }
     pub fn array_item(value: Boxed, index: i64) -> Boxed { get_item(value, index) }

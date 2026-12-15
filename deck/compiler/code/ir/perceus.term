@@ -1428,3 +1428,388 @@ task perceus-reuse-plan
       bind unshared-bindings, unshared-bindings
       bind tracked-heap, tracked-heap
       bind verification, verification
+
+# ---- Layer 3: Borrowed vs Owned Parameters, Last-Use Drops & Generalized Cross-ADT FBIP ----
+
+form parameter-ownership-mode, mark text
+  case borrowed
+    text 'borrowed'
+  case owned
+    text 'owned'
+
+form parameter-convention
+  link parameter-name, like text
+  link mode, like parameter-ownership-mode
+  link rust-modifier, like text
+  link swift-modifier, like text
+  link reason, like text
+
+form fbip-reuse-token
+  link token-name, like text
+  link source-binding, like text
+  link source-arity, like number
+  link target-binding, like text
+  link target-constructor, like text
+  link target-arity, like number
+  link cross-adt, like boolean
+
+form generalized-fbip-result
+  link instructions, like list, like inst
+  link tokens, like list, like fbip-reuse-token
+  link last-use-drops, like list, like text
+  link parameter-conventions, like list, like parameter-convention
+
+task collect-owned-escape-uses
+  mark private
+  mark roam
+  take instructions, like list, like inst
+  take owned-escapes
+    like hash
+      like text
+      like text
+
+  walk instructions
+    take current
+
+    sift current
+      case return
+        link name
+        owned-escapes.set(name, 'returned from function')
+
+      case let
+        link value
+
+        sift value
+          case make
+            link args
+            link reuse
+
+            fork test, is-unequal(reuse, '')
+              hold
+                owned-escapes.set(reuse, 'consumed by in-place reuse')
+
+            walk args
+              take argument
+              owned-escapes.set(argument, 'stored into constructed aggregate')
+
+          case var
+            link name
+            owned-escapes.set(name, 'aliased into local binding')
+
+          miss save owned-escapes, owned-escapes
+
+      case if
+        link then
+        link else
+        collect-owned-escape-uses(then, owned-escapes)
+        collect-owned-escape-uses(else, owned-escapes)
+
+      case while
+        link body
+        collect-owned-escape-uses(body, owned-escapes)
+
+      case for-each
+        link body
+        collect-owned-escape-uses(body, owned-escapes)
+
+      case match
+        link arms
+
+        walk arms
+          take arm
+          collect-owned-escape-uses(arm, owned-escapes)
+
+      miss save owned-escapes, owned-escapes
+
+# Infer exact borrowed (`&T` / Swift `borrowing`) vs owned (`consuming`)
+# parameter conventions from MIR escape and consumption uses.
+task infer-parameter-conventions
+  mark roam
+  take parameters, like list, like text
+  take body, like list, like inst
+  like list, like parameter-convention
+
+  flex owned-escapes
+    like hash
+      like text
+      like text
+    make hash
+
+  collect-owned-escape-uses(body, owned-escapes)
+
+  flex conventions, like list, like parameter-convention
+    make list
+
+  walk parameters
+    take parameter-name
+
+    fork test, owned-escapes.has(parameter-name)
+      hold
+        push conventions
+          make parameter-convention
+            bind parameter-name, parameter-name
+            bind mode, make owned
+            bind rust-modifier, 'T'
+            bind swift-modifier, 'consuming'
+            bind reason, owned-escapes.get(parameter-name)
+      miss
+        push conventions
+          make parameter-convention
+            bind parameter-name, parameter-name
+            bind mode, make borrowed
+            bind rust-modifier, '&T'
+            bind swift-modifier, 'borrowing'
+            bind reason, 'read-only non-escaping parameter'
+
+  back conventions
+
+task collect-last-use-drops
+  mark private
+  mark roam
+  take instructions, like list, like inst
+  take into, like list, like text
+  like list, like text
+
+  flex output, copy(into)
+
+  walk instructions
+    take current
+
+    sift current
+      case drop
+        link name
+        save output, add-name(output, name)
+      case if
+        link then
+        link else
+        save output, collect-last-use-drops(then, output)
+        save output, collect-last-use-drops(else, output)
+      case while
+        link body
+        save output, collect-last-use-drops(body, output)
+      case for-each
+        link body
+        save output, collect-last-use-drops(body, output)
+      case match
+        link arms
+
+        walk arms
+          take arm
+          save output, collect-last-use-drops(arm, output)
+      miss save output, output
+
+  back output
+
+task lookup-binding-arity, mark private
+  take binding-name, like text
+  take binding-arities
+    like hash
+      like text
+      like number
+  like number
+
+  fork test, binding-arities.has(binding-name)
+    hold back binding-arities.get(binding-name)
+
+  back -1
+
+# Synthesize generalized cross-ADT FBIP reuse tokens across compatible slot
+# arities, combining borrowed-parameter RC elision with exact last-use drops.
+task synthesize-generalized-fbip
+  mark roam
+  take parameters, like list, like text
+  take body, like list, like inst
+  take heap-names, like list, like text
+  take binding-arities
+    like hash
+      like text
+      like number
+  like generalized-fbip-result
+
+  firm conventions, infer-parameter-conventions(parameters, body)
+  flex owned-parameters, like list, like text
+    make list
+  flex owned-heap, like list, like text
+    make list
+
+  walk conventions
+    take entry
+
+    sift entry.mode
+      case owned
+        push(owned-parameters, entry.parameter-name)
+      case borrowed
+        turn next
+
+  walk heap-names
+    take heap-name
+    flex is-borrowed-param, false
+
+    walk conventions
+      take entry
+
+      fork test, is-equal(entry.parameter-name, heap-name)
+        hold
+          sift entry.mode
+            case borrowed
+              save is-borrowed-param, true
+            case owned
+              save is-borrowed-param, false
+
+    fork test, not(is-borrowed-param)
+      hold
+        push(owned-heap, heap-name)
+
+  firm planned, perceus-control-heap(owned-parameters, body, owned-heap)
+
+  # Track binding constructors and arities for cross-ADT reuse pairing.
+  flex known-arities
+    like hash
+      like text
+      like number
+    make hash
+  flex known-ctors
+    like hash
+      like text
+      like text
+    make hash
+
+  walk binding-arities.keys()
+    take key
+    known-arities.set(key, binding-arities.get(key))
+
+  walk planned
+    take current
+
+    sift current
+      case let
+        link name
+        link value
+
+        sift value
+          case make
+            link ctor
+            link args
+            known-arities.set(name, args.length)
+            known-ctors.set(name, ctor)
+          miss turn next
+      miss turn next
+
+  # Pair immediately preceding `drop <src>` with `let <dst> = make <ctor>(...)`
+  # whenever slot arities match (even across distinct ADT constructors!).
+  flex rewritten, like list, like inst
+    make list
+  flex tokens, like list, like fbip-reuse-token
+    make list
+  flex token-counter, 0
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, planned.length)
+    hook hold
+      firm current, get(planned, index)
+      firm dropped, drop-name(current)
+      flex consumed-pair, false
+
+      fork test
+        and
+          is-unequal(dropped, '')
+          is-below(add(index, 1), planned.length)
+        hold
+          firm next-inst, get(planned, add(index, 1))
+          firm next-arity, make-arity(next-inst)
+          firm source-arity, lookup-binding-arity(dropped, known-arities)
+
+          fork test
+            and
+              is-above(next-arity, 0)
+              is-equal(next-arity, source-arity)
+            hold
+              firm target-binding, let-name(next-inst)
+              flex target-ctor, ''
+
+              sift next-inst
+                case let
+                  link value
+
+                  sift value
+                    case make
+                      link ctor
+                      save target-ctor, ctor
+                    miss save target-ctor, ''
+                miss save target-ctor, ''
+
+              flex source-ctor, ''
+
+              fork test, known-ctors.has(dropped)
+                hold
+                  save source-ctor, known-ctors.get(dropped)
+
+              save token-counter, add(token-counter, 1)
+              push(rewritten, with-reuse(next-inst, dropped))
+              push tokens
+                make fbip-reuse-token
+                  bind token-name, 'reuse_token_{token-counter}'
+                  bind source-binding, dropped
+                  bind source-arity, source-arity
+                  bind target-binding, target-binding
+                  bind target-constructor, target-ctor
+                  bind target-arity, next-arity
+                  bind cross-adt, and(is-unequal(source-ctor, ''), is-unequal(source-ctor, target-ctor))
+
+              save consumed-pair, true
+
+      fork test, consumed-pair
+        hold
+          save index, add(index, 2)
+        miss
+          push(rewritten, current)
+          save index, add(index, 1)
+
+  # Also record any reuse sites already synthesized inside `perceus-control-heap`.
+  walk collect-reuse-slots(rewritten)
+    take existing-slot
+    flex already-recorded, false
+
+    walk tokens
+      take token
+
+      fork test
+        and
+          is-equal(token.target-binding, existing-slot.target-binding)
+          is-equal(token.source-binding, existing-slot.reused-from)
+        hold
+          save already-recorded, true
+
+    fork test, not(already-recorded)
+      hold
+        flex source-ctor, ''
+
+        fork test, known-ctors.has(existing-slot.reused-from)
+          hold
+            save source-ctor, known-ctors.get(existing-slot.reused-from)
+
+        save token-counter, add(token-counter, 1)
+        push tokens
+          make fbip-reuse-token
+            bind token-name, 'reuse_token_{token-counter}'
+            bind source-binding, existing-slot.reused-from
+            bind source-arity, existing-slot.arity
+            bind target-binding, existing-slot.target-binding
+            bind target-constructor, existing-slot.constructor-name
+            bind target-arity, existing-slot.arity
+            bind cross-adt
+              and
+                is-unequal(source-ctor, '')
+                is-unequal(source-ctor, existing-slot.constructor-name)
+
+  flex empty-drops, like list, like text
+    make list
+  firm drops, collect-last-use-drops(rewritten, empty-drops)
+
+  back
+    make generalized-fbip-result
+      bind instructions, rewritten
+      bind tokens, tokens
+      bind last-use-drops, drops
+      bind parameter-conventions, conventions

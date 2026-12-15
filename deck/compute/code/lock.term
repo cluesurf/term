@@ -1,0 +1,366 @@
+# Deadlock-resistant synchronization primitives: value-owning
+# read-write lock (`rw-lock`), counting `semaphore`, and
+# cyclic multi-party `barrier`.
+mark stable
+
+load @term/base/result
+  find result
+
+load @term/compute/error
+  find compute-error
+
+# ---- Value-owning read-write lock (`rw-lock`) ----
+
+form rw-lock, mark shared
+  suit value
+  link inner, like value
+  link reader-count, like number
+    fall 0
+  link write-locked, like boolean
+    fall false
+
+  # Number of readers currently holding the lock.
+  task active-readers
+    take self
+    like number
+
+    back self.reader-count
+
+  # True while an exclusive writer holds the lock.
+  task is-write-locked
+    take self
+    like boolean
+
+    back self.write-locked
+
+  # Snapshot the guarded value when no writer holds the lock.
+  task snapshot
+    take self
+    like result
+      like value
+      like compute-error
+
+    fork test
+      hook test, self.write-locked
+      hold
+        back
+          make error
+            bind value
+              make compute-error.contended
+                bind reason, 'rw-lock is currently write-locked'
+
+    back make okay, bind value, self.inner
+
+  # Execute `reader` under a shared read guard and release
+  # before returning.
+  task with-read
+    suit output
+    take self
+    take reader
+      like task
+        take guarded, like value
+        like output
+    like result
+      like output
+      like compute-error
+
+    fork test
+      hook test, self.write-locked
+      hold
+        back
+          make error
+            bind value
+              make compute-error.contended
+                bind reason, 'cannot acquire read lock while write-locked'
+
+    save self.reader-count, add(self.reader-count, 1)
+
+    firm answer, call reader, self.inner
+
+    save self.reader-count, subtract(self.reader-count, 1)
+    back make okay, bind value, answer
+
+  # Execute `writer` under an exclusive write guard, updating
+  # the owned value and releasing before returning.
+  task with-write
+    take self
+    take writer
+      like task
+        take guarded, like value
+        like value
+    like result
+      like value
+      like compute-error
+
+    fork test
+      hook test
+        or
+          self.write-locked
+          is-above(self.reader-count, 0)
+      hold
+        back
+          make error
+            bind value
+              make compute-error.contended
+                bind reason, 'cannot acquire write lock while readers or writer active'
+
+    save self.write-locked, true
+
+    firm updated, call writer, self.inner
+
+    save self.inner, updated
+    save self.write-locked, false
+    back make okay, bind value, self.inner
+
+# Construct a new value-owning `rw-lock`.
+task make-rw-lock
+  suit value
+  take initial, like value
+  like rw-lock value
+
+  back
+    make rw-lock
+      bind inner, initial
+      bind reader-count, 0
+      bind write-locked, false
+
+# ---- Counting semaphore ----
+
+form semaphore, mark shared
+  link available, like number
+  link limit, like number
+
+  task available-permits
+    take self
+    like number
+
+    back self.available
+
+  task maximum-permits
+    take self
+    like number
+
+    back self.limit
+
+  task in-use-permits
+    take self
+    like number
+
+    back subtract(self.limit, self.available)
+
+  # Try to acquire `count` permits without returning an error.
+  task try-acquire
+    take self
+    take count, like number
+      fall 1
+    like boolean
+
+    fork test
+      hook test
+        or
+          is-maximum(count, 0)
+          is-above(count, self.available)
+      hold back false
+
+    save self.available, subtract(self.available, count)
+    back true
+
+  # Acquire `count` permits, returning remaining permits or an
+  # error when saturated or invalid.
+  task acquire
+    take self
+    take count, like number
+      fall 1
+    like result
+      like number
+      like compute-error
+
+    fork test
+      hook test, is-maximum(count, 0)
+      hold
+        back
+          make error
+            bind value
+              make compute-error.invalid-argument
+                bind reason, 'permit count must be positive'
+
+    fork test
+      hook test, is-above(count, self.available)
+      hold
+        back
+          make error
+            bind value
+              make compute-error.full
+                bind reason, 'insufficient semaphore permits available'
+
+    save self.available, subtract(self.available, count)
+    back make okay, bind value, self.available
+
+  # Release `count` permits back to the semaphore, capped at
+  # `maximum-permits`.
+  task release
+    take self
+    take count, like number
+      fall 1
+    like result
+      like number
+      like compute-error
+
+    fork test
+      hook test, is-maximum(count, 0)
+      hold
+        back
+          make error
+            bind value
+              make compute-error.invalid-argument
+                bind reason, 'release count must be positive'
+
+    firm restored, add(self.available, count)
+
+    fork test
+      hook test, is-above(restored, self.limit)
+      hold save self.available, self.limit
+      miss save self.available, restored
+
+    back make okay, bind value, self.available
+
+  # Acquire `count` permits, run `work`, and release `count`
+  # permits before returning the result.
+  task with-permit
+    suit output
+    take self
+    take count, like number
+    take work
+      like task
+        like output
+    like result
+      like output
+      like compute-error
+
+    firm acquired, self.acquire(count)
+
+    sift acquired
+      case error
+        back make error, bind value, acquired.value
+      case okay
+        firm answer, call work
+
+        self.release(count)
+        back make okay, bind value, answer
+
+# Construct a counting `semaphore` initialized with `permits`.
+task make-semaphore
+  take permits, like number
+  like result
+    like semaphore
+    like compute-error
+
+  fork test
+    hook test, is-below(permits, 0)
+    hold
+      back
+        make error
+          bind value
+            make compute-error.invalid-argument
+              bind reason, 'semaphore permit limit cannot be negative'
+
+  back
+    make okay
+      bind value
+        make semaphore
+          bind available, permits
+          bind limit, permits
+
+# ---- Cyclic multi-party barrier ----
+
+form barrier-wait-result
+  link generation, like number
+  link is-leader, like boolean
+  link arrived-count, like number
+
+form barrier, mark shared
+  link parties, like number
+  link arrived, like number
+    fall 0
+  link generation-number, like number
+    fall 0
+
+  task party-count
+    take self
+    like number
+
+    back self.parties
+
+  task arrived-count
+    take self
+    like number
+
+    back self.arrived
+
+  task generation
+    take self
+    like number
+
+    back self.generation-number
+
+  # Register one party's arrival at the barrier. The final
+  # party in each generation trips the barrier, advances the
+  # generation counter, resets arrived count to zero, and
+  # receives `is-leader = true`.
+  task wait
+    take self
+    like barrier-wait-result
+
+    firm current-generation, self.generation-number
+    firm next-arrived, add(self.arrived, 1)
+
+    fork test
+      hook test, is-minimum(next-arrived, self.parties)
+      hold
+        save self.arrived, 0
+        save self.generation-number, add(self.generation-number, 1)
+        back
+          make barrier-wait-result
+            bind generation, current-generation
+            bind is-leader, true
+            bind arrived-count, self.parties
+
+    save self.arrived, next-arrived
+    back
+      make barrier-wait-result
+        bind generation, current-generation
+        bind is-leader, false
+        bind arrived-count, next-arrived
+
+  # Reset arrived parties without changing the party count and
+  # advance to a fresh generation.
+  task reset
+    take self
+    like void
+
+    save self.arrived, 0
+    save self.generation-number, add(self.generation-number, 1)
+
+# Construct a cyclic `barrier` requiring `parties >= 1`.
+task make-barrier
+  take parties, like number
+  like result
+    like barrier
+    like compute-error
+
+  fork test
+    hook test, is-below(parties, 1)
+    hold
+      back
+        make error
+          bind value
+            make compute-error.invalid-argument
+              bind reason, 'barrier requires at least one party'
+
+  back
+    make okay
+      bind value
+        make barrier
+          bind parties, parties
+          bind arrived, 0
+          bind generation-number, 0

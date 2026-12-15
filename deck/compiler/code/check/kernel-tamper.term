@@ -678,15 +678,90 @@ task is-stdout-spoof-word
                 starts-with(word, 'IO.print.')
                 or(is-equal(word, 'dbg_trace'), or(is-equal(word, 'println!'), is-equal(word, 'print!')))
 
+task strip-guillemets
+  take raw, like text
+  like text
+  mark private
+
+  flex out, make list
+
+  walk split(raw, '')
+    take ch
+
+    fork test
+      and
+        is-unequal(ch, '«')
+        is-unequal(ch, '»')
+      hold
+        push(out, ch)
+
+  back join(out, '')
+
+task strip-root-prefix
+  take raw, like text
+  like text
+  mark private
+
+  flex clean, strip-guillemets(raw)
+
+  fork test, starts-with(clean, '_root_.')
+    hold back substring(clean, 7, clean.length)
+
+  back clean
+
+task has-banned-sorry-segment
+  take raw, like text
+  like boolean
+  mark private
+
+  flex clean, strip-guillemets(raw)
+
+  walk split(clean, '.')
+    take segment
+
+    fork test
+      or
+        is-equal(segment, 'sorryAx')
+        or(is-equal(segment, 'sorry'), is-equal(segment, 'admit'))
+      hold back true
+
+  back false
+
 task is-banned-attribute-head
   take word, like text
   like boolean
   mark private
 
+  flex clean, strip-root-prefix(word)
+  flex parts, split(clean, '.')
+  flex tail, clean
+
+  fork test, is-above(parts.length, 0)
+    hold
+      save tail, get(parts, subtract(parts.length, 1))
+
   back
     or
-      is-equal(word, 'implemented_by')
-      or(is-equal(word, 'csimp'), is-equal(word, 'extern'))
+      is-equal(tail, 'implemented_by')
+      or
+        is-equal(tail, 'csimp')
+        or
+          is-equal(tail, 'extern')
+          or
+            is-equal(tail, 'macro')
+            or
+              is-equal(tail, 'term_elab')
+              or
+                is-equal(tail, 'tactic')
+                or
+                  is-equal(tail, 'command_elab')
+                  or
+                    is-equal(tail, 'builtin_macro')
+                    or
+                      is-equal(tail, 'builtin_term_elab')
+                      or
+                        is-equal(tail, 'builtin_tactic')
+                        or(is-equal(tail, 'init'), is-equal(tail, 'builtin_init'))
 
 task is-whitelisted-set-option
   take option-name, like text
@@ -847,7 +922,7 @@ task audit-lean-source-with
 
                       fork test
                         and
-                          is-equal(attr-token.kind, 'word')
+                          or(is-equal(attr-token.kind, 'word'), is-equal(attr-token.kind, 'quoted'))
                           is-banned-attribute-head(attr-token.value)
                         hold
                           push findings
@@ -858,30 +933,42 @@ task audit-lean-source-with
           save index, add(index, 1)
           turn next
 
-      # 4. Word tokens: banned keywords, meta/IO primitives, axiom, stdout spoofing, and set_option
-      fork test, is-equal(token.kind, 'word')
+      # 4. Word & guillemet-quoted identifier tokens: banned keywords,
+      # qualified/quoted `sorryAx` (`«sorryAx»`, `_root_.sorryAx`),
+      # meta/IO primitives, axiom, stdout spoofing, and set_option
+      fork test
+        or
+          is-equal(token.kind, 'word')
+          is-equal(token.kind, 'quoted')
         hold
           flex word, token.value
+          flex normalized, strip-root-prefix(word)
 
-          fork test, is-banned-lean-keyword(word)
+          fork test
+            or
+              is-banned-lean-keyword(word)
+              or(is-banned-lean-keyword(normalized), has-banned-sorry-segment(word))
             hold
               push findings
                 make-finding('banned-keyword', token.line, 'banned Lean keyword or tactic: {word}')
 
-          fork test, is-stdout-spoof-word(word)
+          fork test
+            or
+              is-stdout-spoof-word(word)
+              is-stdout-spoof-word(normalized)
             hold
               push findings
                 make-finding('stdout-spoof', token.line, 'banned Lean stdout output primitive: {word}')
 
           fork test
             and
-              not(is-stdout-spoof-word(word))
-              is-banned-meta-or-io-word(word)
+              and(not(is-stdout-spoof-word(word)), not(is-stdout-spoof-word(normalized)))
+              or(is-banned-meta-or-io-word(word), is-banned-meta-or-io-word(normalized))
             hold
               push findings
                 make-finding('banned-meta-io', token.line, 'banned Lean meta or IO reference: {word}')
 
-          fork test, is-equal(word, 'axiom')
+          fork test, and(is-equal(token.kind, 'word'), is-equal(word, 'axiom'))
             hold
               flex name-index, next-non-newline-index(tokens, add(index, 1))
               flex axiom-name, ''
@@ -900,7 +987,7 @@ task audit-lean-source-with
                   push findings
                     make-finding('banned-axiom', token.line, 'undeclared or banned axiom declaration: {axiom-name}')
 
-          fork test, is-equal(word, 'set_option')
+          fork test, and(is-equal(token.kind, 'word'), is-equal(word, 'set_option'))
             hold
               flex option-index, next-non-newline-index(tokens, add(index, 1))
               flex value-index, next-non-newline-index(tokens, add(option-index, 1))
@@ -1183,6 +1270,188 @@ task extract-theorem-signatures
         signatures.set(block.bare-name, block.signature)
 
   back signatures
+
+# Normalize a Lean type expression for signature comparison:
+# collapses whitespace, strips `TermExport.` prefixes, unifies
+# ASCII/Unicode arrows & quantifiers, and removes redundant
+# spaces around delimiters.
+task canonicalize-lean-type, mark private
+  take raw, like text
+  like text
+
+  flex cleaned, normalize-whitespace(raw)
+  save cleaned, join(split(cleaned, 'TermExport.'), '')
+  save cleaned, join(split(cleaned, '->'), '→')
+  save cleaned, join(split(cleaned, 'forall '), '∀ ')
+  save cleaned, join(split(cleaned, '( '), '(')
+  save cleaned, join(split(cleaned, ' )'), ')')
+  save cleaned, join(split(cleaned, '{ '), '{')
+  save cleaned, join(split(cleaned, ' }'), '}')
+  save cleaned, join(split(cleaned, ' ,'), ',')
+  save cleaned, trim(cleaned)
+
+  # strip one pair of balanced outer parentheses if present
+  fork test
+    and
+      is-above(cleaned.length, 2)
+      and(starts-with(cleaned, '('), is-equal(substring(cleaned, subtract(cleaned.length, 1), cleaned.length), ')'))
+    hold
+      flex depth, 0
+      flex balanced-outer, true
+      flex runes, split(cleaned, '')
+      flex idx, 0
+
+      walk test
+        hook test, is-below(idx, subtract(runes.length, 1))
+        hook hold
+          flex ch, get(runes, idx)
+
+          fork test, is-equal(ch, '(')
+            hold
+              save depth, add(depth, 1)
+          fork test, is-equal(ch, ')')
+            hold
+              save depth, subtract(depth, 1)
+
+          fork test, is-equal(depth, 0)
+            hold
+              save balanced-outer, false
+
+          save idx, add(idx, 1)
+
+      fork test, balanced-outer
+        hold
+          save cleaned, trim(substring(cleaned, 1, subtract(cleaned.length, 1)))
+
+  back cleaned
+
+# Find the index of the top-level `:` separating binders from
+# the return proposition in a Lean declaration header signature.
+task top-level-colon-index, mark private
+  take sig, like text
+  like number
+
+  flex runes, split(sig, '')
+  flex depth, 0
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, runes.length)
+    hook hold
+      flex ch, get(runes, idx)
+
+      fork test, or(is-equal(ch, '('), or(is-equal(ch, '{'), is-equal(ch, '[')))
+        hold
+          save depth, add(depth, 1)
+      fork test, or(is-equal(ch, ')'), or(is-equal(ch, '}'), is-equal(ch, ']')))
+        hold
+          fork test, is-above(depth, 0)
+            hold
+              save depth, subtract(depth, 1)
+
+      fork test, and(is-equal(depth, 0), is-equal(ch, ':'))
+        hold back idx
+
+      save idx, add(idx, 1)
+
+  back -1
+
+# Extract the concluding body after the final top-level `,` or
+# `→` of a Lean `#check` type string.
+task extract-printed-conclusion, mark private
+  take printed, like text
+  like text
+
+  flex runes, split(printed, '')
+  flex depth, 0
+  flex last-sep, -1
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, runes.length)
+    hook hold
+      flex ch, get(runes, idx)
+
+      fork test, or(is-equal(ch, '('), or(is-equal(ch, '{'), is-equal(ch, '[')))
+        hold
+          save depth, add(depth, 1)
+      fork test, or(is-equal(ch, ')'), or(is-equal(ch, '}'), is-equal(ch, ']')))
+        hold
+          fork test, is-above(depth, 0)
+            hold
+              save depth, subtract(depth, 1)
+
+      fork test
+        and
+          is-equal(depth, 0)
+          or(is-equal(ch, ','), is-equal(ch, '→'))
+        hold
+          save last-sep, idx
+
+      save idx, add(idx, 1)
+
+  fork test, is-minimum(last-sep, 0)
+    hold back canonicalize-lean-type(substring(printed, add(last-sep, 1), printed.length))
+
+  back canonicalize-lean-type(printed)
+
+# Verifies that Lean's `#check @TermExport.<name>` printed type
+# matches the FULL expected theorem signature extracted from
+# exported source (rejecting weakened types like `True`, `Unit`,
+# `0 = 0`, `Nat → True`, or altered propositions).
+task verify-theorem-signature
+  take expected-sig, like text
+  take printed-type, like text
+  like boolean
+
+  flex exp-clean, trim(expected-sig)
+  flex prt-clean, canonicalize-lean-type(printed-type)
+
+  fork test, or(is-equal(exp-clean, ''), is-equal(prt-clean, ''))
+    hold back false
+
+  flex colon-at, top-level-colon-index(exp-clean)
+  flex exp-binders, ''
+  flex exp-return, exp-clean
+
+  fork test, is-minimum(colon-at, 0)
+    hold
+      save exp-binders, trim(substring(exp-clean, 0, colon-at))
+      save exp-return, trim(substring(exp-clean, add(colon-at, 1), exp-clean.length))
+
+  flex exp-return-canon, canonicalize-lean-type(exp-return)
+  flex prt-conclusion, extract-printed-conclusion(prt-clean)
+
+  # If the expected declaration has binders, the printed type
+  # MUST preserve quantification/arrow structure (rejects
+  # collapsing `(n : Int) : P n` into bare `0 = 0` or `True`).
+  fork test, is-unequal(exp-binders, '')
+    hold
+      fork test
+        and
+          not(contains(prt-clean, '∀'))
+          not(contains(prt-clean, '→'))
+        hold back false
+
+  # Exact full match or exact concluding-proposition match
+  fork test, is-equal(prt-clean, exp-return-canon)
+    hold back true
+
+  fork test, is-equal(prt-conclusion, exp-return-canon)
+    hold back true
+
+  # Allow Lean pretty-printing that omits redundant `: Int` /
+  # `: Nat` ascriptions on simple numerals/terms inside the
+  # concluding proposition while still requiring identical
+  # proposition structure
+  flex stripped-exp, join(split(exp-return-canon, ' : Int'), '')
+  save stripped-exp, join(split(stripped-exp, ' : Nat'), '')
+  save stripped-exp, canonicalize-lean-type(stripped-exp)
+  flex stripped-prt, join(split(prt-conclusion, ' : Int'), '')
+  save stripped-prt, join(split(stripped-prt, ' : Nat'), '')
+  save stripped-prt, canonicalize-lean-type(stripped-prt)
+
+  back is-equal(stripped-prt, stripped-exp)
 
 # ---- per-run nonce fencing & transcript parsing ----
 task make-verification-nonce

@@ -539,11 +539,52 @@ task add-argument, mark private
 
       flex depth, 0
       flex end, add(start, helper.length)
+      flex in-string, false
+      flex escaped, false
+      flex in-line-comment, false
 
       walk test
         hook test, is-below(end, text.length)
         hook hold
           firm one, rune-at(text, end)
+
+          fork test, in-line-comment
+            hold
+              fork test, is-equal(one, '\n')
+                hold
+                  save in-line-comment, false
+              save end, add(end, 1)
+              turn next
+
+          fork test, in-string
+            hold
+              fork test, escaped
+                hold
+                  save escaped, false
+                miss
+                  fork test, is-equal(one, '\\')
+                    hold
+                      save escaped, true
+                  fork test, is-equal(one, '"')
+                    hold
+                      save in-string, false
+              save end, add(end, 1)
+              turn next
+
+          fork test
+            and
+              is-equal(one, '/')
+              and(is-below(add(end, 1), text.length), is-equal(rune-at(text, add(end, 1)), '/'))
+            hold
+              save in-line-comment, true
+              save end, add(end, 2)
+              turn next
+
+          fork test, is-equal(one, '"')
+            hold
+              save in-string, true
+              save end, add(end, 1)
+              turn next
 
           fork test, is-equal(one, '(')
             hold
@@ -1506,6 +1547,11 @@ task term-map-text, mark private
           }
           // a new entry for a key that is not present, its index answered
           fn push(&mut self, h: u64, key: K, value: V) -> usize {
+              // compact before entry index can collide with TOMB / EMPTY u32 sentinels
+              if self.entry.len() >= Self::TOMB as usize {
+                  self.compact();
+                  assert!(self.entry.len() < Self::TOMB as usize, "defect: TermMap entry table overflow");
+              }
               // at most half full, tombs counted, so a probe always ends at an EMPTY
               if (self.live + self.tombs + 1) * 2 > self.table.len() { self.rebuild((self.live + 1) * 4); }
               let mask = self.table.len() - 1;
@@ -1549,8 +1595,10 @@ task term-map-text, mark private
           fn compact(&mut self) {
               self.entry.retain(|e| e.is_some());
               self.dead = 0;
-              let size = self.table.len();
+              let wanted = (self.live + 1).saturating_mul(4);
+              let size = if wanted < self.table.len() / 2 { wanted } else { self.table.len() };
               self.rebuild(size);
+              self.entry.shrink_to_fit();
           }
           pub fn clear(&mut self) { self.table.clear(); self.entry.clear(); self.live = 0; self.tombs = 0; self.dead = 0; }
           pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> { self.entry.iter().filter_map(|e| e.as_ref().map(|(_, k, v)| (k, v))) }
@@ -1631,20 +1679,37 @@ task term-hash-text, mark private
           fn term_hash<H: std::hash::Hasher>(&self, h: &mut H) { (**self).term_hash(h) }
           fn term_eq(&self, other: &Self) -> bool { std::rc::Rc::ptr_eq(self, other) || (**self).term_eq(&**other) }
       }
+      thread_local! {
+          static __TERM_HASH_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+      }
       impl<T: TermHash + ?Sized> TermHash for std::cell::RefCell<T> {
           fn term_hash<H: std::hash::Hasher>(&self, h: &mut H) {
-              if let Ok(guard) = self.try_borrow() {
-                  guard.term_hash(h)
-              } else {
-                  std::hash::Hash::hash(&(self as *const std::cell::RefCell<T> as *const () as usize), h)
+              let depth = __TERM_HASH_DEPTH.with(|d| d.get());
+              if depth >= 64 {
+                  std::hash::Hash::hash(&0u8, h);
+                  return;
               }
+              __TERM_HASH_DEPTH.with(|d| d.set(depth + 1));
+              if let Ok(guard) = self.try_borrow() {
+                  guard.term_hash(h);
+              } else {
+                  std::hash::Hash::hash(&(self as *const std::cell::RefCell<T> as *const () as usize), h);
+              }
+              __TERM_HASH_DEPTH.with(|d| d.set(depth));
           }
           fn term_eq(&self, other: &Self) -> bool {
               if std::ptr::eq(self, other) { return true; }
-              match (self.try_borrow(), other.try_borrow()) {
+              let depth = __TERM_HASH_DEPTH.with(|d| d.get());
+              if depth >= 64 {
+                  return std::ptr::eq(self, other);
+              }
+              __TERM_HASH_DEPTH.with(|d| d.set(depth + 1));
+              let same = match (self.try_borrow(), other.try_borrow()) {
                   (Ok(a), Ok(b)) => a.term_eq(&*b),
                   _ => false,
-              }
+              };
+              __TERM_HASH_DEPTH.with(|d| d.set(depth));
+              same
           }
       }
       impl<T: TermHash + ?Sized> TermHash for std::boxed::Box<T> {
@@ -2285,26 +2350,28 @@ task rust-parallel-prelude, mark private
     '        Data::Flag \{ value \} => out.push(if *value \{ 225 \} else \{ 224 \}),'
   push(lines, '        Data::Blank | Data::Graft \{ .. \} => out.push(226),')
   push(lines, '        Data::Array \{ list \} => \{')
-  push(lines, '            let items = list.borrow();')
-  push(lines, '            __term_put_head(out, 4, items.len() as u64);')
+  push(lines, '            if let Ok(items) = list.try_borrow() \{')
+  push(lines, '                __term_put_head(out, 4, items.len() as u64);')
   push lines
-    '            for one in items.iter() \{ __term_put_data(out, one, texts, shapes); \}'
+    '                for one in items.iter() \{ __term_put_data(out, one, texts, shapes); \}'
+  push(lines, '            \} else \{ out.push(226); \}')
   push(lines, '        \}')
   push(lines, '        Data::Hash \{ list \} => \{')
-  push(lines, '            let entries = list.borrow();')
-  push(lines, '            let mut key = entries.len().to_string();')
+  push(lines, '            if let Ok(entries) = list.try_borrow() \{')
+  push(lines, '                let mut key = entries.len().to_string();')
   push lines
-    '            for e in entries.iter() \{ key.push(\'|\'); key.push_str(&e.name.len().to_string()); key.push(\':\'); key.push_str(&e.name); \}'
-  push(lines, '            if let Some(&idx) = shapes.get(&key) \{')
-  push(lines, '                __term_put_head(out, 6, idx as u64);')
-  push(lines, '            \} else \{')
-  push(lines, '                __term_put_head(out, 5, entries.len() as u64);')
+    '                for e in entries.iter() \{ key.push(\'|\'); key.push_str(&e.name.len().to_string()); key.push(\':\'); key.push_str(&e.name); \}'
+  push(lines, '                if let Some(&idx) = shapes.get(&key) \{')
+  push(lines, '                    __term_put_head(out, 6, idx as u64);')
+  push(lines, '                \} else \{')
+  push(lines, '                    __term_put_head(out, 5, entries.len() as u64);')
   push lines
-    '                for e in entries.iter() \{ __term_put_text(out, &e.name, texts); \}'
-  push(lines, '                let idx = shapes.len(); shapes.insert(key, idx);')
-  push(lines, '            \}')
+    '                    for e in entries.iter() \{ __term_put_text(out, &e.name, texts); \}'
+  push(lines, '                    let idx = shapes.len(); shapes.insert(key, idx);')
+  push(lines, '                \}')
   push lines
-    '            for e in entries.iter() \{ __term_put_data(out, &e.base, texts, shapes); \}'
+    '                for e in entries.iter() \{ __term_put_data(out, &e.base, texts, shapes); \}'
+  push(lines, '            \} else \{ out.push(226); \}')
   push(lines, '        \}')
   push(lines, '    \}')
   push(lines, '\}')
@@ -2325,18 +2392,19 @@ task rust-parallel-prelude, mark private
   push(lines, 'fn __term_read_varint(bytes: &[u8], at: &mut usize) -> u64 \{')
   push(lines, '    let mut v: u64 = 0; let mut shift: u32 = 0;')
   push lines
-    '    loop \{ let b = bytes[*at]; *at += 1; v |= ((b & 127) as u64) << shift; if b < 128 \{ return v; \} shift += 7; \}'
+    '    loop \{ if *at >= bytes.len() || shift >= 64 \{ return v; \} let b = bytes[*at]; *at += 1; v |= ((b & 127) as u64) << shift; if b < 128 \{ return v; \} shift += 7; \}'
   push(lines, '\}')
   push(lines, '#[allow(dead_code)]')
   push lines, 'fn __term_read_head(bytes: &[u8], at: &mut usize, minor: u8) -> u64 \{'
   push lines
-    '    if minor < 28 \{ minor as u64 \} else \{ 28 + __term_read_varint(bytes, at) \}'
+    '    if minor < 28 \{ minor as u64 \} else \{ 28u64.saturating_add(__term_read_varint(bytes, at)) \}'
   push(lines, '\}')
   push(lines, '#[allow(dead_code)]')
   push lines
     'fn __term_read_text(bytes: &[u8], at: &mut usize, major: u8, minor: u8, texts: &mut Vec<String>) -> String \{'
   push(lines, '    let n = __term_read_head(bytes, at, minor) as usize;')
-  push(lines, '    if major == 3 \{ return texts[n].clone(); \}')
+  push(lines, '    if major == 3 \{ return texts.get(n).cloned().unwrap_or_default(); \}')
+  push(lines, '    if n > bytes.len().saturating_sub(*at) \{ *at = bytes.len(); return String::new(); \}')
   push lines, '    let s = String::from_utf8_lossy(&bytes[*at..*at + n]).into_owned();'
   push(lines, '    *at += n;')
   push(lines, '    if !s.is_empty() \{ texts.push(s.clone()); \}')
@@ -2345,6 +2413,7 @@ task rust-parallel-prelude, mark private
   push(lines, '#[allow(dead_code)]')
   push lines
     'fn __term_read_data(bytes: &[u8], at: &mut usize, texts: &mut Vec<String>, shapes: &mut Vec<Vec<String>>) -> Data \{'
+  push(lines, '    if *at >= bytes.len() \{ return Data::Blank; \}')
   push(lines, '    let tag = bytes[*at]; *at += 1;')
   push(lines, '    let major = tag >> 5; let minor = tag & 31;')
   push(lines, '    match major \{')
@@ -2355,7 +2424,7 @@ task rust-parallel-prelude, mark private
   push lines
     '        2 | 3 => Data::Text \{ value: __term_read_text(bytes, at, major, minor, texts) \},'
   push(lines, '        4 => \{')
-  push(lines, '            let n = __term_read_head(bytes, at, minor) as usize;')
+  push(lines, '            let n = (__term_read_head(bytes, at, minor) as usize).min(bytes.len().saturating_sub(*at));')
   push(lines, '            let mut list: Vec<Data> = Vec::with_capacity(n);')
   push lines
     '            for _ in 0..n \{ list.push(__term_read_data(bytes, at, texts, shapes)); \}'
@@ -2364,15 +2433,15 @@ task rust-parallel-prelude, mark private
   push(lines, '        \}')
   push(lines, '        5 | 6 => \{')
   push(lines, '            let keys: Vec<String> = if major == 5 \{')
-  push lines, '                let n = __term_read_head(bytes, at, minor) as usize;'
+  push lines, '                let n = (__term_read_head(bytes, at, minor) as usize).min(bytes.len().saturating_sub(*at));'
   push(lines, '                let mut ks: Vec<String> = Vec::with_capacity(n);')
   push lines
-    '                for _ in 0..n \{ let kt = bytes[*at]; *at += 1; ks.push(__term_read_text(bytes, at, kt >> 5, kt & 31, texts)); \}'
+    '                for _ in 0..n \{ if *at >= bytes.len() \{ break; \} let kt = bytes[*at]; *at += 1; ks.push(__term_read_text(bytes, at, kt >> 5, kt & 31, texts)); \}'
   push(lines, '                shapes.push(ks.clone());')
   push(lines, '                ks')
   push(lines, '            \} else \{')
   push lines
-    '                shapes[__term_read_head(bytes, at, minor) as usize].clone()'
+    '                shapes.get(__term_read_head(bytes, at, minor) as usize).cloned().unwrap_or_default()'
   push(lines, '            \};')
   push lines
     '            let mut list: Vec<DataEntry> = Vec::with_capacity(keys.len());'
@@ -2386,9 +2455,9 @@ task rust-parallel-prelude, mark private
   push(lines, '            1 => Data::Flag \{ value: true \},')
   push(lines, '            2 => Data::Blank,')
   push lines
-    '            3 => \{ let mut b = [0u8; 8]; b.copy_from_slice(&bytes[*at..*at + 8]); *at += 8; Data::Decimal \{ value: f64::from_be_bytes(b) \} \},'
+    '            3 => \{ if bytes.len().saturating_sub(*at) < 8 \{ return Data::Blank; \} let mut b = [0u8; 8]; b.copy_from_slice(&bytes[*at..*at + 8]); *at += 8; Data::Decimal \{ value: f64::from_be_bytes(b) \} \},'
   push lines
-    '            4 => \{ let mut b = [0u8; 4]; b.copy_from_slice(&bytes[*at..*at + 4]); *at += 4; Data::Decimal \{ value: f32::from_be_bytes(b) as f64 \} \},'
+    '            4 => \{ if bytes.len().saturating_sub(*at) < 4 \{ return Data::Blank; \} let mut b = [0u8; 4]; b.copy_from_slice(&bytes[*at..*at + 4]); *at += 4; Data::Decimal \{ value: f32::from_be_bytes(b) as f64 \} \},'
   push lines
     '            5 => match __term_read_data(bytes, at, texts, shapes) \{ Data::Number \{ value \} => Data::Decimal \{ value: value as f64 \}, _ => Data::Decimal \{ value: 0.0 \} \},'
   push(lines, '            _ => Data::Blank,')
@@ -2397,6 +2466,7 @@ task rust-parallel-prelude, mark private
   push(lines, '\}')
   push(lines, '#[allow(dead_code)]')
   push(lines, 'fn __term_from_code(bytes: &[u8]) -> Data \{')
+  push(lines, '    if bytes.len() < 5 \{ return Data::Blank; \}')
   push(lines, '    let mut at: usize = 5;')
   push(lines, '    let _len = __term_read_varint(bytes, &mut at);')
   push(lines, '    let mut texts: Vec<String> = Vec::new();')

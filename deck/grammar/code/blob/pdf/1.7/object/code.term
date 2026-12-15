@@ -156,6 +156,7 @@ task parse-pdf-number
       read-text-cursor(cursor)
 
   flex magnitude, 0.0
+  flex digit-count, 0
 
   walk test
     hook test
@@ -165,6 +166,7 @@ task parse-pdf-number
     hook hold
       save magnitude
         add(multiply(magnitude, 10.0), pdf-digit-value(peek-text-cursor-code(cursor)))
+      save digit-count, add(digit-count, 1)
 
       read-text-cursor(cursor)
 
@@ -190,8 +192,13 @@ task parse-pdf-number
           save fraction
             add fraction
               divide(pdf-digit-value(peek-text-cursor-code(cursor)), divisor)
+          save digit-count, add(digit-count, 1)
 
           read-text-cursor(cursor)
+
+  fork test
+    hook test, is-equal(digit-count, 0)
+    hold halt 'expected PDF number'
 
   firm value, add(magnitude, fraction)
 
@@ -201,25 +208,28 @@ task parse-pdf-number
 
   back value
 
-# `null` / `true` / `false` (PDF's other bareword literals) as
-# one shared "read this many more letters" helper, matching
-# ../../json/code.tree's `parse-json-literal`. Steps to wherever
-# `char-at` reads empty rather than for `char-count` steps:
-# those count different things on different backends (the table
-# on `form text-cursor` in ../../../base.tree). Every `literal`
-# passed here today is an ASCII keyword this file itself
-# supplies, so the two agreed; the point is that the rule holds
-# without depending on the caller to stay ASCII.
+# `null` / `true` / `false` / `obj` / `endobj`: checks every rune from
+# index 0 against the cursor and halts on EOF or mismatch instead of
+# skipping the first rune or silently consuming garbage.
 task parse-pdf-literal
   take cursor, like text-cursor
   take literal, like text
 
-  flex index, 1
+  flex index, 0
 
   walk test
     hook test, not(is-equal(rune-at(literal, index), ''))
     hook hold
-      read-text-cursor(cursor)
+      fork test
+        hook test, is-text-cursor-at-end(cursor)
+        hold halt 'unexpected end of PDF input while reading literal "{literal}"'
+
+      firm expected, rune-at(literal, index)
+      firm actual, read-text-cursor(cursor)
+
+      fork test
+        hook test, not(is-equal(actual, expected))
+        hold halt 'expected PDF literal "{literal}", got "{actual}"'
 
       save index, add(index, 1)
 
@@ -271,6 +281,10 @@ task parse-pdf-literal-string
   walk test
     hook test, is-above(depth, 0)
     hook hold
+      fork test
+        hook test, is-text-cursor-at-end(cursor)
+        hold halt 'unterminated PDF literal string'
+
       firm next, read-text-cursor(cursor)
       firm is-backslash, is-equal(read(next), '\\')
       save depth, add(depth, pdf-literal-string-depth-delta(read(next), is-backslash))
@@ -278,6 +292,10 @@ task parse-pdf-literal-string
       fork test
         hook test, is-backslash
         hold
+          fork test
+            hook test, is-text-cursor-at-end(cursor)
+            hold halt 'unterminated escape in PDF literal string'
+
           firm escaped, read-text-cursor(cursor)
 
           push(chars, pdf-string-escape(escaped))
@@ -308,7 +326,10 @@ task pdf-hex-string-digits
   flex result, make list
 
   walk test
-    hook test, not(is-equal(peek-text-cursor(cursor), '\>'))
+    hook test
+      and
+        not(is-text-cursor-at-end(cursor))
+        not(is-equal(peek-text-cursor(cursor), '\>'))
     hook hold
       firm next, read-text-cursor(cursor)
 
@@ -326,6 +347,13 @@ task parse-pdf-hex-string
   read-text-cursor(cursor)
 
   firm digits, pdf-hex-string-digits(cursor)
+
+  fork test
+    hook test
+      or
+        is-text-cursor-at-end(cursor)
+        not(is-equal(peek-text-cursor(cursor), '\>'))
+    hold halt 'unterminated PDF hex string'
 
   read-text-cursor(cursor)
 
@@ -366,7 +394,12 @@ task parse-pdf-name
 
 task parse-pdf-array
   take cursor, like text-cursor
+  take depth, like number, fall 0
   like list, like pdf-value
+
+  fork test
+    hook test, is-above(depth, 256)
+    hold halt 'maximum PDF nesting depth exceeded'
 
   read-text-cursor(cursor)
 
@@ -380,21 +413,41 @@ task parse-pdf-array
         not(is-text-cursor-at-end(cursor))
         not(is-equal(peek-text-cursor(cursor), ']'))
     hook hold
-      push(items, parse-pdf-value(cursor))
+      firm before, get-text-cursor-position(cursor)
+      push(items, parse-pdf-value-at(cursor, add(depth, 1)))
       skip-pdf-whitespace(cursor)
+
+      fork test
+        hook test, is-equal(get-text-cursor-position(cursor), before)
+        hold halt 'malformed PDF array element'
+
+  fork test
+    hook test
+      or
+        is-text-cursor-at-end(cursor)
+        not(is-equal(peek-text-cursor(cursor), ']'))
+    hold halt 'unterminated PDF array'
 
   read-text-cursor(cursor)
   back items
 
 task parse-pdf-dictionary-entry
   take cursor, like text-cursor
+  take depth, like number, fall 0
   like pdf-entry
+
+  fork test
+    hook test
+      or
+        is-text-cursor-at-end(cursor)
+        not(is-equal(peek-text-cursor(cursor), '/'))
+    hold halt 'expected PDF name key in dictionary'
 
   firm key, parse-pdf-name(cursor)
 
   skip-pdf-whitespace(cursor)
 
-  firm value, parse-pdf-value(cursor)
+  firm value, parse-pdf-value-at(cursor, add(depth, 1))
 
   back
     make pdf-entry
@@ -403,7 +456,12 @@ task parse-pdf-dictionary-entry
 
 task parse-pdf-dictionary
   take cursor, like text-cursor
+  take depth, like number, fall 0
   like list, like pdf-entry
+
+  fork test
+    hook test, is-above(depth, 256)
+    hold halt 'maximum PDF nesting depth exceeded'
 
   read-text-cursor(cursor)
   read-text-cursor(cursor)
@@ -417,10 +475,30 @@ task parse-pdf-dictionary
       not
         or(is-text-cursor-at-end(cursor), is-equal(peek-text-cursor(cursor), '\>'))
     hook hold
-      push(entries, parse-pdf-dictionary-entry(cursor))
+      firm before, get-text-cursor-position(cursor)
+      push(entries, parse-pdf-dictionary-entry(cursor, depth))
       skip-pdf-whitespace(cursor)
 
+      fork test
+        hook test, is-equal(get-text-cursor-position(cursor), before)
+        hold halt 'malformed PDF dictionary entry'
+
+  fork test
+    hook test
+      or
+        is-text-cursor-at-end(cursor)
+        not(is-equal(peek-text-cursor(cursor), '\>'))
+    hold halt 'unterminated PDF dictionary'
+
   read-text-cursor(cursor)
+
+  fork test
+    hook test
+      or
+        is-text-cursor-at-end(cursor)
+        not(is-equal(peek-text-cursor(cursor), '\>'))
+    hold halt 'unterminated PDF dictionary'
+
   read-text-cursor(cursor)
 
   back entries
@@ -464,11 +542,20 @@ task parse-pdf-number-or-reference
   set-text-cursor-position(cursor, after-number)
   back make pdf-number, bind value, first
 
-task parse-pdf-value
+task parse-pdf-value-at, mark private
   take cursor, like text-cursor
+  take depth, like number
   like pdf-value
 
+  fork test
+    hook test, is-above(depth, 256)
+    hold halt 'maximum PDF nesting depth exceeded'
+
   skip-pdf-whitespace(cursor)
+
+  fork test
+    hook test, is-text-cursor-at-end(cursor)
+    hold halt 'unexpected end of PDF input'
 
   firm marker, peek-text-cursor(cursor)
 
@@ -489,7 +576,7 @@ task parse-pdf-value
     hold back make pdf-name, bind value, parse-pdf-name(cursor)
     hook test, is-equal(marker, '[')
     hold
-      back make pdf-array, bind items, parse-pdf-array(cursor)
+      back make pdf-array, bind items, parse-pdf-array(cursor, depth)
     hook test, is-equal(marker, '(')
     hold
       back make pdf-string, bind value, parse-pdf-literal-string(cursor)
@@ -498,12 +585,18 @@ task parse-pdf-value
         is-equal(marker, '\<')
         is-equal(rune-at(get-cursor-text(cursor), add(get-text-cursor-position(cursor), 1)), '\<')
     hold
-      back make pdf-dictionary, bind entries, parse-pdf-dictionary(cursor)
+      back make pdf-dictionary, bind entries, parse-pdf-dictionary(cursor, depth)
     hook test, is-equal(marker, '\<')
     hold
       back make pdf-string, bind value, parse-pdf-hex-string(cursor)
 
   back parse-pdf-number-or-reference(cursor)
+
+task parse-pdf-value
+  take cursor, like text-cursor
+  like pdf-value
+
+  back parse-pdf-value-at(cursor, 0)
 
 task write-pdf-array-items
   take items, like list, like pdf-value

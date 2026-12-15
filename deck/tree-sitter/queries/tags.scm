@@ -47,6 +47,9 @@
 (tree_declaration
   name: (identifier) @name) @definition.macro
 
+(firm_statement
+  name: (identifier) @name) @definition.constant
+
 (host_statement
   name: (identifier) @name) @definition.constant
 

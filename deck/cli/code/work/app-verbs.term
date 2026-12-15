@@ -134,6 +134,10 @@ load @term/cli/work/deck-verbs
   find save, name save-deck
   find toss, name toss-deck
 
+load @term/cli/work/small/dependency-edit
+  find call-toss-offline
+  find call-upgrade-package
+
 load @term/cli/work/need/version-choice
   find package-spec
   find is-toolchain-spec
@@ -641,86 +645,11 @@ task show, mark async
     log-fail format-error error
     app-verbs-exit(1)
 
-# `term fill`: print the shell completion script, yargs's own
-# template for zsh or bash by `SHELL` (yargs 17
-# completion-templates.js, with `term` for the app and `fill`
-# for the command), which line.ts's `.completion('fill', ...)`
-# printed. It was docked from line.ts until the console became
-# host/line.js (term-cli-in-term-0013); the script asks
-# `term --get-yargs-completions`, which work/completion.tree
-# answers
+# Legacy `term fill` shim: delegates to `term complete`
 task fill, mark async
   like void
 
-  firm shell, variable('SHELL')
-  flex lines, make list
-
-  fork test, contains(shell, 'zsh')
-    hold
-      lines.push '#compdef term'
-      lines.push '###-begin-term-completions-###'
-      lines.push '#'
-      lines.push '# yargs command completion script'
-      lines.push '#'
-      lines.push '# Installation: term fill >> ~/.zshrc'
-      lines.push '#    or term fill >> ~/.zprofile on OSX.'
-      lines.push '#'
-      lines.push '_term_yargs_completions()'
-      lines.push '\{'
-      lines.push '  local reply'
-      lines.push '  local si=$IFS'
-      lines.push '  IFS=$\''
-      lines.push '\' reply=($(COMP_CWORD="$((CURRENT-1))" COMP_LINE="$BUFFER" COMP_POINT="$CURSOR" term --get-yargs-completions "$\{words[@]\}"))'
-      lines.push '  IFS=$si'
-      lines.push '  _describe \'values\' reply'
-      lines.push '\}'
-      lines.push 'compdef _term_yargs_completions term'
-      lines.push '###-end-term-completions-###'
-    miss
-      lines.push '###-begin-term-completions-###'
-      lines.push '#'
-      lines.push '# yargs command completion script'
-      lines.push '#'
-      lines.push '# Installation: term fill >> ~/.bashrc'
-      lines.push '#    or term fill >> ~/.bash_profile on OSX.'
-      lines.push '#'
-      lines.push '_term_yargs_completions()'
-      lines.push '\{'
-      lines.push '    local cur_word args type_list'
-      lines.push ''
-      lines.push '    cur_word="$\{COMP_WORDS[COMP_CWORD]\}"'
-      lines.push '    args=("$\{COMP_WORDS[@]\}")'
-      lines.push ''
-      lines.push '    # ask yargs to generate completions.'
-      lines.push '    type_list=$(term --get-yargs-completions "$\{args[@]\}")'
-      lines.push ''
-      lines.push '    COMPREPLY=( $(compgen -W "$\{type_list\}" -- $\{cur_word\}) )'
-      lines.push ''
-      lines.push '    # if no match was found, fall back to filename completion'
-      lines.push '    if [ $\{#COMPREPLY[@]\} -eq 0 ]; then'
-      lines.push '      COMPREPLY=()'
-      lines.push '    fi'
-      lines.push ''
-      lines.push '    return 0'
-      lines.push '\}'
-      lines.push 'complete -o bashdefault -o default -F _term_yargs_completions term'
-      lines.push '###-end-term-completions-###'
-
-  lines.push ''
-
-  flex text, ''
-
-  walk lines
-    take line
-    take at
-
-    fork test, is-equal(at, 0)
-      hold
-        save text, line
-      miss
-        save text, '{text}\n{line}'
-
-  log text
+  completions-verb(make none)
 
 # ---- canonical Term 3.0.0 wrappers ----
 # `term login [--again]`: log this machine in to term.surf
@@ -838,13 +767,14 @@ task install-verb, mark async
 
   save-deck(spec.deck, spec.mark, global)
 
-# Unified `term remove <target> [-g] [--dry-run]`:
+# Unified `term remove <target> [-g] [--dry-run] [--offline]`:
 #   - digit target (`1.0.0`): uninstall Term toolchain version
 #   - package target (`@scope/lib`): remove dependency
 task remove-verb, mark async
   take target, like text
   take global, like boolean
   take dry-run, like boolean
+  take offline, like boolean, fall false
   like void
 
   fork test, is-toolchain-spec(target)
@@ -876,7 +806,7 @@ task remove-verb, mark async
       self-toss(target)
       back
 
-  remove-deck(target, global, dry-run)
+  remove-deck(target, global, dry-run, offline)
 
 # Unified `term use [range] [-g|--global] [--local] [--clear]`:
 #
@@ -979,20 +909,32 @@ task upgrade-verb, mark async
 
       back
 
-  save-deck(spec.deck, spec.mark, global)
+  fork test, global
+    hold
+      save-deck(spec.deck, spec.mark, global)
+    miss
+      call-upgrade-package(project-root(), spec.deck, false)
 
 # `term help [command...]` / `term h [command...]`: display help
-# on native builds (Node start-line handles it directly)
+# without recursive child process spawning for top-level help
 task help-verb, mark async
   take command, like list, like text
   like void
 
-  flex args, make list
-  args.push('--help')
+  fork test, is-equal(command.length, 0)
+    hold
+      log 'Usage: term <command> [arguments] [options]'
+      log ''
+      log 'Run `term --help` for full command groups or `term <command> --help` for command options.'
+      back
 
+  flex args, make list
   walk command
     take part
-    args.push(part)
+    fork test, is-unequal(part, 'help')
+      hold
+        args.push(part)
+  args.push('--help')
 
   firm proc, current-process()
   firm child, start-help-child(proc.executable, args, bind(attached, true))
@@ -1002,12 +944,13 @@ task help-verb, mark async
     hold
       app-verbs-exit(ended.code)
 
-# `term remove <deck> [--global] [--dry-run]`: remove a
+# `term remove <deck> [--global] [--dry-run] [--offline]`: remove a
 # dependency, or preview without mutating when `--dry-run`
 task remove-deck, mark async
   take deck, like text
   take global, like boolean
   take dry-run, like boolean
+  take offline, like boolean, fall false
   like void
 
   fork test, dry-run
@@ -1050,7 +993,11 @@ task remove-deck, mark async
 
       back
 
-  toss-deck(deck, global)
+  fork test, and(offline, not(global))
+    hold
+      call-toss-offline(project-root(), deck, true)
+    miss
+      toss-deck(deck, global)
 
 # `term show`: show toolchain version, platform, runtime, and
 # home

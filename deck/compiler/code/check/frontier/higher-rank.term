@@ -1,0 +1,624 @@
+# Higher-rank polymorphism (`forall <vars>. T`), deterministic
+# skolemization, polymorphic subsumption checking, escaping-skolem
+# detection, and predicative instantiation guards.
+load @term/base/list
+  find list
+  find get
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/maybe
+  find maybe
+
+form rank-type
+  case rank-concrete
+    link concrete-name, like text
+  case rank-variable
+    link variable-name, like text
+  case rank-meta
+    link meta-identifier, like number
+  case rank-skolem
+    link skolem-identifier, like number
+    link origin-name, like text
+    link scope-level, like number
+  case rank-function
+    link parameter-type, like rank-type
+    link return-type, like rank-type
+  case rank-application
+    link constructor-name, like text
+    link application-arguments, like list, like rank-type
+  case rank-forall
+    link binders, like list, like text
+    link body, like rank-type
+
+form skolem-generator, mark shared
+  link next-skolem-identifier, like number
+  link next-meta-identifier, like number
+  link current-scope-level, like number
+  link meta-bindings
+    like hash
+      like text
+      like rank-type
+
+form subsumption-verdict
+  case subsumption-passed
+  case subsumption-failed
+    link reason, like text
+
+form skolem-escape-verdict
+  case escape-clean
+  case escape-detected
+    link escaped-skolem-identifier, like number
+    link escaped-origin-name, like text
+    link reason, like text
+
+form impredicative-verdict
+  case predicative-valid
+  case impredicative-rejected
+    link binder-name, like text
+    link reason, like text
+
+task make-rank-concrete
+  take concrete-name, like text
+  like rank-type
+
+  back make rank-type.rank-concrete, bind concrete-name, concrete-name
+
+task make-rank-variable
+  take variable-name, like text
+  like rank-type
+
+  back make rank-type.rank-variable, bind variable-name, variable-name
+
+task make-rank-function
+  take parameter-type, like rank-type
+  take return-type, like rank-type
+  like rank-type
+
+  back
+    make rank-type.rank-function
+      bind parameter-type, parameter-type
+      bind return-type, return-type
+
+task make-rank-application
+  take constructor-name, like text
+  take application-arguments, like list, like rank-type
+  like rank-type
+
+  back
+    make rank-type.rank-application
+      bind constructor-name, constructor-name
+      bind application-arguments, application-arguments
+
+task make-rank-forall
+  take binders, like list, like text
+  take body, like rank-type
+  like rank-type
+
+  back
+    make rank-type.rank-forall
+      bind binders, binders
+      bind body, body
+
+task make-skolem-generator
+  like skolem-generator
+
+  flex empty-bindings, make hash
+  back
+    make skolem-generator
+      bind next-skolem-identifier, 1
+      bind next-meta-identifier, 1
+      bind current-scope-level, 0
+      bind meta-bindings, empty-bindings
+
+task fresh-skolem
+  take generator, like skolem-generator
+  take origin-name, like text
+  like rank-type
+
+  firm identifier, generator.next-skolem-identifier
+  save generator.next-skolem-identifier, add(identifier, 1)
+  back
+    make rank-type.rank-skolem
+      bind skolem-identifier, identifier
+      bind origin-name, origin-name
+      bind scope-level, generator.current-scope-level
+
+task skolem-identifier-of
+  mark private
+  take target, like rank-type
+  like number
+
+  sift target
+    case rank-skolem
+      back skolem-identifier
+    miss
+      back 0
+
+task fresh-meta
+  take generator, like skolem-generator
+  like rank-type
+
+  firm identifier, generator.next-meta-identifier
+  save generator.next-meta-identifier, add(identifier, 1)
+  back make rank-type.rank-meta, bind meta-identifier, identifier
+
+task meta-key-text
+  mark private
+  take identifier, like number
+  like text
+
+  back '?{identifier}'
+
+task list-contains-text
+  mark private
+  take items, like list, like text
+  take needle, like text
+  like boolean
+
+  walk items
+    take item
+    fork test, is-equal(item, needle)
+      hold back true
+
+  back false
+
+task list-contains-number
+  mark private
+  take items, like list, like number
+  take needle, like number
+  like boolean
+
+  walk items
+    take item
+    fork test, is-equal(item, needle)
+      hold back true
+
+  back false
+
+# Capture-avoiding substitution of bound type variables.
+task substitute-rank-type
+  mark roam
+  take target, like rank-type
+  take replacements
+    like hash
+      like text
+      like rank-type
+  like rank-type
+
+  sift target
+    case rank-variable
+      fork test, replacements.has(variable-name)
+        hold back replacements.get(variable-name)
+
+      back target
+    case rank-function
+      back
+        make-rank-function
+          substitute-rank-type(parameter-type, replacements)
+          substitute-rank-type(return-type, replacements)
+    case rank-application
+      flex mapped-arguments, make list
+
+      walk application-arguments
+        take argument
+        mapped-arguments.push(substitute-rank-type(argument, replacements))
+
+      back make-rank-application(constructor-name, mapped-arguments)
+    case rank-forall
+      flex filtered, make hash
+
+      walk keys(replacements)
+        take key
+        fork test
+          hook test
+            and
+              not(list-contains-text(binders, key))
+              replacements.has(key)
+          hold
+            filtered.set(key, replacements.get(key))
+
+      back make-rank-forall(binders, substitute-rank-type(body, filtered))
+    miss
+      back target
+
+# Follows resolved meta-variable bindings transitively.
+task zonk-rank-type
+  mark roam
+  take target, like rank-type
+  take generator, like skolem-generator
+  like rank-type
+
+  sift target
+    case rank-meta
+      firm lookup-key, meta-key-text(meta-identifier)
+
+      fork test, generator.meta-bindings.has(lookup-key)
+        hold back zonk-rank-type(generator.meta-bindings.get(lookup-key), generator)
+
+      back target
+    case rank-function
+      back
+        make-rank-function
+          zonk-rank-type(parameter-type, generator)
+          zonk-rank-type(return-type, generator)
+    case rank-application
+      flex mapped-arguments, make list
+
+      walk application-arguments
+        take argument
+        mapped-arguments.push(zonk-rank-type(argument, generator))
+
+      back make-rank-application(constructor-name, mapped-arguments)
+    case rank-forall
+      back make-rank-forall(binders, zonk-rank-type(body, generator))
+    miss
+      back target
+
+# Returns true when `target` is polymorphic (contains a `forall`).
+task contains-forall
+  mark roam
+  take target, like rank-type
+  like boolean
+
+  sift target
+    case rank-forall
+      back true
+    case rank-function
+      back
+        or
+          contains-forall(parameter-type)
+          contains-forall(return-type)
+    case rank-application
+      walk application-arguments
+        take argument
+        fork test, contains-forall(argument)
+          hold back true
+
+      back false
+    miss
+      back false
+
+# Impredicative instantiation guard: prevents polymorphic types
+# (`forall`) from instantiating monomorphic type-variable positions
+# or unannotated type-constructor arguments.
+task check-predicative-instantiation
+  mark roam
+  take binder-name, like text
+  take argument-type, like rank-type
+  like impredicative-verdict
+
+  fork test, contains-forall(argument-type)
+    hold
+      back
+        make impredicative-verdict.impredicative-rejected
+          bind binder-name, binder-name
+          bind reason, 'impredicative instantiation rejected: polymorphic type cannot instantiate binder "{binder-name}"'
+
+  back make impredicative-verdict.predicative-valid
+
+task meta-occurs-in
+  mark private
+  mark roam
+  take needle-identifier, like number
+  take target, like rank-type
+  take generator, like skolem-generator
+  like boolean
+
+  firm resolved, zonk-rank-type(target, generator)
+
+  sift resolved
+    case rank-meta
+      back is-equal(meta-identifier, needle-identifier)
+    case rank-function
+      back
+        or
+          meta-occurs-in(needle-identifier, parameter-type, generator)
+          meta-occurs-in(needle-identifier, return-type, generator)
+    case rank-application
+      walk application-arguments
+        take argument
+        fork test, meta-occurs-in(needle-identifier, argument, generator)
+          hold back true
+
+      back false
+    case rank-forall
+      back meta-occurs-in(needle-identifier, body, generator)
+    miss
+      back false
+
+# Detects whether any rigid skolem in `forbidden-skolem-identifiers`
+# escapes into `target-type` (after resolving metas).
+task check-no-skolem-escape
+  mark roam
+  take target-type, like rank-type
+  take forbidden-skolem-identifiers, like list, like number
+  take generator, like skolem-generator
+  like skolem-escape-verdict
+
+  firm resolved, zonk-rank-type(target-type, generator)
+
+  sift resolved
+    case rank-skolem
+      fork test, list-contains-number(forbidden-skolem-identifiers, skolem-identifier)
+        hold
+          back
+            make skolem-escape-verdict.escape-detected
+              bind escaped-skolem-identifier, skolem-identifier
+              bind escaped-origin-name, origin-name
+              bind reason, 'rigid skolem "{origin-name}" (#{skolem-identifier}) escaped its forall scope'
+
+      back make skolem-escape-verdict.escape-clean
+    case rank-function
+      firm parameter-check
+        check-no-skolem-escape(parameter-type, forbidden-skolem-identifiers, generator)
+
+      sift parameter-check
+        case escape-detected
+          back parameter-check
+        case escape-clean
+          back check-no-skolem-escape(return-type, forbidden-skolem-identifiers, generator)
+    case rank-application
+      flex escape-result, make skolem-escape-verdict.escape-clean
+
+      walk application-arguments
+        take argument
+        firm argument-check
+          check-no-skolem-escape(argument, forbidden-skolem-identifiers, generator)
+
+        sift argument-check
+          case escape-detected
+            back argument-check
+          case escape-clean
+            save escape-result, argument-check
+
+      back escape-result
+    case rank-forall
+      back check-no-skolem-escape(body, forbidden-skolem-identifiers, generator)
+    miss
+      back make skolem-escape-verdict.escape-clean
+
+task bind-meta
+  mark private
+  mark roam
+  take meta-identifier, like number
+  take target, like rank-type
+  take generator, like skolem-generator
+  like subsumption-verdict
+
+  sift check-predicative-instantiation(meta-key-text(meta-identifier), target)
+    case impredicative-rejected
+      back make subsumption-verdict.subsumption-failed, bind reason, reason
+    case predicative-valid
+      fork test, meta-occurs-in(meta-identifier, target, generator)
+        hold
+          back
+            make subsumption-verdict.subsumption-failed
+              bind reason, 'occurs check failed while binding meta ?{meta-identifier}'
+
+      generator.meta-bindings.set(meta-key-text(meta-identifier), target)
+      back make subsumption-verdict.subsumption-passed
+
+task unify-rank-types
+  mark private
+  mark roam
+  take left, like rank-type
+  take right, like rank-type
+  take generator, like skolem-generator
+  like subsumption-verdict
+
+  firm resolved-left, zonk-rank-type(left, generator)
+  firm resolved-right, zonk-rank-type(right, generator)
+
+  sift resolved-left
+    case rank-meta
+      sift resolved-right
+        case rank-meta
+          link meta-identifier, name right-meta-identifier
+          fork test, is-equal(meta-identifier, right-meta-identifier)
+            hold back make subsumption-verdict.subsumption-passed
+          back bind-meta(meta-identifier, resolved-right, generator)
+        miss
+          back bind-meta(meta-identifier, resolved-right, generator)
+    miss
+      sift resolved-right
+        case rank-meta
+          back bind-meta(meta-identifier, resolved-left, generator)
+        miss
+          sift resolved-left
+            case rank-concrete
+              sift resolved-right
+                case rank-concrete
+                  link concrete-name, name right-concrete-name
+                  fork test, is-equal(concrete-name, right-concrete-name)
+                    hold back make subsumption-verdict.subsumption-passed
+
+                  back
+                    make subsumption-verdict.subsumption-failed
+                      bind reason, 'concrete type mismatch: "{concrete-name}" vs "{right-concrete-name}"'
+                miss
+                  back
+                    make subsumption-verdict.subsumption-failed
+                      bind reason, 'cannot unify concrete type "{concrete-name}" with non-concrete type'
+            case rank-variable
+              sift resolved-right
+                case rank-variable
+                  link variable-name, name right-variable-name
+                  fork test, is-equal(variable-name, right-variable-name)
+                    hold back make subsumption-verdict.subsumption-passed
+
+                  back
+                    make subsumption-verdict.subsumption-failed
+                      bind reason, 'type variable mismatch: "{variable-name}" vs "{right-variable-name}"'
+                miss
+                  back
+                    make subsumption-verdict.subsumption-failed
+                      bind reason, 'cannot unify type variable "{variable-name}"'
+            case rank-skolem
+              sift resolved-right
+                case rank-skolem
+                  link skolem-identifier, name right-skolem-identifier
+                  link origin-name, name right-origin-name
+                  link scope-level, name right-scope-level
+                  fork test, is-equal(skolem-identifier, right-skolem-identifier)
+                    hold back make subsumption-verdict.subsumption-passed
+
+                  back
+                    make subsumption-verdict.subsumption-failed
+                      bind reason, 'distinct rigid skolems #{skolem-identifier} and #{right-skolem-identifier} ({right-origin-name}@{right-scope-level}) cannot unify'
+                miss
+                  back
+                    make subsumption-verdict.subsumption-failed
+                      bind reason, 'rigid skolem "{origin-name}" (#{skolem-identifier}) cannot unify with non-skolem type'
+            case rank-function
+              sift resolved-right
+                case rank-function
+                  link parameter-type, name right-parameter
+                  link return-type, name right-return
+                  firm parameter-verdict
+                    unify-rank-types(parameter-type, right-parameter, generator)
+
+                  sift parameter-verdict
+                    case subsumption-failed
+                      back parameter-verdict
+                    case subsumption-passed
+                      back unify-rank-types(return-type, right-return, generator)
+                miss
+                  back
+                    make subsumption-verdict.subsumption-failed
+                      bind reason, 'cannot unify function type with non-function type'
+            case rank-application
+              sift resolved-right
+                case rank-application
+                  link constructor-name, name right-constructor
+                  link application-arguments, name right-arguments
+                  fork test, is-unequal(constructor-name, right-constructor)
+                    hold
+                      back
+                        make subsumption-verdict.subsumption-failed
+                          bind reason, 'type constructor mismatch: "{constructor-name}" vs "{right-constructor}"'
+
+                  fork test, is-unequal(application-arguments.length, right-arguments.length)
+                    hold
+                      back
+                        make subsumption-verdict.subsumption-failed
+                          bind reason, 'type constructor "{constructor-name}" arity mismatch'
+
+                  flex index, 0
+
+                  walk test
+                    hook test, is-below(index, application-arguments.length)
+                    hook hold
+                      firm left-argument, get(application-arguments, index)
+                      firm right-argument, get(right-arguments, index)
+                      firm left-predicative
+                        check-predicative-instantiation(constructor-name, left-argument)
+
+                      sift left-predicative
+                        case impredicative-rejected
+                          back make subsumption-verdict.subsumption-failed, bind reason, reason
+                        case predicative-valid
+                          firm right-predicative
+                            check-predicative-instantiation(constructor-name, right-argument)
+
+                          sift right-predicative
+                            case impredicative-rejected
+                              back make subsumption-verdict.subsumption-failed, bind reason, reason
+                            case predicative-valid
+                              firm argument-verdict
+                                unify-rank-types(left-argument, right-argument, generator)
+
+                              sift argument-verdict
+                                case subsumption-failed
+                                  back argument-verdict
+                                case subsumption-passed
+                                  save index, add(index, 1)
+
+                  back make subsumption-verdict.subsumption-passed
+                miss
+                  back
+                    make subsumption-verdict.subsumption-failed
+                      bind reason, 'cannot unify type application "{constructor-name}" with non-application'
+            miss
+              back
+                make subsumption-verdict.subsumption-failed
+                  bind reason, 'unsupported higher-rank unification pair'
+
+# Higher-rank polymorphic subsumption `left <= right`:
+#
+# - SKOL: skolemizes right `forall` and verifies zero skolem escape
+# - SPEC: instantiates left `forall` with fresh meta-variables
+# - FUN: contravariant in parameter, covariant in return
+task check-subsumes
+  mark roam
+  take left, like rank-type
+  take right, like rank-type
+  take generator, like skolem-generator
+  like subsumption-verdict
+
+  firm resolved-left, zonk-rank-type(left, generator)
+  firm resolved-right, zonk-rank-type(right, generator)
+
+  sift resolved-right
+    case rank-forall
+      firm previous-level, generator.current-scope-level
+      save generator.current-scope-level, add(previous-level, 1)
+      flex skolem-map, make hash
+      flex introduced-identifiers, make list
+
+      walk binders
+        take binder
+        firm skolem, fresh-skolem(generator, binder)
+        skolem-map.set(binder, skolem)
+        firm skolem-id, skolem-identifier-of(skolem)
+
+        fork test, is-above(skolem-id, 0)
+          hold
+            introduced-identifiers.push(skolem-id)
+
+      firm skolemized-body, substitute-rank-type(body, skolem-map)
+      firm inner-verdict, check-subsumes(resolved-left, skolemized-body, generator)
+      save generator.current-scope-level, previous-level
+
+      sift inner-verdict
+        case subsumption-failed
+          back inner-verdict
+        case subsumption-passed
+          firm escape-check
+            check-no-skolem-escape(resolved-left, introduced-identifiers, generator)
+
+          sift escape-check
+            case escape-detected
+              back make subsumption-verdict.subsumption-failed, bind reason, reason
+            case escape-clean
+              back make subsumption-verdict.subsumption-passed
+    miss
+      sift resolved-left
+        case rank-forall
+          flex meta-map, make hash
+
+          walk binders
+            take binder
+            meta-map.set(binder, fresh-meta(generator))
+
+          firm instantiated-body, substitute-rank-type(body, meta-map)
+          back check-subsumes(instantiated-body, resolved-right, generator)
+        case rank-function
+          sift resolved-right
+            case rank-function
+              link parameter-type, name right-parameter
+              link return-type, name right-return
+              firm parameter-verdict
+                check-subsumes(right-parameter, parameter-type, generator)
+
+              sift parameter-verdict
+                case subsumption-failed
+                  back parameter-verdict
+                case subsumption-passed
+                  back check-subsumes(return-type, right-return, generator)
+            miss
+              back unify-rank-types(resolved-left, resolved-right, generator)
+        miss
+          back unify-rank-types(resolved-left, resolved-right, generator)

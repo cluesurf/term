@@ -1,0 +1,545 @@
+# Union and intersection types, canonical normalization,
+# disjunctive normal form, structural subtyping, flow-sensitive
+# guard narrowing, and union exhaustiveness checking.
+load @term/base/list
+  find list
+  find get
+  find join
+  find sort
+
+load @term/base/ordering
+  find ordering
+  find from-texts
+
+# Algebraic type representation supporting unions (`A | B`),
+# intersections (`A & B`), bottom (`never`), top (`any`),
+# primitives, and parameterized named types.
+form frontier-type
+  case never-type
+  case any-type
+  case primitive-type
+    link primitive-name, like text
+  case named-type
+    link type-name, like text
+    link type-arguments, like list, like frontier-type
+  case union-type
+    link union-members, like list, like frontier-type
+  case intersection-type
+    link intersection-members, like list, like frontier-type
+
+task make-never-type
+  like frontier-type
+
+  back make frontier-type.never-type
+
+task make-any-type
+  like frontier-type
+
+  back make frontier-type.any-type
+
+task make-primitive-type
+  take primitive-name, like text
+  like frontier-type
+
+  back make frontier-type.primitive-type, bind primitive-name, primitive-name
+
+task make-named-type
+  take type-name, like text
+  take type-arguments, like list, like frontier-type
+  like frontier-type
+
+  back
+    make frontier-type.named-type
+      bind type-name, type-name
+      bind type-arguments, type-arguments
+
+task make-union-type
+  take members, like list, like frontier-type
+  like frontier-type
+
+  back make frontier-type.union-type, bind union-members, members
+
+task make-intersection-type
+  take members, like list, like frontier-type
+  like frontier-type
+
+  back make frontier-type.intersection-type, bind intersection-members, members
+
+task is-never-type
+  take target, like frontier-type
+  like boolean
+
+  sift target
+    case never-type
+      back true
+    miss back false
+
+task is-any-type
+  take target, like frontier-type
+  like boolean
+
+  sift target
+    case any-type
+      back true
+    miss back false
+
+# Deterministic canonical text key for deduplication and ordering.
+task frontier-type-key
+  mark roam
+  take target, like frontier-type
+  like text
+
+  sift target
+    case never-type
+      back 'never'
+    case any-type
+      back 'any'
+    case primitive-type
+      back 'prim:{primitive-name}'
+    case named-type
+      fork test, is-equal(type-arguments.length, 0)
+        hold back 'named:{type-name}'
+
+      flex rendered-arguments, make list
+
+      walk type-arguments
+        take argument
+        rendered-arguments.push(frontier-type-key(argument))
+
+      firm joined-arguments, join(rendered-arguments, ',')
+      back 'named:{type-name}<{joined-arguments}>'
+    case union-type
+      flex rendered-members, make list
+
+      walk union-members
+        take member
+        rendered-members.push(frontier-type-key(member))
+
+      firm joined-members, join(rendered-members, '|')
+      back '({joined-members})'
+    case intersection-type
+      flex rendered-members, make list
+
+      walk intersection-members
+        take member
+        rendered-members.push(frontier-type-key(member))
+
+      firm joined-members, join(rendered-members, '&')
+      back '({joined-members})'
+
+task compare-frontier-types
+  mark private
+  mark roam
+  take left, like frontier-type
+  take right, like frontier-type
+  like ordering
+
+  back from-texts(frontier-type-key(left), frontier-type-key(right))
+
+task deduplicate-sorted-types
+  mark private
+  mark roam
+  take candidates, like list, like frontier-type
+  like list, like frontier-type
+
+  firm ordered, sort(candidates, compare-frontier-types)
+  flex unique, make list
+  flex previous-key, ''
+  flex has-previous, false
+
+  walk ordered
+    take item
+    firm item-key, frontier-type-key(item)
+
+    fork test
+      hook test
+        or
+          not(has-previous)
+          is-unequal(item-key, previous-key)
+      hold
+        unique.push(item)
+        save previous-key, item-key
+        save has-previous, true
+
+  back unique
+
+task collect-union-members
+  mark private
+  mark roam
+  take item, like frontier-type
+  take output, like list, like frontier-type
+  like boolean
+
+  sift item
+    case never-type
+      back false
+    case any-type
+      back true
+    case union-type
+      walk union-members
+        take nested
+        fork test, collect-union-members(nested, output)
+          hold back true
+
+      back false
+    miss
+      output.push(item)
+      back false
+
+task collect-intersection-members
+  mark private
+  mark roam
+  take item, like frontier-type
+  take output, like list, like frontier-type
+  like boolean
+
+  sift item
+    case any-type
+      back false
+    case never-type
+      back true
+    case intersection-type
+      walk intersection-members
+        take nested
+        fork test, collect-intersection-members(nested, output)
+          hold back true
+
+      back false
+    miss
+      output.push(item)
+      back false
+
+task has-disjoint-primitives
+  mark private
+  take members, like list, like frontier-type
+  like boolean
+
+  flex seen-primitive, ''
+  flex found-primitive, false
+
+  walk members
+    take item
+    sift item
+      case primitive-type
+        fork test
+          hook test
+            and
+              found-primitive
+              is-unequal(primitive-name, seen-primitive)
+          hold back true
+
+        save seen-primitive, primitive-name
+        save found-primitive, true
+      miss
+        save found-primitive, found-primitive
+
+  back false
+
+# Canonical normalization:
+#
+# - flattens nested unions and intersections
+# - absorbs `never` in unions and collapses `never` intersections
+# - absorbs `any` in intersections and collapses `any` unions
+# - collapses disjoint primitive intersections to `never`
+# - deduplicates and sorts canonically, unwrapping singletons
+task normalize-frontier-type
+  mark roam
+  take target, like frontier-type
+  like frontier-type
+
+  sift target
+    case never-type
+      back target
+    case any-type
+      back target
+    case primitive-type
+      back target
+    case named-type
+      flex normalized-arguments, make list
+
+      walk type-arguments
+        take argument
+        normalized-arguments.push(normalize-frontier-type(argument))
+
+      back make-named-type(type-name, normalized-arguments)
+    case union-type
+      flex flat-members, make list
+
+      walk union-members
+        take member
+        firm simplified, normalize-frontier-type(member)
+
+        fork test, collect-union-members(simplified, flat-members)
+          hold back make-any-type()
+
+      firm unique-members, deduplicate-sorted-types(flat-members)
+
+      fork test, is-equal(unique-members.length, 0)
+        hold back make-never-type()
+
+      fork test, is-equal(unique-members.length, 1)
+        hold back get(unique-members, 0)
+
+      back make-union-type(unique-members)
+    case intersection-type
+      flex flat-members, make list
+
+      walk intersection-members
+        take member
+        firm simplified, normalize-frontier-type(member)
+
+        fork test, collect-intersection-members(simplified, flat-members)
+          hold back make-never-type()
+
+      firm unique-members, deduplicate-sorted-types(flat-members)
+
+      fork test, is-equal(unique-members.length, 0)
+        hold back make-any-type()
+
+      fork test, has-disjoint-primitives(unique-members)
+        hold back make-never-type()
+
+      fork test, is-equal(unique-members.length, 1)
+        hold back get(unique-members, 0)
+
+      back make-intersection-type(unique-members)
+
+task frontier-type-equals
+  mark roam
+  take left, like frontier-type
+  take right, like frontier-type
+  like boolean
+
+  firm left-key, frontier-type-key(normalize-frontier-type(left))
+  firm right-key, frontier-type-key(normalize-frontier-type(right))
+  back is-equal(left-key, right-key)
+
+task union-branches-of
+  mark private
+  take target, like frontier-type
+  like list, like frontier-type
+
+  sift target
+    case union-type
+      back union-members
+    miss
+      flex single, make list
+      single.push(target)
+      back single
+
+# Distributes intersections over unions to produce canonical
+# disjunctive normal form: `(A | B) & C` becomes `(A & C) | (B & C)`.
+task to-disjunctive-normal-form
+  mark roam
+  take target, like frontier-type
+  like frontier-type
+
+  firm normalized, normalize-frontier-type(target)
+
+  sift normalized
+    case union-type
+      flex distributed-members, make list
+
+      walk union-members
+        take member
+        distributed-members.push(to-disjunctive-normal-form(member))
+
+      back normalize-frontier-type(make-union-type(distributed-members))
+    case intersection-type
+      flex accumulated, make list
+      accumulated.push(make-any-type())
+
+      walk intersection-members
+        take factor
+        firm factor-dnf, to-disjunctive-normal-form(factor)
+        firm factor-branches, union-branches-of(factor-dnf)
+        flex next-accumulated, make list
+
+        walk accumulated
+          take prefix
+          walk factor-branches
+            take branch
+            flex pair-members, make list
+            pair-members.push(prefix)
+            pair-members.push(branch)
+            firm combined, normalize-frontier-type(make-intersection-type(pair-members))
+
+            fork test, not(is-never-type(combined))
+              hold
+                next-accumulated.push(combined)
+
+        save accumulated, next-accumulated
+
+      back normalize-frontier-type(make-union-type(accumulated))
+    miss
+      back normalized
+
+task is-subtype-normalized
+  mark private
+  mark roam
+  take left, like frontier-type
+  take right, like frontier-type
+  like boolean
+
+  fork test, is-never-type(left)
+    hold back true
+
+  fork test, is-any-type(right)
+    hold back true
+
+  fork test, is-any-type(left)
+    hold back false
+
+  fork test, is-never-type(right)
+    hold back false
+
+  sift left
+    case union-type
+      walk union-members
+        take branch
+        fork test, not(is-subtype-normalized(branch, right))
+          hold back false
+
+      back true
+    miss
+      sift right
+        case intersection-type
+          walk intersection-members
+            take requirement
+            fork test, not(is-subtype-normalized(left, requirement))
+              hold back false
+
+          back true
+        case union-type
+          walk union-members
+            take option
+            fork test, is-subtype-normalized(left, option)
+              hold back true
+
+          back false
+        miss
+          sift left
+            case intersection-type
+              walk intersection-members
+                take component
+                fork test, is-subtype-normalized(component, right)
+                  hold back true
+
+              back false
+            case primitive-type
+              sift right
+                case primitive-type
+                  link primitive-name, name right-primitive-name
+                  back is-equal(primitive-name, right-primitive-name)
+                miss back false
+            case named-type
+              sift right
+                case named-type
+                  link type-name, name right-type-name
+                  link type-arguments, name right-type-arguments
+                  fork test, is-unequal(type-name, right-type-name)
+                    hold back false
+
+                  fork test, is-unequal(type-arguments.length, right-type-arguments.length)
+                    hold back false
+
+                  flex index, 0
+
+                  walk test
+                    hook test, is-below(index, type-arguments.length)
+                    hook hold
+                      firm left-argument, get(type-arguments, index)
+                      firm right-argument, get(right-type-arguments, index)
+
+                      fork test, not(is-subtype-normalized(left-argument, right-argument))
+                        hold back false
+
+                      save index, add(index, 1)
+
+                  back true
+                miss back false
+            miss back false
+
+# Structural subtyping `left <: right` over normalized DNF forms.
+task is-subtype
+  mark roam
+  take left, like frontier-type
+  take right, like frontier-type
+  like boolean
+
+  firm left-dnf, to-disjunctive-normal-form(left)
+  firm right-dnf, to-disjunctive-normal-form(right)
+  back is-subtype-normalized(left-dnf, right-dnf)
+
+# Flow-sensitive narrowing: removes any union member subsumed by
+# `excluded-member` after a runtime type guard or `sift` arm.
+task narrow-union-by-guard
+  mark roam
+  take subject-type, like frontier-type
+  take excluded-member, like frontier-type
+  like frontier-type
+
+  firm normalized-subject, to-disjunctive-normal-form(subject-type)
+  firm normalized-excluded, to-disjunctive-normal-form(excluded-member)
+
+  sift normalized-subject
+    case union-type
+      flex remaining, make list
+
+      walk union-members
+        take member
+        fork test, not(is-subtype(member, normalized-excluded))
+          hold
+            remaining.push(member)
+
+      back normalize-frontier-type(make-union-type(remaining))
+    miss
+      fork test, is-subtype(normalized-subject, normalized-excluded)
+        hold back make-never-type()
+
+      back normalized-subject
+
+# Iteratively narrows a subject type by every handled guard branch.
+task narrow-union-by-guards
+  mark roam
+  take subject-type, like frontier-type
+  take excluded-members, like list, like frontier-type
+  like frontier-type
+
+  flex current, subject-type
+
+  walk excluded-members
+    take excluded
+    save current, narrow-union-by-guard(current, excluded)
+
+  back current
+
+# Returns true when the handled branches exhaustively cover the
+# entire union (leaving `never`).
+task is-union-exhausted
+  mark roam
+  take subject-type, like frontier-type
+  take handled-members, like list, like frontier-type
+  like boolean
+
+  firm leftover, narrow-union-by-guards(subject-type, handled-members)
+  back is-never-type(leftover)
+
+# Returns the normalized list of union members not yet covered.
+task union-missing-members
+  mark roam
+  take subject-type, like frontier-type
+  take handled-members, like list, like frontier-type
+  like list, like frontier-type
+
+  firm leftover, narrow-union-by-guards(subject-type, handled-members)
+
+  sift leftover
+    case never-type
+      back make list
+    case union-type
+      back union-members
+    miss
+      flex missing, make list
+      missing.push(leftover)
+      back missing

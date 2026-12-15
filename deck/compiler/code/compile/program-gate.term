@@ -68,6 +68,12 @@ load @term/base/text
   find ends-with
   find index-of
   find substring
+  find split
+  find trim
+
+load @term/base/environment
+  find variable
+  find has-variable
 
 load @term/base/file/blocking
   find read, name gate-file-read
@@ -148,6 +154,7 @@ load ../check/constants
 
 load ./bind
   find check-dollar-binds
+  find check-bind-borrow-aliasing
 
 load ../check/binds
   find check-bind-targets
@@ -191,6 +198,8 @@ load ../check/resource-bounds
 
 load ../check/sandbox
   find check-task-capability-rows
+  find check-program-gate-foreign-boundary
+  find collect-program-foreign-capabilities
 
 load ../check/disambiguate
   find disambiguate
@@ -1079,6 +1088,152 @@ task is-described-deck-on-disk, mark private
 
   back found
 
+task deck-name-on-disk, mark private
+  take path, like text
+  take cache
+    like hash
+      like text
+      like text
+  like text
+
+  fork test
+    or
+      is-equal(path, '')
+      not(gate-file-exists(path))
+    hold back ''
+
+  firm start, dirname-of(path)
+
+  fork test, cache.has(start)
+    hold back cache.get(start)
+
+  flex visited, like list, like text
+    make list
+  flex found-name, ''
+  flex directory, start
+  flex going, true
+
+  walk test
+    hook test, going
+    hook hold
+      fork test, cache.has(directory)
+        hold
+          save found-name, cache.get(directory)
+          save going, false
+        miss
+          visited.push(directory)
+
+          flex manifest, join-two(directory, 'deck.term')
+
+          fork test, not(gate-file-exists(manifest))
+            hold
+              save manifest, join-two(directory, 'deck.tree')
+
+          fork test, gate-file-exists(manifest)
+            hold
+              flex content, ''
+              flex readable, false
+
+              fork
+                mark unsafe
+                save content, gate-file-read(manifest)
+                save readable, true
+
+              halt take
+                take problem
+                save readable, false
+
+              fork test, readable
+                hold
+                  sift manifest-name(content, manifest)
+                    case some
+                      link name
+                      save found-name, name
+                    case none
+                      save found-name, ''
+
+              save going, false
+            miss
+              firm parent, dirname-of(directory)
+
+              fork test, is-equal(parent, directory)
+                hold
+                  save going, false
+                miss
+                  save directory, parent
+
+  walk visited
+    take one
+    save cache.{one}, found-name
+
+  back found-name
+
+task program-deck-map, mark private
+  take program, like list, like statement
+  take entry-file, like text
+  take deck-of
+    like task
+      take file, like text
+      like maybe, like roll-deck
+  like hash
+    like text
+    like text
+
+  flex out
+    like hash
+      like text
+      like text
+    make hash
+  flex disk-cache
+    like hash
+      like text
+      like text
+    make hash
+
+  walk program-files(program, entry-file)
+    take one
+
+    sift deck-of(one)
+      case some
+        link deck
+        save out.{one}, deck.name
+      case none
+        firm on-disk, deck-name-on-disk(one, disk-cache)
+
+        fork test, is-unequal(on-disk, '')
+          hold
+            save out.{one}, on-disk
+
+  back out
+
+task trusted-foreign-decks-from-environment, mark private
+  like list, like text
+
+  flex trusted, make list
+
+  fork test, has-variable('TERM_TRUSTED_FOREIGN_DECKS')
+    hold
+      firm raw, variable('TERM_TRUSTED_FOREIGN_DECKS')
+
+      walk split(raw, ',')
+        take part
+        firm cleaned, trim(part)
+
+        fork test, is-unequal(cleaned, '')
+          hold
+            trusted.push(cleaned)
+
+  back trusted
+
+task strict-unowned-foreign-gate, mark private
+  like boolean
+
+  fork test, has-variable('TERM_STRICT_FOREIGN_GATE')
+    hold
+      back is-equal(trim(variable('TERM_STRICT_FOREIGN_GATE')), '1')
+
+  back false
+
 # ---- the gate ----
 task program-gate
   take run, like program-run
@@ -1337,6 +1492,31 @@ task program-gate
   fork test, is-above(dollar-bind-errors.length, 0)
     hold back refusal(dollar-bind-errors, no-bound())
 
+  # Fail-closed default foreign boundary gate: block untrusted
+  # user/third-party decks from injecting raw `bind` (`role <lang>`)
+  # or `dock load` (`native`) declarations unless explicitly trusted.
+  firm gate-file-decks, program-deck-map(run.program, file, deck-of)
+
+  fork test, not(described)
+    hold
+      firm trusted-foreign-decks, trusted-foreign-decks-from-environment()
+      firm foreign-gate-errors
+        check-program-gate-foreign-boundary run.program
+          file
+          gate-file-decks
+          trusted-foreign-decks
+          strict-unowned-foreign-gate()
+
+      fork test, is-above(foreign-gate-errors.length, 0)
+        hold back refusal(foreign-gate-errors, no-bound())
+
+      # Copy-on-mutation and exclusive-borrow aliasing guard across
+      # native `bind` templates and call sites.
+      firm bind-alias-errors, check-bind-borrow-aliasing(run.program, file, route-env)
+
+      fork test, is-above(bind-alias-errors.length, 0)
+        hold back refusal(bind-alias-errors, no-bound())
+
   # a call reaches a task something in the build defines
   firm bodiless, check-bodiless-calls(run.program, file)
 
@@ -1544,13 +1724,10 @@ task program-gate
   # per-task `mark pure` and `need <capability>` capability rows
   fork test, not(described)
     hold
-      flex empty-module-caps
-        like hash
-          like text
-          like list, like text
-        make hash
+      firm foreign-module-caps
+        collect-program-foreign-capabilities(run.program, gate-file-decks)
       firm capability-row-errors
-        check-task-capability-rows(run.program, empty-module-caps)
+        check-task-capability-rows(run.program, foreign-module-caps)
 
       fork test, is-above(capability-row-errors.length, 0)
         hold back refusal(capability-row-errors, bound)
