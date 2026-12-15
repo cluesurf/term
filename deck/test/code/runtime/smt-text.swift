@@ -177,9 +177,24 @@ enum smtText {
         let hasInnerReset = bodyLines.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines) == "(reset)" }
         let body = bodyLines.joined(separator: "\n")
         if hasInnerReset {
-            return "(set-option :timeout \(timeoutMs))\n\(body)\n(echo \"\(frameSentinel)\")\n"
+            return "(set-option :timeout \(timeoutMs))\n\(body)\n(reset)\n(echo \"\(frameSentinel)\")\n"
         }
-        return "(set-option :timeout \(timeoutMs))\n(push 1)\n\(body)\n(pop 1)\n(echo \"\(frameSentinel)\")\n"
+        var hoistedOptions: [String] = []
+        var firstNonOption = 0
+        while firstNonOption < bodyLines.count {
+            let trimmed = bodyLines[firstNonOption].trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.hasPrefix("(set-option ") {
+                if trimmed.hasPrefix("(set-option ") {
+                    hoistedOptions.append(trimmed)
+                }
+                firstNonOption += 1
+            } else {
+                break
+            }
+        }
+        let innerBody = bodyLines[firstNonOption...].joined(separator: "\n")
+        let optionsPrefix = hoistedOptions.isEmpty ? "" : hoistedOptions.joined(separator: "\n") + "\n"
+        return "(set-option :timeout \(timeoutMs))\n\(optionsPrefix)(push 1)\n\(innerBody)\n(pop 1)\n(echo \"\(frameSentinel)\")\n"
     }
 
     private static func runOnSession(_ session: Z3Session, payload: String, timeoutMs: Int) -> String? {

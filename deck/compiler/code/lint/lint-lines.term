@@ -44,6 +44,8 @@ load @term/base/text
   find split
   find contains
   find index-of
+  find starts-with
+  find trim
 
 load @term/base/text/unicode
   find to-runes
@@ -237,6 +239,45 @@ form name-walk
   link targets, like boolean
   link met, like list, like lint-target
 
+# Peel member/index accesses (`rec.x`, `arr.{0}`, `a.b.c`) down
+# to the base binding variable name so field/index mutations and
+# mutating method calls mark the owning binding as mutated.
+task base-variable-name, mark private
+  take expr, like expression
+  like text
+
+  sift expr
+    case variable
+      link name
+      back name
+    case member
+      link target
+      back base-variable-name(target)
+    miss back ''
+
+task is-mutating-call-name, mark private
+  take name, like text
+  like boolean
+
+  back
+    or
+      is-equal(name, 'push')
+      is-equal(name, 'pop')
+      is-equal(name, 'shift')
+      is-equal(name, 'unshift')
+      is-equal(name, 'splice')
+      is-equal(name, 'sort')
+      is-equal(name, 'reverse')
+      is-equal(name, 'set')
+      is-equal(name, 'delete')
+      is-equal(name, 'clear')
+      is-equal(name, 'remove')
+      is-equal(name, 'insert')
+      is-equal(name, 'append')
+      is-equal(name, 'extend')
+      is-equal(name, 'put')
+      is-equal(name, 'add')
+
 task visit-expression, mark private
   take at, like name-walk
   take node, like expression
@@ -250,8 +291,41 @@ task visit-expression, mark private
 
       back
 
-  fork test, is-equal(at.written, false)
+  fork test, at.written
     hold
+      sift node
+        case call
+          link callee
+          link args
+
+          sift callee
+            case member
+              link target
+              link name
+
+              fork test, is-mutating-call-name(name)
+                hold
+                  firm owner, base-variable-name(target)
+
+                  fork test, is-unequal(owner, '')
+                    hold
+                      add-name(at.set, owner)
+
+            case variable
+              link name
+
+              fork test, and(is-mutating-call-name(name), is-above(args.length, 0))
+                hold
+                  firm owner, base-variable-name(get(args, 0))
+
+                  fork test, is-unequal(owner, '')
+                    hold
+                      add-name(at.set, owner)
+
+            miss firm callee, callee
+
+        miss save node, node
+    miss
       sift node
         case variable
           link name
@@ -396,12 +470,11 @@ task visit-statement, mark private
       sift node
         case assign
           link target
+          firm owner, base-variable-name(target)
 
-          sift target
-            case variable
-              link name
-              add-name(at.set, name)
-            miss firm target, target
+          fork test, is-unequal(owner, '')
+            hold
+              add-name(at.set, owner)
 
         miss save node, node
 
@@ -795,6 +868,97 @@ task setting-line-findings
 
   back line-findings-by(source, long, tabs, trailing, blanks, suppressed-lines(setting))
 
+# Identify lines inside multiline verbatim `text` / `role` /
+# grammar block bodies so line-formatting rules (L019/L020/L029/
+# L030) never flag embedded code or verbatim text fixtures.
+task leading-indent-columns, mark private
+  take line, like text
+  like number
+
+  firm runes, to-runes(line)
+  flex at, 0
+  flex cols, 0
+
+  walk test
+    hook test, is-below(at, runes.length)
+    hook hold
+      firm code, get(runes, at)
+
+      fork test, is-equal(code, 32)
+        hold
+          save cols, add(cols, 1)
+          save at, add(at, 1)
+          turn next
+
+      fork test, is-equal(code, 9)
+        hold
+          save cols, add(cols, 4)
+          save at, add(at, 1)
+          turn next
+
+      halt
+
+  back cols
+
+task opens-multiline-block-scope, mark private
+  take trimmed, like text
+  like boolean
+
+  fork test
+    or
+      is-equal(trimmed, 'text')
+      is-equal(trimmed, 'sql')
+      is-equal(trimmed, 'xml')
+      is-equal(trimmed, 'html')
+      is-equal(trimmed, 'latex')
+      is-equal(trimmed, 'query')
+      is-equal(trimmed, 'math')
+      is-equal(trimmed, 'pattern')
+      is-equal(trimmed, 'glob')
+      is-equal(trimmed, 'schedule')
+    hold back true
+
+  back
+    and
+      starts-with(trimmed, 'role ')
+      not(contains(trimmed, ','))
+      not(contains(trimmed, '('))
+
+task block-scope-line-mask, mark private
+  take lines, like list, like text
+  like list, like boolean
+
+  flex mask, make list
+  flex in-block, false
+  flex owner-indent, 0
+
+  walk lines
+    take line
+    firm trimmed, trim(line)
+
+    fork test, in-block
+      hold
+        fork test, is-equal(trimmed, '')
+          hold
+            push(mask, true)
+            turn next
+
+        fork test, is-above(leading-indent-columns(line), owner-indent)
+          hold
+            push(mask, true)
+            turn next
+
+        save in-block, false
+
+    push(mask, false)
+
+    fork test, opens-multiline-block-scope(trimmed)
+      hold
+        save in-block, true
+        save owner-indent, leading-indent-columns(line)
+
+  back mask
+
 # the line findings, given the four codes' configured severities
 # (`off`, a severity, or empty) and the codes each line turns
 # off
@@ -814,6 +978,7 @@ task line-findings-by, mark private
 
   flex out, make list
   firm lines, split(source, '\n')
+  firm in-block, block-scope-line-mask(lines)
 
   # L019, the line-length limit the formatter keeps
   fork test, is-unequal(long, 'off')
@@ -821,6 +986,10 @@ task line-findings-by, mark private
       walk lines
         take line
         take at
+
+        fork test, get(in-block, at)
+          hold turn next
+
         flex size, unit-length(line)
 
         fork test
@@ -835,6 +1004,9 @@ task line-findings-by, mark private
       walk lines
         take line
         take at
+
+        fork test, get(in-block, at)
+          hold turn next
 
         fork test
           and(contains(line, '\t'), is-equal(is-turned-off(off, at, 'L020'), false))
@@ -856,6 +1028,10 @@ task line-findings-by, mark private
       walk lines
         take line
         take at
+
+        fork test, get(in-block, at)
+          hold turn next
+
         flex size, unit-length(line)
         firm kept, trimmed-end-length(line)
 
@@ -878,6 +1054,11 @@ task line-findings-by, mark private
         take line
         take at
 
+        fork test, get(in-block, at)
+          hold
+            save blanks, 0
+            turn next
+
         fork test, is-blank(line)
           hold
             save blanks, add(blanks, 1)
@@ -899,6 +1080,7 @@ form placed-edit
   link start, like number
   link end, like number
   link text, like text
+  link code, like text
 
 # a position's offset: every line before it with its line break,
 # then the column
@@ -961,24 +1143,67 @@ task apply-fixes
             bind start, offset-in(lengths, edit.span.start)
             bind end, offset-in(lengths, edit.span.end)
             bind text, edit.text
+            bind code, finding.code
 
         push(edits, placed)
 
       case none
         turn next
 
+  # Let semantic simplifications beat overlapping L044 layout
+  # edits, and let wider non-L044 structural rewrites (e.g. L031)
+  # beat strictly contained inner rewrites (e.g. L063).
+  flex kept, make list
+
+  walk edits
+    take candidate
+    flex shadowed, false
+    firm candidate-width, subtract(candidate.end, candidate.start)
+    firm candidate-is-layout, is-equal(candidate.code, 'L044')
+
+    walk edits
+      take other
+      firm other-is-layout, is-equal(other.code, 'L044')
+
+      fork test
+        and
+          candidate-is-layout
+          not(other-is-layout)
+          is-below(other.start, candidate.end)
+          is-above(other.end, candidate.start)
+        hold
+          save shadowed, true
+
+      fork test
+        and
+          not(other-is-layout)
+          is-maximum(other.start, candidate.start)
+          is-minimum(other.end, candidate.end)
+          is-above(subtract(other.end, other.start), candidate-width)
+        hold
+          save shadowed, true
+
+    fork test, not(shadowed)
+      hold
+        push(kept, candidate)
+
   flex out, source
   flex applied-start, unit-length(source)
+  flex applied-zero, false
 
-  walk sort(edits, later-first)
+  walk sort(kept, later-first)
     take edit
 
-    fork test, is-above(edit.end, applied-start)
+    fork test
+      or
+        is-above(edit.end, applied-start)
+        and(is-equal(edit.start, edit.end), is-equal(edit.start, applied-start), applied-zero)
       hold turn next
 
     firm units, units-of(out)
     save out
       '{js-slice(units, 0, edit.start)}{edit.text}{js-slice(units, edit.end, units.length)}'
+    save applied-zero, is-equal(edit.start, edit.end)
     save applied-start, edit.start
 
   back out

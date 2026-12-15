@@ -127,8 +127,15 @@ load @term/cli/work/item/event
 # unknown name), and the applying
 load @term/compiler/fixing
   find fixes-of
+  find verified-fixes-of
+  find safety-of-fix
+  find sanitize-diagnostic
   find apply-fixes
   find refusal
+
+load @term/compiler/check/repair-verify
+  find repair-safety-allows-automatic
+  find repair-verification
 
 load @term/compiler/parser/diagnostic
   find diagnostic
@@ -304,10 +311,10 @@ task scan-once, mark private
       bind source, source
       bind text, text
 
-# the fixes of a diagnostic in the scanned file. A test file is
-# compiled rewritten, so its fixes are offered only when the
-# rewrite and the file are one text. A diagnostic in an imported
-# module is that module's to fix
+# the fixes of a diagnostic in the scanned file. `place-problem`
+# already maps preprocessed test spans back to `one.source`, and
+# `apply-fixes` verifies `edit.was` against `one.source`, so only
+# diagnostics belonging to other files are skipped.
 task fixes-for, mark private
   take root, like text
   take file, like text
@@ -315,10 +322,7 @@ task fixes-for, mark private
   take one, like scanned
   like list, like fix
 
-  fork test
-    or
-      is-unequal(d.file, file)
-      is-unequal(one.text, one.source)
+  fork test, is-unequal(d.file, file)
     hold
       flex none, make list
       back none
@@ -347,9 +351,66 @@ task sure-fixes, mark private
     walk fixes-for(root, file, d, one)
       take each, like fix
 
-      fork test, each.sure
+      fork test
+        and
+          each.sure
+          repair-safety-allows-automatic(safety-of-fix(d, each))
         hold
           sure.push(each)
+
+  back sure
+
+# In `--fix` mode, enforce the seven-tier repair safety lattice
+# on every sure fix and promote automatic-tier candidates proven
+# clean by in-memory re-check (`verified-fixes-of`).
+task verified-sure-fixes, mark private
+  take root, like text
+  take file, like text
+  take diagnostics, like list, like diagnostic
+  take one, like scanned
+  like list, like fix
+
+  flex sure, make list
+
+  walk diagnostics
+    take d, like diagnostic
+    flex candidates, fixes-for(root, file, d, one)
+    flex added-for-diagnostic, false
+    flex has-promotable-guess, false
+
+    walk candidates
+      take each, like fix
+      firm safe, repair-safety-allows-automatic(safety-of-fix(d, each))
+
+      fork test, and(each.sure, safe)
+        hold
+          sure.push(each)
+          save added-for-diagnostic, true
+        miss
+          fork test, safe
+            hold
+              save has-promotable-guess, true
+
+    fork test
+      and
+        not(added-for-diagnostic)
+        has-promotable-guess
+        is-equal(d.file, file)
+        is-equal(one.text, one.source)
+      hold
+        firm finder
+          task
+            take name, like text
+            like list, like text
+
+            back exporting(root, name)
+
+        walk verified-fixes-of(file, d, one.source, true, finder)
+          take outcome, like repair-verification
+
+          fork test, and(outcome.verified, outcome.sure)
+            hold
+              sure.push(outcome.candidate-fix)
 
   back sure
 
@@ -417,21 +478,23 @@ task filter-scan-diagnostics
   take include-all, like boolean
   like list, like diagnostic
 
-  fork test, include-all
-    hold back diagnostics
-
   flex kept, make list
 
   walk diagnostics
     take d, like diagnostic
+    firm clean, sanitize-diagnostic(d)
 
-    fork test, is-equal(severity-text(d.severity), 'error')
+    fork test, include-all
       hold
-        kept.push(d)
+        kept.push(clean)
       miss
-        fork test, is-target-warning(root, target-file, d)
+        fork test, is-equal(severity-text(clean.severity), 'error')
           hold
-            kept.push(d)
+            kept.push(clean)
+          miss
+            fork test, is-target-warning(root, target-file, clean)
+              hold
+                kept.push(clean)
 
   back kept
 
@@ -916,7 +979,7 @@ task call-scan-project, mark private
       hook test, and(fixing, is-below(round, 4))
       hook hold
         save round, add(round, 1)
-        firm sure, sure-fixes(root, file, diagnostics, one)
+        firm sure, verified-sure-fixes(root, file, diagnostics, one)
 
         fork test, is-equal(sure.length, 0)
           hold halt
@@ -1209,7 +1272,7 @@ task call-scan-single
     hook test, and(fixing, is-below(round, 4))
     hook hold
       save round, add(round, 1)
-      firm sure, sure-fixes(root, file, diagnostics, one)
+      firm sure, verified-sure-fixes(root, file, diagnostics, one)
 
       fork test, is-equal(sure.length, 0)
         hold halt

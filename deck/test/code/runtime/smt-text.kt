@@ -100,9 +100,24 @@ object smtText {
         val hasInnerReset = bodyLines.any { it.trim() == "(reset)" }
         val body = bodyLines.joinToString("\n")
         return if (hasInnerReset) {
-            "(set-option :timeout $timeoutMs)\n$body\n(echo \"$FRAME_SENTINEL\")\n"
+            "(set-option :timeout $timeoutMs)\n$body\n(reset)\n(echo \"$FRAME_SENTINEL\")\n"
         } else {
-            "(set-option :timeout $timeoutMs)\n(push 1)\n$body\n(pop 1)\n(echo \"$FRAME_SENTINEL\")\n"
+            val hoistedOptions = ArrayList<String>()
+            var firstNonOption = 0
+            while (firstNonOption < bodyLines.size) {
+                val trimmed = bodyLines[firstNonOption].trim()
+                if (trimmed.isEmpty() || trimmed.startsWith("(set-option ")) {
+                    if (trimmed.startsWith("(set-option ")) {
+                        hoistedOptions.add(trimmed)
+                    }
+                    firstNonOption += 1
+                } else {
+                    break
+                }
+            }
+            val innerBody = bodyLines.subList(firstNonOption, bodyLines.size).joinToString("\n")
+            val optionsPrefix = if (hoistedOptions.isEmpty()) "" else hoistedOptions.joinToString("\n") + "\n"
+            "(set-option :timeout $timeoutMs)\n$optionsPrefix(push 1)\n$innerBody\n(pop 1)\n(echo \"$FRAME_SENTINEL\")\n"
         }
     }
 

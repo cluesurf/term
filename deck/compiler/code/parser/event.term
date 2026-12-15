@@ -588,6 +588,29 @@ task chain-member-event, mark private
           bind text, read text
           bind span, at
 
+# Exact 64-bit integer parsing on native backends (`i64` / `Int` /
+# `Long`) so integer literals above `2^53 - 1` never lose precision
+# through `f64`; falls back cleanly on JS and values outside i64.
+bind host-parse-integer, mark private
+  take value, like text
+  like number
+
+  case node
+    role typescript
+      Number({value})
+  case browser
+    role typescript
+      Number({value})
+  case rust
+    role rust
+      {value}.parse::<i64>().unwrap_or_else(|_| {value}.parse::<f64>().unwrap_or(0.0) as i64)
+  case swift
+    role swift
+      (Int({value}) ?? { let d = Double({value}) ?? 0.0; return (d.isFinite && d >= Double(Int.min) && d < 9223372036854775808.0) ? Int(d) : 0 }())
+  case kotlin
+    role kotlin
+      (({value}).toLongOrNull() ?: ({value}).toDouble().toLong())
+
 # ---- numbers ----
 task read-decimal-event, mark private
   take b, like builder
@@ -611,29 +634,26 @@ task read-integer-event, mark private
     make read-integer
       bind text, token.text
       bind span, token.span
-      bind value, to-number(host-parse-float(replace-all(token.text, ',', '')))
+      bind value, host-parse-integer(replace-all(token.text, ',', ''))
 
   push(b.events, read-one)
 
 # `/^0([xXbBoOuU])([0-9a-fA-F]+)/`: 0x and 0u are hex (0u is a
 # unicode code point, its value the code point), 0b binary, 0o
-# octal
+# octal. Every character after the prefix MUST be a valid digit
+# in the selected radix (no silent truncation or `NaN`).
 task read-radix-event, mark private
   take b, like builder
   take token, like token
 
   firm runes, to-runes(token.text)
-  firm digits, hex-run(runes, 2)
 
-  fork test
-    or
-      is-below(runes.length, 3)
-      is-equal(digits, 0)
+  fork test, is-below(runes.length, 3)
     hold
       fail-with b
         make syntax-error
         token.span
-        'this looks like a based number but is malformed'
+        'this looks like a based number but has no digits after its prefix'
 
       back
 
@@ -648,13 +668,23 @@ task read-radix-event, mark private
     hold
       save radix, 8
 
-  firm parsed-value, radix-value(runes, add(2, digits), radix)
+  firm valid-digits, radix-run(runes, 2, radix)
+
+  fork test, is-unequal(add(2, valid-digits), runes.length)
+    hold
+      fail-with b
+        make syntax-error
+        token.span
+        'invalid digit in base-{radix} literal `{token.text}`'
+
+      back
+
+  firm parsed-value, radix-value(runes, runes.length, radix)
 
   fork test, is-equal(base, 'u')
     hold
       fork test
         or
-          is-unequal(add(2, digits), runes.length)
           is-above(parsed-value, 1114111)
           and(is-minimum(parsed-value, 55296), is-maximum(parsed-value, 57343))
         hold
@@ -674,10 +704,11 @@ task read-radix-event, mark private
 
   push(b.events, read-one)
 
-# how many hex digits run from `at`
-task hex-run, mark private
+# how many digits valid in `radix` run from `at`
+task radix-run, mark private
   take runes, like list, like number
   take at, like number
+  take radix, like number
   like number
 
   flex end, at
@@ -686,16 +717,14 @@ task hex-run, mark private
     hook test
       and
         is-below(end, runes.length)
-        is-below(digit-value(get(runes, end)), 16)
+        is-below(digit-value(get(runes, end)), radix)
     hook hold
       save end, add(end, 1)
 
   back subtract(end, at)
 
-# `parseInt(digits, radix)`: the digits from index 2 that are
-# digits in `radix`, up to the first that is not. Summed exactly
-# and read by the host from base ten, so the number is the
-# nearest to the whole value, as parseInt's was
+# Exact radix accumulation summed in big-integer and parsed into
+# 64-bit integer without `f64` rounding.
 task radix-value, mark private
   take runes, like list, like number
   take end, like number
@@ -704,8 +733,6 @@ task radix-value, mark private
 
   flex total, big-from-number(0)
   firm base, big-from-number(radix)
-
-  flex count, 0
   flex at, 2
 
   walk test
@@ -717,13 +744,9 @@ task radix-value, mark private
         hold halt
 
       save total, big-add(big-multiply(total, base), big-from-number(digit))
-      save count, add(count, 1)
       save at, add(at, 1)
 
-  fork test, is-equal(count, 0)
-    hold back to-number(host-parse-float('NaN'))
-
-  back to-number(host-parse-float(total.text()))
+  back host-parse-integer(total.text())
 
 # a digit's value in any base to 16, 99 for anything else
 task digit-value, mark private
@@ -790,6 +813,10 @@ task kind-is-integer, mark private
 
   sift get(list, at).kind
     case whole-number
+      back true
+    case decimal-number
+      back true
+    case radix-number
       back true
     miss back false
 
@@ -1073,8 +1100,27 @@ task open-interpolation, mark private
   push(b.events, opened)
   push(b.indents, indent-of(add(last-depth, 1)))
 
+task has-hole-context, mark private
+  take b, like builder
+  like boolean
+
+  flex at, subtract(b.contexts.length, 1)
+
+  walk test
+    hook test, is-minimum(at, 0)
+    hook hold
+      sift get(b.contexts, at).kind
+        case in-hole
+          back true
+        miss save at, subtract(at, 1)
+
+  back false
+
 task close-interpolation, mark private
   take b, like builder
+
+  fork test, not(has-hole-context(b))
+    hold back
 
   flex open, true
 

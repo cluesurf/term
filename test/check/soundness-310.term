@@ -1,0 +1,391 @@
+# Regression tests for 3.10-A2 P0 type checker, SMT, and proof
+# kernel soundness fixes:
+# - guarded `sift` exhaustiveness, 0-arm `sift`, and multiple
+#   guarded arms on the same variant (`arm.term` & `hold-walk.term`)
+# - `smt-query` unknown fallback on quantified/unmatched formulas,
+#   fail-closed `lowered-to-formula`, typed SMT decls, truncating
+#   remainder `%`, and scientific-notation decimal formatting
+# - `sole-spending` named variant field lookup, multi-level partial
+#   moves, linear field overwrite, and `sole-holding` transparent
+#   alias unfolding & callback non-tainting
+# - `kernel-tamper` `«sorryAx»`, `_root_.sorryAx`, `@[macro]`,
+#   `@[term_elab]`, `@[tactic]` detection, full
+#   `verify-theorem-signature`, and namespace-preserving
+#   `join-sources`
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find parse, name parse-tree
+
+load @term/compiler/parser/diagnostic
+  find diagnostic
+  find severity
+
+load @term/compiler/compile/templates
+  find expand-templates
+
+load @term/compiler/compile/minting
+  find mill, name mill-tree
+
+load @term/compiler/check/checker-switches
+  find checker-switches
+
+load @term/compiler/check/resolving
+  find resolve-program
+
+load @term/compiler/check/inferring-main
+  find infer-program
+
+load @term/compiler/check/arm
+  find match-pattern
+  find constructor-shape
+  find pattern-type-shape
+  find sift-arm-spec
+  find check-pattern-matrix
+  find check-sift-exhaustiveness
+  find sift-is-unconditionally-closed
+
+load @term/compiler/check/sole-spending
+  find check-sole-uses
+
+load @term/compiler/check/sole-holding
+  find check-sole-earned
+
+load @term/compiler/check/kernel-tamper
+  find audit-lean-source
+  find verify-theorem-signature
+  find join-lines
+
+load @term/compiler/check/lean-exporting
+  find lean-source
+  find join-sources
+
+load @term/test/smt-query
+  find int-decl
+  find bool-decl
+  find real-decl
+  find name-term
+  find value-term
+  find related
+  find quantified
+  find bounded-check-sat
+  find real-number-text
+  find lowered-int
+  find lowered-var
+  find lowered-bin
+  find lowered-ob
+  find lowered-to-formula
+  find lowered-obligation-to-smt
+  find term-text
+  find lowered-to-smt-term-typed
+
+task default-switches, mark private
+  like checker-switches
+
+  back
+    make checker-switches
+      bind await-outside, true
+      bind seam, false
+      bind strict, false
+      bind ambiguous, true
+      bind widths, false
+
+form sole-run
+  link frontend-errors, like number
+  link sole-diagnostics, like list, like diagnostic
+  link earned-diagnostics, like list, like diagnostic
+
+task run-sole-checks, mark private
+  take source-text, like text
+  like sole-run
+
+  firm file-name, '/pkg/code/soundness.term'
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, file-name
+        bind text, source-text
+
+  flex no-templates, make hash
+  flex no-enums, make hash
+  flex no-problems, make list
+  firm expanded, expand-templates(parsed.tree, no-templates, no-enums, no-problems)
+  firm no-role, make none
+  firm built, mill-tree(expanded, file-name, no-role, false)
+  flex no-groups, make hash
+  firm no-scope, make none
+  firm no-only, make none
+  firm resolved, resolve-program(built.program, file-name, no-groups, no-scope, no-only)
+  firm no-profile, make none
+  flex infer-groups, make hash
+  firm checked
+    infer-program built.program
+      file-name
+      false
+      no-only
+      default-switches()
+      no-profile
+      infer-groups
+  flex front-errors, 0
+
+  walk resolved
+    take item
+    fork test, is-unequal(item.severity, make severity.warning)
+      hold
+        save front-errors, add(front-errors, 1)
+
+  walk checked.diagnostics
+    take item
+    fork test, is-unequal(item.severity, make severity.warning)
+      hold
+        save front-errors, add(front-errors, 1)
+
+  back
+    make sole-run
+      bind frontend-errors, front-errors
+      bind sole-diagnostics, check-sole-uses(checked.program, file-name)
+      bind earned-diagnostics, check-sole-earned(checked.program, file-name)
+
+test 'guarded sift without miss is never unconditionally closed and allows multiple guarded arms'
+  flex empty-fields, make list
+  flex ctors, make list
+  ctors.push
+    make constructor-shape
+      bind tag, 'left'
+      bind field-types, empty-fields
+  ctors.push
+    make constructor-shape
+      bind tag, 'right'
+      bind field-types, empty-fields
+  firm two-shape, make pattern-type-shape.variants, bind constructors, ctors
+
+  flex guarded-arms, make list
+  guarded-arms.push
+    make sift-arm-spec
+      bind label, 'left'
+      bind guarded, true
+      bind subpatterns, make list
+  guarded-arms.push
+    make sift-arm-spec
+      bind label, 'left'
+      bind guarded, true
+      bind subpatterns, make list
+  guarded-arms.push
+    make sift-arm-spec
+      bind label, 'right'
+      bind guarded, false
+      bind subpatterns, make list
+
+  firm report, check-sift-exhaustiveness(guarded-arms, two-shape, false)
+  want hold, not(report.exhaustive)
+  want hold, is-equal(report.unreachable-arms.length, 0)
+  want hold, not(sift-is-unconditionally-closed(guarded-arms, two-shape, false))
+
+  # adding an unconditional fallback after two guarded arms on
+  # the same variant makes the match exhaustive with 0 unreachable
+  guarded-arms.push
+    make sift-arm-spec
+      bind label, 'left'
+      bind guarded, false
+      bind subpatterns, make list
+
+  firm closed-report, check-sift-exhaustiveness(guarded-arms, two-shape, false)
+  want hold, closed-report.exhaustive
+  want hold, is-equal(closed-report.unreachable-arms.length, 0)
+  want hold, sift-is-unconditionally-closed(guarded-arms, two-shape, false)
+
+test '0-arm sift is exhaustive only on empty 0-variant forms'
+  flex no-ctors, make list
+  firm empty-shape, make pattern-type-shape.variants, bind constructors, no-ctors
+  flex no-arms, make list
+
+  firm empty-report, check-sift-exhaustiveness(no-arms, empty-shape, false)
+  want hold, empty-report.exhaustive
+  want hold, sift-is-unconditionally-closed(no-arms, empty-shape, false)
+
+  firm bool-shape, make pattern-type-shape.boolean-shape
+  firm bool-report, check-sift-exhaustiveness(no-arms, bool-shape, false)
+  want hold, not(bool-report.exhaustive)
+  want hold, is-equal(bool-report.missing-witnesses.length, 2)
+
+test 'guarded sift without miss cannot vacuously prove have false'
+  firm guarded-program
+    role code
+      form flag-choice
+        case on
+        case off
+
+      task bad-guarded
+        take c, like flag-choice
+        take k, like number
+        like number
+
+        sift c
+          case on
+            fork test, is-above(k, 0)
+              hold back 1
+          case off
+            back 2
+
+        hold is-equal(0, 1)
+        back 0
+
+  firm compiled, compile-text(guarded-program, make compile-choice)
+  want hold, not(compiled.ok)
+
+test 'smt-query bounded-check-sat returns unknown on closed quantified formulas and unmatched lowered formulas'
+  flex q-names, make list
+  q-names.push('x')
+  firm q-formula
+    quantified(q-names, related('=', name-term('x'), value-term(0)))
+  flex no-decls, make list
+  firm q-verdict, bounded-check-sat('closed-quant', no-decls, q-formula, 64)
+  want hold, is-equal(q-verdict.status, 'unknown')
+
+  # unmatched expression in lowered-to-formula must NEVER default
+  # to `true` (whose negation would become falsely `unsat`)
+  flex one-decl, make list
+  one-decl.push(bool-decl('flag'))
+  flex no-assumptions, make list
+  firm bad-ob
+    lowered-ob('unmatched-goal', one-decl, no-assumptions, lowered-int(42))
+  firm smt-ob, lowered-obligation-to-smt(bad-ob)
+  firm unmatched-verdict
+    bounded-check-sat(smt-ob.id, smt-ob.decls, smt-ob.assertion, 64)
+  want hold, is-equal(unmatched-verdict.status, 'unknown')
+
+  # scientific notation formats as valid SMT-LIB2 decimal without e/E
+  firm tiny-text, real-number-text(0.0000001)
+  want hold, not(contains(tiny-text, 'e'))
+  want hold, not(contains(tiny-text, 'E'))
+  want hold, contains(tiny-text, '.')
+
+  # typed lowering preserves Bool/Real sorts and truncating `%`
+  flex sort-map, make hash
+  sort-map.set('flag', bool-decl('flag').sort)
+  sort-map.set('ratio', real-decl('ratio').sort)
+  firm rem-expr, lowered-bin('%', lowered-var('a'), lowered-var('b'))
+  firm rem-smt, term-text(lowered-to-smt-term-typed(rem-expr, sort-map))
+  want hold, contains(rem-smt, 'ite')
+  want hold, contains(rem-smt, 'mod')
+
+test 'sole-spending looks up variant field types by name and sole-holding unfolds aliases without tainting callbacks'
+  firm named-variant-program
+    role code
+      form permit
+        mark sole
+        link note, like text
+
+      form bundle
+        mark sole
+        case pair
+          link id, like number
+          link ticket, like permit
+
+      task consume
+        take p, like permit
+        like text
+        back p.note
+
+      task double-spend-selected-field
+        take b, like bundle
+        like text
+
+        sift b
+          case pair
+            link ticket
+            firm a, consume(ticket)
+            firm c, consume(ticket)
+            back '{a}{c}'
+
+  firm named-res, run-sole-checks(named-variant-program)
+  want hold, is-equal(named-res.frontend-errors, 0)
+  want hold, is-above(named-res.sole-diagnostics.length, 0)
+
+  firm alias-and-callback-program
+    role code
+      form permit
+        mark sole
+        link note, like text
+
+      form alias-permit
+        like permit
+
+      form bad-wrapper
+        link hidden, like alias-permit
+
+      form ok-callback-holder
+        link handler
+          like task
+            take p, like permit
+            like text
+
+  firm alias-res, run-sole-checks(alias-and-callback-program)
+  want hold, is-equal(alias-res.frontend-errors, 0)
+  want hold, is-equal(alias-res.earned-diagnostics.length, 1)
+  want hold, contains(get(alias-res.earned-diagnostics, 0).message, 'bad-wrapper')
+
+test 'kernel-tamper detects guillemet sorryAx, _root_.sorryAx, and macro/term_elab/tactic attributes'
+  firm clean, 'theorem TermExport.ok (n : Int) : n + 0 = n := by omega'
+  want hold, audit-lean-source(clean).ok
+
+  want hold
+    not(audit-lean-source('theorem TermExport.bad : False := «sorryAx» False false').ok)
+  want hold
+    not(audit-lean-source('theorem TermExport.bad : False := _root_.sorryAx False false').ok)
+  want hold
+    not(audit-lean-source('@[macro] def TermExport.m : Unit := ()').ok)
+  want hold
+    not(audit-lean-source('@[term_elab] def TermExport.e : Unit := ()').ok)
+  want hold
+    not(audit-lean-source('@[tactic] def TermExport.t : Unit := ()').ok)
+
+  want hold, verify-theorem-signature('(n : Int) : n + 0 = n', '∀ (n : Int), n + 0 = n')
+  want hold, not(verify-theorem-signature('(n : Int) : n + 0 = n', '0 = 0'))
+  want hold, not(verify-theorem-signature('(n : Int) : n + 0 = n', 'Int → True'))
+  want hold, not(verify-theorem-signature('(n : Int) : n + 0 = n', 'True'))
+
+test 'join-sources isolates colliding module declarations and resolves import aliases'
+  flex sources, make list
+  sources.push
+    make lean-source
+      bind file, 'a.term'
+      bind text
+        role code
+          task helper
+            take x, like number
+            like number
+            back add(x, 1)
+
+  sources.push
+    make lean-source
+      bind file, 'b.term'
+      bind text
+        role code
+          load ./a
+            find helper, name a-helper
+
+          task helper
+            take x, like number
+            like number
+            back add(a-helper(x), 2)
+
+  firm joined, join-sources(sources)
+  want hold, contains(joined.text, 'mod-1--helper')
+  want hold, not(contains(joined.text, 'a-helper'))

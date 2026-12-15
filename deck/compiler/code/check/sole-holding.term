@@ -41,6 +41,11 @@ load ../compile/node
   find statement
   find type
 
+load ./alias
+  find type-alias
+  find transparent-aliases
+  find through-alias
+
 # a form as this check reads it: its name, whether it says `mark sole`, whether it
 # says `mark shared`, its fields and its cases' fields in order, and where it is
 # declared
@@ -139,9 +144,38 @@ task is-channel-conduit-name
           is-equal(name, 'receiver')
           or(is-equal(name, 'bounded-channel'), is-equal(name, 'channel-pair'))
 
-# walk into a field's type (direct form, container/generic type arguments, array
-# elements, maps, functions, linear carriers) using a per-branch ancestor stack so
-# sibling branches never poison cycle detection
+# unfold transparent type aliases up to a fixed depth cap so
+# cyclic aliases terminate safely while `sole-unearned` sees
+# through every transparent alias chain
+task unfold-sole-alias, mark private
+  take given, like type
+  take aliases
+    like hash
+      like text
+      like type-alias
+  like type
+
+  flex current, given
+  flex step, 0
+
+  walk test
+    hook test, is-below(step, 16)
+    hook hold
+      firm step-result, through-alias(current, aliases)
+
+      fork test, not(step-result.found)
+        hold back current
+
+      save current, step-result.type
+      save step, add(step, 1)
+
+  back current
+
+# walk into a field's type (direct form, transparent aliases,
+# container/generic type arguments, array elements, maps, linear
+# carriers) using a per-branch ancestor stack so sibling
+# branches never poison cycle detection. Function/callback types
+# do NOT store owned values of their parameter or return types.
 task type-path-to-sole
   mark private
   take given, like type
@@ -150,11 +184,17 @@ task type-path-to-sole
     like hash
       like text
       like held-form
+  take aliases
+    like hash
+      like text
+      like type-alias
   take ancestors, like list, like text
 
   like held-path
 
-  sift given
+  firm resolved, unfold-sole-alias(given, aliases)
+
+  sift resolved
     case named
       link name, name type-name
       link args, name type-args
@@ -190,7 +230,7 @@ task type-path-to-sole
                 take one
                 push(branch-ancestors, one)
               push(branch-ancestors, inner.name)
-              firm deeper, path-to-sole(inner, forms, branch-ancestors)
+              firm deeper, path-to-sole(inner, forms, aliases, branch-ancestors)
               fork test, is-above(deeper.path.length, 0)
                 hold
                   flex path, make list
@@ -204,7 +244,7 @@ task type-path-to-sole
                       bind sole, deeper.sole
       walk type-args
         take argument
-        firm argument-hit, type-path-to-sole(argument, field-name, forms, ancestors)
+        firm argument-hit, type-path-to-sole(argument, field-name, forms, aliases, ancestors)
         fork test, is-above(argument-hit.path.length, 0)
           hold back argument-hit
       back
@@ -213,23 +253,21 @@ task type-path-to-sole
           bind sole, ''
     case array
       link element
-      back type-path-to-sole(element, field-name, forms, ancestors)
+      back type-path-to-sole(element, field-name, forms, aliases, ancestors)
     case map
       link key, name map-key
       link value, name map-value
-      firm key-hit, type-path-to-sole(map-key, field-name, forms, ancestors)
+      firm key-hit, type-path-to-sole(map-key, field-name, forms, aliases, ancestors)
       fork test, is-above(key-hit.path.length, 0)
         hold back key-hit
-      back type-path-to-sole(map-value, field-name, forms, ancestors)
+      back type-path-to-sole(map-value, field-name, forms, aliases, ancestors)
     case function
-      link params, name function-params
-      link result, name function-result
-      walk function-params
-        take parameter
-        firm param-hit, type-path-to-sole(parameter, field-name, forms, ancestors)
-        fork test, is-above(param-hit.path.length, 0)
-          hold back param-hit
-      back type-path-to-sole(function-result, field-name, forms, ancestors)
+      # a callback type over `mark sole` parameters or results
+      # does not hold an owned sole value in the enclosing form
+      back
+        make held-path
+          bind path, make list
+          bind sole, ''
     miss
       back
         make held-path
@@ -246,13 +284,17 @@ task path-to-sole
     like hash
       like text
       like held-form
+  take aliases
+    like hash
+      like text
+      like type-alias
   take ancestors, like list, like text
 
   like held-path
 
   walk holder.fields
     take field
-    firm hit, type-path-to-sole(field.type, field.name, forms, ancestors)
+    firm hit, type-path-to-sole(field.type, field.name, forms, aliases, ancestors)
     fork test, is-above(hit.path.length, 0)
       hold back hit
   back
@@ -297,10 +339,16 @@ task field-span-of
 task type-has-linear-carrier
   mark private
   take given, like type
+  take aliases
+    like hash
+      like text
+      like type-alias
 
   like boolean
 
-  sift given
+  firm resolved, unfold-sole-alias(given, aliases)
+
+  sift resolved
     case named
       link name
       link args
@@ -308,24 +356,18 @@ task type-has-linear-carrier
         hold back true
       walk args
         take arg
-        fork test, type-has-linear-carrier(arg)
+        fork test, type-has-linear-carrier(arg, aliases)
           hold back true
       back false
     case array
       link element
-      back type-has-linear-carrier(element)
+      back type-has-linear-carrier(element, aliases)
     case map
       link key, name map-key
       link value, name map-value
-      back or(type-has-linear-carrier(map-key), type-has-linear-carrier(map-value))
+      back or(type-has-linear-carrier(map-key, aliases), type-has-linear-carrier(map-value, aliases))
     case function
-      link params, name function-params
-      link result, name function-result
-      walk function-params
-        take parameter
-        fork test, type-has-linear-carrier(parameter)
-          hold back true
-      back type-has-linear-carrier(function-result)
+      back false
     miss back false
 
 task check-sole-earned
@@ -337,6 +379,7 @@ task check-sole-earned
   flex out, make list
   flex forms, make hash
   flex order, make list
+  firm aliases, transparent-aliases(program)
 
   # early answer: no form says `mark sole` and no field mentions a linear carrier
   flex any-marked, false
@@ -352,14 +395,14 @@ task check-sole-earned
             save any-marked, true
         walk fields
           take field
-          fork test, type-has-linear-carrier(field.type)
+          fork test, type-has-linear-carrier(field.type, aliases)
             hold
               save any-marked, true
         walk variants
           take variant
           walk variant.fields
             take field
-            fork test, type-has-linear-carrier(field.type)
+            fork test, type-has-linear-carrier(field.type, aliases)
               hold
                 save any-marked, true
       miss firm nothing, 0
@@ -380,7 +423,7 @@ task check-sole-earned
         flex held, make list
         walk fields
           take field
-          fork test, type-has-linear-carrier(field.type)
+          fork test, type-has-linear-carrier(field.type, aliases)
             hold
               save any-sole, true
           firm one
@@ -393,7 +436,7 @@ task check-sole-earned
           take variant
           walk variant.fields
             take field
-            fork test, type-has-linear-carrier(field.type)
+            fork test, type-has-linear-carrier(field.type, aliases)
               hold
                 save any-sole, true
             firm one
@@ -455,7 +498,7 @@ task check-sole-earned
       hold turn next
     flex seen, make list
     push(seen, holder.name)
-    firm found, path-to-sole(holder, forms, seen)
+    firm found, path-to-sole(holder, forms, aliases, seen)
     fork test, is-equal(found.path.length, 0)
       hold turn next
     flex from, file
@@ -507,6 +550,7 @@ task collect-sole-field-inventory
   flex order, make list
   flex sole-names, make hash
   flex linear-names, make hash
+  firm aliases, transparent-aliases(program)
 
   walk program
     take statement-node
@@ -516,7 +560,7 @@ task collect-sole-field-inventory
         flex has-linear-field, false
         walk fields
           take field-item
-          fork test, type-has-linear-carrier(field-item.type)
+          fork test, type-has-linear-carrier(field-item.type, aliases)
             hold
               save has-linear-field, true
           firm held-entry
@@ -529,7 +573,7 @@ task collect-sole-field-inventory
           take variant
           walk variant.fields
             take variant-field
-            fork test, type-has-linear-carrier(variant-field.type)
+            fork test, type-has-linear-carrier(variant-field.type, aliases)
               hold
                 save has-linear-field, true
             firm held-variant-entry
@@ -573,8 +617,8 @@ task collect-sole-field-inventory
       take field-item
       flex ancestors, make list
       ancestors.push(form-name)
-      firm sole-hit, type-path-to-sole(field-item.type, field-item.name, raw-forms, ancestors)
-      firm field-is-linear, type-has-linear-carrier(field-item.type)
+      firm sole-hit, type-path-to-sole(field-item.type, field-item.name, raw-forms, aliases, ancestors)
+      firm field-is-linear, type-has-linear-carrier(field-item.type, aliases)
       fork test, or(is-above(sole-hit.path.length, 0), field-is-linear)
         hold
           fork test, not(sole-fields.contains(field-item.name))

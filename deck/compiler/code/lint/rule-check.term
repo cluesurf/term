@@ -28,6 +28,7 @@ load @term/base/maybe
 
 load @term/base/hash
   find hash
+  find keys
 
 load @term/base/text
   find contains
@@ -1242,6 +1243,21 @@ task no-empty-block
         hold
           save empty, true
 
+    case guard
+      fork test, is-equal(body.length, 0)
+        hold
+          save empty, true
+
+      sift catch
+        case some
+          link clause
+
+          fork test, is-equal(clause.body.length, 0)
+            hold
+              save empty, true
+        case none
+          flex nothing, 0
+
     miss back none-reported()
 
   fork test, empty
@@ -1282,11 +1298,13 @@ task no-duplicate-keys
 
   back out
 
-# L016: a double negation (`fork lack` of a `fork lack`, i.e.
-# `!!x`) cancels out. Use the value directly. Often a leftover
-# from a refactor or a misunderstanding of truthiness.
+# L016: a double negation (`not(not(x))`) cancels out when `x`
+# is proven boolean. Report always; attach autofix only when
+# `inner-operand` is proven boolean so truthy coercions are
+# never silently broken.
 task no-double-negation
   take node, like expression
+  take facts, like lint-facts
   like list, like rule-report
 
   sift node
@@ -1304,9 +1322,15 @@ task no-double-negation
 
               sift inner-op
                 case not
+                  fork test, is-proven-boolean(inner-operand, facts)
+                    hold
+                      back
+                        one
+                          fixed-report('double negation is redundant; use the value directly', at, copy-span(at, cond-span(inner-operand)))
+
                   back
                     one
-                      fixed-report('double negation is redundant; use the value directly', at, copy-span(at, cond-span(inner-operand)))
+                      report('double negation is redundant; use the value directly', at)
                 miss back none-reported()
 
             miss back none-reported()
@@ -1315,9 +1339,9 @@ task no-double-negation
 
     miss back none-reported()
 
-# L021: concatenating two string literals (`text <a>` +
-# `text <b>`) can always be written as one literal. The split
-# adds a runtime concat and reads worse.
+# L021: concatenating two string literals (`'a'` + `'b'`) can
+# always be written as one literal. The split adds a runtime
+# concat and reads worse.
 task no-useless-concat
   take node, like expression
   like list, like rule-report
@@ -1364,7 +1388,7 @@ task no-useless-concat
 
                   back
                     one
-                      fixed-report('these two string literals can be written as one', at, put-text(at, 'text \'{merged}\''))
+                      fixed-report('these two string literals can be written as one', at, put-text(at, '\'{merged}\''))
 
                 miss back none-reported()
 
@@ -1374,14 +1398,9 @@ task no-useless-concat
 
     miss back none-reported()
 
-# L033: a negation wrapped around an equality (`fork lack` of
-# `is-equal(a, b)`, i.e. `!(a == b)`) is clearer written as the
-# opposite comparison. `!(a == b)` is `is-not-equal(a, b)`;
-# `!(a != b)` is `is-equal(a, b)`. Report only: the equality is
-# spelled as a nested call in the source (no inline operator
-# token to flip), and the inline call form the rewrite would
-# need does not round-trip reliably, so a fix could corrupt the
-# operands. The author makes the swap.
+# L033: a negation wrapped around an equality (`not(is-equal(a, b))`)
+# is clearer written as the opposite comparison (`is-unequal(a, b)`
+# or `is-equal(a, b)`). Report only.
 task no-negated-equality
   take node, like expression
   like list, like rule-report
@@ -1401,7 +1420,7 @@ task no-negated-equality
               sift inner-op
                 case equal
                   back
-                    one(report('negating an equality is clearer as `is-not-equal`', at))
+                    one(report('negating an equality is clearer as `is-unequal`', at))
                 case unequal
                   back one(report('negating an equality is clearer as `is-equal`', at))
                 miss back none-reported()
@@ -2024,6 +2043,16 @@ task bodies-of
         case none
           back out
 
+    case guard
+      push(out, body)
+
+      sift catch
+        case some
+          link clause
+          push(out, clause.body)
+        case none
+          back out
+
     miss back out
 
   back out
@@ -2181,6 +2210,7 @@ task returned-boolean
 # the rewrite needs a `fork lack` wrapper.
 task no-redundant-boolean
   take node, like statement
+  take facts, like lint-facts
   like list, like rule-report
 
   sift node
@@ -2205,16 +2235,18 @@ task no-redundant-boolean
             'each branch returns a boolean literal; return the condition directly'
           flex cond-at, cond-span(branch.cond)
 
-          # `send back, <cond>` is valid only for a condition on
-          # one line
+          # `back <cond>` is valid only for a proven-boolean
+          # single-line condition
           fork test
             and
               is-equal(then-value, 'yes')
-              is-equal(cond-at.start.line, cond-at.end.line)
+              and
+                is-equal(cond-at.start.line, cond-at.end.line)
+                is-proven-boolean(branch.cond, facts)
             hold
               back
                 one
-                  fixed-report(message, span, copy-after(span, cond-at, 'send back, '))
+                  fixed-report(message, span, copy-after(span, cond-at, 'back '))
 
           back one(report(message, span))
 
@@ -2289,6 +2321,16 @@ task collect-returns
           case some
             link miss-body
             collect-returns(miss-body, returns)
+          case none
+            turn next
+
+      case guard
+        collect-returns(body, returns)
+
+        sift catch
+          case some
+            link clause
+            collect-returns(clause.body, returns)
           case none
             turn next
 
@@ -2495,17 +2537,52 @@ task is-number-literal
       back is-equal(fraction, fraction-value)
     miss back false
 
-# L003: arithmetic with a neutral operand (`x + 0`, `0 + x`,
-# `x - 0`, `x * 1`, `1 * x`, `x / 1`) is redundant. Fixable: the
-# fix replaces the whole expression with the surviving operand,
-# sliced verbatim from the source so the edit is exact. Only the
-# identities that preserve the other operand's value AND its
-# side effects are offered, so `x * 0` is deliberately excluded
-# (it would drop x, whose evaluation may have effects). Mirrors
-# the IR simplifier.
+# An exact integer literal equal to `value` (never float `0.0`,
+# because `add(int, 0.0)` changes the result type to `float` and
+# `-0.0 + 0.0` alters IEEE-754 sign bits).
+task is-integer-literal
+  take node, like expression
+  take value, like number
+  like boolean
+  mark private
+
+  sift node
+    case integer
+      link value, name whole
+      back is-equal(whole, value)
+    miss back false
+
+task is-float-expression
+  take node, like expression
+  like boolean
+  mark private
+
+  sift expression-type-of(node)
+    case some
+      link resolved
+
+      sift resolved
+        case float
+          back true
+        miss back false
+
+    case none
+      sift node
+        case float
+          back true
+        miss back false
+
+# L003: exact integer arithmetic with a neutral operand
+# (`x + 0`, `0 + x`, `x - 0`, `x * 1`, `1 * x`, `x / 1`) is
+# redundant. Float expressions and float literals (`0.0`, `1.0`)
+# are excluded so int-to-float promotions and IEEE `-0.0 + 0.0`
+# semantics are never altered.
 task no-redundant-arithmetic
   take node, like expression
   like list, like rule-report
+
+  fork test, is-float-expression(node)
+    hold back none-reported()
 
   sift node
     case binary
@@ -2513,30 +2590,30 @@ task no-redundant-arithmetic
 
       sift op
         case plus
-          fork test, is-number-literal(right, 0, 0.0)
+          fork test, and(is-integer-literal(right, 0), not(is-float-expression(left)))
             hold
               save survivor, 'left'
             miss
-              fork test, is-number-literal(left, 0, 0.0)
+              fork test, and(is-integer-literal(left, 0), not(is-float-expression(right)))
                 hold
                   save survivor, 'right'
 
         case minus
-          fork test, is-number-literal(right, 0, 0.0)
+          fork test, and(is-integer-literal(right, 0), not(is-float-expression(left)))
             hold
               save survivor, 'left'
 
         case times
-          fork test, is-number-literal(right, 1, 1.0)
+          fork test, and(is-integer-literal(right, 1), not(is-float-expression(left)))
             hold
               save survivor, 'left'
             miss
-              fork test, is-number-literal(left, 1, 1.0)
+              fork test, and(is-integer-literal(left, 1), not(is-float-expression(right)))
                 hold
                   save survivor, 'right'
 
         case divide
-          fork test, is-number-literal(right, 1, 1.0)
+          fork test, and(is-integer-literal(right, 1), not(is-float-expression(left)))
             hold
               save survivor, 'left'
         miss back none-reported()
@@ -2644,6 +2721,16 @@ form ported-rule, mark text
     text 'no-crammed-role-block'
   case flat-boolean-chain
     text 'flat-boolean-chain'
+  case prefer-concise
+    text 'prefer-concise'
+  case prefer-named-bind
+    text 'prefer-named-bind'
+  case no-unused-variable
+    text 'no-unused-variable'
+  case no-unused-parameter
+    text 'no-unused-parameter'
+  case no-shadow
+    text 'no-shadow'
   case unhandled-raise
     text 'unhandled-raise'
   case tell-missing
@@ -2701,6 +2788,11 @@ task ported-rules
       make dense-statement-run
       make no-crammed-role-block
       make flat-boolean-chain
+      make prefer-concise
+      make prefer-named-bind
+      make no-unused-variable
+      make no-unused-parameter
+      make no-shadow
       make tell-missing
       make tell-of-failure
       make tell-reveals
@@ -3007,6 +3099,41 @@ task meta-of
           'flatten nested `or` and `and` staircases into flat variadic `or` and `and` blocks'
           true
 
+    case prefer-concise
+      back
+        meta 'prefer-concise'
+          'L063'
+          'prefer concise Term 4 syntax (`back`, direct calls, bare reads, single-quoted literals) over legacy verbose `send back`, `call`, `read`, `text`, and `code`'
+          true
+
+    case prefer-named-bind
+      back
+        meta 'prefer-named-bind'
+          'L064'
+          'use named `bind <parameter>, <value>` arguments for calls with 3 or more positional arguments'
+          true
+
+    case no-unused-variable
+      back
+        meta 'no-unused-variable'
+          'L065'
+          'a local `firm` or `flex` binding is declared but never read in its task'
+          false
+
+    case no-unused-parameter
+      back
+        meta 'no-unused-parameter'
+          'L066'
+          'a `take` parameter is declared on a task but never read in its body'
+          false
+
+    case no-shadow
+      back
+        meta 'no-shadow'
+          'L067'
+          'a local binding shadows an enclosing parameter or binding of the same name'
+          false
+
     case tell-missing
       back
         meta 'tell-missing'
@@ -3097,7 +3224,13 @@ task check-statement
     case no-useless-return
       back none-reported()
     case no-redundant-boolean
-      back no-redundant-boolean(node)
+      back no-redundant-boolean(node, facts)
+    case no-unused-variable
+      back no-unused-variable(node)
+    case no-unused-parameter
+      back no-unused-parameter(node)
+    case no-shadow
+      back no-shadow(node)
     case no-empty-fork-case
       back no-empty-fork-case(node)
     case unhandled-raise
@@ -3128,7 +3261,7 @@ task check-expression
     case no-duplicate-keys
       back no-duplicate-keys(node)
     case no-double-negation
-      back no-double-negation(node)
+      back no-double-negation(node, facts)
     case no-boolean-literal-comparison
       back no-boolean-literal-comparison(node, facts)
     case no-useless-concat
@@ -3279,6 +3412,10 @@ task check-source
       back no-crammed-role-block(tree, source)
     case flat-boolean-chain
       back flat-boolean-chain(tree, source, lean)
+    case prefer-concise
+      back prefer-concise(tree, source, lean)
+    case prefer-named-bind
+      back prefer-named-bind(tree, source, lean)
     miss back none-reported()
 
 # whether a rule reads the concrete tree and the source
@@ -3315,6 +3452,10 @@ task reads-source
     case no-crammed-role-block
       back true
     case flat-boolean-chain
+      back true
+    case prefer-concise
+      back true
+    case prefer-named-bind
       back true
     miss back false
 
@@ -3655,6 +3796,7 @@ task prefer-single-brace
   # `{x}` rules
   flex literals, 0
   flex literal-double, make list
+  flex last-word, ''
 
   # the open braces inside the current text literal, outermost
   # first
@@ -3664,6 +3806,11 @@ task prefer-single-brace
     take token
 
     sift token.kind
+      case word
+        fork test, is-equal(literals, 0)
+          hold
+            save last-word, token.text
+
       case open-angle
         fork test, is-equal(open.length, 0)
           hold
@@ -3671,7 +3818,18 @@ task prefer-single-brace
             flex is-double
               or
                 is-equal(token.text, 'double-line')
-                or(is-equal(token.text, 'double-paren'), is-equal(token.text, 'double-block'))
+                is-equal(token.text, 'double-paren')
+                is-equal(token.text, 'double-block')
+                and
+                  or
+                    is-equal(token.text, 'text-line')
+                    is-equal(token.text, 'text-paren')
+                    is-equal(token.text, 'text-block')
+                  or
+                    is-equal(last-word, 'math')
+                    is-equal(last-word, 'query')
+                    is-equal(last-word, 'sql')
+                    is-equal(last-word, 'schedule')
 
             push(literal-double, is-double)
 
@@ -5591,54 +5749,16 @@ task check-make-node
 
                                                   flex fixed-source
                                                     join-texts(fixed-lines, '\n')
-                                                  flex reparsed
-                                                    parse
-                                                      make token-source
-                                                        bind file, 'lint-check.term'
-                                                        bind text, fixed-source
 
-                                                  fork test, reparsed.ok
+                                                  fork test
+                                                    style-same-program(source, fixed-source, lean)
                                                     hold
-                                                      flex mills-cleanly, true
-
-                                                      sift
-                                                        program-of reparsed.tree
-                                                          'lint-check.term'
-                                                          lean
-                                                        case some
-                                                          link milled-after
-                                                          save mills-cleanly, true
-
-                                                        case none
-                                                          firm original-parsed
-                                                            parse
-                                                              make token-source
-                                                                bind file
-                                                                  'lint-check.term'
-                                                                bind text, source
-
-                                                          fork test, original-parsed.ok
-                                                            hold
-                                                              sift
-                                                                program-of original-parsed.tree
-                                                                  'lint-check.term'
-                                                                  lean
-                                                                case some
-                                                                  link milled-before
-                                                                  save mills-cleanly
-                                                                    false
-                                                                case none
-                                                                  save mills-cleanly
-                                                                    true
-
-                                                      fork test, mills-cleanly
-                                                        hold
-                                                          flex fix-value
-                                                            make put
-                                                              bind span, full-span
-                                                              bind text, replacement
-                                                          save offered-fix
-                                                            make some, fix-value
+                                                      flex fix-value
+                                                        make put
+                                                          bind span, full-span
+                                                          bind text, replacement
+                                                      save offered-fix
+                                                        make some, fix-value
 
                                       sift offered-fix
                                         case some
@@ -5957,6 +6077,60 @@ task check-note-comment-node, mark private
 
     miss flex nothing, 0
 
+task has-local-note-definition, mark private
+  take tree, like root-node
+  like boolean
+
+  sift tree
+    case root
+      walk nodes
+        take top-node
+        firm head, style-head-text(top-node)
+
+        fork test, or(is-equal(head, 'task'), is-equal(head, 'bind'))
+          hold
+            sift top-node
+              case group
+                fork test, is-above(nodes.length, 1)
+                  hold
+                    sift plain-word(get(nodes, 1))
+                      case some
+                        link declared
+
+                        fork test, is-equal(declared.text, 'note')
+                          hold back true
+                      case none
+                        flex nothing, 0
+              miss flex nothing, 0
+
+        fork test, is-equal(head, 'load')
+          hold
+            sift top-node
+              case group
+                walk nodes
+                  take child
+
+                  fork test, is-equal(style-head-text(child), 'find')
+                    hold
+                      sift child
+                        case group
+                          link nodes, name find-nodes
+
+                          fork test, is-above(find-nodes.length, 1)
+                            hold
+                              sift plain-word(get(find-nodes, 1))
+                                case some
+                                  link found-name
+
+                                  fork test, is-equal(found-name.text, 'note')
+                                    hold back true
+                                case none
+                                  flex nothing, 0
+                        miss flex nothing, 0
+              miss flex nothing, 0
+
+  back false
+
 task no-note-comment
   take tree, like root-node
   take source, like text
@@ -5969,6 +6143,7 @@ task no-note-comment
     or
       has-text(grammar-names-of(lines), 'note')
       has-note-grammar-load(lines)
+      has-local-note-definition(tree)
     hold back out
 
   sift tree
@@ -7386,10 +7561,63 @@ task collect-boolean-chain, mark private
 
     miss flex nothing, 0
 
+task style-subtree-has-comments, mark private
+  take value, like node
+  like boolean
+
+  fork test, style-node-has-comments(value)
+    hold back true
+
+  sift value
+    case group
+      walk nodes
+        take child
+
+        fork test, style-subtree-has-comments(child)
+          hold back true
+
+    miss back false
+
+  back false
+
+task is-safe-trailing-boolean-prefix, mark private
+  take trimmed-before, like text
+  like boolean
+
+  fork test, is-equal(trimmed-before, 'back')
+    hold back true
+
+  fork test, not(ends-with(trimmed-before, ','))
+    hold back false
+
+  firm without-comma
+    trim(substring(trimmed-before, 0, subtract(rune-count(trimmed-before), 1)))
+  firm parts, split(without-comma, ' ')
+
+  fork test, is-equal(parts.length, 0)
+    hold back false
+
+  firm first, get(parts, 0)
+
+  fork test
+    and
+      is-equal(parts.length, 2)
+      or
+        is-equal(first, 'fork')
+        is-equal(first, 'hook')
+        is-equal(first, 'firm')
+        is-equal(first, 'flex')
+        is-equal(first, 'save')
+        is-equal(first, 'bind')
+    hold back true
+
+  back is-equal(parts.length, 1)
+
 task render-boolean-operand, mark private
   take operand, like node
   take depth, like number
   take lean, like boolean
+  take grammars, like list, like text
   like list, like text
 
   firm options
@@ -7400,6 +7628,7 @@ task render-boolean-operand, mark private
       bind lean, make some, lean
       bind role, make none
       bind dialect, make none
+      bind grammars, make some, grammars
   firm no-parent, like maybe, like node
     make none
 
@@ -7471,6 +7700,7 @@ task check-boolean-chain-node, mark private
   take current, like node
   take tree, like root-node
   take lines, like list, like text
+  take grammars, like list, like text
   take lean, like boolean
   take out, like list, like rule-report
   like void
@@ -7558,7 +7788,7 @@ task check-boolean-chain-node, mark private
                           walk collected.operands
                             take operand
 
-                            fork test, style-node-has-comments(operand)
+                            fork test, style-subtree-has-comments(operand)
                               hold
                                 save has-operand-comments, true
 
@@ -7586,6 +7816,7 @@ task check-boolean-chain-node, mark private
                                       render-boolean-operand operand
                                         operand-depth
                                         lean
+                                        grammars
                                       take operand-line
                                       push(block-lines, operand-line)
 
@@ -7600,6 +7831,7 @@ task check-boolean-chain-node, mark private
                                       make token-source
                                         bind file, 'lint-check.term'
                                         bind text, fixed-source
+                                        bind grammars, make some, grammars
 
                                   fork test, reparsed.ok
                                     hold
@@ -7628,7 +7860,7 @@ task check-boolean-chain-node, mark private
                                       is-equal(trim(after-part), '')
                                       and
                                         not(has-unclosed-paren(before-part))
-                                        or(ends-with(trimmed-before, ','), is-equal(trimmed-before, 'back'))
+                                        is-safe-trailing-boolean-prefix(trimmed-before)
                                     hold
                                       flex prefix-line, trim-end(before-part)
 
@@ -7658,6 +7890,7 @@ task check-boolean-chain-node, mark private
                                               render-boolean-operand operand
                                                 operand-depth
                                                 lean
+                                                grammars
                                               take operand-line
                                               push(block-lines, operand-line)
 
@@ -7673,6 +7906,7 @@ task check-boolean-chain-node, mark private
                                               make token-source
                                                 bind file, 'lint-check.term'
                                                 bind text, fixed-source
+                                                bind grammars, make some, grammars
 
                                           fork test, reparsed.ok
                                             hold
@@ -7695,7 +7929,7 @@ task check-boolean-chain-node, mark private
                                     miss
                                       # Mode 3: single-line
                                       # parenthesized call nested inside
-                                      # another call
+                                      # another call (stay within 88 cols)
                                       fork test
                                         and(opened-paren, is-equal(start-row, end-row))
                                         hold
@@ -7706,7 +7940,7 @@ task check-boolean-chain-node, mark private
                                           walk collected.operands
                                             take operand
                                             firm rendered-lines
-                                              render-boolean-operand(operand, 0, lean)
+                                              render-boolean-operand(operand, 0, lean, grammars)
 
                                             fork test
                                               is-equal(rendered-lines.length, 1)
@@ -7722,23 +7956,27 @@ task check-boolean-chain-node, mark private
                                                 '{head}({join-texts(inline-parts, ', ')})'
                                               firm fixed-line
                                                 '{before-part}{replacement}{after-part}'
-                                              firm fixed-source
-                                                replace-source-line lines
-                                                  start-row
-                                                  fixed-line
-                                              firm reparsed
-                                                parse
-                                                  make token-source
-                                                    bind file, 'lint-check.term'
-                                                    bind text, fixed-source
 
-                                              fork test, reparsed.ok
+                                              fork test, is-maximum(utf16-units(fixed-line).length, 88)
                                                 hold
-                                                  firm fix-value
-                                                    make put
-                                                      bind span, report-span
-                                                      bind text, replacement
-                                                  save offered-fix, make some, fix-value
+                                                  firm fixed-source
+                                                    replace-source-line lines
+                                                      start-row
+                                                      fixed-line
+                                                  firm reparsed
+                                                    parse
+                                                      make token-source
+                                                        bind file, 'lint-check.term'
+                                                        bind text, fixed-source
+                                                        bind grammars, make some, grammars
+
+                                                  fork test, reparsed.ok
+                                                    hold
+                                                      firm fix-value
+                                                        make put
+                                                          bind span, report-span
+                                                          bind text, replacement
+                                                      save offered-fix, make some, fix-value
 
                       sift offered-fix
                         case some
@@ -7754,7 +7992,7 @@ task check-boolean-chain-node, mark private
               # re-flagging collapsed rungs)
               walk collected.operands
                 take operand
-                check-boolean-chain-node(operand, tree, lines, lean, out)
+                check-boolean-chain-node(operand, tree, lines, grammars, lean, out)
 
               back
 
@@ -7763,7 +8001,7 @@ task check-boolean-chain-node, mark private
       walk test
         hook test, is-below(child-index, nodes.length)
         hook hold
-          check-boolean-chain-node(get(nodes, child-index), tree, lines, lean, out)
+          check-boolean-chain-node(get(nodes, child-index), tree, lines, grammars, lean, out)
 
           save child-index, add(child-index, 1)
 
@@ -7778,11 +8016,855 @@ task flat-boolean-chain
   flex out, like list, like rule-report
     make list
   firm lines, split(source, '\n')
+  firm grammars, grammar-names-of(lines)
 
   sift tree
     case root
       walk nodes
         take top-node
-        check-boolean-chain-node(top-node, tree, lines, lean, out)
+        check-boolean-chain-node(top-node, tree, lines, grammars, lean, out)
+
+  back out
+
+# ---- L063: prefer-concise (strip legacy verbose `send back`/`call`/`read`/`text`/`code`) ----
+task check-concise-node, mark private
+  take current, like node
+  take lines, like list, like text
+  take source, like text
+  take lean, like boolean
+  take out, like list, like rule-report
+  like void
+
+  sift current
+    case group
+      firm head, style-head-text(current)
+
+      # Legacy `send back` -> `back`
+      fork test
+        and
+          is-equal(head, 'send')
+          is-minimum(nodes.length, 2)
+          is-equal(style-head-text(get(nodes, 1)), 'back')
+        hold
+          sift plain-word(get(nodes, 0))
+            case some
+              link send-chunk
+              firm bounds, style-bounds-of(current)
+
+              fork test
+                and
+                  bounds.found
+                  is-equal(send-chunk.span.start.line, bounds.end-line)
+                  is-below(send-chunk.span.start.line, lines.length)
+                hold
+                  firm row, send-chunk.span.start.line
+                  firm col, send-chunk.span.start.column
+                  firm line-text, get(lines, row)
+                  firm prefix, slice-utf16(line-text, 0, col)
+                  firm rest, slice-utf16-from(line-text, col)
+                  flex prefix-len, 0
+                  flex prefix-text, ''
+                  flex replacement, ''
+
+                  fork test, starts-with(rest, 'send back, ')
+                    hold
+                      save prefix-len, 11
+                      save prefix-text, 'back '
+                      save replacement, 'back {substring(rest, 11)}'
+                    miss
+                      fork test, starts-with(rest, 'send back ')
+                        hold
+                          save prefix-len, 10
+                          save prefix-text, 'back '
+                          save replacement, 'back {substring(rest, 10)}'
+                        miss
+                          fork test, is-equal(trim(rest), 'send back')
+                            hold
+                              save prefix-len, 9
+                              save prefix-text, 'back'
+                              save replacement, 'back'
+
+                  fork test, is-unequal(replacement, '')
+                    hold
+                      firm fixed-line, '{prefix}{replacement}'
+                      firm fixed-source, replace-source-line(lines, row, fixed-line)
+                      firm report-span
+                        make span
+                          bind start, send-chunk.span.start
+                          bind end
+                            make position
+                              bind line, row
+                              bind column, add(col, prefix-len)
+                      firm message
+                        'use concise `back` instead of legacy `send back`'
+
+                      fork test, style-same-program(source, fixed-source, lean)
+                        hold
+                          firm fix-value
+                            make put
+                              bind span, report-span
+                              bind text, prefix-text
+
+                          push(out, fixed-report(message, report-span, fix-value))
+                        miss
+                          push(out, report(message, report-span))
+            case none
+              flex nothing, 0
+
+      # Legacy single-line `call <fn>, <args>` -> `<fn>(<args>)`
+      fork test
+        and
+          is-equal(head, 'call')
+          is-minimum(nodes.length, 2)
+        hold
+          sift plain-word(get(nodes, 0))
+            case some
+              link call-chunk
+              firm bounds, style-bounds-of(current)
+
+              fork test
+                and
+                  bounds.found
+                  is-equal(call-chunk.span.start.line, bounds.end-line)
+                  is-below(call-chunk.span.start.line, lines.length)
+                hold
+                  sift word-or-head(get(nodes, 1))
+                    case some
+                      link callee-chunk
+                      firm row, call-chunk.span.start.line
+                      firm col, call-chunk.span.start.column
+                      firm line-text, get(lines, row)
+                      firm end-col, utf16-units(line-text).length
+                      firm prefix, slice-utf16(line-text, 0, col)
+                      firm after, slice-utf16-from(line-text, end-col)
+                      firm tail
+                        trim(slice-utf16(line-text, callee-chunk.span.end.column, end-col))
+                      flex args-text, ''
+
+                      fork test, starts-with(tail, ',')
+                        hold
+                          save args-text, trim(substring(tail, 1))
+
+                      firm replacement, '{callee-chunk.text}({args-text})'
+                      firm fixed-line, '{prefix}{replacement}{after}'
+                      firm fixed-source, replace-source-line(lines, row, fixed-line)
+                      firm report-span
+                        make span
+                          bind start, call-chunk.span.start
+                          bind end
+                            make position
+                              bind line, row
+                              bind column, end-col
+                      firm message
+                        'use direct call `{callee-chunk.text}(...)` instead of legacy `call {callee-chunk.text}`'
+
+                      fork test, style-same-program(source, fixed-source, lean)
+                        hold
+                          firm fix-value
+                            make put
+                              bind span, report-span
+                              bind text, replacement
+
+                          push(out, fixed-report(message, report-span, fix-value))
+                        miss
+                          push(out, report(message, report-span))
+
+                      back
+                    case none
+                      flex nothing, 0
+            case none
+              flex nothing, 0
+
+      # Legacy `read <ident>` -> `<ident>` (when single plain ident and safe)
+      fork test
+        and
+          is-equal(head, 'read')
+          is-equal(nodes.length, 2)
+        hold
+          sift plain-word(get(nodes, 0))
+            case some
+              link read-chunk
+              sift word-or-head(get(nodes, 1))
+                case some
+                  link target-chunk
+                  firm row, read-chunk.span.start.line
+
+                  fork test
+                    and
+                      is-equal(row, target-chunk.span.end.line)
+                      is-below(row, lines.length)
+                    hold
+                      firm line-text, get(lines, row)
+                      firm start-col, read-chunk.span.start.column
+                      flex end-col, target-chunk.span.end.column
+
+                      fork test, style-opens-paren(get(nodes, 0))
+                        hold
+                          firm close-col
+                            style-matching-close-paren(line-text, read-chunk.span.end.column)
+
+                          fork test, is-above(close-col, read-chunk.span.end.column)
+                            hold
+                              save end-col, add(close-col, 1)
+
+                      firm prefix, slice-utf16(line-text, 0, start-col)
+                      firm after, slice-utf16-from(line-text, end-col)
+                      firm replacement, target-chunk.text
+                      firm fixed-line, '{prefix}{replacement}{after}'
+                      firm fixed-source, replace-source-line(lines, row, fixed-line)
+                      firm report-span
+                        make span
+                          bind start, read-chunk.span.start
+                          bind end
+                            make position
+                              bind line, row
+                              bind column, end-col
+                      firm message
+                        'write `{target-chunk.text}` directly instead of legacy `read {target-chunk.text}`'
+
+                      fork test, style-same-program(source, fixed-source, lean)
+                        hold
+                          firm fix-value
+                            make put
+                              bind span, report-span
+                              bind text, replacement
+
+                          push(out, fixed-report(message, report-span, fix-value))
+                          back
+                case none
+                  flex nothing, 0
+            case none
+              flex nothing, 0
+
+      # Legacy `text '...'` or `code '...'` -> `'...'`
+      fork test
+        and
+          or(is-equal(head, 'text'), is-equal(head, 'code'))
+          is-equal(nodes.length, 2)
+        hold
+          sift get(nodes, 1)
+            case text
+              link scope, name literal-scope
+              flex is-plain-quote, false
+
+              sift literal-scope
+                case none
+                  save is-plain-quote, true
+                case some
+                  save is-plain-quote, false
+
+              fork test, is-plain-quote
+                hold
+                  sift plain-word(get(nodes, 0))
+                    case some
+                      link kw-chunk
+                      firm bounds, style-bounds-of(current)
+
+                      fork test
+                        and
+                          bounds.found
+                          is-equal(kw-chunk.span.start.line, bounds.end-line)
+                          is-below(kw-chunk.span.start.line, lines.length)
+                        hold
+                          firm row, kw-chunk.span.start.line
+                          firm line-text, get(lines, row)
+                          firm start-col, kw-chunk.span.start.column
+                          firm after-kw, slice-utf16-from(line-text, kw-chunk.span.end.column)
+                          firm quote-offset, index-of(after-kw, '\'')
+
+                          fork test, is-minimum(quote-offset, 0)
+                            hold
+                              firm quote-col, add(kw-chunk.span.end.column, quote-offset)
+                              firm prefix, slice-utf16(line-text, 0, start-col)
+                              firm rest, slice-utf16-from(line-text, quote-col)
+                              firm fixed-line, '{prefix}{rest}'
+                              firm fixed-source, replace-source-line(lines, row, fixed-line)
+                              firm drop-span
+                                make span
+                                  bind start, kw-chunk.span.start
+                                  bind end
+                                    make position
+                                      bind line, row
+                                      bind column, quote-col
+                              firm message
+                                'omit legacy `{head}` wrapper before a quoted literal'
+
+                              fork test, style-same-program(source, fixed-source, lean)
+                                hold
+                                  firm fix-value
+                                    make put
+                                      bind span, drop-span
+                                      bind text, ''
+
+                                  push(out, fixed-report(message, drop-span, fix-value))
+                                  back
+                    case none
+                      flex nothing, 0
+            miss flex nothing, 0
+
+      flex child-index, 1
+
+      walk test
+        hook test, is-below(child-index, nodes.length)
+        hook hold
+          check-concise-node(get(nodes, child-index), lines, source, lean, out)
+
+          save child-index, add(child-index, 1)
+
+    miss flex nothing, 0
+
+task prefer-concise
+  take tree, like root-node
+  take source, like text
+  take lean, like boolean
+  like list, like rule-report
+
+  flex out, like list, like rule-report
+    make list
+  firm lines, split(source, '\n')
+
+  sift tree
+    case root
+      walk nodes
+        take top-node
+        check-concise-node(top-node, lines, source, lean, out)
+
+  back out
+
+# ---- L064: prefer-named-bind (3+ positional arguments -> named `bind <param>, <value>`) ----
+task word-or-head, mark private
+  take value, like node
+  like maybe, like plain-chunk
+
+  sift plain-word(value)
+    case some
+      link found
+      back make some, found
+    case none
+      back style-head-word(value)
+
+task collect-task-param-map, mark private
+  take tree, like root-node
+  like hash
+    like text
+    like list, like text
+
+  flex table, make hash
+
+  sift tree
+    case root
+      walk nodes
+        take top-node
+
+        fork test, is-equal(style-head-text(top-node), 'task')
+          hold
+            sift top-node
+              case group
+                fork test, is-above(nodes.length, 1)
+                  hold
+                    sift word-or-head(get(nodes, 1))
+                      case some
+                        link task-name
+                        flex params, like list, like text
+                          make list
+                        flex has-rest, false
+                        flex idx, 2
+
+                        walk test
+                          hook test, is-below(idx, nodes.length)
+                          hook hold
+                            firm child, get(nodes, idx)
+
+                            fork test, is-equal(style-head-text(child), 'take')
+                              hold
+                                sift child
+                                  case group
+                                    link nodes, name take-nodes
+
+                                    fork test, is-above(take-nodes.length, 1)
+                                      hold
+                                        sift word-or-head(get(take-nodes, 1))
+                                          case some
+                                            link param-word
+                                            push(params, param-word.text)
+                                          case none
+                                            flex nothing, 0
+
+                                    walk take-nodes
+                                      take sub
+
+                                      fork test, is-equal(style-head-text(sub), 'mark')
+                                        hold
+                                          sift sub
+                                            case group
+                                              link nodes, name mark-nodes
+
+                                              fork test
+                                                and
+                                                  is-above(mark-nodes.length, 1)
+                                                  is-equal(style-head-text(get(mark-nodes, 1)), 'rest')
+                                                hold
+                                                  save has-rest, true
+                                            miss flex nothing, 0
+                                  miss flex nothing, 0
+
+                            save idx, add(idx, 1)
+
+                        fork test, and(not(has-rest), is-minimum(params.length, 3))
+                          hold
+                            table.set(task-name.text, params)
+                      case none
+                        flex nothing, 0
+              miss flex nothing, 0
+
+  back table
+
+task is-positional-call-eligible, mark private
+  take current, like node
+  take params-by-task
+    like hash
+      like text
+      like list, like text
+  like boolean
+
+  sift current
+    case group
+      firm head, style-head-text(current)
+
+      fork test, not(params-by-task.has(head))
+        hold back false
+
+      firm arg-count, subtract(nodes.length, 1)
+
+      fork test, is-below(arg-count, 3)
+        hold back false
+
+      firm params, params-by-task.get(head)
+
+      fork test, is-above(arg-count, params.length)
+        hold back false
+
+      flex idx, 1
+
+      walk test
+        hook test, is-below(idx, nodes.length)
+        hook hold
+          firm arg-head, style-head-text(get(nodes, idx))
+
+          fork test
+            or
+              is-equal(arg-head, 'bind')
+              is-equal(arg-head, 'hook')
+              is-equal(arg-head, 'halt')
+              is-equal(arg-head, 'save')
+            hold back false
+
+          save idx, add(idx, 1)
+
+      back true
+    miss back false
+
+task check-named-bind-node, mark private
+  take current, like node
+  take params-by-task
+    like hash
+      like text
+      like list, like text
+  take lines, like list, like text
+  take source, like text
+  take grammars, like list, like text
+  take lean, like boolean
+  take out, like list, like rule-report
+  like void
+
+  sift current
+    case group
+      fork test, is-positional-call-eligible(current, params-by-task)
+        hold
+          firm head, style-head-text(current)
+          firm params, params-by-task.get(head)
+
+          sift plain-word(get(nodes, 0))
+            case some
+              link head-chunk
+              firm bounds, style-bounds-of(current)
+
+              fork test
+                and
+                  bounds.found
+                  is-below(head-chunk.span.start.line, lines.length)
+                  is-below(bounds.end-line, lines.length)
+                hold
+                  firm start-row, head-chunk.span.start.line
+                  firm start-col, head-chunk.span.start.column
+                  firm end-row, bounds.end-line
+                  firm start-line-text, get(lines, start-row)
+                  firm end-line-text, get(lines, end-row)
+                  firm before-part, slice-utf16(start-line-text, 0, start-col)
+                  firm line-indent, style-leading-indent(start-line-text)
+                  firm report-span
+                    make span
+                      bind start, head-chunk.span.start
+                      bind end
+                        make position
+                          bind line, end-row
+                          bind column, utf16-units(end-line-text).length
+                  firm message
+                    'use named `bind <parameter>, <value>` arguments for `{head}` (3+ positional arguments)'
+                  flex offered-fix, like maybe, like rule-fix
+                    make none
+
+                  # Safe standalone-line or `back <call>(...)` rewrite to stacked `bind` clauses
+                  firm before-trimmed, trim(before-part)
+                  firm is-standalone, is-equal(before-trimmed, '')
+                  firm is-back-return, is-equal(before-trimmed, 'back')
+
+                  fork test
+                    and
+                      or(is-standalone, is-back-return)
+                      not(style-subtree-has-comments(current))
+                    hold
+                      firm base-depth, divide-indent-by-two(utf16-units(line-indent).length)
+                      firm call-depth
+                        fork test, is-back-return
+                          hold add(base-depth, 1)
+                          miss base-depth
+                      firm call-indent, spaces(multiply(call-depth, 2))
+                      firm bind-indent, spaces(multiply(add(call-depth, 1), 2))
+                      flex block-lines, like list, like text
+                        make list
+
+                      fork test, is-back-return
+                        hold
+                          push(block-lines, '{line-indent}back')
+
+                      push(block-lines, '{call-indent}{head}')
+
+                      flex arg-idx, 0
+                      flex all-single, true
+
+                      walk test
+                        hook test, is-below(add(arg-idx, 1), nodes.length)
+                        hook hold
+                          firm arg-node, get(nodes, add(arg-idx, 1))
+                          firm param-name, get(params, arg-idx)
+                          firm rendered, render-boolean-operand(arg-node, 0, lean, grammars)
+
+                          fork test, is-equal(rendered.length, 1)
+                            hold
+                              push(block-lines, '{bind-indent}bind {param-name}, {trim(get(rendered, 0))}')
+                            miss
+                              save all-single, false
+
+                          save arg-idx, add(arg-idx, 1)
+
+                      fork test, all-single
+                        hold
+                          firm replacement, join-texts(block-lines, '\n')
+                          firm fixed-source
+                            style-replace-line-range(lines, start-row, end-row, replacement)
+
+                          firm fixed-parsed
+                            parse
+                              make token-source
+                                bind file, 'lint-check.term'
+                                bind text, fixed-source
+                          flex fixed-valid, false
+
+                          fork test, fixed-parsed.ok
+                            hold
+                              sift program-of(fixed-parsed.tree, 'lint-check.term', lean)
+                                case some
+                                  link ignored-meaning
+                                  save fixed-valid, true
+                                case none
+                                  flex nothing, 0
+
+                          fork test, fixed-valid
+                            hold
+                              firm full-span
+                                make span
+                                  bind start
+                                    make position
+                                      bind line, start-row
+                                      bind column, 0
+                                  bind end
+                                    make position
+                                      bind line, end-row
+                                      bind column, utf16-units(end-line-text).length
+                              firm fix-value
+                                make put
+                                  bind span, full-span
+                                  bind text, replacement
+
+                              save offered-fix, make some, fix-value
+
+                  sift offered-fix
+                    case some
+                      link fix-value
+                      push(out, fixed-report(message, report-span, fix-value))
+                    case none
+                      push(out, report(message, report-span))
+            case none
+              flex nothing, 0
+
+      flex child-index, 1
+
+      walk test
+        hook test, is-below(child-index, nodes.length)
+        hook hold
+          check-named-bind-node(get(nodes, child-index), params-by-task, lines, source, grammars, lean, out)
+
+          save child-index, add(child-index, 1)
+
+    miss flex nothing, 0
+
+task prefer-named-bind
+  take tree, like root-node
+  take source, like text
+  take lean, like boolean
+  like list, like rule-report
+
+  flex out, like list, like rule-report
+    make list
+  firm lines, split(source, '\n')
+  firm grammars, grammar-names-of(lines)
+  firm params-by-task, collect-task-param-map(tree)
+
+  sift tree
+    case root
+      walk nodes
+        take top-node
+        check-named-bind-node(top-node, params-by-task, lines, source, grammars, lean, out)
+
+  back out
+
+# ---- L065 / L066 / L067: no-unused-variable, no-unused-parameter, no-shadow ----
+task collect-read-names-in-block, mark private
+  take body, like list, like statement
+  like hash
+    like text
+    like boolean
+
+  flex used, make hash
+
+  walk expressions-in(body)
+    take expr
+
+    sift expr
+      case variable
+        link name
+        used.set(name, true)
+      miss flex nothing, 0
+
+  back used
+
+task no-unused-variable
+  take node, like statement
+  like list, like rule-report
+
+  flex out, make list
+
+  sift node
+    case function
+      link body
+      firm used, collect-read-names-in-block(body)
+
+      walk statements-in(body)
+        take stmt
+
+        sift stmt
+          case let
+            link name
+            link span, name at
+
+            fork test
+              and
+                not(starts-with(name, '_'))
+                not(used.has(name))
+              hold
+                push out
+                  report('local binding "{name}" is declared but never read; remove it or prefix with `_`', at)
+          miss flex nothing, 0
+
+    miss back out
+
+  back out
+
+task no-unused-parameter
+  take node, like statement
+  like list, like rule-report
+
+  flex out, make list
+
+  sift node
+    case function
+      link params
+      link body
+      link span, name fn-span
+
+      # skip empty / draft / stub bodies
+      fork test, is-equal(body.length, 0)
+        hold back out
+
+      firm used, collect-read-names-in-block(body)
+
+      walk params
+        take param
+
+        fork test
+          and
+            is-unequal(param.name, 'self')
+            not(starts-with(param.name, '_'))
+            not(used.has(param.name))
+          hold
+            push out
+              report('parameter "{param.name}" is never used in this task; remove it or prefix with `_`', fn-span)
+
+    miss back out
+
+  back out
+
+task base-shadow-name, mark private
+  take name, like text
+  like text
+
+  firm sep, index-of(name, '__')
+
+  fork test, is-above(sep, 0)
+    hold back substring(name, 0, sep)
+
+  back name
+
+task walk-shadow-block, mark private
+  take body, like list, like statement
+  take outer
+    like hash
+      like text
+      like boolean
+  take out, like list, like rule-report
+  like void
+
+  flex local-seen, make hash
+
+  walk body
+    take stmt
+
+    sift stmt
+      case let
+        link name
+        link span, name at
+        firm raw-name, base-shadow-name(name)
+
+        fork test
+          and
+            not(starts-with(raw-name, '_'))
+            or(outer.has(raw-name), local-seen.has(raw-name))
+          hold
+            push out
+              report('binding "{raw-name}" shadows an enclosing binding or parameter of the same name', at)
+
+        local-seen.set(raw-name, true)
+
+      case if
+        link branches
+        link otherwise
+        firm next-outer, merge-name-sets(outer, local-seen)
+
+        walk branches
+          take branch
+          walk-shadow-block(branch.body, next-outer, out)
+
+        sift otherwise
+          case some
+            link miss-body
+            walk-shadow-block(miss-body, next-outer, out)
+          case none
+            flex nothing, 0
+
+      case while
+        link body, name loop-body
+        walk-shadow-block(loop-body, merge-name-sets(outer, local-seen), out)
+
+      case for-each
+        link body, name loop-body
+        walk-shadow-block(loop-body, merge-name-sets(outer, local-seen), out)
+
+      case match
+        link cases
+        link otherwise
+        firm next-outer, merge-name-sets(outer, local-seen)
+
+        walk cases
+          take arm
+          walk-shadow-block(arm.body, next-outer, out)
+
+        sift otherwise
+          case some
+            link miss-body
+            walk-shadow-block(miss-body, next-outer, out)
+          case none
+            flex nothing, 0
+
+      case guard
+        link body, name guard-body
+        link catch
+        firm next-outer, merge-name-sets(outer, local-seen)
+
+        walk-shadow-block(guard-body, next-outer, out)
+
+        sift catch
+          case some
+            link clause
+            walk-shadow-block(clause.body, next-outer, out)
+          case none
+            flex nothing, 0
+
+      miss flex nothing, 0
+
+task merge-name-sets, mark private
+  take first
+    like hash
+      like text
+      like boolean
+  take second
+    like hash
+      like text
+      like boolean
+  like hash
+    like text
+    like boolean
+
+  flex merged, make hash
+
+  walk keys(first)
+    take key
+    merged.set(key, true)
+
+  walk keys(second)
+    take key
+    merged.set(key, true)
+
+  back merged
+
+task no-shadow
+  take node, like statement
+  like list, like rule-report
+
+  flex out, make list
+
+  sift node
+    case function
+      link params
+      link body
+      flex outer, make hash
+
+      walk params
+        take param
+        outer.set(param.name, true)
+
+      walk-shadow-block(body, outer, out)
+
+    miss back out
 
   back out

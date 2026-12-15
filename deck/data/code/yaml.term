@@ -44,9 +44,13 @@ load @term/base/json
   find format, name format-json
   find from-number
 
+load @term/base/rune
+  find rune-to-text
+
 load ./base
   find data
   find data-entry
+  find data-defect
 
 load ./node
   find integer-text
@@ -285,6 +289,87 @@ task yaml-is-seq-line, mark private
       starts-with(trimmed, '- ')
       starts-with(trimmed, '-\t')
 
+# compute net flow bracket/brace balance outside quotes
+task yaml-flow-balance, mark private
+  take text-in, like text
+  like number
+
+  firm n, rune-count(text-in)
+  flex i, 0
+  flex depth, 0
+  flex in-single, false
+  flex in-double, false
+  flex escaped, false
+
+  walk test
+    hook test, is-below(i, n)
+    hook hold
+      firm ch, rune-at(text-in, i)
+
+      fork test, in-double
+        hold
+          fork test, escaped
+            hold save escaped, false
+            miss
+              fork test, is-equal(ch, '\\')
+                hold save escaped, true
+                miss
+                  fork test, is-equal(ch, '"')
+                    hold save in-double, false
+        miss
+          fork test, in-single
+            hold
+              fork test, is-equal(ch, '\'')
+                hold
+                  fork test
+                    and
+                      is-below(add(i, 1), n)
+                      is-equal(rune-at(text-in, add(i, 1)), '\'')
+                    hold save i, add(i, 1)
+                    miss save in-single, false
+            miss
+              fork test, is-equal(ch, '"')
+                hold save in-double, true
+                miss
+                  fork test, is-equal(ch, '\'')
+                    hold save in-single, true
+                    miss
+                      fork test, or(is-equal(ch, '['), is-equal(ch, '\{'))
+                        hold save depth, add(depth, 1)
+                        miss
+                          fork test, or(is-equal(ch, ']'), is-equal(ch, '\}'))
+                            hold save depth, subtract(depth, 1)
+
+      save i, add(i, 1)
+
+  back depth
+
+# collect a flow collection that may span multiple lines until balanced
+task yaml-collect-flow, mark private
+  take cursor, like yaml-cursor
+  take first-clean, like text
+  like text
+
+  flex combined, first-clean
+  flex balance, yaml-flow-balance(combined)
+
+  walk test
+    hook test
+      and
+        is-above(balance, 0)
+        is-below(cursor.at, length(cursor.lines))
+    hook hold
+      firm next-raw, get(cursor.lines, cursor.at)
+      firm next-clean, yaml-strip-comment(trim(next-raw))
+      save cursor.at, add(cursor.at, 1)
+
+      fork test, is-unequal(next-clean, '')
+        hold
+          save combined, concat(combined, concat(' ', next-clean))
+          save balance, yaml-flow-balance(combined)
+
+  back combined
+
 # parse a block starting at `cursor/at` with expected
 # indentation `min-indent`
 task yaml-parse-block, mark private
@@ -316,7 +401,8 @@ task yaml-parse-block, mark private
       starts-with(clean, '\{')
     hold
       save cursor.at, add(cursor.at, 1)
-      back yaml-parse-flow(clean)
+      firm flow-text, yaml-collect-flow(cursor, clean)
+      back yaml-parse-flow(flow-text, 0)
 
   firm colon, yaml-find-colon(clean)
 
@@ -530,6 +616,14 @@ task yaml-parse-entry-value, mark private
     hold
       back yaml-parse-block-scalar(cursor, parent-indent, val-raw)
 
+  fork test
+    or
+      starts-with(val-raw, '[')
+      starts-with(val-raw, '\{')
+    hold
+      firm flow-text, yaml-collect-flow(cursor, val-raw)
+      back yaml-parse-flow(flow-text, 0)
+
   back yaml-parse-inline-value(val-raw)
 
 # check if a value header is `|`, `|-`, `|+`, `>`, `>-`, `>+`
@@ -687,6 +781,7 @@ task yaml-parse-block-scalar, mark private
 # parse an inline value (flow list, flow map, or scalar)
 task yaml-parse-inline-value, mark private
   take raw, like text
+  take depth, like number, fall 0
   like data
 
   firm trimmed, trim(raw)
@@ -695,7 +790,7 @@ task yaml-parse-inline-value, mark private
     or
       starts-with(trimmed, '[')
       starts-with(trimmed, '\{')
-    hold back yaml-parse-flow(trimmed)
+    hold back yaml-parse-flow(trimmed, depth)
 
   back yaml-parse-scalar(trimmed)
 
@@ -789,7 +884,14 @@ task yaml-split-flow, mark private
 # parse flow sequence `[a, b]` or flow mapping `{a: 1, b: 2}`
 task yaml-parse-flow, mark private
   take text-in, like text
+  take depth, like number, fall 0
   like data
+
+  fork test, is-above(depth, 256)
+    hold
+      halt data-defect
+        bind rule, 'YAML flow nesting depth exceeded 256'
+        bind line, 0
 
   firm trimmed, trim(text-in)
   firm n, rune-count(trimmed)
@@ -810,7 +912,7 @@ task yaml-parse-flow, mark private
 
       walk parts
         take part
-        items.push yaml-parse-inline-value(part)
+        items.push yaml-parse-inline-value(part, add(depth, 1))
 
       back make array, bind list, items
 
@@ -839,7 +941,7 @@ task yaml-parse-flow, mark private
 
             fork test, is-unequal(val-text, '')
               hold
-                save val, yaml-parse-inline-value(val-text)
+                save val, yaml-parse-inline-value(val-text, add(depth, 1))
 
             entries.push
               make data-entry
@@ -875,6 +977,43 @@ task yaml-unquote-key, mark private
 
   back trimmed
 
+task yaml-hex-value, mark private
+  take ch, like text
+  like number
+
+  firm c, rune-code-at(ch, 0)
+
+  fork test, and(is-minimum(c, 48), is-maximum(c, 57))
+    hold back subtract(c, 48)
+  fork test, and(is-minimum(c, 65), is-maximum(c, 70))
+    hold back subtract(c, 55)
+  fork test, and(is-minimum(c, 97), is-maximum(c, 102))
+    hold back subtract(c, 87)
+
+  back subtract(0, 1)
+
+task yaml-parse-hex-code, mark private
+  take raw, like text
+  take start, like number
+  take width, like number
+  like number
+
+  flex code, 0
+  flex k, 0
+
+  walk test
+    hook test, is-below(k, width)
+    hook hold
+      firm d, yaml-hex-value(rune-at(raw, add(start, k)))
+
+      fork test, is-below(d, 0)
+        hold back subtract(0, 1)
+
+      save code, add(multiply(code, 16), d)
+      save k, add(k, 1)
+
+  back code
+
 # unescape double-quoted YAML string contents
 task yaml-unescape-double, mark private
   take raw, like text
@@ -907,19 +1046,51 @@ task yaml-unescape-double, mark private
                     hold
                       save out, concat(out, '\t')
                     miss
-                      fork test, is-equal(next-ch, '"')
+                      fork test, is-equal(next-ch, 'b')
                         hold
-                          save out, concat(out, '"')
+                          save out, concat(out, rune-to-text(8))
                         miss
-                          fork test, is-equal(next-ch, '\\')
+                          fork test, is-equal(next-ch, 'f')
                             hold
-                              save out, concat(out, '\\')
+                              save out, concat(out, rune-to-text(12))
                             miss
-                              fork test, is-equal(next-ch, '/')
+                              fork test, is-equal(next-ch, '0')
                                 hold
-                                  save out, concat(out, '/')
+                                  save out, concat(out, rune-to-text(0))
                                 miss
-                                  save out, concat(out, next-ch)
+                                  fork test, is-equal(next-ch, '"')
+                                    hold
+                                      save out, concat(out, '"')
+                                    miss
+                                      fork test, is-equal(next-ch, '\\')
+                                        hold
+                                          save out, concat(out, '\\')
+                                        miss
+                                          fork test, is-equal(next-ch, '/')
+                                            hold
+                                              save out, concat(out, '/')
+                                            miss
+                                              fork test, and(is-equal(next-ch, 'x'), is-maximum(add(i, 2), n))
+                                                hold
+                                                  firm x-code, yaml-parse-hex-code(raw, i, 2)
+                                                  fork test, is-minimum(x-code, 0)
+                                                    hold
+                                                      save out, concat(out, rune-to-text(x-code))
+                                                      save i, add(i, 2)
+                                                    miss
+                                                      save out, concat(out, next-ch)
+                                                miss
+                                                  fork test, and(is-equal(next-ch, 'u'), is-maximum(add(i, 4), n))
+                                                    hold
+                                                      firm u-code, yaml-parse-hex-code(raw, i, 4)
+                                                      fork test, is-minimum(u-code, 0)
+                                                        hold
+                                                          save out, concat(out, rune-to-text(u-code))
+                                                          save i, add(i, 4)
+                                                        miss
+                                                          save out, concat(out, next-ch)
+                                                    miss
+                                                      save out, concat(out, next-ch)
         miss
           save out, concat(out, ch)
           save i, add(i, 1)
@@ -1597,7 +1768,25 @@ task yaml-looks-numeric, mark private
 
   back has-digit
 
-# double-quote a YAML string with proper escapes
+task yaml-hex-nibble, mark private
+  take value, like number
+  like text
+
+  firm digits, '0123456789abcdef'
+  firm index, subtract(value, multiply(divide(value, 16), 16))
+  back rune-at(digits, index)
+
+task yaml-escape-control, mark private
+  take code, like number
+  like text
+
+  firm high, divide(code, 16)
+  firm low, subtract(code, multiply(high, 16))
+  firm h, yaml-hex-nibble(high)
+  firm l, yaml-hex-nibble(low)
+  back '\\u00{h}{l}'
+
+# double-quote a YAML string with proper escapes (including control chars)
 task yaml-quote-string, mark private
   take value, like text
   like text
@@ -1610,6 +1799,7 @@ task yaml-quote-string, mark private
     hook test, is-below(i, n)
     hook hold
       firm ch, rune-at(value, i)
+      firm code, rune-code-at(value, i)
 
       fork test, is-equal(ch, '\\')
         hold
@@ -1619,19 +1809,31 @@ task yaml-quote-string, mark private
             hold
               save out, concat(out, '\\"')
             miss
-              fork test, is-equal(ch, '\n')
+              fork test, is-equal(code, 8)
                 hold
-                  save out, concat(out, '\\n')
+                  save out, concat(out, '\\b')
                 miss
-                  fork test, is-equal(ch, '\r')
+                  fork test, is-equal(code, 12)
                     hold
-                      save out, concat(out, '\\r')
+                      save out, concat(out, '\\f')
                     miss
-                      fork test, is-equal(ch, '\t')
+                      fork test, is-equal(ch, '\n')
                         hold
-                          save out, concat(out, '\\t')
+                          save out, concat(out, '\\n')
                         miss
-                          save out, concat(out, ch)
+                          fork test, is-equal(ch, '\r')
+                            hold
+                              save out, concat(out, '\\r')
+                            miss
+                              fork test, is-equal(ch, '\t')
+                                hold
+                                  save out, concat(out, '\\t')
+                                miss
+                                  fork test, or(is-below(code, 32), is-equal(code, 127))
+                                    hold
+                                      save out, concat(out, yaml-escape-control(code))
+                                    miss
+                                      save out, concat(out, ch)
 
       save i, add(i, 1)
 

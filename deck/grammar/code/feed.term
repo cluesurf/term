@@ -100,13 +100,13 @@ form feed-cursor
   link pull, like maybe, like task, like maybe, like list, like u8
   link exhausted, like list, like boolean
 
-task get-cursor-bytes
+task get-cursor-bytes, mark private
   take cursor, like feed-cursor
   like list, like u8
 
   back get(cursor.bytes, 0)
 
-task set-cursor-bytes
+task set-cursor-bytes, mark private
   take cursor, like feed-cursor
   take value, like list, like u8
 
@@ -118,7 +118,7 @@ task get-cursor-position
 
   back get(cursor.position, 0)
 
-task set-cursor-position
+task set-cursor-position, mark private
   take cursor, like feed-cursor
   take value, like number
 
@@ -183,7 +183,7 @@ task make-streaming-cursor
 # the buffer itself stays a rounding error next to a real file.
 firm feed-cursor-compact-threshold, 65536
 
-task compact-feed-cursor
+task compact-feed-cursor, mark private
   take cursor, like feed-cursor
 
   firm pos, get-cursor-position(cursor)
@@ -198,20 +198,8 @@ task compact-feed-cursor
 
 # pulls and appends chunks from the cursor's source until at
 # least `width` more bytes are buffered ahead of the current
-# position, or the source is exhausted. A no-op for a
-# materialized cursor (`pull` is `none`) or a streaming one
-# whose source already signaled end of input — the common case
-# once a parse is under way, so this is one `fork case` and one
-# comparison per call, not per byte.
-#
-# `width` falls to 1, which is what every single-byte read
-# (`peek-byte`, and so `read-byte` and `read-int`) wants;
-# `read-bytes` passes its own full width so it can then take the
-# whole block in ONE slice instead of refilling per byte. One
-# task rather than a `width-1` fast path plus a bulk copy of it:
-# the fall makes the single-byte call site emit exactly the
-# comparison it did before.
-task ensure-feed-cursor-width
+# position, or the source is exhausted.
+task ensure-feed-cursor-width, mark private
   take cursor, like feed-cursor
   take width, like number
     fall 1
@@ -235,9 +223,13 @@ task ensure-feed-cursor-width
             case none
               set(cursor.exhausted, 0, true)
             case some
-              link value
-              set-cursor-bytes(cursor, concat(get-cursor-bytes(cursor), value))
-              compact-feed-cursor(cursor)
+              link chunk-bytes
+              fork test, is-equal(length(chunk-bytes), 0)
+                hold
+                  set(cursor.exhausted, 0, true)
+                miss
+                  set-cursor-bytes(cursor, concat(get-cursor-bytes(cursor), chunk-bytes))
+                  compact-feed-cursor(cursor)
 
 # how many bytes are left in the WHOLE input. Refuses a
 # streaming cursor for the same reason `seek` does, and it is
@@ -279,7 +271,11 @@ task peek-byte
   like u8
 
   ensure-feed-cursor-width(cursor)
-  back get(get-cursor-bytes(cursor), get-cursor-position(cursor))
+  firm current-bytes, get-cursor-bytes(cursor)
+  firm current-pos, get-cursor-position(cursor)
+  fork test, or(is-below(current-pos, 0), is-minimum(current-pos, length(current-bytes)))
+    hold halt 'unexpected end of byte cursor'
+  back get(current-bytes, current-pos)
 
 # what a reader found where it stopped, for the refusal it
 # raises: the next byte, or the end of the input. The byte twin
@@ -307,6 +303,9 @@ task read-byte
 task skip
   take cursor, like feed-cursor
   take width, like number
+
+  fork test, is-below(width, 0)
+    hold halt 'cannot skip a negative byte width'
 
   set-cursor-position(cursor, add(get-cursor-position(cursor), width))
 
@@ -355,29 +354,22 @@ task read-bytes
   take width, like number
   like list, like u8
 
+  fork test, is-below(width, 0)
+    hold halt 'cannot read a negative byte width'
+
   ensure-feed-cursor-width(cursor, width)
 
+  firm current-bytes, get-cursor-bytes(cursor)
   firm start, get-cursor-position(cursor)
   firm end, add(start, width)
 
-  set-cursor-position(cursor, end)
-  back slice(get-cursor-bytes(cursor), start, end)
+  fork test, is-above(end, length(current-bytes))
+    hold halt 'unexpected end of byte cursor while reading {width} bytes'
 
-# the most-significant byte of a signed field reinterpreted as
-# its two's-complement value (128-255 becomes -128 to -1) when
-# `is-top` says this is that byte; every other byte, and every
-# unsigned field, passes through unchanged. Used instead of the
-# old "accumulate as unsigned, then subtract 2^(8*width) if too
-# large" approach, which needed `byte-place(width)` — for width
-# 8 that's 2^64, which does not fit in a signed `i64` at all and
-# panicked with "attempt to multiply with overflow" on Rust the
-# first time a real 8-byte signed field (OTF head's
-# `created`/`modified`, LONGDATETIME) was ever read natively.
-# Sign-extending the top byte during accumulation keeps every
-# intermediate value within the field's own true range, so it
-# never needs to represent a magnitude the final signed result
-# itself couldn't hold.
-task sign-extend-byte
+  set-cursor-position(cursor, end)
+  back slice(current-bytes, start, end)
+
+task sign-extend-byte, mark private
   take raw, like number
   take is-top, like boolean
   take sign, like integer-sign
@@ -393,18 +385,15 @@ task sign-extend-byte
 
       back raw
 
-# a fixed-width integer field. Big-endian folds high byte first
-# (so the first byte read is the top one); little-endian folds
-# low byte first against a growing place value (so the LAST byte
-# read is the top one). Both loops touch the cursor exactly
-# `width` times, so cost is linear in the field's own width and
-# nothing else — no allocation beyond the returned number.
 task read-int
   take cursor, like feed-cursor
   take width, like number
   take order, like byte-order
   take sign, like integer-sign
   like number
+
+  fork test, or(is-below(width, 1), is-above(width, 8))
+    hold halt 'invalid integer byte width {width}'
 
   flex magnitude, 0
   flex index, 0
@@ -414,21 +403,19 @@ task read-int
       walk test
         hook test, is-below(index, width)
         hook hold
-          firm byte-value, sign-extend-byte(read-byte(cursor), is-equal(index, 0), sign)
+          firm raw-byte, read-byte(cursor)
+          fork test, and(is-equal(width, 8), is-equal(index, 0))
+            hold
+              sift sign
+                case unsigned
+                  fork test, is-minimum(raw-byte, 128)
+                    hold halt 'unsigned 8-byte integer exceeds signed 64-bit range'
+                case signed
+                  firm ok-signed, 0
+          firm byte-value, sign-extend-byte(raw-byte, is-equal(index, 0), sign)
           save magnitude, add(multiply(magnitude, 256), byte-value)
           save index, add(index, 1)
 
-    # the field's bytes first, then folded from the LAST (the
-    # top one) down, the way big-endian folds from the first. It
-    # weighted each byte by `byte-place(index)`, and the top
-    # byte of a width-8 field needs 256^7, which is 2^56: past
-    # 2^53 on TypeScript, so the checked multiply raised
-    # `excess` for any 8-byte little-endian field (guides:
-    # parsers/cursor, 2026-10-04). A running place value
-    # multiplied at the end of each pass reached 256^8 and
-    # overflowed an i64 on Rust before that. Folding keeps every
-    # intermediate value within the result's own magnitude, on
-    # every backend.
     case little
       flex block, make list
 
@@ -443,8 +430,17 @@ task read-int
         hook test, is-above(index, 0)
         hook hold
           save index, subtract(index, 1)
+          firm raw-byte, get(block, index)
+          fork test, and(is-equal(width, 8), is-equal(index, subtract(width, 1)))
+            hold
+              sift sign
+                case unsigned
+                  fork test, is-minimum(raw-byte, 128)
+                    hold halt 'unsigned 8-byte integer exceeds signed 64-bit range'
+                case signed
+                  firm ok-signed, 0
           firm byte-value
-            sign-extend-byte get(block, index)
+            sign-extend-byte raw-byte
               is-equal(index, subtract(width, 1))
               sign
           save magnitude, add(multiply(magnitude, 256), byte-value)
@@ -773,7 +769,7 @@ task write-bytes
 # number, so every step is exact wherever the value itself is.
 # The floor keeps a negative value's bytes in two's complement:
 # -1 is 255 in every byte.
-task int-bytes
+task int-bytes, mark private
   take value, like number
   take width, like number
   like list, like u8
@@ -786,11 +782,18 @@ task int-bytes
   walk test
     hook test, is-below(index, width)
     hook hold
-      firm next, to-number(round-down(divide(to-decimal(read rest), to-decimal(256))))
+      firm current, read(rest)
+      firm quotient, divide(current, 256)
+      flex rem, subtract(current, multiply(quotient, 256))
+      flex next, quotient
+      fork test, is-below(rem, 0)
+        hold
+          save rem, add(rem, 256)
+          save next, subtract(next, 1)
 
-      push(result, subtract(read(rest), multiply(read(next), 256)))
+      push(result, rem)
 
-      save rest, read next
+      save rest, next
       save index, add(index, 1)
 
   back result

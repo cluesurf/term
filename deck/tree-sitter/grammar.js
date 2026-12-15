@@ -79,6 +79,8 @@ const SOFT_KEYWORDS = [
   'yaml',
   'toml',
   'xml',
+  'latex',
+  'term',
   'graphql',
 ];
 
@@ -104,6 +106,8 @@ const VERBATIM_ROLE_LANGUAGES = [
   'yaml',
   'toml',
   'xml',
+  'latex',
+  'term',
   'graphql',
 ];
 
@@ -973,12 +977,12 @@ module.exports = grammar({
 
     _math_inline_body: $ => repeat1(choice(
       $.escape_sequence,
-      alias($.immediate_single_interpolation, $.interpolation),
+      alias($.immediate_interpolation, $.interpolation),
       $._math_content,
       alias($.literal_backslash, $._math_content),
     )),
 
-    // Balanced-paren grammar literals: `text(...)`, `math(...)`, `pattern(...)`, `query(...)`, `glob(...)`, `schedule(...)`
+    // Balanced-paren grammar literals: `text(...)`, `math(...)`, `pattern(...)`, `query(...)`, `sql(...)`, `glob(...)`, `schedule(...)`, `xml(...)`, `html(...)`, `latex(...)`
     grammar_literal: $ => prec(5, choice(
       seq(
         optional('role'),
@@ -998,7 +1002,7 @@ module.exports = grammar({
       ),
       seq(
         optional('role'),
-        field('name', alias('pattern', $.identifier)),
+        field('name', alias(choice('pattern', 'query', 'sql', 'schedule'), $.identifier)),
         token.immediate('('),
         $._paren_enter,
         optional(field('body', alias($._paren_pattern_body, $.grammar_body))),
@@ -1006,7 +1010,7 @@ module.exports = grammar({
       ),
       seq(
         optional('role'),
-        field('name', alias(choice('query', 'glob', 'schedule'), $.identifier)),
+        field('name', alias(choice('glob', 'xml', 'html', 'latex'), $.identifier)),
         token.immediate('('),
         $._paren_enter,
         optional(field('body', alias($._paren_double_body, $.grammar_body))),
@@ -1034,7 +1038,7 @@ module.exports = grammar({
 
     _paren_math_body: $ => repeat1(choice(
       $.escape_sequence,
-      alias($.immediate_single_interpolation, $.interpolation),
+      alias($.immediate_interpolation, $.interpolation),
       $._paren_math_content,
       alias($.literal_backslash, $._paren_math_content),
     )),
@@ -1111,7 +1115,9 @@ module.exports = grammar({
 
     escape_sequence: $ => token.immediate(choice(
       /\\[0abtnvfre\\'"\[\]\(\)\{\}]/,
+      /\\u\{[0-9a-fA-F]+\}/,
       /\\u\([0-9a-fA-F]+\)/,
+      /\\x\{[0-9a-fA-F]+\}/,
       /\\x\([0-9a-fA-F]+\)/,
     )),
 
