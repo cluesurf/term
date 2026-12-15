@@ -1,0 +1,352 @@
+# First-class borrow and lifetime types (`&'a T`, `&'a mut T`),
+# non-lexical lifetime (NLL) aliasing conflict detection, dangling
+# return-reference checking, and outlives transitive closure solver.
+load @term/base/list
+  find list
+  find get
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/text
+  find starts-with
+
+form lifetime-id
+  link name, like text
+  link scope-depth, like number
+
+form borrow-mutability
+  case shared
+  case mutable
+
+form reference-type
+  link lifetime, like lifetime-id
+  link mutability, like borrow-mutability
+  link referent-type-name, like text
+
+# Represents `'longer: 'shorter` (`longer` outlives `shorter`).
+form outlives-constraint
+  link longer, like lifetime-id
+  link shorter, like lifetime-id
+
+form active-borrow
+  link place-path, like text
+  link lifetime, like lifetime-id
+  link mutability, like borrow-mutability
+  link start-point, like number
+  link end-point, like number
+
+form borrow-environment, mark shared
+  link active-borrows, like list, like active-borrow
+  link constraints, like list, like outlives-constraint
+
+form borrow-check-verdict
+  case borrow-allowed
+  case borrow-conflict
+    link conflict-place, like text
+    link reason, like text
+  case borrow-dangling
+    link source-lifetime-name, like text
+    link target-lifetime-name, like text
+    link reason, like text
+
+task make-static-lifetime
+  like lifetime-id
+
+  back
+    make lifetime-id
+      bind name, 'static'
+      bind scope-depth, 0
+
+task make-lifetime-id
+  take name, like text
+  take scope-depth, like number
+  like lifetime-id
+
+  back
+    make lifetime-id
+      bind name, name
+      bind scope-depth, scope-depth
+
+task make-reference-type
+  take lifetime, like lifetime-id
+  take mutability, like borrow-mutability
+  take referent-type-name, like text
+  like reference-type
+
+  back
+    make reference-type
+      bind lifetime, lifetime
+      bind mutability, mutability
+      bind referent-type-name, referent-type-name
+
+task format-reference-type
+  take reference, like reference-type
+  like text
+
+  sift reference.mutability
+    case shared
+      back '&\'{reference.lifetime.name} {reference.referent-type-name}'
+    case mutable
+      back '&\'{reference.lifetime.name} mut {reference.referent-type-name}'
+
+task make-outlives-constraint
+  take longer, like lifetime-id
+  take shorter, like lifetime-id
+  like outlives-constraint
+
+  back
+    make outlives-constraint
+      bind longer, longer
+      bind shorter, shorter
+
+task make-active-borrow
+  take place-path, like text
+  take lifetime, like lifetime-id
+  take mutability, like borrow-mutability
+  take start-point, like number
+  take end-point, like number
+  like active-borrow
+
+  back
+    make active-borrow
+      bind place-path, place-path
+      bind lifetime, lifetime
+      bind mutability, mutability
+      bind start-point, start-point
+      bind end-point, end-point
+
+task make-borrow-environment
+  like borrow-environment
+
+  flex empty-borrows, make list
+  flex empty-constraints, make list
+  back
+    make borrow-environment
+      bind active-borrows, empty-borrows
+      bind constraints, empty-constraints
+
+task add-outlives-constraint
+  take environment, like borrow-environment
+  take constraint, like outlives-constraint
+  like boolean
+
+  environment.constraints.push(constraint)
+  back true
+
+task record-active-borrow
+  take environment, like borrow-environment
+  take borrow, like active-borrow
+  like boolean
+
+  environment.active-borrows.push(borrow)
+  back true
+
+task is-mutable-borrow
+  mark private
+  take mutability, like borrow-mutability
+  like boolean
+
+  sift mutability
+    case mutable
+      back true
+    case shared
+      back false
+
+# Two place paths overlap when identical or one is a field projection
+# of the other (disjoint sibling fields like `user.name` and
+# `user.age` do not overlap).
+task paths-overlap
+  take left-path, like text
+  take right-path, like text
+  like boolean
+
+  fork test, is-equal(left-path, right-path)
+    hold back true
+
+  firm left-prefix, '{left-path}.'
+
+  fork test, starts-with(right-path, left-prefix)
+    hold back true
+
+  firm right-prefix, '{right-path}.'
+  back starts-with(left-path, right-prefix)
+
+# Non-lexical lifetime interval overlap on inclusive CFG points.
+task nll-points-overlap
+  take left-start, like number
+  take left-end, like number
+  take right-start, like number
+  take right-end, like number
+  like boolean
+
+  back
+    and
+      is-maximum(left-start, right-end)
+      is-maximum(right-start, left-end)
+
+# NLL-style borrow conflict detector: rejects any `&'a mut T` that
+# aliases an overlapping `&'b T` or `&'b mut T` on overlapping paths
+# and overlapping live points.
+task check-borrow-conflict
+  take environment, like borrow-environment
+  take candidate, like active-borrow
+  like borrow-check-verdict
+
+  walk environment.active-borrows
+    take existing
+    firm path-hit, paths-overlap(existing.place-path, candidate.place-path)
+    firm region-hit
+      nll-points-overlap
+        bind left-start, existing.start-point
+        bind left-end, existing.end-point
+        bind right-start, candidate.start-point
+        bind right-end, candidate.end-point
+
+    fork test
+      hook test
+        and
+          path-hit
+          region-hit
+          or
+            is-mutable-borrow(existing.mutability)
+            is-mutable-borrow(candidate.mutability)
+      hold
+        back
+          make borrow-check-verdict.borrow-conflict
+            bind conflict-place, candidate.place-path
+            bind reason, 'mutable borrow conflict on "{candidate.place-path}" overlapping active borrow of "{existing.place-path}"'
+
+  back make borrow-check-verdict.borrow-allowed
+
+# Attempts to check and record a candidate borrow into `environment`.
+task borrow-place
+  take environment, like borrow-environment
+  take candidate, like active-borrow
+  like borrow-check-verdict
+
+  firm verdict, check-borrow-conflict(environment, candidate)
+
+  sift verdict
+    case borrow-allowed
+      environment.active-borrows.push(candidate)
+      back verdict
+    miss
+      back verdict
+
+task text-list-contains
+  mark private
+  take items, like list, like text
+  take needle, like text
+  like boolean
+
+  walk items
+    take item
+    fork test, is-equal(item, needle)
+      hold back true
+
+  back false
+
+# Computes the transitive closure of outlives constraints (`'a: 'b`,
+# `'b: 'c` => `'a: 'c`) as a map from each lifetime name to all
+# lifetime names it provably outlives.
+task solve-outlives-closure
+  mark roam
+  take constraints, like list, like outlives-constraint
+  like hash
+    like text
+    like list, like text
+
+  flex adjacency, make hash
+
+  walk constraints
+    take edge
+    firm source-name, edge.longer.name
+    firm target-name, edge.shorter.name
+
+    fork test, adjacency.has(source-name)
+      hold
+        firm existing-neighbors, adjacency.get(source-name)
+
+        fork test, not(text-list-contains(existing-neighbors, target-name))
+          hold
+            existing-neighbors.push(target-name)
+      miss
+        flex neighbors, make list
+        neighbors.push(target-name)
+        adjacency.set(source-name, neighbors)
+
+  flex closure, make hash
+
+  walk keys(adjacency)
+    take start-name
+    flex visited, make list
+    flex worklist, make list
+    worklist.push(start-name)
+    flex cursor, 0
+
+    walk test
+      hook test, is-below(cursor, worklist.length)
+      hook hold
+        firm current-name, get(worklist, cursor)
+        save cursor, add(cursor, 1)
+
+        fork test, adjacency.has(current-name)
+          hold
+            firm current-neighbors, adjacency.get(current-name)
+
+            walk current-neighbors
+              take next-name
+              fork test, not(text-list-contains(visited, next-name))
+                hold
+                  visited.push(next-name)
+                  worklist.push(next-name)
+
+    closure.set(start-name, visited)
+
+  back closure
+
+# Returns true when `longer` provably outlives `shorter` under
+# reflexive, `'static`, strict lexical containment, or explicit
+# transitive outlives constraints.
+task lifetime-outlives
+  mark roam
+  take environment, like borrow-environment
+  take longer, like lifetime-id
+  take shorter, like lifetime-id
+  like boolean
+
+  fork test, is-equal(longer.name, shorter.name)
+    hold back true
+
+  fork test, is-equal(longer.name, 'static')
+    hold back true
+
+  fork test, is-below(longer.scope-depth, shorter.scope-depth)
+    hold back true
+
+  firm closure, solve-outlives-closure(environment.constraints)
+
+  fork test, closure.has(longer.name)
+    hold back text-list-contains(closure.get(longer.name), shorter.name)
+
+  back false
+
+# Rejects returning a reference whose lifetime does not outlive the
+# declared return lifetime (preventing dangling stack references).
+task check-return-reference
+  mark roam
+  take environment, like borrow-environment
+  take returned-reference, like reference-type
+  take required-lifetime, like lifetime-id
+  like borrow-check-verdict
+
+  fork test, lifetime-outlives(environment, returned-reference.lifetime, required-lifetime)
+    hold back make borrow-check-verdict.borrow-allowed
+
+  back
+    make borrow-check-verdict.borrow-dangling
+      bind source-lifetime-name, returned-reference.lifetime.name
+      bind target-lifetime-name, required-lifetime.name
+      bind reason, 'dangling return reference: lifetime "\'{returned-reference.lifetime.name}" does not outlive "\'{required-lifetime.name}"'

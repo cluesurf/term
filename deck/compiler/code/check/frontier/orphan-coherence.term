@@ -1,0 +1,464 @@
+# Cross-deck trait (`mask`/`suit`) orphan and overlap coherence
+# checking following Rust RFC 2451 / PVP fundamental-type rules.
+load @term/base/list
+  find list
+  find get
+
+load @term/base/hash
+  find hash
+
+form deck-origin
+  case local-deck
+    link deck-name, like text
+  case remote-deck
+    link deck-name, like text
+
+form coherence-type
+  case nominal-head
+    link type-name, like text
+    link origin, like deck-origin
+    link type-arguments, like list, like coherence-type
+  case fundamental-wrapper
+    link wrapper-kind, like text
+    link inner-type, like coherence-type
+  case type-parameter
+    link parameter-name, like text
+
+form trait-impl-record
+  link trait-name, like text
+  link trait-origin, like deck-origin
+  link trait-arguments, like list, like coherence-type
+  link head-type, like coherence-type
+  link implementing-deck, like text
+
+form coherence-verdict
+  case coherence-valid
+  case orphan-rejected
+    link reason, like text
+  case overlap-rejected
+    link existing-deck, like text
+    link candidate-deck, like text
+    link reason, like text
+
+task make-local-deck
+  take deck-name, like text
+  like deck-origin
+
+  back make deck-origin.local-deck, bind deck-name, deck-name
+
+task make-remote-deck
+  take deck-name, like text
+  like deck-origin
+
+  back make deck-origin.remote-deck, bind deck-name, deck-name
+
+task make-nominal-head
+  take type-name, like text
+  take origin, like deck-origin
+  take type-arguments, like list, like coherence-type
+  like coherence-type
+
+  back
+    make coherence-type.nominal-head
+      bind type-name, type-name
+      bind origin, origin
+      bind type-arguments, type-arguments
+
+task make-fundamental-wrapper
+  take wrapper-kind, like text
+  take inner-type, like coherence-type
+  like coherence-type
+
+  back
+    make coherence-type.fundamental-wrapper
+      bind wrapper-kind, wrapper-kind
+      bind inner-type, inner-type
+
+task make-type-parameter
+  take parameter-name, like text
+  like coherence-type
+
+  back make coherence-type.type-parameter, bind parameter-name, parameter-name
+
+task make-trait-impl-record
+  take trait-name, like text
+  take trait-origin, like deck-origin
+  take trait-arguments, like list, like coherence-type
+  take head-type, like coherence-type
+  take implementing-deck, like text
+  like trait-impl-record
+
+  back
+    make trait-impl-record
+      bind trait-name, trait-name
+      bind trait-origin, trait-origin
+      bind trait-arguments, trait-arguments
+      bind head-type, head-type
+      bind implementing-deck, implementing-deck
+
+task origin-deck-name
+  mark private
+  take origin, like deck-origin
+  like text
+
+  sift origin
+    case local-deck
+      back deck-name
+    case remote-deck
+      back deck-name
+
+task origin-is-local-to
+  mark private
+  take origin, like deck-origin
+  take target-deck, like text
+  like boolean
+
+  sift origin
+    case local-deck
+      back is-equal(deck-name, target-deck)
+    case remote-deck
+      back false
+
+task is-fundamental-kind
+  mark private
+  take kind, like text
+  like boolean
+
+  back
+    or
+      is-equal(kind, 'reference')
+      is-equal(kind, 'mutable-reference')
+      is-equal(kind, 'box')
+      is-equal(kind, 'pin')
+
+# Unwraps fundamental constructors (`&T`, `&mut T`, `box<T>`, `pin<T>`).
+task unwrap-fundamental
+  mark private
+  mark roam
+  take target, like coherence-type
+  like coherence-type
+
+  sift target
+    case fundamental-wrapper
+      fork test, is-fundamental-kind(wrapper-kind)
+        hold back unwrap-fundamental(inner-type)
+
+      back target
+    miss
+      back target
+
+# Returns true when `target` is an uncovered type parameter after
+# stripping fundamental wrappers.
+task is-uncovered-parameter
+  mark private
+  mark roam
+  take target, like coherence-type
+  like boolean
+
+  firm unwrapped, unwrap-fundamental(target)
+
+  sift unwrapped
+    case type-parameter
+      back true
+    miss
+      back false
+
+# Returns true when `target` is local to `target-deck`, or contains
+# a local type inside its fundamental wrappers or type arguments.
+task contains-local-type
+  mark private
+  mark roam
+  take target, like coherence-type
+  take target-deck, like text
+  like boolean
+
+  sift target
+    case nominal-head
+      fork test, origin-is-local-to(origin, target-deck)
+        hold back true
+
+      walk type-arguments
+        take argument
+        fork test, contains-local-type(argument, target-deck)
+          hold back true
+
+      back false
+    case fundamental-wrapper
+      back contains-local-type(inner-type, target-deck)
+    case type-parameter
+      back false
+
+# RFC 2451 / PVP orphan rule:
+#
+# - Local trait: always allowed in `implementing-deck`.
+# - Remote trait: scanning `[head-type, ...trait-arguments]` left to
+#   right, at least one local type must appear BEFORE any uncovered
+#   type parameter (after unwrapping fundamental wrappers).
+task check-orphan-rule
+  mark roam
+  take record, like trait-impl-record
+  like coherence-verdict
+
+  fork test, origin-is-local-to(record.trait-origin, record.implementing-deck)
+    hold back make coherence-verdict.coherence-valid
+
+  flex ordered-positions, make list
+  ordered-positions.push(record.head-type)
+
+  walk record.trait-arguments
+    take argument
+    ordered-positions.push(argument)
+
+  walk ordered-positions
+    take position
+    fork test, is-uncovered-parameter(position)
+      hold
+        back
+          make coherence-verdict.orphan-rejected
+            bind reason, 'orphan impl rejected for remote trait "{record.trait-name}" in deck "{record.implementing-deck}": uncovered type parameter precedes any local type'
+
+    fork test, contains-local-type(position, record.implementing-deck)
+      hold back make coherence-verdict.coherence-valid
+
+  back
+    make coherence-verdict.orphan-rejected
+      bind reason, 'orphan impl rejected for remote trait "{record.trait-name}" in deck "{record.implementing-deck}": neither trait nor head/argument types are local'
+
+task prefix-coherence-params
+  mark private
+  mark roam
+  take target, like coherence-type
+  take prefix, like text
+  like coherence-type
+
+  sift target
+    case type-parameter
+      back make-type-parameter('{prefix}:{parameter-name}')
+    case fundamental-wrapper
+      back make-fundamental-wrapper(wrapper-kind, prefix-coherence-params(inner-type, prefix))
+    case nominal-head
+      flex renamed-arguments, make list
+
+      walk type-arguments
+        take argument
+        renamed-arguments.push(prefix-coherence-params(argument, prefix))
+
+      back make-nominal-head(type-name, origin, renamed-arguments)
+
+task resolve-coherence-type
+  mark private
+  mark roam
+  take target, like coherence-type
+  take bindings
+    like hash
+      like text
+      like coherence-type
+  like coherence-type
+
+  sift target
+    case type-parameter
+      fork test, bindings.has(parameter-name)
+        hold back resolve-coherence-type(bindings.get(parameter-name), bindings)
+
+      back target
+    case fundamental-wrapper
+      back make-fundamental-wrapper(wrapper-kind, resolve-coherence-type(inner-type, bindings))
+    case nominal-head
+      flex resolved-arguments, make list
+
+      walk type-arguments
+        take argument
+        resolved-arguments.push(resolve-coherence-type(argument, bindings))
+
+      back make-nominal-head(type-name, origin, resolved-arguments)
+
+task parameter-occurs-in-coherence
+  mark private
+  mark roam
+  take needle, like text
+  take target, like coherence-type
+  take bindings
+    like hash
+      like text
+      like coherence-type
+  like boolean
+
+  firm resolved, resolve-coherence-type(target, bindings)
+
+  sift resolved
+    case type-parameter
+      back is-equal(parameter-name, needle)
+    case fundamental-wrapper
+      back parameter-occurs-in-coherence(needle, inner-type, bindings)
+    case nominal-head
+      walk type-arguments
+        take argument
+        fork test, parameter-occurs-in-coherence(needle, argument, bindings)
+          hold back true
+
+      back false
+
+task coherence-types-unify
+  mark private
+  mark roam
+  take left, like coherence-type
+  take right, like coherence-type
+  take bindings
+    like hash
+      like text
+      like coherence-type
+  like boolean
+
+  firm resolved-left, resolve-coherence-type(left, bindings)
+  firm resolved-right, resolve-coherence-type(right, bindings)
+
+  sift resolved-left
+    case type-parameter
+      sift resolved-right
+        case type-parameter
+          link parameter-name, name right-parameter
+          fork test, is-equal(parameter-name, right-parameter)
+            hold back true
+          fork test, parameter-occurs-in-coherence(parameter-name, resolved-right, bindings)
+            hold back false
+
+          bindings.set(parameter-name, resolved-right)
+          back true
+        miss
+          fork test, parameter-occurs-in-coherence(parameter-name, resolved-right, bindings)
+            hold back false
+
+          bindings.set(parameter-name, resolved-right)
+          back true
+    miss
+      sift resolved-right
+        case type-parameter
+          fork test, parameter-occurs-in-coherence(parameter-name, resolved-left, bindings)
+            hold back false
+
+          bindings.set(parameter-name, resolved-left)
+          back true
+        miss
+          sift resolved-left
+            case fundamental-wrapper
+              sift resolved-right
+                case fundamental-wrapper
+                  link wrapper-kind, name right-kind
+                  link inner-type, name right-inner
+                  fork test, is-unequal(wrapper-kind, right-kind)
+                    hold back false
+
+                  back coherence-types-unify(inner-type, right-inner, bindings)
+                miss back false
+            case nominal-head
+              sift resolved-right
+                case nominal-head
+                  link type-name, name right-type-name
+                  link origin, name right-origin
+                  link type-arguments, name right-arguments
+                  fork test, is-unequal(type-name, right-type-name)
+                    hold back false
+
+                  fork test, is-unequal(origin-deck-name(origin), origin-deck-name(right-origin))
+                    hold back false
+
+                  fork test, is-unequal(type-arguments.length, right-arguments.length)
+                    hold back false
+
+                  flex index, 0
+
+                  walk test
+                    hook test, is-below(index, type-arguments.length)
+                    hook hold
+                      firm left-argument, get(type-arguments, index)
+                      firm right-argument, get(right-arguments, index)
+
+                      fork test, not(coherence-types-unify(left-argument, right-argument, bindings))
+                        hold back false
+
+                      save index, add(index, 1)
+
+                  back true
+                miss back false
+            case type-parameter
+              back false
+
+task impl-records-overlap
+  mark private
+  mark roam
+  take existing, like trait-impl-record
+  take candidate, like trait-impl-record
+  like boolean
+
+  fork test, is-unequal(existing.trait-name, candidate.trait-name)
+    hold back false
+
+  fork test
+    hook test
+      is-unequal
+        origin-deck-name(existing.trait-origin)
+        origin-deck-name(candidate.trait-origin)
+    hold back false
+
+  fork test, is-unequal(existing.trait-arguments.length, candidate.trait-arguments.length)
+    hold back false
+
+  flex bindings, make hash
+  firm left-head, prefix-coherence-params(existing.head-type, 'left')
+  firm right-head, prefix-coherence-params(candidate.head-type, 'right')
+
+  fork test, not(coherence-types-unify(left-head, right-head, bindings))
+    hold back false
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, existing.trait-arguments.length)
+    hook hold
+      firm left-argument
+        prefix-coherence-params(get(existing.trait-arguments, index), 'left')
+      firm right-argument
+        prefix-coherence-params(get(candidate.trait-arguments, index), 'right')
+
+      fork test, not(coherence-types-unify(left-argument, right-argument, bindings))
+        hold back false
+
+      save index, add(index, 1)
+
+  back true
+
+# Detects duplicate or conflicting concrete and blanket trait impls
+# across decks for the same trait.
+task check-impl-overlap
+  mark roam
+  take existing-records, like list, like trait-impl-record
+  take candidate, like trait-impl-record
+  like coherence-verdict
+
+  walk existing-records
+    take existing
+    fork test, impl-records-overlap(existing, candidate)
+      hold
+        back
+          make coherence-verdict.overlap-rejected
+            bind existing-deck, existing.implementing-deck
+            bind candidate-deck, candidate.implementing-deck
+            bind reason, 'conflicting impl for trait "{candidate.trait-name}" between deck "{existing.implementing-deck}" and deck "{candidate.implementing-deck}"'
+
+  back make coherence-verdict.coherence-valid
+
+# Combined cross-deck coherence check: enforces both the orphan rule
+# and non-overlapping impl uniqueness.
+task check-coherence
+  mark roam
+  take existing-records, like list, like trait-impl-record
+  take candidate, like trait-impl-record
+  like coherence-verdict
+
+  firm orphan-verdict, check-orphan-rule(candidate)
+
+  sift orphan-verdict
+    case coherence-valid
+      back check-impl-overlap(existing-records, candidate)
+    miss
+      back orphan-verdict
