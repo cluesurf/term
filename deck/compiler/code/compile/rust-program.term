@@ -134,6 +134,7 @@ load ./backend-reads
   find last-reads-of
   find slot-takes-of
   find placeholder
+  find tail-tasks-of
 
 load ./backend-elements
   find owned-elements-of
@@ -221,6 +222,7 @@ load ./rust-emit
   find note-clone
   find module-read
   find loop-guard
+  find loop-bound-check
   find bound-limit
   find slot-take
   find slot-let
@@ -1416,6 +1418,7 @@ task top-reads
 # emitter reads it, by the loop's row
 task guard-of
   take fast-count, like number
+  take checks, like list, like loop-bound-check
   take limit-names, like list, like text
   take limit-lows, like list, like boolean
   take limit-highs, like list, like number
@@ -1440,6 +1443,7 @@ task guard-of
   back
     make loop-guard
       bind fast, is-above(fast-count, 0)
+      bind checks, checks
       bind limits, limits
 
 # a Rust string literal: JSON's \u0007 and \f are not Rust
@@ -2425,8 +2429,38 @@ task emit-rust-pass
 
           push(highs, high)
 
-    save guards.{loop-row}, guard-of(found.fast.length, names, lows, highs)
+    flex checks, make list
+
+    walk found.checks
+      take check
+      flex one-check
+        make loop-bound-check
+          bind list, check.list
+          bind base, check.base
+          bind offset, to-number(check.offset)
+          bind side, check.side
+          bind path, check.path
+
+      push(checks, one-check)
+
+    save guards.{loop-row}, guard-of(found.fast.length, checks, names, lows, highs)
     save fast-in.{loop-row}, expression-rows(found.fast)
+
+  # self-tail-recursive functions and their tail return statements
+  flex tail-task-set, make hash
+  flex tail-return-rows, make hash
+
+  walk tail-tasks-of(program)
+    take found-tail
+    save tail-task-set.{found-tail.name}, true
+
+    walk found-tail.returns
+      take ret-stmt
+      flex ret-row, place-row-of-statement(ret-stmt)
+
+      fork test, is-above(ret-row, 0)
+        hold
+          save tail-return-rows.{ret-row}, true
 
   flex unsigned, expression-rows(unsigned-divisions(program))
 
@@ -3645,6 +3679,19 @@ task emit-rust-pass
       save stack.reads, stacked
       back true
   flex inspect-walkers, make hash
+  flex is-tail-task
+    task
+      take name, like text
+      like boolean
+
+      back tail-task-set.has(name)
+  flex is-tail-return
+    task
+      take node, like statement
+      like boolean
+
+      flex row, place-row-of-statement(node)
+      back and(is-above(row, 0), tail-return-rows.has(row))
   flex facts
     make rust-facts
       bind variant-owner, variant-owner
@@ -3716,6 +3763,8 @@ task emit-rust-pass
       bind fail, fail
       bind parallel-of, parallel-of
       bind enter-parallel, enter-parallel
+      bind is-tail-task, is-tail-task
+      bind is-tail-return, is-tail-return
   flex st, new-rust-state()
   save st.elision, compute-elision-facts(program)
 
@@ -4466,6 +4515,187 @@ task unshared-boxable-forms
 
   back out
 
+# Collect all named form types appearing inside a type tree (recursively).
+task collect-type-form-names
+  take given, like type
+  take into, like list, like text
+  take seen
+    like hash
+      like text
+      like boolean
+  like boolean
+  mark private
+
+  sift given
+    case named
+      link name
+      link args
+
+      fork test, not(seen.has(name))
+        hold
+          save seen.{name}, true
+          push(into, name)
+
+      walk args
+        take argument
+        collect-type-form-names(argument, into, seen)
+
+      back true
+
+    case array
+      link element
+      back collect-type-form-names(element, into, seen)
+
+    case map
+      link key
+      link value
+      collect-type-form-names(key, into, seen)
+      back collect-type-form-names(value, into, seen)
+
+    case function
+      link params
+      link result
+
+      walk params
+        take param
+        collect-type-form-names(param, into, seen)
+
+      back collect-type-form-names(result, into, seen)
+
+    miss back true
+
+# Collect only the forms actually instantiated into generic type parameters
+# (generic function calls, generic type arguments, or dynamic/unknown boxes)
+# so a generic `.clone()` never disables `Box<T>` for unrelated recursive forms.
+task generic-instantiated-forms
+  take program, like list, like statement
+  like list, like text
+  mark private
+
+  flex generic-fns, make hash
+
+  walk program
+    take one
+
+    sift one
+      case function
+        link name
+        link generics
+
+        fork test, is-above(generics.length, 0)
+          hold
+            save generic-fns.{name}, true
+
+      miss flex idle, 0
+
+  flex skip, make list
+  push(skip, 'span')
+
+  flex walked, reach-statements(program, skip)
+  flex out, make list
+  flex seen, make hash
+
+  walk walked.types
+    take one
+
+    sift one
+      case named
+        link args
+
+        fork test, is-above(args.length, 0)
+          hold
+            walk args
+              take argument
+              collect-type-form-names(argument, out, seen)
+
+      miss flex idle, 0
+
+  walk walked.expressions
+    take one
+
+    sift one
+      case call
+        link callee
+        link args
+
+        sift callee
+          case variable
+            link name
+
+            fork test, generic-fns.has(name)
+              hold
+                walk args
+                  take argument
+
+                  sift expression-type(argument)
+                    case some
+                      link known
+                      collect-type-form-names(known, out, seen)
+                    case none
+                      flex idle, 0
+
+          miss flex idle, 0
+
+      miss flex idle, 0
+
+  back out
+
+# Compute boxable forms under per-form generic reachability:
+# when `record-generic` is true, only forms in `cloned` or reachable from
+# generic instantiations are excluded (plus AST-proven unshared forms stay
+# boxable), eliminating the global `clone-generic` cliff.
+task target-boxable-forms
+  take program, like list, like statement
+  take ast-reusable, like list, like text
+  take sharing-unshared, like list, like text
+  take cloned, like list, like text
+  take record-generic, like boolean
+  like list, like text
+  mark private
+
+  fork test, not(record-generic)
+    hold back boxable-forms(program, cloned)
+
+  flex blocked, make list
+  flex blocked-seen, make hash
+
+  walk cloned
+    take name
+
+    fork test, not(blocked-seen.has(name))
+      hold
+        save blocked-seen.{name}, true
+        push(blocked, name)
+
+  walk generic-instantiated-forms(program)
+    take name
+
+    fork test, not(blocked-seen.has(name))
+      hold
+        save blocked-seen.{name}, true
+        push(blocked, name)
+
+  flex out, make list
+  flex out-seen, make hash
+
+  walk boxable-forms(program, blocked)
+    take name
+
+    fork test, not(out-seen.has(name))
+      hold
+        save out-seen.{name}, true
+        push(out, name)
+
+  walk unshared-boxable-forms(program, ast-reusable, sharing-unshared, cloned)
+    take name
+
+    fork test, not(out-seen.has(name))
+      hold
+        save out-seen.{name}, true
+        push(out, name)
+
+  back out
+
 # ---- the entries ----
 # a whole program as one Rust module. `units` keeps each
 # module's statements marked, for the caller to write one file
@@ -4487,7 +4717,10 @@ task emit-rust
   flex context, new-context()
   flex ast-reuse, analyze-ast-reuse(program)
   flex sharing, analyze-form-sharing(program)
-  flex initial-boxed, flags-of(ast-reuse.reusable)
+  # Seed initial-boxed optimistically from static boxable-forms so programs
+  # whose recursive forms are never cloned finish in a single Rust emit pass.
+  flex empty-cloned, make list
+  flex initial-boxed, flags-of(boxable-forms(program, empty-cloned))
   flex record
     make rust-clone-record
       bind forms, make hash
@@ -4495,15 +4728,9 @@ task emit-rust
   flex first, emit-rust-pass(program, wake, initial-boxed, record, context, fail)
   flex text, first
   flex cloned, keys-of(record.forms)
-  flex target-boxed, make hash
-
-  fork test, not(record.generic)
-    hold
-      save target-boxed, flags-of(boxable-forms(program, cloned))
-    miss
-      save target-boxed
-        flags-of
-          unshared-boxable-forms(program, ast-reuse.reusable, sharing.unshared, cloned)
+  flex target-boxed
+    flags-of
+      target-boxable-forms(program, ast-reuse.reusable, sharing.unshared, cloned, record.generic)
 
   fork test, not(same-flag-sets(initial-boxed, target-boxed))
     hold
@@ -4552,14 +4779,8 @@ task rust-boxing-of
   emit-rust-pass(program, wake, none-boxed, record, new-context(), fail)
 
   flex cloned, keys-of(record.forms)
-  flex boxed, make list
-
-  fork test, not(record.generic)
-    hold
-      save boxed, boxable-forms(program, cloned)
-    miss
-      save boxed
-        unshared-boxable-forms(program, ast-reuse.reusable, sharing.unshared, cloned)
+  flex boxed
+    target-boxable-forms(program, ast-reuse.reusable, sharing.unshared, cloned, record.generic)
 
   back
     make rust-boxing

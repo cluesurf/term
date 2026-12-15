@@ -147,11 +147,11 @@ form exact-val
     link flag, like boolean
   case exact-unread
 
-# Optional cross-target Z3 subprocess hook, invoked ONLY when
-# `TERM_ORACLE_Z3=1` and strictly outside the TCB (every
-# returned model is independently re-evaluated). Returns
-# `'unavailable'` cleanly when `z3` is missing or disabled
-# (never hangs CI).
+# Optional cross-target Z3 subprocess hook, strictly outside the
+# TCB (every returned model is independently re-evaluated).
+# Returns `'unavailable'` cleanly when `z3` is missing or
+# disabled (`TERM_Z3_DISABLED=1` or `TERM_ORACLE_Z3=0`), and
+# enforces bounded timeouts on every backend (never hangs CI).
 bind run-z3-oracle
   take script, like text
   like text
@@ -160,7 +160,7 @@ bind run-z3-oracle
     role typescript
       (() => {
         try {
-          if (process.env.TERM_Z3_DISABLED === '1') {
+          if (process.env.TERM_Z3_DISABLED === '1' || process.env.TERM_ORACLE_Z3 === '0') {
             return 'unavailable'
           }
           const cp = (process as any).getBuiltinModule
@@ -170,11 +170,11 @@ bind run-z3-oracle
             return 'unavailable'
           }
           const bin = process.env.TERM_Z3 || 'z3'
-          const payload = '(push 1)\n' + {script} + '\n(pop 1)\n(exit)\n'
-          const result = cp.spawnSync(bin, ['-in', '-memory:512'], {
+          const payload = {script} + '\n(exit)\n'
+          const result = cp.spawnSync(bin, ['-in', '-memory:512', '-T:1'], {
             input: payload,
             encoding: 'utf8',
-            timeout: 500,
+            timeout: 1500,
           })
           if (result && result.error && result.error.code === 'ENOENT') {
             return 'unavailable'
@@ -191,14 +191,17 @@ bind run-z3-oracle
   case rust
     role rust
       {
-        use std::io::Write;
-        if std::env::var("TERM_Z3_DISABLED").ok().as_deref() == Some("1") {
+        use std::io::{Read, Write};
+        if std::env::var("TERM_Z3_DISABLED").ok().as_deref() == Some("1")
+          || std::env::var("TERM_ORACLE_Z3").ok().as_deref() == Some("0")
+        {
           "unavailable".to_string()
         } else {
           let binary = std::env::var("TERM_Z3").unwrap_or_else(|_| "z3".to_string());
           match std::process::Command::new(&binary)
             .arg("-in")
             .arg("-memory:512")
+            .arg("-T:1")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -206,13 +209,31 @@ bind run-z3-oracle
           {
             Ok(mut child) => {
               if let Some(mut input) = child.stdin.take() {
-                let _ = input.write_all(b"(push 1)\n");
                 let _ = input.write_all(({script}).as_bytes());
-                let _ = input.write_all(b"\n(pop 1)\n(exit)\n");
+                let _ = input.write_all(b"\n(exit)\n");
               }
-              match child.wait_with_output() {
-                Ok(done) => String::from_utf8_lossy(&done.stdout).into_owned(),
-                Err(_) => "unknown".to_string(),
+              if let Some(mut output) = child.stdout.take() {
+                let (tx, rx) = std::sync::mpsc::channel::<String>();
+                std::thread::spawn(move || {
+                  let mut buf = String::new();
+                  let _ = output.read_to_string(&mut buf);
+                  let _ = tx.send(buf);
+                });
+                match rx.recv_timeout(std::time::Duration::from_millis(1500)) {
+                  Ok(text) => {
+                    let _ = child.wait();
+                    text
+                  }
+                  Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    "unknown".to_string()
+                  }
+                }
+              } else {
+                let _ = child.kill();
+                let _ = child.wait();
+                "unknown".to_string()
               }
             }
             Err(_) => "unavailable".to_string(),
@@ -222,13 +243,15 @@ bind run-z3-oracle
   case swift
     role swift
       ({ () -> String in
-        if ProcessInfo.processInfo.environment["TERM_Z3_DISABLED"] == "1" {
+        if ProcessInfo.processInfo.environment["TERM_Z3_DISABLED"] == "1"
+          || ProcessInfo.processInfo.environment["TERM_ORACLE_Z3"] == "0"
+        {
           return "unavailable"
         }
         let binary = ProcessInfo.processInfo.environment["TERM_Z3"] ?? "z3"
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = [binary, "-in", "-memory:512"]
+        process.arguments = [binary, "-in", "-memory:512", "-T:1"]
         let inputPipe = Pipe()
         let outputPipe = Pipe()
         process.standardInput = inputPipe
@@ -239,37 +262,56 @@ bind run-z3-oracle
         } catch {
           return "unavailable"
         }
-        let payload = "(push 1)\n" + ({script}) + "\n(pop 1)\n(exit)\n"
+        let payload = ({script}) + "\n(exit)\n"
         if let bytes = payload.data(using: .utf8) {
           inputPipe.fileHandleForWriting.write(bytes)
         }
         try? inputPipe.fileHandleForWriting.close()
-        let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
+        let semaphore = DispatchSemaphore(value: 0)
+        var captured = Data()
+        DispatchQueue.global(qos: .userInitiated).async {
+          captured = outputPipe.fileHandleForReading.readDataToEndOfFile()
+          semaphore.signal()
+        }
+        if semaphore.wait(timeout: .now() + .milliseconds(1500)) == .timedOut {
+          if process.isRunning {
+            process.terminate()
+          }
+          return "unknown"
+        }
         process.waitUntilExit()
         if process.terminationStatus == 127 {
           return "unavailable"
         }
-        return String(decoding: outputData, as: UTF8.self)
+        return String(decoding: captured, as: UTF8.self)
       })()
   case kotlin
     role kotlin
       kotlin.run {
-        if (System.getenv("TERM_Z3_DISABLED") == "1") {
+        if (System.getenv("TERM_Z3_DISABLED") == "1" || System.getenv("TERM_ORACLE_Z3") == "0") {
           "unavailable"
         } else {
           val binary = System.getenv("TERM_Z3") ?: "z3"
           try {
-            val process = ProcessBuilder(binary, "-in", "-memory:512")
+            val process = ProcessBuilder(binary, "-in", "-memory:512", "-T:1")
               .redirectError(ProcessBuilder.Redirect.DISCARD)
               .start()
             process.outputStream.bufferedWriter().use { writer ->
-              writer.write("(push 1)\n")
               writer.write({script})
-              writer.write("\n(pop 1)\n(exit)\n")
+              writer.write("\n(exit)\n")
             }
-            val answer = process.inputStream.bufferedReader().readText()
-            process.waitFor()
-            answer
+            val readerFuture = java.util.concurrent.CompletableFuture.supplyAsync {
+              process.inputStream.bufferedReader().readText()
+            }
+            try {
+              val answer = readerFuture.get(1500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+              process.waitFor(500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+              answer
+            } catch (_: Exception) {
+              readerFuture.cancel(true)
+              process.destroyForcibly()
+              "unknown"
+            }
           } catch (_: Exception) {
             "unavailable"
           }
@@ -1252,10 +1294,65 @@ task z3-oracle-enabled
   like boolean
   mark private
 
-  fork test, has-variable('TERM_ORACLE_Z3')
-    hold back is-equal(variable('TERM_ORACLE_Z3'), '1')
+  fork test, has-variable('TERM_Z3_DISABLED')
+    hold
+      fork test, is-equal(variable('TERM_Z3_DISABLED'), '1')
+        hold back false
 
-  back false
+  fork test, has-variable('TERM_ORACLE_Z3')
+    hold back is-unequal(variable('TERM_ORACLE_Z3'), '0')
+
+  back true
+
+task collect-bool-vars-in-expr
+  take expr, like expression
+  take in-bool-context, like boolean
+  take bool-vars
+    like hash
+      like text
+      like boolean
+  take remaining, like number
+  like hash
+    like text
+    like boolean
+  mark private
+
+  fork test, is-maximum(remaining, 0)
+    hold back bool-vars
+
+  flex next-rem, subtract(remaining, 1)
+  flex out, bool-vars
+
+  sift expr
+    case variable
+      link name, name vname
+      fork test, in-bool-context
+        hold
+          save out.{vname}, true
+      back out
+    case unary
+      link op, name uop
+      link operand
+      sift uop
+        case not
+          back collect-bool-vars-in-expr(operand, true, out, next-rem)
+        case negate
+          back collect-bool-vars-in-expr(operand, false, out, next-rem)
+    case binary
+      link op, name bop
+      link left
+      link right
+      sift bop
+        case both
+          save out, collect-bool-vars-in-expr(left, true, out, next-rem)
+          back collect-bool-vars-in-expr(right, true, out, next-rem)
+        case either
+          save out, collect-bool-vars-in-expr(left, true, out, next-rem)
+          back collect-bool-vars-in-expr(right, true, out, next-rem)
+        miss
+          save out, collect-bool-vars-in-expr(left, false, out, next-rem)
+          back collect-bool-vars-in-expr(right, false, out, next-rem)
+    miss back out
 
 task smt-num
   take n, like number
@@ -1413,6 +1510,14 @@ task smt-expr
                   back make some, bind value, '(- {lt} {rt})'
                 case times
                   back make some, bind value, '(* {lt} {rt})'
+                case divide
+                  back
+                    make some
+                      bind value, '(ite (or (= (mod {lt} {rt}) 0) (>= {lt} 0)) (div {lt} {rt}) (+ (div {lt} {rt}) (ite (>= {rt} 0) 1 (- 1))))'
+                case remainder
+                  back
+                    make some
+                      bind value, '(ite (or (= (mod {lt} {rt}) 0) (>= {lt} 0)) (mod {lt} {rt}) (- (mod {lt} {rt}) (ite (>= {rt} 0) {rt} (- {rt}))))'
                 case below
                   back make some, bind value, '(< {lt} {rt})'
                 case at-most
@@ -1429,7 +1534,6 @@ task smt-expr
                   back make some, bind value, '(and {lt} {rt})'
                 case either
                   back make some, bind value, '(or {lt} {rt})'
-                miss back make none
 
     miss back make none
 
@@ -1503,30 +1607,38 @@ task parse-z3-model-ints
             hold
               flex orig, by-smt.get(sname)
 
-              # `define-fun <name> ( ) Int <val>` -> val at i +
-              # 6
+              # `define-fun <name> ( ) Int|Bool <val>` -> val at
+              # i + 6
               flex val-at, add(i, 6)
 
-              fork test
-                and
-                  is-equal(get(tokens, val-at), '(')
-                  and(is-below(add(val-at, 2), tokens.length), is-equal(get(tokens, add(val-at, 1)), '-'))
+              fork test, is-equal(get(tokens, val-at), 'true')
                 hold
-                  sift read-number(get(tokens, add(val-at, 2)))
-                    case some
-                      link f
-                      save out.{orig}, subtract(0, to-number(truncate(f)))
-                    case none
-                      save i, add(i, 1)
-                      turn next
+                  save out.{orig}, 1
                 miss
-                  sift read-number(get(tokens, val-at))
-                    case some
-                      link f
-                      save out.{orig}, to-number(truncate(f))
-                    case none
-                      save i, add(i, 1)
-                      turn next
+                  fork test, is-equal(get(tokens, val-at), 'false')
+                    hold
+                      save out.{orig}, 0
+                    miss
+                      fork test
+                        and
+                          is-equal(get(tokens, val-at), '(')
+                          and(is-below(add(val-at, 2), tokens.length), is-equal(get(tokens, add(val-at, 1)), '-'))
+                        hold
+                          sift read-number(get(tokens, add(val-at, 2)))
+                            case some
+                              link f
+                              save out.{orig}, subtract(0, to-number(truncate(f)))
+                            case none
+                              save i, add(i, 1)
+                              turn next
+                        miss
+                          sift read-number(get(tokens, val-at))
+                            case some
+                              link f
+                              save out.{orig}, to-number(truncate(f))
+                            case none
+                              save i, add(i, 1)
+                              turn next
 
       save i, add(i, 1)
 
@@ -1567,13 +1679,20 @@ task try-z3-counterexample
       push(lines, '(set-option :produce-models true)')
       push(lines, '(push 1)')
 
+      flex bool-vars, collect-bool-vars-in-expr(goal, true, make hash, 24)
+
       walk vars
         take v
-        push(lines, '(declare-const {smt-var-name(v)} Int)')
 
-        fork test, starts-with(v, length-prefix())
+        fork test, bool-vars.has(v)
           hold
-            push(lines, '(assert (>= {smt-var-name(v)} 0))')
+            push(lines, '(declare-const {smt-var-name(v)} Bool)')
+          miss
+            push(lines, '(declare-const {smt-var-name(v)} Int)')
+
+            fork test, starts-with(v, length-prefix())
+              hold
+                push(lines, '(assert (>= {smt-var-name(v)} 0))')
 
       walk assumptions
         take q

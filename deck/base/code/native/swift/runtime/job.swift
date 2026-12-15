@@ -184,7 +184,7 @@ enum job {
         } else if #available(macOS 15, iOS 18, tvOS 18, watchOS 11, visionOS 2, *) {
             started.task = Task(executorPreference: termLoop.thread) { await body() }
         } else {
-            started.task = Task { await body() }
+            started.task = Task { await termLoop.runLegacy(body) }
         }
         return started
     }

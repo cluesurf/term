@@ -93,22 +93,40 @@ mod job {
         super::__term_until(move || !job.running()).await
     }
 
+    // Future that waits until a job stops running or its sleep timer fires, forwarding the real task waker.
+    struct SettleWithin<T> {
+        job: SeedJob,
+        deadline: std::time::Instant,
+        timer: Pin<Box<T>>,
+    }
+
+    impl<T: Future<Output = ()>> Future for SettleWithin<T> {
+        type Output = bool;
+
+        fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<bool> {
+            if !self.job.running() {
+                return Poll::Ready(true);
+            }
+            if std::time::Instant::now() >= self.deadline {
+                return Poll::Ready(!self.job.running());
+            }
+            if let Poll::Ready(()) = self.timer.as_mut().poll(context) {
+                return Poll::Ready(!self.job.running());
+            }
+            Poll::Pending
+        }
+    }
+
     // true when the job stopped running before `milliseconds` passed
     pub async fn settle_within(job: SeedJob, milliseconds: i64) -> bool {
-        let at = std::time::Instant::now() + std::time::Duration::from_millis(milliseconds.max(0) as u64);
-        let timer = Rc::new(RefCell::new(super::__term_sleep(milliseconds)));
-        let watched = job.clone();
-        super::__term_until(move || {
-            if !watched.running() || std::time::Instant::now() >= at {
-                return true;
-            }
-            // poll the timer so the driver knows when to wake if nothing else runs
-            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-            let _ = Pin::new(&mut *timer.borrow_mut()).poll(&mut context);
-            false
-        })
-        .await;
-        !job.running()
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(milliseconds.max(0) as u64);
+        let timer = Box::pin(super::__term_sleep(milliseconds));
+        SettleWithin {
+            job,
+            deadline,
+            timer,
+        }
+        .await
     }
 
     fn snapshot_unique(jobs: &Rc<RefCell<Vec<SeedJob>>>) -> Vec<SeedJob> {

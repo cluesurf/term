@@ -50,10 +50,123 @@ load @term/base/file/blocking
   find path-entry
   find entry-kind
 
+load ../result
+  find result
+
+load ../mask
+  find io-error
+
+# Native O_NOFOLLOW file read: refuses to follow a symbolic link on the
+# final component at open(2) time across Node, Rust, Swift, and Kotlin,
+# closing symlink TOCTOU races between path validation and read.
+bind read-text-no-follow
+  mark private
+  take path, like text
+  like text
+
+  case node
+    role typescript
+      ((targetPath: string): string => {
+        const fs = process.getBuiltinModule("node:fs");
+        const flags = fs.constants.O_RDONLY | (typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0);
+        const fd = fs.openSync(targetPath, flags);
+        try {
+          return fs.readFileSync(fd, "utf8");
+        } finally {
+          fs.closeSync(fd);
+        }
+      })({path})
+  case browser
+    role typescript
+      ((targetPath: string): string => {
+        throw new Error("capability folder filesystem read unavailable in browser: " + targetPath);
+      })({path})
+  case rust
+    role rust
+      {
+        use std::io::Read;
+        #[cfg(unix)]
+        let mut file = {
+          use std::os::unix::fs::OpenOptionsExt;
+          std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&({path})).map_err(|e| e.to_string()).unwrap_or_else(|e| panic!("{}", e))
+        };
+        #[cfg(not(unix))]
+        let mut file = std::fs::File::open(&({path})).unwrap_or_else(|e| panic!("{}", e));
+        let mut content = String::new();
+        file.read_to_string(&mut content).unwrap_or_else(|e| panic!("{}", e));
+        content
+      }
+  case swift
+    load 'Foundation'
+    role swift
+      ({ () -> String in
+        let fd = Foundation.open({path}, O_RDONLY | O_NOFOLLOW)
+        if fd < 0 { return "" }
+        defer { Foundation.close(fd) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        let data = handle.readDataToEndOfFile()
+        return String(data: data, encoding: .utf8) ?? ""
+      })()
+  case kotlin
+    role kotlin
+      kotlin.run {
+        val p = java.nio.file.Paths.get({path})
+        if (java.nio.file.Files.isSymbolicLink(p)) {
+          throw java.io.IOException("ELOOP: symbolic link refused")
+        }
+        java.nio.file.Files.readString(p)
+      }
+
 # ---- capability forms ----
 # Read-only capability pinned to one directory root.
 form read-folder
   link root, like text
+
+  task read
+    take self
+    take relative, like text
+    like result, head text, head io-error
+
+    firm outcome, folder-read-text(self, relative)
+    fork test
+      hook test, outcome.ok
+      hold back make okay, bind value, outcome.value
+      hook test, is-equal(outcome.code, 'sandbox/not-found')
+      hold back make error, bind value, make not-found, bind path, relative
+      miss back make error, bind value, make permission-denied, bind path, relative
+
+  task exists
+    take self
+    take relative, like text
+    like result, head boolean, head io-error
+
+    firm outcome, folder-exists(self, relative)
+    fork test
+      hook test, outcome.ok
+      hold back make okay, bind value, outcome.exists
+      miss back make error, bind value, make permission-denied, bind path, relative
+
+  task list
+    take self
+    take relative, like text, fall '.'
+    like result, head list, head text, head io-error
+
+    firm outcome, folder-list(self, relative)
+    fork test
+      hook test, outcome.ok
+      hold back make okay, bind value, outcome.entries
+      miss back make error, bind value, make permission-denied, bind path, relative
+
+  task sub-folder
+    take self
+    take relative, like text
+    like result, head read-folder, head io-error
+
+    firm checked, resolve-contained-path(self.root, relative)
+    fork test
+      hook test, not(checked.ok)
+      hold back make error, bind value, make permission-denied, bind path, relative
+    back make okay, bind value, make read-folder, bind root, checked.path
 
 # Read/write capability pinned to one directory root with an
 # optional UTF-8 byte quota per write (`max-bytes < 0` means no
@@ -61,6 +174,57 @@ form read-folder
 form write-folder
   link root, like text
   link max-bytes, like number
+
+  task read
+    take self
+    take relative, like text
+    like result, head text, head io-error
+
+    firm reader, make read-folder, bind root, self.root
+    back reader.read(relative)
+
+  task write
+    take self
+    take relative, like text
+    take content, like text
+    like result, head number, head io-error
+
+    firm outcome, folder-write-text(self, relative, content)
+    fork test
+      hook test, outcome.ok
+      hold back make okay, bind value, outcome.bytes-written
+      miss back make error, bind value, make permission-denied, bind path, relative
+
+  task exists
+    take self
+    take relative, like text
+    like result, head boolean, head io-error
+
+    firm reader, make read-folder, bind root, self.root
+    back reader.exists(relative)
+
+  task list
+    take self
+    take relative, like text, fall '.'
+    like result, head list, head text, head io-error
+
+    firm reader, make read-folder, bind root, self.root
+    back reader.list(relative)
+
+  task sub-folder
+    take self
+    take relative, like text
+    like result, head write-folder, head io-error
+
+    firm checked, resolve-contained-path(self.root, relative)
+    fork test
+      hook test, not(checked.ok)
+      hold back make error, bind value, make permission-denied, bind path, relative
+    firm sub
+      make write-folder
+        bind root, checked.path
+        bind max-bytes, self.max-bytes
+    back make okay, bind value, sub
 
 # ---- outcome forms ----
 form folder-path-result
@@ -559,7 +723,7 @@ task folder-read-text
 
   fork
     mark unsafe
-    firm content, blocking-read(checked.path)
+    firm content, read-text-no-follow(checked.path)
     back
       make folder-text-result
         bind ok, true

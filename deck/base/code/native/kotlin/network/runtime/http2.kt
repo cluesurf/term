@@ -176,6 +176,31 @@ object http2 {
   // JVM wants a KeyStore, so this is the conversion, on JDK classes only. Same as network/runtime/server.kt.
   private const val PASSWORD = "term"
 
+  private fun decodeBase64(text: String): ByteArray {
+    val table = IntArray(128) { -1 }
+    val alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    for (i in alpha.indices) table[alpha[i].code] = i
+    val len = text.length
+    if (len == 0 || (len and 3) != 0) return ByteArray(0)
+    val pad = if (text[len - 1] == '=') (if (text[len - 2] == '=') 2 else 1) else 0
+    val out = ByteArray((len / 4) * 3 - pad)
+    var i = 0
+    var o = 0
+    while (i < len) {
+      val v0 = table[text[i++].code]
+      val v1 = table[text[i++].code]
+      val c2 = text[i++]
+      val c3 = text[i++]
+      val v2 = if (c2 == '=') 0 else table[c2.code]
+      val v3 = if (c3 == '=') 0 else table[c3.code]
+      val triple = (v0 shl 18) or (v1 shl 12) or (v2 shl 6) or v3
+      if (o < out.size) out[o++] = ((triple ushr 16) and 0xff).toByte()
+      if (o < out.size) out[o++] = ((triple ushr 8) and 0xff).toByte()
+      if (o < out.size) out[o++] = (triple and 0xff).toByte()
+    }
+    return out
+  }
+
   private fun keyStore(certificate: String, key: String): java.security.KeyStore? {
     return try {
       val chain =
@@ -193,7 +218,7 @@ object http2 {
           .replace("-----BEGIN EC PRIVATE KEY-----", "")
           .replace("-----END EC PRIVATE KEY-----", "")
           .replace(Regex("\\s"), "")
-      val raw = java.util.Base64.getDecoder().decode(body)
+      val raw = decodeBase64(body)
       val spec = java.security.spec.PKCS8EncodedKeySpec(raw)
       val private =
         try {

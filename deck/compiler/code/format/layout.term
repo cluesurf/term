@@ -1813,11 +1813,21 @@ task printed-closed, mark private
       plain-word-is(head, 'host')
       opens-paren(head)
 
+firm js-space-list, js-spaces()
+
 task is-js-space, mark private
   take one, like text
   like boolean
 
-  back has-text(js-spaces(), one)
+  fork test
+    or
+      is-equal(one, ' ')
+      is-equal(one, '\t')
+      is-equal(one, '\n')
+      is-equal(one, '\r')
+    hold back true
+
+  back has-text(js-space-list, one)
 
 # what JavaScript's `\s` matches: the ASCII spaces and controls,
 # and the Unicode spaces and separators
@@ -2037,7 +2047,10 @@ task is-protected-comment-line, mark private
   take trimmed, like text
   like boolean
 
-  fork test, starts-with(trimmed, '##')
+  fork test
+    or
+      starts-with(trimmed, '##')
+      starts-with(trimmed, '#!')
     hold back true
 
   firm body, without-hashes(trimmed)
@@ -2075,6 +2088,22 @@ task is-protected-comment-line, mark private
 
   back starts-with-ordered-list(clean)
 
+# Whether placing `word` (followed by optional `next-word`) at
+# column 0 of a newly wrapped comment line would trigger
+# `is-protected-comment-line` or fence toggling on Pass 2.
+task breaks-wrap-idempotency, mark private
+  take word, like text
+  take next-word, like text
+  like boolean
+
+  flex sample, '# {word}'
+
+  fork test, is-unequal(next-word, '')
+    hold
+      save sample, '# {word} {next-word}'
+
+  back is-protected-comment-line(sample)
+
 task comment-budget, mark private
   take indent, like text
   like number
@@ -2099,22 +2128,34 @@ task flush-prose-paragraph, mark private
   firm prefix, '# '
   firm budget, comment-budget(indent)
   flex line, prefix
+  flex index, 0
 
-  walk words
-    take word
+  walk test
+    hook test, is-below(index, words.length)
+    hook hold
+      firm word, get(words, index)
+      flex next-word, ''
 
-    fork test, is-equal(line, prefix)
-      hold
-        save line, '{prefix}{word}'
-      miss
-        fork test
-          is-maximum(add(add(utf16-length(line), 1), utf16-length(word)), budget)
-          hold
-            save line, '{line} {word}'
-          miss
-            push(out, '{indent}{line}')
+      fork test, is-below(add(index, 1), words.length)
+        hold
+          save next-word, get(words, add(index, 1))
 
-            save line, '{prefix}{word}'
+      fork test, is-equal(line, prefix)
+        hold
+          save line, '{prefix}{word}'
+        miss
+          fork test
+            or
+              is-maximum(add(add(utf16-length(line), 1), utf16-length(word)), budget)
+              breaks-wrap-idempotency(word, next-word)
+            hold
+              save line, '{line} {word}'
+            miss
+              push(out, '{indent}{line}')
+
+              save line, '{prefix}{word}'
+
+      save index, add(index, 1)
 
   fork test, is-unequal(line, prefix)
     hold
@@ -2197,14 +2238,29 @@ task comments-of, mark private
 
     miss back none-yet
 
-task comment-lines, mark private
+task trailing-comments-of, mark private
   take value, like node
+  like list, like comment
+
+  flex none-yet, make list
+
+  sift value
+    case group
+      sift trailing-comments
+        case some
+          link written
+          back written
+        case none
+          back none-yet
+    miss back none-yet
+
+task format-comment-items, mark private
+  take items, like list, like comment
   take indent, like text
   take options, like layout-options
   like list, like text
 
   flex out, make list
-  firm items, comments-of(value)
 
   fork test, is-equal(items.length, 0)
     hold back out
@@ -2220,7 +2276,6 @@ task comment-lines, mark private
   flex paragraph, make list
   flex in-fence, false
   flex previous-end-line, -1
-  flex last-end-line, -1
 
   walk items
     take one
@@ -2237,7 +2292,16 @@ task comment-lines, mark private
         push(out, '')
 
     save previous-end-line, one.span.end.line
-    save last-end-line, one.span.end.line
+
+    fork test, starts-with(trimmed, '#!')
+      hold
+        flush-prose-paragraph(paragraph, indent, out)
+
+        save paragraph, make list
+
+        push(out, trimmed)
+        turn next
+
     firm body, without-hashes(trimmed)
     firm clean, trim(body)
 
@@ -2285,18 +2349,36 @@ task comment-lines, mark private
       push(paragraph, token)
 
   flush-prose-paragraph(paragraph, indent, out)
+  back out
 
-  fork test, is-minimum(last-end-line, 0)
+task comment-lines, mark private
+  take value, like node
+  take indent, like text
+  take options, like layout-options
+  like list, like text
+
+  firm items, comments-of(value)
+
+  fork test, is-equal(items.length, 0)
+    hold back make list
+
+  firm out, format-comment-items(items, indent, options)
+
+  fork test, not(is-false(options.wrap))
     hold
-      sift written-line make some, value
-        case some
-          link node-line
+      firm last-end-line, get(items, subtract(items.length, 1)).span.end.line
 
-          fork test, is-above(node-line, add(last-end-line, 1))
-            hold
-              push(out, '')
-        case none
-          firm nothing, 0
+      fork test, is-minimum(last-end-line, 0)
+        hold
+          sift written-line make some, value
+            case some
+              link node-line
+
+              fork test, is-above(node-line, add(last-end-line, 1))
+                hold
+                  push(out, '')
+            case none
+              firm nothing, 0
 
   back out
 
@@ -3130,23 +3212,27 @@ task scope-spelling, mark private
 # chunk decoding mode for interpolated scopes when printing back
 # to source:
 #   0 = `text` (chunks already hold source escapes)
-#   1 = `math` / `pattern` (`math-raw-chunk`, only `\{` and `\}` unescape)
-#   2 = `query` / `schedule` (`raw-chunk`, verbatim except `{{expr}}`)
+#   1 = `math` / `pattern` / `query` / `sql` / `schedule` (`math-raw-chunk`, only `\{` and `\}` unescape)
+#   2 = `glob` / `xml` / `html` / `latex` (`raw-chunk`, verbatim raw text)
 task scope-chunk-mode, mark private
   take head, like text
   like number
 
   fork test
     or
+      is-equal(head, 'math')
+      is-equal(head, 'pattern')
       is-equal(head, 'query')
       is-equal(head, 'sql')
       is-equal(head, 'schedule')
-    hold back 2
+    hold back 1
   fork test
     or
-      is-equal(head, 'math')
-      is-equal(head, 'pattern')
-    hold back 1
+      is-equal(head, 'glob')
+      is-equal(head, 'xml')
+      is-equal(head, 'html')
+      is-equal(head, 'latex')
+    hold back 2
 
   back 0
 
@@ -3238,7 +3324,7 @@ task scope-written, mark private
         hold
           firm body, scope-body(only, scope-chunk-mode(head), options)
           flex line-capable
-            has-text(words-of('text glob pattern math schedule query sql'), head)
+            has-text(words-of('text glob pattern math schedule query sql xml html latex'), head)
 
           sift options.grammars
             case some
@@ -3258,6 +3344,7 @@ task scope-written, mark private
               not(contains(body, '\n'))
               not(starts-with(body, ' '))
               not(ends-with(body, ' '))
+              not(starts-with(body, '\''))
             hold
               firm open-line, '{head} {body}'
               back make some, open-line
@@ -4216,6 +4303,20 @@ task format-group, mark private
       push(lines, '{indent}{flat}')
       back lines
 
+  # A single-line grammar scope (`math(...)`, `pattern(...)`,
+  # `glob(...)`, `query(...)`, `sql(...)`, `schedule(...)`,
+  # `xml(...)`, `html(...)`, `latex(...)`, `role ...`) that
+  # exceeds 88 columns MUST stay intact on one line rather than
+  # falling through to `head-line` (which would strip parens and
+  # emit bare `math <raw>` at statement head, failing re-parse).
+  sift scope-written(group, head-name(group), options, false)
+    case some
+      link intact-scope
+      push(lines, '{indent}{intact-scope}')
+      back lines
+    case none
+      firm nothing, 0
+
   # a line written in parentheses that is too wide in them: the
   # bare line is tried first. Never for `host`, where the
   # parenthesis is the whole difference between a call and a
@@ -4454,8 +4555,9 @@ task root-shape, mark private
   back 'R({join(parts, ',')})'
 
 # one blank line between top-level definitions; comments ride
-# with their group and non-group top-level nodes are preserved
-# verbatim rather than dropped
+# with their group, trailing EOF comments follow the last group,
+# and non-group top-level nodes are preserved verbatim rather
+# than dropped
 task print-tree-laid, mark private
   take tree, like root-node
   take options, like layout-options
@@ -4473,11 +4575,20 @@ task print-tree-laid, mark private
             firm no-parent, make none
 
             push blocks, join(format-group(one, 0, options, false, no-parent), '\n')
+
+            firm trailing, trailing-comments-of(one)
+
+            fork test, is-above(trailing.length, 0)
+              hold
+                push blocks, join(format-comment-items(trailing, '', options), '\n')
           miss
             firm lines, comment-lines(one, '', options)
 
             push(lines, flatten(one, false, false, options, false))
             push(blocks, join(lines, '\n'))
+
+  fork test, is-equal(blocks.length, 0)
+    hold back ''
 
   back '{join(blocks, '\n\n')}\n'
 
@@ -4756,6 +4867,12 @@ task collect-comment-attachments, mark private
         hold
           push(entries, '{path}={join(words, ' ')}')
 
+      firm trailing-words, comment-words-from(trailing-comments-of(current))
+
+      fork test, is-above(trailing-words.length, 0)
+        hold
+          push(entries, '{path}.trailing={join(trailing-words, ' ')}')
+
       flex index, 0
 
       walk nodes
@@ -4773,6 +4890,12 @@ task collect-comment-attachments, mark private
       fork test, is-above(words.length, 0)
         hold
           push(entries, '{path}={join(words, ' ')}')
+
+      firm trailing-words, comment-words-from(trailing-comments-of(current))
+
+      fork test, is-above(trailing-words.length, 0)
+        hold
+          push(entries, '{path}.trailing={join(trailing-words, ' ')}')
 
 # Compute a path-keyed signature of every comment attached to a
 # parsed CST. Wrapping prose or inserting blank `#` lines
@@ -4884,13 +5007,52 @@ task guard-formatted-output
       bind text, before
       bind refused, verification.warning
 
+task is-empty-root, mark private
+  take tree, like root-node
+  like boolean
+
+  sift tree
+    case root
+      back is-equal(nodes.length, 0)
+
+task verify-parsed-tree-round-trip, mark private
+  take file, like text
+  take text, like text
+  take before-tree, like root-node
+  take laid-text, like text
+  take reparsed-tree, like root-node
+  take imports-of
+    like task
+      take file, like text
+      take text, like text
+      like text
+  like layout-report
+
+  firm same
+    and
+      is-equal(root-shape(reparsed-tree), root-shape(before-tree))
+      is-equal(imports-of(file, laid-text), imports-of(file, text))
+
+  fork test, same
+    hold
+      back
+        make layout-report
+          bind text, laid-text
+          bind refused, make none
+
+  back
+    make layout-report
+      bind text, text
+      bind refused
+        make some
+          'the laid-out file parses to a different syntax tree or names different imports'
+
 # Format source text, and say what happened. Tolerant: a file
-# that does not parse comes back unchanged. Every formatted
-# output must pass parse-round-trip AST equivalence
-# verification; any file that MILLS is also held to its own
-# meaning and import paths, and a `view` or unmillable file is
-# held to CST round-trip equivalence and identical import paths,
-# or it is refused and returned as written.
+# that does not parse comes back unchanged. Parses `text` ONCE
+# (returning immediately with 1 total parse when already
+# formatted) and reuses a single re-parse of `laid-text` across
+# AST equivalence, comment preservation, CST round-trip, and
+# milling verification.
 task format-report
   take file, like text
   take text, like text
@@ -4922,6 +5084,10 @@ task format-report
   fork test, not(result.ok)
     hold back written
 
+  # preserve comment-only / shebang-only / empty files intact
+  fork test, is-empty-root(result.tree)
+    hold back written
+
   # a grammar is returned as written: the five rules are about
   # Term's own words, and a grammar's are not
   fork test, is-grammar(result.tree, options)
@@ -4932,58 +5098,76 @@ task format-report
   firm laid, calling(options, result.tree)
   firm lean, is-true(options.lean)
   firm laid-text, print-tree-laid(result.tree, laid)
-  firm ast-verification, verify-format-preserves-ast(text, laid-text)
-
-  fork test, not(ast-verification.equivalent)
-    hold
-      back
-        make layout-report
-          bind text, text
-          bind refused, ast-verification.warning
-
-  firm comment-verification, verify-format-preserves-comments(text, laid-text)
-
-  fork test, not(comment-verification.equivalent)
-    hold
-      back
-        make layout-report
-          bind text, text
-          bind refused, comment-verification.warning
-
   firm laid-out
     make layout-report
       bind text, laid-text
       bind refused, make none
 
+  # Fast path: already canonical -> 1 parse total, zero re-parse
+  fork test, is-equal(laid-text, text)
+    hold back laid-out
+
+  firm again
+    make token-source
+      bind file, file
+      bind text, laid-text
+  firm reparsed, parse(again)
+
+  fork test, not(reparsed.ok)
+    hold
+      back
+        make layout-report
+          bind text, text
+          bind refused
+            make some
+              'format AST verification refused: formatted output failed to re-parse'
+
+  firm before-ast, structural-tree-signature(result.tree)
+  firm after-ast, structural-tree-signature(reparsed.tree)
+
+  fork test, is-unequal(before-ast, after-ast)
+    hold
+      back
+        make layout-report
+          bind text, text
+          bind refused
+            make some
+              'format AST verification refused: formatted CST/AST diverged from original source'
+
+  firm before-comments, comment-attachment-signature(result.tree)
+  firm after-comments, comment-attachment-signature(reparsed.tree)
+
+  fork test, is-unequal(before-comments, after-comments)
+    hold
+      back
+        make layout-report
+          bind text, text
+          bind refused
+            make some
+              'format comment verification refused: comment attachment or words diverged from original source'
+
   fork test, role-is(options, 'view')
     hold
-      back verify-tree-round-trip(file, text, result.tree, laid-text, imports-of)
+      back verify-parsed-tree-round-trip(file, text, result.tree, laid-text, reparsed.tree, imports-of)
 
   sift program-of(result.tree, file, lean)
     case none
-      back verify-tree-round-trip(file, text, result.tree, laid-text, imports-of)
+      back verify-parsed-tree-round-trip(file, text, result.tree, laid-text, reparsed.tree, imports-of)
 
     case some
       link before
-      firm again
-        make token-source
-          bind file, file
-          bind text, laid-text
-      firm reparsed, parse(again)
       flex same, false
 
-      fork test, reparsed.ok
-        hold
-          sift program-of(reparsed.tree, file, lean)
-            case some
-              link after
-              save same
-                and
-                  is-equal(after, before)
-                  is-equal(imports-of(file, laid-text), imports-of(file, text))
+      sift program-of(reparsed.tree, file, lean)
+        case some
+          link after
+          save same
+            and
+              is-equal(after, before)
+              is-equal(imports-of(file, laid-text), imports-of(file, text))
 
-            case none
-              firm nothing, 0
+        case none
+          firm nothing, 0
 
       fork test, same
         hold back laid-out

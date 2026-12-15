@@ -302,10 +302,20 @@ form bound-limit
   link low, like boolean
   link high, like number
 
+# a list-bounds guard check hoisted before a counted loop
+form loop-bound-check
+  link list, like text
+  link base, like text
+  link offset, like number
+  link side, like text
+  link path, like maybe, like expression
+
 # a counted loop's guard (ir/facts/bounds.ts): whether it lets
-# calls run a task's unchecked copy, and the bounds tested
+# calls run a task's unchecked copy, the list bounds tested, and
+# the integer limits tested
 form loop-guard
   link fast, like boolean
+  link checks, like list, like loop-bound-check
   link limits, like list, like bound-limit
 
 # a local that is a list slot until its last read (`slotTakes`),
@@ -620,6 +630,14 @@ form rust-facts
       take node, like statement
       like maybe, like parallel-walk-fact
   link enter-parallel, like task, like boolean
+  link is-tail-task
+    like task
+      take name, like text
+      like boolean
+  link is-tail-return
+    like task
+      take node, like statement
+      like boolean
 
 # how many times a name was read in the statement being written,
 # as a clone and as anything else
@@ -650,6 +668,11 @@ form rust-state, mark shared
   link job-slot, like boolean
   # the body being written is a task's unchecked copy
   link unchecked-ints, like boolean
+  # list names whose bounds were already hoisted before an enclosing loop
+  link unchecked-lists, like list, like text
+  # whether the task being emitted uses self-tail-call loop lowering
+  link tco-active, like boolean
+  link tco-params, like list, like text
   link reuse-opened, like list, like text
   link reuse-built, like list, like text
   # within a match arm, which subject variable is narrowed to
@@ -872,6 +895,9 @@ task new-rust-state
       bind value-slot, make none
       bind job-slot, false
       bind unchecked-ints, false
+      bind unchecked-lists, make list
+      bind tco-active, false
+      bind tco-params, make list
       bind reuse-opened, make list
       bind reuse-built, make list
       bind narrowing, make hash
@@ -940,6 +966,13 @@ task new-rust-state
       bind last-expression-owned, false
 
 # ---- hardware floating-point state isolation for native `dock` FFI ----
+# Pure-Rust stdlib runtime shims never alter MXCSR/FPCR control registers, so
+# wrapping every stdlib call in inline asm would stall out-of-order pipelines.
+# Only untrusted / non-stdlib foreign dock aliases trigger TermFloatStateGuard.
+firm safe-rust-stdlib-docks
+  flag-set
+    split 'json imath fmath compare_runtime compare-runtime crypto base64 hex bytes path clock channel mutex job http tcp udp io log random bit atomic octets calendar machine locale environment env_variable env-variable work_directory work-directory process child folder shape regex cipher eddsa x25519 termworker server websocket stat walk blocking aio grip watch file_create file-create file_remove file-remove byte_copy byte-copy refusal runner wait_runner wait-runner child_process child-process process_probe process-probe end_code end-code signal_sender signal-sender prompt http_exchange http-exchange http2 server_serve server-serve server_stream server-stream server_thread server-thread current dns'
+      ' '
 
 task is-dock-ffi-callee
   take call-callee, like expression
@@ -955,7 +988,7 @@ task is-dock-ffi-callee
       back
         and
           and(is-unequal(root, ''), facts.native-aliases.has(root))
-          not(st.local-names.has(root))
+          and(not(st.local-names.has(root)), not(safe-rust-stdlib-docks.has(root)))
 
     miss back false
 
@@ -3713,9 +3746,17 @@ task collection-expr
         hold
           fork test, text-key
             hold
-              back '{target}.borrow_mut().remove_text({str-of(get(args, 0), st, facts)}).is_some()'
+              fork test, bind-target
+                hold
+                  back '\{ let __target = ({target}).clone(); let __del_key = {first}; let __removed = __target.borrow_mut().remove_text(__del_key.as_str()).is_some(); __removed \}'
 
-          back '{target}.borrow_mut().remove(&{first}).is_some()'
+              back '\{ let __del_key = {first}; {target}.borrow_mut().remove_text(__del_key.as_str()).is_some() \}'
+
+          fork test, bind-target
+            hold
+              back '\{ let __target = ({target}).clone(); let __del_key = {first}; let __removed = __target.borrow_mut().remove(&__del_key).is_some(); __removed \}'
+
+          back '\{ let __del_key = {first}; {target}.borrow_mut().remove(&__del_key).is_some() \}'
 
       fork test, is-equal(name, 'keys')
         hold
@@ -3770,7 +3811,13 @@ task collection-expr
 
   fork test, is-equal(name, 'set')
     hold
-      fork test, or(st.unchecked-ints, elided-index)
+      flex target-list-name, variable-name-of(op-target)
+      flex list-unchecked
+        and
+          is-unequal(target-list-name, '')
+          has-text(st.unchecked-lists, target-list-name)
+
+      fork test, or(st.unchecked-ints, or(elided-index, list-unchecked))
         hold
           fork test, bind-target
             hold
@@ -3832,7 +3879,13 @@ task collection-expr
 
   fork test, or(is-equal(name, 'at'), is-equal(name, 'get'))
     hold
-      fork test, or(st.unchecked-ints, elided-index)
+      flex target-list-name, variable-name-of(op-target)
+      flex list-unchecked
+        and
+          is-unequal(target-list-name, '')
+          has-text(st.unchecked-lists, target-list-name)
+
+      fork test, or(st.unchecked-ints, or(elided-index, list-unchecked))
         hold back '{data}[{as-usize(first)}].clone()'
 
       back guarded-list-read(data, first, '.clone()', st)
@@ -3889,21 +3942,22 @@ task collection-expr
 
   fork test, is-equal(name, 'map')
     hold
-      back wrap-list('{data}.iter().map(|e| {first}(e.clone())).collect::<Vec<_>>()')
+      back
+        wrap-list '\{ let __snap = {data}.to_vec(); __snap.into_iter().map(|e| {first}(e)).collect::<Vec<_>>() \}'
   fork test, is-equal(name, 'filter')
     hold
       back
-        wrap-list '{data}.iter().filter(|e| {first}((*e).clone())).cloned().collect::<Vec<_>>()'
+        wrap-list '\{ let __snap = {data}.to_vec(); let mut __out = Vec::with_capacity(__snap.len()); for __e in __snap.into_iter() \{ if {first}(__e.clone()) \{ __out.push(__e); \} \} __out \}'
   fork test, is-equal(name, 'some')
-    hold back '{data}.iter().any(|e| {first}(e.clone()))'
+    hold back '\{ let __snap = {data}.to_vec(); __snap.into_iter().any(|e| {first}(e)) \}'
   fork test, is-equal(name, 'every')
-    hold back '{data}.iter().all(|e| {first}(e.clone()))'
+    hold back '\{ let __snap = {data}.to_vec(); __snap.into_iter().all(|e| {first}(e)) \}'
   fork test, is-equal(name, 'reduce')
     hold
-      back '{data}.iter().fold({get(arg, 1)}, |acc, e| {first}(acc, e.clone()))'
+      back '\{ let __snap = {data}.to_vec(); let __init = {get(arg, 1)}; __snap.into_iter().fold(__init, |acc, e| {first}(acc, e)) \}'
   fork test, is-equal(name, 'findIndex')
     hold
-      back '{data}.iter().position(|e| {first}(e.clone())).map(|i| i as i64).unwrap_or(-1)'
+      back '\{ let __snap = {data}.to_vec(); __snap.into_iter().position(|e| {first}(e)).map(|i| i as i64).unwrap_or(-1) \}'
 
   fork test, is-equal(name, 'flat')
     hold
@@ -5788,6 +5842,61 @@ task emit-template
 
       back '({bare(rendered)}).to_string()'
 
+  # Single-allocation `String::with_capacity` + `push_str` when every
+  # interpolated part is already a string, bypassing `core::fmt`.
+  flex all-strings, is-above(values.length, 0)
+
+  walk values
+    take part
+    flex part-type, resolved-type(part, st, facts)
+
+    fork test
+      or
+        is-unequal(kind-of(part-type), 'string')
+        is-caught-prop-expr(part)
+      hold
+        save all-strings, false
+
+  fork test, and(all-strings, is-above(parts.length, 1))
+    hold
+      flex bindings, make list
+      flex cap-terms, make list
+      flex pushes, make list
+      flex static-len, 0
+      flex val-idx, 0
+
+      walk parts
+        take part
+
+        sift part
+          case chunk
+            link chunk-value
+
+            fork test, is-above(chunk-value.length, 0)
+              hold
+                save static-len, add(static-len, chunk-value.length)
+                push(pushes, '__out.push_str({json-text(chunk-value)});')
+
+          case value
+            link part-value
+            flex temp, '__t{val-idx}'
+            flex rendered, str-of(part-value, st, facts)
+            push(bindings, 'let {temp} = {rendered};')
+            push(cap-terms, 'std::convert::AsRef::<str>::as_ref({temp}).len()')
+            push(pushes, '__out.push_str(std::convert::AsRef::<str>::as_ref({temp}));')
+            save val-idx, add(val-idx, 1)
+
+      fork test, is-above(static-len, 0)
+        hold
+          push(cap-terms, '{static-len}')
+
+      flex cap-expr, '0'
+      fork test, is-above(cap-terms.length, 0)
+        hold
+          save cap-expr, join-texts(cap-terms, ' + ')
+
+      back '\{ {join-texts(bindings, ' ')} let mut __out = String::with_capacity({cap-expr}); {join-texts(pushes, ' ')} __out \}'
+
   flex all, make list
   push(all, '"{shape}"')
 
@@ -6972,11 +7081,16 @@ task emit-member
               st
               facts
           flex idx-expr, emit-expr(index, st, facts)
+          flex member-list-name, variable-name-of(member-target)
+          flex member-list-unchecked
+            and
+              is-unequal(member-list-name, '')
+              has-text(st.unchecked-lists, member-list-name)
 
           fork test
             or
               st.unchecked-ints
-              is-index-elided(st.elision, expression-span(node))
+              or(is-index-elided(st.elision, expression-span(node)), member-list-unchecked)
             hold
               back finish-owned-expression('{seen}[{as-usize(idx-expr)}]{suffix}', st)
 
@@ -9207,7 +9321,34 @@ task emit-call
                           hold
                             save arg-list.{i}, '&mut {get(arg-list, i)}.borrow_mut()'
                           miss
-                            save arg-list.{i}, '&{get(arg-list, i)}.borrow()'
+                            # If another lent argument in the same call borrows
+                            # the same RefCell variable mutably, snapshot this
+                            # read-lent argument into a temp Vec first to prevent
+                            # a RefCell BorrowMutError panic at runtime.
+                            flex aliased-write, false
+                            flex self-var, variable-name-of(a)
+
+                            fork test, is-unequal(self-var, '')
+                              hold
+                                walk call-args
+                                  take other-a
+                                  take other-i
+
+                                  fork test
+                                    and
+                                      is-unequal(other-i, i)
+                                      and(lending.has(other-i), is-equal(lending.get(other-i), 'write'))
+                                    hold
+                                      fork test, is-equal(variable-name-of(other-a), self-var)
+                                        hold
+                                          save aliased-write, true
+
+                            fork test, aliased-write
+                              hold
+                                push hoisted, 'let __lend_snap_{i} = {get(arg-list, i)}.borrow().clone();'
+                                save arg-list.{i}, '&__lend_snap_{i}'
+                              miss
+                                save arg-list.{i}, '&{get(arg-list, i)}.borrow()'
         miss
           # a call that hands a shared list's cell over may
           # borrow it mutably inside: an argument that borrows
@@ -9344,10 +9485,10 @@ task emit-call
       flex args, join-texts(arg-list, ', ')
 
       # a generic trait-method call lowers to a Rust method call
-      # through the trait bound
+      # through the trait bound (never when the callee is a local/param closure)
       fork test
         and
-          and(callee-variable, facts.mask-methods.has(callee-name))
+          and(and(callee-variable, not(local-callee)), facts.mask-methods.has(callee-name))
           is-above(arg-list.length, 0)
         hold
           flex mask, ''
@@ -11337,30 +11478,26 @@ task emit-expression-statement
               and(is-equal(kind-of-node(update.map), 'map'), or(is-equal(value-kind, 'number'), is-equal(value-kind, 'float')))
             hold
               flex step, bare(emit-expr(update.step, st, facts))
-              flex write, '*__value += {step};'
+              flex write, '*__value += __upsert_step;'
 
               fork test, is-equal(value-kind, 'number')
                 hold
                   save write
-                    '*__value = i64::checked_add(*__value, {step}).expect("excess: a number past i64");'
+                    '*__value = i64::checked_add(*__value, __upsert_step).expect("excess: a number past i64");'
 
+              flex fallback, bare(emit-expr(update.fallback, st, facts))
+              flex key-init, ''
               flex upsert, ''
 
               fork test, is-text(expression-type(update.key))
                 hold
-                  flex key, str-of(update.key, st, facts)
-                  flex pinned, ''
-
-                  fork test, starts-with(key, '&')
-                    hold
-                      save pinned, '::<str>'
-
-                  save upsert, 'upsert_ref{pinned}({key}'
+                  save key-init, 'let __upsert_key = {bare(owned(update.key, st, facts))};'
+                  save upsert, 'upsert_ref::<str>(__upsert_key.as_str()'
                 miss
-                  save upsert, 'upsert({bare(owned(update.key, st, facts))}'
+                  save key-init, 'let __upsert_key = {bare(owned(update.key, st, facts))};'
+                  save upsert, 'upsert(__upsert_key'
 
-              flex fallback, bare(emit-expr(update.fallback, st, facts))
-              back '\{ let mut __map = {vname(map-name)}.borrow_mut(); let __value = __map.{upsert}, {fallback}); {write} \}'
+              back '\{ {key-init} let __upsert_fallback = {fallback}; let __upsert_step = {step}; let mut __map = {vname(map-name)}.borrow_mut(); let __value = __map.{upsert}, __upsert_fallback); {write} \}'
 
         case none
           flex nothing, 0
@@ -11380,6 +11517,45 @@ task emit-return
   sift node
     case return
       link value, name return-value
+
+      # Self-tail-call loop lowering: when the enclosing function is
+      # lowered to `'__tco: loop`, rewrite self-tail `return f(a0, a1, ...)`
+      # into parallel temp evaluation + parameter reassignment + `continue '__tco;`.
+      fork test
+        and
+          st.tco-active
+          and(is-equal(st.closure-depth, 0), facts.is-tail-return(node))
+        hold
+          sift return-value
+            case some
+              link known
+
+              sift known
+                case call
+                  link callee, name tco-callee
+                  link args, name tco-args
+
+                  fork test
+                    and
+                      is-equal(variable-name-of(tco-callee), st.current-fn)
+                      is-equal(tco-args.length, st.tco-params.length)
+                    hold
+                      flex binds, make list
+                      flex assigns, make list
+
+                      walk tco-args
+                        take arg-expr
+                        take arg-idx
+                        push(binds, 'let __tco_{arg-idx} = {bare(owned(arg-expr, st, facts))};')
+                        push(assigns, '__tco_param_{arg-idx} = __tco_{arg-idx};')
+
+                      back '\{ {join-texts(binds, ' ')} {join-texts(assigns, ' ')} continue \'__tco; \}'
+
+                miss flex nothing, 0
+
+            case none
+              flex nothing, 0
+
       flex value, '()'
       flex has-value, false
       flex value-kind, ''
@@ -11765,36 +11941,113 @@ task emit-while
               back '{named}loop \{\n{budget}{emit-block(while-body, add(depth, 1), st, facts)}\n{pad(depth)}\}'
         miss flex nothing, 0
 
-      # a counted loop calling a task whose arithmetic is safe
-      # below a bound: written twice, the guard true running a
-      # copy that calls the task's unchecked copy
+      # a counted loop with hoisted list-bounds checks or safe
+      # integer bounds: written twice, the guard true running an
+      # unchecked copy and the guard false running the checked copy
       sift facts.loop-guard-of(node)
         case some
           link guard
+          flex has-limits, and(guard.fast, is-above(guard.limits.length, 0))
+          flex has-checks, is-above(guard.checks.length, 0)
 
           fork test
             and
-              and(guard.fast, is-above(guard.limits.length, 0))
+              or(has-limits, has-checks)
               is-equal(budget, '')
             hold
               flex tests, make list
+              flex checked-lists, make list
 
-              walk guard.limits
-                take limit
+              walk guard.checks
+                take check
 
-                fork test, limit.low
+                fork test, not(has-text(checked-lists, check.list))
                   hold
-                    push(tests, '{vname(limit.name)} >= 0')
+                    push(checked-lists, check.list)
+
+                flex value-text, '{check.offset}i64'
+
+                fork test, is-unequal(check.base, '')
+                  hold
+                    fork test, is-equal(check.offset, 0)
+                      hold
+                        save value-text, vname(check.base)
+                      miss
+                        fork test, is-below(check.offset, 0)
+                          hold
+                            save value-text
+                              '{vname(check.base)}.saturating_sub({subtract(0, check.offset)}i64)'
+                          miss
+                            save value-text
+                              '{vname(check.base)}.saturating_add({check.offset}i64)'
+
+                fork test, is-equal(check.side, 'low')
+                  hold
+                    push(tests, '{value-text} >= 0')
                   miss
-                    push(tests, '{vname(limit.name)} <= {limit.high}')
+                    flex length-expr, ''
+
+                    sift check.path
+                      case some
+                        link path
+                        save length-expr
+                          '({emit-expr(path, st, facts)}.borrow().len() as i64)'
+                      case none
+                        fork test
+                          or
+                            st.owned-names.has(check.list)
+                            or(st.lent-names.has(check.list), st.stack-names.has(check.list))
+                          hold
+                            save length-expr, '({vname(check.list)}.len() as i64)'
+                          miss
+                            save length-expr, '({vname(check.list)}.borrow().len() as i64)'
+
+                    push(tests, '{value-text} < {length-expr}')
+
+              fork test, has-limits
+                hold
+                  walk guard.limits
+                    take limit
+
+                    fork test, limit.low
+                      hold
+                        push(tests, '{vname(limit.name)} >= 0')
+                      miss
+                        push(tests, '{vname(limit.name)} <= {limit.high}')
 
               flex test, join-texts(tests, ' && ')
+              flex outer-unchecked-lists, st.unchecked-lists
 
-              push(st.fast-loops, node)
+              fork test, has-checks
+                hold
+                  flex next-lists, make list
+
+                  walk outer-unchecked-lists
+                    take existing
+                    push(next-lists, existing)
+
+                  walk checked-lists
+                    take added
+
+                    fork test, not(has-text(next-lists, added))
+                      hold
+                        push(next-lists, added)
+
+                  save st.unchecked-lists, next-lists
+
+              fork test, has-limits
+                hold
+                  push(st.fast-loops, node)
 
               flex fast-cond, cond-text(while-cond, st, facts)
               flex fast-body, emit-block(while-body, add(depth, 2), st, facts)
-              flex dropped, st.fast-loops.pop()
+
+              fork test, has-limits
+                hold
+                  flex dropped, st.fast-loops.pop()
+
+              save st.unchecked-lists, outer-unchecked-lists
+
               flex fast
                 '{named}while {fast-cond} \{\n{fast-body}\n{pad(add(depth, 1))}\}'
               flex slow-cond, cond-text(while-cond, st, facts)
@@ -15597,12 +15850,37 @@ task emit-function
       flex previous-cells, st.cell-vars
       save st.cell-vars, flag-set(mutated-captures(fn-body))
 
-      # reassigned parameters are shadowed by `let mut`, a
-      # mutated capture by its handle
+      # Determine if this function is eligible for native Rust `'__tco: loop`
+      # self-tail-call lowering (non-async, valued, no lent/borrowed/cell/erased
+      # parameters, no text cursors).
+      flex tco-eligible
+        and
+          facts.is-tail-task(fn-name)
+          and(not(fn-async), and(is-above(fn-body.length, 0), is-equal(entry.cursor-names.length, 0)))
+      flex tco-param-names, make list
+
+      fork test, tco-eligible
+        hold
+          walk fn-params
+            take param
+            take at
+
+            fork test
+              or
+                or(erased-param-indices.has(at), st.cell-vars.has(param.name))
+                or(st.lent-names.has(param.name), st.borrowed-names.has(param.name))
+              hold
+                save tco-eligible, false
+              miss
+                push(tco-param-names, param.name)
+
+      # reassigned parameters (and all parameters in a TCO loop) are shadowed
+      # by `let mut`, a mutated capture by its handle
       flex mutated, flag-set(reassigned(fn-body))
       flex previous-assigned, st.assigned-vars
       save st.assigned-vars, mutated
       flex shadows, make list
+      flex tco-rebinds, make list
 
       walk fn-params
         take param
@@ -15616,10 +15894,22 @@ task emit-function
             push shadows
               '{pad(add(depth, 1))}let {vname(param.name)} = std::rc::Rc::new(std::cell::RefCell::new({vname(param.name)}));'
           miss
-            fork test, mutated.has(param.name)
+            fork test, tco-eligible
               hold
                 push shadows
-                  '{pad(add(depth, 1))}let mut {vname(param.name)} = {vname(param.name)};'
+                  '{pad(add(depth, 1))}let mut __tco_param_{at} = {vname(param.name)};'
+                fork test, mutated.has(param.name)
+                  hold
+                    push tco-rebinds
+                      '{pad(add(depth, 2))}let mut {vname(param.name)} = __tco_param_{at};'
+                  miss
+                    push tco-rebinds
+                      '{pad(add(depth, 2))}let {vname(param.name)} = __tco_param_{at};'
+              miss
+                fork test, mutated.has(param.name)
+                  hold
+                    push shadows
+                      '{pad(add(depth, 1))}let mut {vname(param.name)} = {vname(param.name)};'
 
       flex previous-returns-array, st.fn-returns-array
       save st.fn-returns-array, is-equal(result-kind, 'array')
@@ -15659,6 +15949,13 @@ task emit-function
         and
           is-unequal(result-kind, '')
           is-unequal(result-kind, 'unit')
+      fork test, not(valued)
+        hold
+          save tco-eligible, false
+      flex previous-tco-active, st.tco-active
+      flex previous-tco-params, st.tco-params
+      save st.tco-active, tco-eligible
+      save st.tco-params, tco-param-names
       flex tail, ''
 
       fork test
@@ -15671,7 +15968,7 @@ task emit-function
           fork test
             and
               and(rust-control-block-forms.has(last-form), valued)
-              not(sees)
+              and(not(sees), not(tco-eligible))
             hold
               save tail, '{pad(add(depth, 1))}unreachable!()'
 
@@ -15682,7 +15979,7 @@ task emit-function
       fork test
         and
           and(is-equal(last-form, 'match'), is-equal(tail, ''))
-          valued
+          and(valued, not(tco-eligible))
         hold
           sift last
             case some
@@ -15710,23 +16007,41 @@ task emit-function
             push parts
               '{pad(add(depth, 1))}let mut {cursor-name(name)}: (usize, usize) = (0, 0);'
 
-          flex shape
-            make task-tail
-              bind last, last
-              bind tail, tail
-              bind depth, depth
-          flex written, tailed(emit-block(fn-body, add(depth, 1), st, facts), shape)
-
-          fork test, is-unequal(written, '')
+          fork test, tco-eligible
             hold
-              push(parts, written)
+              flex loop-parts, make list
+              walk tco-rebinds
+                take rebind
+                push(loop-parts, rebind)
+              flex loop-body, emit-block(fn-body, add(depth, 2), st, facts)
+              fork test, is-unequal(loop-body, '')
+                hold
+                  push(loop-parts, loop-body)
+              fork test, is-unequal(tail, '')
+                hold
+                  push(loop-parts, '{pad(1)}{tail}')
+              push parts
+                '{pad(add(depth, 1))}\'__tco: loop \{\n{join-texts(loop-parts, '\n')}\n{pad(add(depth, 1))}\}'
+            miss
+              flex shape
+                make task-tail
+                  bind last, last
+                  bind tail, tail
+                  bind depth, depth
+              flex written, tailed(emit-block(fn-body, add(depth, 1), st, facts), shape)
 
-          fork test, is-unequal(tail, '')
-            hold
-              push(parts, tail)
+              fork test, is-unequal(written, '')
+                hold
+                  push(parts, written)
+
+              fork test, is-unequal(tail, '')
+                hold
+                  push(parts, tail)
 
           save body-text, join-texts(parts, '\n')
 
+      save st.tco-active, previous-tco-active
+      save st.tco-params, previous-tco-params
       save st.tail-matches, previous-tail-matches
       save st.raising-slots, previous-slots
       save st.local-raising-slots, previous-local-raising-slots

@@ -50,6 +50,22 @@ load @term/base/text
 load @term/base/bytes
   find to-text, name bytes-to-text
   find from-text, name bytes-from-text
+  find to-hex, name bytes-to-hex
+
+load @term/base/cryptography/digest
+  find sha256, name sha256-digest
+
+load @term/base/path
+  find join, name path-join
+  find directory, name path-directory
+
+load @term/base/file/create
+  find make-folder
+
+load @term/base/file/blocking
+  find exists, name path-exists
+  find read, name read-disk-text
+  find write-path, name write-disk-text
 
 # the wall clock (epoch milliseconds, Date.now on node), never
 # the monotonic
@@ -83,6 +99,9 @@ load ../version
 
 load ./config-shape
   find fetch-config
+
+load ./file-store
+  find get-deck-dir
 
 load ./registry-naming
   find resolve-registry
@@ -260,9 +279,90 @@ task fetching-read-meta, mark private
       bind versions, versions
       bind found, found
 
+task cache-key-for, mark private
+  take registry, like text
+  take name, like text
+  like text
+
+  back '{registry}::{name}'
+
+task disk-meta-cache-path, mark private
+  take cache-key, like text
+  like text
+
+  firm digest, bytes-to-hex(sha256-digest(bytes-from-text(cache-key)))
+  back path-join(path-join(get-deck-dir(), 'meta-cache'), '{digest}.json')
+
+task load-disk-meta-cache, mark private
+  take cache-key, like text
+  like maybe, like registry-meta
+
+  firm file-path, disk-meta-cache-path(cache-key)
+
+  fork test, not(path-exists(file-path))
+    hold back make none
+
+  fork
+    mark unsafe
+    firm raw, read-disk-text(file-path)
+    back make some, fetching-read-meta(parse-json(raw))
+
+  halt take
+    take unread
+    back make none
+
+task save-disk-meta-cache, mark private
+  take cache-key, like text
+  take raw-body, like text
+  like void
+
+  fork
+    mark unsafe
+    firm file-path, disk-meta-cache-path(cache-key)
+    make-folder(path-directory(file-path))
+    write-disk-text(file-path, raw-body)
+
+  halt take
+    take problem
+    firm ignored, problem
+
+task cached-package-meta-for
+  take name, like text
+  take config, like fetch-config
+  like maybe, like registry-meta
+
+  firm registry, resolve-registry(name, config.registry, fetching-routes-of(config))
+  firm key, cache-key-for(registry, name)
+
+  fork test, meta-cache.has(key)
+    hold
+      firm cached, meta-cache.get(key)
+
+      fork test
+        or
+          config.offline
+          is-below(subtract(now-instant().to-epoch-milliseconds(), cached.time), cache-ttl-ms)
+        hold back make some, cached.data
+
+  fork test, config.offline
+    hold back load-disk-meta-cache(key)
+
+  back make none
+
 task cached-package-meta
   take name, like text
   like maybe, like registry-meta
+
+  firm key, cache-key-for(default-registry, name)
+
+  fork test, meta-cache.has(key)
+    hold
+      firm cached, meta-cache.get(key)
+
+      fork test
+        is-below subtract(now-instant().to-epoch-milliseconds(), cached.time)
+          cache-ttl-ms
+        hold back make some, cached.data
 
   fork test, meta-cache.has(name)
     hold
@@ -275,25 +375,49 @@ task cached-package-meta
 
   back make none
 
+task remember-package-meta-for
+  take name, like text
+  take config, like fetch-config
+  take data, like registry-meta
+  like void
+
+  firm registry, resolve-registry(name, config.registry, fetching-routes-of(config))
+  firm key, cache-key-for(registry, name)
+
+  meta-cache.set key
+    make cached-meta
+      bind data, data
+      bind time, now-instant().to-epoch-milliseconds()
+
 task remember-package-meta
   take name, like text
   take data, like registry-meta
   like void
 
-  meta-cache.set name
+  firm entry
     make cached-meta
       bind data, data
       bind time, now-instant().to-epoch-milliseconds()
+
+  meta-cache.set(name, entry)
+  meta-cache.set(cache-key-for(default-registry, name), entry)
 
 task fetch-package-meta-uncached
   take name, like text
   take config, like fetch-config
   like registry-meta
 
-  fork test, config.offline
-    hold halt 'Cannot fetch {name} in offline mode'
-
   firm registry, resolve-registry(name, config.registry, fetching-routes-of(config))
+  firm key, cache-key-for(registry, name)
+
+  fork test, config.offline
+    hold
+      sift load-disk-meta-cache(key)
+        case some
+          link cached
+          back cached
+        case none
+          halt 'Cannot fetch {name} in offline mode'
 
   # native scoped name, no `.tree` suffix:
   # `{registry}/@term/base`
@@ -308,24 +432,27 @@ task fetch-package-meta-uncached
     hold
       halt 'Failed to fetch {name}: {response.status}\n  GET {url}{fetching-body-line(response.body)}'
 
-  back fetching-read-meta(parse-json(response.body))
+  firm meta, fetching-read-meta(parse-json(response.body))
+
+  save-disk-meta-cache(key, response.body)
+  back meta
 
 task fetch-package-meta
   take name, like text
   take config, like fetch-config
   like registry-meta
 
-  fork test, config.offline
-    hold halt 'Cannot fetch {name} in offline mode'
-
-  sift cached-package-meta(name)
+  sift cached-package-meta-for(name, config)
     case some
       link data
       back data
     case none
+      fork test, config.offline
+        hold halt 'Cannot fetch {name} in offline mode'
+
       firm data, fetch-package-meta-uncached(name, config)
 
-      remember-package-meta(name, data)
+      remember-package-meta-for(name, config, data)
       back data
 
 task fetch-tarball
@@ -366,9 +493,17 @@ task get-version-list
   like list, like code
 
   flex out, make list
+
   walk meta.versions
     take version
-    out.push(parse-code(version))
+
+    fork
+      mark unsafe
+      out.push(parse-code(version))
+
+    halt take
+      take problem
+      firm skipped, problem
 
   back out
 

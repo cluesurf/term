@@ -1,0 +1,319 @@
+# Structured concurrency scopes (`task-scope`, `task-handle`,
+# `open-scope`, `join-all`, `with-timeout`). Guarantees that
+# child tasks are tracked within an enclosing lexical scope and
+# cancelled deterministically on failure or cancellation.
+mark stable
+
+load @term/base/duration
+  find duration
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/compute/error
+  find compute-error
+
+form scope-task-status
+  case pending
+  case completed
+  case failed
+  case cancelled
+
+form task-handle, mark shared
+  suit output
+  link identifier, like number
+  link label, like text
+  link status, like scope-task-status
+  link outcome
+    like maybe
+      like result
+        like output
+        like compute-error
+
+  # Current lifecycle status of this spawned task.
+  task current-status
+    take self
+    like scope-task-status
+
+    back self.status
+
+  # True when the task has been cancelled.
+  task is-cancelled
+    take self
+    like boolean
+
+    sift self.status
+      case cancelled
+        back true
+      miss
+        back false
+
+  # Mark this task handle cancelled if it has not completed.
+  task cancel
+    take self
+    like void
+
+    sift self.status
+      case completed
+        back
+      miss
+        save self.status, make scope-task-status.cancelled
+        save self.outcome
+          make some
+            bind value
+              make error
+                bind value
+                  make compute-error.cancelled
+                    bind reason, 'task handle cancelled'
+
+  # Resolve the handle outcome into a typed result.
+  task await
+    take self
+    like result
+      like output
+      like compute-error
+
+    sift self.outcome
+      case some
+        back self.outcome.value
+      case none
+        back
+          make error
+            bind value
+              make compute-error.cancelled
+                bind reason, 'task handle has no settled outcome'
+
+form task-scope, mark shared
+  link next-identifier, like number
+    fall 1
+  link total-spawned, like number
+    fall 0
+  link completed-count, like number
+    fall 0
+  link failed-count, like number
+    fall 0
+  link cancelled, like boolean
+    fall false
+  link closed, like boolean
+    fall false
+  link labels, like list, like text
+
+  task is-cancelled
+    take self
+    like boolean
+
+    back self.cancelled
+
+  task is-closed
+    take self
+    like boolean
+
+    back self.closed
+
+  task task-count
+    take self
+    like number
+
+    back self.total-spawned
+
+  task completed-tasks
+    take self
+    like number
+
+    back self.completed-count
+
+  task failed-tasks
+    take self
+    like number
+
+    back self.failed-count
+
+  # Cancel every task tracked by this scope and prevent new
+  # spawns.
+  task cancel-all
+    take self
+    like void
+
+    save self.cancelled, true
+    save self.closed, true
+
+  # Close the scope cleanly so no additional children may be
+  # spawned after lexical exit.
+  task close
+    take self
+    like void
+
+    save self.closed, true
+
+  # Spawn a named unit of work inside this structured scope.
+  # Refuses with a cancelled handle when the scope is already
+  # closed or cancelled, and propagates cancellation across the
+  # scope on first child error.
+  task spawn
+    suit output
+    take self
+    take label, like text
+    take work
+      like task
+        like result
+          like output
+          like compute-error
+    like task-handle output
+
+    firm identifier, self.next-identifier
+
+    save self.next-identifier, add(identifier, 1)
+
+    fork test
+      hook test, or(self.cancelled, self.closed)
+      hold
+        back
+          make task-handle
+            bind identifier, identifier
+            bind label, label
+            bind status, make scope-task-status.cancelled
+            bind outcome
+              make some
+                bind value
+                  make error
+                    bind value
+                      make compute-error.cancelled
+                        bind reason, 'scope is closed or cancelled'
+
+    save self.total-spawned, add(self.total-spawned, 1)
+    self.labels.push(label)
+
+    firm outcome, call work
+
+    sift outcome
+      case okay
+        save self.completed-count, add(self.completed-count, 1)
+        back
+          make task-handle
+            bind identifier, identifier
+            bind label, label
+            bind status, make scope-task-status.completed
+            bind outcome, make some, bind value, outcome
+      case error
+        save self.failed-count, add(self.failed-count, 1)
+        save self.cancelled, true
+        save self.closed, true
+        back
+          make task-handle
+            bind identifier, identifier
+            bind label, label
+            bind status, make scope-task-status.failed
+            bind outcome, make some, bind value, outcome
+
+# Create a fresh open structured `task-scope`.
+task make-task-scope
+  like task-scope
+
+  flex labels, make list
+
+  back
+    make task-scope
+      bind next-identifier, 1
+      bind total-spawned, 0
+      bind completed-count, 0
+      bind failed-count, 0
+      bind cancelled, false
+      bind closed, false
+      bind labels, labels
+
+# Run `body` with a lexical `task-scope`, guaranteeing the
+# scope is closed before returning.
+task open-scope
+  suit output
+  take body
+    like task
+      take scope, like task-scope
+      like result
+        like output
+        like compute-error
+  like result
+    like output
+    like compute-error
+
+  firm scope, make-task-scope()
+  firm answer, call body, scope
+
+  sift answer
+    case error
+      scope.cancel-all()
+      back answer
+    case okay
+      scope.close()
+      back answer
+
+# Run every work item in order inside a structured scope,
+# returning all outputs or cancelling the scope on the first
+# failure.
+task join-all
+  suit output
+  take items
+    like list
+      like task
+        like result
+          like output
+          like compute-error
+  like result
+    like list, like output
+    like compute-error
+
+  firm scope, make-task-scope()
+  flex outputs, make list
+  flex index, 0
+  firm total, items.length
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm work, get(items, index)
+      firm handle, scope.spawn('join-task', work)
+      firm settled, handle.await()
+
+      sift settled
+        case okay
+          outputs.push(settled.value)
+        case error
+          scope.cancel-all()
+          back make error, bind value, settled.value
+
+      save index, add(index, 1)
+
+  scope.close()
+  back make okay, bind value, outputs
+
+# Evaluate `work` against a deterministic timeout budget
+# represented as `@term/base/duration`.
+task with-timeout
+  suit output
+  take budget, like duration
+  take elapsed, like duration
+  take work
+    like task
+      like result
+        like output
+        like compute-error
+  like result
+    like output
+    like compute-error
+
+  fork test
+    hook test, is-above(elapsed.to-nanoseconds(), budget.to-nanoseconds())
+    hold
+      back
+        make error
+          bind value
+            make compute-error.timed-out
+              bind reason, 'operation exceeded timeout duration'
+
+  back call work

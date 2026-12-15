@@ -140,13 +140,32 @@ mod smt_text {
         let body = body_lines.join("\n");
         if has_inner_reset {
             format!(
-                "(set-option :timeout {})\n{}\n(echo \"{}\")\n",
+                "(set-option :timeout {})\n{}\n(reset)\n(echo \"{}\")\n",
                 timeout_ms, body, FRAME_SENTINEL
             )
         } else {
+            let mut hoisted_options: Vec<&str> = Vec::new();
+            let mut first_non_option = 0usize;
+            while first_non_option < body_lines.len() {
+                let trimmed = body_lines[first_non_option].trim();
+                if trimmed.is_empty() || trimmed.starts_with("(set-option ") {
+                    if trimmed.starts_with("(set-option ") {
+                        hoisted_options.push(trimmed);
+                    }
+                    first_non_option += 1;
+                } else {
+                    break;
+                }
+            }
+            let inner_body = body_lines[first_non_option..].join("\n");
+            let mut prefix = format!("(set-option :timeout {})\n", timeout_ms);
+            for opt in hoisted_options {
+                prefix.push_str(opt);
+                prefix.push('\n');
+            }
             format!(
-                "(set-option :timeout {})\n(push 1)\n{}\n(pop 1)\n(echo \"{}\")\n",
-                timeout_ms, body, FRAME_SENTINEL
+                "{}(push 1)\n{}\n(pop 1)\n(echo \"{}\")\n",
+                prefix, inner_body, FRAME_SENTINEL
             )
         }
     }

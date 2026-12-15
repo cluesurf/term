@@ -24,21 +24,21 @@
 load ./osv-reading
   find from-osv-feed
 
-# the bulk service and the registry name, @term/package's ports
-# (term-cli-in-term-0237), where the package manager's faces
-# were docked
-load @term/package/package/advisory-audit
-  find audit-dependencies
-  find advisory, name registry-advisory
-
 load @term/package/package/config-shape
   find fetch-config
 
+load @term/package/package/installing
+  find project-fetch-config
+
+load @term/package/package/manifest-reading
+  find load-manifest
+
 load @term/package/package/registry-naming
   find to-registry-name
+  find resolve-registry
 
 load @term/package/package/grammar-reading
-  find make-grammars
+  find default-grammars
 
 load @term/base/maybe
   find maybe
@@ -49,15 +49,26 @@ load @term/base/list
 
 load @term/base/hash
   find hash
+  find keys
 
 load @term/base/text
   find ends-with
+  find starts-with
   find to-lower-case
+
+load @term/base/bytes
+  find from-text, name bytes-from-text
+  find to-text, name bytes-to-text
+
+load @term/base/network/http
+  find open-exchange
+  find read-exchange
 
 load @term/base/path
   find join, name path-join
 
 load @term/base/file/blocking
+  find exists, name path-exists
   find read, name read-file
   find list, name list-dir
   find stat, name stat-path
@@ -73,18 +84,22 @@ load ./scan-shapes
   find dependency-node
   find advisory-of
   find has-key
+  find text-at
 
 load @term/base/json
   find parse, name parse-json
+  find format, name format-json
   find make-object
   find set-field
   find make-array
   find push-item
   find from-text
+  find get-field
   find is-array
   find is-object
   find array-size
   find array-item
+  find object-keys
 
 form advisory-source
   link name, like text
@@ -186,34 +201,31 @@ task sources-is-directory, mark private
 
     miss back false
 
-# an advisory of the bulk service, its npm range string carried
-# as rangeExpression: the original's `{ id: item.url ||
-# `${item.name}@${item.version}`, packageName, severity, title:
-# item.title, url: item.url, ranges: [], rangeExpression:
-# item.vulnerableRange, references: item.url ? [item.url] : []
-# }`
+# an advisory returned by a project registry's bulk endpoint
 task sources-registry-advisory, mark private
-  take item, like registry-advisory
-  take registry, like text
+  take package-name, like text
+  take item, like dynamic
   take severity, like text
   like advisory
 
-  firm url, item.url
+  firm url, text-at(item, 'url')
+  firm title, text-at(item, 'title')
+  firm vuln-range, text-at(item, 'vulnerable_versions')
   flex id, url
 
   fork test, is-equal(id, '')
     hold
-      save id, '{item.name}@{item.version}'
+      save id, '{package-name}@{vuln-range}'
 
   firm written, make-object()
 
   set-field(written, 'id', from-text(id))
-  set-field(written, 'packageName', from-text(registry))
+  set-field(written, 'packageName', from-text(package-name))
   set-field(written, 'severity', from-text(severity))
-  set-field(written, 'title', from-text(item.title))
+  set-field(written, 'title', from-text(title))
   set-field(written, 'url', from-text(url))
   set-field(written, 'ranges', make-array())
-  set-field(written, 'rangeExpression', from-text(item.vulnerable-range))
+  set-field(written, 'rangeExpression', from-text(vuln-range))
 
   firm references, make-array()
 
@@ -298,6 +310,19 @@ task gather-local, mark private
   take ecosystem, like text
   like advisory-gathering
 
+  flex dir-exists, false
+
+  fork
+    mark unsafe
+    save dir-exists, path-exists(dir)
+
+  halt take
+    take unread
+    save dir-exists, false
+
+  fork test, not(dir-exists)
+    hold back sources-unavailable()
+
   firm files, read-json-files-under(dir)
   flex advisories, like list, like advisory
     make list
@@ -337,27 +362,218 @@ task gather-osv-file, mark private
 
   back sources-unavailable()
 
-task gather-registry, mark private
-  take root, like text
+# Query OSV.dev (`https://api.osv.dev/v1/querybatch`) for the
+# project's resolved dependencies; returns `available: false`
+# gracefully when offline or unreachable.
+task gather-osv-api, mark private
+  take nodes, like list, like dependency-node
+  take ecosystem, like text
   like advisory-gathering
+
+  fork test, is-equal(nodes.length, 0)
+    hold
+      flex empty, like list, like advisory
+        make list
+      back sources-gathering(empty, true)
 
   fork
     mark unsafe
-    # no fetch config, so the port's default, as the face passed
-    # none
-    firm no-config, like maybe, like fetch-config
-      make none
-    firm result, audit-dependencies(root, no-config, make-grammars())
-    fork test, not(result.available)
+    firm payload, make-object()
+    firm queries, make-array()
+
+    walk nodes
+      take node
+      firm entry, make-object()
+      firm pkg, make-object()
+
+      set-field(pkg, 'name', from-text(node.name))
+      set-field(pkg, 'ecosystem', from-text(ecosystem))
+      set-field(entry, 'package', pkg)
+      set-field(entry, 'version', from-text(node.version))
+      push-item(queries, entry)
+
+    set-field(payload, 'queries', queries)
+
+    flex headers, make hash
+    headers.set('content-type', 'application/json')
+    headers.set('accept', 'application/json')
+
+    firm body-bytes, bytes-from-text(format-json(payload))
+    firm exchange
+      open-exchange 'POST'
+        'https://api.osv.dev/v1/querybatch'
+        body-bytes
+        headers
+        15000
+
+    fork test, or(is-below(exchange.status, 200), is-above(exchange.status, 299))
       hold back sources-unavailable()
+
+    firm raw-body, bytes-to-text(read-exchange(exchange, 8388608))
+    firm parsed, parse-json(raw-body)
     flex advisories, like list, like advisory
       make list
-    walk result.advisories
-      take item
-      firm registry, to-registry-name(item.name)
-      firm severity, registry-severity(to-lower-case(item.severity))
 
-      advisories.push(sources-registry-advisory(item, registry, severity))
+    fork test, and(is-object(parsed), has-key(parsed, 'results'))
+      hold
+        firm results, get-field(parsed, 'results')
+
+        fork test, is-array(results)
+          hold
+            flex at, 0
+            firm count, array-size(results)
+
+            walk test
+              hook test, is-below(at, count)
+              hook hold
+                firm item, array-item(results, at)
+
+                fork test, and(is-object(item), has-key(item, 'vulns'))
+                  hold
+                    walk from-osv-feed(get-field(item, 'vulns'), ecosystem)
+                      take adv
+                      advisories.push(adv)
+
+                save at, add(at, 1)
+
+    back sources-gathering(advisories, true)
+
+  halt take
+    take problem
+    back sources-unavailable()
+
+  back sources-unavailable()
+
+# Query configured HTTP registries (from `deck.term` via
+# `project-fetch-config`) rather than hardcoded `npmjs.org/*.tree`
+task gather-registry, mark private
+  take root, like text
+  take nodes, like list, like dependency-node
+  like advisory-gathering
+
+  fork test, is-equal(nodes.length, 0)
+    hold
+      flex empty, like list, like advisory
+        make list
+      back sources-gathering(empty, true)
+
+  fork
+    mark unsafe
+    firm manifest, load-manifest(root, default-grammars())
+    firm config, project-fetch-config(manifest)
+
+    fork test, config.offline
+      hold back sources-unavailable()
+
+    # Group HTTP (non-OCI) package versions by configured registry URL
+    flex by-registry
+      like hash
+        like text
+        like hash
+          like text
+          like list, like text
+      make hash
+
+    walk nodes
+      take node
+      firm reg-url, resolve-registry(node.name, config.registry, config.scope-registries)
+
+      fork test
+        or
+          starts-with(reg-url, 'http://')
+          starts-with(reg-url, 'https://')
+        hold
+          flex pkg-map
+            like hash
+              like text
+              like list, like text
+            make hash
+
+          fork test, by-registry.has(reg-url)
+            hold
+              save pkg-map, by-registry.get(reg-url)
+
+          flex versions, like list, like text
+            make list
+
+          fork test, pkg-map.has(node.name)
+            hold
+              save versions, pkg-map.get(node.name)
+
+          versions.push(node.version)
+          pkg-map.set(node.name, versions)
+          by-registry.set(reg-url, pkg-map)
+
+    firm reg-urls, keys(by-registry)
+
+    fork test, is-equal(reg-urls.length, 0)
+      hold back sources-unavailable()
+
+    flex advisories, like list, like advisory
+      make list
+    flex any-available, false
+
+    walk reg-urls
+      take reg-url
+      firm pkg-map, by-registry.get(reg-url)
+      firm payload, make-object()
+
+      walk keys(pkg-map)
+        take pkg-name
+        firm arr, make-array()
+
+        walk pkg-map.get(pkg-name)
+          take ver
+          push-item(arr, from-text(ver))
+
+        set-field(payload, pkg-name, arr)
+
+      flex headers, make hash
+      headers.set('content-type', 'application/json')
+      headers.set('accept', 'application/json')
+
+      fork
+        mark unsafe
+        firm exchange
+          open-exchange 'POST'
+            '{reg-url}/-/npm/v1/security/advisories/bulk'
+            bytes-from-text(format-json(payload))
+            headers
+            15000
+
+        fork test, and(is-minimum(exchange.status, 200), is-maximum(exchange.status, 299))
+          hold
+            save any-available, true
+            firm body, parse-json(bytes-to-text(read-exchange(exchange, 8388608)))
+
+            fork test, is-object(body)
+              hold
+                walk object-keys(body)
+                  take pkg-name
+                  firm entries, get-field(body, pkg-name)
+
+                  fork test, is-array(entries)
+                    hold
+                      flex at, 0
+                      firm count, array-size(entries)
+
+                      walk test
+                        hook test, is-below(at, count)
+                        hook hold
+                          firm item, array-item(entries, at)
+                          firm reg-name, to-registry-name(pkg-name)
+                          firm sev, registry-severity(to-lower-case(text-at(item, 'severity')))
+
+                          advisories.push(sources-registry-advisory(reg-name, item, sev))
+                          save at, add(at, 1)
+
+      halt take
+        take problem
+        firm skipped, problem
+
+    fork test, not(any-available)
+      hold back sources-unavailable()
+
     back sources-gathering(advisories, true)
 
   halt take
@@ -422,8 +638,25 @@ task osv-file-source
       bind name, 'osv:{file}'
       bind gather, gather
 
-# the registry's npm-compatible bulk advisory service, through
-# the package manager's client
+# the OSV.dev batch vulnerability API
+task osv-api-source
+  take ecosystem, like text
+  like advisory-source
+
+  firm gather
+    task
+      mark async
+      take nodes, like list, like dependency-node
+      like advisory-gathering
+
+      back gather-osv-api(nodes, ecosystem)
+
+  back
+    make advisory-source
+      bind name, 'osv-api:{ecosystem}'
+      bind gather, gather
+
+# the project's configured HTTP registries' bulk advisory service
 task registry-source
   take root, like text
   like advisory-source
@@ -434,7 +667,7 @@ task registry-source
       take nodes, like list, like dependency-node
       like advisory-gathering
 
-      back gather-registry(root)
+      back gather-registry(root, nodes)
 
   back
     make advisory-source

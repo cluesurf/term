@@ -115,3 +115,15 @@
   body: (grammar_body) @injection.content)
   (#match? @_lang "^(shell|bash)$")
   (#set! injection.language "bash"))
+
+((grammar_literal
+  name: (identifier) @_lang
+  body: (grammar_body) @injection.content)
+  (#eq? @_lang "latex")
+  (#set! injection.language "latex"))
+
+((grammar_literal
+  name: (identifier) @_lang
+  body: (grammar_body) @injection.content)
+  (#eq? @_lang "term")
+  (#set! injection.language "tree"))

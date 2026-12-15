@@ -165,13 +165,21 @@
 (like_clause type: (identifier) @type)
 (like_clause
   type: (identifier) @type.builtin
-  (#match? @type.builtin "^(text|number|boolean|void|list|hash|maybe|result|float|integer|natural-number|size|bytes|rune|dynamic|unknown|task|self|name|view|form|term|seed|signal|world)$"))
+  (#match? @type.builtin "^(text|number|boolean|void|list|hash|maybe|result|float|integer|natural|natural-number|size|usize|isize|u8|u16|u32|u64|u128|i8|i16|i32|i64|i128|f32|f64|bytes|buffer|json|rune|dynamic|unknown|any|never|task|self|name|view|form|term|seed|signal|world|byte-index|rune-index|grapheme-index|utf16-index)$"))
 
 (link_clause "link" @keyword)
 (link_clause name: (identifier) @variable.member)
 
 (save_statement "save" @keyword)
 (save_statement target: (identifier) @variable)
+
+(firm_statement "firm" @keyword)
+(firm_statement name: (identifier) @constant)
+
+(flex_statement "flex" @keyword)
+(flex_statement name: (identifier) @variable)
+
+(rest_clause "rest" @keyword)
 
 (host_statement "host" @keyword)
 (host_statement name: (identifier) @constant)

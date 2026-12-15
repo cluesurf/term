@@ -28,6 +28,11 @@ load ../compile/node
   find statement
   find type
 
+load ../parser/diagnostic
+  find diagnostic
+  find diagnose
+  find diagnostic-input
+
 form type-alias
   # the type parameters, `head a`, in order
   link params, like list, like text
@@ -321,9 +326,9 @@ task function-like, mark private
     miss back one
 
 # a type with its transparent aliases unfolded to their base,
-# following a chain, each alias once (guarded against a cycle):
-# what the checker unifies and calls (check/infer.ts
-# `unfoldAlias`, check/expect.tree)
+# following chains at the head and recursively across nested
+# type arguments, lists, maps, and functions, guarded against
+# cycles at every branch
 task unfold-alias
   take given, like type
   take aliases
@@ -332,8 +337,20 @@ task unfold-alias
       like type-alias
   like type
 
+  flex empty-seen, make list
+  back unfold-alias-with-seen(given, aliases, empty-seen)
+
+task unfold-alias-with-seen, mark private
+  take given, like type
+  take aliases
+    like hash
+      like text
+      like type-alias
+  take outer-seen, like list, like text
+  like type
+
   flex current, given
-  flex seen, make list
+  flex seen, copy-names(outer-seen)
   flex going, true
 
   walk test
@@ -353,7 +370,173 @@ task unfold-alias
           save current, through.type
           save going, true
 
-  back current
+  sift current
+    case named
+      fork test, is-equal(args.length, 0)
+        hold back current
+
+      flex args-out, make list
+      walk args
+        take arg
+        push(args-out, unfold-alias-with-seen(arg, aliases, seen))
+
+      fork test, is-above(value-args.length, 0)
+        hold
+          flex value-args-out, make list
+          walk value-args
+            take value-arg
+            push(value-args-out, value-arg)
+
+          back
+            make type.named
+              bind name, name
+              bind args, args-out
+              bind value-args, value-args-out
+
+      back
+        make type.named
+          bind name, name
+          bind args, args-out
+
+    case array
+      firm element-out, unfold-alias-with-seen(element, aliases, seen)
+      back make type.array, bind element, element-out
+
+    case map
+      firm key-out, unfold-alias-with-seen(key, aliases, seen)
+      firm value-out, unfold-alias-with-seen(value, aliases, seen)
+
+      back
+        make type.map
+          bind key, key-out
+          bind value, value-out
+
+    case function
+      flex params-out, make list
+      walk params
+        take param
+        push(params-out, unfold-alias-with-seen(param, aliases, seen))
+
+      firm result-out, unfold-alias-with-seen(result, aliases, seen)
+      back function-like(current, params-out, result-out)
+
+    miss back current
+
+# Return every transparent alias name whose definition reaches
+# itself directly or through nested type positions.
+task detect-cyclic-aliases
+  take aliases
+    like hash
+      like text
+      like type-alias
+  like list, like text
+
+  flex cyclic, make list
+
+  walk aliases.keys()
+    take alias-name
+    firm entry, aliases.get(alias-name)
+    flex visited, make list
+    push(visited, alias-name)
+
+    fork test, reaches-alias-cycle(entry.type, aliases, alias-name, visited)
+      hold
+        push(cyclic, alias-name)
+
+  back cyclic
+
+# Emit diagnostics for every cyclic transparent type alias in
+# `program`.
+task check-cyclic-aliases
+  take program, like list, like statement
+  take file, like text
+  like list, like diagnostic
+
+  firm aliases, transparent-aliases(program)
+  firm cyclic-names, detect-cyclic-aliases(aliases)
+  flex diagnostics, make list
+
+  fork test, is-equal(cyclic-names.length, 0)
+    hold back diagnostics
+
+  walk program
+    take one
+
+    sift one
+      case record-type
+        fork test, has-name(cyclic-names, name)
+          hold
+            firm input
+              make diagnostic-input
+                bind file, file
+                bind span, span
+                bind message, make some, 'cyclic type alias "{name}" expands to itself'
+                bind hint, make some, 'break the cycle or declare a nominal `form` with fields or cases'
+            firm kind, make type-mismatch
+            push(diagnostics, diagnose(kind, input))
+
+      miss turn next
+
+  back diagnostics
+
+task reaches-alias-cycle, mark private
+  take current, like type
+  take aliases
+    like hash
+      like text
+      like type-alias
+  take target-name, like text
+  take visited, like list, like text
+  like boolean
+
+  sift current
+    case named
+      fork test, is-equal(name, target-name)
+        hold back true
+
+      fork test, and(aliases.has(name), not(has-name(visited, name)))
+        hold
+          flex next-visited, copy-names(visited)
+          push(next-visited, name)
+          firm entry, aliases.get(name)
+
+          fork test, reaches-alias-cycle(entry.type, aliases, target-name, next-visited)
+            hold back true
+
+      walk args
+        take arg
+
+        fork test, reaches-alias-cycle(arg, aliases, target-name, visited)
+          hold back true
+
+      back false
+
+    case array
+      back reaches-alias-cycle(element, aliases, target-name, visited)
+    case map
+      back
+        or
+          reaches-alias-cycle(key, aliases, target-name, visited)
+          reaches-alias-cycle(value, aliases, target-name, visited)
+    case function
+      walk params
+        take param
+
+        fork test, reaches-alias-cycle(param, aliases, target-name, visited)
+          hold back true
+
+      back reaches-alias-cycle(result, aliases, target-name, visited)
+    miss back false
+
+task copy-names, mark private
+  take values, like list, like text
+  like list, like text
+
+  flex out, make list
+  walk values
+    take one
+    push(out, one)
+  back out
 
 # a named type's name, or `<>`
 task named-of, mark private

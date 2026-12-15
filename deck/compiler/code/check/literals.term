@@ -29,6 +29,7 @@ load @term/base/maybe
 
 load @term/base/text
   find starts-with
+  find substring
 
 load @term/base/integer/big
   find big-integer
@@ -47,6 +48,7 @@ load ../parser/diagnostic
 
 load ../compile/node
   find binary-op
+  find unary-op
   find expression
   find expression-span
   find expression-type
@@ -200,33 +202,32 @@ task check-widths
     make width-diagnostic-sink
       bind items, make list
 
-  # a list literal declared a list of a width (`save ys, like list, like u8 / make
-  # list(3, 300)`), or returned as the
-  # result of a task declared one: each literal item is inside the width
-  # (width-0011, check/infer.ts `inferWanted`)
+  # Check scalar, list, map, return, assign, closure, and fall
+  # default literals across every top-level statement in `file`.
   walk program
     take one
     sift one
+      case let
+        fork test, not(is-in-file(span, file))
+          hold turn next
+        check-typed-value(type, name, init, file, env, sink)
       case function
         fork test, not(is-in-file(span, file))
           hold turn next
-        firm result-width, list-width(result)
-        walk statements-in(body)
-          take inner
-          sift inner
-            case let
-              check-list-items(list-width(type), name, init, file, env, sink)
-            case return
-              sift value
-                case some
-                  link returned
-                  check-list-items result-width, 'the result', returned, file, env, sink
-                case none
-                  firm nothing, 0
-            miss turn next
+        walk params
+          take param
+          sift param.fallback
+            case some
+              link fallback
+              fork test, is-unequal(param.width, '')
+                hold
+                  check-in-width(param.width, param.name, fallback, file, env, sink)
+                miss
+                  check-typed-value(param.type, param.name, fallback, file, env, sink)
+            case none
+              firm no-fallback, 0
+        check-body-widths(body, result, file, env, sink)
       miss turn next
-  fork test, and(is-equal(tasks.length, 0), not(any-field))
-    hold back sink.items
   walk program
     take one
     sift one
@@ -247,17 +248,22 @@ task check-widths
                     take arg-name
                     push(arg-names, arg-name)
                   check-call(tasks, called, args, arg-names, file, env, sink)
-                miss turn next
+                miss
+                  check-callee-type-args(callee, args, file, env, sink)
             case record
-              walk fields
-                take field
-                check-field field-table
-                  '{name}/{field.name}'
-                  field.name
-                  field.value
-                  file
-                  env
-                  sink
+              fork test, any-field
+                hold
+                  walk fields
+                    take field
+                    check-field field-table
+                      '{name}/{field.name}'
+                      field.name
+                      field.value
+                      file
+                      env
+                      sink
+            case closure
+              check-body-widths(body, result, file, env, sink)
             miss turn next
       miss turn next
   back sink.items
@@ -336,42 +342,229 @@ task check-in-width
   sift given
     case integer
       firm exact, exact-of(value, digits)
-      sift width-limit-of(width)
+      check-exact-in-width(width, name, exact, span, file, env, sink)
+    case unary
+      sift op
+        case negate
+          sift operand
+            case integer
+              firm exact, negate-big-integer(exact-of(value, digits))
+              check-exact-in-width(width, name, exact, span, file, env, sink)
+            miss firm nothing, 0
+        miss firm nothing, 0
+    miss firm nothing, 0
+
+task check-exact-in-width
+  mark private
+  take width, like text
+  take name, like text
+  take exact, like big-integer
+  take at, like span
+  take file, like text
+  take env, like text
+  take sink, like width-diagnostic-sink
+
+  like void
+
+  sift width-limit-of(width)
+    case some
+      link math-limit
+      firm math-low, make-big-integer(math-limit.low)
+      firm math-high, make-big-integer(math-limit.high)
+      fork test
+        or
+          is-below(big-compare(exact, math-low), 0)
+          is-above(big-compare(exact, math-high), 0)
+        hold
+          firm shown, exact.text()
+          push sink.items
+            mismatch(file, at, '{shown} is outside `{width}` ({math-limit.low} to {math-limit.high}), the width of "{name}"', '')
+          back
+      sift runtime-width-limit-of(width, env)
         case some
-          link math-limit
-          firm math-low, make-big-integer(math-limit.low)
-          firm math-high, make-big-integer(math-limit.high)
+          link runtime-limit
+          firm runtime-low, make-big-integer(runtime-limit.low)
+          firm runtime-high, make-big-integer(runtime-limit.high)
           fork test
             or
-              is-below(big-compare(exact, math-low), 0)
-              is-above(big-compare(exact, math-high), 0)
+              is-below(big-compare(exact, runtime-low), 0)
+              is-above(big-compare(exact, runtime-high), 0)
             hold
               firm shown, exact.text()
+              firm cap-hint, width-hint-for(width)
               push sink.items
-                mismatch(file, span, '{shown} is outside `{width}` ({math-limit.low} to {math-limit.high}), the width of "{name}"', '')
-              back
-          sift runtime-width-limit-of(width, env)
-            case some
-              link runtime-limit
-              firm runtime-low, make-big-integer(runtime-limit.low)
-              firm runtime-high, make-big-integer(runtime-limit.high)
-              fork test
-                or
-                  is-below(big-compare(exact, runtime-low), 0)
-                  is-above(big-compare(exact, runtime-high), 0)
-                hold
-                  firm shown, exact.text()
-                  firm cap-hint, width-hint-for(width)
-                  push sink.items
-                    mismatch file
-                      span
-                      '{shown} exceeds the runtime-representable `{width}` range ({runtime-limit.low} to {runtime-limit.high}) of "{name}"'
-                      cap-hint
-            case none
-              firm no-runtime-limit, 0
+                mismatch file
+                  at
+                  '{shown} exceeds the runtime-representable `{width}` range ({runtime-limit.low} to {runtime-limit.high}) of "{name}"'
+                  cap-hint
         case none
-          firm no-math-limit, 0
-    miss firm nothing, 0
+          firm no-runtime-limit, 0
+    case none
+      firm no-math-limit, 0
+
+task negate-big-integer
+  mark private
+  take value, like big-integer
+
+  like big-integer
+
+  firm shown, value.text()
+  fork test, is-equal(shown, '0')
+    hold back value
+  fork test, starts-with(shown, '-')
+    hold back make-big-integer(substring(shown, 1, shown.length))
+  back make-big-integer('-{shown}')
+
+task scalar-width
+  mark private
+  take given, like maybe, like type
+
+  like text
+
+  sift given
+    case some
+      link known
+      sift known
+        case number
+          back width
+        miss back ''
+    case none
+      back ''
+
+task map-key-width
+  mark private
+  take given, like maybe, like type
+
+  like text
+
+  sift given
+    case some
+      link known
+      sift known
+        case map
+          sift key
+            case number
+              back width
+            miss back ''
+        miss back ''
+    case none
+      back ''
+
+task map-value-width
+  mark private
+  take given, like maybe, like type
+
+  like text
+
+  sift given
+    case some
+      link known
+      sift known
+        case map
+          sift value
+            case number
+              back width
+            miss back ''
+        miss back ''
+    case none
+      back ''
+
+task check-typed-value
+  mark private
+  take given-type, like maybe, like type
+  take name, like text
+  take given, like expression
+  take file, like text
+  take env, like text
+  take sink, like width-diagnostic-sink
+
+  like void
+
+  firm direct-width, scalar-width(given-type)
+  fork test, is-unequal(direct-width, '')
+    hold
+      check-in-width(direct-width, name, given, file, env, sink)
+      back
+  firm element-width, list-width(given-type)
+  fork test, is-unequal(element-width, '')
+    hold
+      check-list-items(element-width, name, given, file, env, sink)
+      back
+  firm key-width, map-key-width(given-type)
+  firm value-width, map-value-width(given-type)
+  fork test, or(is-unequal(key-width, ''), is-unequal(value-width, ''))
+    hold
+      sift given
+        case map
+          walk entries
+            take entry
+            fork test, is-unequal(key-width, '')
+              hold
+                check-in-width(key-width, name, entry.key, file, env, sink)
+            fork test, is-unequal(value-width, '')
+              hold
+                check-in-width(value-width, name, entry.value, file, env, sink)
+        miss firm nothing, 0
+
+task check-body-widths
+  mark private
+  take body, like list, like statement
+  take result-type, like maybe, like type
+  take file, like text
+  take env, like text
+  take sink, like width-diagnostic-sink
+
+  like void
+
+  walk statements-in(body)
+    take inner
+    sift inner
+      case let
+        check-typed-value(type, name, init, file, env, sink)
+      case assign
+        check-typed-value(expression-type(target), 'the assigned target', value, file, env, sink)
+      case return
+        sift value
+          case some
+            link returned
+            check-typed-value(result-type, 'the result', returned, file, env, sink)
+          case none
+            firm nothing, 0
+      miss turn next
+
+task check-callee-type-args
+  mark private
+  take callee, like expression
+  take args, like list, like expression
+  take file, like text
+  take env, like text
+  take sink, like width-diagnostic-sink
+
+  like void
+
+  sift expression-type(callee)
+    case some
+      link callee-type
+      sift callee-type
+        case function
+          walk args
+            take arg
+            take index
+            fork test, is-below(index, params.length)
+              hold
+                firm param-type, get(params, index)
+                flex param-label, 'argument'
+                fork test, is-below(index, param-names.length)
+                  hold
+                    firm named-param, get(param-names, index)
+                    fork test, is-unequal(named-param, '')
+                      hold
+                        save param-label, named-param
+                firm wrapped-param, make some, param-type
+                check-typed-value(wrapped-param, param-label, arg, file, env, sink)
+        miss firm nothing, 0
+    case none
+      firm nothing, 0
 
 # the width of a list type's element when it is a number of a width (`like list,
 # like u8`), else the empty text

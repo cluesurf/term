@@ -1,0 +1,1158 @@
+# TIR Proof Fact Table (Layer 1).
+#
+# Persists proven `term hold`, `have`, `must`, and
+# `fast-relational` facts keyed by SSA `(block-id, value-name)`
+# so downstream SSA passes and all target emitters can elide
+# bounds checks, overflow checks, division-by-zero traps,
+# duplicate UTF-8 validation, and unreachable variant arms, and
+# unlock bitmask modulo and binary search automatically.
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/list
+  find list
+  find contains
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load ../../compile/node
+  find binary-op
+  find expression
+  find statement
+  find unary-op
+
+load ./known-bits
+  find known-bits
+  find known-bits-bottom
+  find known-bits-from-constant
+  find known-bits-from-interval
+  find known-bits-is-non-negative
+  find known-bits-is-nonzero
+  find known-bits-is-power-of-two
+  find known-bits-join
+  find known-bits-meet
+  find known-bits-modulo-mask
+  find known-bits-refine-comparison
+  find known-bits-unknown
+
+# Closed integer interval `[minimum, maximum]` with optional
+# endpoints and an explicit unreachable (`bottom`) flag.
+form numeric-interval
+  link has-minimum, like boolean
+  link minimum, like number
+  link has-maximum, like boolean
+  link maximum, like number
+  link unreachable, like boolean
+
+# Complete proof fact record attached to one SSA value at one
+# CFG block.
+form value-proof-facts
+  link interval, like numeric-interval
+  link known-bits, like known-bits
+  link non-empty, like boolean
+  link is-sorted, like boolean
+  link is-distinct, like boolean
+  link is-ascii, like boolean
+  link is-valid-utf8, like boolean
+  link power-of-two, like boolean
+  link non-zero, like boolean
+  link non-null, like boolean
+  link active-variant, like text
+  link proven-bounds-of, like list, like text
+  link proven-source, like text
+
+# Interprocedural proof summary propagated across call
+# boundaries via bottom-up SCC analysis.
+form function-proof-summary
+  link function-name, like text
+  link return-facts, like value-proof-facts
+  link guaranteed-overflow-free, like boolean
+  link guaranteed-total, like boolean
+  link parameter-facts
+    like hash
+      like text
+      like value-proof-facts
+
+# Result of branch-predicate path refinement on a conditional
+# edge.
+form branch-refinement
+  link when-true, like value-proof-facts
+  link when-false, like value-proof-facts
+
+# Persistent TIR Proof Fact Table keyed by `{block-id}:{value-name}`.
+form proof-fact-table, mark shared
+  link entries
+    like hash
+      like text
+      like value-proof-facts
+  link entry-facts
+    like hash
+      like text
+      like value-proof-facts
+  link function-summaries
+    like hash
+      like text
+      like function-proof-summary
+  link ingested-fact-count, like number
+
+# ---- numeric interval constructors and lattice operations ----
+task interval-unbounded
+  like numeric-interval
+
+  back
+    make numeric-interval
+      bind has-minimum, false
+      bind minimum, 0
+      bind has-maximum, false
+      bind maximum, 0
+      bind unreachable, false
+
+task interval-unreachable
+  like numeric-interval
+
+  back
+    make numeric-interval
+      bind has-minimum, true
+      bind minimum, 1
+      bind has-maximum, true
+      bind maximum, 0
+      bind unreachable, true
+
+task make-numeric-interval
+  take has-minimum, like boolean
+  take minimum, like number
+  take has-maximum, like boolean
+  take maximum, like number
+  like numeric-interval
+
+  fork test
+    and
+      has-minimum
+      has-maximum
+      is-above(minimum, maximum)
+    hold back interval-unreachable()
+
+  back
+    make numeric-interval
+      bind has-minimum, has-minimum
+      bind minimum, minimum
+      bind has-maximum, has-maximum
+      bind maximum, maximum
+      bind unreachable, false
+
+task interval-from-bounds
+  take minimum, like number
+  take maximum, like number
+  like numeric-interval
+
+  back make-numeric-interval(true, minimum, true, maximum)
+
+task interval-from-constant
+  take value, like number
+  like numeric-interval
+
+  back make-numeric-interval(true, value, true, value)
+
+task interval-join
+  take left, like numeric-interval
+  take right, like numeric-interval
+  like numeric-interval
+
+  fork test, left.unreachable
+    hold back right
+  fork test, right.unreachable
+    hold back left
+
+  flex joined-has-minimum, and(left.has-minimum, right.has-minimum)
+  flex joined-minimum, left.minimum
+
+  fork test, and(joined-has-minimum, is-below(right.minimum, joined-minimum))
+    hold
+      save joined-minimum, right.minimum
+
+  flex joined-has-maximum, and(left.has-maximum, right.has-maximum)
+  flex joined-maximum, left.maximum
+
+  fork test, and(joined-has-maximum, is-above(right.maximum, joined-maximum))
+    hold
+      save joined-maximum, right.maximum
+
+  back
+    make-numeric-interval
+      bind has-minimum, joined-has-minimum
+      bind minimum, joined-minimum
+      bind has-maximum, joined-has-maximum
+      bind maximum, joined-maximum
+
+task interval-meet
+  take left, like numeric-interval
+  take right, like numeric-interval
+  like numeric-interval
+
+  fork test, or(left.unreachable, right.unreachable)
+    hold back interval-unreachable()
+
+  flex met-has-minimum, or(left.has-minimum, right.has-minimum)
+  flex met-minimum, 0
+
+  fork test, and(left.has-minimum, right.has-minimum)
+    hold
+      fork test, is-above(left.minimum, right.minimum)
+        hold
+          save met-minimum, left.minimum
+        miss
+          save met-minimum, right.minimum
+    miss
+      fork test, left.has-minimum
+        hold
+          save met-minimum, left.minimum
+        miss
+          save met-minimum, right.minimum
+
+  flex met-has-maximum, or(left.has-maximum, right.has-maximum)
+  flex met-maximum, 0
+
+  fork test, and(left.has-maximum, right.has-maximum)
+    hold
+      fork test, is-below(left.maximum, right.maximum)
+        hold
+          save met-maximum, left.maximum
+        miss
+          save met-maximum, right.maximum
+    miss
+      fork test, left.has-maximum
+        hold
+          save met-maximum, left.maximum
+        miss
+          save met-maximum, right.maximum
+
+  back
+    make-numeric-interval
+      bind has-minimum, met-has-minimum
+      bind minimum, met-minimum
+      bind has-maximum, met-has-maximum
+      bind maximum, met-maximum
+
+task interval-contains-zero
+  take interval, like numeric-interval
+  like boolean
+
+  fork test, interval.unreachable
+    hold back false
+
+  firm below-zero-excluded, and(interval.has-minimum, is-above(interval.minimum, 0))
+  firm above-zero-excluded, and(interval.has-maximum, is-below(interval.maximum, 0))
+
+  back not(or(below-zero-excluded, above-zero-excluded))
+
+# ---- value-proof-facts constructors and lattice operations ----
+task unknown-value-facts
+  like value-proof-facts
+
+  flex empty-bounds, like list, like text
+    make list
+
+  back
+    make value-proof-facts
+      bind interval, interval-unbounded()
+      bind known-bits, known-bits-unknown()
+      bind non-empty, false
+      bind is-sorted, false
+      bind is-distinct, false
+      bind is-ascii, false
+      bind is-valid-utf8, false
+      bind power-of-two, false
+      bind non-zero, false
+      bind non-null, false
+      bind active-variant, ''
+      bind proven-bounds-of, empty-bounds
+      bind proven-source, ''
+
+task merge-unique-texts, mark private
+  take left, like list, like text
+  take right, like list, like text
+  like list, like text
+
+  flex output, like list, like text
+    make list
+
+  walk left
+    take item
+
+    fork test, not(contains(output, item))
+      hold
+        output.push(item)
+
+  walk right
+    take item
+
+    fork test, not(contains(output, item))
+      hold
+        output.push(item)
+
+  back output
+
+task intersect-texts, mark private
+  take left, like list, like text
+  take right, like list, like text
+  like list, like text
+
+  flex output, like list, like text
+    make list
+
+  walk left
+    take item
+
+    fork test, and(contains(right, item), not(contains(output, item)))
+      hold
+        output.push(item)
+
+  back output
+
+task facts-from-constant
+  take value, like number
+  take source-label, like text
+  like value-proof-facts
+
+  firm bits, known-bits-from-constant(value)
+  flex empty-bounds, like list, like text
+    make list
+
+  back
+    make value-proof-facts
+      bind interval, interval-from-constant(value)
+      bind known-bits, bits
+      bind non-empty, false
+      bind is-sorted, false
+      bind is-distinct, false
+      bind is-ascii, false
+      bind is-valid-utf8, false
+      bind power-of-two, known-bits-is-power-of-two(bits)
+      bind non-zero, is-unequal(value, 0)
+      bind non-null, true
+      bind active-variant, ''
+      bind proven-bounds-of, empty-bounds
+      bind proven-source, source-label
+
+task facts-from-interval
+  take minimum, like number
+  take maximum, like number
+  take source-label, like text
+  like value-proof-facts
+
+  firm interval, interval-from-bounds(minimum, maximum)
+  firm bits, known-bits-from-interval(minimum, maximum)
+  flex empty-bounds, like list, like text
+    make list
+
+  back
+    make value-proof-facts
+      bind interval, interval
+      bind known-bits, bits
+      bind non-empty, false
+      bind is-sorted, false
+      bind is-distinct, false
+      bind is-ascii, false
+      bind is-valid-utf8, false
+      bind power-of-two, known-bits-is-power-of-two(bits)
+      bind non-zero, or(not(interval-contains-zero(interval)), known-bits-is-nonzero(bits))
+      bind non-null, true
+      bind active-variant, ''
+      bind proven-bounds-of, empty-bounds
+      bind proven-source, source-label
+
+# Control-flow join (retains only facts proven on BOTH incoming paths).
+task join-value-facts
+  take left, like value-proof-facts
+  take right, like value-proof-facts
+  like value-proof-facts
+
+  fork test, left.interval.unreachable
+    hold back right
+  fork test, right.interval.unreachable
+    hold back left
+
+  flex merged-variant, ''
+
+  fork test
+    and
+      is-unequal(left.active-variant, '')
+      is-equal(left.active-variant, right.active-variant)
+    hold
+      save merged-variant, left.active-variant
+
+  back
+    make value-proof-facts
+      bind interval, interval-join(left.interval, right.interval)
+      bind known-bits, known-bits-join(left.known-bits, right.known-bits)
+      bind non-empty, and(left.non-empty, right.non-empty)
+      bind is-sorted, and(left.is-sorted, right.is-sorted)
+      bind is-distinct, and(left.is-distinct, right.is-distinct)
+      bind is-ascii, and(left.is-ascii, right.is-ascii)
+      bind is-valid-utf8, and(left.is-valid-utf8, right.is-valid-utf8)
+      bind power-of-two, and(left.power-of-two, right.power-of-two)
+      bind non-zero, and(left.non-zero, right.non-zero)
+      bind non-null, and(left.non-null, right.non-null)
+      bind active-variant, merged-variant
+      bind proven-bounds-of, intersect-texts(left.proven-bounds-of, right.proven-bounds-of)
+      bind proven-source, 'join'
+
+# Conjunction / refinement meet (combines proven facts and tightens bounds).
+task meet-value-facts
+  take left, like value-proof-facts
+  take right, like value-proof-facts
+  like value-proof-facts
+
+  flex met-interval, interval-meet(left.interval, right.interval)
+  flex met-bits, known-bits-meet(left.known-bits, right.known-bits)
+
+  fork test
+    and
+      not(met-interval.unreachable)
+      met-interval.has-minimum
+      met-interval.has-maximum
+    hold
+      firm from-range, known-bits-from-interval(met-interval.minimum, met-interval.maximum)
+      save met-bits, known-bits-meet(met-bits, from-range)
+
+  fork test, met-bits.conflict
+    hold
+      save met-interval, interval-unreachable()
+
+  flex met-variant, left.active-variant
+
+  fork test, is-equal(met-variant, '')
+    hold
+      save met-variant, right.active-variant
+
+  fork test
+    and
+      is-unequal(left.active-variant, '')
+      is-unequal(right.active-variant, '')
+      is-unequal(left.active-variant, right.active-variant)
+    hold
+      save met-interval, interval-unreachable()
+      save met-bits, known-bits-bottom()
+
+  firm proven-ascii, or(left.is-ascii, right.is-ascii)
+  firm proven-utf8, or(left.is-valid-utf8, right.is-valid-utf8, proven-ascii)
+  firm proven-power, or(left.power-of-two, right.power-of-two, known-bits-is-power-of-two(met-bits))
+  firm proven-non-zero
+    or
+      left.non-zero
+      right.non-zero
+      not(interval-contains-zero(met-interval))
+      known-bits-is-nonzero(met-bits)
+      proven-power
+
+  flex source-label, right.proven-source
+
+  fork test, is-equal(source-label, '')
+    hold
+      save source-label, left.proven-source
+
+  back
+    make value-proof-facts
+      bind interval, met-interval
+      bind known-bits, met-bits
+      bind non-empty, or(left.non-empty, right.non-empty)
+      bind is-sorted, or(left.is-sorted, right.is-sorted)
+      bind is-distinct, or(left.is-distinct, right.is-distinct)
+      bind is-ascii, proven-ascii
+      bind is-valid-utf8, proven-utf8
+      bind power-of-two, proven-power
+      bind non-zero, proven-non-zero
+      bind non-null, or(left.non-null, right.non-null)
+      bind active-variant, met-variant
+      bind proven-bounds-of, merge-unique-texts(left.proven-bounds-of, right.proven-bounds-of)
+      bind proven-source, source-label
+
+# ---- Proof Fact Table storage and lookup ----
+task make-proof-fact-table
+  like proof-fact-table
+
+  flex entries
+    like hash
+      like text
+      like value-proof-facts
+    make hash
+  flex entry-facts
+    like hash
+      like text
+      like value-proof-facts
+    make hash
+  flex summaries
+    like hash
+      like text
+      like function-proof-summary
+    make hash
+
+  back
+    make proof-fact-table
+      bind entries, entries
+      bind entry-facts, entry-facts
+      bind function-summaries, summaries
+      bind ingested-fact-count, 0
+
+task block-value-key, mark private
+  take block-id, like number
+  take value-name, like text
+  like text
+
+  back '{block-id}:{value-name}'
+
+task proof-table-get
+  take table, like proof-fact-table
+  take block-id, like number
+  take value-name, like text
+  like value-proof-facts
+
+  firm key, block-value-key(block-id, value-name)
+
+  fork test, table.entries.has(key)
+    hold back table.entries.get(key)
+
+  fork test, table.entry-facts.has(value-name)
+    hold back table.entry-facts.get(value-name)
+
+  back unknown-value-facts()
+
+task proof-table-record
+  take table, like proof-fact-table
+  take block-id, like number
+  take value-name, like text
+  take facts, like value-proof-facts
+
+  firm existing, proof-table-get(table, block-id, value-name)
+  firm refined, meet-value-facts(existing, facts)
+  firm key, block-value-key(block-id, value-name)
+
+  table.entries.set(key, refined)
+  save table.ingested-fact-count, add(table.ingested-fact-count, 1)
+
+task proof-table-record-entry
+  take table, like proof-fact-table
+  take value-name, like text
+  take facts, like value-proof-facts
+
+  flex current, unknown-value-facts()
+
+  fork test, table.entry-facts.has(value-name)
+    hold
+      save current, table.entry-facts.get(value-name)
+
+  table.entry-facts.set(value-name, meet-value-facts(current, facts))
+  save table.ingested-fact-count, add(table.ingested-fact-count, 1)
+
+# Record a proven relational container bound `0 <= index-name < container-name.length`.
+task ingest-relational-bound
+  take table, like proof-fact-table
+  take block-id, like number
+  take index-name, like text
+  take container-name, like text
+
+  flex bounds, like list, like text
+    make list
+
+  bounds.push(container-name)
+
+  firm non-negative-interval, make-numeric-interval(true, 0, false, 0)
+  firm sign-zero-bits, known-bits-refine-comparison(known-bits-unknown(), '>=', known-bits-from-constant(0))
+
+  firm fact
+    make value-proof-facts
+      bind interval, non-negative-interval
+      bind known-bits, sign-zero-bits
+      bind non-empty, false
+      bind is-sorted, false
+      bind is-distinct, false
+      bind is-ascii, false
+      bind is-valid-utf8, false
+      bind power-of-two, false
+      bind non-zero, false
+      bind non-null, true
+      bind active-variant, ''
+      bind proven-bounds-of, bounds
+      bind proven-source, 'relational'
+
+  proof-table-record(table, block-id, index-name, fact)
+
+# Record a named structural predicate fact (`non-empty`, `is-sorted`,
+# `is-distinct`, `is-ascii`, `is-valid-utf8`, `power-of-two`,
+# `non-zero`, `non-null`) from `term hold` or `have`.
+task ingest-predicate-fact
+  take table, like proof-fact-table
+  take block-id, like number
+  take value-name, like text
+  take predicate-name, like text
+  take source-label, like text
+
+  flex base-fact, unknown-value-facts()
+  save base-fact.proven-source, source-label
+
+  fork test, is-equal(predicate-name, 'non-empty')
+    hold
+      save base-fact.non-empty, true
+      save base-fact.non-null, true
+  fork test, is-equal(predicate-name, 'is-sorted')
+    hold
+      save base-fact.is-sorted, true
+  fork test, is-equal(predicate-name, 'is-distinct')
+    hold
+      save base-fact.is-distinct, true
+  fork test, is-equal(predicate-name, 'is-ascii')
+    hold
+      save base-fact.is-ascii, true
+      save base-fact.is-valid-utf8, true
+  fork test, is-equal(predicate-name, 'is-valid-utf8')
+    hold
+      save base-fact.is-valid-utf8, true
+  fork test, is-equal(predicate-name, 'power-of-two')
+    hold
+      save base-fact.power-of-two, true
+      save base-fact.non-zero, true
+      save base-fact.interval, make-numeric-interval(true, 1, false, 0)
+  fork test, is-equal(predicate-name, 'non-zero')
+    hold
+      save base-fact.non-zero, true
+  fork test, is-equal(predicate-name, 'non-null')
+    hold
+      save base-fact.non-null, true
+
+  proof-table-record(table, block-id, value-name, base-fact)
+
+# Record a proven active ADT variant tag for a value inside a block.
+task ingest-active-variant
+  take table, like proof-fact-table
+  take block-id, like number
+  take value-name, like text
+  take variant-name, like text
+  take source-label, like text
+
+  flex base-fact, unknown-value-facts()
+  save base-fact.active-variant, variant-name
+  save base-fact.non-null, true
+  save base-fact.proven-source, source-label
+
+  proof-table-record(table, block-id, value-name, base-fact)
+
+# ---- Branch-predicate path refinement ----
+# Refine `existing` facts for `variable <operator> constant-bound` on
+# both the true edge and the complementary false edge.
+task refine-branch-facts
+  take existing, like value-proof-facts
+  take operator, like text
+  take constant-bound, like number
+  like branch-refinement
+
+  firm bound-bits, known-bits-from-constant(constant-bound)
+
+  flex true-interval, interval-unbounded()
+  flex false-interval, interval-unbounded()
+  flex true-operator, operator
+  flex false-operator, ''
+  flex true-non-zero, false
+  flex false-non-zero, false
+
+  fork test, is-equal(operator, '<')
+    hold
+      save true-interval, make-numeric-interval(false, 0, true, subtract(constant-bound, 1))
+      save false-interval, make-numeric-interval(true, constant-bound, false, 0)
+      save false-operator, '>='
+  fork test, is-equal(operator, '<=')
+    hold
+      save true-interval, make-numeric-interval(false, 0, true, constant-bound)
+      save false-interval, make-numeric-interval(true, add(constant-bound, 1), false, 0)
+      save false-operator, '>'
+  fork test, is-equal(operator, '>')
+    hold
+      save true-interval, make-numeric-interval(true, add(constant-bound, 1), false, 0)
+      save false-interval, make-numeric-interval(false, 0, true, constant-bound)
+      save false-operator, '<='
+  fork test, is-equal(operator, '>=')
+    hold
+      save true-interval, make-numeric-interval(true, constant-bound, false, 0)
+      save false-interval, make-numeric-interval(false, 0, true, subtract(constant-bound, 1))
+      save false-operator, '<'
+  fork test, is-equal(operator, '==')
+    hold
+      save true-interval, interval-from-constant(constant-bound)
+      save false-operator, '!='
+      fork test, is-equal(constant-bound, 0)
+        hold
+          save false-non-zero, true
+  fork test, is-equal(operator, '!=')
+    hold
+      save false-interval, interval-from-constant(constant-bound)
+      save false-operator, '=='
+      fork test, is-equal(constant-bound, 0)
+        hold
+          save true-non-zero, true
+
+  flex true-delta, unknown-value-facts()
+  save true-delta.interval, true-interval
+  save true-delta.known-bits, known-bits-refine-comparison(existing.known-bits, true-operator, bound-bits)
+  save true-delta.non-zero, true-non-zero
+  save true-delta.proven-source, 'branch'
+
+  flex false-delta, unknown-value-facts()
+  save false-delta.interval, false-interval
+
+  fork test, is-unequal(false-operator, '')
+    hold
+      save false-delta.known-bits
+        known-bits-refine-comparison(existing.known-bits, false-operator, bound-bits)
+
+  save false-delta.non-zero, false-non-zero
+  save false-delta.proven-source, 'branch'
+
+  back
+    make branch-refinement
+      bind when-true, meet-value-facts(existing, true-delta)
+      bind when-false, meet-value-facts(existing, false-delta)
+
+# ---- Ingesting AST contract expressions (`have`, `hold`, `must`) ----
+task binary-op-symbol, mark private
+  take operator, like binary-op
+  like text
+
+  sift operator
+    case below
+      back '<'
+    case at-most
+      back '<='
+    case above
+      back '>'
+    case at-least
+      back '>='
+    case equal
+      back '=='
+    case unequal
+      back '!='
+    miss back ''
+
+task extract-variable-name, mark private
+  take node, like expression
+  like maybe, like text
+
+  sift node
+    case variable
+      link name
+      back make some, name
+    miss back make none
+
+task extract-integer-constant, mark private
+  take node, like expression
+  like maybe, like number
+
+  sift node
+    case integer
+      link value
+      back make some, value
+    miss back make none
+
+task extract-string-constant, mark private
+  take node, like expression
+  like maybe, like text
+
+  sift node
+    case string
+      link value
+      back make some, value
+    miss back make none
+
+task extract-length-owner, mark private
+  take node, like expression
+  like maybe, like text
+
+  sift node
+    case member
+      link target
+      link name, name member-name
+
+      fork test, is-equal(member-name, 'length')
+        hold back extract-variable-name(target)
+
+      back make none
+    miss back make none
+
+task ingest-binary-contract, mark private
+  take table, like proof-fact-table
+  take block-id, like number
+  take symbol, like text
+  take left, like expression
+  take right, like expression
+  take source-label, like text
+
+  # Pattern 1: `variable <op> integer-literal` or `variable < container.length`
+  sift extract-variable-name(left)
+    case some
+      link variable-name
+
+      sift extract-integer-constant(right)
+        case some
+          link bound-value
+          firm current, proof-table-get(table, block-id, variable-name)
+          firm refined, refine-branch-facts(current, symbol, bound-value)
+          flex stamped, refined.when-true
+          save stamped.proven-source, source-label
+          proof-table-record(table, block-id, variable-name, stamped)
+          back
+        case none
+          fork test, is-equal(symbol, '<')
+            hold
+              sift extract-length-owner(right)
+                case some
+                  link container-name
+                  firm current-index, proof-table-get(table, block-id, variable-name)
+
+                  fork test
+                    and
+                      current-index.interval.has-minimum
+                      is-minimum(current-index.interval.minimum, 0)
+                    hold
+                      ingest-relational-bound(table, block-id, variable-name, container-name)
+                case none
+                  back
+    case none
+      # Pattern 2: `container.length > 0` or `container.length >= 1` -> `non-empty`
+      sift extract-length-owner(left)
+        case some
+          link container-name
+
+          sift extract-integer-constant(right)
+            case some
+              link limit-value
+
+              fork test
+                or
+                  and(is-equal(symbol, '>'), is-minimum(limit-value, 0))
+                  and(is-equal(symbol, '>='), is-minimum(limit-value, 1))
+                hold
+                  ingest-predicate-fact
+                    bind table, table
+                    bind block-id, block-id
+                    bind value-name, container-name
+                    bind predicate-name, 'non-empty'
+                    bind source-label, source-label
+            case none
+              back
+        case none
+          back
+
+task ingest-unary-predicate-call, mark private
+  take table, like proof-fact-table
+  take block-id, like number
+  take callee, like expression
+  take argument, like expression
+  take source-label, like text
+
+  sift extract-variable-name(callee)
+    case some
+      link predicate-name
+
+      sift extract-variable-name(argument)
+        case some
+          link target-name
+
+          fork test
+            or
+              is-equal(predicate-name, 'non-empty')
+              is-equal(predicate-name, 'is-non-empty')
+            hold
+              ingest-predicate-fact(table, block-id, target-name, 'non-empty', source-label)
+          fork test, is-equal(predicate-name, 'is-sorted')
+            hold
+              ingest-predicate-fact(table, block-id, target-name, 'is-sorted', source-label)
+          fork test, is-equal(predicate-name, 'is-distinct')
+            hold
+              ingest-predicate-fact(table, block-id, target-name, 'is-distinct', source-label)
+          fork test, is-equal(predicate-name, 'is-ascii')
+            hold
+              ingest-predicate-fact(table, block-id, target-name, 'is-ascii', source-label)
+          fork test, is-equal(predicate-name, 'is-valid-utf8')
+            hold
+              ingest-predicate-fact(table, block-id, target-name, 'is-valid-utf8', source-label)
+          fork test
+            or
+              is-equal(predicate-name, 'power-of-two')
+              is-equal(predicate-name, 'is-power-of-two')
+            hold
+              ingest-predicate-fact(table, block-id, target-name, 'power-of-two', source-label)
+        case none
+          back
+    case none
+      back
+
+task ingest-contract-expression
+  mark roam
+  take table, like proof-fact-table
+  take block-id, like number
+  take predicate, like expression
+  take source-label, like text
+
+  sift predicate
+    case binary
+      link op
+      link left
+      link right
+
+      sift op
+        case both
+          ingest-contract-expression(table, block-id, left, source-label)
+          ingest-contract-expression(table, block-id, right, source-label)
+          back
+        miss
+          firm symbol, binary-op-symbol(op)
+
+          fork test, is-unequal(symbol, '')
+            hold
+              ingest-binary-contract(table, block-id, symbol, left, right, source-label)
+
+    case call
+      link callee
+      link args
+
+      fork test, is-equal(args.length, 1)
+        hold
+          ingest-unary-predicate-call(table, block-id, callee, get(args, 0), source-label)
+
+    miss back
+
+task ingest-body-statement, mark private
+  mark roam
+  take table, like proof-fact-table
+  take body-statement, like statement
+
+  sift body-statement
+    case let
+      link name, name binding-name
+      link init
+
+      sift extract-integer-constant(init)
+        case some
+          link constant-value
+          proof-table-record(table, 0, binding-name, facts-from-constant(constant-value, 'constant'))
+        case none
+          sift extract-string-constant(init)
+            case some
+              link literal-text
+              flex string-fact, unknown-value-facts()
+              save string-fact.is-valid-utf8, true
+              save string-fact.non-null, true
+              save string-fact.proven-source, 'constant'
+
+              fork test, is-above(literal-text.length, 0)
+                hold
+                  save string-fact.non-empty, true
+
+              proof-table-record(table, 0, binding-name, string-fact)
+            case none
+              back
+
+    case hold
+      link expr
+      ingest-contract-expression(table, 0, expr, 'hold')
+
+    miss back
+
+# Extract a TIR Proof Fact Table across all functions in `program`,
+# ingesting `have`, `must`, literal initializers, and `hold` statements.
+task extract-program-proof-table
+  mark roam
+  take program, like list, like statement
+  like proof-fact-table
+
+  firm table, make-proof-fact-table()
+
+  walk program
+    take top
+
+    sift top
+      case function
+        link name, name function-name
+        link have, name requirements
+        link must, name guarantees
+        link body, name function-body
+
+        walk requirements
+          take requirement
+          ingest-contract-expression(table, 0, requirement, 'have')
+
+        walk guarantees
+          take guarantee
+          ingest-contract-expression(table, 0, guarantee, 'must')
+
+        walk function-body
+          take body-statement
+          ingest-body-statement(table, body-statement)
+
+        flex parameter-facts
+          like hash
+            like text
+            like value-proof-facts
+          make hash
+
+        firm summary
+          make function-proof-summary
+            bind function-name, function-name
+            bind return-facts, unknown-value-facts()
+            bind guaranteed-overflow-free, is-above(requirements.length, 0)
+            bind guaranteed-total, true
+            bind parameter-facts, parameter-facts
+
+        table.function-summaries.set(function-name, summary)
+
+      miss turn next
+
+  back table
+
+# ---- Layer 1 Elision & Rewrite Queries ----
+# True when `0 <= index-name < container-name.length` is proven at `block-id`.
+task is-bounds-check-elided
+  take table, like proof-fact-table
+  take block-id, like number
+  take index-name, like text
+  take container-name, like text
+  like boolean
+
+  firm fact, proof-table-get(table, block-id, index-name)
+  back contains(fact.proven-bounds-of, container-name)
+
+# True when `divisor-name` is proven non-zero (and not -1 when signed min could overflow).
+task is-division-check-elided
+  take table, like proof-fact-table
+  take block-id, like number
+  take divisor-name, like text
+  like boolean
+
+  firm fact, proof-table-get(table, block-id, divisor-name)
+
+  fork test, or(fact.non-zero, not(interval-contains-zero(fact.interval)), known-bits-is-nonzero(fact.known-bits))
+    hold
+      # Guard against `MIN_INT / -1`: allow elision when divisor > 0 or divisor < -1.
+      fork test
+        and
+          fact.interval.has-minimum
+          is-above(fact.interval.minimum, 0)
+        hold back true
+
+      fork test
+        and
+          fact.interval.has-maximum
+          is-below(fact.interval.maximum, -1)
+        hold back true
+
+      back fact.power-of-two
+
+  back false
+
+# True when `left-name <operator> right-name` is proven inside JS/Term safe
+# integer bounds `[-9007199254740991, 9007199254740991]`.
+task is-overflow-check-elided
+  take table, like proof-fact-table
+  take block-id, like number
+  take left-name, like text
+  take operator, like text
+  take right-name, like text
+  like boolean
+
+  firm left-fact, proof-table-get(table, block-id, left-name)
+  firm right-fact, proof-table-get(table, block-id, right-name)
+
+  fork test
+    or
+      not(left-fact.interval.has-minimum)
+      not(left-fact.interval.has-maximum)
+      not(right-fact.interval.has-minimum)
+      not(right-fact.interval.has-maximum)
+    hold back false
+
+  # Conservative 32-bit half-limit `2147483647` guarantees exact safe integer arithmetic
+  # for `+`, `-`, and `*` across every backend without float rounding.
+  firm safe-half, 2147483647
+  firm neg-safe-half, -2147483647
+
+  fork test, or(is-equal(operator, '+'), is-equal(operator, '-'))
+    hold
+      firm left-ok
+        and
+          is-minimum(left-fact.interval.minimum, neg-safe-half)
+          is-maximum(left-fact.interval.maximum, safe-half)
+      firm right-ok
+        and
+          is-minimum(right-fact.interval.minimum, neg-safe-half)
+          is-maximum(right-fact.interval.maximum, safe-half)
+
+      back and(left-ok, right-ok)
+
+  fork test, is-equal(operator, '*')
+    hold
+      firm mul-limit, 67108863
+      firm neg-mul-limit, -67108863
+      firm left-ok
+        and
+          is-minimum(left-fact.interval.minimum, neg-mul-limit)
+          is-maximum(left-fact.interval.maximum, mul-limit)
+      firm right-ok
+        and
+          is-minimum(right-fact.interval.minimum, neg-mul-limit)
+          is-maximum(right-fact.interval.maximum, mul-limit)
+
+      back and(left-ok, right-ok)
+
+  back false
+
+# True when `value-name` is proven ASCII or valid UTF-8 so re-validation can be skipped.
+task is-utf8-validation-elided
+  take table, like proof-fact-table
+  take block-id, like number
+  take value-name, like text
+  like boolean
+
+  firm fact, proof-table-get(table, block-id, value-name)
+  back or(fact.is-ascii, fact.is-valid-utf8)
+
+# True when `container-name` is proven sorted, unlocking automatic binary search.
+task is-binary-search-eligible
+  take table, like proof-fact-table
+  take block-id, like number
+  take container-name, like text
+  like boolean
+
+  firm fact, proof-table-get(table, block-id, container-name)
+  back fact.is-sorted
+
+# True when `value-name` has a proven active variant different from `variant-name`,
+# allowing dead-variant arm pruning.
+task is-dead-variant-arm
+  take table, like proof-fact-table
+  take block-id, like number
+  take value-name, like text
+  take variant-name, like text
+  like boolean
+
+  firm fact, proof-table-get(table, block-id, value-name)
+
+  back
+    and
+      is-unequal(fact.active-variant, '')
+      is-unequal(fact.active-variant, variant-name)
+
+# Returns `some(2^k - 1)` when `dividend-name % divisor-name` can lower to
+# `dividend-name & (2^k - 1)`.
+task bitmask-modulo-constant
+  take table, like proof-fact-table
+  take block-id, like number
+  take dividend-name, like text
+  take divisor-name, like text
+  like maybe, like number
+
+  firm dividend-fact, proof-table-get(table, block-id, dividend-name)
+  firm divisor-fact, proof-table-get(table, block-id, divisor-name)
+
+  back known-bits-modulo-mask(dividend-fact.known-bits, divisor-fact.known-bits)

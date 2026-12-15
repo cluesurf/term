@@ -1,12 +1,30 @@
 // JSON over the host JSON. The parsed value is the opaque dynamic value (any); the accessors navigate it directly.
+const jsonReplacer = (_key: string, value: any): any => {
+  if (typeof value === 'bigint') {
+    const asNumber = Number(value)
+    return Number.isSafeInteger(asNumber) ? asNumber : value.toString()
+  }
+  if (value instanceof Map) {
+    const plain: Record<string, any> = Object.create(null)
+    for (const [k, v] of value.entries()) {
+      plain[String(k)] = v
+    }
+    return plain
+  }
+  if (value instanceof Set) {
+    return Array.from(value.values())
+  }
+  return value
+}
+
 const json = {
   parse: (text: string): any => JSON.parse(text),
-  stringify: (value: any): string => JSON.stringify(value),
+  stringify: (value: any): string => JSON.stringify(value, jsonReplacer),
   getField: (value: any, key: string): any =>
     value != null &&
     typeof value === 'object' &&
     !Array.isArray(value) &&
-    key in value
+    Object.prototype.hasOwnProperty.call(value, key)
       ? value[key]
       : null,
   getItem: (value: any, index: number): any =>

@@ -55,6 +55,10 @@ load @term/base/list
 load @term/base/maybe
   find maybe
 
+load @term/base/text
+  find substring
+  find rune-count
+
 load @term/base/text/unicode
   find to-runes
   find from-runes
@@ -100,6 +104,16 @@ form mine-engine, mark shared
       like text
       like mine-first
   link refused, like list, like text
+  # Optional selective packrat memo allowlist populated by
+  # `grammar-analyze.term` (when empty, all rules remain eligible
+  # subject to `memo-limit`).
+  link selective-memo
+    like hash
+      like text
+      like boolean
+    need false
+  link use-selective-memo, like boolean
+    need false
 
 # one run over one text
 form mine-run, mark shared
@@ -109,6 +123,12 @@ form mine-run, mark shared
     like hash
       like text
       like mine-step
+  link active
+    like hash
+      like text
+      like boolean
+  link memo-entries, like number
+  link memo-limit, like number
   link furthest, like number
   # what was REQUIRED at the furthest place, and what was only
   # HOPED for there: a try inside a `list` or a `maybe` is
@@ -163,6 +183,8 @@ task make-mine-engine
       bind rules, all
       bind firsts, make hash
       bind refused, make list
+      bind selective-memo, make hash
+      bind use-selective-memo, false
 
   walk all.keys()
     take name
@@ -172,12 +194,180 @@ task make-mine-engine
       refuse-unrun(engine, name, rule)
       refuse-unknown(engine, name, rule)
 
+  # Reject direct and mutual unguarded left-recursion statically
+  # before computing first sets or running.
+  refuse-left-recursion(engine)
+
   # every first set, once, while nothing is running
   walk all.keys()
     take name
     first-of-rule(engine, name, make list)
 
   back engine
+
+# Attach a selective memoization allowlist (from `grammar-analyze`)
+# to an existing `mine-engine` so LL(1)/regular rules run with zero
+# packrat memo overhead.
+task configure-selective-memo
+  take engine, like mine-engine
+  take memo-rules
+    like hash
+      like text
+      like boolean
+  like mine-engine
+
+  save engine.selective-memo, memo-rules
+  save engine.use-selective-memo, true
+  back engine
+
+task rule-can-match-empty, mark private
+  take engine, like mine-engine
+  take rule, like feed-rule
+  take visiting, like list, like text
+  like boolean
+  mark roam
+
+  sift rule
+    case maybe
+      back true
+    case list
+      back true
+    case not
+      back true
+    case send
+      back true
+    case text
+      back is-equal(literal, '')
+    case mark
+      fork test, is-maximum(width, 0.0)
+        hold back true
+      back sequence-can-match-empty(engine, children, visiting)
+    case span
+      back sequence-can-match-empty(engine, children, visiting)
+    case any
+      walk children
+        take child
+        fork test, rule-can-match-empty(engine, child, visiting)
+          hold back true
+      back false
+    case form
+      fork test, or(not(engine.rules.has(name)), has-text(visiting, name))
+        hold back false
+      flex next-visit, copy-text-list(visiting)
+      push(next-visit, name)
+      back sequence-can-match-empty(engine, engine.rules.get(name), next-visit)
+    miss back false
+
+task sequence-can-match-empty, mark private
+  take engine, like mine-engine
+  take rules, like list, like feed-rule
+  take visiting, like list, like text
+  like boolean
+  mark roam
+
+  walk rules
+    take item
+    fork test, not(rule-can-match-empty(engine, item, visiting))
+      hold back false
+  back true
+
+task leading-callees-of-rule, mark private
+  take engine, like mine-engine
+  take rule, like feed-rule
+  take out, like list, like text
+  like list, like text
+  mark roam
+
+  flex found, out
+
+  sift rule
+    case form
+      fork test, not(has-text(found, name))
+        hold
+          push(found, name)
+    case span
+      save found, leading-callees-of-sequence(engine, children, found)
+    case maybe
+      save found, leading-callees-of-sequence(engine, children, found)
+    case list
+      save found, leading-callees-of-sequence(engine, children, found)
+    case mark
+      fork test, is-above(width, 0.0)
+        hold
+          save found, leading-callees-of-sequence(engine, children, found)
+    case any
+      walk children
+        take child
+        save found, leading-callees-of-rule(engine, child, found)
+    miss save found, found
+
+  back found
+
+task leading-callees-of-sequence, mark private
+  take engine, like mine-engine
+  take rules, like list, like feed-rule
+  take out, like list, like text
+  like list, like text
+  mark roam
+
+  flex found, out
+
+  walk rules
+    take item
+    save found, leading-callees-of-rule(engine, item, found)
+    fork test, not(rule-can-match-empty(engine, item, make list))
+      hold halt
+
+  back found
+
+task reaches-left-cycle, mark private
+  take engine, like mine-engine
+  take current, like text
+  take target, like text
+  take seen, like list, like text
+  like boolean
+  mark roam
+
+  fork test, not(engine.rules.has(current))
+    hold back false
+
+  firm leads, leading-callees-of-sequence(engine, engine.rules.get(current), make list)
+
+  walk leads
+    take callee
+    fork test, is-equal(callee, target)
+      hold back true
+    fork test, not(has-text(seen, callee))
+      hold
+        flex next-seen, copy-text-list(seen)
+        push(next-seen, callee)
+        fork test, reaches-left-cycle(engine, callee, target, next-seen)
+          hold back true
+
+  back false
+
+task refuse-left-recursion, mark private
+  take engine, like mine-engine
+  mark roam
+
+  walk engine.rules.keys()
+    take name
+    flex seen, make list
+    push(seen, name)
+    fork test, reaches-left-cycle(engine, name, name, seen)
+      hold
+        push engine.refused
+          '`{name}` has unguarded left recursion, which a PEG parser cannot run'
+
+task copy-text-list, mark private
+  take values, like list, like text
+  like list, like text
+
+  flex out, make list
+  walk values
+    take item
+    push(out, item)
+  back out
 
 # what this engine does not run, named with the rule it stands
 # in
@@ -441,10 +631,22 @@ task run-mine
       bind engine, engine
       bind runes, to-runes(input)
       bind memo, make hash
+      bind active, make hash
+      bind memo-entries, 0
+      bind memo-limit, 131072
       bind furthest, 0
       bind expected, make list
       bind hoped, make list
       bind quiet, 0
+  fork test, is-above(engine.refused.length, 0)
+    hold
+      back
+        make mine-outcome
+          bind ok, false
+          bind match, make none
+          bind at, 0
+          bind expected, engine.refused
+          bind matched, -1
   firm step, match-form(run, start, '', 0)
 
   fork test, and(is-minimum(step.end, 0), is-equal(step.end, run.runes.length))
@@ -519,14 +721,31 @@ task match-form, mark private
       back failed()
 
   firm key, '{name}@{at}'
+  # Fail closed on any runtime left-recursive re-entry at `(name, at)`.
+  fork test, run.active.has(key)
+    hold back failed()
+
+  flex should-memo, true
+  fork test, engine.use-selective-memo
+    hold
+      save should-memo, engine.selective-memo.get-or(name, false)
+
   flex inner, failed()
 
-  fork test, run.memo.has(key)
+  fork test, and(should-memo, run.memo.has(key))
     hold
       save inner, run.memo.get(key)
+      fork test, is-below(inner.end, 0)
+        hold
+          expect(run, at, name)
     miss
+      save run.active.{key}, true
       save inner, match-sequence(run, engine.rules.get(name), at)
-      save run.memo.{key}, inner
+      run.active.remove(key)
+      fork test, and(should-memo, is-below(run.memo-entries, run.memo-limit))
+        hold
+          save run.memo.{key}, inner
+          save run.memo-entries, add(run.memo-entries, 1)
 
   fork test, is-below(inner.end, 0)
     hold back failed()
@@ -617,7 +836,9 @@ task match-rule, mark private
         take one
 
         fork test, not(could-begin(run.engine, one, code))
-          hold turn next
+          hold
+            record-skipped-expected(run, one, at)
+            turn next
 
         firm tried, match-rule(run, one, at)
 
@@ -836,14 +1057,44 @@ task expect, mark private
     hold
       push(run.expected, wanted)
 
+task record-skipped-expected, mark private
+  take run, like mine-run
+  take rule, like feed-rule
+  take at, like number
+
+  sift rule
+    case form
+      expect(run, at, name)
+    case text
+      expect(run, at, '`{literal}`')
+    case range
+      expect(run, at, '`{base}` to `{head}`')
+    case char
+      flex one, make list
+      push(one, to-whole(literal))
+      expect(run, at, '`{from-runes(one)}`')
+    miss firm no-skip-label, 0
+
 # ---- reading a match ----
-# the text a match read
+# the text a match read: O(slice) fast path on ASCII text,
+# avoiding repeated O(N) `to-runes(source)` per extracted node
 task match-text
   take match, like mine-match
   take source, like text
   like text
 
+  fork test, is-equal(source.length, rune-count(source))
+    hold back substring(source, match.start, match.end)
+
   firm runes, to-runes(source)
+  back from-runes(runes.slice(match.start, match.end))
+
+# O(slice) extraction when the caller already holds decoded runes
+task match-text-from-runes
+  take match, like mine-match
+  take runes, like list, like number
+  like text
+
   back from-runes(runes.slice(match.start, match.end))
 
 # the matches directly under `match` named `rule`, in order

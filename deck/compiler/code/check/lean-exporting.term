@@ -8219,18 +8219,266 @@ task lines-of
 
   back out
 
-# The stdlib's files, read as one source: each file's top-level
-# `load` groups (the line and the `find` lines under it) are
-# dropped, since the files are joined into one program and every
-# name they load is in it. Which lines a load covers is read off
-# the Term tree parser (the spans its leaves carry), never off
-# the text
+task group-children-of, mark private
+  take one, like node
+  like list, like node
+
+  sift one
+    case group
+      link nodes, name group-nodes
+      back group-nodes
+    miss back make list
+
+task is-term-ident-char, mark private
+  take ch, like text
+  like boolean
+
+  fork test, is-equal(ch, '')
+    hold back false
+
+  back contains('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_', ch)
+
+# Extract `find <orig>, name <alias>` pairs from a `load` group
+# so aliased imports survive module joining.
+task collect-load-aliases, mark private
+  take load-group, like node
+  take out
+    like hash
+      like text
+      like text
+  like hash
+    like text
+    like text
+
+  flex updated, out
+
+  walk group-children-of(load-group)
+    take child
+
+    sift head-word(child)
+      case some
+        link kw
+
+        fork test, is-equal(kw, 'find')
+          hold
+            flex kids, group-children-of(child)
+
+            fork test, is-minimum(kids.length, 3)
+              hold
+                flex orig, ''
+
+                sift head-word(get(kids, 1))
+                  case some
+                    link w
+                    save orig, w
+                  case none
+                    flex nothing, 0
+
+                flex alias-name, ''
+                flex k-idx, 2
+
+                walk test
+                  hook test, is-below(k-idx, kids.length)
+                  hook hold
+                    flex part, get(kids, k-idx)
+
+                    sift head-word(part)
+                      case some
+                        link pk
+
+                        fork test, is-equal(pk, 'name')
+                          hold
+                            flex name-kids, group-children-of(part)
+
+                            fork test, is-minimum(name-kids.length, 2)
+                              hold
+                                sift head-word(get(name-kids, 1))
+                                  case some
+                                    link alias-word
+                                    save alias-name, alias-word
+                                  case none
+                                    flex nothing, 0
+                      case none
+                        flex nothing, 0
+
+                    save k-idx, add(k-idx, 1)
+
+                fork test
+                  and
+                    is-unequal(orig, '')
+                    and(is-unequal(alias-name, ''), is-unequal(alias-name, orig))
+                  hold
+                    updated.set(alias-name, orig)
+      case none
+        flex nothing, 0
+
+  back updated
+
+# Collect top-level non-claim declaration names (`task`, `form`,
+# `firm`, `flex`, `mask`) declared by one module.
+task declared-module-names, mark private
+  take tree, like root-node
+  like list, like text
+
+  flex names, make list
+
+  walk root-nodes(tree)
+    take top
+
+    sift head-word(top)
+      case some
+        link kw
+
+        fork test
+          or
+            is-equal(kw, 'task')
+            or
+              is-equal(kw, 'form')
+              or(is-equal(kw, 'firm'), or(is-equal(kw, 'flex'), is-equal(kw, 'mask')))
+          hold
+            flex kids, group-children-of(top)
+
+            fork test, is-minimum(kids.length, 2)
+              hold
+                sift head-word(get(kids, 1))
+                  case some
+                    link decl-name
+                    push(names, decl-name)
+                  case none
+                    flex nothing, 0
+      case none
+        flex nothing, 0
+
+  back names
+
+# Rewrite whole-identifier occurrences according to `renames`
+# while skipping `#` line comments and literal string chunks.
+task rewrite-module-identifiers, mark private
+  take text-in, like text
+  take renames
+    like hash
+      like text
+      like text
+  like text
+
+  fork test, is-equal(renames.keys().length, 0)
+    hold back text-in
+
+  flex out-lines, make list
+
+  walk split(text-in, '\n')
+    take line
+    flex chars, split(line, '')
+    flex total, chars.length
+    flex idx, 0
+    flex built, make list
+    flex in-quote, false
+    flex interp-depth, 0
+
+    walk test
+      hook test, is-below(idx, total)
+      hook hold
+        flex ch, get(chars, idx)
+
+        fork test, and(not(in-quote), is-equal(ch, '#'))
+          hold
+            push(built, substring(line, idx, line.length))
+            halt
+
+        fork test, and(in-quote, is-equal(interp-depth, 0))
+          hold
+            push(built, ch)
+
+            fork test, and(is-equal(ch, '\\'), is-below(add(idx, 1), total))
+              hold
+                push(built, get(chars, add(idx, 1)))
+                save idx, add(idx, 2)
+                turn next
+
+            fork test, is-equal(ch, '\'')
+              hold
+                save in-quote, false
+              miss
+                fork test, is-equal(ch, '{')
+                  hold
+                    save interp-depth, 1
+
+            save idx, add(idx, 1)
+            turn next
+
+        fork test, and(not(in-quote), is-equal(ch, '\''))
+          hold
+            save in-quote, true
+            push(built, ch)
+            save idx, add(idx, 1)
+            turn next
+
+        fork test, and(in-quote, is-above(interp-depth, 0))
+          hold
+            fork test, is-equal(ch, '{')
+              hold
+                save interp-depth, add(interp-depth, 1)
+                push(built, ch)
+                save idx, add(idx, 1)
+                turn next
+
+            fork test, is-equal(ch, '}')
+              hold
+                save interp-depth, subtract(interp-depth, 1)
+                push(built, ch)
+                save idx, add(idx, 1)
+                turn next
+
+        fork test, is-term-ident-char(ch)
+          hold
+            flex start, idx
+            flex word-parts, make list
+
+            walk test
+              hook test, and(is-below(idx, total), is-term-ident-char(get(chars, idx)))
+              hook hold
+                push(word-parts, get(chars, idx))
+                save idx, add(idx, 1)
+
+            flex word, join(word-parts, '')
+            flex prev-dot, false
+
+            fork test, is-above(start, 0)
+              hold
+                save prev-dot, is-equal(get(chars, subtract(start, 1)), '.')
+
+            fork test, and(not(prev-dot), renames.has(word))
+              hold
+                push(built, renames.get(word))
+              miss
+                push(built, word)
+
+            turn next
+
+        push(built, ch)
+        save idx, add(idx, 1)
+
+    push(out-lines, join(built, ''))
+
+  back join(out-lines, '\n')
+
+# The stdlib's files, read as one source while preserving module
+# namespaces and import aliases:
+# - each file's top-level `load` groups are inspected for
+#   `find <orig>, name <alias>` aliases before stripping
+# - colliding non-claim top-level declarations across modules
+#   are isolated under a deterministic module namespace prefix
+#   (`mod-<index>--<name>`) instead of colliding in a flat merge
+# - explicit import aliases are resolved cleanly within each
+#   importing module
 task join-sources
   take sources, like list, like lean-source
   like lean-source
 
   flex pieces, make list
   flex files, make list
+  flex seen-decls, make hash
+  flex mod-index, 0
 
   walk sources
     take source
@@ -8254,12 +8502,15 @@ task join-sources
         halt 'parse failed in {source.file}: {joined}'
 
     flex dropped, make hash
+    flex import-aliases, make hash
 
     walk root-nodes(parsed.tree)
       take top
 
       fork test, is-load-group(top)
         hold
+          save import-aliases, collect-load-aliases(top, import-aliases)
+
           flex lines, lines-of(top)
 
           fork test, is-above(lines.length, 0)
@@ -8287,6 +8538,27 @@ task join-sources
 
                   save line, add(line, 1)
 
+    flex local-decls, declared-module-names(parsed.tree)
+    flex local-decl-set, make hash
+    flex local-renames, make hash
+
+    walk local-decls
+      take decl-name
+      local-decl-set.set(decl-name, true)
+
+      fork test, seen-decls.has(decl-name)
+        hold
+          local-renames.set(decl-name, 'mod-{mod-index}--{decl-name}')
+        miss
+          seen-decls.set(decl-name, true)
+
+    walk import-aliases.keys()
+      take alias-name
+
+      fork test, not(local-decl-set.has(alias-name))
+        hold
+          local-renames.set(alias-name, import-aliases.get(alias-name))
+
     flex kept, make list
     flex index, 0
 
@@ -8299,9 +8571,11 @@ task join-sources
 
       save index, add(index, 1)
 
-    flex kept-text, join(kept, '\n')
+    flex kept-text, rewrite-module-identifiers(join(kept, '\n'), local-renames)
 
     push(pieces, '# ---- {source.file}\n{kept-text}')
+
+    save mod-index, add(mod-index, 1)
 
   back
     make lean-source

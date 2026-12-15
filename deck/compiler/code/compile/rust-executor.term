@@ -541,7 +541,6 @@ task executor-text
                       std::panic::resume_unwind(payload)
                   }
                   None => {
-                      cx.waker().wake_by_ref();
                       std::task::Poll::Pending
                   }
               }
@@ -587,10 +586,66 @@ task executor-text
               __TERM_CATCHING.with(|c| c.set(self.0));
           }
       }
+      thread_local! { static __TERM_STEPPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+      #[allow(dead_code)]
+      struct __TermSteppingGuard(bool);
+      impl Drop for __TermSteppingGuard {
+          fn drop(&mut self) {
+              __TERM_STEPPING.with(|s| s.set(self.0));
+          }
+      }
+      struct __TermRingWaker {
+          woken: std::sync::atomic::AtomicBool,
+          #[cfg(unix)]
+          give: Option<std::sync::Arc<std::os::unix::net::UnixStream>>,
+          #[cfg(not(unix))]
+          signal: __TermSignal,
+      }
+      impl std::task::Wake for __TermRingWaker {
+          fn wake(self: std::sync::Arc<Self>) {
+              self.wake_by_ref();
+          }
+          fn wake_by_ref(self: &std::sync::Arc<Self>) {
+              self.woken.store(true, std::sync::atomic::Ordering::Release);
+              #[cfg(unix)]
+              if let Some(ref give) = self.give {
+                  __term_ring_one(give);
+              }
+              #[cfg(not(unix))]
+              __term_signal_one(&self.signal);
+          }
+      }
+      thread_local! { static __TERM_WAKER_STATE: std::cell::RefCell<Option<std::sync::Arc<__TermRingWaker>>> = const { std::cell::RefCell::new(None) }; }
+      fn __term_waker_state() -> std::sync::Arc<__TermRingWaker> {
+          __TERM_WAKER_STATE.with(|cell| {
+              let mut slot = cell.borrow_mut();
+              if slot.is_none() {
+                  #[cfg(unix)]
+                  let state = std::sync::Arc::new(__TermRingWaker {
+                      woken: std::sync::atomic::AtomicBool::new(false),
+                      give: __term_ensure_local_ring(),
+                  });
+                  #[cfg(not(unix))]
+                  let state = std::sync::Arc::new(__TermRingWaker {
+                      woken: std::sync::atomic::AtomicBool::new(false),
+                      signal: __term_ensure_local_signal(),
+                  });
+                  *slot = Some(state);
+              }
+              slot.as_ref().unwrap().clone()
+          })
+      }
+      fn __term_local_waker() -> std::task::Waker {
+          std::task::Waker::from(__term_waker_state())
+      }
+      fn __term_take_woken() -> bool {
+          __term_waker_state().woken.swap(false, std::sync::atomic::Ordering::AcqRel)
+      }
       #[allow(dead_code)]
       fn __term_spawn<T: 'static>(work: impl std::future::Future<Output = T> + 'static) {
           let mut work: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> = Box::pin(async move { let _ = work.await; });
-          let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+          let waker = __term_local_waker();
+          let mut context = std::task::Context::from_waker(&waker);
           let pending = {
               let _catch_guard = __TermCatchGuard(__TERM_CATCHING.with(|c| c.replace(false)));
               work.as_mut().poll(&mut context).is_pending()
@@ -603,7 +658,12 @@ task executor-text
       }
       #[allow(dead_code)]
       fn __term_step() {
-          let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+          if __TERM_STEPPING.with(|s| s.get()) {
+              return;
+          }
+          let _step_guard = __TermSteppingGuard(__TERM_STEPPING.with(|s| s.replace(true)));
+          let waker = __term_local_waker();
+          let mut context = std::task::Context::from_waker(&waker);
           let pending: Vec<_> = __TERM_SPAWNED.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
           let mut waiting = Vec::new();
           for mut work in pending {
@@ -636,14 +696,13 @@ task executor-text
       struct __TermSleep { at: std::time::Instant }
       impl std::future::Future for __TermSleep {
           type Output = ();
-          fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+          fn poll(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
               if std::time::Instant::now() >= self.at {
                   __term_progressed();
                   return std::task::Poll::Ready(());
               }
               let at = self.at;
               __TERM_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
-              cx.waker().wake_by_ref();
               std::task::Poll::Pending
           }
       }
@@ -654,17 +713,18 @@ task executor-text
       struct __TermUntil<F: Fn() -> bool> { done: F }
       impl<F: Fn() -> bool> std::future::Future for __TermUntil<F> {
           type Output = ();
-          fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+          fn poll(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
               if (self.done)() {
                   __term_progressed();
                   return std::task::Poll::Ready(());
               }
-              __term_step();
-              if (self.done)() {
-                  __term_progressed();
-                  return std::task::Poll::Ready(());
+              if !__TERM_STEPPING.with(|s| s.get()) {
+                  __term_step();
+                  if (self.done)() {
+                      __term_progressed();
+                      return std::task::Poll::Ready(());
+                  }
               }
-              cx.waker().wake_by_ref();
               std::task::Poll::Pending
           }
       }
@@ -675,13 +735,12 @@ task executor-text
       struct __TermYield { yielded: bool }
       impl std::future::Future for __TermYield {
           type Output = ();
-          fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+          fn poll(mut self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
               __term_progressed();
               if self.yielded {
                   return std::task::Poll::Ready(());
               }
               self.yielded = true;
-              cx.waker().wake_by_ref();
               std::task::Poll::Pending
           }
       }
@@ -692,9 +751,11 @@ task executor-text
       #[allow(dead_code)]
       fn __term_block_on<T>(entry: impl std::future::Future<Output = T>) -> T {
           let mut entry = std::pin::pin!(entry);
-          let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+          let waker = __term_local_waker();
+          let mut context = std::task::Context::from_waker(&waker);
           loop {
               let before = __TERM_PROGRESS.with(|p| p.get());
+              let _ = __term_take_woken();
               __TERM_WAKE.with(|wake| wake.set(None));
               #[cfg(unix)]
               __TERM_READY.with(|ready| ready.borrow_mut().clear());
@@ -704,7 +765,7 @@ task executor-text
               }
               __term_step();
               if __TERM_PROGRESS.with(|p| p.get()) == before {
-                  if __term_settled() {
+                  if __term_take_woken() || __term_settled() {
                       continue;
                   }
                   let wake = __TERM_WAKE.with(|wake| wake.get());
