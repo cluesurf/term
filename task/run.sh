@@ -316,12 +316,22 @@ if [ "$REQUIRE_NATIVE" = "1" ]; then
   exit 3
 fi
 
-# 2. Native `term` on PATH when non-strict (zero Node)
+# 2. Fresh workspace host/line.js (preferred over an older global `term` on PATH)
+if [ -f "$ROOT/host/line.js" ] && command -v node >/dev/null 2>&1; then
+  if [ "$STRICT" = "1" ]; then
+    check_node_freshness || exit $?
+    exec node "$ROOT/host/line.js" run "$TARGET" "$@"
+  elif [ "${NATIVE_STATUS:-0}" -eq 10 ] || check_node_freshness >/dev/null 2>&1; then
+    exec node "$ROOT/host/line.js" run "$TARGET" "$@"
+  fi
+fi
+
+# 3. Native `term` on PATH when non-strict and no fresh workspace executable exists
 if [ "$STRICT" != "1" ] && command -v term >/dev/null 2>&1; then
   exec term run "$TARGET" "$@"
 fi
 
-# 3. Optional last-resort bootstrap fallback: host/line.js (only when no native binary is available or strict fallback)
+# 4. Last-resort fallback: host/line.js or error
 if [ -f "$ROOT/host/line.js" ]; then
   if [ "$STRICT" = "1" ]; then
     check_node_freshness || exit $?
