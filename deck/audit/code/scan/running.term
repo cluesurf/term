@@ -1,0 +1,228 @@
+# The whole scan: the dependency audit and the code scan run
+# together and merged into one scan-result, the entry point the
+# CLI and CI call. Either half can be turned off; by default
+# both run.
+#
+# Ported from deck/audit/code/scan.ts (term-cli-in-term-0096).
+# run-scan takes the root, deps, code, sources, rules and
+# direct-only positionally, each switch read as the original
+# read it (nothing is on); fails-threshold takes the threshold
+# with no default (the face passes `high` where the caller left
+# it out). The findings are ordered worst first by a stable
+# insertion on severity-rank, which is the original's stable
+# sort. The result is scan-shapes.tree's scan-result
+# (term-self-host-001-1403), where it was a host record built in
+# a bind.
+load ../dependency/audit
+  find audit-dependencies
+
+load ../code-scanning
+  find scan-project
+
+load ../severity-ranking
+  find severity-rank
+
+load ./shapes
+  find scan-finding
+  find scan-result
+  find tally-of
+
+load @term/base/list
+  find list
+  find insert-at
+
+load ../advisory/sources
+  find advisory-source
+
+load ../rule-running
+  find code-rule
+
+load ./reporting
+  find to-json
+  find format-human, name format-text-report
+
+load ../sarif-writing
+  find to-sarif-json
+
+load @term/base/json
+  find make-object
+  find set-field
+  find from-text
+
+load @term/base/maybe
+  find maybe
+
+# Typed severity level for API Surface Suite 09
+form severity-level
+  case low
+  case moderate
+  case high
+  case critical
+
+# Typed output format target
+form report-format
+  case text
+  case json
+  case sarif
+
+# Options form collapsing `run-scan`'s 6 positional params
+form scan-options
+  link check-dependencies, like boolean, fall true
+  link check-code, like boolean, fall true
+  link direct-only, like boolean, fall false
+  link sources, like maybe, like list, like advisory-source
+    need false
+    fall make none
+  link rules, like maybe, like list, like code-rule
+    need false
+    fall make none
+  link fail-at, like maybe, like severity-level
+    need false
+    fall make none
+
+task severity-level-text
+  take level, like severity-level
+  like text
+
+  sift level
+    case low
+      back 'low'
+    case moderate
+      back 'moderate'
+    case high
+      back 'high'
+    case critical
+      back 'critical'
+
+# Clean options-based scan entrypoint
+task scan
+  take directory, like text
+  take options, like scan-options, fall make scan-options
+  like scan-result
+
+  back
+    run-scan
+      bind root, directory
+      bind do-deps, options.check-dependencies
+      bind do-code, options.check-code
+      bind sources, options.sources
+      bind rules, options.rules
+      bind direct-only, options.direct-only
+
+# Unified report formatter supporting `text`, `json`, and `sarif`
+task format-scan-report
+  take result, like scan-result
+  take target, like report-format, fall make text
+  take root, like text, fall ''
+  like text
+
+  sift target
+    case text
+      back format-text-report(result)
+    case json
+      back to-json(result)
+    case sarif
+      firm opts, make-object()
+      set-field(opts, 'root', from-text(root))
+      back to-sarif-json(result, opts)
+
+# `deps` and `code` turn each half on, `sources` and `rules`
+# replace the built-in ones when some, and `direct-only` audits
+# only the packages the project names itself. The original read
+# each switch left out as its default (`?? true` for the
+# halves); its one caller, seek, passes every one
+task run-scan
+  take root, like text
+  take do-deps, like boolean
+  take do-code, like boolean
+  take sources, like maybe, like list, like advisory-source
+  take rules, like maybe, like list, like code-rule
+  take direct-only, like boolean
+  like scan-result
+
+  flex findings, like list, like scan-finding
+    make list
+  flex consulted, like list, like text
+    make list
+  flex unavailable, like list, like text
+    make list
+  flex dependency-count, 0
+  flex file-count, 0
+
+  fork test, do-deps
+    hold
+      firm audit, audit-dependencies(root, sources, direct-only)
+
+      walk audit.findings
+        take each
+        findings.push(each)
+
+      save dependency-count, audit.dependency-count
+
+      walk audit.consulted-sources
+        take each
+        consulted.push(each)
+
+      walk audit.unavailable-sources
+        take each
+        unavailable.push(each)
+
+  fork test, do-code
+    hold
+      firm scan, scan-project(root, rules)
+
+      walk scan.findings
+        take each
+        findings.push(each)
+
+      save file-count, scan.file-count
+
+  # worst first, so the most severe findings lead; equal
+  # severities keep their order
+  flex sorted, like list, like scan-finding
+    make list
+
+  walk findings
+    take finding
+    firm rank, severity-rank(finding.severity)
+    flex position, sorted.length
+    flex index, 0
+
+    walk sorted
+      take placed
+
+      fork test, is-below(severity-rank(placed.severity), rank)
+        hold
+          save position, index
+
+          halt
+
+      save index, add(index, 1)
+
+    save sorted, insert-at(sorted, position, finding)
+
+  back
+    make scan-result
+      bind findings, sorted
+      bind dependency-count, dependency-count
+      bind file-count, file-count
+      bind by-severity, tally-of(sorted)
+      bind advisory-sources, consulted
+      bind unavailable-sources, unavailable
+
+# one boolean gate for CI: is any finding at or above the
+# threshold severity?
+task fails-threshold
+  take result, like scan-result
+  take threshold, like text
+  like boolean
+
+  firm bar, severity-rank(threshold)
+
+  walk result.findings
+    take finding
+
+    fork test, is-minimum(severity-rank(finding.severity), bar)
+      hold back true
+
+  back false

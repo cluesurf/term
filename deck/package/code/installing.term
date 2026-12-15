@@ -1,0 +1,1212 @@
+# `term load`: a project's links resolved, installed and linked,
+# its toolchain pinned and its lockfile written; a link added or
+# removed and the project loaded again; and a check that every
+# locked deck is there. Ported from deck/package/code/install.ts
+# (term-cli-in-term-0078): install, hostScopeRegistries,
+# addDependency, removeDependency, verifyInstall.
+#
+# The decisions:
+#
+# - every mill read takes the grammars record last, so `install`, `add-dependency`
+# and `remove-dependency` take it
+#
+# - `host-scope-registries` answers a hash (scope to registry) where the original
+# answered an object, and the fetch config, a host value the
+# docked readers share, takes the routes merged over its own as
+# the original's spread
+#
+# - the lockfile, the workspaces, the toolchain pin, the fetch config, the store and
+# the name rules are their ports, loaded (term-cli-in-term-0233,
+# where the faces lock.ts, workspace.ts, oci/need.ts, fetch.ts,
+# store.ts and name.ts were docked): lockfile-reading,
+# workspace-finding, toolchain-pin, registry-fetching,
+# file-store, registry-naming. The fetch config is
+# config-shape.tree's `fetch-config`, its scope routes a hash,
+# the shape oci-route-of and the resolution read
+# (term-self-host-001-1402). `verify-install` takes no grammars
+# record, so it reads the lockfile
+#     with one of its own
+# - the toolchain pin is toolchain-pin's typed pin-answer, its pin a lock-need
+# written into the lockfile as it is, and the count's `need` is
+# that answer. An OCI refusal while pinning is oci-failure
+# (decision 007), passed on as
+#     raised
+# - every file read and path is @term/base's: path join, file/blocking exists (a
+# store entry or a link is there when it reaches something, as
+# the original's `access` and `existsSync` asked), so nothing
+# here is node's alone
+load @term/base/list
+  find list
+  find get
+  find join
+
+load @term/base/text
+  find split
+  find starts-with
+  find trim
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/uuid
+  find version4
+
+load @term/base/path
+  find join, name manifest-path-join
+
+load @term/base/file/blocking
+  find exists, name manifest-file-there
+  find read, name read-manifest-whole
+  find resolve-real, name manifest-real-path
+  find write-path, name write-manifest-whole
+  find rename-path, name rename-manifest-file
+
+load @term/base/file
+  find remove, name remove-manifest-file
+
+load ./version
+  find code
+  find code-hold
+  find parse-code-hold
+  find format
+
+load ./manifest/shape
+  find deck-manifest
+  find deck-link
+
+load ./lockfile/shape
+  find lock-link
+  find lock-entry
+  find lock-need
+  find lockfile
+
+load ./grammar-reading
+  find manifest-grammars
+  find make-grammars
+  find default-grammars
+
+load ./manifest/reading
+  find load-manifest
+  find parse-manifest
+
+load ./lockfile/reading
+  find load-lockfile
+  find save-lockfile
+
+load ./workspace-finding
+  find find-workspaces
+
+load ./config-shape
+  find fetch-config
+
+load ./registry/fetching
+  find make-default-fetch-config
+
+load ./file-store
+  find init-store
+
+load ./registry/naming
+  find normalize-registry
+  find parse-scope
+  find root-scope
+
+load ./oci/toolchain/pin
+  find pin-need
+
+load ./oci/routing
+  find oci-route
+  find oci-route-of
+
+load ./manifest/text
+  find write-manifest
+  find write-code-hold
+
+load ./resolution
+  find resolution
+  find workspace-deck
+  find resolve
+  find resolve-upgrading
+  find build-lockfile
+
+load ./linking
+  find link-packages-into
+  find project-links
+  find project-store
+  find clean-links
+  find dev-unlink
+
+# what `install` answers: how many decks it installed, and the
+# toolchain pin when the manifest asks for one. `need` is
+# toolchain-pin's pin-answer, kept as the caller's host record
+# (dependency-load.tree reads its pin, kept and reason)
+form install-answer
+  link decks, like number
+  link need, like dynamic
+    need false
+
+form verify-answer
+  link ok, like boolean
+  link missing, like list, like text
+  link outdated, like list, like text
+
+# Options form for installing packages without manual grammars plumbing
+form install-options
+  link directory, like text
+  link clean, like boolean, fall false
+  link offline, like boolean, fall false
+  link link-directory, like maybe, like text, fall make none
+  link store-directory, like maybe, like text, fall make none
+  link upgrade, like list, like text, fall make list
+
+# The scope to registry routes a manifest declares: its `base`
+# lines, and its `host` groups, where every link in a group
+# names the scope it routes. The routes are this project's alone
+# and are never stored anywhere else. One scope routed to two
+# registries is refused rather than decided by file order
+task host-scope-registries
+  take manifest, like deck-manifest
+  like hash
+    like text
+    like text
+
+  flex routes, make hash
+
+  walk manifest.base
+    take entry
+
+    fork test, or(is-equal(entry.scope, ''), is-equal(entry.registry, ''))
+      hold
+        halt 'base {entry.scope}: a base line names a scope and a registry, `base alice, <ghcr.io/alice/term>`'
+
+    firm registry, normalize-registry(entry.registry)
+
+    route-once(routes, entry.scope, registry)
+
+  walk manifest.host-link
+    take group
+
+    walk group.link
+      take one
+      firm parsed, parse-scope(one.name)
+      firm scope, root-scope(parsed.scope)
+
+      fork test, is-equal(scope, '')
+        hold
+          halt 'host {group.registry}: {one.name} has no scope, so it cannot be routed to a registry'
+
+      firm registry, normalize-registry(group.registry)
+
+      route-once(routes, scope, registry)
+
+  back routes
+
+# a scope routed to a registry, refused when an earlier line
+# routed it elsewhere
+task route-once, mark private
+  take routes
+    like hash
+      like text
+      like text
+  take scope, like text
+  take registry, like text
+  like void
+
+  fork test, routes.has(scope)
+    hold
+      firm earlier, routes.get(scope)
+
+      fork test, and(not(is-equal(earlier, '')), not(is-equal(earlier, registry)))
+        hold
+          halt '{scope} is routed to two registries in deck.term: {earlier} and {registry}'
+
+  routes.set(scope, registry)
+
+# The fetch config a project reads every registry through: the
+# default config, with the manifest's own routes (its `base`
+# lines and `host <registry>` groups) laid over the defaults, a
+# scope the defaults route keeping its place as `\{...a, ...b\}`
+# keeps it. `term load` installs under it and `term host`
+# publishes under it (`host-route-of`), so the two never
+# disagree on where a scope lives
+task project-fetch-config
+  take manifest, like deck-manifest
+  like fetch-config
+
+  flex config, make-default-fetch-config()
+  firm routes, config.scope-registries
+  firm own, host-scope-registries(manifest)
+
+  walk keys(own)
+    take scope
+    routes.set(scope, own.get-or(scope, ''))
+
+  save config.scope-registries, routes
+  back config
+
+# The route `term host` publishes a package to: the route
+# `term load` fetches it from, under the project's fetch config,
+# so a `base` line keeps a scope off ghcr.io. A given `registry`
+# (`--registry`) routes the package's own scope there instead,
+# over any base line, and the empty text is no registry, as the
+# command line hands an option it was not given. None when the
+# package is not on an OCI registry
+task host-route-of
+  take name, like text
+  take registry, like text
+  take manifest, like deck-manifest
+  like maybe, like oci-route
+
+  flex config, project-fetch-config(manifest)
+
+  fork test, not(is-equal(registry, ''))
+    hold
+      # every package of the scope routed to the one registry,
+      # and the bare registry that registry too, so the scope's
+      # own route wins over every route a base line or a host
+      # group laid down. An unscoped package, an empty space,
+      # has the bare registry alone
+      firm space, root-scope(parse-scope(name).scope)
+      flex target, normalize-registry(registry)
+      flex routes, make hash
+
+      fork test, not(is-equal(space, ''))
+        hold
+          routes.set(space, target)
+
+      save config
+        make fetch-config
+          bind registry, target
+          bind scope-registries, routes
+          bind concurrency, config.concurrency
+          bind offline, config.offline
+
+  back oci-route-of(name, config)
+
+# Options-based install entrypoint: hides `manifest-grammars`
+# internally and supports clean, offline, custom link/store dirs,
+# and selective or full package upgrades
+task install-with-options
+  take options, like install-options
+  like install-answer
+
+  flex link-dir, project-links(options.directory)
+  flex store-dir, project-store(options.directory)
+
+  sift options.link-directory
+    case some
+      link custom-link
+      save link-dir, custom-link
+    case none
+      firm nothing, 0
+
+  sift options.store-directory
+    case some
+      link custom-store
+      save store-dir, custom-store
+    case none
+      firm nothing, 0
+
+  firm grammars, default-grammars()
+
+  init-store()
+
+  firm loaded, load-manifest(options.directory, grammars)
+
+  fork test, is-above(options.upgrade.length, 0)
+    hold
+      back
+        install-manifest-upgrading
+          bind root, options.directory
+          bind link-dir, link-dir
+          bind store-dir, store-dir
+          bind loaded, loaded
+          bind clean, options.clean
+          bind offline, options.offline
+          bind upgrade-names, options.upgrade
+          bind grammars, grammars
+
+  back
+    install-manifest
+      bind root, options.directory
+      bind link-dir, link-dir
+      bind store-dir, store-dir
+      bind loaded, loaded
+      bind clean, options.clean
+      bind offline, options.offline
+      bind grammars, grammars
+
+# Upgrade named dependencies (or all dependencies when `names`
+# is empty) by bypassing their locked entries during resolution
+task upgrade-dependencies
+  take root, like text
+  take names, like list, like text
+  take offline, like boolean, fall false
+  like install-answer
+
+  firm grammars, default-grammars()
+
+  init-store()
+
+  firm loaded, load-manifest(root, grammars)
+  back
+    install-manifest-upgrading
+      bind root, root
+      bind link-dir, project-links(root)
+      bind store-dir, project-store(root)
+      bind loaded, loaded
+      bind clean, false
+      bind offline, offline
+      bind upgrade-names, names
+      bind grammars, grammars
+
+# `term load` in a project: its links in `<root>/link`, each
+# version unpacked under `<root>/link/.base/@term/code`
+task install
+  take root, like text
+  take clean, like boolean
+  take offline, like boolean
+  take grammars, like manifest-grammars
+  like install-answer
+
+  back
+    install-into root
+      project-links(root)
+      project-store(root)
+      clean
+      offline
+      grammars
+
+# The ONE install (decisions term/package-manager/001 and 002):
+# the manifest and lock.tree at `root`, a link at
+# `<link-dir>/<name>` for every deck chosen, each version
+# unpacked under `store-dir`. A project installs into its own
+# `link/` folder (`install`). `term save --global` gives NO link
+# folder (the empty text) and the user folder, `~/.base`, as
+# both root and store: each deck is then unpacked at
+# `~/.base/<scope>/<name>/code/<version>`, as term keeps itself,
+# and nothing is linked over the user's own folder. `clean`
+# empties `<root>/link`, the project's, and nothing else
+task install-into
+  take root, like text
+  take link-dir, like text
+  take store-dir, like text
+  take clean, like boolean
+  take offline, like boolean
+  take grammars, like manifest-grammars
+  like install-answer
+
+  init-store()
+
+  # step 1: read the manifest
+  firm loaded, load-manifest(root, grammars)
+  back install-manifest(root, link-dir, store-dir, loaded, clean, offline, grammars)
+
+# The rest of the ONE install, for a manifest already read:
+# `install-into` reads it from `root`, and `add-dependency`
+# hands in the manifest it will write, so deck.tree is written
+# only once the install went through (item 1622). The workspaces
+# and lock.tree are still read from `root`
+task install-manifest, mark private
+  take root, like text
+  take link-dir, like text
+  take store-dir, like text
+  take loaded, like deck-manifest
+  take clean, like boolean
+  take offline, like boolean
+  take grammars, like manifest-grammars
+  like install-answer
+
+  back
+    install-manifest-core
+      bind root, root
+      bind link-dir, link-dir
+      bind store-dir, store-dir
+      bind loaded, loaded
+      bind clean, clean
+      bind offline, offline
+      bind upgrading, false
+      bind upgrade-names, make list
+      bind grammars, grammars
+
+task install-manifest-upgrading, mark private
+  take root, like text
+  take link-dir, like text
+  take store-dir, like text
+  take loaded, like deck-manifest
+  take clean, like boolean
+  take offline, like boolean
+  take upgrade-names, like list, like text
+  take grammars, like manifest-grammars
+  like install-answer
+
+  back
+    install-manifest-core
+      bind root, root
+      bind link-dir, link-dir
+      bind store-dir, store-dir
+      bind loaded, loaded
+      bind clean, clean
+      bind offline, offline
+      bind upgrading, true
+      bind upgrade-names, upgrade-names
+      bind grammars, grammars
+
+task install-manifest-core, mark private
+  take root, like text
+  take link-dir, like text
+  take store-dir, like text
+  take loaded, like deck-manifest
+  take clean, like boolean
+  take offline, like boolean
+  take upgrading, like boolean
+  take upgrade-names, like list, like text
+  take grammars, like manifest-grammars
+  like install-answer
+
+  # a `base` line or a `host <registry>` group routes its scope
+  # to that registry, so a third-party scope on its own OCI
+  # namespace installs, and its links resolve beside the plain
+  # ones
+  flex config, project-fetch-config(loaded)
+
+  fork test, offline
+    hold
+      save config.offline, true
+
+  flex links, make list
+  walk loaded.link
+    take one
+    links.push(one)
+
+  walk loaded.host-link
+    take group
+
+    walk group.link
+      take one
+      links.push(one)
+
+  firm manifest, loaded
+  save manifest.link, links
+
+  # step 2: the workspaces
+  firm workspaces, find-workspaces(root, grammars)
+
+  # step 3: the lockfile
+  firm lock, load-lockfile(root, grammars)
+
+  # step 4: clean when asked
+  fork test, clean
+    hold
+      clean-links(root)
+
+  # step 5: resolve (bypassing lock pins for upgraded decks)
+  flex resolved
+    like resolution
+    make resolution, bind decks, make hash
+
+  fork test, upgrading
+    hold
+      save resolved, resolve-upgrading(manifest, config, lock, workspaces, upgrade-names)
+    miss
+      save resolved, resolve(manifest, config, lock, workspaces)
+
+  # step 6: link
+  link-packages-into(link-dir, store-dir, resolved, config)
+
+  # step 7: pin the toolchain the manifest's `need` asks for,
+  # keeping the previous pin while it still satisfies the
+  # request. A manifest with no `need` writes none, and drops a
+  # stale one
+  flex previous, like maybe, like lock-need
+    make none
+
+  sift lock
+    case some
+      link locked
+      save previous, locked.need
+    case none
+      firm nothing, 0
+
+  # toolchain-pin's pin-answer, when the manifest asks for a
+  # toolchain
+  flex need, like maybe, like pin-answer
+    make none
+
+  sift loaded.need
+    case some
+      link asked
+      firm asked-pin, pin-need(asked, previous, offline)
+      save need, make some, asked-pin
+    case none
+      firm nothing, 0
+
+  # step 8: write the lockfile
+  firm written, build-lockfile(resolved)
+  flex pinned, like maybe, like lock-need
+    make none
+
+  sift need
+    case some
+      link answered
+
+      sift answered.pin
+        case some
+          link pin
+          save pinned, make some, pin
+        case none
+          firm nothing, 0
+
+    case none
+      firm nothing, 0
+
+  sift pinned
+    case none
+      sift loaded.need
+        case some
+          save pinned, previous
+        case none
+          firm nothing, 0
+
+    case some
+      firm nothing, 0
+
+  sift pinned
+    case some
+      link pin
+      save written.need, make some, pin
+    case none
+      firm nothing, 0
+
+  save-lockfile(root, written)
+
+  # the count goes back to the caller, which prints it as a fact
+  # of its run
+  flex count, 0
+
+  walk keys(resolved.decks)
+    take key
+    save count, add(count, 1)
+
+  firm answer, make install-answer, bind decks, count
+
+  sift need
+    case some
+      link answered
+      save answer.need, answered
+    case none
+      firm nothing, 0
+
+  back answer
+
+task add-dependency
+  take root, like text
+  take name, like text
+  take constraint, like text
+  take grammars, like manifest-grammars
+  like void
+
+  save-link-into root
+    project-links(root)
+    project-store(root)
+    name
+    constraint
+    false
+    grammars
+
+# The link for `name` added to the manifest at `root` and
+# installed, the manifest installed from memory and deck.tree
+# written only once the install went through: a link nothing can
+# meet, or a fetch that is refused, raises with deck.tree as it
+# was (items 1622, 1641). The new manifest is read back from its
+# own text, as the install read the written file before. A
+# project saves into its own `link/` (`add-dependency`), and
+# `term save --global` into the user folder with no link folder,
+# as `install-into` takes them
+task save-link-into
+  take root, like text
+  take link-dir, like text
+  take store-dir, like text
+  take name, like text
+  take constraint, like text
+  take offline, like boolean
+  take grammars, like manifest-grammars
+  like install-answer
+
+  firm body, manifest-with-link(root, name, constraint, grammars)
+
+  init-store()
+
+  firm answer
+    install-manifest root
+      link-dir
+      store-dir
+      parse-manifest(body, grammars)
+      false
+      offline
+      grammars
+
+  replace-manifest-file(root, body)
+  back answer
+
+# deck.tree at `root` replaced by `body` in one step (item
+# 1641): the text is written whole to a fresh file beside the
+# manifest's real file and renamed onto it, with
+# @term/base/file/blocking's write-path and rename-path, so no
+# reader sees half a manifest and a write that fails leaves the
+# old one whole. A deck.tree that is a symbolic link stays one,
+# since the rename lands on the file it points at. A temporary
+# that could not be written or moved is taken away
+task replace-manifest-file, mark private
+  take root, like text
+  take body, like text
+  like void
+
+  flex place, manifest-path-join(root, 'deck.term')
+  firm tree-place, manifest-path-join(root, 'deck.tree')
+
+  fork test, and(not(manifest-file-there(place)), manifest-file-there(tree-place))
+    hold
+      save place, tree-place
+
+  flex target, place
+
+  fork test, manifest-file-there(place)
+    hold
+      save target, manifest-real-path(place)
+
+  firm temporary, '{target}.tmp-{version4()}'
+
+  fork test, not(write-manifest-whole(temporary, body))
+    hold
+      drop-manifest-temporary(temporary)
+
+      halt 'could not write {temporary}'
+
+  fork test, not(rename-manifest-file(temporary, target))
+    hold
+      drop-manifest-temporary(temporary)
+
+      halt 'could not move {temporary} onto {target}'
+
+# a temporary manifest removed, quietly: a file that is not
+# there, or will not go, is left as it is
+task drop-manifest-temporary, mark private
+  take place, like text
+  like void
+
+  fork
+    mark unsafe
+    remove-manifest-file(place)
+
+  halt take
+    take problem
+    firm left, place
+
+# the manifest at `root` with a `link` line for `name`,
+# accepting the versions `constraint` names (`0.x.x` for the
+# empty text), the line already there rewritten in place. A
+# constraint that is no version is refused before the file is
+# touched. Nothing is installed: `save-link-into` installs first
+# and writes after
+task write-link
+  take root, like text
+  take name, like text
+  take constraint, like text
+  take grammars, like manifest-grammars
+  like void
+
+  replace-manifest-file(root, manifest-with-link(root, name, constraint, grammars))
+
+# Read the raw manifest file text (preserving comments) when present
+task read-raw-manifest-text, mark private
+  take root, like text
+  like maybe, like text
+
+  firm term-place, manifest-path-join(root, 'deck.term')
+
+  fork test, manifest-file-there(term-place)
+    hold
+      fork
+        mark unsafe
+        firm raw-text, read-manifest-whole(term-place)
+        back make some, raw-text
+
+      halt take
+        take problem
+        back make none
+
+  firm tree-place, manifest-path-join(root, 'deck.tree')
+
+  fork test, manifest-file-there(tree-place)
+    hold
+      fork
+        mark unsafe
+        firm raw-text, read-manifest-whole(tree-place)
+        back make some, raw-text
+
+      halt take
+        take problem
+        back make none
+
+  back make none
+
+# Whether a manifest line declares `link <name>` (with optional comma/constraint)
+task is-link-line-for, mark private
+  take raw-line, like text
+  take name, like text
+  like boolean
+
+  firm trimmed, trim(raw-line)
+
+  fork test, not(starts-with(trimmed, 'link '))
+    hold back false
+
+  firm target-exact, 'link {name}'
+
+  fork test, is-equal(trimmed, target-exact)
+    hold back true
+
+  fork test, starts-with(trimmed, 'link {name},')
+    hold back true
+
+  back starts-with(trimmed, 'link {name} ')
+
+# Patch a `link <name>` entry in-place on raw manifest text while
+# preserving all comments and surrounding formatting
+task patch-manifest-link-text, mark private
+  take source, like text
+  take name, like text
+  take rendered-hold, like text
+  like text
+
+  firm lines, split(source, '\n')
+  flex out, make list
+  flex replaced, false
+  flex at, 0
+  flex indent, '  '
+
+  walk test
+    hook test, is-below(at, lines.length)
+    hook hold
+      firm line, get(lines, at)
+      firm trimmed, trim(line)
+
+      fork test, and(not(replaced), is-link-line-for(line, name))
+        hold
+          # Preserve leading indentation of the matched link line
+          flex lead, ''
+          fork test, starts-with(line, '  ')
+            hold
+              save lead, '  '
+
+          out.push('{lead}link {name}, mark \'{rendered-hold}\'')
+          save replaced, true
+          save at, add(at, 1)
+
+          # Skip any indented child lines belonging to the replaced link
+          walk test
+            hook test
+              and
+                is-below(at, lines.length)
+                starts-with(get(lines, at), '{lead}  ')
+            hook hold
+              save at, add(at, 1)
+        miss
+          out.push(line)
+
+          fork test, starts-with(trimmed, 'link ')
+            hold
+              fork test, starts-with(line, '  ')
+                hold
+                  save indent, '  '
+                miss
+                  save indent, ''
+
+          save at, add(at, 1)
+
+  fork test, not(replaced)
+    hold
+      # Insert before trailing blank lines
+      flex trailing, make list
+
+      walk test
+        hook test
+          and
+            is-above(out.length, 0)
+            is-equal(trim(get(out, subtract(out.length, 1))), '')
+        hook hold
+          trailing.push(out.pop())
+
+      out.push('{indent}link {name}, mark \'{rendered-hold}\'')
+
+      walk trailing
+        take blank-line
+        out.push(blank-line)
+
+  back join(out, '\n')
+
+# Remove a `link <name>` entry in-place on raw manifest text while
+# preserving all comments and surrounding formatting
+task remove-manifest-link-text, mark private
+  take source, like text
+  take name, like text
+  like text
+
+  firm lines, split(source, '\n')
+  flex out, make list
+  flex at, 0
+
+  walk test
+    hook test, is-below(at, lines.length)
+    hook hold
+      firm line, get(lines, at)
+
+      fork test, is-link-line-for(line, name)
+        hold
+          flex lead, ''
+          fork test, starts-with(line, '  ')
+            hold
+              save lead, '  '
+
+          save at, add(at, 1)
+
+          walk test
+            hook test
+              and
+                is-below(at, lines.length)
+                starts-with(get(lines, at), '{lead}  ')
+            hook hold
+              save at, add(at, 1)
+        miss
+          out.push(line)
+          save at, add(at, 1)
+
+  back join(out, '\n')
+
+# the text of the manifest at `root` with the `link` line for
+# `name` that `write-link` writes. Preserves comments when the
+# manifest exists on disk and validates via `parse-manifest`.
+task manifest-with-link
+  take root, like text
+  take name, like text
+  take constraint, like text
+  take grammars, like manifest-grammars
+  like text
+
+  firm manifest, load-manifest(root, grammars)
+  flex hold
+    make wild
+      bind major, 0
+      bind minor, -1
+      bind patch, -1
+
+  fork test, not(is-equal(constraint, ''))
+    hold
+      save hold, parse-code-hold(constraint)
+
+  # Attempt comment-preserving in-place edit first
+  sift read-raw-manifest-text(root)
+    case some
+      link raw
+      firm patched, patch-manifest-link-text(raw, name, write-code-hold(hold))
+
+      fork
+        mark unsafe
+        parse-manifest(patched, grammars)
+        back patched
+
+      halt take
+        take problem
+        firm fallback, problem
+
+    case none
+      firm nothing, 0
+
+  flex links, make list
+  flex found, false
+
+  walk manifest.link
+    take one
+
+    fork test, and(not(found), is-equal(one.name, name))
+      hold
+        links.push
+          make deck-link
+            bind name, name
+            bind mark, hold
+
+        save found, true
+      miss
+        links.push(one)
+
+  fork test, not(found)
+    hold
+      links.push
+        make deck-link
+          bind name, name
+          bind mark, hold
+
+  save manifest.link, links
+  back write-manifest(manifest)
+
+task remove-dependency-with-options
+  take root, like text
+  take name, like text
+  take offline, like boolean, fall false
+  like void
+
+  firm grammars, default-grammars()
+  firm manifest, load-manifest(root, grammars)
+  flex links, make list
+
+  walk manifest.link
+    take one
+
+    fork test, not(is-equal(one.name, name))
+      hold
+        links.push(one)
+
+  flex updated-text, ''
+
+  sift read-raw-manifest-text(root)
+    case some
+      link raw
+      firm patched, remove-manifest-link-text(raw, name)
+
+      fork
+        mark unsafe
+        parse-manifest(patched, grammars)
+        save updated-text, patched
+
+      halt take
+        take problem
+        save manifest.link, links
+        save updated-text, write-manifest(manifest)
+
+    case none
+      save manifest.link, links
+      save updated-text, write-manifest(manifest)
+
+  # Re-resolve and install BEFORE mutating deck.term so a failed
+  # offline/online resolution never leaves deck.term half-removed
+  firm updated-manifest, parse-manifest(updated-text, grammars)
+
+  dev-unlink(root, name)
+
+  install-manifest
+    bind root, root
+    bind link-dir, project-links(root)
+    bind store-dir, project-store(root)
+    bind loaded, updated-manifest
+    bind clean, false
+    bind offline, offline
+    bind grammars, grammars
+
+  replace-manifest-file(root, updated-text)
+
+task remove-dependency
+  take root, like text
+  take name, like text
+  take grammars, like manifest-grammars
+  like void
+
+  drop-link(root, name, grammars)
+
+  # the deck's link in `link/` goes too, before the install,
+  # which links it again only when another deck still needs it
+  # (term-self-host-001-1622). Its store folder under
+  # `link/.base` stays, as `term load` keeps every version it
+  # holds
+  dev-unlink(root, name)
+  install(root, false, false, grammars)
+
+# the manifest at `root` without the `link` line for `name`.
+# Preserves comments when the manifest exists on disk.
+task drop-link
+  take root, like text
+  take name, like text
+  take grammars, like manifest-grammars
+  like void
+
+  sift read-raw-manifest-text(root)
+    case some
+      link raw
+      firm patched, remove-manifest-link-text(raw, name)
+
+      fork
+        mark unsafe
+        parse-manifest(patched, grammars)
+        replace-manifest-file(root, patched)
+        back
+
+      halt take
+        take problem
+        firm fallback, problem
+
+    case none
+      firm nothing, 0
+
+  firm manifest, load-manifest(root, grammars)
+  flex links, make list
+
+  walk manifest.link
+    take one
+
+    fork test, not(is-equal(one.name, name))
+      hold
+        links.push(one)
+
+  save manifest.link, links
+
+  replace-manifest-file(root, write-manifest(manifest))
+
+# Read a deck's integrity marker (`.integrity` for tarballs,
+# `.term-digest` or `.digest` for OCI) if present
+task read-installed-digest, mark private
+  take root, like text
+  take link-path, like text
+  take entry-name, like text
+  take code-text, like text
+  like maybe, like text
+
+  firm integrity-file, manifest-path-join(link-path, '.integrity')
+
+  fork test, manifest-file-there(integrity-file)
+    hold
+      fork
+        mark unsafe
+        back make some, trim(read-manifest-whole(integrity-file))
+
+      halt take
+        take unread
+        firm ignored, unread
+
+  firm oci-marker, manifest-path-join(link-path, '.term-digest')
+
+  fork test, manifest-file-there(oci-marker)
+    hold
+      fork
+        mark unsafe
+        back make some, trim(read-manifest-whole(oci-marker))
+
+      halt take
+        take unread
+        firm ignored, unread
+
+  firm sidecar-digest
+    manifest-path-join(root, 'link/.base/@term/code/.digest/{entry-name}@{code-text}')
+
+  fork test, manifest-file-there(sidecar-digest)
+    hold
+      fork
+        mark unsafe
+        back make some, trim(read-manifest-whole(sidecar-digest))
+
+      halt take
+        take unread
+        firm ignored, unread
+
+  back make none
+
+task verify-install
+  take root, like text
+  like verify-answer
+
+  flex missing, make list
+  flex outdated, make list
+
+  firm grammars, default-grammars()
+  firm lock, load-lockfile(root, grammars)
+
+  sift lock
+    case none
+      missing.push('lock.term not found')
+
+      back
+        make verify-answer
+          bind ok, false
+          bind missing, missing
+          bind outdated, outdated
+
+    case some
+      link locked
+
+      walk locked.decks
+        take entry
+        firm code-text, format(entry.code)
+
+        # the link folder's name since 2026-10-05, else the one
+        # before it: a project's `link/` made by an older load
+        # is still a whole, working install until its next
+        # `term load`
+        firm current
+          manifest-path-join(root, 'link/.base/@term/code/{entry.name}@{code-text}')
+        firm older
+          manifest-path-join(root, 'link/.base/@cluesurf/term/{entry.name}@{code-text}')
+        flex link-path, current
+
+        fork test, and(not(manifest-file-there(current)), manifest-file-there(older))
+          hold
+            save link-path, older
+
+        # the store entry, or else the project's own
+        # `link/<name>` reaching a deck: a deck from the
+        # project's `deck/` folder, or one `term link` points
+        # at, is never in the store. A path is there when it
+        # reaches something, through any link on the way, as the
+        # original's `access` asked
+        firm top-link-dir, manifest-path-join(root, 'link/{entry.name}')
+        firm top-term-link, manifest-path-join(top-link-dir, 'deck.term')
+        firm top-tree-link, manifest-path-join(top-link-dir, 'deck.tree')
+        flex in-store, manifest-file-there(link-path)
+        flex present, in-store
+
+        fork test, not(present)
+          hold
+            save present
+              or(manifest-file-there(top-term-link), manifest-file-there(top-tree-link))
+
+        fork test, not(present)
+          hold
+            missing.push('{entry.name}@{code-text}')
+          miss
+            # Verify integrity digest marker when lockfile pins a hash
+            fork test, and(in-store, not(is-equal(entry.hash, '')))
+              hold
+                sift read-installed-digest(root, link-path, entry.name, code-text)
+                  case some
+                    link recorded-hash
+
+                    fork test, not(is-equal(recorded-hash, entry.hash))
+                      hold
+                        outdated.push('{entry.name}@{code-text} (digest mismatch: expected {entry.hash}, installed {recorded-hash})')
+
+                  case none
+                    firm nothing, 0
+
+            # Verify linked manifest version matches lockfile entry version
+            fork test
+              or(manifest-file-there(top-term-link), manifest-file-there(top-tree-link))
+              hold
+                fork
+                  mark unsafe
+                  firm installed-manifest, load-manifest(top-link-dir, grammars)
+                  firm installed-version, format(installed-manifest.mark)
+
+                  fork test, not(is-equal(installed-version, code-text))
+                    hold
+                      outdated.push('{entry.name}@{code-text} (installed {installed-version})')
+
+                halt take
+                  take problem
+                  firm unreadable, problem
+
+  back
+    make verify-answer
+      bind ok, and(is-equal(missing.length, 0), is-equal(outdated.length, 0))
+      bind missing, missing
+      bind outdated, outdated

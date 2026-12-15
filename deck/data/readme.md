@@ -30,7 +30,7 @@ The design and the implementation plan live in the repository notes,
 Term-side reader, writer, anchor expander, JSON bridge and stream
 reader described in `06-package-and-cli.md`. The compiler's own path
 for data files and the `term mold` verb are in `@term/compiler` and
-`@term/cli`.
+`@term/command`.
 
 ## Status
 

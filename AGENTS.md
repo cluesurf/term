@@ -57,7 +57,7 @@ Every package lives under `deck/` and is named by the `deck <name>` line of its 
 | `@term/audit` | `deck/audit/` | dependency, code, and security advisory scanning |
 | `@term/base` | `deck/base/` | the standard library |
 | `@term/benchmark` | `deck/benchmark/` | the `term benchmark compare` cross-backend benchmark runner |
-| `@term/cli` | `deck/cli/` | the CLI, built to `host/native/term` and `host/line.js` |
+| `@term/command` | `deck/command/` | the CLI, built to `host/native/term` and `host/line.js` |
 | `@term/compiler` | `deck/compiler/` | parser, mill, type checker, proof kernel, IR optimizer, target emitters |
 | `@term/data` | `deck/data/` | the data dialect, JSON and binary codecs, typed encode/decode |
 | `@term/grammar` | `deck/grammar/` | tree dialects, text/binary format readers, ahead-of-time grammar compiler |
@@ -73,7 +73,7 @@ Every package lives under `deck/` and is named by the `deck <name>` line of its 
 | what | path |
 | --- | --- |
 | compiler, parser, checker, backends | `deck/compiler/code/`, `parser/`, `check/`, `compile/` |
-| CLI entry, build driver, test runner | `deck/cli/code/line/base.term`, `deck/cli/code/work/` |
+| CLI entry, build driver, test runner | `deck/command/code/line/base.term`, `deck/command/code/work/` |
 | built CLI | `host/native/term` (native Rust), `host/line.js` (Node bundle) |
 | stdlib types, traits, platform impls, tests | `deck/base/code/*.term`, `code/mask/`, `code/native/<platform>/`, `deck/base/test/` |
 | gate and tooling | `task/` and `task/term/` (`test.ts`, `line-lock.ts`, `self-contained.ts`, `root.ts`) |

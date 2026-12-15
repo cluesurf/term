@@ -219,7 +219,7 @@ async function pairs(): Promise<Pair[]> {
   installShims(['regex'])
 
   const typescript = (await import(
-    join(TERM, 'deck/compiler/host/port/code/compile/ts-names.ts')
+    join(TERM, 'deck/compiler/host/port/code/compile/ts/names.ts')
   )) as {
     toCamel: (name: string) => string
     toConstant: (name: string) => string

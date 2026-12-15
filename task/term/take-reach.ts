@@ -5,7 +5,7 @@
 // take) and verb-pair passed (no row passed --env). This is the static check for that class: a take is DROPPED when
 //
 //   - the route's task has no parameter it reaches (by name, or by position as the dispatcher fills it,
-//     deck/cli/code/work/hook/running.tree run-command-line), or
+//     deck/command/code/work/hook/running.tree run-command-line), or
 //   - the task never reads the parameter in its body, or
 //   - the task reads it only to hand it to another task of the program that never reads it, followed down every call
 //     (a wrapper to the verb it calls, the verb to its helpers).
@@ -27,10 +27,10 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { compileText } from '@term/compiler/host/port/code/compile/program-entry'
 import { reachStatements } from '@term/compiler/code/compile/node-reach'
-import { commandRoutes, programOf } from '@term/cli/code/work/hook/parsing'
-import { makeProjectResolver } from '@term/cli/host/port/code/work/build/project-resolving'
-import { makeRoleReader } from '@term/cli/host/port/code/work/build/role-reading'
-import { projectRequest } from '@term/cli/host/port/code/work/build/project-compiling'
+import { commandRoutes, programOf } from '@term/command/code/work/hook/parsing'
+import { makeProjectResolver } from '@term/command/host/port/code/work/build/project-resolving'
+import { makeRoleReader } from '@term/command/host/port/code/work/build/role-reading'
+import { projectRequest } from '@term/command/host/port/code/work/build/project-compiling'
 import type { DockRoute, DockTake, Expression, Program, Statement } from '@term/compiler/code/compile/node'
 
 type Fn = Extract<Statement, { form: 'function' }>
@@ -295,7 +295,7 @@ export function shapeOf(take: DockTake): TakeShape {
 function main(): void {
   const term = process.cwd()
   const at = process.argv.indexOf('--file')
-  const file = at === -1 ? join(term, 'deck/cli/code/line/base.term') : resolve(process.argv[at + 1] as string)
+  const file = at === -1 ? join(term, 'deck/command/code/line/base.term') : resolve(process.argv[at + 1] as string)
   const console_ = readConsole(file, at === -1 ? term : dirname(file))
 
   if (process.argv.includes('--routes')) {

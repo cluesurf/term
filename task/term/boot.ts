@@ -125,7 +125,7 @@ async function fetchPinned(pin: Pin & { digest: string }): Promise<string> {
   const { currentPlatform, readRelease, releaseRoute } = await import('@term/package/host/port/code/oci/toolchain-release')
   const { transportFor, trustDir } = await import('@term/package/host/port/code/oci/oci-routing')
   const { trustedKeys } = await import('@term/package/host/port/code/oci/key-trust')
-  const { userHome } = await import('@term/cli/host/port/code/work/small/home-folder')
+  const { userHome } = await import('@term/command/host/port/code/work/small/home-folder')
   const refuse = (reason: string): never => {
     throw new Refusal(`${pin.digest}: ${reason}`)
   }
@@ -263,7 +263,7 @@ function pinnedId(): string {
 // where stage0 <id> is loaded from: the user home's stage0/<id>/compile.mjs, the one path task/launch.mjs and
 // port-build read (decision 140 section 1)
 async function stage0File(id: string): Promise<string> {
-  const { userHome } = await import('@term/cli/host/port/code/work/small/home-folder')
+  const { userHome } = await import('@term/command/host/port/code/work/small/home-folder')
   return userHome(['stage0', id, 'compile.mjs'])
 }
 

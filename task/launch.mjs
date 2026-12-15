@@ -6,7 +6,7 @@
 // It does this and nothing else, so it holds no decision of the build (an F7 script, task/term/floor.ts HOST_SCRIPTS):
 //
 //   1. reads task/stage0.json and loads the pinned bundle `~/.base/@term/code/stage0/<id>/compile.mjs` (the path
-//      deck/cli/code/home.ts `userHome('stage0', id, 'compile.mjs')` names, held equal by test/call/launch-home.ts).
+//      deck/command/code/home.ts `userHome('stage0', id, 'compile.mjs')` names, held equal by test/call/launch-home.ts).
 //      A missing bundle exits 1 naming the command that installs it
 //   2. compiles `task/<name>.tree` as ONE merged node program with stage0's own names (compile, nativePrelude,
 //      projectResolver, projectLeanOf), never a name stage0 does not already export. A refused compile prints its

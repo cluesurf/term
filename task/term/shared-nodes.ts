@@ -8,7 +8,7 @@
 // path reaching it, indices dropped), grouped by form and path set, largest first, 15 lines at most.
 //
 // A PLACE is an expression or a statement of the program, met once per standing in the pre-order of
-// deck/compiler/code/compile/place-walk.tree (fields as node.tree declares them, a node's `type` and `span` never entered; a
+// deck/compiler/code/compile/place/walk.tree (fields as node.tree declares them, a node's `type` and `span` never entered; a
 // type is entered only where place-walk.tree enters one, for the value arguments of a named type). The walk below is
 // that file written in TypeScript, in its declared order, and never a walk of `Object.keys`. An object standing at two
 // places is SHARED. The stages:
@@ -29,10 +29,10 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join, resolve as resolvePath } from 'node:path'
 import { compileText, emitTypescript } from '@term/compiler/host/port/code/compile/program-entry'
-import { makeProjectResolver } from '@term/cli/host/port/code/work/build/project-resolving'
-import { makeDeckFinder } from '@term/cli/host/port/code/work/build/deck-finding'
-import { makeRoleReader } from '@term/cli/host/port/code/work/build/role-reading'
-import { projectRequestFor } from '@term/cli/host/port/code/work/build/project-compiling'
+import { makeProjectResolver } from '@term/command/host/port/code/work/build/project-resolving'
+import { makeDeckFinder } from '@term/command/host/port/code/work/build/deck-finding'
+import { makeRoleReader } from '@term/command/host/port/code/work/build/role-reading'
+import { projectRequestFor } from '@term/command/host/port/code/work/build/project-compiling'
 
 type Node = Record<string, any>
 
@@ -69,7 +69,7 @@ function treeFiles(dir: string, out: string[]): void {
   }
 }
 
-const DIRS = ['deck/base/code', 'deck/compiler/code', 'deck/test/code', 'deck/cli/code', 'deck/application/code', 'deck/benchmark', 'test']
+const DIRS = ['deck/base/code', 'deck/compiler/code', 'deck/test/code', 'deck/command/code', 'deck/application/code', 'deck/benchmark', 'test']
 
 // With `sample`: every mark benchmark, then files drawn without repeats by the seeded generator, `sample` in all. Without
 // it, pair-intervals' own picks: every 1/800th file, the marks, and 80 random files (a file may stand twice there, and

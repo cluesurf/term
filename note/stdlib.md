@@ -15,7 +15,7 @@
 | `@term/base/set` | `form set` (`head t`). Methods `insert(item) -> set t`, `has(item) -> boolean`, `remove(item) -> boolean`, `length -> number`, `is-empty -> boolean`, `to-list -> list t`, `union(other)`, `intersect(other)`, `intersection(other)`, `difference(other)`, `symmetric-difference(other)`, `is-subset(other) -> boolean`, `is-superset(other) -> boolean`, `clear -> set t`. Free task `make-set(items) -> set t` |
 | `@term/base/arena` | `form arena`, `form frozen-arena`, `form arena-handle`. Tasks `create-arena`, `allocate`, `read-handle`, `replace-handle`, `arena-length`, `is-frozen`, `freeze-arena` (seals and detaches `source` in O(1)), `has-frozen-handle`, `read-frozen`, `frozen-length`, `equal-arena-handle` |
 
-Supporting `mark stable` modules in this group include `@term/base/pair` (`pair`), `@term/base/ordering` (`from-numbers`, `from-texts`, `is-less`, `is-greater`), `@term/base/walk` (lazy pipelines), `@term/base/range`, `@term/base/bitset`, `@term/base/sorted-map`, `@term/base/sorted-set`, `@term/base/pool`, and `@term/base/list/{deque,queue,stack,heap,bag,linked-list}`. The directional selector `@term/base/side` (`start`, `end`, `both`) is `mark unstable`.
+Supporting `mark stable` modules in this group include `@term/base/pair` (`pair`), `@term/base/ordering` (`from-numbers`, `from-texts`, `is-less`, `is-greater`), `@term/base/walk` (lazy pipelines), `@term/base/range`, `@term/base/bitset`, `@term/base/sorted/map`, `@term/base/sorted/set`, `@term/base/pool`, and `@term/base/list/{deque,queue,stack,heap,bag,linked-list}`. The directional selector `@term/base/side` (`start`, `end`, `both`) is `mark unstable`.
 
 ## Text, Patterns, and Bytes
 
