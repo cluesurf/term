@@ -32,6 +32,7 @@ load @term/base/float
   find to-number
   find absolute, name float-absolute
   find truncate
+  find is-finite
 
 load @term/base/exception
   find failure
@@ -524,16 +525,88 @@ task number-text
 
   back '{value}'
 
+task repeat-zeros, mark private
+  take count, like number
+  like text
+
+  flex out, ''
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, count)
+    hook hold
+      save out, '{out}0'
+      save idx, add(idx, 1)
+
+  back out
+
+task expand-scientific-decimal, mark private
+  take raw, like text
+  like text
+
+  flex e-index, index-of(raw, 'e')
+
+  fork test, is-below(e-index, 0)
+    hold
+      save e-index, index-of(raw, 'E')
+
+  fork test, is-below(e-index, 0)
+    hold
+      fork test, not(contains(raw, '.'))
+        hold back '{raw}.0'
+      back raw
+
+  firm mantissa, substring(raw, 0, e-index)
+  firm exp-raw, substring(raw, add(e-index, 1), raw.length)
+  flex exp-sign, 1
+  flex exp-digits, exp-raw
+
+  fork test, starts-with(exp-digits, '-')
+    hold
+      save exp-sign, -1
+      save exp-digits, substring(exp-digits, 1, exp-digits.length)
+    miss
+      fork test, starts-with(exp-digits, '+')
+        hold
+          save exp-digits, substring(exp-digits, 1, exp-digits.length)
+
+  firm exp-mag, parse-integer(exp-digits)
+  firm exp-val, multiply(exp-sign, exp-mag)
+  flex dot-index, index-of(mantissa, '.')
+  flex int-part, mantissa
+  flex frac-part, ''
+
+  fork test, is-minimum(dot-index, 0)
+    hold
+      save int-part, substring(mantissa, 0, dot-index)
+      save frac-part, substring(mantissa, add(dot-index, 1), mantissa.length)
+
+  firm digits, '{int-part}{frac-part}'
+  firm dot-pos, add(int-part.length, exp-val)
+
+  fork test, is-maximum(dot-pos, 0)
+    hold
+      firm leading, repeat-zeros(subtract(0, dot-pos))
+      back '0.{leading}{digits}'
+
+  fork test, is-minimum(dot-pos, digits.length)
+    hold
+      firm trailing, repeat-zeros(subtract(dot-pos, digits.length))
+      back '{digits}{trailing}.0'
+
+  firm left-digits, substring(digits, 0, dot-pos)
+  firm right-digits, substring(digits, dot-pos, digits.length)
+  back '{left-digits}.{right-digits}'
+
 task real-number-text
   take value, like float
   like text
 
-  firm magnitude, float-absolute(value)
-  flex rendered, '{magnitude}'
+  fork test, not(is-finite(value))
+    hold back '__term_non_finite_real'
 
-  fork test, not(contains(rendered, '.'))
-    hold
-      save rendered, '{rendered}.0'
+  firm magnitude, float-absolute(value)
+  firm rendered, expand-scientific-decimal('{magnitude}')
 
   fork test, is-below(value, 0.0)
     hold back '(- {rendered})'
@@ -1114,8 +1187,10 @@ task pow2-mod, mark private
     hold back 256
   fork test, is-equal(width, 16)
     hold back 65536
+  fork test, is-equal(width, 32)
+    hold back 4294967296
 
-  fork test, is-below(width, 30)
+  fork test, is-maximum(width, 52)
     hold
       flex acc, 1
       flex i, 0
@@ -1128,27 +1203,47 @@ task pow2-mod, mark private
 
       back acc
 
-  # 32/64-bit bounded wrap in pure Term uses non-negative mask
-  # when small
-  back 4294967296
+  # widths above 52 (e.g. 64-bit bitvectors) cannot wrap modulo
+  # 2^64 inside IEEE-754 safe integers; callers check width > 52
+  # explicitly and fail closed on out-of-range wrap rather than
+  # silently truncating at 2^32
+  back 0
 
-task wrap-bv, mark private
+task wrap-bv-checked, mark private
   take raw, like number
   take width, like number
-  like number
+  like maybe, like number
 
-  firm m, pow2-mod(width)
-  flex rem, modulo(raw, m)
+  fork test, is-maximum(width, 52)
+    hold
+      firm m, pow2-mod(width)
+      flex rem, modulo(raw, m)
 
-  fork test, is-below(rem, 0)
-    hold back add(rem, m)
+      fork test, is-below(rem, 0)
+        hold
+          save rem, add(rem, m)
 
-  back rem
+      back make some, bind value, rem
+
+  # For 64-bit (width > 52) bitvectors, non-negative safe ints
+  # within [0, 2^52 - 1] are exact modulo 2^width; negative or
+  # overflowing values fail closed to `none` instead of wrapping
+  # at 2^32
+  fork test
+    and
+      is-minimum(raw, 0)
+      is-maximum(raw, 4503599627370495)
+    hold back make some, bind value, raw
+
+  back make none
 
 task signed-bv-val, mark private
   take unsigned, like number
   take width, like number
   like number
+
+  fork test, is-above(width, 52)
+    hold back unsigned
 
   firm m, pow2-mod(width)
   firm half, divide(m, 2)
@@ -1197,18 +1292,28 @@ task eval-smt-term
 
       back make eval-none
     case bv-value
-      back
-        make eval-bv
-          bind n, wrap-bv(value, width)
-          bind width, width
+      sift wrap-bv-checked(value, width)
+        case some
+          link wrapped
+          back
+            make eval-bv
+              bind n, wrapped
+              bind width, width
+        case none
+          back make eval-none
 
     case bv-name
       fork test, int-env.has(name)
         hold
-          back
-            make eval-bv
-              bind n, wrap-bv(int-env.get(name), width)
-              bind width, width
+          sift wrap-bv-checked(int-env.get(name), width)
+            case some
+              link wrapped
+              back
+                make eval-bv
+                  bind n, wrapped
+                  bind width, width
+            case none
+              back make eval-none
 
       back make eval-none
 
@@ -1366,22 +1471,37 @@ task eval-smt-term
 
               fork test, is-equal(op, 'bvadd')
                 hold
-                  back
-                    make eval-bv
-                      bind n, wrap-bv(add(a, b), wa)
-                      bind width, wa
+                  sift wrap-bv-checked(add(a, b), wa)
+                    case some
+                      link wrapped
+                      back
+                        make eval-bv
+                          bind n, wrapped
+                          bind width, wa
+                    case none
+                      back make eval-none
               fork test, is-equal(op, 'bvsub')
                 hold
-                  back
-                    make eval-bv
-                      bind n, wrap-bv(subtract(a, b), wa)
-                      bind width, wa
+                  sift wrap-bv-checked(subtract(a, b), wa)
+                    case some
+                      link wrapped
+                      back
+                        make eval-bv
+                          bind n, wrapped
+                          bind width, wa
+                    case none
+                      back make eval-none
               fork test, is-equal(op, 'bvmul')
                 hold
-                  back
-                    make eval-bv
-                      bind n, wrap-bv(multiply(a, b), wa)
-                      bind width, wa
+                  sift wrap-bv-checked(multiply(a, b), wa)
+                    case some
+                      link wrapped
+                      back
+                        make eval-bv
+                          bind n, wrapped
+                          bind width, wa
+                    case none
+                      back make eval-none
 
               back make eval-none
 
@@ -1737,6 +1857,38 @@ task all-bool-decls, mark private
 
   back true
 
+task formula-has-quantifier, mark private
+  take f, like formula
+  like boolean
+
+  sift f
+    case for-every
+      back true
+    case for-every-sorted
+      back true
+    case denial
+      link inner
+      back formula-has-quantifier(inner)
+    case implies-of
+      link premise
+      link conclusion
+      back or(formula-has-quantifier(premise), formula-has-quantifier(conclusion))
+    case all-of
+      link items
+      walk items
+        take item
+        fork test, formula-has-quantifier(item)
+          hold back true
+      back false
+    case any-of
+      link items
+      walk items
+        take item
+        fork test, formula-has-quantifier(item)
+          hold back true
+      back false
+    miss back false
+
 task bounded-search, mark private
   take id, like text
   take decls, like list, like smt-decl
@@ -1755,6 +1907,7 @@ task bounded-search, mark private
       like text
       like float
   take budget, like list, like number
+  take saw-unknown, like list, like boolean
   like maybe, like batch-verdict
 
   fork test, is-maximum(get(budget, 0), 0)
@@ -1822,6 +1975,7 @@ task bounded-search, mark private
           back make none
 
         case none
+          saw-unknown.set(0, true)
           back make none
 
   firm idx, subtract(decls.length, remaining)
@@ -1841,6 +1995,7 @@ task bounded-search, mark private
           bool-env
           real-env
           budget
+          saw-unknown
 
         case some
           link hit
@@ -1858,6 +2013,7 @@ task bounded-search, mark private
               bool-env
               real-env
               budget
+              saw-unknown
 
     case sort-int
       walk int-candidates-for-arity(decls.length)
@@ -1873,6 +2029,7 @@ task bounded-search, mark private
             bool-env
             real-env
             budget
+            saw-unknown
 
           case some
             link hit
@@ -1896,6 +2053,7 @@ task bounded-search, mark private
             bool-env
             real-env
             budget
+            saw-unknown
 
           case some
             link hit
@@ -1919,6 +2077,7 @@ task bounded-search, mark private
             bool-env
             real-env
             budget
+            saw-unknown
 
           case some
             link hit
@@ -1930,7 +2089,7 @@ task bounded-search, mark private
 
 # pure-Term bounded satisfiability fallback: sound
 # under-approximation of SAT, NEVER falsely reports `unsat` on
-# infinite domains
+# infinite domains, quantified formulas, or unevaluatable ops
 task bounded-check-sat
   take id, like text
   take decls, like list, like smt-decl
@@ -1939,6 +2098,7 @@ task bounded-check-sat
   like batch-verdict
 
   firm budget, make list, max-checks
+  firm saw-unknown, make list, false
   firm int-env, empty-number-map()
   firm bool-env, empty-bool-map()
   firm real-env, empty-real-map()
@@ -1952,19 +2112,23 @@ task bounded-check-sat
       bool-env
       real-env
       budget
+      saw-unknown
 
     case some
       link hit
       back hit
 
     case none
-      # only finite pure-Bool spaces exhausted within budget can
+      # only finite pure-Bool quantifier-free spaces where EVERY
+      # assignment evaluated cleanly to `false` within budget can
       # soundly be `unsat`
       fork test
         and
           all-bool-decls(decls)
           is-maximum(decls.length, 8)
           is-above(get(budget, 0), 0)
+          not(get(saw-unknown, 0))
+          not(formula-has-quantifier(assertion))
         hold
           back
             make batch-verdict
@@ -2049,8 +2213,24 @@ task parse-batch-segment, mark private
           bind bindings, binds
           bind source, 'z3'
 
-  # solver answered unknown or error: degrade cleanly to
-  # pure-Term bounded fallback
+  # Z3 returned an explicit solver error: fail closed to unknown
+  # rather than silently falling back to bounded search
+  fork test
+    or
+      starts-with(status, '(error')
+      contains(segment, '(error')
+    hold
+      back
+        make batch-verdict
+          bind id, ob.id
+          bind status, 'unknown'
+          bind values, empty-number-list()
+          bind bindings, empty-text-map()
+          bind source, 'z3-error'
+
+  # solver answered unknown: degrade cleanly to pure-Term bounded
+  # fallback (which itself fails closed to unknown on infinite or
+  # quantified formulas)
   back bounded-check-sat(ob.id, ob.decls, ob.assertion, 512)
 
 # run multiple obligations in ONE batched SMT-LIB2 invocation
@@ -2134,8 +2314,137 @@ task check-sat-sorted, mark async
   back get(results, 0)
 
 # ---- lowered compiler expression helpers & structured untrusted oracle hints ----
-task lowered-to-smt-term
+task empty-sort-map, mark private
+  like hash
+    like text
+    like smt-sort
+
+  back make hash
+
+task sort-map-from-decls, mark private
+  take decls, like list, like smt-decl
+  like hash
+    like text
+    like smt-sort
+
+  flex out, make hash
+
+  walk decls
+    take d
+    save out.{d.name}, d.sort
+
+  back out
+
+task term-for-named-sort, mark private
+  take name, like text
+  take sort-map
+    like hash
+      like text
+      like smt-sort
+  like smt-term
+
+  fork test, sort-map.has(name)
+    hold
+      sift sort-map.get(name)
+        case sort-bool
+          back bool-name-term(name)
+        case sort-real
+          back real-name-term(name)
+        case sort-bitvec
+          link width
+          back bv-name-term(name, width, false)
+        case sort-int
+          back name-term(name)
+
+  back name-term(name)
+
+task is-real-smt-term, mark private
+  take t, like smt-term
+  like boolean
+
+  sift t
+    case real-value
+      back true
+    case real-name
+      back true
+    case real-div
+      back true
+    case opposite
+      link inner
+      back is-real-smt-term(inner)
+    case plus
+      link left
+      link right
+      back or(is-real-smt-term(left), is-real-smt-term(right))
+    case minus
+      link left
+      link right
+      back or(is-real-smt-term(left), is-real-smt-term(right))
+    case times
+      link left
+      link right
+      back or(is-real-smt-term(left), is-real-smt-term(right))
+    case choose
+      link then
+      link else
+      back or(is-real-smt-term(then), is-real-smt-term(else))
+    miss back false
+
+task is-valid-smt-relation-op, mark private
+  take op, like text
+  like boolean
+
+  back
+    or
+      is-equal(op, '=')
+      is-equal(op, '<')
+      is-equal(op, '<=')
+      is-equal(op, '>')
+      is-equal(op, '>=')
+      is-equal(op, 'bvult')
+      is-equal(op, 'bvule')
+      is-equal(op, 'bvugt')
+      is-equal(op, 'bvuge')
+      is-equal(op, 'bvslt')
+      is-equal(op, 'bvsle')
+      is-equal(op, 'bvsgt')
+      is-equal(op, 'bvsge')
+
+# exact truncating remainder matching Term's `%` operator (sign
+# follows dividend `l`), expressed over SMT-LIB2 Euclidean `mod`
+task truncating-remainder-term, mark private
+  take l, like smt-term
+  take r, like smt-term
+  like smt-term
+
+  firm euclid
+    make modulo
+      bind left, l
+      bind right, r
+  firm abs-r
+    make choose
+      bind test, related('>=', r, value-term(0))
+      bind then, r
+      bind else, make opposite, bind inner, r
+
+  back
+    make choose
+      bind test
+        either
+          related('=', euclid, value-term(0))
+          related('>=', l, value-term(0))
+      bind then, euclid
+      bind else
+        make minus
+          bind left, euclid
+          bind right, abs-r
+
+task lowered-to-smt-term-typed
   take expr, like lowered-expr
+  take sort-map
+    like hash
+      like text
+      like smt-sort
   like smt-term
 
   sift expr
@@ -2148,19 +2457,39 @@ task lowered-to-smt-term
     case lit-bv
       back bv-term(value, width, signed)
     case var-ref
-      back name-term(name)
+      back term-for-named-sort(name, sort-map)
     case field-ref
-      back name-term('{target}_{field}')
+      firm mangled, '__term_field__{target}__{field}'
+      fork test, sort-map.has(mangled)
+        hold back term-for-named-sort(mangled, sort-map)
+      firm dotted, '{target}.{field}'
+      fork test, sort-map.has(dotted)
+        hold
+          sift sort-map.get(dotted)
+            case sort-bool
+              back bool-name-term(mangled)
+            case sort-real
+              back real-name-term(mangled)
+            case sort-bitvec
+              link width
+              back bv-name-term(mangled, width, false)
+            case sort-int
+              back name-term(mangled)
+      back name-term(mangled)
     case unary-expr
       fork test, is-equal(op, '-')
         hold
-          back make opposite, bind inner, lowered-to-smt-term(operand)
+          back make opposite, bind inner, lowered-to-smt-term-typed(operand, sort-map)
+      fork test, is-equal(op, '+')
+        hold back lowered-to-smt-term-typed(operand, sort-map)
 
-      back lowered-to-smt-term(operand)
+      # fail closed on unsupported unary ops rather than
+      # silently forwarding the operand
+      back name-term('__term_opaque_term')
 
     case binary-expr
-      firm l, lowered-to-smt-term(left)
-      firm r, lowered-to-smt-term(right)
+      firm l, lowered-to-smt-term-typed(left, sort-map)
+      firm r, lowered-to-smt-term-typed(right, sort-map)
 
       fork test, is-equal(op, '+')
         hold
@@ -2181,26 +2510,27 @@ task lowered-to-smt-term
               bind left, l
               bind right, r
       fork test, is-equal(op, '%')
-        hold
-          back
-            make modulo
-              bind left, l
-              bind right, r
+        hold back truncating-remainder-term(l, r)
       fork test, is-equal(op, '/')
-        hold back real-divide-term(l, r)
+        hold
+          fork test, or(is-real-smt-term(l), is-real-smt-term(r))
+            hold back real-divide-term(l, r)
+          # do not silently treat Int division as Real division
+          back name-term('__term_opaque_int_div')
 
-      back l
+      # fail closed on unknown binary ops instead of dropping `right`
+      back name-term('__term_opaque_term')
 
     case ite-expr
       back
         make choose
-          bind test, lowered-to-formula(cond)
-          bind then, lowered-to-smt-term(then-branch)
-          bind else, lowered-to-smt-term(else-branch)
+          bind test, lowered-to-formula-typed(cond, sort-map)
+          bind then, lowered-to-smt-term-typed(then-branch, sort-map)
+          bind else, lowered-to-smt-term-typed(else-branch, sort-map)
 
     case min-expr
-      firm l, lowered-to-smt-term(left)
-      firm r, lowered-to-smt-term(right)
+      firm l, lowered-to-smt-term-typed(left, sort-map)
+      firm r, lowered-to-smt-term-typed(right, sort-map)
 
       back
         make choose
@@ -2209,8 +2539,8 @@ task lowered-to-smt-term
           bind else, r
 
     case max-expr
-      firm l, lowered-to-smt-term(left)
-      firm r, lowered-to-smt-term(right)
+      firm l, lowered-to-smt-term-typed(left, sort-map)
+      firm r, lowered-to-smt-term-typed(right, sort-map)
 
       back
         make choose
@@ -2219,10 +2549,20 @@ task lowered-to-smt-term
           bind else, r
 
     case bv-bin-expr
-      back bv-apply(op, lowered-to-smt-term(left), lowered-to-smt-term(right))
+      back bv-apply(op, lowered-to-smt-term-typed(left, sort-map), lowered-to-smt-term-typed(right, sort-map))
 
-task lowered-to-formula
+task lowered-to-smt-term
   take expr, like lowered-expr
+  like smt-term
+
+  back lowered-to-smt-term-typed(expr, empty-sort-map())
+
+task lowered-to-formula-typed
+  take expr, like lowered-expr
+  take sort-map
+    like hash
+      like text
+      like smt-sort
   like formula
 
   sift expr
@@ -2232,33 +2572,50 @@ task lowered-to-formula
       back bool-atom(name)
     case unary-expr
       fork test, or(is-equal(op, '!'), is-equal(op, 'not'))
-        hold back negated(lowered-to-formula(operand))
+        hold back negated(lowered-to-formula-typed(operand, sort-map))
 
-      back make truth, bind value, true
+      # fail closed with an opaque unbound atom instead of `true`
+      back bool-atom('__term_opaque_formula')
 
     case binary-expr
       fork test, or(is-equal(op, '&&'), is-equal(op, 'and'))
         hold
-          back both(lowered-to-formula(left), lowered-to-formula(right))
+          back both(lowered-to-formula-typed(left, sort-map), lowered-to-formula-typed(right, sort-map))
       fork test, or(is-equal(op, '||'), is-equal(op, 'or'))
         hold
-          back either(lowered-to-formula(left), lowered-to-formula(right))
+          back either(lowered-to-formula-typed(left, sort-map), lowered-to-formula-typed(right, sort-map))
       fork test, is-equal(op, '=>')
         hold
-          back implication(lowered-to-formula(left), lowered-to-formula(right))
+          back implication(lowered-to-formula-typed(left, sort-map), lowered-to-formula-typed(right, sort-map))
       fork test, is-equal(op, '!=')
         hold
           back
-            negated(related('=', lowered-to-smt-term(left), lowered-to-smt-term(right)))
+            negated(related('=', lowered-to-smt-term-typed(left, sort-map), lowered-to-smt-term-typed(right, sort-map)))
       fork test, is-equal(op, '==')
         hold
-          back related('=', lowered-to-smt-term(left), lowered-to-smt-term(right))
+          back related('=', lowered-to-smt-term-typed(left, sort-map), lowered-to-smt-term-typed(right, sort-map))
 
-      back related(op, lowered-to-smt-term(left), lowered-to-smt-term(right))
+      fork test, is-valid-smt-relation-op(op)
+        hold
+          back related(op, lowered-to-smt-term-typed(left, sort-map), lowered-to-smt-term-typed(right, sort-map))
+
+      back bool-atom('__term_opaque_formula')
 
     case bv-bin-expr
-      back related(op, lowered-to-smt-term(left), lowered-to-smt-term(right))
-    miss back make truth, bind value, true
+      fork test, is-valid-smt-relation-op(op)
+        hold
+          back related(op, lowered-to-smt-term-typed(left, sort-map), lowered-to-smt-term-typed(right, sort-map))
+
+      back bool-atom('__term_opaque_formula')
+
+    # fail closed with an opaque unbound atom instead of `true`
+    miss back bool-atom('__term_opaque_formula')
+
+task lowered-to-formula
+  take expr, like lowered-expr
+  like formula
+
+  back lowered-to-formula-typed(expr, empty-sort-map())
 
 task show-lowered-expr
   take expr, like lowered-expr
@@ -2279,7 +2636,7 @@ task show-lowered-expr
     case var-ref
       back name
     case field-ref
-      back '{target}/{field}'
+      back '{target}.{field}'
     case unary-expr
       back '({op} {show-lowered-expr(operand)})'
     case binary-expr
@@ -2369,12 +2726,13 @@ task lowered-obligation-to-smt
   take ob, like lowered-obligation
   like smt-obligation
 
+  firm sort-map, sort-map-from-decls(ob.decls)
   firm parts, make list
   walk ob.assumptions
     take a
-    parts.push(lowered-to-formula(a))
+    parts.push(lowered-to-formula-typed(a, sort-map))
 
-  parts.push(negated(lowered-to-formula(ob.goal)))
+  parts.push(negated(lowered-to-formula-typed(ob.goal, sort-map)))
 
   back
     obligation-of ob.id
