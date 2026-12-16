@@ -1,0 +1,688 @@
+# Declarative parser for Term's `send tool` / `tool` and
+# `command` invocation DSL. Delegates ALL argv tokenization,
+# quoting, `{expr}` / `raw({expr})` interpolation, `pipe` stage
+# splitting, and unit literals (`120s`, `30s`, `5s`, `16mb`) to
+# the declarative `@term/grammar/term/command` mill with zero
+# hand-rolled character-loop parsers.
+mark stable
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains
+  find ends-with
+  find replace-all
+  find split
+  find starts-with
+  find substring
+  find trim
+
+load @term/base/text/unicode
+  find to-runes
+
+load @term/base/text/number
+  find parse-integer
+
+load @term/grammar/term/command/form
+  find command-dialect-document
+  find command-dialect-stage
+  find command-token
+  find command-token-part
+  find command-unit-literal
+
+load @term/grammar/term/command/mint
+  find parse-command-dialect
+  find parse-unit-literal
+
+load ./form
+  find command-argument
+  find command-argument-part
+  find command-diagnostic
+  find command-diagnostic-severity
+  find command-environment-entry
+  find command-hook-entry
+  find command-invocation-style
+  find command-option-entry
+  find command-option-value
+  find command-parse-result
+  find send-command-node
+  find send-pipeline-node
+
+# ---- Token Conversion from `@term/grammar/term/command` ----
+
+task convert-token-part, mark private
+  take part, like command-token-part
+  like command-argument-part
+
+  sift part
+    case token-literal
+      link text, name piece
+      back make literal-part, bind text, piece
+    case token-interpolation
+      link expression
+      back make interpolation-part, bind expression, expression
+    case token-raw-interpolation
+      link expression
+      back make raw-interpolation-part, bind expression, expression
+
+task convert-token, mark private
+  take token, like command-token
+  like command-argument
+
+  flex parts, like list, like command-argument-part
+    make list
+
+  walk token.parts
+    take part
+    parts.push(convert-token-part(part))
+
+  back
+    make command-argument
+      bind parts, parts
+      bind quoted, token.quoted
+      bind quote-style, token.quote-style
+
+task argument-has-interpolation
+  take argument, like command-argument
+  like boolean
+
+  walk argument.parts
+    take part
+
+    sift part
+      case interpolation-part
+        back true
+      miss void
+
+  back false
+
+task argument-has-raw-interpolation
+  take argument, like command-argument
+  like boolean
+
+  walk argument.parts
+    take part
+
+    sift part
+      case raw-interpolation-part
+        back true
+      miss void
+
+  back false
+
+task argument-static-text
+  take argument, like command-argument
+  like text
+
+  flex pieces, make list
+
+  walk argument.parts
+    take part
+
+    sift part
+      case literal-part
+        link text, name piece
+        pieces.push(piece)
+      case interpolation-part
+        link expression
+        pieces.push('\{{expression}\}')
+      case raw-interpolation-part
+        link expression
+        pieces.push('raw(\{{expression}\})')
+
+  back pieces.join('')
+
+# ---- Option & Hook Directive Helpers ----
+
+task leading-spaces, mark private
+  take line, like text
+  like number
+
+  firm trimmed, trim(line)
+
+  fork test, is-equal(trimmed, '')
+    hold back 0
+
+  firm without-leading, line.trim-start()
+  back subtract(to-runes(line).length, to-runes(without-leading).length)
+
+task strip-quotes, mark private
+  take raw, like text
+  like text
+
+  firm value, trim(raw)
+  firm total, to-runes(value).length
+
+  fork test
+    and
+      is-minimum(total, 2)
+      or
+        and(starts-with(value, '\''), ends-with(value, '\''))
+        and(starts-with(value, '"'), ends-with(value, '"'))
+    hold back substring(value, 1, subtract(total, 1))
+
+  back value
+
+task parse-option-value
+  mark private
+  mark roam
+  take raw, like text
+  like command-option-value
+
+  firm trimmed, trim(raw)
+
+  fork test, is-equal(trimmed, 'true')
+    hold back make option-boolean, bind value, true
+  fork test, is-equal(trimmed, 'false')
+    hold back make option-boolean, bind value, false
+
+  fork test, starts-with(trimmed, 'make list')
+    hold
+      flex numbers, like list, like number
+        make list
+      firm rest, trim(substring(trimmed, 9))
+
+      fork test, starts-with(rest, ',')
+        hold
+          firm items, split(substring(rest, 1), ',')
+
+          walk items
+            take item
+            firm clean, trim(item)
+            fork test, is-unequal(clean, '')
+              hold
+                numbers.push(parse-integer(clean, 10))
+
+      back make option-number-list, bind values, numbers
+
+  fork test
+    or
+      starts-with(trimmed, '\'')
+      starts-with(trimmed, '"')
+    hold
+      back make option-text, bind value, strip-quotes(trimmed)
+
+  sift parse-unit-literal(trimmed)
+    case some
+      link unit-literal
+      back make option-number, bind value, unit-literal.normalized
+    case none
+      void
+
+  firm parsed-number, parse-integer(trimmed, 10)
+  firm round-trip, '{parsed-number}'
+
+  fork test, is-equal(round-trip, trimmed)
+    hold back make option-number, bind value, parsed-number
+
+  back make option-identifier, bind value, trimmed
+
+task parse-bind-line
+  mark private
+  mark roam
+  take trimmed, like text
+  like maybe, like command-option-entry
+
+  fork test, not(starts-with(trimmed, 'bind '))
+    hold back make none
+
+  firm body, trim(substring(trimmed, 5))
+  firm comma-parts, split(body, ',')
+
+  fork test, is-equal(comma-parts.length, 1)
+    hold
+      back
+        make some
+          make command-option-entry
+            bind key, trim(body)
+            bind value, make option-environment, bind entries, make list
+
+  firm key, trim(comma-parts.get(0))
+
+  flex value-pieces, make list
+  flex index, 1
+
+  walk test
+    hook test, is-below(index, comma-parts.length)
+    hook hold
+      value-pieces.push(comma-parts.get(index))
+
+      save index, add(index, 1)
+
+  firm raw-value, trim(value-pieces.join(','))
+
+  back
+    make some
+      make command-option-entry
+        bind key, key
+        bind value, parse-option-value(raw-value)
+
+task is-directive-line, mark private
+  take trimmed, like text
+  like boolean
+
+  back
+    or
+      starts-with(trimmed, 'bind ')
+      starts-with(trimmed, 'hook ')
+      is-equal(trimmed, 'wait false')
+      is-equal(trimmed, 'wait true')
+
+# ---- Parsing Full `send tool` / `tool` / `command` Source ----
+
+task parse-send-command, mark roam
+  take source, like text
+  like command-parse-result
+
+  firm normalized, replace-all(source, '\r\n', '\n')
+  firm raw-lines, split(normalized, '\n')
+
+  flex invocation-style, make style-command
+  flex command-lines, like list, like text
+    make list
+  flex options, like list, like command-option-entry
+    make list
+  flex hooks, like list, like command-hook-entry
+    make list
+  flex diagnostics, like list, like command-diagnostic
+    make list
+  flex shell-enabled, false
+  flex wait-for-exit, true
+  flex in-command-block, false
+  flex command-block-indent, -1
+  flex in-environment-block, false
+  flex environment-indent, -1
+  flex environment-entries, like list, like command-environment-entry
+    make list
+  flex in-hook-block, false
+  flex hook-indent, -1
+  flex active-hook-name, ''
+  flex active-hook-param, ''
+  flex active-hook-body, like list, like text
+    make list
+  flex saw-header, false
+
+  walk raw-lines
+    take line
+    firm indent, leading-spaces(line)
+    firm trimmed, trim(line)
+
+    fork test, is-equal(trimmed, '')
+      hold
+        fork test, in-command-block
+          hold
+            command-lines.push('')
+
+        turn next
+
+    fork test, starts-with(trimmed, '#')
+      hold turn next
+
+    # Close nested `bind environment` block when dedented.
+    fork test
+      and
+        in-environment-block
+        not(is-above(indent, environment-indent))
+      hold
+        options.push
+          make command-option-entry
+            bind key, 'environment'
+            bind value, make option-environment, bind entries, environment-entries
+
+        save environment-entries, make list
+        save in-environment-block, false
+
+    # Close nested `hook <name>` block when dedented.
+    fork test
+      and
+        in-hook-block
+        not(is-above(indent, hook-indent))
+      hold
+        hooks.push
+          make command-hook-entry
+            bind hook-name, active-hook-name
+            bind parameter-name, active-hook-param
+            bind body-lines, active-hook-body
+
+        save active-hook-name, ''
+        save active-hook-param, ''
+        save active-hook-body, make list
+        save in-hook-block, false
+
+    # Close indented `command` block when dedented to or past
+    # its header.
+    fork test
+      and
+        in-command-block
+        not(is-above(indent, command-block-indent))
+      hold
+        save in-command-block, false
+
+    # Collect entries inside `bind environment`.
+    fork test, in-environment-block
+      hold
+        sift parse-bind-line(trimmed)
+          case some
+            link entry
+            flex env-value, ''
+
+            sift entry.value
+              case option-text
+                link value
+                save env-value, value
+              case option-identifier
+                link value
+                save env-value, value
+              case option-number
+                link value
+                save env-value, '{value}'
+
+              case option-boolean
+                link value
+
+                fork test, value
+                  hold
+                    save env-value, 'true'
+                  miss
+                    save env-value, 'false'
+
+              miss void
+
+            environment-entries.push
+              make command-environment-entry
+                bind name, entry.key
+                bind value, env-value
+
+          case none
+            void
+
+        turn next
+
+    # Collect parameter and body lines inside `hook <name>`.
+    fork test, in-hook-block
+      hold
+        fork test
+          and
+            is-equal(active-hook-param, '')
+            starts-with(trimmed, 'take ')
+          hold
+            save active-hook-param, trim(substring(trimmed, 5))
+          miss
+            active-hook-body.push(trimmed)
+
+        turn next
+
+    # Collect indented lines belonging to a `command` or
+    # `pipe command` block.
+    fork test, in-command-block
+      hold
+        command-lines.push(trimmed)
+        turn next
+
+    # Recognize leading `send tool` / `tool` / `send command`
+    # header.
+    fork test, not(saw-header)
+      hold
+        save saw-header, true
+
+        fork test, starts-with(trimmed, 'send tool, command ')
+          hold
+            save invocation-style, make style-send-tool
+
+            command-lines.push(trim(substring(trimmed, 19)))
+            turn next
+
+        fork test, is-equal(trimmed, 'send tool')
+          hold
+            save invocation-style, make style-send-tool
+            turn next
+
+        fork test, starts-with(trimmed, 'send command ')
+          hold
+            save invocation-style, make style-send-tool
+
+            command-lines.push(trim(substring(trimmed, 13)))
+            turn next
+
+        fork test, is-equal(trimmed, 'send')
+          hold
+            save invocation-style, make style-send-tool
+            turn next
+
+        fork test, starts-with(trimmed, 'tool command ')
+          hold
+            save invocation-style, make style-tool
+
+            command-lines.push(trim(substring(trimmed, 13)))
+            turn next
+
+        fork test, starts-with(trimmed, 'tool, command ')
+          hold
+            save invocation-style, make style-tool
+
+            command-lines.push(trim(substring(trimmed, 14)))
+            turn next
+
+        fork test, is-equal(trimmed, 'tool')
+          hold
+            save invocation-style, make style-tool
+            turn next
+
+    # Recognize `command` or `pipe command` headers (single-line
+    # or block).
+    fork test, is-equal(trimmed, 'command')
+      hold
+        save in-command-block, true
+        save command-block-indent, indent
+
+        turn next
+
+    fork test, starts-with(trimmed, 'command ')
+      hold
+        command-lines.push(trimmed)
+
+        save in-command-block, true
+        save command-block-indent, indent
+
+        turn next
+
+    fork test, is-equal(trimmed, 'pipe command')
+      hold
+        command-lines.push('pipe command')
+
+        save in-command-block, true
+        save command-block-indent, indent
+
+        turn next
+
+    fork test, starts-with(trimmed, 'pipe command ')
+      hold
+        command-lines.push(trimmed)
+
+        save in-command-block, true
+        save command-block-indent, indent
+
+        turn next
+
+    # Recognize `wait false` / `wait true` background execution
+    # toggle.
+    fork test, is-equal(trimmed, 'wait false')
+      hold
+        save wait-for-exit, false
+
+        options.push
+          make command-option-entry
+            bind key, 'wait-for-exit'
+            bind value, make option-boolean, bind value, false
+
+        turn next
+
+    fork test, is-equal(trimmed, 'wait true')
+      hold
+        save wait-for-exit, true
+
+        options.push
+          make command-option-entry
+            bind key, 'wait-for-exit'
+            bind value, make option-boolean, bind value, true
+
+        turn next
+
+    # Recognize `bind <option>, <value>` and `bind environment`.
+    fork test, starts-with(trimmed, 'bind ')
+      hold
+        sift parse-bind-line(trimmed)
+          case some
+            link entry
+
+            fork test, is-equal(entry.key, 'environment')
+              hold
+                save in-environment-block, true
+                save environment-indent, indent
+                save environment-entries, make list
+              miss
+                fork test, is-equal(entry.key, 'shell')
+                  hold
+                    sift entry.value
+                      case option-boolean
+                        link flag
+                        save shell-enabled, flag
+                      miss void
+
+                fork test, is-equal(entry.key, 'background')
+                  hold
+                    sift entry.value
+                      case option-boolean
+                        link flag
+
+                        fork test, flag
+                          hold
+                            save wait-for-exit, false
+                      miss void
+
+                options.push(entry)
+
+          case none
+            void
+
+        turn next
+
+    # Recognize `hook <name>`.
+    fork test, starts-with(trimmed, 'hook ')
+      hold
+        save in-hook-block, true
+        save hook-indent, indent
+        save active-hook-name, trim(substring(trimmed, 5))
+        save active-hook-param, ''
+        save active-hook-body, make list
+
+        turn next
+
+    # Standalone raw `command` dialect line (e.g. direct
+    # single-line or multi-line argv).
+    fork test, not(is-directive-line(trimmed))
+      hold
+        command-lines.push(trimmed)
+
+  # Flush any open trailing `bind environment` or `hook` block.
+  fork test, in-environment-block
+    hold
+      options.push
+        make command-option-entry
+          bind key, 'environment'
+          bind value, make option-environment, bind entries, environment-entries
+
+  fork test, in-hook-block
+    hold
+      hooks.push
+        make command-hook-entry
+          bind hook-name, active-hook-name
+          bind parameter-name, active-hook-param
+          bind body-lines, active-hook-body
+
+  # Parse all command stages via the declarative
+  # `@term/grammar/term/command` mill!
+  firm dialect-source, command-lines.join('\n')
+  firm dialect-doc, parse-command-dialect(dialect-source)
+
+  walk dialect-doc.diagnostics
+    take item
+    diagnostics.push
+      make command-diagnostic
+        bind code, item.code
+        bind severity, make diagnostic-error
+        bind message, item.message
+        bind hint, item.hint
+        bind offset, item.offset
+
+  flex stages, like list, like send-command-node
+    make list
+
+  walk dialect-doc.stages
+    take stage
+    firm program-arg, convert-token(stage.program)
+    flex stage-args, like list, like command-argument
+      make list
+
+    walk stage.arguments
+      take raw-arg
+      stage-args.push(convert-token(raw-arg))
+
+    # Emit CMD001 warning whenever `{expr}` enters a
+    # `bind shell, true` command.
+    fork test, shell-enabled
+      hold
+        flex interpolated-found, argument-has-interpolation(program-arg)
+
+        walk stage-args
+          take checked-arg
+
+          fork test, argument-has-interpolation(checked-arg)
+            hold
+              save interpolated-found, true
+
+        fork test, interpolated-found
+          hold
+            diagnostics.push
+              make command-diagnostic
+                bind code, 'CMD001'
+                bind severity, make diagnostic-warning
+                bind message
+                  'interpolated expression enters command with shell: true; automatic shell escaping will be applied'
+                bind hint
+                  'prefer default shell: false (direct argv) or wrap intentional shell syntax in raw(\{expr\})'
+                bind offset, stage.start-offset
+
+    stages.push
+      make send-command-node
+        bind program, program-arg
+        bind arguments, stage-args
+        bind options, options
+        bind hooks, hooks
+        bind shell-enabled, shell-enabled
+        bind wait-for-exit, wait-for-exit
+        bind invocation-style, invocation-style
+
+  flex has-errors, false
+
+  walk diagnostics
+    take found
+
+    sift found.severity
+      case diagnostic-error
+        save has-errors, true
+      case diagnostic-warning
+        void
+
+  back
+    make command-parse-result
+      bind ok, not(has-errors)
+      bind pipeline
+        make send-pipeline-node
+          bind stages, stages
+          bind pipefail, true
+      bind diagnostics, diagnostics
