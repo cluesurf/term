@@ -44,17 +44,38 @@ load @term/base/file/blocking
   find exists, name path-exists
   find write-path
 
+load @term/base/file/create
+  find make-folder
+
+load @term/base/float
+  find to-number
+
+load @term/base/bytes
+  find to-text, name bytes-to-text
+
+load @term/base/process/run-wait
+  find run-wait
+
 load @term/base/json
   find parse, name json-parse
+  find format, name json-format
+  find make-object, name json-make-object
+  find make-array, name json-make-array
+  find set-field, name json-set-field
+  find push-item, name json-push-item
+  find from-text, name json-from-text
+  find from-boolean, name json-from-boolean
   find get-field
   find field-text
   find field-boolean
   find is-array
   find is-object
   find is-text
+  find is-null
   find array-size
   find array-item
   find as-text
+  find as-number
 
 # ---- public result forms ----
 form bind-result
@@ -110,233 +131,1211 @@ form mapped-type
   link is-maybe, like boolean
   link is-async, like boolean
 
-# ---- host bindings: TypeScript AST extraction & sync mkdir ----
-# Parse `.d.ts` source via TypeScript's own
-# `ts.createSourceFile` and serialize exported (or ambient
-# global) declarations into a clean JSON document for pure Term
-# translation.
-bind ts-extract-dts
+# ---- 1-line TypeScript compiler API intrinsics ----
+bind ts-load-compiler
+  mark private
+  like dynamic
+
+  case node
+    role typescript
+      ((() => { const m = typeof process !== "undefined" ? process.getBuiltinModule?.("node:module") : null; try { const r = m?.createRequire(process.cwd() + "/package.json")("typescript"); return r?.default ?? r ?? null } catch { try { const r = m?.createRequire(import.meta.url)("typescript"); return r?.default ?? r ?? null } catch { return null } } })())
+  case browser
+    text 'null'
+  case rust
+    text '(std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>)'
+  case swift
+    text '(() as Any)'
+  case kotlin
+    text '(Unit as Any)'
+
+bind ts-create-source-file
+  mark private
+  take compiler, like dynamic
   take file-name, like text
   take source-text, like text
+  like dynamic
+
+  case node
+    role typescript
+      {compiler}.createSourceFile({file-name}, {source-text}, {compiler}.ScriptTarget.Latest, true, {compiler}.ScriptKind.TS)
+  case browser
+    text 'null'
+  case rust
+    text '(std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>)'
+  case swift
+    text '(() as Any)'
+  case kotlin
+    text '(Unit as Any)'
+
+bind ts-node-text
+  mark private
+  take node, like dynamic
+  take source-file, like dynamic
   like text
 
   case node
     role typescript
-      ((fileName, sourceText) => {
-        const mod = typeof process !== "undefined" && typeof process.getBuiltinModule === "function" ? process.getBuiltinModule("node:module") : null;
-        let rawTs = null;
-        if (mod && typeof mod.createRequire === "function") { try {
-          rawTs = mod.createRequire(process.cwd() + "/package.json")("typescript");
-        } catch {} if (!rawTs) { try {
-          rawTs = mod.createRequire(import.meta.url)("typescript");
-        } catch {} } } const ts = rawTs && (rawTs.default ?? rawTs);
-        if (!ts || typeof ts.createSourceFile !== "function") {
-          return JSON.stringify({ error: "typescript package is required to parse .d.ts files; install typescript in your project", warnings: [], decls: [] });
-        }
-        const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
-        const warnings = [];
-        for (const d of (sf.parseDiagnostics || [])) {
-          warnings.push(ts.flattenDiagnosticMessageText(d.messageText, " "));
-        }
-        const hasMod = (node, kind) => Boolean(node.modifiers && node.modifiers.some((m) => m.kind === kind));
-        const isExported = (node) => hasMod(node, ts.SyntaxKind.ExportKeyword);
-        const hasAnyExport = sf.statements.some((s) => isExported(s) || ts.isExportAssignment(s) || ts.isExportDeclaration(s));
-        const propName = (n) => {
-          if (!n) return "";
-          if (ts.isIdentifier(n) || ts.isStringLiteral(n) || ts.isNumericLiteral(n)) return n.text;
-          return n.getText(sf).replace(/^['"]|['"]$/g, "");
-        };
-        const entityName = (n) => {
-          if (!n) return "";
-          if (ts.isIdentifier(n)) return n.text;
-          if (ts.isQualifiedName(n)) return entityName(n.left) + "." + n.right.text;
-          return n.getText(sf);
-        };
-        const serType = (t) => {
-          if (!t) return { kind: "dynamic" };
-          if (ts.isParenthesizedTypeNode(t)) return serType(t.type);
-          if (ts.isTypeOperatorNode(t)) return serType(t.type);
-          switch (t.kind) {
-            case ts.SyntaxKind.StringKeyword: return { kind: "string" };
-            case ts.SyntaxKind.NumberKeyword: case ts.SyntaxKind.BigIntKeyword: return { kind: "number" };
-            case ts.SyntaxKind.BooleanKeyword: return { kind: "boolean" };
-            case ts.SyntaxKind.VoidKeyword: case ts.SyntaxKind.NeverKeyword: return { kind: "void" };
-            case ts.SyntaxKind.UndefinedKeyword: case ts.SyntaxKind.NullKeyword: return { kind: "nullish" };
-            case ts.SyntaxKind.AnyKeyword: case ts.SyntaxKind.UnknownKeyword: case ts.SyntaxKind.ObjectKeyword: case ts.SyntaxKind.SymbolKeyword: return { kind: "dynamic" };
-          }
-          if (ts.isLiteralTypeNode(t)) {
-            const l = t.literal;
-            if (ts.isStringLiteral(l)) return { kind: "string-literal", value: l.text };
-            if (ts.isNumericLiteral(l) || ts.isPrefixUnaryExpression(l)) return { kind: "number" };
-            if (l.kind === ts.SyntaxKind.TrueKeyword || l.kind === ts.SyntaxKind.FalseKeyword) return { kind: "boolean" };
-            if (l.kind === ts.SyntaxKind.NullKeyword) return { kind: "nullish" };
-            return { kind: "dynamic" };
-          }
-          if (ts.isArrayTypeNode(t)) return { kind: "array", element: serType(t.elementType) };
-          if (ts.isUnionTypeNode(t)) return { kind: "union", members: t.types.map(serType) };
-          if (ts.isTypeReferenceNode(t)) return { kind: "ref", name: entityName(t.typeName), args: (t.typeArguments || []).map(serType) };
-          if (ts.isFunctionTypeNode(t)) return { kind: "function", params: t.parameters.map(serParam), returnType: serType(t.type) };
-          if (ts.isTypeLiteralNode(t)) return { kind: "object" };
-          return { kind: "dynamic" };
-        };
-        const serParam = (p, idx) => ({ name: ts.isIdentifier(p.name) ? p.name.text : ("arg" + idx), optional: Boolean(p.questionToken || p.initializer), rest: Boolean(p.dotDotDotToken), type: serType(p.type) });
-        const serTypeParams = (tps) => (tps || []).map((tp) => tp.name.text);
-        const collectMembers = (members) => {
-          const fields = [];
-          const methods = [];
-          for (const m of (members || [])) { if (ts.isPropertySignature(m) || ts.isPropertyDeclaration(m)) {
-            const isPrivate = hasMod(m, ts.SyntaxKind.PrivateKeyword) || hasMod(m, ts.SyntaxKind.ProtectedKeyword);
-            const isStatic = hasMod(m, ts.SyntaxKind.StaticKeyword);
-            const n = propName(m.name);
-            if (!isPrivate && !isStatic && n && !n.startsWith("#")) {
-              fields.push({ name: n, optional: Boolean(m.questionToken), type: serType(m.type) });
-            }
-          } else if (ts.isMethodSignature(m) || ts.isMethodDeclaration(m)) {
-            const isPrivate = hasMod(m, ts.SyntaxKind.PrivateKeyword) || hasMod(m, ts.SyntaxKind.ProtectedKeyword);
-            const isStatic = hasMod(m, ts.SyntaxKind.StaticKeyword);
-            const n = propName(m.name);
-            if (!isPrivate && n && !n.startsWith("#")) {
-              methods.push({ name: n, isStatic, typeParams: serTypeParams(m.typeParameters), params: m.parameters.map(serParam), returnType: serType(m.type) });
-            }
-          } } return { fields, methods };
-        };
-        const detectDiscriminatedUnion = (types) => {
-          if (!types.length || !types.every((u) => ts.isTypeLiteralNode(u))) return null;
-          const maps = types.map((u) => {
-            const litProps = new Map();
-            for (const m of u.members) { if (ts.isPropertySignature(m) && !m.questionToken && m.type && ts.isLiteralTypeNode(m.type) && ts.isStringLiteral(m.type.literal)) {
-              litProps.set(propName(m.name), m.type.literal.text);
-            } } return litProps;
-          });
-          for (const key of maps[0].keys()) {
-            const tags = new Set();
-            let ok = true;
-            for (const mp of maps) {
-              if (!mp.has(key)) {
-                ok = false;
-                break;
-              }
-              const tag = mp.get(key);
-              if (tags.has(tag)) {
-                ok = false;
-                break;
-              }
-              tags.add(tag);
-            }
-            if (ok) {
-              const cases = types.map((u, idx) => {
-                const fields = [];
-                for (const m of u.members) { if (ts.isPropertySignature(m)) {
-                  const n = propName(m.name);
-                  if (n && n !== key) {
-                    fields.push({ name: n, optional: Boolean(m.questionToken), type: serType(m.type) });
-                  }
-                } } return { tag: maps[idx].get(key), fields };
-              });
-              return { tagField: key, cases };
-            }
-          }
-          return null;
-        };
-        const decls = [];
-        const visitList = (stmts, forceExport) => {
-          for (const st of stmts) {
-            const take = forceExport || !hasAnyExport || isExported(st);
-            if (ts.isModuleDeclaration(st) && st.body && ts.isModuleBlock(st.body)) {
-              if (take || hasMod(st, ts.SyntaxKind.DeclareKeyword)) {
-                visitList(st.body.statements, true);
-              }
-              continue;
-            }
-            if (!take) continue;
-            if (ts.isInterfaceDeclaration(st)) {
-              const mem = collectMembers(st.members);
-              decls.push({ kind: "interface", name: st.name.text, typeParams: serTypeParams(st.typeParameters), fields: mem.fields, methods: mem.methods });
-            } else if (ts.isTypeAliasDeclaration(st)) {
-              const name = st.name.text;
-              const tps = serTypeParams(st.typeParameters);
-              const rhs = ts.isParenthesizedTypeNode(st.type) ? st.type.type : st.type;
-              if (ts.isTypeLiteralNode(rhs)) {
-                const mem = collectMembers(rhs.members);
-                decls.push({ kind: "interface", name, typeParams: tps, fields: mem.fields, methods: mem.methods });
-              } else if (ts.isUnionTypeNode(rhs)) {
-                const allStr = rhs.types.length > 0 && rhs.types.every((u) => ts.isLiteralTypeNode(u) && ts.isStringLiteral(u.literal));
-                if (allStr) {
-                  decls.push({ kind: "string-union", name, values: rhs.types.map((u) => u.literal.text) });
-                } else {
-                  const disc = detectDiscriminatedUnion(rhs.types);
-                  if (disc) {
-                    decls.push({ kind: "tagged-union", name, typeParams: tps, tagField: disc.tagField, cases: disc.cases });
-                  } else {
-                    decls.push({ kind: "alias", name, typeParams: tps, type: serType(rhs) });
-                  }
-                }
-              } else {
-                decls.push({ kind: "alias", name, typeParams: tps, type: serType(rhs) });
-              }
-            } else if (ts.isFunctionDeclaration(st) && st.name) {
-              decls.push({ kind: "function", name: st.name.text, typeParams: serTypeParams(st.typeParameters), params: st.parameters.map(serParam), returnType: serType(st.type) });
-            } else if (ts.isClassDeclaration(st) && st.name) {
-              const mem = collectMembers(st.members);
-              let hasConstructor = false;
-              let ctorParams = [];
-              for (const m of st.members) { if (ts.isConstructorDeclaration(m)) {
-                hasConstructor = true;
-                ctorParams = m.parameters.map(serParam);
-                break;
-              } } decls.push({ kind: "class", name: st.name.text, typeParams: serTypeParams(st.typeParameters), hasConstructor, ctorParams, fields: mem.fields, methods: mem.methods });
-            } else if (ts.isVariableStatement(st)) { for (const v of st.declarationList.declarations) { if (ts.isIdentifier(v.name)) {
-              decls.push({ kind: "const", name: v.name.text, type: serType(v.type) });
-            } } }
-          }
-        };
-        visitList(sf.statements, false);
-        return JSON.stringify({ error: "", warnings, decls });
-      })({file-name}, {source-text})
+      String({node}.getText({source-file}))
   case browser
-    role typescript
-      JSON.stringify({ error: "term bind npm requires Node and TypeScript", warnings: [], decls: [] })
+    text '""'
   case rust
-    role rust
-      ({
-        use std::io::Write;
-        let __script = r###"const fs = require("node:fs"); const mod = require("node:module"); const fileName = process.argv[1] || "index.d.ts"; const sourceText = fs.readFileSync(0, "utf8"); let rawTs = null; try { rawTs = mod.createRequire(process.cwd() + "/package.json")("typescript"); } catch {} if (!rawTs) { try { rawTs = require("typescript"); } catch {} } const ts = rawTs && (rawTs.default || rawTs); if (!ts || typeof ts.createSourceFile !== "function") { process.stdout.write(JSON.stringify({ error: "typescript package is required to parse .d.ts files; install typescript in your project", warnings: [], decls: [] })); process.exit(0); } const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS); const warnings = []; for (const d of (sf.parseDiagnostics || [])) { warnings.push(ts.flattenDiagnosticMessageText(d.messageText, " ")); } const hasMod = (node, kind) => Boolean(node.modifiers && node.modifiers.some((m) => m.kind === kind)); const isExported = (node) => hasMod(node, ts.SyntaxKind.ExportKeyword); const hasAnyExport = sf.statements.some((s) => isExported(s) || ts.isExportAssignment(s) || ts.isExportDeclaration(s)); const propName = (n) => { if (!n) return ""; if (ts.isIdentifier(n) || ts.isStringLiteral(n) || ts.isNumericLiteral(n)) return n.text; return n.getText(sf).replace(/^['"]|['"]$/g, ""); }; const entityName = (n) => { if (!n) return ""; if (ts.isIdentifier(n)) return n.text; if (ts.isQualifiedName(n)) return entityName(n.left) + "." + n.right.text; return n.getText(sf); }; const serType = (t) => { if (!t) return { kind: "dynamic" }; if (ts.isParenthesizedTypeNode(t)) return serType(t.type); if (ts.isTypeOperatorNode(t)) return serType(t.type); switch (t.kind) { case ts.SyntaxKind.StringKeyword: return { kind: "string" }; case ts.SyntaxKind.NumberKeyword: case ts.SyntaxKind.BigIntKeyword: return { kind: "number" }; case ts.SyntaxKind.BooleanKeyword: return { kind: "boolean" }; case ts.SyntaxKind.VoidKeyword: case ts.SyntaxKind.NeverKeyword: return { kind: "void" }; case ts.SyntaxKind.UndefinedKeyword: case ts.SyntaxKind.NullKeyword: return { kind: "nullish" }; case ts.SyntaxKind.AnyKeyword: case ts.SyntaxKind.UnknownKeyword: case ts.SyntaxKind.ObjectKeyword: case ts.SyntaxKind.SymbolKeyword: return { kind: "dynamic" }; } if (ts.isLiteralTypeNode(t)) { const l = t.literal; if (ts.isStringLiteral(l)) return { kind: "string-literal", value: l.text }; if (ts.isNumericLiteral(l) || ts.isPrefixUnaryExpression(l)) return { kind: "number" }; if (l.kind === ts.SyntaxKind.TrueKeyword || l.kind === ts.SyntaxKind.FalseKeyword) return { kind: "boolean" }; if (l.kind === ts.SyntaxKind.NullKeyword) return { kind: "nullish" }; return { kind: "dynamic" }; } if (ts.isArrayTypeNode(t)) return { kind: "array", element: serType(t.elementType) }; if (ts.isUnionTypeNode(t)) return { kind: "union", members: t.types.map(serType) }; if (ts.isTypeReferenceNode(t)) return { kind: "ref", name: entityName(t.typeName), args: (t.typeArguments || []).map(serType) }; if (ts.isFunctionTypeNode(t)) return { kind: "function", params: t.parameters.map(serParam), returnType: serType(t.type) }; if (ts.isTypeLiteralNode(t)) return { kind: "object" }; return { kind: "dynamic" }; }; const serParam = (p, idx) => ({ name: ts.isIdentifier(p.name) ? p.name.text : ("arg" + idx), optional: Boolean(p.questionToken || p.initializer), rest: Boolean(p.dotDotDotToken), type: serType(p.type) }); const serTypeParams = (tps) => (tps || []).map((tp) => tp.name.text); const collectMembers = (members) => { const fields = []; const methods = []; for (const m of (members || [])) { if (ts.isPropertySignature(m) || ts.isPropertyDeclaration(m)) { const isPrivate = hasMod(m, ts.SyntaxKind.PrivateKeyword) || hasMod(m, ts.SyntaxKind.ProtectedKeyword); const isStatic = hasMod(m, ts.SyntaxKind.StaticKeyword); const n = propName(m.name); if (!isPrivate && !isStatic && n && !n.startsWith("#")) { fields.push({ name: n, optional: Boolean(m.questionToken), type: serType(m.type) }); } } else if (ts.isMethodSignature(m) || ts.isMethodDeclaration(m)) { const isPrivate = hasMod(m, ts.SyntaxKind.PrivateKeyword) || hasMod(m, ts.SyntaxKind.ProtectedKeyword); const isStatic = hasMod(m, ts.SyntaxKind.StaticKeyword); const n = propName(m.name); if (!isPrivate && n && !n.startsWith("#")) { methods.push({ name: n, isStatic, typeParams: serTypeParams(m.typeParameters), params: m.parameters.map(serParam), returnType: serType(m.type) }); } } } return { fields, methods }; }; const detectDiscriminatedUnion = (types) => { if (!types.length || !types.every((u) => ts.isTypeLiteralNode(u))) return null; const maps = types.map((u) => { const litProps = new Map(); for (const m of u.members) { if (ts.isPropertySignature(m) && !m.questionToken && m.type && ts.isLiteralTypeNode(m.type) && ts.isStringLiteral(m.type.literal)) { litProps.set(propName(m.name), m.type.literal.text); } } return litProps; }); for (const key of maps[0].keys()) { const tags = new Set(); let ok = true; for (const mp of maps) { if (!mp.has(key)) { ok = false; break; } const tag = mp.get(key); if (tags.has(tag)) { ok = false; break; } tags.add(tag); } if (ok) { const cases = types.map((u, idx) => { const fields = []; for (const m of u.members) { if (ts.isPropertySignature(m)) { const n = propName(m.name); if (n && n !== key) { fields.push({ name: n, optional: Boolean(m.questionToken), type: serType(m.type) }); } } } return { tag: maps[idx].get(key), fields }; }); return { tagField: key, cases }; } } return null; }; const decls = []; const visitList = (stmts, forceExport) => { for (const st of stmts) { const take = forceExport || !hasAnyExport || isExported(st); if (ts.isModuleDeclaration(st) && st.body && ts.isModuleBlock(st.body)) { if (take || hasMod(st, ts.SyntaxKind.DeclareKeyword)) { visitList(st.body.statements, true); } continue; } if (!take) continue; if (ts.isInterfaceDeclaration(st)) { const mem = collectMembers(st.members); decls.push({ kind: "interface", name: st.name.text, typeParams: serTypeParams(st.typeParameters), fields: mem.fields, methods: mem.methods }); } else if (ts.isTypeAliasDeclaration(st)) { const name = st.name.text; const tps = serTypeParams(st.typeParameters); const rhs = ts.isParenthesizedTypeNode(st.type) ? st.type.type : st.type; if (ts.isTypeLiteralNode(rhs)) { const mem = collectMembers(rhs.members); decls.push({ kind: "interface", name, typeParams: tps, fields: mem.fields, methods: mem.methods }); } else if (ts.isUnionTypeNode(rhs)) { const allStr = rhs.types.length > 0 && rhs.types.every((u) => ts.isLiteralTypeNode(u) && ts.isStringLiteral(u.literal)); if (allStr) { decls.push({ kind: "string-union", name, values: rhs.types.map((u) => u.literal.text) }); } else { const disc = detectDiscriminatedUnion(rhs.types); if (disc) { decls.push({ kind: "tagged-union", name, typeParams: tps, tagField: disc.tagField, cases: disc.cases }); } else { decls.push({ kind: "alias", name, typeParams: tps, type: serType(rhs) }); } } } else { decls.push({ kind: "alias", name, typeParams: tps, type: serType(rhs) }); } } else if (ts.isFunctionDeclaration(st) && st.name) { decls.push({ kind: "function", name: st.name.text, typeParams: serTypeParams(st.typeParameters), params: st.parameters.map(serParam), returnType: serType(st.type) }); } else if (ts.isClassDeclaration(st) && st.name) { const mem = collectMembers(st.members); let hasConstructor = false; let ctorParams = []; for (const m of st.members) { if (ts.isConstructorDeclaration(m)) { hasConstructor = true; ctorParams = m.parameters.map(serParam); break; } } decls.push({ kind: "class", name: st.name.text, typeParams: serTypeParams(st.typeParameters), hasConstructor, ctorParams, fields: mem.fields, methods: mem.methods }); } else if (ts.isVariableStatement(st)) { for (const v of st.declarationList.declarations) { if (ts.isIdentifier(v.name)) { decls.push({ kind: "const", name: v.name.text, type: serType(v.type) }); } } } } }; visitList(sf.statements, false); process.stdout.write(JSON.stringify({ error: "", warnings, decls }));"###;
-        match std::process::Command::new("node").arg("-e").arg(__script).arg(&{file-name}).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn() { Ok(mut child) => { if let Some(mut stdin) = child.stdin.take() {
-          let _ = stdin.write_all({source-text}.as_bytes());
-        } match child.wait_with_output() { Ok(out) if out.status.success() && !out.stdout.is_empty() => String::from_utf8_lossy(&out.stdout).into_owned(), _ => r#"{"error":"term bind npm requires Node and typescript installed in your project","warnings":[],"decls":[]}"#.to_string(), } }, Err(_) => r#"{"error":"term bind npm requires node on PATH to parse .d.ts files","warnings":[],"decls":[]}"#.to_string(), }
-      })
+    text 'String::new()'
   case swift
-    role swift
-      "{\"error\":\"term bind npm requires the Node/TypeScript runtime\",\"warnings\":[],\"decls\":[]}"
+    text '""'
   case kotlin
-    role kotlin
-      "{\"error\":\"term bind npm requires the Node/TypeScript runtime\",\"warnings\":[],\"decls\":[]}"
+    text '""'
 
-bind ensure-folder
-  take dir-path, like text
-  like boolean
+bind ts-flatten-diagnostic
+  mark private
+  take compiler, like dynamic
+  take message, like dynamic
+  like text
 
   case node
     role typescript
-      ((p) => {
-        try {
-          const fs = typeof process !== "undefined" && typeof process.getBuiltinModule === "function" ? process.getBuiltinModule("node:fs") : null;
-          if (!fs) return false;
-          fs.mkdirSync(p, { recursive: true });
-          return true;
-        } catch {
-          return false;
-        }
-      })({dir-path})
+      String({compiler}.flattenDiagnosticMessageText({message}, " "))
   case browser
-    text 'false'
+    text '""'
   case rust
-    role rust
-      std::fs::create_dir_all(&{dir-path}).is_ok()
+    text 'String::new()'
   case swift
-    text 'false'
+    text '""'
   case kotlin
-    text 'false'
+    text '""'
+
+# ---- pure-Term TypeScript AST walker ----
+task ts-syntax-kind, mark private
+  take kinds, like dynamic
+  take name, like text
+  like number
+
+  firm raw, get-field(kinds, name)
+
+  fork test, is-null(raw)
+    hold back -1
+
+  back to-number(as-number(raw))
+
+task ts-node-kind, mark private
+  take node, like dynamic
+  like number
+
+  fork test, is-null(node)
+    hold back -1
+
+  firm raw, get-field(node, 'kind')
+
+  fork test, is-null(raw)
+    hold back -1
+
+  back to-number(as-number(raw))
+
+task ts-has-modifier, mark private
+  take node, like dynamic
+  take target-kind, like number
+  like boolean
+
+  firm modifiers, get-field(node, 'modifiers')
+
+  fork test, not(is-array(modifiers))
+    hold back false
+
+  firm total, array-size(modifiers)
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm mod, array-item(modifiers, index)
+
+      fork test, is-equal(ts-node-kind(mod), target-kind)
+        hold back true
+
+      save index, add(index, 1)
+
+  back false
+
+task ts-strip-quotes, mark private
+  take raw, like text
+  like text
+
+  flex out, raw
+  firm len, rune-count(out)
+
+  fork test, is-minimum(len, 2)
+    hold
+      firm first, rune-at(out, 0)
+      firm last, rune-at(out, subtract(len, 1))
+
+      fork test
+        or
+          and(is-equal(first, '\''), is-equal(last, '\''))
+          and(is-equal(first, '"'), is-equal(last, '"'))
+        hold
+          save out, substring(out, 1, subtract(len, 1))
+
+  back out
+
+task ts-prop-name, mark private
+  take kinds, like dynamic
+  take source-file, like dynamic
+  take node, like dynamic
+  like text
+
+  fork test, is-null(node)
+    hold back ''
+
+  firm kind, ts-node-kind(node)
+
+  fork test
+    or
+      is-equal(kind, ts-syntax-kind(kinds, 'Identifier'))
+      is-equal(kind, ts-syntax-kind(kinds, 'StringLiteral'))
+      is-equal(kind, ts-syntax-kind(kinds, 'NumericLiteral'))
+    hold back field-text(node, 'text')
+
+  back ts-strip-quotes(ts-node-text(node, source-file))
+
+task ts-entity-name, mark private
+  take kinds, like dynamic
+  take source-file, like dynamic
+  take node, like dynamic
+  like text
+
+  fork test, is-null(node)
+    hold back ''
+
+  firm kind, ts-node-kind(node)
+
+  fork test, is-equal(kind, ts-syntax-kind(kinds, 'Identifier'))
+    hold back field-text(node, 'text')
+
+  fork test, is-equal(kind, ts-syntax-kind(kinds, 'QualifiedName'))
+    hold
+      firm left, ts-entity-name(kinds, source-file, get-field(node, 'left'))
+      firm right, field-text(get-field(node, 'right'), 'text')
+
+      back '{left}.{right}'
+
+  back ts-node-text(node, source-file)
+
+task ts-type-params, mark private
+  take node, like dynamic
+  like dynamic
+
+  flex out, json-make-array()
+  firm params, get-field(node, 'typeParameters')
+
+  fork test, not(is-array(params))
+    hold back out
+
+  firm total, array-size(params)
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm tp, array-item(params, index)
+      save out
+        json-push-item(out, json-from-text(field-text(get-field(tp, 'name'), 'text')))
+      save index, add(index, 1)
+
+  back out
+
+task ts-kind-object, mark private
+  take kind-name, like text
+  like dynamic
+
+  back json-set-field(json-make-object(), 'kind', json-from-text(kind-name))
+
+task ts-serialize-param, mark private
+  take kinds, like dynamic
+  take source-file, like dynamic
+  take param, like dynamic
+  take position, like number
+  like dynamic
+
+  firm name-node, get-field(param, 'name')
+  flex param-name, 'arg{position}'
+
+  fork test, is-equal(ts-node-kind(name-node), ts-syntax-kind(kinds, 'Identifier'))
+    hold
+      save param-name, field-text(name-node, 'text')
+
+  firm is-opt
+    or
+      not(is-null(get-field(param, 'questionToken')))
+      not(is-null(get-field(param, 'initializer')))
+  firm is-rest, not(is-null(get-field(param, 'dotDotDotToken')))
+
+  flex out, json-make-object()
+  save out, json-set-field(out, 'name', json-from-text(param-name))
+  save out, json-set-field(out, 'optional', json-from-boolean(is-opt))
+  save out, json-set-field(out, 'rest', json-from-boolean(is-rest))
+
+  back
+    json-set-field out
+      'type'
+      ts-serialize-type(kinds, source-file, get-field(param, 'type'))
+
+task ts-serialize-params, mark private
+  take kinds, like dynamic
+  take source-file, like dynamic
+  take params, like dynamic
+  like dynamic
+
+  flex out, json-make-array()
+
+  fork test, not(is-array(params))
+    hold back out
+
+  firm total, array-size(params)
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      save out
+        json-push-item out
+          ts-serialize-param(kinds, source-file, array-item(params, index), index)
+      save index, add(index, 1)
+
+  back out
+
+task ts-serialize-type, mark private
+  take kinds, like dynamic
+  take source-file, like dynamic
+  take type-node, like dynamic
+  like dynamic
+
+  fork test, is-null(type-node)
+    hold back ts-kind-object('dynamic')
+
+  firm kind, ts-node-kind(type-node)
+
+  fork test
+    or
+      is-equal(kind, ts-syntax-kind(kinds, 'ParenthesizedType'))
+      is-equal(kind, ts-syntax-kind(kinds, 'TypeOperator'))
+    hold
+      back ts-serialize-type(kinds, source-file, get-field(type-node, 'type'))
+  fork test, is-equal(kind, ts-syntax-kind(kinds, 'StringKeyword'))
+    hold back ts-kind-object('string')
+  fork test
+    or
+      is-equal(kind, ts-syntax-kind(kinds, 'NumberKeyword'))
+      is-equal(kind, ts-syntax-kind(kinds, 'BigIntKeyword'))
+    hold back ts-kind-object('number')
+  fork test, is-equal(kind, ts-syntax-kind(kinds, 'BooleanKeyword'))
+    hold back ts-kind-object('boolean')
+  fork test
+    or
+      is-equal(kind, ts-syntax-kind(kinds, 'VoidKeyword'))
+      is-equal(kind, ts-syntax-kind(kinds, 'NeverKeyword'))
+    hold back ts-kind-object('void')
+  fork test
+    or
+      is-equal(kind, ts-syntax-kind(kinds, 'UndefinedKeyword'))
+      is-equal(kind, ts-syntax-kind(kinds, 'NullKeyword'))
+    hold back ts-kind-object('nullish')
+  fork test
+    or
+      is-equal(kind, ts-syntax-kind(kinds, 'AnyKeyword'))
+      is-equal(kind, ts-syntax-kind(kinds, 'UnknownKeyword'))
+      is-equal(kind, ts-syntax-kind(kinds, 'ObjectKeyword'))
+      is-equal(kind, ts-syntax-kind(kinds, 'SymbolKeyword'))
+    hold back ts-kind-object('dynamic')
+
+  fork test, is-equal(kind, ts-syntax-kind(kinds, 'LiteralType'))
+    hold
+      firm lit, get-field(type-node, 'literal')
+      firm lit-kind, ts-node-kind(lit)
+
+      fork test, is-equal(lit-kind, ts-syntax-kind(kinds, 'StringLiteral'))
+        hold
+          flex obj, ts-kind-object('string-literal')
+          back json-set-field(obj, 'value', json-from-text(field-text(lit, 'text')))
+
+      fork test
+        or
+          is-equal(lit-kind, ts-syntax-kind(kinds, 'NumericLiteral'))
+          is-equal(lit-kind, ts-syntax-kind(kinds, 'PrefixUnaryExpression'))
+        hold back ts-kind-object('number')
+      fork test
+        or
+          is-equal(lit-kind, ts-syntax-kind(kinds, 'TrueKeyword'))
+          is-equal(lit-kind, ts-syntax-kind(kinds, 'FalseKeyword'))
+        hold back ts-kind-object('boolean')
+      fork test, is-equal(lit-kind, ts-syntax-kind(kinds, 'NullKeyword'))
+        hold back ts-kind-object('nullish')
+
+      back ts-kind-object('dynamic')
+
+  fork test, is-equal(kind, ts-syntax-kind(kinds, 'ArrayType'))
+    hold
+      flex obj, ts-kind-object('array')
+
+      back
+        json-set-field obj
+          'element'
+          ts-serialize-type(kinds, source-file, get-field(type-node, 'elementType'))
+
+  fork test, is-equal(kind, ts-syntax-kind(kinds, 'UnionType'))
+    hold
+      flex members, json-make-array()
+      firm raw-types, get-field(type-node, 'types')
+
+      fork test, is-array(raw-types)
+        hold
+          firm total, array-size(raw-types)
+          flex index, 0
+
+          walk test
+            hook test, is-below(index, total)
+            hook hold
+              save members
+                json-push-item members
+                  ts-serialize-type(kinds, source-file, array-item(raw-types, index))
+              save index, add(index, 1)
+
+      flex obj, ts-kind-object('union')
+      back json-set-field(obj, 'members', members)
+
+  fork test, is-equal(kind, ts-syntax-kind(kinds, 'TypeReference'))
+    hold
+      flex args, json-make-array()
+      firm raw-args, get-field(type-node, 'typeArguments')
+
+      fork test, is-array(raw-args)
+        hold
+          firm total, array-size(raw-args)
+          flex index, 0
+
+          walk test
+            hook test, is-below(index, total)
+            hook hold
+              save args
+                json-push-item args
+                  ts-serialize-type(kinds, source-file, array-item(raw-args, index))
+              save index, add(index, 1)
+
+      flex obj, ts-kind-object('ref')
+      save obj
+        json-set-field obj
+          'name'
+          json-from-text(ts-entity-name(kinds, source-file, get-field(type-node, 'typeName')))
+
+      back json-set-field(obj, 'args', args)
+
+  fork test, is-equal(kind, ts-syntax-kind(kinds, 'FunctionType'))
+    hold
+      flex obj, ts-kind-object('function')
+      save obj
+        json-set-field obj
+          'params'
+          ts-serialize-params(kinds, source-file, get-field(type-node, 'parameters'))
+
+      back
+        json-set-field obj
+          'returnType'
+          ts-serialize-type(kinds, source-file, get-field(type-node, 'type'))
+
+  fork test, is-equal(kind, ts-syntax-kind(kinds, 'TypeLiteral'))
+    hold back ts-kind-object('object')
+
+  back ts-kind-object('dynamic')
+
+form ts-member-bundle
+  link fields, like dynamic
+  link methods, like dynamic
+
+task ts-collect-members, mark private
+  take kinds, like dynamic
+  take source-file, like dynamic
+  take members, like dynamic
+  like ts-member-bundle
+
+  flex fields, json-make-array()
+  flex methods, json-make-array()
+
+  fork test, not(is-array(members))
+    hold
+      back
+        make ts-member-bundle
+          bind fields, fields
+          bind methods, methods
+
+  firm private-kw, ts-syntax-kind(kinds, 'PrivateKeyword')
+  firm protected-kw, ts-syntax-kind(kinds, 'ProtectedKeyword')
+  firm static-kw, ts-syntax-kind(kinds, 'StaticKeyword')
+  firm prop-sig, ts-syntax-kind(kinds, 'PropertySignature')
+  firm prop-decl, ts-syntax-kind(kinds, 'PropertyDeclaration')
+  firm method-sig, ts-syntax-kind(kinds, 'MethodSignature')
+  firm method-decl, ts-syntax-kind(kinds, 'MethodDeclaration')
+  firm total, array-size(members)
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm member, array-item(members, index)
+      firm kind, ts-node-kind(member)
+      firm is-hidden
+        or
+          ts-has-modifier(member, private-kw)
+          ts-has-modifier(member, protected-kw)
+      firm is-static, ts-has-modifier(member, static-kw)
+      firm member-name, ts-prop-name(kinds, source-file, get-field(member, 'name'))
+
+      fork test
+        or
+          is-equal(kind, prop-sig)
+          is-equal(kind, prop-decl)
+        hold
+          fork test
+            and
+              not(is-hidden)
+              not(is-static)
+              is-unequal(member-name, '')
+              not(starts-with(member-name, '#'))
+            hold
+              flex item, json-make-object()
+              save item, json-set-field(item, 'name', json-from-text(member-name))
+              save item
+                json-set-field item
+                  'optional'
+                  json-from-boolean(not(is-null(get-field(member, 'questionToken'))))
+              save item
+                json-set-field item
+                  'type'
+                  ts-serialize-type(kinds, source-file, get-field(member, 'type'))
+              save fields, json-push-item(fields, item)
+        miss
+          fork test
+            or
+              is-equal(kind, method-sig)
+              is-equal(kind, method-decl)
+            hold
+              fork test
+                and
+                  not(is-hidden)
+                  is-unequal(member-name, '')
+                  not(starts-with(member-name, '#'))
+                hold
+                  flex item, json-make-object()
+                  save item, json-set-field(item, 'name', json-from-text(member-name))
+                  save item
+                    json-set-field(item, 'isStatic', json-from-boolean(is-static))
+                  save item, json-set-field(item, 'typeParams', ts-type-params(member))
+                  save item
+                    json-set-field item
+                      'params'
+                      ts-serialize-params(kinds, source-file, get-field(member, 'parameters'))
+                  save item
+                    json-set-field item
+                      'returnType'
+                      ts-serialize-type(kinds, source-file, get-field(member, 'type'))
+                  save methods, json-push-item(methods, item)
+
+      save index, add(index, 1)
+
+  back
+    make ts-member-bundle
+      bind fields, fields
+      bind methods, methods
+
+form ts-discriminated-union
+  link found, like boolean
+  link tag-field, like text
+  link cases, like dynamic
+
+task ts-detect-discriminated-union, mark private
+  take kinds, like dynamic
+  take source-file, like dynamic
+  take union-types, like dynamic
+  like ts-discriminated-union
+
+  flex empty-result
+    make ts-discriminated-union
+      bind found, false
+      bind tag-field, ''
+      bind cases, json-make-array()
+
+  fork test, not(is-array(union-types))
+    hold back empty-result
+
+  firm total, array-size(union-types)
+
+  fork test, is-equal(total, 0)
+    hold back empty-result
+
+  firm type-lit-kind, ts-syntax-kind(kinds, 'TypeLiteral')
+  firm prop-sig-kind, ts-syntax-kind(kinds, 'PropertySignature')
+  firm lit-type-kind, ts-syntax-kind(kinds, 'LiteralType')
+  firm str-lit-kind, ts-syntax-kind(kinds, 'StringLiteral')
+
+  flex lit-maps, make list
+  flex first-keys, make list
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, total)
+    hook hold
+      firm u, array-item(union-types, idx)
+
+      fork test, is-unequal(ts-node-kind(u), type-lit-kind)
+        hold back empty-result
+
+      flex props
+        like hash
+          like text
+          like text
+        make hash
+      firm members, get-field(u, 'members')
+
+      fork test, is-array(members)
+        hold
+          firm mcount, array-size(members)
+          flex mi, 0
+
+          walk test
+            hook test, is-below(mi, mcount)
+            hook hold
+              firm m, array-item(members, mi)
+
+              fork test
+                and
+                  is-equal(ts-node-kind(m), prop-sig-kind)
+                  is-null(get-field(m, 'questionToken'))
+                hold
+                  firm mt, get-field(m, 'type')
+
+                  fork test, is-equal(ts-node-kind(mt), lit-type-kind)
+                    hold
+                      firm mlit, get-field(mt, 'literal')
+
+                      fork test, is-equal(ts-node-kind(mlit), str-lit-kind)
+                        hold
+                          firm pname
+                            ts-prop-name(kinds, source-file, get-field(m, 'name'))
+                          firm pval, field-text(mlit, 'text')
+                          save props.{pname}, pval
+
+                          fork test, is-equal(idx, 0)
+                            hold
+                              first-keys.push(pname)
+
+              save mi, add(mi, 1)
+
+      lit-maps.push(props)
+
+      save idx, add(idx, 1)
+
+  walk first-keys
+    take key
+    flex seen-tags
+      like hash
+        like text
+        like boolean
+      make hash
+    flex ok, true
+
+    walk lit-maps
+      take mp
+
+      fork test, not(mp.has(key))
+        hold
+          save ok, false
+
+          halt
+
+      firm tag, mp.get(key)
+
+      fork test, seen-tags.has(tag)
+        hold
+          save ok, false
+
+          halt
+
+      save seen-tags.{tag}, true
+
+    fork test, ok
+      hold
+        flex cases, json-make-array()
+        flex ci, 0
+
+        walk test
+          hook test, is-below(ci, total)
+          hook hold
+            firm u, array-item(union-types, ci)
+            flex fields, json-make-array()
+            firm members, get-field(u, 'members')
+
+            fork test, is-array(members)
+              hold
+                firm mcount, array-size(members)
+                flex mi, 0
+
+                walk test
+                  hook test, is-below(mi, mcount)
+                  hook hold
+                    firm m, array-item(members, mi)
+
+                    fork test, is-equal(ts-node-kind(m), prop-sig-kind)
+                      hold
+                        firm pname
+                          ts-prop-name(kinds, source-file, get-field(m, 'name'))
+
+                        fork test
+                          and
+                            is-unequal(pname, '')
+                            is-unequal(pname, key)
+                          hold
+                            flex fobj, json-make-object()
+                            save fobj
+                              json-set-field(fobj, 'name', json-from-text(pname))
+                            save fobj
+                              json-set-field fobj
+                                'optional'
+                                json-from-boolean(not(is-null(get-field(m, 'questionToken'))))
+                            save fobj
+                              json-set-field fobj
+                                'type'
+                                ts-serialize-type(kinds, source-file, get-field(m, 'type'))
+                            save fields, json-push-item(fields, fobj)
+
+                    save mi, add(mi, 1)
+
+            firm mp, get(lit-maps, ci)
+            flex cobj, json-make-object()
+            save cobj, json-set-field(cobj, 'tag', json-from-text(mp.get(key)))
+            save cobj, json-set-field(cobj, 'fields', fields)
+            save cases, json-push-item(cases, cobj)
+            save ci, add(ci, 1)
+
+        back
+          make ts-discriminated-union
+            bind found, true
+            bind tag-field, key
+            bind cases, cases
+
+  back empty-result
+
+task ts-visit-statements, mark private
+  take kinds, like dynamic
+  take source-file, like dynamic
+  take statements, like dynamic
+  take has-any-export, like boolean
+  take force-export, like boolean
+  take decls, like dynamic
+  like dynamic
+
+  fork test, not(is-array(statements))
+    hold back decls
+
+  firm export-kw, ts-syntax-kind(kinds, 'ExportKeyword')
+  firm declare-kw, ts-syntax-kind(kinds, 'DeclareKeyword')
+  firm module-decl, ts-syntax-kind(kinds, 'ModuleDeclaration')
+  firm module-block, ts-syntax-kind(kinds, 'ModuleBlock')
+  firm interface-decl, ts-syntax-kind(kinds, 'InterfaceDeclaration')
+  firm type-alias-decl, ts-syntax-kind(kinds, 'TypeAliasDeclaration')
+  firm paren-type, ts-syntax-kind(kinds, 'ParenthesizedType')
+  firm type-lit, ts-syntax-kind(kinds, 'TypeLiteral')
+  firm union-type, ts-syntax-kind(kinds, 'UnionType')
+  firm lit-type, ts-syntax-kind(kinds, 'LiteralType')
+  firm str-lit, ts-syntax-kind(kinds, 'StringLiteral')
+  firm func-decl, ts-syntax-kind(kinds, 'FunctionDeclaration')
+  firm class-decl, ts-syntax-kind(kinds, 'ClassDeclaration')
+  firm ctor-decl, ts-syntax-kind(kinds, 'Constructor')
+  firm var-stmt, ts-syntax-kind(kinds, 'VariableStatement')
+  firm ident-kind, ts-syntax-kind(kinds, 'Identifier')
+  flex out, decls
+  firm total, array-size(statements)
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm st, array-item(statements, index)
+      firm kind, ts-node-kind(st)
+      firm take-it
+        or
+          force-export
+          not(has-any-export)
+          ts-has-modifier(st, export-kw)
+
+      fork test, is-equal(kind, module-decl)
+        hold
+          firm body, get-field(st, 'body')
+
+          fork test
+            and
+              is-equal(ts-node-kind(body), module-block)
+              or(take-it, ts-has-modifier(st, declare-kw))
+            hold
+              save out
+                ts-visit-statements kinds
+                  source-file
+                  get-field(body, 'statements')
+                  has-any-export
+                  true
+                  out
+
+          save index, add(index, 1)
+          turn next
+
+      fork test, not(take-it)
+        hold
+          save index, add(index, 1)
+          turn next
+
+      fork test, is-equal(kind, interface-decl)
+        hold
+          firm mem, ts-collect-members(kinds, source-file, get-field(st, 'members'))
+          flex item, json-make-object()
+          save item, json-set-field(item, 'kind', json-from-text('interface'))
+          save item
+            json-set-field item
+              'name'
+              json-from-text(field-text(get-field(st, 'name'), 'text'))
+          save item, json-set-field(item, 'typeParams', ts-type-params(st))
+          save item, json-set-field(item, 'fields', mem.fields)
+          save item, json-set-field(item, 'methods', mem.methods)
+          save out, json-push-item(out, item)
+        miss
+          fork test, is-equal(kind, type-alias-decl)
+            hold
+              firm alias-name, field-text(get-field(st, 'name'), 'text')
+              firm tps, ts-type-params(st)
+              flex rhs, get-field(st, 'type')
+
+              fork test, is-equal(ts-node-kind(rhs), paren-type)
+                hold
+                  save rhs, get-field(rhs, 'type')
+
+              firm rhs-kind, ts-node-kind(rhs)
+
+              fork test, is-equal(rhs-kind, type-lit)
+                hold
+                  firm mem
+                    ts-collect-members(kinds, source-file, get-field(rhs, 'members'))
+                  flex item, json-make-object()
+                  save item, json-set-field(item, 'kind', json-from-text('interface'))
+                  save item, json-set-field(item, 'name', json-from-text(alias-name))
+                  save item, json-set-field(item, 'typeParams', tps)
+                  save item, json-set-field(item, 'fields', mem.fields)
+                  save item, json-set-field(item, 'methods', mem.methods)
+                  save out, json-push-item(out, item)
+                miss
+                  fork test, is-equal(rhs-kind, union-type)
+                    hold
+                      firm utypes, get-field(rhs, 'types')
+                      flex all-str
+                        and
+                          is-array(utypes)
+                          is-above(array-size(utypes), 0)
+                      flex str-vals, json-make-array()
+
+                      fork test, all-str
+                        hold
+                          firm ucount, array-size(utypes)
+                          flex ui, 0
+
+                          walk test
+                            hook test, is-below(ui, ucount)
+                            hook hold
+                              firm u, array-item(utypes, ui)
+                              firm ulit, get-field(u, 'literal')
+
+                              fork test
+                                and
+                                  is-equal(ts-node-kind(u), lit-type)
+                                  is-equal(ts-node-kind(ulit), str-lit)
+                                hold
+                                  save str-vals
+                                    json-push-item str-vals
+                                      json-from-text(field-text(ulit, 'text'))
+                                miss
+                                  save all-str, false
+
+                                  halt
+
+                              save ui, add(ui, 1)
+
+                      fork test, all-str
+                        hold
+                          flex item, json-make-object()
+                          save item
+                            json-set-field(item, 'kind', json-from-text('string-union'))
+                          save item
+                            json-set-field(item, 'name', json-from-text(alias-name))
+                          save item, json-set-field(item, 'values', str-vals)
+                          save out, json-push-item(out, item)
+                        miss
+                          firm disc
+                            ts-detect-discriminated-union(kinds, source-file, utypes)
+
+                          fork test, disc.found
+                            hold
+                              flex item, json-make-object()
+                              save item
+                                json-set-field item
+                                  'kind'
+                                  json-from-text('tagged-union')
+                              save item
+                                json-set-field(item, 'name', json-from-text(alias-name))
+                              save item, json-set-field(item, 'typeParams', tps)
+                              save item
+                                json-set-field item
+                                  'tagField'
+                                  json-from-text(disc.tag-field)
+                              save item, json-set-field(item, 'cases', disc.cases)
+                              save out, json-push-item(out, item)
+                            miss
+                              flex item, json-make-object()
+                              save item
+                                json-set-field(item, 'kind', json-from-text('alias'))
+                              save item
+                                json-set-field(item, 'name', json-from-text(alias-name))
+                              save item, json-set-field(item, 'typeParams', tps)
+                              save item
+                                json-set-field item
+                                  'type'
+                                  ts-serialize-type(kinds, source-file, rhs)
+                              save out, json-push-item(out, item)
+                    miss
+                      flex item, json-make-object()
+                      save item, json-set-field(item, 'kind', json-from-text('alias'))
+                      save item
+                        json-set-field(item, 'name', json-from-text(alias-name))
+                      save item, json-set-field(item, 'typeParams', tps)
+                      save item
+                        json-set-field item
+                          'type'
+                          ts-serialize-type(kinds, source-file, rhs)
+                      save out, json-push-item(out, item)
+            miss
+              fork test
+                and
+                  is-equal(kind, func-decl)
+                  not(is-null(get-field(st, 'name')))
+                hold
+                  flex item, json-make-object()
+                  save item, json-set-field(item, 'kind', json-from-text('function'))
+                  save item
+                    json-set-field item
+                      'name'
+                      json-from-text(field-text(get-field(st, 'name'), 'text'))
+                  save item, json-set-field(item, 'typeParams', ts-type-params(st))
+                  save item
+                    json-set-field item
+                      'params'
+                      ts-serialize-params(kinds, source-file, get-field(st, 'parameters'))
+                  save item
+                    json-set-field item
+                      'returnType'
+                      ts-serialize-type(kinds, source-file, get-field(st, 'type'))
+                  save out, json-push-item(out, item)
+                miss
+                  fork test
+                    and
+                      is-equal(kind, class-decl)
+                      not(is-null(get-field(st, 'name')))
+                    hold
+                      firm members, get-field(st, 'members')
+                      firm mem, ts-collect-members(kinds, source-file, members)
+                      flex has-ctor, false
+                      flex ctor-params, json-make-array()
+
+                      fork test, is-array(members)
+                        hold
+                          firm mcount, array-size(members)
+                          flex mi, 0
+
+                          walk test
+                            hook test, is-below(mi, mcount)
+                            hook hold
+                              firm m, array-item(members, mi)
+
+                              fork test, is-equal(ts-node-kind(m), ctor-decl)
+                                hold
+                                  save has-ctor, true
+                                  save ctor-params
+                                    ts-serialize-params kinds
+                                      source-file
+                                      get-field(m, 'parameters')
+
+                                  halt
+
+                              save mi, add(mi, 1)
+
+                      flex item, json-make-object()
+                      save item, json-set-field(item, 'kind', json-from-text('class'))
+                      save item
+                        json-set-field item
+                          'name'
+                          json-from-text(field-text(get-field(st, 'name'), 'text'))
+                      save item, json-set-field(item, 'typeParams', ts-type-params(st))
+                      save item
+                        json-set-field item
+                          'hasConstructor'
+                          json-from-boolean(has-ctor)
+                      save item, json-set-field(item, 'ctorParams', ctor-params)
+                      save item, json-set-field(item, 'fields', mem.fields)
+                      save item, json-set-field(item, 'methods', mem.methods)
+                      save out, json-push-item(out, item)
+                    miss
+                      fork test, is-equal(kind, var-stmt)
+                        hold
+                          firm vdecls
+                            get-field(get-field(st, 'declarationList'), 'declarations')
+
+                          fork test, is-array(vdecls)
+                            hold
+                              firm vcount, array-size(vdecls)
+                              flex vi, 0
+
+                              walk test
+                                hook test, is-below(vi, vcount)
+                                hook hold
+                                  firm v, array-item(vdecls, vi)
+                                  firm vname, get-field(v, 'name')
+
+                                  fork test, is-equal(ts-node-kind(vname), ident-kind)
+                                    hold
+                                      flex item, json-make-object()
+                                      save item
+                                        json-set-field item
+                                          'kind'
+                                          json-from-text('const')
+                                      save item
+                                        json-set-field item
+                                          'name'
+                                          json-from-text(field-text(vname, 'text'))
+                                      save item
+                                        json-set-field item
+                                          'type'
+                                          ts-serialize-type(kinds, source-file, get-field(v, 'type'))
+                                      save out, json-push-item(out, item)
+
+                                  save vi, add(vi, 1)
+
+      save index, add(index, 1)
+
+  back out
+
+# Subprocess Node helper template used only on non-Node native
+# binaries when invoking the external TypeScript compiler.
+firm dts-node-extract-script
+  role typescript
+    const fs = require("node:fs");
+    const mod = require("node:module");
+    const fileName = process.argv[1] || "index.d.ts";
+    const sourceText = fs.readFileSync(0, "utf8");
+    let rawTs = null;
+    try { rawTs = mod.createRequire(process.cwd() + "/package.json")("typescript"); } catch {}
+    if (!rawTs) { try { rawTs = require("typescript"); } catch {} }
+    const ts = rawTs && (rawTs.default || rawTs);
+    if (!ts || typeof ts.createSourceFile !== "function") {
+      process.stdout.write(JSON.stringify({ error: "typescript package is required to parse .d.ts files; install typescript in your project", warnings: [], decls: [] }));
+      process.exit(0);
+    }
+    const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+    const warnings = (sf.parseDiagnostics || []).map((d) => ts.flattenDiagnosticMessageText(d.messageText, " "));
+    const hasMod = (node, kind) => Boolean(node.modifiers && node.modifiers.some((m) => m.kind === kind));
+    const isExported = (node) => hasMod(node, ts.SyntaxKind.ExportKeyword);
+    const hasAnyExport = sf.statements.some((s) => isExported(s) || ts.isExportAssignment(s) || ts.isExportDeclaration(s));
+    const propName = (n) => !n ? "" : (ts.isIdentifier(n) || ts.isStringLiteral(n) || ts.isNumericLiteral(n)) ? n.text : n.getText(sf).replace(/^['"]|['"]$/g, "");
+    const entityName = (n) => !n ? "" : ts.isIdentifier(n) ? n.text : ts.isQualifiedName(n) ? entityName(n.left) + "." + n.right.text : n.getText(sf);
+    const serType = (t) => {
+      if (!t) return { kind: "dynamic" };
+      if (ts.isParenthesizedTypeNode(t) || ts.isTypeOperatorNode(t)) return serType(t.type);
+      switch (t.kind) {
+        case ts.SyntaxKind.StringKeyword: return { kind: "string" };
+        case ts.SyntaxKind.NumberKeyword: case ts.SyntaxKind.BigIntKeyword: return { kind: "number" };
+        case ts.SyntaxKind.BooleanKeyword: return { kind: "boolean" };
+        case ts.SyntaxKind.VoidKeyword: case ts.SyntaxKind.NeverKeyword: return { kind: "void" };
+        case ts.SyntaxKind.UndefinedKeyword: case ts.SyntaxKind.NullKeyword: return { kind: "nullish" };
+        case ts.SyntaxKind.AnyKeyword: case ts.SyntaxKind.UnknownKeyword: case ts.SyntaxKind.ObjectKeyword: case ts.SyntaxKind.SymbolKeyword: return { kind: "dynamic" };
+      }
+      if (ts.isLiteralTypeNode(t)) {
+        const l = t.literal;
+        if (ts.isStringLiteral(l)) return { kind: "string-literal", value: l.text };
+        if (ts.isNumericLiteral(l) || ts.isPrefixUnaryExpression(l)) return { kind: "number" };
+        if (l.kind === ts.SyntaxKind.TrueKeyword || l.kind === ts.SyntaxKind.FalseKeyword) return { kind: "boolean" };
+        if (l.kind === ts.SyntaxKind.NullKeyword) return { kind: "nullish" };
+        return { kind: "dynamic" };
+      }
+      if (ts.isArrayTypeNode(t)) return { kind: "array", element: serType(t.elementType) };
+      if (ts.isUnionTypeNode(t)) return { kind: "union", members: t.types.map(serType) };
+      if (ts.isTypeReferenceNode(t)) return { kind: "ref", name: entityName(t.typeName), args: (t.typeArguments || []).map(serType) };
+      if (ts.isFunctionTypeNode(t)) return { kind: "function", params: t.parameters.map(serParam), returnType: serType(t.type) };
+      if (ts.isTypeLiteralNode(t)) return { kind: "object" };
+      return { kind: "dynamic" };
+    };
+    const serParam = (p, idx) => ({ name: ts.isIdentifier(p.name) ? p.name.text : ("arg" + idx), optional: Boolean(p.questionToken || p.initializer), rest: Boolean(p.dotDotDotToken), type: serType(p.type) });
+    const serTypeParams = (tps) => (tps || []).map((tp) => tp.name.text);
+    const collectMembers = (members) => {
+      const fields = [];
+      const methods = [];
+      for (const m of (members || [])) {
+        if (ts.isPropertySignature(m) || ts.isPropertyDeclaration(m)) {
+          const hide = hasMod(m, ts.SyntaxKind.PrivateKeyword) || hasMod(m, ts.SyntaxKind.ProtectedKeyword);
+          const n = propName(m.name);
+          if (!hide && !hasMod(m, ts.SyntaxKind.StaticKeyword) && n && !n.startsWith("#")) fields.push({ name: n, optional: Boolean(m.questionToken), type: serType(m.type) });
+        } else if (ts.isMethodSignature(m) || ts.isMethodDeclaration(m)) {
+          const hide = hasMod(m, ts.SyntaxKind.PrivateKeyword) || hasMod(m, ts.SyntaxKind.ProtectedKeyword);
+          const n = propName(m.name);
+          if (!hide && n && !n.startsWith("#")) methods.push({ name: n, isStatic: hasMod(m, ts.SyntaxKind.StaticKeyword), typeParams: serTypeParams(m.typeParameters), params: m.parameters.map(serParam), returnType: serType(m.type) });
+        }
+      }
+      return { fields, methods };
+    };
+    const detectDisc = (types) => {
+      if (!types.length || !types.every((u) => ts.isTypeLiteralNode(u))) return null;
+      const maps = types.map((u) => {
+        const lp = new Map();
+        for (const m of u.members) if (ts.isPropertySignature(m) && !m.questionToken && m.type && ts.isLiteralTypeNode(m.type) && ts.isStringLiteral(m.type.literal)) lp.set(propName(m.name), m.type.literal.text);
+        return lp;
+      });
+      for (const key of maps[0].keys()) {
+        const tags = new Set();
+        let ok = true;
+        for (const mp of maps) { if (!mp.has(key) || tags.has(mp.get(key))) { ok = false; break; } tags.add(mp.get(key)); }
+        if (ok) {
+          const cases = types.map((u, idx) => ({ tag: maps[idx].get(key), fields: u.members.filter((m) => ts.isPropertySignature(m) && propName(m.name) && propName(m.name) !== key).map((m) => ({ name: propName(m.name), optional: Boolean(m.questionToken), type: serType(m.type) })) }));
+          return { tagField: key, cases };
+        }
+      }
+      return null;
+    };
+    const decls = [];
+    const visitList = (stmts, force) => {
+      for (const st of stmts) {
+        const take = force || !hasAnyExport || isExported(st);
+        if (ts.isModuleDeclaration(st) && st.body && ts.isModuleBlock(st.body)) { if (take || hasMod(st, ts.SyntaxKind.DeclareKeyword)) visitList(st.body.statements, true); continue; }
+        if (!take) continue;
+        if (ts.isInterfaceDeclaration(st)) { const mem = collectMembers(st.members); decls.push({ kind: "interface", name: st.name.text, typeParams: serTypeParams(st.typeParameters), fields: mem.fields, methods: mem.methods }); }
+        else if (ts.isTypeAliasDeclaration(st)) {
+          const name = st.name.text, tps = serTypeParams(st.typeParameters), rhs = ts.isParenthesizedTypeNode(st.type) ? st.type.type : st.type;
+          if (ts.isTypeLiteralNode(rhs)) { const mem = collectMembers(rhs.members); decls.push({ kind: "interface", name, typeParams: tps, fields: mem.fields, methods: mem.methods }); }
+          else if (ts.isUnionTypeNode(rhs)) {
+            if (rhs.types.length > 0 && rhs.types.every((u) => ts.isLiteralTypeNode(u) && ts.isStringLiteral(u.literal))) decls.push({ kind: "string-union", name, values: rhs.types.map((u) => u.literal.text) });
+            else { const disc = detectDisc(rhs.types); decls.push(disc ? { kind: "tagged-union", name, typeParams: tps, tagField: disc.tagField, cases: disc.cases } : { kind: "alias", name, typeParams: tps, type: serType(rhs) }); }
+          } else decls.push({ kind: "alias", name, typeParams: tps, type: serType(rhs) });
+        } else if (ts.isFunctionDeclaration(st) && st.name) decls.push({ kind: "function", name: st.name.text, typeParams: serTypeParams(st.typeParameters), params: st.parameters.map(serParam), returnType: serType(st.type) });
+        else if (ts.isClassDeclaration(st) && st.name) { const mem = collectMembers(st.members); const ctor = st.members.find((m) => ts.isConstructorDeclaration(m)); decls.push({ kind: "class", name: st.name.text, typeParams: serTypeParams(st.typeParameters), hasConstructor: Boolean(ctor), ctorParams: ctor ? ctor.parameters.map(serParam) : [], fields: mem.fields, methods: mem.methods }); }
+        else if (ts.isVariableStatement(st)) for (const v of st.declarationList.declarations) if (ts.isIdentifier(v.name)) decls.push({ kind: "const", name: v.name.text, type: serType(v.type) });
+      }
+    };
+    visitList(sf.statements, false);
+    process.stdout.write(JSON.stringify({ error: "", warnings, decls }));
+
+# Parse `.d.ts` source via TypeScript's `ts.createSourceFile` in
+# pure Term on Node, or via `node -e` subprocess on native
+# binaries.
+task ts-extract-dts, mark private
+  take file-name, like text
+  take source-text, like text
+  like text
+
+  firm compiler, ts-load-compiler()
+
+  fork test, not(is-null(compiler))
+    hold
+      firm kinds, get-field(compiler, 'SyntaxKind')
+      firm sf, ts-create-source-file(compiler, file-name, source-text)
+      flex warnings, json-make-array()
+      firm diags, get-field(sf, 'parseDiagnostics')
+
+      fork test, is-array(diags)
+        hold
+          firm dcount, array-size(diags)
+          flex di, 0
+
+          walk test
+            hook test, is-below(di, dcount)
+            hook hold
+              firm diag, array-item(diags, di)
+              firm msg, ts-flatten-diagnostic(compiler, get-field(diag, 'messageText'))
+              save warnings, json-push-item(warnings, json-from-text(msg))
+              save di, add(di, 1)
+
+      firm statements, get-field(sf, 'statements')
+      firm export-kw, ts-syntax-kind(kinds, 'ExportKeyword')
+      firm export-assign, ts-syntax-kind(kinds, 'ExportAssignment')
+      firm export-decl, ts-syntax-kind(kinds, 'ExportDeclaration')
+      flex has-any-export, false
+
+      fork test, is-array(statements)
+        hold
+          firm scount, array-size(statements)
+          flex si, 0
+
+          walk test
+            hook test, is-below(si, scount)
+            hook hold
+              firm st, array-item(statements, si)
+              firm skind, ts-node-kind(st)
+
+              fork test
+                or
+                  ts-has-modifier(st, export-kw)
+                  is-equal(skind, export-assign)
+                  is-equal(skind, export-decl)
+                hold
+                  save has-any-export, true
+
+                  halt
+
+              save si, add(si, 1)
+
+      firm decls
+        ts-visit-statements kinds
+          sf
+          statements
+          has-any-export
+          false
+          json-make-array()
+      flex out, json-make-object()
+      save out, json-set-field(out, 'error', json-from-text(''))
+      save out, json-set-field(out, 'warnings', warnings)
+      save out, json-set-field(out, 'decls', decls)
+
+      back json-format(out)
+
+  fork
+    mark unsafe
+    flex arguments, make list
+    arguments.push('-e')
+    arguments.push(dts-node-extract-script)
+    arguments.push(file-name)
+    firm run, run-wait('node', arguments, source-text, '')
+    firm out-text, bytes-to-text(run.output)
+    fork test
+      and
+        is-equal(run.code, 0)
+        is-unequal(out-text, '')
+      hold back out-text
+
+  halt take
+    take ignored
+    back '\{"error":"typescript package is required to parse .d.ts files; install typescript in your project","warnings":[],"decls":[]\}'
+
+  back '\{"error":"typescript package is required to parse .d.ts files; install typescript in your project","warnings":[],"decls":[]\}'
+
+task ensure-folder, mark private
+  take dir-path, like text
+  like boolean
+
+  fork
+    mark unsafe
+    make-folder(dir-path)
+    back true
+
+  halt take
+    take ignored
+    back false
 
 # ---- naming & keyword escaping ----
 task list-has-text, mark private
