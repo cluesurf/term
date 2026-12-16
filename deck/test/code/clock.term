@@ -1,0 +1,245 @@
+# Deterministic virtual clock for testing timers, timeouts, and
+# repeating intervals with strict chronological firing order.
+mark stable
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find length, name list-length
+  find set, name list-set
+
+# Scheduled one-shot or repeating timer entry inside a virtual
+# clock.
+form timer-entry
+  link identifier, like text
+  link fire-at, like number
+  link interval, like number
+  link sequence, like number
+  link cancelled, like boolean
+
+# Chronological record emitted whenever a due timer fires.
+form fired-event
+  link identifier, like text
+  link fired-at, like number
+
+# Deterministic virtual clock with one-shot and interval timers.
+form virtual-clock, mark shared
+  link current-time, like number
+  link next-sequence, like number
+  link timers, like list, like timer-entry
+
+  # Return the current virtual timestamp in milliseconds.
+  task now
+    take self
+    like number
+
+    back self.current-time
+
+  # Schedule a one-shot timer firing after `delay` milliseconds.
+  task schedule-after
+    take self
+    take delay, like number
+    take identifier, like text
+    like virtual-clock
+
+    flex clamped-delay, delay
+
+    fork test, is-below(clamped-delay, 0)
+      hold
+        save clamped-delay, 0
+
+    firm seq-number, self.next-sequence
+    save self.next-sequence, add(seq-number, 1)
+
+    self.timers.push
+      make timer-entry
+        bind identifier, identifier
+        bind fire-at, add(self.current-time, clamped-delay)
+        bind interval, 0
+        bind sequence, seq-number
+        bind cancelled, false
+
+    back self
+
+  # Schedule a repeating timer firing every `period`
+  # milliseconds.
+  task schedule-interval
+    take self
+    take period, like number
+    take identifier, like text
+    like virtual-clock
+
+    flex clamped-period, period
+
+    fork test, is-below(clamped-period, 1)
+      hold
+        save clamped-period, 1
+
+    firm seq-number, self.next-sequence
+    save self.next-sequence, add(seq-number, 1)
+
+    self.timers.push
+      make timer-entry
+        bind identifier, identifier
+        bind fire-at, add(self.current-time, clamped-period)
+        bind interval, clamped-period
+        bind sequence, seq-number
+        bind cancelled, false
+
+    back self
+
+  # Cancel every active timer matching `identifier`. Returns
+  # true if at least one pending timer was cancelled.
+  task cancel
+    take self
+    take identifier, like text
+    like boolean
+
+    flex removed-any, false
+    firm total, list-length(self.timers)
+    flex index, 0
+
+    walk test
+      hook test, is-below(index, total)
+      hook hold
+        firm entry, list-get(self.timers, index)
+
+        fork test
+          and
+            not(entry.cancelled)
+            is-equal(entry.identifier, identifier)
+          hold
+            list-set self.timers
+              index
+              make timer-entry
+                bind identifier, entry.identifier
+                bind fire-at, entry.fire-at
+                bind interval, entry.interval
+                bind sequence, entry.sequence
+                bind cancelled, true
+
+            save removed-any, true
+
+        save index, add(index, 1)
+
+    back removed-any
+
+  # Count currently active, uncancelled pending timers.
+  task pending-count
+    take self
+    like number
+
+    flex active, 0
+
+    walk self.timers
+      take entry
+
+      fork test, not(entry.cancelled)
+        hold
+          save active, add(active, 1)
+
+    back active
+
+  # Advance the virtual clock by `milliseconds`, firing all due
+  # timers in deterministic `(fire-at, sequence)` chronological
+  # order.
+  task advance
+    take self
+    take milliseconds, like number
+    like list, like fired-event
+
+    flex delta, milliseconds
+
+    fork test, is-below(delta, 0)
+      hold
+        save delta, 0
+
+    firm target-time, add(self.current-time, delta)
+
+    flex fired, make list
+    flex keep-going, true
+
+    walk test
+      hook test, keep-going
+      hook hold
+        flex best-index, -1
+        flex best-time, add(target-time, 1)
+        flex best-sequence, 0
+        firm total, list-length(self.timers)
+        flex index, 0
+
+        walk test
+          hook test, is-below(index, total)
+          hook hold
+            firm entry, list-get(self.timers, index)
+
+            fork test
+              and
+                not(entry.cancelled)
+                is-maximum(entry.fire-at, target-time)
+              hold
+                fork test
+                  or
+                    is-equal(best-index, -1)
+                    is-below(entry.fire-at, best-time)
+                    and
+                      is-equal(entry.fire-at, best-time)
+                      is-below(entry.sequence, best-sequence)
+                  hold
+                    save best-index, index
+                    save best-time, entry.fire-at
+                    save best-sequence, entry.sequence
+
+            save index, add(index, 1)
+
+        fork test, is-equal(best-index, -1)
+          hold
+            save keep-going, false
+          miss
+            firm chosen, list-get(self.timers, best-index)
+            save self.current-time, chosen.fire-at
+
+            fired.push
+              make fired-event
+                bind identifier, chosen.identifier
+                bind fired-at, chosen.fire-at
+
+            fork test, is-above(chosen.interval, 0)
+              hold
+                firm next-seq, self.next-sequence
+                save self.next-sequence, add(next-seq, 1)
+
+                list-set self.timers
+                  best-index
+                  make timer-entry
+                    bind identifier, chosen.identifier
+                    bind fire-at, add(chosen.fire-at, chosen.interval)
+                    bind interval, chosen.interval
+                    bind sequence, next-seq
+                    bind cancelled, false
+              miss
+                list-set self.timers
+                  best-index
+                  make timer-entry
+                    bind identifier, chosen.identifier
+                    bind fire-at, chosen.fire-at
+                    bind interval, chosen.interval
+                    bind sequence, chosen.sequence
+                    bind cancelled, true
+
+    save self.current-time, target-time
+    back fired
+
+# Create a fresh deterministic virtual clock starting at
+# `initial-time`.
+task make
+  take initial-time, like number, fall 0
+  like virtual-clock
+
+  flex timers, make list
+
+  back
+    make virtual-clock
+      bind current-time, initial-time
+      bind next-sequence, 0
+      bind timers, timers
