@@ -29,6 +29,7 @@ load @term/base/text
   find starts-with
   find ends-with
   find contains
+  find index-of
 
 load ../parser/diagnostic
   find span
@@ -1652,3 +1653,296 @@ task entries-of, mark private
     push(out, one)
 
   back out
+
+# ---- relative `deck.term` dependency links ----
+# A local dependency declared via
+# `link @scope/name, link '../base'` inside a `deck.term`
+# manifest.
+form relative-deck-link
+  link name, like text
+  link path, like text
+
+# Resolved directory and subpath inside a locally linked deck.
+form relative-deck-target
+  link name, like text
+  link directory, like text
+  link subpath, like text
+
+task literal-text-of, mark private
+  take value, like node
+  like maybe, like text
+
+  sift value
+    case text
+      link parts
+      flex out, ''
+
+      walk parts
+        take part
+
+        sift part
+          case chunk
+            link text, name chunk-text
+            save out, '{out}{chunk-text}'
+          miss void
+
+      back make some, out
+
+    case name
+      firm rendered, render-head(value)
+      back make some, rendered
+    case group
+      link nodes
+
+      fork test, is-equal(nodes.length, 1)
+        hold back literal-text-of(get(nodes, 0))
+
+      back make none
+    miss back make none
+
+task extract-link-path-in-children, mark private
+  take children, like list, like node
+  take start-index, like number
+  like maybe, like text
+
+  flex index, start-index
+
+  walk test
+    hook test, is-below(index, children.length)
+    hook hold
+      firm child, get(children, index)
+
+      fork test, head-is(child, 'link')
+        hold
+          sift child-at(child, 1)
+            case some
+              link arg
+
+              sift literal-text-of(arg)
+                case some
+                  link rel-path
+
+                  fork test, is-unequal(rel-path, '')
+                    hold back make some, rel-path
+                case none
+                  void
+
+            case none
+              void
+
+      sift child
+        case group
+          link nodes, name nested
+
+          sift extract-link-path-in-children(nested, 1)
+            case some
+              link deep-path
+              back make some, deep-path
+            case none
+              void
+
+        miss void
+
+      save index, add(index, 1)
+
+  back make none
+
+task collect-relative-links-in-group, mark private
+  take group, like node
+  take out, like list, like relative-deck-link
+  like list, like relative-deck-link
+
+  flex result, out
+
+  sift group
+    case group
+      link nodes, name members
+
+      walk members
+        take child
+        take idx
+
+        fork test, is-equal(idx, 0)
+          hold turn next
+
+        fork test, head-is(child, 'link')
+          hold
+            sift child
+              case group
+                link nodes, name link-nodes
+                firm dep-name, group-head-at(child, 1)
+
+                sift dep-name
+                  case some
+                    link named
+
+                    sift extract-link-path-in-children(link-nodes, 2)
+                      case some
+                        link rel-path
+                        result.push
+                          make relative-deck-link
+                            bind name, named
+                            bind path, rel-path
+
+                      case none
+                        void
+
+                  case none
+                    void
+
+              miss void
+
+        fork test
+          or
+            head-is(child, 'case')
+            head-is(child, 'host')
+          hold
+            save result, collect-relative-links-in-group(child, result)
+
+    miss void
+
+  back result
+
+# Extract every `link @scope/name, link '<rel-path>'` entry from
+# a parsed `deck.term` root node.
+task scan-relative-deck-links
+  take tree, like root-node
+  like list, like relative-deck-link
+
+  flex out, make list
+
+  sift tree
+    case root
+      link top
+
+      walk top
+        take statement
+
+        fork test, head-is(statement, 'deck')
+          hold
+            save out, collect-relative-links-in-group(statement, out)
+
+  back out
+
+# Join and normalize a relative path against a declaring
+# directory.
+task join-relative-directory, mark private
+  take base-dir, like text
+  take rel-path, like text
+  like text
+
+  fork test, starts-with(rel-path, '/')
+    hold back rel-path
+
+  firm leading-slash, starts-with(base-dir, '/')
+  flex segments, make list
+
+  walk split('{base-dir}/{rel-path}', '/')
+    take part
+
+    fork test, or(is-equal(part, ''), is-equal(part, '.'))
+      hold turn next
+
+    fork test, is-equal(part, '..')
+      hold
+        fork test
+          and
+            is-above(segments.length, 0)
+            is-unequal(get(segments, subtract(segments.length, 1)), '..')
+          hold
+            segments.pop()
+          miss
+            fork test, not(leading-slash)
+              hold
+                push(segments, '..')
+
+        turn next
+
+    push(segments, part)
+
+  fork test, leading-slash
+    hold back '/{join(segments, '/')}'
+  fork test, is-equal(segments.length, 0)
+    hold back '.'
+
+  back join(segments, '/')
+
+# Resolve a package import path (`@scope/name` or
+# `@scope/name/sub`) against declared relative links relative to
+# `manifest-dir`.
+task resolve-relative-deck-target
+  take manifest-dir, like text
+  take links, like list, like relative-deck-link
+  take import-path, like text
+  like maybe, like relative-deck-target
+
+  walk links
+    take entry
+
+    fork test, is-equal(import-path, entry.name)
+      hold
+        back
+          make some
+            make relative-deck-target
+              bind name, entry.name
+              bind directory, join-relative-directory(manifest-dir, entry.path)
+              bind subpath, ''
+
+    firm prefix, '{entry.name}/'
+
+    fork test, starts-with(import-path, prefix)
+      hold
+        firm rest, substring(import-path, rune-count(prefix), rune-count(import-path))
+
+        back
+          make some
+            make relative-deck-target
+              bind name, entry.name
+              bind directory, join-relative-directory(manifest-dir, entry.path)
+              bind subpath, rest
+
+  back make none
+
+# Wrap a module resolver with fallback resolution for relative
+# `link '../...'` entries declared in `manifest-dir`'s
+# `deck.term`.
+task with-relative-deck-links
+  take manifest-dir, like text
+  take links, like list, like relative-deck-link
+  take inner-resolve
+    like task
+      take path, like text
+      take from, like text
+      take how, like maybe, like load-how
+      like maybe, like source
+  take load-in-directory
+    like task
+      take directory, like text
+      take subpath, like text
+      take how, like maybe, like load-how
+      like maybe, like source
+  like task
+    take path, like text
+    take from, like text
+    take how, like maybe, like load-how
+    like maybe, like source
+
+  back
+    task
+      take path, like text
+      take from, like text
+      take how, like maybe, like load-how
+      like maybe, like source
+
+      sift inner-resolve(path, from, how)
+        case some
+          link found
+          back make some, found
+
+        case none
+          sift resolve-relative-deck-target(manifest-dir, links, path)
+            case some
+              link target
+              back load-in-directory(target.directory, target.subpath, how)
+            case none
+              back make none

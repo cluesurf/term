@@ -29,6 +29,7 @@ load @term/base/file/blocking
   find read, name read-file
   find exists, name path-exists
   find list, name list-dir
+  find write-path
 
 load @term/base/network/http
   find request, name http-request
@@ -42,6 +43,7 @@ load @term/base/text
   find rune-code-at
   find trim
   find trim-start
+  find contains
 
 load @term/base/list
   find list
@@ -64,6 +66,9 @@ load @term/base/json
   find array-item
   find as-text
   find field-text
+
+load @term/package/manifest/text
+  find stamp-relative-links-for-publish, name stamp-manifest-relative-links
 
 load ./lib/root
   find term-root
@@ -147,7 +152,7 @@ task first-word-after, mark private
 
   back substring(rest, 0, end)
 
-task angle-value-after, mark private
+task quoted-value-after, mark private
   take line, like text
   take prefix, like text
   like text
@@ -155,7 +160,18 @@ task angle-value-after, mark private
   fork test, not(starts-with(line, prefix))
     hold back ''
 
-  firm open, index-of(line, '\<', rune-count(prefix))
+  firm from, rune-count(prefix)
+  firm quote-open, index-of(line, '\'', from)
+
+  fork test, is-minimum(quote-open, 0)
+    hold
+      firm quote-close, index-of(line, '\'', add(quote-open, 1))
+
+      fork test, is-minimum(quote-close, 0)
+        hold
+          back substring(line, add(quote-open, 1), quote-close)
+
+  firm open, index-of(line, '\<', from)
 
   fork test, is-below(open, 0)
     hold back ''
@@ -166,6 +182,78 @@ task angle-value-after, mark private
     hold back ''
 
   back substring(line, add(open, 1), close)
+
+# Extract the relative path from `, link '...'` or
+# `, link('...')` on a single manifest `link` line; empty string
+# when none.
+task relative-link-path-on-line, mark private
+  take line, like text
+  like text
+
+  flex marker-at, index-of(line, ', link \'', 0)
+  flex offset, 8
+
+  fork test, is-below(marker-at, 0)
+    hold
+      save marker-at, index-of(line, ', link(\'', 0)
+      save offset, 8
+
+  fork test, is-below(marker-at, 0)
+    hold back ''
+
+  firm start, add(marker-at, offset)
+  firm close, index-of(line, '\'', start)
+
+  fork test, is-below(close, 0)
+    hold back ''
+
+  back substring(line, start, close)
+
+# Stamp every local `link @scope/name, link '../...'` in
+# `manifest-text` with its target deck's current `mark` version
+# for registry publishing, resolving any target deck not already
+# in `version-by-name` from disk.
+task stamp-relative-links-for-publish
+  take manifest-text, like text
+  take deck-dir, like text
+  take version-by-name
+    like hash
+      like text
+      like text
+  like text
+
+  flex merged
+    like hash
+      like text
+      like text
+    make hash
+
+  walk version-by-name.keys()
+    take key
+    merged.set key, version-by-name.get(key)
+
+  walk split(manifest-text, '\n')
+    take line
+    firm trimmed, trim-start(line)
+    fork test, starts-with(trimmed, 'link ')
+      hold
+        firm rel-path, relative-link-path-on-line(line)
+
+        fork test, is-unequal(rel-path, '')
+          hold
+            firm dep-name, first-word-after(trimmed, 'link ')
+
+            fork test, not(merged.has(dep-name))
+              hold
+                firm target-dir, path-join(deck-dir, rel-path)
+
+                fork test, has-deck-manifest(target-dir)
+                  hold
+                    firm dep-record, read-deck-record(target-dir)
+
+                    merged.set dep-name, dep-record.version
+
+  back stamp-manifest-relative-links(manifest-text, merged)
 
 task manifest-path-in, mark private
   take dir, like text
@@ -208,9 +296,12 @@ task read-deck-record, mark private
           hold
             save name, parsed-name
 
-    fork test, and(starts-with(line, '  mark '), is-equal(version, '0.0.0'))
+    fork test
+      and
+        starts-with(line, '  mark ')
+        is-equal(version, '0.0.0')
       hold
-        firm parsed-ver, angle-value-after(trimmed, 'mark ')
+        firm parsed-ver, quoted-value-after(trimmed, 'mark ')
 
         fork test, is-unequal(parsed-ver, '')
           hold
@@ -220,7 +311,10 @@ task read-deck-record, mark private
       hold
         firm dep, first-word-after(trimmed, 'link ')
 
-        fork test, and(is-unequal(dep, ''), not(list-contains(links, dep)))
+        fork test
+          and
+            is-unequal(dep, '')
+            not(list-contains(links, dep))
           hold
             links.push dep
 
@@ -504,10 +598,20 @@ task publish-decks-command, mark async
 
   firm wanted, parse-filter-set(filter)
   firm dirs, collect-deck-dirs(root)
+
   flex records, make list
+  flex version-by-name
+    like hash
+      like text
+      like text
+    make hash
+
   walk dirs
     take dir
-    records.push read-deck-record(dir)
+    firm rec, read-deck-record(dir)
+
+    records.push rec
+    version-by-name.set rec.name, rec.version
 
   firm sorted, sort-decks-topo(records)
   flex order, make list
@@ -515,7 +619,10 @@ task publish-decks-command, mark async
   walk sorted
     take rec
 
-    fork test, or(is-equal(wanted.length, 0), list-contains(wanted, rec.name))
+    fork test
+      or
+        is-equal(wanted.length, 0)
+        list-contains(wanted, rec.name)
       hold
         order.push rec
 
@@ -557,6 +664,16 @@ task publish-decks-command, mark async
     args.push term-bin
     args.push 'publish'
 
+    firm manifest-file, manifest-path-in(deck.dir)
+    firm original-manifest, read-file(manifest-file)
+    firm stamped-manifest
+      stamp-relative-links-for-publish(original-manifest, deck.dir, version-by-name)
+    firm needs-stamp, is-unequal(stamped-manifest, original-manifest)
+
+    fork test, needs-stamp
+      hold
+        write-path(manifest-file, stamped-manifest)
+
     flex code, 1
 
     fork
@@ -568,6 +685,10 @@ task publish-decks-command, mark async
       error 'term publish-decks: failed to run {zone-bin} for {deck.name}@{deck.version}'
 
       save code, 1
+
+    fork test, needs-stamp
+      hold
+        write-path(manifest-file, original-manifest)
 
     fork test, is-unequal(code, 0)
       hold
