@@ -1,0 +1,570 @@
+# Crash-safe atomic file writes via sibling staging file,
+# flush/fsync, optional pre-rename read-back verification,
+# optional backup creation, atomic rename, and optional parent
+# directory fsync across all four native backends.
+mark stable
+
+load @term/base/bytes
+  find byte-at-or
+  find from-text
+  find length, name bytes-length
+
+load @term/base/file/directory
+  find make, name directory-make
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/path
+  find directory, name path-directory
+  find file-name, name path-file-name
+  find join, name path-join
+
+load @term/base/result
+  find result
+
+load @term/base/uuid
+  find version4
+
+form atomic-write-options
+  link create-parent-directories, like boolean
+    fall false
+  link sync-parent-directory, like boolean
+    fall true
+  link verify-written-bytes, like boolean
+    fall false
+  link keep-backup, like boolean
+    fall false
+  link backup-suffix, like text
+    fall '.backup'
+  link staging-prefix, like text
+    fall '.atomic-'
+
+form atomic-write-report
+  link target-path, like text
+  link bytes-written, like number
+  link staging-path, like text
+  link backup-path, like maybe, head text
+  link verified, like boolean
+  link synced-parent-directory, like boolean
+
+form atomic-write-error
+  case invalid-path
+    link reason, like text
+  case staging-failed
+    link path, like text
+    link reason, like text
+  case sync-failed
+    link path, like text
+    link reason, like text
+  case rename-failed
+    link path, like text
+    link reason, like text
+  case verification-failed
+    link path, like text
+    link reason, like text
+  case backup-failed
+    link path, like text
+    link reason, like text
+
+  task describe
+    take self
+    like text
+
+    sift self
+      case invalid-path
+        back self.reason
+      case staging-failed
+        back '{self.path}: {self.reason}'
+      case sync-failed
+        back '{self.path}: {self.reason}'
+      case rename-failed
+        back '{self.path}: {self.reason}'
+      case verification-failed
+        back '{self.path}: {self.reason}'
+      case backup-failed
+        back '{self.path}: {self.reason}'
+
+# Write raw bytes to a newly created exclusive staging file and
+# fsync the file descriptor before closing. Returns empty string
+# on success or an error message on failure.
+bind atomic-write-and-sync-file
+  mark private
+  take path, like text
+  take payload, like bytes
+  like text
+
+  case node
+    role typescript
+      ((targetPath: string, rawBytes: Uint8Array): string => {
+        const fs = process.getBuiltinModule('node:fs')
+        let descriptor = -1
+        try {
+          descriptor = fs.openSync(targetPath, 'wx', 0o600)
+          let written = 0
+          while (written < rawBytes.length) {
+            const count = fs.writeSync(descriptor, rawBytes, written, rawBytes.length - written)
+            if (count <= 0) {
+              throw new Error('short write while flushing atomic staging file')
+            }
+            written += count
+          }
+          fs.fsyncSync(descriptor)
+          return ''
+        } catch (problem: unknown) {
+          return problem instanceof Error ? problem.message : String(problem)
+        } finally {
+          if (descriptor >= 0) {
+            try { fs.closeSync(descriptor) } catch {}
+          }
+        }
+      })({path}, {payload})
+  case rust
+    role rust
+      ({
+        use std::io::Write;
+        let __path = {path};
+        let __payload = {payload};
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&__path) {
+          Ok(mut __file) => match __file.write_all(&__payload).and_then(|_| __file.sync_all()) {
+            Ok(()) => String::new(),
+            Err(__err) => __err.to_string(),
+          },
+          Err(__err) => __err.to_string(),
+        }
+      })
+  case swift
+    load 'Foundation'
+    role swift
+      ({ () -> String in
+        let __path = {path}
+        let __payload = {payload}
+        let __fd = open(__path, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR)
+        if __fd < 0 { return String(cString: strerror(errno)) }
+        defer { close(__fd) }
+        let __ok = __payload.withUnsafeBytes { (__buf: UnsafeRawBufferPointer) -> Bool in
+          guard let __base = __buf.baseAddress else { return true }
+          var __offset = 0
+          while __offset < __buf.count {
+            let __n = write(__fd, __base.advanced(by: __offset), __buf.count - __offset)
+            if __n <= 0 { return false }
+            __offset += __n
+          }
+          return true
+        }
+        if !__ok { return String(cString: strerror(errno)) }
+        if fsync(__fd) != 0 { return String(cString: strerror(errno)) }
+        return ""
+      })()
+  case kotlin
+    role kotlin
+      kotlin.run {
+        try {
+          val __path = java.nio.file.Paths.get({path})
+          java.nio.channels.FileChannel.open(
+            __path,
+            java.nio.file.StandardOpenOption.CREATE_NEW,
+            java.nio.file.StandardOpenOption.WRITE
+          ).use { __channel ->
+            val __buffer = java.nio.ByteBuffer.wrap({payload})
+            while (__buffer.hasRemaining()) {
+              __channel.write(__buffer)
+            }
+            __channel.force(true)
+          }
+          ""
+        } catch (__err: Exception) {
+          __err.message ?: __err.toString()
+        }
+      }
+
+# Read raw bytes from `path` for backup or verification. Returns
+# empty bytes if unreadable.
+bind atomic-read-file-bytes
+  mark private
+  take path, like text
+  like bytes
+
+  case node
+    role typescript
+      ((targetPath: string): Uint8Array => {
+        const fs = process.getBuiltinModule('node:fs')
+        try {
+          return Uint8Array.from(fs.readFileSync(targetPath))
+        } catch {
+          return new Uint8Array(0)
+        }
+      })({path})
+  case rust
+    role rust
+      std::fs::read({path}).unwrap_or_default()
+  case swift
+    load 'Foundation'
+    role swift
+      (FileManager.default.contents(atPath: {path}) ?? Data())
+  case kotlin
+    role kotlin
+      (try { java.nio.file.Files.readAllBytes(java.nio.file.Paths.get({path})) } catch (_: Exception) { ByteArray(0) })
+
+# Check whether `path` exists synchronously on disk.
+bind atomic-path-exists
+  mark private
+  take path, like text
+  like boolean
+
+  case node
+    role typescript
+      process.getBuiltinModule('node:fs').existsSync({path})
+  case rust
+    role rust
+      std::path::Path::new(&({path})).exists()
+  case swift
+    load 'Foundation'
+    role swift
+      FileManager.default.fileExists(atPath: {path})
+  case kotlin
+    role kotlin
+      java.nio.file.Files.exists(java.nio.file.Paths.get({path}))
+
+# Atomically rename `source-path` onto `target-path`. Returns
+# empty string on success or an error message on failure.
+bind atomic-rename-path
+  mark private
+  take source-path, like text
+  take target-path, like text
+  like text
+
+  case node
+    role typescript
+      ((sourcePath: string, targetPath: string): string => {
+        const fs = process.getBuiltinModule('node:fs')
+        try {
+          fs.renameSync(sourcePath, targetPath)
+          return ''
+        } catch (problem: unknown) {
+          return problem instanceof Error ? problem.message : String(problem)
+        }
+      })({source-path}, {target-path})
+  case rust
+    role rust
+      match std::fs::rename({source-path}, {target-path}) {
+        Ok(()) => String::new(),
+        Err(__err) => __err.to_string(),
+      }
+  case swift
+    load 'Foundation'
+    role swift
+      ({ () -> String in
+        if rename({source-path}, {target-path}) == 0 { return "" }
+        return String(cString: strerror(errno))
+      })()
+  case kotlin
+    role kotlin
+      kotlin.run {
+        try {
+          java.nio.file.Files.move(
+            java.nio.file.Paths.get({source-path}),
+            java.nio.file.Paths.get({target-path}),
+            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            java.nio.file.StandardCopyOption.ATOMIC_MOVE
+          )
+          ""
+        } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+          try {
+            java.nio.file.Files.move(
+              java.nio.file.Paths.get({source-path}),
+              java.nio.file.Paths.get({target-path}),
+              java.nio.file.StandardCopyOption.REPLACE_EXISTING
+            )
+            ""
+          } catch (__err: Exception) {
+            __err.message ?: __err.toString()
+          }
+        } catch (__err: Exception) {
+          __err.message ?: __err.toString()
+        }
+      }
+
+# Best-effort fsync of a parent directory so the rename entry is
+# durable across power loss. Returns true when directory fsync
+# completed cleanly.
+bind atomic-fsync-directory
+  mark private
+  take directory-path, like text
+  like boolean
+
+  case node
+    role typescript
+      ((dirPath: string): boolean => {
+        const fs = process.getBuiltinModule('node:fs')
+        let descriptor = -1
+        try {
+          descriptor = fs.openSync(dirPath, 'r')
+          fs.fsyncSync(descriptor)
+          return true
+        } catch {
+          return false
+        } finally {
+          if (descriptor >= 0) {
+            try { fs.closeSync(descriptor) } catch {}
+          }
+        }
+      })({directory-path})
+  case rust
+    role rust
+      match std::fs::File::open({directory-path}) {
+        Ok(__dir) => __dir.sync_all().is_ok(),
+        Err(_) => false,
+      }
+  case swift
+    load 'Foundation'
+    role swift
+      ({ () -> Bool in
+        let __fd = open({directory-path}, O_RDONLY)
+        if __fd < 0 { return false }
+        defer { close(__fd) }
+        return fsync(__fd) == 0
+      })()
+  case kotlin
+    role kotlin
+      kotlin.run {
+        try {
+          java.nio.channels.FileChannel.open(
+            java.nio.file.Paths.get({directory-path}),
+            java.nio.file.StandardOpenOption.READ
+          ).use { __channel ->
+            __channel.force(true)
+          }
+          true
+        } catch (_: Exception) {
+          false
+        }
+      }
+
+# Quietly remove a leftover staging file after an aborted write.
+bind atomic-unlink-quiet
+  mark private
+  take path, like text
+  like void
+
+  case node
+    role typescript
+      ((targetPath: string): void => {
+        const fs = process.getBuiltinModule('node:fs')
+        try { fs.unlinkSync(targetPath) } catch {}
+      })({path})
+  case rust
+    role rust
+      { let _ = std::fs::remove_file({path}); }
+  case swift
+    load 'Foundation'
+    role swift
+      { _ = unlink({path}) }()
+  case kotlin
+    role kotlin
+      { try { java.nio.file.Files.deleteIfExists(java.nio.file.Paths.get({path})) } catch (_: Exception) {} }()
+
+task bytes-equal, mark private
+  take left, like bytes
+  take right, like bytes
+  like boolean
+
+  firm left-length, bytes-length(left)
+  firm right-length, bytes-length(right)
+
+  fork test
+    hook test, is-unequal(left-length, right-length)
+    hold back false
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, left-length)
+    hook hold
+      fork test
+        hook test, is-unequal(byte-at-or(left, index, 0), byte-at-or(right, index, 0))
+        hold back false
+
+      save index, add(index, 1)
+
+  back true
+
+# Atomically write `payload` bytes to `target-path` using a
+# sibling staging file, fsync, optional read-back verification,
+# optional backup preservation, atomic rename, and optional
+# parent-directory fsync.
+task write-atomic-bytes
+  take target-path, like text
+  take payload, like bytes
+  take options, like atomic-write-options
+    fall make atomic-write-options
+  like result
+    like atomic-write-report
+    like atomic-write-error
+
+  fork test
+    hook test, is-equal(target-path, '')
+    hold
+      back
+        make error
+          bind value
+            make atomic-write-error.invalid-path
+              bind reason, 'target path cannot be empty'
+
+  firm raw-parent, path-directory(target-path)
+  flex parent-directory, raw-parent
+
+  fork test
+    hook test, is-equal(parent-directory, '')
+    hold
+      save parent-directory, '.'
+
+  fork test
+    hook test, options.create-parent-directories
+    hold
+      directory-make(parent-directory)
+
+  flex recorded-backup, like maybe, head text
+    make none
+
+  fork test
+    hook test
+      and
+        options.keep-backup
+        atomic-path-exists(target-path)
+    hold
+      firm existing-bytes, atomic-read-file-bytes(target-path)
+      firm backup-target, '{target-path}{options.backup-suffix}'
+      firm backup-staging
+        path-join(parent-directory, '{options.staging-prefix}backup-{version4()}.tmp')
+      firm backup-write-error
+        atomic-write-and-sync-file(backup-staging, existing-bytes)
+
+      fork test
+        hook test, is-unequal(backup-write-error, '')
+        hold
+          atomic-unlink-quiet(backup-staging)
+
+          back
+            make error
+              bind value
+                make atomic-write-error.backup-failed
+                  bind path, backup-target
+                  bind reason, backup-write-error
+
+      firm backup-rename-error, atomic-rename-path(backup-staging, backup-target)
+
+      fork test
+        hook test, is-unequal(backup-rename-error, '')
+        hold
+          atomic-unlink-quiet(backup-staging)
+
+          back
+            make error
+              bind value
+                make atomic-write-error.backup-failed
+                  bind path, backup-target
+                  bind reason, backup-rename-error
+
+      firm backup-check, atomic-read-file-bytes(backup-target)
+
+      fork test
+        hook test, not(bytes-equal(existing-bytes, backup-check))
+        hold
+          back
+            make error
+              bind value
+                make atomic-write-error.backup-failed
+                  bind path, backup-target
+                  bind reason, 'backup content verification mismatch'
+
+      save recorded-backup, make some, bind value, backup-target
+
+  firm base-file-name, path-file-name(target-path)
+  firm staging-path
+    path-join parent-directory
+      '{options.staging-prefix}{base-file-name}.{version4()}.tmp'
+  firm stage-error, atomic-write-and-sync-file(staging-path, payload)
+
+  fork test
+    hook test, is-unequal(stage-error, '')
+    hold
+      atomic-unlink-quiet(staging-path)
+
+      back
+        make error
+          bind value
+            make atomic-write-error.staging-failed
+              bind path, staging-path
+              bind reason, stage-error
+
+  flex verified, false
+
+  fork test
+    hook test, options.verify-written-bytes
+    hold
+      firm staged-readback, atomic-read-file-bytes(staging-path)
+
+      fork test
+        hook test, not(bytes-equal(payload, staged-readback))
+        hold
+          atomic-unlink-quiet(staging-path)
+
+          back
+            make error
+              bind value
+                make atomic-write-error.verification-failed
+                  bind path, staging-path
+                  bind reason, 'staged file bytes did not match written payload'
+
+      save verified, true
+
+  firm rename-error, atomic-rename-path(staging-path, target-path)
+
+  fork test
+    hook test, is-unequal(rename-error, '')
+    hold
+      atomic-unlink-quiet(staging-path)
+
+      back
+        make error
+          bind value
+            make atomic-write-error.rename-failed
+              bind path, target-path
+              bind reason, rename-error
+
+  flex synced-parent, false
+
+  fork test
+    hook test, options.sync-parent-directory
+    hold
+      save synced-parent, atomic-fsync-directory(parent-directory)
+
+  back
+    make okay
+      bind value
+        make atomic-write-report
+          bind target-path, target-path
+          bind bytes-written, bytes-length(payload)
+          bind staging-path, staging-path
+          bind backup-path, recorded-backup
+          bind verified, verified
+          bind synced-parent-directory, synced-parent
+
+# Atomically write UTF-8 `content` text to `target-path` using
+# the same sibling staging, fsync, and rename guarantees as
+# `write-atomic-bytes`.
+task write-atomic-text
+  take target-path, like text
+  take content, like text
+  take options, like atomic-write-options
+    fall make atomic-write-options
+  like result
+    like atomic-write-report
+    like atomic-write-error
+
+  back
+    write-atomic-bytes
+      bind target-path, target-path
+      bind payload, from-text(content)
+      bind options, options

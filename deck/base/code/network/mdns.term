@@ -1,0 +1,592 @@
+# Multicast DNS (RFC 6762) and DNS-Based Service Discovery (RFC
+# 6763) wire packet encoder/decoder and platform UDP multicast
+# wrapper (224.0.0.251:5353).
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @term/base/byte-builder
+  find byte-builder
+  find make-byte-builder
+
+load @term/base/bytes
+  find bytes
+  find byte-at-or
+  find from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find to-text
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/list
+  find list
+
+load @term/base/native/{platform}/network/mdns
+  find native-mdns-query
+  find native-mdns-advertise
+
+load @term/base/network/doh
+  find decode-dns-response-packet
+  find doh-record
+  find encode-dns-name
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find index-of
+  find split
+  find starts-with
+  find substring
+  find to-lower-case
+
+load @term/base/text/number
+  find parse-integer
+
+form mdns-service
+  link instance-name, like text
+  link service-type, like text
+  link host-name, like text
+  link port, like number
+  link addresses, like list, like text
+  link txt-records
+    like hash
+      like text
+      like text
+  link time-to-live, like number, fall 120
+
+form mdns-query
+  link service-type, like text
+  link record-type, like number, fall 12
+  link unicast-response, like boolean, fall false
+
+task mdns-multicast-ipv4
+  like text
+
+  back '224.0.0.251'
+
+task mdns-multicast-ipv6
+  like text
+
+  back 'ff02::fb'
+
+task mdns-port
+  like number
+
+  back 5353
+
+# Encode an RFC 6762 mDNS query packet (transaction ID 0, flags
+# 0, optional QU unicast-response bit 0x8000 in QCLASS).
+task encode-mdns-query
+  take query, like mdns-query
+  like result, head bytes, head text
+
+  sift encode-dns-name(query.service-type)
+    case error
+      link value, name err
+      back make error, bind value, err
+
+    case okay
+      link value, name qname
+      firm builder, make-byte-builder()
+
+      # 12-byte mDNS query header: ID=0, Flags=0, QDCOUNT=1
+      builder.append-byte(0)
+      builder.append-byte(0)
+      builder.append-byte(0)
+      builder.append-byte(0)
+      builder.append-byte(0)
+      builder.append-byte(1)
+      builder.append-byte(0)
+      builder.append-byte(0)
+      builder.append-byte(0)
+      builder.append-byte(0)
+      builder.append-byte(0)
+      builder.append-byte(0)
+      builder.append(qname)
+      builder.append-byte(unsigned-shift-right(query.record-type, 8))
+      builder.append-byte(bitwise-and(query.record-type, 255))
+
+      flex qclass, 1
+
+      fork test
+        hook test, query.unicast-response
+        hold
+          save qclass, bitwise-or(qclass, 32768)
+
+      builder.append-byte(unsigned-shift-right(qclass, 8))
+      builder.append-byte(bitwise-and(qclass, 255))
+
+      back make okay, bind value, builder.finish()
+
+task append-uint16-be, mark private
+  take builder, like byte-builder
+  take value, like number
+  like void
+
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 8), 255))
+  builder.append-byte(bitwise-and(value, 255))
+
+task append-uint32-be, mark private
+  take builder, like byte-builder
+  take value, like number
+  like void
+
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 24), 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 16), 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 8), 255))
+  builder.append-byte(bitwise-and(value, 255))
+
+task encode-ipv4-bytes, mark private
+  take address, like text
+  like result, head bytes, head text
+
+  firm parts, split(address, '.')
+
+  fork test
+    hook test, is-unequal(parts.length, 4)
+    hold back make error, bind value, 'invalid IPv4 address'
+
+  firm builder, make-byte-builder()
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, 4)
+    hook hold
+      fork
+        mark unsafe
+        firm octet, parse-integer(parts.get(index), 10)
+        fork test
+          hook test, or(is-below(octet, 0), is-above(octet, 255))
+          hold
+            back make error, bind value, 'IPv4 octet out of range'
+        builder.append-byte(octet)
+
+      halt take
+        take failure
+        back make error, bind value, 'invalid IPv4 octet: {failure}'
+
+      save index, add(index, 1)
+
+  back make okay, bind value, builder.finish()
+
+task append-rr, mark private
+  take builder, like byte-builder
+  take owner-wire, like bytes
+  take record-type, like number
+  take record-class, like number
+  take ttl, like number
+  take rdata, like bytes
+  like void
+
+  builder.append(owner-wire)
+  append-uint16-be builder, record-type
+  append-uint16-be builder, record-class
+  append-uint32-be builder, ttl
+  append-uint16-be builder, bytes-length(rdata)
+  builder.append(rdata)
+
+# Encode an RFC 6762 / RFC 6763 DNS-SD mDNS announcement packet
+# carrying PTR, SRV, TXT, and A records for `service`.
+task encode-mdns-announcement
+  take service, like mdns-service
+  like result, head bytes, head text
+
+  firm full-instance, '{service.instance-name}.{service.service-type}'
+
+  sift encode-dns-name(service.service-type)
+    case error
+      link value, name err
+      back make error, bind value, err
+
+    case okay
+      link value, name service-wire
+
+      sift encode-dns-name(full-instance)
+        case error
+          link value, name err
+          back make error, bind value, err
+
+        case okay
+          link value, name instance-wire
+
+          sift encode-dns-name(service.host-name)
+            case error
+              link value, name err
+              back make error, bind value, err
+
+            case okay
+              link value, name host-wire
+
+              # Build SRV rdata: priority=0, weight=0, port,
+              # target
+              firm srv-builder, make-byte-builder()
+
+              append-uint16-be srv-builder, 0
+              append-uint16-be srv-builder, 0
+              append-uint16-be srv-builder, service.port
+              srv-builder.append(host-wire)
+
+              firm srv-rdata, srv-builder.finish()
+
+              # Build TXT rdata: length-prefixed key=value
+              # strings
+              firm txt-builder, make-byte-builder()
+              firm txt-keys, keys(service.txt-records)
+
+              fork test
+                hook test, is-equal(txt-keys.length, 0)
+                hold
+                  txt-builder.append-byte(0)
+                miss
+                  walk txt-keys
+                    take key, like text
+                    firm val, service.txt-records.get(key)
+                    firm entry-bytes, from-text('{key}={val}')
+                    firm entry-len, bytes-length(entry-bytes)
+
+                    fork test
+                      hook test, is-maximum(entry-len, 255)
+                      hold
+                        txt-builder.append-byte(entry-len)
+                        txt-builder.append(entry-bytes)
+
+              firm txt-rdata, txt-builder.finish()
+
+              # Encode valid IPv4 A records
+              flex a-records, like list, like bytes
+                make list
+
+              walk service.addresses
+                take addr, like text
+
+                sift encode-ipv4-bytes(addr)
+                  case okay
+                    link value, name ipv4-bytes
+                    a-records.push(ipv4-bytes)
+                  case error
+                    firm skipped, 0
+
+              firm answer-count, add(3, a-records.length)
+              firm packet, make-byte-builder()
+
+              # 12-byte mDNS response header: ID=0, Flags=0x8400
+              # (QR+AA)
+              append-uint16-be packet, 0
+              append-uint16-be packet, 33792
+              append-uint16-be packet, 0
+              append-uint16-be packet, answer-count
+              append-uint16-be packet, 0
+              append-uint16-be packet, 0
+
+              # PTR record (class IN = 1)
+              append-rr
+                bind builder, packet
+                bind owner-wire, service-wire
+                bind record-type, 12
+                bind record-class, 1
+                bind ttl, service.time-to-live
+                bind rdata, instance-wire
+
+              # SRV record (class IN + cache-flush 0x8001)
+              append-rr
+                bind builder, packet
+                bind owner-wire, instance-wire
+                bind record-type, 33
+                bind record-class, 32769
+                bind ttl, service.time-to-live
+                bind rdata, srv-rdata
+
+              # TXT record (class IN + cache-flush 0x8001)
+              append-rr
+                bind builder, packet
+                bind owner-wire, instance-wire
+                bind record-type, 16
+                bind record-class, 32769
+                bind ttl, service.time-to-live
+                bind rdata, txt-rdata
+
+              # A records
+              walk a-records
+                take ipv4-bytes, like bytes
+                append-rr
+                  bind builder, packet
+                  bind owner-wire, host-wire
+                  bind record-type, 1
+                  bind record-class, 32769
+                  bind ttl, service.time-to-live
+                  bind rdata, ipv4-bytes
+
+              back make okay, bind value, packet.finish()
+
+task parse-txt-key-values, mark private
+  take raw-data, like bytes
+  like hash
+    like text
+    like text
+
+  flex out
+    like hash
+      like text
+      like text
+    make hash
+  firm total, bytes-length(raw-data)
+  flex cursor, 0
+
+  walk test
+    hook test, is-below(cursor, total)
+    hook hold
+      firm entry-len, byte-at-or(raw-data, cursor, 0)
+      firm start, add(cursor, 1)
+      firm end, add(start, entry-len)
+
+      fork test
+        hook test, is-above(end, total)
+        hold back out
+
+      fork test
+        hook test, is-above(entry-len, 0)
+        hold
+          firm entry, to-text(bytes-slice(raw-data, start, end))
+          firm eq-index, index-of(entry, '=')
+
+          fork test
+            hook test, is-minimum(eq-index, 0)
+            hold
+              out.set substring(entry, 0, eq-index)
+                substring(entry, add(eq-index, 1), entry.length)
+            miss
+              out.set(entry, '')
+
+      save cursor, end
+
+  back out
+
+# Decode an RFC 6762 / RFC 6763 mDNS response packet by
+# correlating PTR, SRV, TXT, A, and AAAA records into typed
+# `mdns-service` entries.
+task decode-mdns-answer
+  take packet, like bytes
+  like result
+    like list, like mdns-service
+    like text
+
+  sift decode-dns-response-packet(packet)
+    case error
+      link value, name err
+      back make error, bind value, err
+
+    case okay
+      link value, name decoded
+      flex all-records, like list, like doh-record
+        make list
+
+      walk decoded.answers
+        take rec, like doh-record
+        all-records.push(rec)
+
+      walk decoded.additionals
+        take rec, like doh-record
+        all-records.push(rec)
+
+      # Collect A / AAAA records indexed by lowercased host
+      # name.
+      flex host-addresses
+        like hash
+          like text
+          like list, like text
+        make hash
+
+      walk all-records
+        take rec, like doh-record
+
+        fork test
+          hook test
+            or
+              is-equal(rec.record-type, 1)
+              is-equal(rec.record-type, 28)
+          hold
+            firm key, to-lower-case(rec.name)
+
+            fork test
+              hook test, host-addresses.has(key)
+              hold
+                firm existing, host-addresses.get(key)
+
+                existing.push(rec.data)
+              miss
+                flex fresh, like list, like text
+                  make list
+
+                fresh.push(rec.data)
+                host-addresses.set(key, fresh)
+
+      # Collect TXT records indexed by lowercased full instance
+      # name.
+      flex txt-by-instance
+        like hash
+          like text
+          like hash
+            like text
+            like text
+        make hash
+
+      walk all-records
+        take rec, like doh-record
+
+        fork test
+          hook test, is-equal(rec.record-type, 16)
+          hold
+            txt-by-instance.set to-lower-case(rec.name)
+              parse-txt-key-values(rec.raw-data)
+
+      # Collect PTR mappings (full instance -> service type).
+      flex ptr-service-types
+        like hash
+          like text
+          like text
+        make hash
+
+      walk all-records
+        take rec, like doh-record
+
+        fork test
+          hook test, is-equal(rec.record-type, 12)
+          hold
+            ptr-service-types.set(to-lower-case(rec.data), rec.name)
+
+      # Assemble services from SRV records.
+      flex services, like list, like mdns-service
+        make list
+
+      walk all-records
+        take rec, like doh-record
+
+        fork test
+          hook test, is-equal(rec.record-type, 33)
+          hold
+            firm parts, split(rec.data, ' ')
+
+            fork test
+              hook test, is-minimum(parts.length, 4)
+              hold
+                firm port, parse-integer(parts.get(2), 10)
+                firm target-host, parts.get(3)
+                firm instance-key, to-lower-case(rec.name)
+                flex service-type, ''
+
+                fork test
+                  hook test, ptr-service-types.has(instance-key)
+                  hold
+                    save service-type, ptr-service-types.get(instance-key)
+
+                flex instance-name, rec.name
+                firm dot-index, index-of(rec.name, '.')
+
+                fork test
+                  hook test, is-above(dot-index, 0)
+                  hold
+                    save instance-name, substring(rec.name, 0, dot-index)
+
+                    fork test
+                      hook test, is-equal(service-type, '')
+                      hold
+                        save service-type
+                          substring(rec.name, add(dot-index, 1), rec.name.length)
+
+                flex addresses, like list, like text
+                  make list
+                firm host-key, to-lower-case(target-host)
+
+                fork test
+                  hook test, host-addresses.has(host-key)
+                  hold
+                    save addresses, host-addresses.get(host-key)
+
+                flex txt-map
+                  like hash
+                    like text
+                    like text
+                  make hash
+
+                fork test
+                  hook test, txt-by-instance.has(instance-key)
+                  hold
+                    save txt-map, txt-by-instance.get(instance-key)
+
+                services.push
+                  make mdns-service
+                    bind instance-name, instance-name
+                    bind service-type, service-type
+                    bind host-name, target-host
+                    bind port, port
+                    bind addresses, addresses
+                    bind txt-records, txt-map
+                    bind time-to-live, rec.time-to-live
+
+      back make okay, bind value, services
+
+# Browse the local link for DNS-SD services matching
+# `service-type` (e.g. `_http._tcp.local`) over UDP multicast
+# 224.0.0.251:5353.
+task browse-mdns-services, mark async
+  take service-type, like text
+  take timeout-milliseconds, like number, fall 1000
+  like result
+    like list, like mdns-service
+    like text
+
+  firm query
+    make mdns-query
+      bind service-type, service-type
+      bind record-type, 12
+      bind unicast-response, false
+
+  sift encode-mdns-query(query)
+    case error
+      link value, name err
+      back make error, bind value, err
+
+    case okay
+      link value, name wire-query
+      firm raw-packets, native-mdns-query(wire-query, timeout-milliseconds, wait true)
+      flex discovered, like list, like mdns-service
+        make list
+
+      walk raw-packets
+        take raw-packet, like bytes
+
+        sift decode-mdns-answer(raw-packet)
+          case okay
+            link value, name found
+
+            walk found
+              take item, like mdns-service
+              discovered.push(item)
+          case error
+            firm ignored, 0
+
+      back make okay, bind value, discovered
+
+# Broadcast an unsolicited RFC 6762 mDNS service announcement
+# onto 224.0.0.251:5353.
+task advertise-mdns-service, mark async
+  take service, like mdns-service
+  like result, head boolean, head text
+
+  sift encode-mdns-announcement(service)
+    case error
+      link value, name err
+      back make error, bind value, err
+    case okay
+      link value, name wire-packet
+      firm sent, native-mdns-advertise(wire-packet, wait true)
+
+      back make okay, bind value, sent

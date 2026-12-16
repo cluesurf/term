@@ -1,0 +1,465 @@
+# Native-accelerated Fast Fourier Transform kernels for
+# `@term/math`. Routes arbitrary-length complex FFTs through
+# split-plane Float64Array radix-2 Cooley-Tukey + Bluestein
+# chirp-z kernels on Node/Browser, `rustfft::FftPlanner::<f64>`
+# (AVX2/NEON SIMD) on Rust, Apple Accelerate
+# `vDSP_DFT_zop_CreateSetupD` + Bluestein on Swift, and
+# split-plane DoubleArray radix-2 + Bluestein kernels on
+# Kotlin/JVM. Internal: reached only through
+# `@term/math/signal/fourier`.
+mark unstable
+
+load @term/base/list
+  find list
+
+# Packed split-plane output: [real[0..n], imaginary[0..n]].
+# Forward computes sum_j x_j exp(-2 pi i j k / n); inverse
+# computes (1 / n) sum_j x_j exp(+2 pi i j k / n).
+bind host-fft
+  mark private
+  take real-parts, like list, like float
+  take imaginary-parts, like list, like float
+  take is-inverse, like boolean
+  like list, like float
+
+  case node
+    role typescript
+      ((reList: number[], imList: number[], inverse: boolean): number[] => {
+        const n = reList.length
+        if (n === 0) return []
+        if (n === 1) return [reList[0], imList[0]]
+        const fftRadix2 = (re: Float64Array, im: Float64Array, inv: boolean): void => {
+          const len = re.length
+          let j = 0
+          for (let i = 1; i < len; i++) {
+            let bit = len >> 1
+            while ((j & bit) !== 0) {
+              j ^= bit
+              bit >>= 1
+            }
+            j ^= bit
+            if (i < j) {
+              const tr = re[i]; re[i] = re[j]; re[j] = tr
+              const ti = im[i]; im[i] = im[j]; im[j] = ti
+            }
+          }
+          const sign = inv ? 1 : -1
+          for (let size = 2; size <= len; size <<= 1) {
+            const half = size >> 1
+            const angle = sign * (2 * Math.PI / size)
+            const wStepR = Math.cos(angle)
+            const wStepI = Math.sin(angle)
+            for (let start = 0; start < len; start += size) {
+              let wr = 1
+              let wi = 0
+              for (let k = 0; k < half; k++) {
+                const even = start + k
+                const odd = even + half
+                const vr = re[odd] * wr - im[odd] * wi
+                const vi = re[odd] * wi + im[odd] * wr
+                re[odd] = re[even] - vr
+                im[odd] = im[even] - vi
+                re[even] += vr
+                im[even] += vi
+                const nextWr = wr * wStepR - wi * wStepI
+                wi = wr * wStepI + wi * wStepR
+                wr = nextWr
+              }
+            }
+          }
+          if (inv) {
+            const invLen = 1 / len
+            for (let i = 0; i < len; i++) {
+              re[i] *= invLen
+              im[i] *= invLen
+            }
+          }
+        }
+        if ((n & (n - 1)) === 0) {
+          const re = Float64Array.from(reList)
+          const im = Float64Array.from(imList)
+          fftRadix2(re, im, inverse)
+          const out = new Float64Array(2 * n)
+          out.set(re, 0)
+          out.set(im, n)
+          return Array.from(out)
+        }
+        let m = 1
+        while (m < 2 * n - 1) m <<= 1
+        const chirpR = new Float64Array(n)
+        const chirpI = new Float64Array(n)
+        const sign = inverse ? 1 : -1
+        const twoN = 2 * n
+        for (let k = 0; k < n; k++) {
+          const rem = (k * k) % twoN
+          const theta = sign * Math.PI * rem / n
+          chirpR[k] = Math.cos(theta)
+          chirpI[k] = Math.sin(theta)
+        }
+        const aR = new Float64Array(m)
+        const aI = new Float64Array(m)
+        for (let k = 0; k < n; k++) {
+          aR[k] = reList[k] * chirpR[k] - imList[k] * chirpI[k]
+          aI[k] = reList[k] * chirpI[k] + imList[k] * chirpR[k]
+        }
+        const bR = new Float64Array(m)
+        const bI = new Float64Array(m)
+        bR[0] = chirpR[0]
+        bI[0] = -chirpI[0]
+        for (let k = 1; k < n; k++) {
+          bR[k] = chirpR[k]
+          bI[k] = -chirpI[k]
+          bR[m - k] = chirpR[k]
+          bI[m - k] = -chirpI[k]
+        }
+        fftRadix2(aR, aI, false)
+        fftRadix2(bR, bI, false)
+        for (let k = 0; k < m; k++) {
+          const tr = aR[k] * bR[k] - aI[k] * bI[k]
+          const ti = aR[k] * bI[k] + aI[k] * bR[k]
+          aR[k] = tr
+          aI[k] = ti
+        }
+        fftRadix2(aR, aI, true)
+        const scale = inverse ? 1 / n : 1
+        const out = new Float64Array(2 * n)
+        for (let k = 0; k < n; k++) {
+          out[k] = (aR[k] * chirpR[k] - aI[k] * chirpI[k]) * scale
+          out[n + k] = (aR[k] * chirpI[k] + aI[k] * chirpR[k]) * scale
+        }
+        return Array.from(out)
+      })({real-parts}, {imaginary-parts}, {is-inverse})
+  case browser
+    role typescript
+      ((reList: number[], imList: number[], inverse: boolean): number[] => {
+        const n = reList.length
+        if (n === 0) return []
+        if (n === 1) return [reList[0], imList[0]]
+        const fftRadix2 = (re: Float64Array, im: Float64Array, inv: boolean): void => {
+          const len = re.length
+          let j = 0
+          for (let i = 1; i < len; i++) {
+            let bit = len >> 1
+            while ((j & bit) !== 0) {
+              j ^= bit
+              bit >>= 1
+            }
+            j ^= bit
+            if (i < j) {
+              const tr = re[i]; re[i] = re[j]; re[j] = tr
+              const ti = im[i]; im[i] = im[j]; im[j] = ti
+            }
+          }
+          const sign = inv ? 1 : -1
+          for (let size = 2; size <= len; size <<= 1) {
+            const half = size >> 1
+            const angle = sign * (2 * Math.PI / size)
+            const wStepR = Math.cos(angle)
+            const wStepI = Math.sin(angle)
+            for (let start = 0; start < len; start += size) {
+              let wr = 1
+              let wi = 0
+              for (let k = 0; k < half; k++) {
+                const even = start + k
+                const odd = even + half
+                const vr = re[odd] * wr - im[odd] * wi
+                const vi = re[odd] * wi + im[odd] * wr
+                re[odd] = re[even] - vr
+                im[odd] = im[even] - vi
+                re[even] += vr
+                im[even] += vi
+                const nextWr = wr * wStepR - wi * wStepI
+                wi = wr * wStepI + wi * wStepR
+                wr = nextWr
+              }
+            }
+          }
+          if (inv) {
+            const invLen = 1 / len
+            for (let i = 0; i < len; i++) {
+              re[i] *= invLen
+              im[i] *= invLen
+            }
+          }
+        }
+        if ((n & (n - 1)) === 0) {
+          const re = Float64Array.from(reList)
+          const im = Float64Array.from(imList)
+          fftRadix2(re, im, inverse)
+          const out = new Float64Array(2 * n)
+          out.set(re, 0)
+          out.set(im, n)
+          return Array.from(out)
+        }
+        let m = 1
+        while (m < 2 * n - 1) m <<= 1
+        const chirpR = new Float64Array(n)
+        const chirpI = new Float64Array(n)
+        const sign = inverse ? 1 : -1
+        const twoN = 2 * n
+        for (let k = 0; k < n; k++) {
+          const rem = (k * k) % twoN
+          const theta = sign * Math.PI * rem / n
+          chirpR[k] = Math.cos(theta)
+          chirpI[k] = Math.sin(theta)
+        }
+        const aR = new Float64Array(m)
+        const aI = new Float64Array(m)
+        for (let k = 0; k < n; k++) {
+          aR[k] = reList[k] * chirpR[k] - imList[k] * chirpI[k]
+          aI[k] = reList[k] * chirpI[k] + imList[k] * chirpR[k]
+        }
+        const bR = new Float64Array(m)
+        const bI = new Float64Array(m)
+        bR[0] = chirpR[0]
+        bI[0] = -chirpI[0]
+        for (let k = 1; k < n; k++) {
+          bR[k] = chirpR[k]
+          bI[k] = -chirpI[k]
+          bR[m - k] = chirpR[k]
+          bI[m - k] = -chirpI[k]
+        }
+        fftRadix2(aR, aI, false)
+        fftRadix2(bR, bI, false)
+        for (let k = 0; k < m; k++) {
+          const tr = aR[k] * bR[k] - aI[k] * bI[k]
+          const ti = aR[k] * bI[k] + aI[k] * bR[k]
+          aR[k] = tr
+          aI[k] = ti
+        }
+        fftRadix2(aR, aI, true)
+        const scale = inverse ? 1 / n : 1
+        const out = new Float64Array(2 * n)
+        for (let k = 0; k < n; k++) {
+          out[k] = (aR[k] * chirpR[k] - aI[k] * chirpI[k]) * scale
+          out[n + k] = (aR[k] * chirpI[k] + aI[k] * chirpR[k]) * scale
+        }
+        return Array.from(out)
+      })({real-parts}, {imaginary-parts}, {is-inverse})
+  case rust
+    role rust
+      {
+        let re_vec = {real-parts}.borrow();
+        let im_vec = {imaginary-parts}.borrow();
+        let inv = {is-inverse};
+        let n = re_vec.len();
+        if n == 0 {
+          std::rc::Rc::new(std::cell::RefCell::new(Vec::<f64>::new()))
+        } else {
+          let mut planner = rustfft::FftPlanner::<f64>::new();
+          let fft = if inv { planner.plan_fft_inverse(n) } else { planner.plan_fft_forward(n) };
+          let mut buffer: Vec<rustfft::num_complex::Complex<f64>> = (0..n)
+            .map(|i| rustfft::num_complex::Complex::new(re_vec[i], im_vec[i]))
+            .collect();
+          fft.process(&mut buffer);
+          let scale = if inv { 1.0_f64 / (n as f64) } else { 1.0_f64 };
+          let mut out = Vec::with_capacity(2 * n);
+          for c in &buffer { out.push(c.re * scale); }
+          for c in &buffer { out.push(c.im * scale); }
+          std::rc::Rc::new(std::cell::RefCell::new(out))
+        }
+      }
+  case swift
+    load 'Accelerate'
+    role swift
+      ({ () -> SeedList<Double> in
+        let reSrc = ({real-parts}).data
+        let imSrc = ({imaginary-parts}).data
+        let inv = ({is-inverse})
+        let n = reSrc.count
+        if n == 0 { return SeedList<Double>([]) }
+        if n == 1 { return SeedList<Double>([reSrc[0], imSrc[0]]) }
+        let dir: vDSP_DFT_Direction = inv ? .INVERSE : .FORWARD
+        if let setup = vDSP_DFT_zop_CreateSetupD(nil, vDSP_Length(n), dir) {
+          var outRe = Array(repeating: 0.0, count: n)
+          var outIm = Array(repeating: 0.0, count: n)
+          vDSP_DFT_ExecuteD(setup, reSrc, imSrc, &outRe, &outIm)
+          vDSP_DFT_DestroySetupD(setup)
+          if inv {
+            var invN = 1.0 / Double(n)
+            vDSP_vsmulD(outRe, 1, &invN, &outRe, 1, vDSP_Length(n))
+            vDSP_vsmulD(outIm, 1, &invN, &outIm, 1, vDSP_Length(n))
+          }
+          var out = Array(repeating: 0.0, count: 2 * n)
+          for i in 0..<n {
+            out[i] = outRe[i]
+            out[n + i] = outIm[i]
+          }
+          return SeedList<Double>(out)
+        }
+        var m = 1
+        while m < 2 * n - 1 { m <<= 1 }
+        let sign = inv ? 1.0 : -1.0
+        var chirpR = Array(repeating: 0.0, count: n)
+        var chirpI = Array(repeating: 0.0, count: n)
+        let twoN = 2 * n
+        for k in 0..<n {
+          let theta = sign * Double.pi * Double((k * k) % twoN) / Double(n)
+          chirpR[k] = Foundation.cos(theta)
+          chirpI[k] = Foundation.sin(theta)
+        }
+        var aR = Array(repeating: 0.0, count: m)
+        var aI = Array(repeating: 0.0, count: m)
+        for k in 0..<n {
+          aR[k] = reSrc[k] * chirpR[k] - imSrc[k] * chirpI[k]
+          aI[k] = reSrc[k] * chirpI[k] + imSrc[k] * chirpR[k]
+        }
+        var bR = Array(repeating: 0.0, count: m)
+        var bI = Array(repeating: 0.0, count: m)
+        bR[0] = chirpR[0]
+        bI[0] = -chirpI[0]
+        for k in 1..<n {
+          bR[k] = chirpR[k]
+          bI[k] = -chirpI[k]
+          bR[m - k] = chirpR[k]
+          bI[m - k] = -chirpI[k]
+        }
+        let fwdSetup = vDSP_DFT_zop_CreateSetupD(nil, vDSP_Length(m), .FORWARD)!
+        let invSetup = vDSP_DFT_zop_CreateSetupD(nil, vDSP_Length(m), .INVERSE)!
+        var faR = Array(repeating: 0.0, count: m)
+        var faI = Array(repeating: 0.0, count: m)
+        var fbR = Array(repeating: 0.0, count: m)
+        var fbI = Array(repeating: 0.0, count: m)
+        vDSP_DFT_ExecuteD(fwdSetup, aR, aI, &faR, &faI)
+        vDSP_DFT_ExecuteD(fwdSetup, bR, bI, &fbR, &fbI)
+        var prodR = Array(repeating: 0.0, count: m)
+        var prodI = Array(repeating: 0.0, count: m)
+        for k in 0..<m {
+          prodR[k] = faR[k] * fbR[k] - faI[k] * fbI[k]
+          prodI[k] = faR[k] * fbI[k] + faI[k] * fbR[k]
+        }
+        var convR = Array(repeating: 0.0, count: m)
+        var convI = Array(repeating: 0.0, count: m)
+        vDSP_DFT_ExecuteD(invSetup, prodR, prodI, &convR, &convI)
+        vDSP_DFT_DestroySetupD(fwdSetup)
+        vDSP_DFT_DestroySetupD(invSetup)
+        let scale = (inv ? 1.0 / Double(n) : 1.0) / Double(m)
+        var out = Array(repeating: 0.0, count: 2 * n)
+        for k in 0..<n {
+          out[k] = (convR[k] * chirpR[k] - convI[k] * chirpI[k]) * scale
+          out[n + k] = (convR[k] * chirpI[k] + convI[k] * chirpR[k]) * scale
+        }
+        return SeedList<Double>(out)
+      })()
+  case kotlin
+    role kotlin
+      run {
+        val reSrc = ({real-parts}).toDoubleArray()
+        val imSrc = ({imaginary-parts}).toDoubleArray()
+        val inverse = ({is-inverse})
+        val n = reSrc.size
+        if (n == 0) return@run mutableListOf<Double>()
+        if (n == 1) return@run mutableListOf(reSrc[0], imSrc[0])
+        fun fftRadix2(re: DoubleArray, im: DoubleArray, inv: Boolean) {
+          val len = re.size
+          var j = 0
+          for (i in 1 until len) {
+            var bit = len shr 1
+            while ((j and bit) != 0) {
+              j = j xor bit
+              bit = bit shr 1
+            }
+            j = j xor bit
+            if (i < j) {
+              val tr = re[i]; re[i] = re[j]; re[j] = tr
+              val ti = im[i]; im[i] = im[j]; im[j] = ti
+            }
+          }
+          val sign = if (inv) 1.0 else -1.0
+          var size = 2
+          while (size <= len) {
+            val half = size shr 1
+            val angle = sign * (2.0 * kotlin.math.PI / size.toDouble())
+            val wStepR = kotlin.math.cos(angle)
+            val wStepI = kotlin.math.sin(angle)
+            var start = 0
+            while (start < len) {
+              var wr = 1.0
+              var wi = 0.0
+              for (k in 0 until half) {
+                val even = start + k
+                val odd = even + half
+                val vr = re[odd] * wr - im[odd] * wi
+                val vi = re[odd] * wi + im[odd] * wr
+                re[odd] = re[even] - vr
+                im[odd] = im[even] - vi
+                re[even] += vr
+                im[even] += vi
+                val nextWr = wr * wStepR - wi * wStepI
+                wi = wr * wStepI + wi * wStepR
+                wr = nextWr
+              }
+              start += size
+            }
+            size = size shl 1
+          }
+          if (inv) {
+            val invLen = 1.0 / len.toDouble()
+            for (i in 0 until len) {
+              re[i] *= invLen
+              im[i] *= invLen
+            }
+          }
+        }
+        if ((n and (n - 1)) == 0) {
+          val re = reSrc.copyOf()
+          val im = imSrc.copyOf()
+          fftRadix2(re, im, inverse)
+          val out = DoubleArray(2 * n)
+          System.arraycopy(re, 0, out, 0, n)
+          System.arraycopy(im, 0, out, n, n)
+          return@run out.toMutableList()
+        }
+        var m = 1
+        while (m < 2 * n - 1) m = m shl 1
+        val chirpR = DoubleArray(n)
+        val chirpI = DoubleArray(n)
+        val sign = if (inverse) 1.0 else -1.0
+        val twoN = 2 * n
+        for (k in 0 until n) {
+          val rem = (k.toLong() * k.toLong()) % twoN.toLong()
+          val theta = sign * kotlin.math.PI * rem.toDouble() / n.toDouble()
+          chirpR[k] = kotlin.math.cos(theta)
+          chirpI[k] = kotlin.math.sin(theta)
+        }
+        val aR = DoubleArray(m)
+        val aI = DoubleArray(m)
+        for (k in 0 until n) {
+          aR[k] = reSrc[k] * chirpR[k] - imSrc[k] * chirpI[k]
+          aI[k] = reSrc[k] * chirpI[k] + imSrc[k] * chirpR[k]
+        }
+        val bR = DoubleArray(m)
+        val bI = DoubleArray(m)
+        bR[0] = chirpR[0]
+        bI[0] = -chirpI[0]
+        for (k in 1 until n) {
+          bR[k] = chirpR[k]
+          bI[k] = -chirpI[k]
+          bR[m - k] = chirpR[k]
+          bI[m - k] = -chirpI[k]
+        }
+        fftRadix2(aR, aI, false)
+        fftRadix2(bR, bI, false)
+        for (k in 0 until m) {
+          val tr = aR[k] * bR[k] - aI[k] * bI[k]
+          val ti = aR[k] * bI[k] + aI[k] * bR[k]
+          aR[k] = tr
+          aI[k] = ti
+        }
+        fftRadix2(aR, aI, true)
+        val scale = if (inverse) 1.0 / n.toDouble() else 1.0
+        val out = DoubleArray(2 * n)
+        for (k in 0 until n) {
+          out[k] = (aR[k] * chirpR[k] - aI[k] * chirpI[k]) * scale
+          out[n + k] = (aR[k] * chirpI[k] + aI[k] * chirpR[k]) * scale
+        }
+        out.toMutableList()
+      }
+
+task native-fft
+  take real-parts, like list, like float
+  take imaginary-parts, like list, like float
+  take is-inverse, like boolean
+  like list, like float
+
+  back host-fft(real-parts, imaginary-parts, is-inverse)

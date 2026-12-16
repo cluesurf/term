@@ -1,0 +1,632 @@
+# Domain-separated RFC 6962 / RFC 9162 SHA-256 Merkle tree built
+# over `@term/base/cryptography/digest`. Leaf hashes use the
+# `0x00` domain prefix and internal nodes use the `0x01` domain
+# prefix to eliminate second-preimage attacks between leaves and
+# internal nodes.
+mark stable
+
+load @term/base/native/{platform}/cryptography/digest
+  find digest-sha256-bytes-text
+
+load @term/base/cryptography/hmac
+  find is-equal-secret
+
+load @term/base/bytes
+  find bytes
+  find from-text
+  find from-hex
+  find length, name bytes-length
+  find concat, name bytes-concat
+
+load @term/base/list
+  find list
+
+load @term/base/result
+  find result
+
+form merkle-error
+  case index-out-of-bounds
+    link message, like text
+  case invalid-size
+    link message, like text
+
+form merkle-tree
+  link leaf-hashes, like list, like bytes
+  link root-hash, like bytes
+  link leaf-count, like number
+
+form merkle-proof
+  link leaf-index, like number
+  link tree-size, like number
+  link leaf-hash, like bytes
+  link audit-path, like list, like bytes
+
+form merkle-consistency-proof
+  link first-size, like number
+  link second-size, like number
+  link proof-hashes, like list, like bytes
+
+# Floor division by 2 exact across IEEE-754 numbers and 64-bit
+# integers.
+task half-floor, mark private
+  take value, like number
+  like number
+
+  back divide(subtract(value, modulo(value, 2)), 2)
+
+# True when `value` is a positive power of two (1, 2, 4, 8,
+# ...).
+task is-power-of-two, mark private
+  take value, like number
+  like boolean
+
+  fork test
+    hook test, is-maximum(value, 0)
+    hold back false
+
+  flex current, value
+  flex guard, 0
+
+  walk test
+    hook test, is-below(guard, 64)
+    hook hold
+      fork test
+        hook test, is-maximum(current, 1)
+        hold back true
+      fork test
+        hook test, is-unequal(modulo(current, 2), 0)
+        hold back false
+
+      save current, half-floor(current)
+      save guard, add(guard, 1)
+
+  back is-equal(current, 1)
+
+# Largest power of two strictly less than `count` (requires
+# `count >= 2`).
+task largest-power-of-two-below, mark private
+  take count, like number
+  like number
+
+  flex split, 1
+  flex guard, 0
+
+  walk test
+    hook test, is-below(guard, 64)
+    hook hold
+      fork test
+        hook test, is-minimum(multiply(split, 2), count)
+        hold back split
+
+      save split, multiply(split, 2)
+      save guard, add(guard, 1)
+
+  back split
+
+# Synchronous 32-byte SHA-256 digest helper over the native
+# digest backend.
+task sha256-raw, mark private
+  take data, like bytes
+  like bytes
+
+  back from-hex(digest-sha256-bytes-text(data))
+
+# RFC 6962 empty tree hash: SHA-256('').
+task empty-merkle-hash, mark private
+  like bytes
+
+  back sha256-raw(from-text(''))
+
+# RFC 6962 leaf hash: SHA-256(0x00 || leaf).
+task merkle-leaf-hash
+  take leaf-data, like bytes
+  like bytes
+
+  back sha256-raw(bytes-concat(from-hex('00'), leaf-data))
+
+# RFC 6962 internal node hash: SHA-256(0x01 || left || right).
+task merkle-node-hash
+  take left-hash, like bytes
+  take right-hash, like bytes
+  like bytes
+
+  firm prefixed, bytes-concat(from-hex('01'), left-hash)
+  back sha256-raw(bytes-concat(prefixed, right-hash))
+
+# Reverse a list of byte hashes without relying on host array
+# extras.
+task reverse-hash-list, mark private
+  take items, like list, like bytes
+  like list, like bytes
+
+  flex reversed, make list
+  firm total, items.length
+  flex step, 0
+
+  walk test
+    hook test, is-below(step, total)
+    hook hold
+      firm read-index, subtract(subtract(total, 1), step)
+
+      reversed.push(items.get(read-index))
+
+      save step, add(step, 1)
+
+  back reversed
+
+# Iterative O(count) RFC 6962 Merkle Tree Hash
+# `MTH(D[start .. start + count])`. Maintains a stack of
+# complete power-of-two subtrees, merging adjacent equal-height
+# peaks as leaves stream in, then folds remaining right-to-left
+# peaks.
+task compute-subtree-hash, mark private
+  take leaf-hashes, like list, like bytes
+  take start, like number
+  take count, like number
+  like bytes
+
+  fork test
+    hook test, is-maximum(count, 0)
+    hold back empty-merkle-hash()
+  fork test
+    hook test, is-equal(count, 1)
+    hold back leaf-hashes.get(start)
+
+  flex stack-hashes, make list
+  flex stack-heights, make list
+  flex offset, 0
+
+  walk test
+    hook test, is-below(offset, count)
+    hook hold
+      flex current-hash, leaf-hashes.get(add(start, offset))
+      flex current-height, 0
+      flex merge-step, 0
+
+      walk test
+        hook test, is-below(merge-step, 64)
+        hook hold
+          fork test
+            hook test, is-above(stack-heights.length, 0)
+            hold
+              firm top-index, subtract(stack-heights.length, 1)
+              firm top-height, stack-heights.get(top-index)
+
+              fork test
+                hook test, is-equal(top-height, current-height)
+                hold
+                  firm left-hash, stack-hashes.pop()
+                  firm popped-height, stack-heights.pop()
+                  save current-hash, merkle-node-hash(left-hash, current-hash)
+                  save current-height, add(popped-height, 1)
+
+          save merge-step, add(merge-step, 1)
+
+      stack-hashes.push(current-hash)
+      stack-heights.push(current-height)
+
+      save offset, add(offset, 1)
+
+  flex accumulator, stack-hashes.pop()
+  firm remaining, stack-hashes.length
+  flex fold-step, 0
+
+  walk test
+    hook test, is-below(fold-step, remaining)
+    hook hold
+      firm left-peak, stack-hashes.pop()
+      save accumulator, merkle-node-hash(left-peak, accumulator)
+      save fold-step, add(fold-step, 1)
+
+  back accumulator
+
+# Iterative RFC 6962 inclusion path collector returning
+# bottom-up sibling hashes.
+task collect-inclusion-path, mark private
+  take leaf-hashes, like list, like bytes
+  take count, like number
+  take target-offset, like number
+  like list, like bytes
+
+  flex top-down-siblings, make list
+  flex current-start, 0
+  flex current-count, count
+  flex current-offset, target-offset
+  flex guard, 0
+
+  walk test
+    hook test, is-below(guard, 64)
+    hook hold
+      fork test
+        hook test, is-above(current-count, 1)
+        hold
+          firm split, largest-power-of-two-below(current-count)
+
+          fork test
+            hook test, is-below(current-offset, split)
+            hold
+              firm sibling-right
+                compute-subtree-hash
+                  bind leaf-hashes, leaf-hashes
+                  bind start, add(current-start, split)
+                  bind count, subtract(current-count, split)
+
+              top-down-siblings.push(sibling-right)
+
+              save current-count, split
+            miss
+              firm sibling-left
+                compute-subtree-hash
+                  bind leaf-hashes, leaf-hashes
+                  bind start, current-start
+                  bind count, split
+
+              top-down-siblings.push(sibling-left)
+
+              save current-start, add(current-start, split)
+              save current-count, subtract(current-count, split)
+              save current-offset, subtract(current-offset, split)
+
+      save guard, add(guard, 1)
+
+  back reverse-hash-list(top-down-siblings)
+
+# Iterative RFC 6962 consistency subproof collector
+# `SUBPROOF(m, D[n], b)`.
+task collect-consistency-subproof, mark private
+  take leaf-hashes, like list, like bytes
+  take first-size, like number
+  take second-size, like number
+  like list, like bytes
+
+  flex top-down-hashes, make list
+  flex current-start, 0
+  flex current-first, first-size
+  flex current-second, second-size
+  flex is-complete, true
+  flex guard, 0
+
+  walk test
+    hook test, is-below(guard, 64)
+    hook hold
+      fork test
+        hook test, is-below(current-first, current-second)
+        hold
+          firm split, largest-power-of-two-below(current-second)
+
+          fork test
+            hook test, is-maximum(current-first, split)
+            hold
+              firm right-hash
+                compute-subtree-hash
+                  bind leaf-hashes, leaf-hashes
+                  bind start, add(current-start, split)
+                  bind count, subtract(current-second, split)
+
+              top-down-hashes.push(right-hash)
+
+              save current-second, split
+            miss
+              firm left-hash
+                compute-subtree-hash
+                  bind leaf-hashes, leaf-hashes
+                  bind start, current-start
+                  bind count, split
+
+              top-down-hashes.push(left-hash)
+
+              save current-start, add(current-start, split)
+              save current-first, subtract(current-first, split)
+              save current-second, subtract(current-second, split)
+              save is-complete, false
+
+      save guard, add(guard, 1)
+
+  fork test
+    hook test, not(is-complete)
+    hold
+      firm base-hash
+        compute-subtree-hash
+          bind leaf-hashes, leaf-hashes
+          bind start, current-start
+          bind count, current-first
+
+      top-down-hashes.push(base-hash)
+
+  back reverse-hash-list(top-down-hashes)
+
+# Build an RFC 6962 SHA-256 Merkle tree from an ordered list of
+# leaf payloads.
+task build-merkle-tree
+  take leaves, like list, like bytes
+  like merkle-tree
+
+  flex leaf-hashes, make list
+  walk leaves
+    take leaf-data
+    leaf-hashes.push(merkle-leaf-hash(leaf-data))
+
+  firm root-hash
+    compute-subtree-hash
+      bind leaf-hashes, leaf-hashes
+      bind start, 0
+      bind count, leaf-hashes.length
+
+  back
+    make merkle-tree
+      bind leaf-hashes, leaf-hashes
+      bind root-hash, root-hash
+      bind leaf-count, leaf-hashes.length
+
+# Return the 32-byte Merkle tree root hash.
+task merkle-root
+  take tree, like merkle-tree
+  like bytes
+
+  back tree.root-hash
+
+# Generate an RFC 6962 inclusion proof for the leaf at
+# `leaf-index`.
+task merkle-inclusion-proof
+  take tree, like merkle-tree
+  take leaf-index, like number
+  like result, head merkle-proof, head merkle-error
+
+  fork test
+    hook test
+      or
+        is-below(leaf-index, 0)
+        is-minimum(leaf-index, tree.leaf-count)
+    hold
+      back
+        make error
+          bind value
+            make index-out-of-bounds
+              bind message, 'leaf index out of bounds for Merkle tree'
+
+  firm audit-path
+    collect-inclusion-path
+      bind leaf-hashes, tree.leaf-hashes
+      bind count, tree.leaf-count
+      bind target-offset, leaf-index
+
+  back
+    make okay
+      bind value
+        make merkle-proof
+          bind leaf-index, leaf-index
+          bind tree-size, tree.leaf-count
+          bind leaf-hash, tree.leaf-hashes.get leaf-index
+          bind audit-path, audit-path
+
+# Verify an RFC 6962 inclusion proof against `root-hash` and
+# `leaf-data`.
+task verify-merkle-proof
+  take root-hash, like bytes
+  take leaf-data, like bytes
+  take proof, like merkle-proof
+  like boolean
+
+  fork test
+    hook test
+      or
+        is-unequal(bytes-length(root-hash), 32)
+        is-maximum(proof.tree-size, 0)
+        is-below(proof.leaf-index, 0)
+        is-minimum(proof.leaf-index, proof.tree-size)
+    hold back false
+
+  flex leaf-cursor, proof.leaf-index
+  flex last-cursor, subtract(proof.tree-size, 1)
+  flex running-hash, merkle-leaf-hash(leaf-data)
+
+  walk proof.audit-path
+    take sibling
+
+    fork test
+      hook test, is-equal(last-cursor, 0)
+      hold back false
+    fork test
+      hook test, is-unequal(bytes-length(sibling), 32)
+      hold back false
+
+    fork test
+      hook test
+        or
+          is-equal(modulo(leaf-cursor, 2), 1)
+          is-equal(leaf-cursor, last-cursor)
+      hold
+        save running-hash, merkle-node-hash(sibling, running-hash)
+
+        fork test
+          hook test, is-equal(modulo(leaf-cursor, 2), 0)
+          hold
+            flex shift-guard, 0
+
+            walk test
+              hook test, is-below(shift-guard, 64)
+              hook hold
+                fork test
+                  hook test
+                    and
+                      is-above(leaf-cursor, 0)
+                      is-equal(modulo(leaf-cursor, 2), 0)
+                  hold
+                    save leaf-cursor, half-floor(leaf-cursor)
+                    save last-cursor, half-floor(last-cursor)
+
+                save shift-guard, add(shift-guard, 1)
+      miss
+        save running-hash, merkle-node-hash(running-hash, sibling)
+
+    save leaf-cursor, half-floor(leaf-cursor)
+    save last-cursor, half-floor(last-cursor)
+
+  back
+    and
+      is-equal(last-cursor, 0)
+      is-equal-secret(running-hash, root-hash)
+
+# Generate an RFC 6962 consistency proof showing
+# `D[0 .. first-size]` is an append-only prefix of `tree`.
+task build-merkle-consistency-proof
+  take tree, like merkle-tree
+  take first-size, like number
+  like result, head merkle-consistency-proof, head merkle-error
+
+  fork test
+    hook test
+      or
+        is-below(first-size, 0)
+        is-above(first-size, tree.leaf-count)
+    hold
+      back
+        make error
+          bind value
+            make invalid-size
+              bind message, 'first size must be between 0 and tree leaf count'
+
+  flex proof-hashes, make list
+
+  fork test
+    hook test
+      and
+        is-above(first-size, 0)
+        is-below(first-size, tree.leaf-count)
+    hold
+      save proof-hashes
+        collect-consistency-subproof
+          bind leaf-hashes, tree.leaf-hashes
+          bind first-size, first-size
+          bind second-size, tree.leaf-count
+
+  back
+    make okay
+      bind value
+        make merkle-consistency-proof
+          bind first-size, first-size
+          bind second-size, tree.leaf-count
+          bind proof-hashes, proof-hashes
+
+# Verify an RFC 9162 Section 2.1.4.2 append-only consistency
+# proof between `(first-size, first-root)` and
+# `(second-size, second-root)`.
+task verify-merkle-consistency
+  take first-size, like number
+  take second-size, like number
+  take first-root, like bytes
+  take second-root, like bytes
+  take proof-hashes, like list, like bytes
+  like boolean
+
+  fork test
+    hook test
+      or
+        is-unequal(bytes-length(first-root), 32)
+        is-unequal(bytes-length(second-root), 32)
+        is-below(first-size, 0)
+        is-below(second-size, first-size)
+    hold back false
+  fork test
+    hook test, is-equal(first-size, 0)
+    hold
+      back
+        and
+          is-equal(proof-hashes.length, 0)
+          is-equal-secret(first-root, empty-merkle-hash())
+  fork test
+    hook test, is-equal(first-size, second-size)
+    hold
+      back
+        and
+          is-equal(proof-hashes.length, 0)
+          is-equal-secret(first-root, second-root)
+  fork test
+    hook test, is-equal(proof-hashes.length, 0)
+    hold back false
+
+  flex first-cursor, subtract(first-size, 1)
+  flex second-cursor, subtract(second-size, 1)
+  flex init-guard, 0
+
+  walk test
+    hook test, is-below(init-guard, 64)
+    hook hold
+      fork test
+        hook test, is-equal(modulo(first-cursor, 2), 1)
+        hold
+          save first-cursor, half-floor(first-cursor)
+          save second-cursor, half-floor(second-cursor)
+
+      save init-guard, add(init-guard, 1)
+
+  flex first-hash, first-root
+  flex second-hash, first-root
+  flex step, 0
+  firm total-steps, proof-hashes.length
+
+  fork test
+    hook test, not(is-power-of-two(first-size))
+    hold
+      firm initial-node, proof-hashes.get(0)
+
+      fork test
+        hook test, is-unequal(bytes-length(initial-node), 32)
+        hold back false
+
+      save first-hash, initial-node
+      save second-hash, initial-node
+      save step, 1
+
+  walk test
+    hook test, is-below(step, total-steps)
+    hook hold
+      fork test
+        hook test, is-equal(second-cursor, 0)
+        hold back false
+
+      firm sibling, proof-hashes.get(step)
+
+      fork test
+        hook test, is-unequal(bytes-length(sibling), 32)
+        hold back false
+
+      fork test
+        hook test
+          or
+            is-equal(modulo(first-cursor, 2), 1)
+            is-equal(first-cursor, second-cursor)
+        hold
+          save first-hash, merkle-node-hash(sibling, first-hash)
+          save second-hash, merkle-node-hash(sibling, second-hash)
+
+          fork test
+            hook test, is-equal(modulo(first-cursor, 2), 0)
+            hold
+              flex shift-guard, 0
+
+              walk test
+                hook test, is-below(shift-guard, 64)
+                hook hold
+                  fork test
+                    hook test
+                      and
+                        is-above(first-cursor, 0)
+                        is-equal(modulo(first-cursor, 2), 0)
+                    hold
+                      save first-cursor, half-floor(first-cursor)
+                      save second-cursor, half-floor(second-cursor)
+
+                  save shift-guard, add(shift-guard, 1)
+        miss
+          save second-hash, merkle-node-hash(second-hash, sibling)
+
+      save first-cursor, half-floor(first-cursor)
+      save second-cursor, half-floor(second-cursor)
+      save step, add(step, 1)
+
+  back
+    and
+      is-equal(second-cursor, 0)
+      is-equal-secret(first-hash, first-root)
+      is-equal-secret(second-hash, second-root)

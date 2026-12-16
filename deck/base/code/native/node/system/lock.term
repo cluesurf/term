@@ -1,0 +1,225 @@
+# Node.js advisory file lock bindings. Supports exclusive and
+# shared lock modes, cross-process O_EXCL lockfiles, in-process
+# contention tracking, owner PID inspection, and stale lock
+# cleanup. Internal: reached only through
+# `@term/base/system/lock`.
+mark stable
+
+bind host-try-acquire-lock
+  mark private
+  take path, like text
+  take exclusive, like boolean
+  take owner-metadata, like text
+  like number
+
+  case node
+    role typescript
+      ((lockPath: string, isExclusive: boolean, metadata: string): number => {
+        const fs = process.getBuiltinModule('node:fs')
+        const nodePath = process.getBuiltinModule('node:path')
+        const resolved = nodePath.resolve(lockPath)
+        const globalStore = globalThis as Record<string, unknown>
+        type HandleEntry = { path: string; exclusive: boolean; fd: number; markerPath: string }
+        type PathState = { exclusive: boolean; count: number }
+        type LockRegistry = {
+          nextId: number
+          handles: Map<number, HandleEntry>
+          activeByPath: Map<string, PathState>
+        }
+        let registry = globalStore.__termSystemFileLocks as LockRegistry | undefined
+        if (!registry) {
+          registry = { nextId: 1, handles: new Map(), activeByPath: new Map() }
+          globalStore.__termSystemFileLocks = registry
+        }
+        const active = registry.activeByPath.get(resolved)
+        if (isExclusive) {
+          if (active && active.count > 0) {
+            return 0
+          }
+          let descriptor = -1
+          try {
+            descriptor = fs.openSync(resolved, 'wx', 0o600)
+            if (metadata.length > 0) {
+              fs.writeSync(descriptor, metadata, 0, 'utf8')
+              fs.fsyncSync(descriptor)
+            }
+            const id = registry.nextId++
+            registry.handles.set(id, { path: resolved, exclusive: true, fd: descriptor, markerPath: '' })
+            registry.activeByPath.set(resolved, { exclusive: true, count: 1 })
+            return id
+          } catch (problem: unknown) {
+            if (descriptor >= 0) {
+              try { fs.closeSync(descriptor) } catch {}
+            }
+            const code = (problem as { code?: string })?.code ?? ''
+            if (code === 'EEXIST') {
+              return 0
+            }
+            return -1
+          }
+        }
+        if (active && active.exclusive && active.count > 0) {
+          return 0
+        }
+        if (!active && fs.existsSync(resolved)) {
+          return 0
+        }
+        const id = registry.nextId++
+        const markerPath = `${resolved}.shared.${process.pid}.${id}`
+        try {
+          const descriptor = fs.openSync(markerPath, 'wx', 0o600)
+          if (metadata.length > 0) {
+            fs.writeSync(descriptor, metadata, 0, 'utf8')
+          }
+          registry.handles.set(id, { path: resolved, exclusive: false, fd: descriptor, markerPath })
+          const nextCount = active ? active.count + 1 : 1
+          registry.activeByPath.set(resolved, { exclusive: false, count: nextCount })
+          return id
+        } catch {
+          return -1
+        }
+      })({path}, {exclusive}, {owner-metadata})
+
+bind host-release-lock
+  mark private
+  take handle-id, like number
+  like boolean
+
+  case node
+    role typescript
+      ((id: number): boolean => {
+        const fs = process.getBuiltinModule('node:fs')
+        const globalStore = globalThis as Record<string, unknown>
+        type HandleEntry = { path: string; exclusive: boolean; fd: number; markerPath: string }
+        type PathState = { exclusive: boolean; count: number }
+        type LockRegistry = {
+          nextId: number
+          handles: Map<number, HandleEntry>
+          activeByPath: Map<string, PathState>
+        }
+        const registry = globalStore.__termSystemFileLocks as LockRegistry | undefined
+        if (!registry) {
+          return false
+        }
+        const entry = registry.handles.get(id)
+        if (!entry) {
+          return false
+        }
+        registry.handles.delete(id)
+        if (entry.fd >= 0) {
+          try { fs.closeSync(entry.fd) } catch {}
+        }
+        if (entry.exclusive) {
+          try { fs.unlinkSync(entry.path) } catch {}
+        } else if (entry.markerPath.length > 0) {
+          try { fs.unlinkSync(entry.markerPath) } catch {}
+        }
+        const active = registry.activeByPath.get(entry.path)
+        if (active) {
+          const remaining = active.count - 1
+          if (remaining <= 0) {
+            registry.activeByPath.delete(entry.path)
+          } else {
+            registry.activeByPath.set(entry.path, { exclusive: active.exclusive, count: remaining })
+          }
+        }
+        return true
+      })({handle-id})
+
+bind host-current-process-id
+  mark private
+  like number
+
+  case node
+    role typescript
+      process.pid
+
+bind host-is-process-alive
+  mark private
+  take process-id, like number
+  like boolean
+
+  case node
+    role typescript
+      ((pid: number): boolean => {
+        if (!Number.isInteger(pid) || pid <= 0) {
+          return false
+        }
+        try {
+          process.kill(pid, 0)
+          return true
+        } catch (problem: unknown) {
+          const code = (problem as { code?: string })?.code ?? ''
+          return code === 'EPERM'
+        }
+      })({process-id})
+
+bind host-read-lock-metadata
+  mark private
+  take path, like text
+  like text
+
+  case node
+    role typescript
+      ((lockPath: string): string => {
+        const fs = process.getBuiltinModule('node:fs')
+        try {
+          return fs.readFileSync(lockPath, 'utf8')
+        } catch {
+          return ''
+        }
+      })({path})
+
+bind host-remove-stale-lock-file
+  mark private
+  take path, like text
+  like boolean
+
+  case node
+    role typescript
+      ((lockPath: string): boolean => {
+        const fs = process.getBuiltinModule('node:fs')
+        try {
+          fs.unlinkSync(lockPath)
+          return true
+        } catch {
+          return false
+        }
+      })({path})
+
+task native-try-acquire-lock
+  take path, like text
+  take exclusive, like boolean
+  take owner-metadata, like text
+  like number
+
+  back host-try-acquire-lock(path, exclusive, owner-metadata)
+
+task native-release-lock
+  take handle-id, like number
+  like boolean
+
+  back host-release-lock(handle-id)
+
+task native-current-process-id
+  like number
+
+  back host-current-process-id()
+
+task native-is-process-alive
+  take process-id, like number
+  like boolean
+
+  back host-is-process-alive(process-id)
+
+task native-read-lock-metadata
+  take path, like text
+  like text
+
+  back host-read-lock-metadata(path)
+
+task native-remove-stale-lock-file
+  take path, like text
+  like boolean
+
+  back host-remove-stale-lock-file(path)

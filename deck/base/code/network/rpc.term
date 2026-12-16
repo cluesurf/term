@@ -1,0 +1,556 @@
+# JSON-RPC 2.0 codec & typed dispatch plus gRPC 5-byte
+# length-prefixed wire framing and canonical status codes
+# (0..16).
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+  find shift-left
+  find unsigned-shift-right
+
+load @term/base/byte-builder
+  find make-byte-builder
+
+load @term/base/bytes
+  find bytes
+  find byte-at-or
+  find length, name bytes-length
+  find slice, name bytes-slice
+
+load @term/base/float
+  find to-number
+
+load @term/base/hash
+  find hash
+
+load @term/base/json/check
+  find check-json
+
+load @term/base/native/{platform}/json
+  find json-as-number
+  find json-as-text
+  find json-from-number
+  find json-from-text
+  find json-get-field
+  find json-is-array
+  find json-is-boolean
+  find json-is-null
+  find json-is-object
+  find json-is-text
+  find json-make-null
+  find json-make-object
+  find json-parse
+  find json-set-field
+  find json-stringify
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+form json-rpc-error
+  link code, like number
+  link message, like text
+  link data-json, like maybe, head text, fall make none
+
+form json-rpc-request
+  link version, like text, fall '2.0'
+  link method, like text
+  link params-json, like maybe, head text, fall make none
+  link identifier, like maybe, head text, fall make none
+
+form json-rpc-response
+  link version, like text, fall '2.0'
+  link result-json, like maybe, head text, fall make none
+  link error, like maybe, head json-rpc-error, fall make none
+  link identifier, like maybe, head text, fall make none
+
+form grpc-frame
+  link compressed, like boolean
+  link payload, like bytes
+
+form grpc-decoded-frame
+  link frame, like grpc-frame
+  link bytes-consumed, like number
+
+task make-rpc-error, mark private
+  take code, like number
+  take message, like text
+  like json-rpc-error
+
+  firm empty-data, like maybe, head text
+    make none
+
+  back
+    make json-rpc-error
+      bind code, code
+      bind message, message
+      bind data-json, empty-data
+
+task value-json-kind, mark private
+  take value, like dynamic
+  like text
+
+  fork test
+    hook test, json-is-null(value)
+    hold back 'null'
+  fork test
+    hook test, json-is-text(value)
+    hold back 'text'
+  fork test
+    hook test, json-is-boolean(value)
+    hold back 'boolean'
+  fork test
+    hook test, json-is-array(value)
+    hold back 'array'
+  fork test
+    hook test, json-is-object(value)
+    hold back 'object'
+
+  back 'number'
+
+# Encode a `json-rpc-request` as a JSON-RPC 2.0 UTF-8 JSON
+# document.
+task encode-json-rpc-request
+  take request, like json-rpc-request
+  like text
+
+  flex document, json-make-object()
+  save document, json-set-field(document, 'jsonrpc', json-from-text(request.version))
+  save document, json-set-field(document, 'method', json-from-text(request.method))
+
+  sift request.params-json
+    case some
+      link value, name raw-params
+      check-json(raw-params)
+
+      save document, json-set-field(document, 'params', json-parse(raw-params))
+    case none
+      firm skip-params, 0
+
+  sift request.identifier
+    case some
+      link value, name request-id
+      save document, json-set-field(document, 'id', json-from-text(request-id))
+    case none
+      firm skip-id, 0
+
+  back json-stringify(document)
+
+# Decode and validate a JSON-RPC 2.0 request document, returning
+# standard JSON-RPC error codes (-32700 parse error, -32600
+# invalid request) on malformed input.
+task decode-json-rpc-request
+  take payload, like text
+  like result, head json-rpc-request, head json-rpc-error
+
+  fork
+    mark unsafe
+    check-json(payload)
+    firm document, json-parse(payload)
+    fork test
+      hook test, not(json-is-object(document))
+      hold
+        back make error, bind value, make-rpc-error(-32600, 'Invalid Request')
+    firm version-field, json-get-field(document, 'jsonrpc')
+    fork test
+      hook test
+        or
+          not(json-is-text(version-field))
+          is-unequal(json-as-text(version-field), '2.0')
+      hold
+        back
+          make error
+            bind value, make-rpc-error(-32600, 'Invalid Request: jsonrpc must be 2.0')
+    firm method-field, json-get-field(document, 'method')
+    fork test
+      hook test
+        or
+          not(json-is-text(method-field))
+          is-equal(json-as-text(method-field), '')
+      hold
+        back
+          make error
+            bind value
+              make-rpc-error -32600
+                'Invalid Request: method must be a non-empty string'
+    firm method-name, json-as-text(method-field)
+    firm params-field, json-get-field(document, 'params')
+    flex params-json, like maybe, head text
+      make none
+    fork test
+      hook test, not(json-is-null(params-field))
+      hold
+        fork test
+          hook test
+            and
+              not(json-is-array(params-field))
+              not(json-is-object(params-field))
+          hold
+            back
+              make error
+                bind value
+                  make-rpc-error(-32600, 'Invalid Request: params must be structured')
+
+        save params-json, make some, bind value, json-stringify(params-field)
+    firm id-field, json-get-field(document, 'id')
+    firm id-kind, value-json-kind(id-field)
+    flex identifier, like maybe, head text
+      make none
+    fork test
+      hook test, is-equal(id-kind, 'text')
+      hold
+        save identifier, make some, bind value, json-as-text(id-field)
+      hook test, is-equal(id-kind, 'number')
+      hold
+        firm numeric-id, to-number(json-as-number(id-field))
+        save identifier, make some, bind value, '{numeric-id}'
+      hook test, is-unequal(id-kind, 'null')
+      hold
+        back
+          make error
+            bind value
+              make-rpc-error -32600
+                'Invalid Request: id must be string, number, or null'
+    back
+      make okay
+        bind value
+          make json-rpc-request
+            bind version, '2.0'
+            bind method, method-name
+            bind params-json, params-json
+            bind identifier, identifier
+
+  halt take
+    take failure
+    back make error, bind value, make-rpc-error(-32700, 'Parse error: {failure}')
+
+# Encode a `json-rpc-response` as a JSON-RPC 2.0 UTF-8 JSON
+# document.
+task encode-json-rpc-response
+  take response, like json-rpc-response
+  like text
+
+  flex document, json-make-object()
+  save document, json-set-field(document, 'jsonrpc', json-from-text(response.version))
+
+  sift response.error
+    case some
+      link value, name rpc-error
+      flex error-object, json-make-object()
+      save error-object
+        json-set-field(error-object, 'code', json-from-number(rpc-error.code))
+      save error-object
+        json-set-field(error-object, 'message', json-from-text(rpc-error.message))
+
+      sift rpc-error.data-json
+        case some
+          link value, name raw-data
+          check-json(raw-data)
+
+          save error-object, json-set-field(error-object, 'data', json-parse(raw-data))
+        case none
+          firm skip-data, 0
+
+      save document, json-set-field(document, 'error', error-object)
+
+    case none
+      sift response.result-json
+        case some
+          link value, name raw-result
+          check-json(raw-result)
+
+          save document, json-set-field(document, 'result', json-parse(raw-result))
+        case none
+          save document, json-set-field(document, 'result', json-make-null())
+
+  sift response.identifier
+    case some
+      link value, name response-id
+      save document, json-set-field(document, 'id', json-from-text(response-id))
+    case none
+      save document, json-set-field(document, 'id', json-make-null())
+
+  back json-stringify(document)
+
+# Decode a JSON-RPC 2.0 response document into a
+# `json-rpc-response`.
+task decode-json-rpc-response
+  take payload, like text
+  like result, head json-rpc-response, head json-rpc-error
+
+  fork
+    mark unsafe
+    check-json(payload)
+    firm document, json-parse(payload)
+    fork test
+      hook test, not(json-is-object(document))
+      hold
+        back make error, bind value, make-rpc-error(-32600, 'Invalid Response')
+    firm id-field, json-get-field(document, 'id')
+    firm id-kind, value-json-kind(id-field)
+    flex identifier, like maybe, head text
+      make none
+    fork test
+      hook test, is-equal(id-kind, 'text')
+      hold
+        save identifier, make some, bind value, json-as-text(id-field)
+      hook test, is-equal(id-kind, 'number')
+      hold
+        firm numeric-id, to-number(json-as-number(id-field))
+        save identifier, make some, bind value, '{numeric-id}'
+    firm err-field, json-get-field(document, 'error')
+    fork test
+      hook test, json-is-object(err-field)
+      hold
+        firm err-code, to-number(json-as-number(json-get-field(err-field, 'code')))
+        firm err-message, json-as-text(json-get-field(err-field, 'message'))
+        firm err-data-field, json-get-field(err-field, 'data')
+        flex err-data, like maybe, head text
+          make none
+
+        fork test
+          hook test, not(json-is-null(err-data-field))
+          hold
+            save err-data, make some, bind value, json-stringify(err-data-field)
+
+        firm empty-result, like maybe, head text
+          make none
+
+        back
+          make okay
+            bind value
+              make json-rpc-response
+                bind version, '2.0'
+                bind result-json, empty-result
+                bind error
+                  make some
+                    bind value
+                      make json-rpc-error
+                        bind code, err-code
+                        bind message, err-message
+                        bind data-json, err-data
+                bind identifier, identifier
+    firm result-field, json-get-field(document, 'result')
+    firm empty-error, like maybe, head json-rpc-error
+      make none
+    back
+      make okay
+        bind value
+          make json-rpc-response
+            bind version, '2.0'
+            bind result-json, make some, bind value, json-stringify(result-field)
+            bind error, empty-error
+            bind identifier, identifier
+
+  halt take
+    take failure
+    back make error, bind value, make-rpc-error(-32700, 'Parse error: {failure}')
+
+# Typed JSON-RPC 2.0 dispatcher. Returns `none` for
+# notifications (requests without an `id`), or
+# `some(response-json)` for requests.
+task dispatch-json-rpc
+  take payload, like text
+  take handlers
+    like hash
+      like text
+      like task
+        take params-json, like maybe, head text
+        like result, head text, head json-rpc-error
+  like maybe, head text
+
+  firm empty-id, like maybe, head text
+    make none
+  firm empty-result, like maybe, head text
+    make none
+  firm empty-error, like maybe, head json-rpc-error
+    make none
+
+  sift decode-json-rpc-request(payload)
+    case error
+      link value, name parse-err
+      firm encoded
+        encode-json-rpc-response
+          make json-rpc-response
+            bind version, '2.0'
+            bind result-json, empty-result
+            bind error, make some, bind value, parse-err
+            bind identifier, empty-id
+
+      back make some, bind value, encoded
+
+    case okay
+      link value, name request
+
+      fork test
+        hook test, not(handlers.has(request.method))
+        hold
+          sift request.identifier
+            case none
+              back make none
+
+            case some
+              firm missing-response
+                encode-json-rpc-response
+                  make json-rpc-response
+                    bind version, '2.0'
+                    bind result-json, empty-result
+                    bind error
+                      make some, bind value, make-rpc-error(-32601, 'Method not found')
+                    bind identifier, request.identifier
+
+              back make some, bind value, missing-response
+
+      firm handler, handlers.get(request.method)
+      firm outcome, call handler, request.params-json
+
+      sift request.identifier
+        case none
+          back make none
+
+        case some
+          sift outcome
+            case okay
+              link value, name result-text
+              firm ok-response
+                encode-json-rpc-response
+                  make json-rpc-response
+                    bind version, '2.0'
+                    bind result-json, make some, bind value, result-text
+                    bind error, empty-error
+                    bind identifier, request.identifier
+
+              back make some, bind value, ok-response
+
+            case error
+              link value, name handler-err
+              firm err-response
+                encode-json-rpc-response
+                  make json-rpc-response
+                    bind version, '2.0'
+                    bind result-json, empty-result
+                    bind error, make some, bind value, handler-err
+                    bind identifier, request.identifier
+
+              back make some, bind value, err-response
+
+# Encode a gRPC over HTTP/2 5-byte length-prefixed frame:
+# `[compressed-flag: 1B][message-length-be: 4B][payload: N bytes]`.
+task encode-grpc-frame
+  take payload, like bytes
+  take compressed, like boolean, fall false
+  like bytes
+
+  firm payload-length, bytes-length(payload)
+  firm builder, make-byte-builder()
+
+  fork test
+    hook test, compressed
+    hold
+      builder.append-byte(1)
+    miss
+      builder.append-byte(0)
+
+  builder.append-byte(bitwise-and(unsigned-shift-right(payload-length, 24), 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(payload-length, 16), 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(payload-length, 8), 255))
+  builder.append-byte(bitwise-and(payload-length, 255))
+  builder.append(payload)
+
+  back builder.finish()
+
+# Decode a gRPC 5-byte length-prefixed frame starting at
+# `offset` in `data`. Rejects truncated headers, truncated
+# payloads, and invalid compression flags outside `{0, 1}`.
+task decode-grpc-frame
+  take data, like bytes
+  take offset, like number, fall 0
+  like result, head grpc-decoded-frame, head text
+
+  firm total, bytes-length(data)
+
+  fork test
+    hook test
+      or
+        is-below(offset, 0)
+        is-above(add(offset, 5), total)
+    hold
+      back make error, bind value, 'gRPC frame header shorter than 5 bytes'
+
+  firm flag, byte-at-or(data, offset, -1)
+
+  fork test
+    hook test, and(is-unequal(flag, 0), is-unequal(flag, 1))
+    hold
+      back make error, bind value, 'invalid gRPC compression flag'
+
+  firm b0, byte-at-or(data, add(offset, 1), 0)
+  firm b1, byte-at-or(data, add(offset, 2), 0)
+  firm b2, byte-at-or(data, add(offset, 3), 0)
+  firm b3, byte-at-or(data, add(offset, 4), 0)
+  firm payload-length
+    add(add(shift-left(b0, 24), shift-left(b1, 16)), add(shift-left(b2, 8), b3))
+  firm payload-start, add(offset, 5)
+  firm payload-end, add(payload-start, payload-length)
+
+  fork test
+    hook test, is-above(payload-end, total)
+    hold
+      back make error, bind value, 'truncated gRPC frame payload'
+
+  firm payload, bytes-slice(data, payload-start, payload-end)
+
+  back
+    make okay
+      bind value
+        make grpc-decoded-frame
+          bind frame
+            make grpc-frame
+              bind compressed, is-equal(flag, 1)
+              bind payload, payload
+          bind bytes-consumed, add(5, payload-length)
+
+# Map a canonical gRPC status code (0..16) to its official wire
+# name.
+task grpc-status-name
+  take code, like number
+  like text
+
+  fork test
+    hook test, is-equal(code, 0)
+    hold back 'OK'
+    hook test, is-equal(code, 1)
+    hold back 'CANCELLED'
+    hook test, is-equal(code, 2)
+    hold back 'UNKNOWN'
+    hook test, is-equal(code, 3)
+    hold back 'INVALID_ARGUMENT'
+    hook test, is-equal(code, 4)
+    hold back 'DEADLINE_EXCEEDED'
+    hook test, is-equal(code, 5)
+    hold back 'NOT_FOUND'
+    hook test, is-equal(code, 6)
+    hold back 'ALREADY_EXISTS'
+    hook test, is-equal(code, 7)
+    hold back 'PERMISSION_DENIED'
+    hook test, is-equal(code, 8)
+    hold back 'RESOURCE_EXHAUSTED'
+    hook test, is-equal(code, 9)
+    hold back 'FAILED_PRECONDITION'
+    hook test, is-equal(code, 10)
+    hold back 'ABORTED'
+    hook test, is-equal(code, 11)
+    hold back 'OUT_OF_RANGE'
+    hook test, is-equal(code, 12)
+    hold back 'UNIMPLEMENTED'
+    hook test, is-equal(code, 13)
+    hold back 'INTERNAL'
+    hook test, is-equal(code, 14)
+    hold back 'UNAVAILABLE'
+    hook test, is-equal(code, 15)
+    hold back 'DATA_LOSS'
+    hook test, is-equal(code, 16)
+    hold back 'UNAUTHENTICATED'
+    miss back 'UNKNOWN'
