@@ -1,7 +1,7 @@
 // `pnpm term:boot`: fetch the stage0 boot.tree pins, verify it, and run the fixpoint chain with it (08-bootstrap.md
 // "Stage0, after the port", decisions 123, 124 and 126 of change 001-finish-self-host, item 0171).
 //
-// boot.tree, at the Term root, read through its mill (deck/grammar/code/tree/boot/mine.tree), never by hand:
+// boot.tree, at the Term root, read through its mill (deck/grammar/code/term/boot/mine.tree), never by hand:
 //
 //   boot
 //     code <2.10.0>
