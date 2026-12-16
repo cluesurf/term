@@ -1,0 +1,2903 @@
+# Hash-consed flat arena kernel for Term dependent type checking.
+#
+# Replaces pointer-heavy AST cloning with compact integer term handles
+# (`number` IDs), structural hash-consing, O(1) ID equality, O(1)
+# closed-term de Bruijn instantiation/lifting via `loose-bound-limit`,
+# definition-height lazy delta unfolding, bounded `whnf-cache` and
+# `defeq-cache`, and the sealed `kernel-verify` trust boundary.
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-or
+  find bitwise-exclusive-or
+  find multiply-32
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find rune-code-at
+
+form quantity
+  case zero
+  case one
+  case many
+
+form transparency-mode
+  case reducible
+  case semireducible
+  case irreducible
+  case all
+
+form level-node
+  case level-zero
+  case level-successor
+    link inner-id, like number
+  case level-maximum
+    link left-id, like number
+    link right-id, like number
+  case level-imax
+    link left-id, like number
+    link right-id, like number
+  case level-parameter
+    link name-id, like number
+
+form kernel-node
+  case sort
+    link level-id, like number
+  case bound
+    link index, like number
+  case free
+    link free-id, like number
+  case constant
+    link name-id, like number
+    link levels, like list, like number
+  case application
+    link function-id, like number
+    link argument-id, like number
+  case lambda
+    link binder-name, like number
+    link domain-id, like number
+    link body-id, like number
+    link binder-quantity, like quantity
+  case pi
+    link binder-name, like number
+    link domain-id, like number
+    link body-id, like number
+    link binder-quantity, like quantity
+  case let-bind
+    link binder-name, like number
+    link type-id, like number
+    link value-id, like number
+    link body-id, like number
+  case literal-number
+    link value, like number
+  case literal-text
+    link text-id, like number
+  case projection
+    link form-name, like number
+    link field-index, like number
+    link structure-id, like number
+  case metavariable
+    link meta-id, like number
+
+form node-metadata
+  link hash-64, like number
+  link loose-bound-limit, like number
+  link flags, like number
+
+form declaration-kind
+  case axiom-declaration
+  case definition-declaration
+  case theorem-declaration
+  case inductive-declaration
+  case constructor-declaration
+
+form kernel-declaration
+  link name, like text
+  link kind, like declaration-kind
+  link type-id, like number
+  link value-id, like maybe, head number
+  link universe-parameters, like list, like number
+  link definition-height, like number
+  link transparency, like transparency-mode
+  link axiom-bitmask, like number
+  link proof-erased, like boolean
+
+form kernel-environment, mark shared
+  link declarations
+    like hash
+      like text
+      like kernel-declaration
+  link declaration-order, like list, like text
+  link axiom-ledger, like list, like text
+  link pure-kernel-only, like boolean
+
+form kernel-arena, mark shared
+  link nodes, like list, like kernel-node
+  link metadata, like list, like node-metadata
+  link strings, like list, like text
+  link string-ids
+    like hash
+      like text
+      like number
+  link levels, like list, like level-node
+  link level-ids
+    like hash
+      like text
+      like number
+  link intern-table
+    like hash
+      like number
+      like list, like number
+  link whnf-cache
+    like hash
+      like text
+      like number
+  link defeq-cache
+    like hash
+      like text
+      like boolean
+  link instantiate-short-circuits, like number
+  link lift-short-circuits, like number
+  link defeq-id-hits, like number
+  link defeq-cache-hits, like number
+  link delta-unfolds, like number
+  link next-free-id, like number
+
+form kernel-error
+  link code, like text
+  link message, like text
+  link node-id, like number
+
+form verified-theorem
+  link name, like text
+  link statement-id, like number
+  link proof-id, like number
+  link axiom-bitmask, like number
+  link axiom-names, like list, like text
+  link signature-hash, like number
+
+form spine-decomposition
+  link head-id, like number
+  link arguments, like list, like number
+
+# ---- metadata flag constants ----
+
+task flag-has-metavariable
+  like number
+
+  back 1
+
+task flag-has-free-variable
+  like number
+
+  back 2
+
+task flag-has-level-parameter
+  like number
+
+  back 4
+
+task axiom-bit-prop-ext
+  like number
+
+  back 1
+
+task axiom-bit-quotient-sound
+  like number
+
+  back 2
+
+task axiom-bit-classical-choice
+  like number
+
+  back 4
+
+task axiom-bit-native-decide
+  like number
+
+  back 8
+
+# ---- deterministic Fx/FNV-style structural mixing hash ----
+# Keeps intermediate products strictly inside 53-bit safe integers
+# across Node, Rust, Swift, and Kotlin.
+
+task hash-mix-64
+  take seed, like number
+  take value, like number
+  like number
+
+  firm masked-seed, bitwise-and(seed, 2147483647)
+  firm masked-value, bitwise-and(value, 2147483647)
+  firm xored, bitwise-exclusive-or(masked-seed, masked-value)
+  firm mixed, multiply-32(xored, 16777619)
+  firm positive, bitwise-and(mixed, 2147483647)
+  firm folded, bitwise-exclusive-or(positive, multiply-32(masked-seed, 2654435761))
+  back bitwise-and(folded, 2147483647)
+
+task hash-text-64
+  take seed, like number
+  take content, like text
+  like number
+
+  flex digest, hash-mix-64(seed, content.length)
+  flex index, 0
+  firm limit, content.length
+
+  walk test
+    hook test, is-below(index, limit)
+    hook hold
+      save digest, hash-mix-64(digest, rune-code-at(content, index))
+      save index, add(index, 1)
+
+  back digest
+
+task maximum-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  fork test, is-above(left, right)
+    hold back left
+
+  back right
+
+task quantity-tag, mark private
+  take value, like quantity
+  like number
+
+  sift value
+    case zero
+      back 0
+    case one
+      back 1
+    case many
+      back 2
+
+task quantity-equal, mark private
+  take left, like quantity
+  take right, like quantity
+  like boolean
+
+  back is-equal(quantity-tag(left), quantity-tag(right))
+
+task transparency-tag
+  take mode, like transparency-mode
+  like number
+
+  sift mode
+    case reducible
+      back 0
+    case semireducible
+      back 1
+    case irreducible
+      back 2
+    case all
+      back 3
+
+task declaration-kind-tag
+  take kind, like declaration-kind
+  like number
+
+  sift kind
+    case axiom-declaration
+      back 0
+    case definition-declaration
+      back 1
+    case theorem-declaration
+      back 2
+    case inductive-declaration
+      back 3
+    case constructor-declaration
+      back 4
+
+# ---- arena and environment construction ----
+
+task make-kernel-arena
+  like kernel-arena
+
+  flex empty-nodes, like list, like kernel-node
+    make list
+  flex empty-metadata, like list, like node-metadata
+    make list
+  flex empty-strings, like list, like text
+    make list
+  flex empty-string-ids
+    like hash
+      like text
+      like number
+    make hash
+  flex empty-levels, like list, like level-node
+    make list
+  flex empty-level-ids
+    like hash
+      like text
+      like number
+    make hash
+  flex empty-intern
+    like hash
+      like number
+      like list, like number
+    make hash
+  flex empty-whnf
+    like hash
+      like text
+      like number
+    make hash
+  flex empty-defeq
+    like hash
+      like text
+      like boolean
+    make hash
+
+  firm arena
+    make kernel-arena
+      bind nodes, empty-nodes
+      bind metadata, empty-metadata
+      bind strings, empty-strings
+      bind string-ids, empty-string-ids
+      bind levels, empty-levels
+      bind level-ids, empty-level-ids
+      bind intern-table, empty-intern
+      bind whnf-cache, empty-whnf
+      bind defeq-cache, empty-defeq
+      bind instantiate-short-circuits, 0
+      bind lift-short-circuits, 0
+      bind defeq-id-hits, 0
+      bind defeq-cache-hits, 0
+      bind delta-unfolds, 0
+      bind next-free-id, 100000
+
+  intern-level arena, make level-zero
+  back arena
+
+task make-kernel-environment
+  take pure-kernel-only, like boolean, fall false
+  like kernel-environment
+
+  flex declarations
+    like hash
+      like text
+      like kernel-declaration
+    make hash
+  flex order, like list, like text
+    make list
+  flex ledger, like list, like text
+    make list
+
+  back
+    make kernel-environment
+      bind declarations, declarations
+      bind declaration-order, order
+      bind axiom-ledger, ledger
+      bind pure-kernel-only, pure-kernel-only
+
+task fresh-free-variable-id
+  take arena, like kernel-arena
+  like number
+
+  firm allocated, arena.next-free-id
+  save arena.next-free-id, add(allocated, 1)
+  back allocated
+
+# ---- string pool ----
+
+task intern-string
+  take arena, like kernel-arena
+  take content, like text
+  like number
+
+  fork test, arena.string-ids.has(content)
+    hold back arena.string-ids.get-or(content, 0)
+
+  firm next-id, arena.strings.length
+  arena.strings.push content
+  arena.string-ids.set content, next-id
+  back next-id
+
+task get-string
+  take arena, like kernel-arena
+  take string-id, like number
+  like text
+
+  fork test
+    and
+      is-minimum(string-id, 0)
+      is-below(string-id, arena.strings.length)
+    hold back arena.strings.get(string-id)
+
+  back ''
+
+# ---- universe level pool ----
+
+task level-key, mark private
+  take node, like level-node
+  like text
+
+  sift node
+    case level-zero
+      back 'z'
+    case level-successor
+      back 's:{inner-id}'
+    case level-maximum
+      back 'm:{left-id}:{right-id}'
+    case level-imax
+      back 'i:{left-id}:{right-id}'
+    case level-parameter
+      back 'p:{name-id}'
+
+task intern-level
+  take arena, like kernel-arena
+  take node, like level-node
+  like number
+
+  firm key, level-key(node)
+
+  fork test, arena.level-ids.has(key)
+    hold back arena.level-ids.get-or(key, 0)
+
+  firm next-id, arena.levels.length
+  arena.levels.push node
+  arena.level-ids.set key, next-id
+  back next-id
+
+task get-level
+  take arena, like kernel-arena
+  take level-id, like number
+  like level-node
+
+  fork test
+    and
+      is-minimum(level-id, 0)
+      is-below(level-id, arena.levels.length)
+    hold back arena.levels.get(level-id)
+
+  back make level-zero
+
+task level-zero-id
+  take arena, like kernel-arena
+  like number
+
+  back intern-level(arena, make level-zero)
+
+task level-successor-id
+  take arena, like kernel-arena
+  take inner-id, like number
+  like number
+
+  firm node
+    make level-successor
+      bind inner-id, inner-id
+
+  back intern-level(arena, node)
+
+task level-parameter-id
+  take arena, like kernel-arena
+  take parameter-name, like text
+  like number
+
+  firm name-id, intern-string(arena, parameter-name)
+  firm node
+    make level-parameter
+      bind name-id, name-id
+
+  back intern-level(arena, node)
+
+task level-concrete-depth, mark roam
+  take arena, like kernel-arena
+  take level-id, like number
+  like maybe, head number
+
+  firm node, get-level(arena, level-id)
+
+  sift node
+    case level-zero
+      back make some, bind value, 0
+    case level-successor
+      sift level-concrete-depth(arena, inner-id)
+        case some
+          back make some, bind value, add(value, 1)
+        case none
+          back make none
+    case level-maximum
+      firm left-depth, level-concrete-depth(arena, left-id)
+      firm right-depth, level-concrete-depth(arena, right-id)
+
+      sift left-depth
+        case some
+          link value, name left-value
+
+          sift right-depth
+            case some
+              link value, name right-value
+              back make some, bind value, maximum-number(left-value, right-value)
+            case none
+              back make none
+        case none
+          back make none
+    case level-imax
+      firm left-depth, level-concrete-depth(arena, left-id)
+      firm right-depth, level-concrete-depth(arena, right-id)
+
+      sift right-depth
+        case some
+          link value, name right-value
+
+          fork test, is-equal(right-value, 0)
+            hold back make some, bind value, 0
+
+          sift left-depth
+            case some
+              link value, name left-value
+              back make some, bind value, maximum-number(left-value, right-value)
+            case none
+              back make none
+        case none
+          back make none
+    case level-parameter
+      back make none
+
+task level-has-parameter, mark roam
+  take arena, like kernel-arena
+  take level-id, like number
+  like boolean
+
+  firm node, get-level(arena, level-id)
+
+  sift node
+    case level-zero
+      back false
+    case level-successor
+      back level-has-parameter(arena, inner-id)
+    case level-maximum
+      back
+        or
+          level-has-parameter(arena, left-id)
+          level-has-parameter(arena, right-id)
+    case level-imax
+      back
+        or
+          level-has-parameter(arena, left-id)
+          level-has-parameter(arena, right-id)
+    case level-parameter
+      back true
+
+task level-maximum-id
+  take arena, like kernel-arena
+  take left-id, like number
+  take right-id, like number
+  like number
+
+  fork test, is-equal(left-id, right-id)
+    hold back left-id
+
+  firm left-depth, level-concrete-depth(arena, left-id)
+  firm right-depth, level-concrete-depth(arena, right-id)
+
+  sift left-depth
+    case some
+      link value, name left-value
+
+      sift right-depth
+        case some
+          link value, name right-value
+
+          fork test, is-minimum(left-value, right-value)
+            hold back left-id
+
+          back right-id
+        case none
+          fork test, is-equal(left-value, 0)
+            hold back right-id
+    case none
+      sift right-depth
+        case some
+          link value, name right-value
+
+          fork test, is-equal(right-value, 0)
+            hold back left-id
+        case none
+          firm keep-pair, 0
+
+  firm max-node
+    make level-maximum
+      bind left-id, left-id
+      bind right-id, right-id
+
+  back intern-level(arena, max-node)
+
+task level-imax-id
+  take arena, like kernel-arena
+  take left-id, like number
+  take right-id, like number
+  like number
+
+  firm right-depth, level-concrete-depth(arena, right-id)
+
+  sift right-depth
+    case some
+      link value, name right-value
+
+      fork test, is-equal(right-value, 0)
+        hold back level-zero-id(arena)
+
+      back level-maximum-id(arena, left-id, right-id)
+    case none
+      firm imax-node
+        make level-imax
+          bind left-id, left-id
+          bind right-id, right-id
+
+      back intern-level(arena, imax-node)
+
+task levels-equal
+  take arena, like kernel-arena
+  take left-id, like number
+  take right-id, like number
+  like boolean
+
+  fork test, is-equal(left-id, right-id)
+    hold back true
+
+  firm left-depth, level-concrete-depth(arena, left-id)
+  firm right-depth, level-concrete-depth(arena, right-id)
+
+  sift left-depth
+    case some
+      link value, name left-value
+
+      sift right-depth
+        case some
+          link value, name right-value
+          back is-equal(left-value, right-value)
+        case none
+          back false
+    case none
+      back false
+
+# ---- node access and metadata queries ----
+
+task get-node
+  take arena, like kernel-arena
+  take node-id, like number
+  like kernel-node
+
+  fork test
+    and
+      is-minimum(node-id, 0)
+      is-below(node-id, arena.nodes.length)
+    hold back arena.nodes.get(node-id)
+
+  back make bound, bind index, 0
+
+task get-metadata
+  take arena, like kernel-arena
+  take node-id, like number
+  like node-metadata
+
+  fork test
+    and
+      is-minimum(node-id, 0)
+      is-below(node-id, arena.metadata.length)
+    hold back arena.metadata.get(node-id)
+
+  back
+    make node-metadata
+      bind hash-64, 0
+      bind loose-bound-limit, 0
+      bind flags, 0
+
+task has-metavariable
+  take arena, like kernel-arena
+  take node-id, like number
+  like boolean
+
+  firm meta, get-metadata(arena, node-id)
+  back is-unequal(bitwise-and(meta.flags, flag-has-metavariable()), 0)
+
+task has-free-variable
+  take arena, like kernel-arena
+  take node-id, like number
+  like boolean
+
+  firm meta, get-metadata(arena, node-id)
+  back is-unequal(bitwise-and(meta.flags, flag-has-free-variable()), 0)
+
+task has-level-parameter
+  take arena, like kernel-arena
+  take node-id, like number
+  like boolean
+
+  firm meta, get-metadata(arena, node-id)
+  back is-unequal(bitwise-and(meta.flags, flag-has-level-parameter()), 0)
+
+task is-closed-term
+  take arena, like kernel-arena
+  take node-id, like number
+  like boolean
+
+  firm meta, get-metadata(arena, node-id)
+  back is-equal(meta.loose-bound-limit, 0)
+
+# ---- structural equality and metadata computation for interning ----
+
+task number-lists-equal, mark private
+  take left, like list, like number
+  take right, like list, like number
+  like boolean
+
+  fork test, is-unequal(left.length, right.length)
+    hold back false
+
+  flex index, 0
+  firm limit, left.length
+
+  walk test
+    hook test, is-below(index, limit)
+    hook hold
+      fork test, is-unequal(left.get(index), right.get(index))
+        hold back false
+
+      save index, add(index, 1)
+
+  back true
+
+task nodes-structurally-equal, mark private
+  take left, like kernel-node
+  take right, like kernel-node
+  like boolean
+
+  sift left
+    case sort
+      link level-id, name left-level
+
+      sift right
+        case sort
+          back is-equal(left-level, level-id)
+        miss
+          back false
+    case bound
+      link index, name left-index
+
+      sift right
+        case bound
+          back is-equal(left-index, index)
+        miss
+          back false
+    case free
+      link free-id, name left-free
+
+      sift right
+        case free
+          back is-equal(left-free, free-id)
+        miss
+          back false
+    case constant
+      link name-id, name left-name
+      link levels, name left-levels
+
+      sift right
+        case constant
+          back
+            and
+              is-equal(left-name, name-id)
+              number-lists-equal(left-levels, levels)
+        miss
+          back false
+    case application
+      link function-id, name left-function
+      link argument-id, name left-argument
+
+      sift right
+        case application
+          back
+            and
+              is-equal(left-function, function-id)
+              is-equal(left-argument, argument-id)
+        miss
+          back false
+    case lambda
+      link binder-name, name left-binder
+      link domain-id, name left-domain
+      link body-id, name left-body
+      link binder-quantity, name left-quantity
+
+      sift right
+        case lambda
+          back
+            and
+              is-equal(left-binder, binder-name)
+              is-equal(left-domain, domain-id)
+              is-equal(left-body, body-id)
+              quantity-equal(left-quantity, binder-quantity)
+        miss
+          back false
+    case pi
+      link binder-name, name left-binder
+      link domain-id, name left-domain
+      link body-id, name left-body
+      link binder-quantity, name left-quantity
+
+      sift right
+        case pi
+          back
+            and
+              is-equal(left-binder, binder-name)
+              is-equal(left-domain, domain-id)
+              is-equal(left-body, body-id)
+              quantity-equal(left-quantity, binder-quantity)
+        miss
+          back false
+    case let-bind
+      link binder-name, name left-binder
+      link type-id, name left-type
+      link value-id, name left-value
+      link body-id, name left-body
+
+      sift right
+        case let-bind
+          back
+            and
+              is-equal(left-binder, binder-name)
+              is-equal(left-type, type-id)
+              is-equal(left-value, value-id)
+              is-equal(left-body, body-id)
+        miss
+          back false
+    case literal-number
+      link value, name left-value
+
+      sift right
+        case literal-number
+          back is-equal(left-value, value)
+        miss
+          back false
+    case literal-text
+      link text-id, name left-text
+
+      sift right
+        case literal-text
+          back is-equal(left-text, text-id)
+        miss
+          back false
+    case projection
+      link form-name, name left-form
+      link field-index, name left-field
+      link structure-id, name left-structure
+
+      sift right
+        case projection
+          back
+            and
+              is-equal(left-form, form-name)
+              is-equal(left-field, field-index)
+              is-equal(left-structure, structure-id)
+        miss
+          back false
+    case metavariable
+      link meta-id, name left-meta
+
+      sift right
+        case metavariable
+          back is-equal(left-meta, meta-id)
+        miss
+          back false
+
+task decrement-bound-limit, mark private
+  take limit, like number
+  like number
+
+  fork test, is-above(limit, 0)
+    hold back subtract(limit, 1)
+
+  back 0
+
+task compute-node-metadata, mark private
+  take arena, like kernel-arena
+  take node, like kernel-node
+  like node-metadata
+
+  sift node
+    case sort
+      firm hash-value, hash-mix-64(11, level-id)
+      flex flags, 0
+
+      fork test, level-has-parameter(arena, level-id)
+        hold
+          save flags, flag-has-level-parameter()
+
+      back
+        make node-metadata
+          bind hash-64, hash-value
+          bind loose-bound-limit, 0
+          bind flags, flags
+    case bound
+      firm hash-value, hash-mix-64(23, index)
+      back
+        make node-metadata
+          bind hash-64, hash-value
+          bind loose-bound-limit, add(index, 1)
+          bind flags, 0
+    case free
+      firm hash-value, hash-mix-64(37, free-id)
+      back
+        make node-metadata
+          bind hash-64, hash-value
+          bind loose-bound-limit, 0
+          bind flags, flag-has-free-variable()
+    case constant
+      flex hash-value, hash-mix-64(53, name-id)
+      flex flags, 0
+      flex idx, 0
+      firm count, levels.length
+
+      walk test
+        hook test, is-below(idx, count)
+        hook hold
+          firm lvl, levels.get(idx)
+          save hash-value, hash-mix-64(hash-value, lvl)
+
+          fork test, level-has-parameter(arena, lvl)
+            hold
+              save flags, bitwise-or(flags, flag-has-level-parameter())
+
+          save idx, add(idx, 1)
+
+      back
+        make node-metadata
+          bind hash-64, hash-value
+          bind loose-bound-limit, 0
+          bind flags, flags
+    case application
+      firm fun-meta, get-metadata(arena, function-id)
+      firm arg-meta, get-metadata(arena, argument-id)
+      firm hash-value
+        hash-mix-64
+          hash-mix-64(71, fun-meta.hash-64)
+          arg-meta.hash-64
+      firm loose
+        maximum-number(fun-meta.loose-bound-limit, arg-meta.loose-bound-limit)
+      firm flags, bitwise-or(fun-meta.flags, arg-meta.flags)
+
+      back
+        make node-metadata
+          bind hash-64, hash-value
+          bind loose-bound-limit, loose
+          bind flags, flags
+    case lambda
+      firm dom-meta, get-metadata(arena, domain-id)
+      firm body-meta, get-metadata(arena, body-id)
+      firm step-one, hash-mix-64(89, binder-name)
+      firm step-two, hash-mix-64(step-one, dom-meta.hash-64)
+      firm step-three, hash-mix-64(step-two, body-meta.hash-64)
+      firm hash-value, hash-mix-64(step-three, quantity-tag(binder-quantity))
+      firm shifted-body, decrement-bound-limit(body-meta.loose-bound-limit)
+      firm loose, maximum-number(dom-meta.loose-bound-limit, shifted-body)
+      firm flags, bitwise-or(dom-meta.flags, body-meta.flags)
+
+      back
+        make node-metadata
+          bind hash-64, hash-value
+          bind loose-bound-limit, loose
+          bind flags, flags
+    case pi
+      firm dom-meta, get-metadata(arena, domain-id)
+      firm body-meta, get-metadata(arena, body-id)
+      firm step-one, hash-mix-64(107, binder-name)
+      firm step-two, hash-mix-64(step-one, dom-meta.hash-64)
+      firm step-three, hash-mix-64(step-two, body-meta.hash-64)
+      firm hash-value, hash-mix-64(step-three, quantity-tag(binder-quantity))
+      firm shifted-body, decrement-bound-limit(body-meta.loose-bound-limit)
+      firm loose, maximum-number(dom-meta.loose-bound-limit, shifted-body)
+      firm flags, bitwise-or(dom-meta.flags, body-meta.flags)
+
+      back
+        make node-metadata
+          bind hash-64, hash-value
+          bind loose-bound-limit, loose
+          bind flags, flags
+    case let-bind
+      firm type-meta, get-metadata(arena, type-id)
+      firm val-meta, get-metadata(arena, value-id)
+      firm body-meta, get-metadata(arena, body-id)
+      firm step-one, hash-mix-64(131, binder-name)
+      firm step-two, hash-mix-64(step-one, type-meta.hash-64)
+      firm step-three, hash-mix-64(step-two, val-meta.hash-64)
+      firm hash-value, hash-mix-64(step-three, body-meta.hash-64)
+      firm shifted-body, decrement-bound-limit(body-meta.loose-bound-limit)
+      firm head-loose
+        maximum-number(type-meta.loose-bound-limit, val-meta.loose-bound-limit)
+      firm loose, maximum-number(head-loose, shifted-body)
+      firm head-flags, bitwise-or(type-meta.flags, val-meta.flags)
+      firm flags, bitwise-or(head-flags, body-meta.flags)
+
+      back
+        make node-metadata
+          bind hash-64, hash-value
+          bind loose-bound-limit, loose
+          bind flags, flags
+    case literal-number
+      firm hash-value, hash-mix-64(151, value)
+      back
+        make node-metadata
+          bind hash-64, hash-value
+          bind loose-bound-limit, 0
+          bind flags, 0
+    case literal-text
+      firm hash-value, hash-mix-64(173, text-id)
+      back
+        make node-metadata
+          bind hash-64, hash-value
+          bind loose-bound-limit, 0
+          bind flags, 0
+    case projection
+      firm struct-meta, get-metadata(arena, structure-id)
+      firm step-one, hash-mix-64(197, form-name)
+      firm step-two, hash-mix-64(step-one, field-index)
+      firm hash-value, hash-mix-64(step-two, struct-meta.hash-64)
+
+      back
+        make node-metadata
+          bind hash-64, hash-value
+          bind loose-bound-limit, struct-meta.loose-bound-limit
+          bind flags, struct-meta.flags
+    case metavariable
+      firm hash-value, hash-mix-64(223, meta-id)
+      back
+        make node-metadata
+          bind hash-64, hash-value
+          bind loose-bound-limit, 0
+          bind flags, flag-has-metavariable()
+
+task intern-node
+  take arena, like kernel-arena
+  take node, like kernel-node
+  like number
+
+  firm meta, compute-node-metadata(arena, node)
+  firm bucket-key, meta.hash-64
+
+  fork test, arena.intern-table.has(bucket-key)
+    hold
+      flex empty-bucket, like list, like number
+        make list
+      firm bucket, arena.intern-table.get-or(bucket-key, empty-bucket)
+      flex idx, 0
+      firm count, bucket.length
+
+      walk test
+        hook test, is-below(idx, count)
+        hook hold
+          firm existing-id, bucket.get(idx)
+          firm existing-node, arena.nodes.get(existing-id)
+
+          fork test, nodes-structurally-equal(existing-node, node)
+            hold back existing-id
+
+          save idx, add(idx, 1)
+
+      firm new-id, arena.nodes.length
+      arena.nodes.push node
+      arena.metadata.push meta
+      bucket.push new-id
+      back new-id
+
+  firm allocated-id, arena.nodes.length
+  arena.nodes.push node
+  arena.metadata.push meta
+
+  flex fresh-bucket, like list, like number
+    make list
+  fresh-bucket.push allocated-id
+  arena.intern-table.set bucket-key, fresh-bucket
+  back allocated-id
+
+# ---- smart constructors ----
+
+task make-sort-node
+  take arena, like kernel-arena
+  take level-id, like number
+  like number
+
+  firm node
+    make sort
+      bind level-id, level-id
+
+  back intern-node(arena, node)
+
+task make-bound-node
+  take arena, like kernel-arena
+  take index, like number
+  like number
+
+  firm node
+    make bound
+      bind index, index
+
+  back intern-node(arena, node)
+
+task make-free-node
+  take arena, like kernel-arena
+  take free-id, like number
+  like number
+
+  firm node
+    make free
+      bind free-id, free-id
+
+  back intern-node(arena, node)
+
+task make-constant-node
+  take arena, like kernel-arena
+  take constant-name, like text
+  take levels, like list, like number
+  like number
+
+  firm name-id, intern-string(arena, constant-name)
+  firm node
+    make constant
+      bind name-id, name-id
+      bind levels, levels
+
+  back intern-node(arena, node)
+
+task make-simple-constant
+  take arena, like kernel-arena
+  take constant-name, like text
+  like number
+
+  flex empty-levels, like list, like number
+    make list
+
+  back make-constant-node(arena, constant-name, empty-levels)
+
+task make-application-node
+  take arena, like kernel-arena
+  take function-id, like number
+  take argument-id, like number
+  like number
+
+  firm node
+    make application
+      bind function-id, function-id
+      bind argument-id, argument-id
+
+  back intern-node(arena, node)
+
+task make-application-spine
+  take arena, like kernel-arena
+  take head-id, like number
+  take arguments, like list, like number
+  like number
+
+  flex current, head-id
+  flex idx, 0
+  firm count, arguments.length
+
+  walk test
+    hook test, is-below(idx, count)
+    hook hold
+      save current, make-application-node(arena, current, arguments.get(idx))
+      save idx, add(idx, 1)
+
+  back current
+
+task make-lambda-node
+  take arena, like kernel-arena
+  take binder-text, like text
+  take domain-id, like number
+  take body-id, like number
+  take binder-quantity, like quantity, fall make many
+  like number
+
+  firm binder-name, intern-string(arena, binder-text)
+  firm node
+    make lambda
+      bind binder-name, binder-name
+      bind domain-id, domain-id
+      bind body-id, body-id
+      bind binder-quantity, binder-quantity
+
+  back intern-node(arena, node)
+
+task make-pi-node
+  take arena, like kernel-arena
+  take binder-text, like text
+  take domain-id, like number
+  take body-id, like number
+  take binder-quantity, like quantity, fall make many
+  like number
+
+  firm binder-name, intern-string(arena, binder-text)
+  firm node
+    make pi
+      bind binder-name, binder-name
+      bind domain-id, domain-id
+      bind body-id, body-id
+      bind binder-quantity, binder-quantity
+
+  back intern-node(arena, node)
+
+task make-arrow-node
+  take arena, like kernel-arena
+  take domain-id, like number
+  take codomain-id, like number
+  like number
+
+  firm shifted-codomain, lift-term(arena, codomain-id, 0, 1)
+  back
+    make-pi-node
+      bind arena, arena
+      bind binder-text, '_'
+      bind domain-id, domain-id
+      bind body-id, shifted-codomain
+      bind binder-quantity, make many
+
+task make-let-node
+  take arena, like kernel-arena
+  take binder-text, like text
+  take type-id, like number
+  take value-id, like number
+  take body-id, like number
+  like number
+
+  firm binder-name, intern-string(arena, binder-text)
+  firm node
+    make let-bind
+      bind binder-name, binder-name
+      bind type-id, type-id
+      bind value-id, value-id
+      bind body-id, body-id
+
+  back intern-node(arena, node)
+
+task make-number-node
+  take arena, like kernel-arena
+  take value, like number
+  like number
+
+  firm node
+    make literal-number
+      bind value, value
+
+  back intern-node(arena, node)
+
+task make-text-node
+  take arena, like kernel-arena
+  take content, like text
+  like number
+
+  firm text-id, intern-string(arena, content)
+  firm node
+    make literal-text
+      bind text-id, text-id
+
+  back intern-node(arena, node)
+
+task make-projection-node
+  take arena, like kernel-arena
+  take form-text, like text
+  take field-index, like number
+  take structure-id, like number
+  like number
+
+  firm form-name, intern-string(arena, form-text)
+  firm node
+    make projection
+      bind form-name, form-name
+      bind field-index, field-index
+      bind structure-id, structure-id
+
+  back intern-node(arena, node)
+
+task make-metavariable-node
+  take arena, like kernel-arena
+  take meta-id, like number
+  like number
+
+  firm node
+    make metavariable
+      bind meta-id, meta-id
+
+  back intern-node(arena, node)
+
+task decompose-application-spine
+  take arena, like kernel-arena
+  take term-id, like number
+  like spine-decomposition
+
+  flex reversed-arguments, like list, like number
+    make list
+  flex current, term-id
+  flex scanning, true
+
+  walk test
+    hook test, scanning
+    hook hold
+      sift get-node(arena, current)
+        case application
+          reversed-arguments.push argument-id
+          save current, function-id
+        miss
+          save scanning, false
+
+  flex ordered-arguments, like list, like number
+    make list
+  flex index, reversed-arguments.length
+
+  walk test
+    hook test, is-above(index, 0)
+    hook hold
+      save index, subtract(index, 1)
+      ordered-arguments.push reversed-arguments.get(index)
+
+  back
+    make spine-decomposition
+      bind head-id, current
+      bind arguments, ordered-arguments
+
+# ---- O(1) closed-term de Bruijn lift, instantiate, and abstract ----
+
+task lift-term, mark roam
+  take arena, like kernel-arena
+  take term-id, like number
+  take cutoff, like number
+  take amount, like number
+  like number
+
+  fork test, is-equal(amount, 0)
+    hold back term-id
+
+  firm meta, get-metadata(arena, term-id)
+
+  fork test, is-maximum(meta.loose-bound-limit, cutoff)
+    hold
+      save arena.lift-short-circuits, add(arena.lift-short-circuits, 1)
+      back term-id
+
+  sift get-node(arena, term-id)
+    case bound
+      fork test, is-minimum(index, cutoff)
+        hold back make-bound-node(arena, add(index, amount))
+
+      back term-id
+    case application
+      firm next-fun, lift-term(arena, function-id, cutoff, amount)
+      firm next-arg, lift-term(arena, argument-id, cutoff, amount)
+
+      fork test
+        and
+          is-equal(next-fun, function-id)
+          is-equal(next-arg, argument-id)
+        hold back term-id
+
+      back make-application-node(arena, next-fun, next-arg)
+    case lambda
+      firm next-dom, lift-term(arena, domain-id, cutoff, amount)
+      firm next-body, lift-term(arena, body-id, add(cutoff, 1), amount)
+
+      fork test
+        and
+          is-equal(next-dom, domain-id)
+          is-equal(next-body, body-id)
+        hold back term-id
+
+      firm rebuilt
+        make lambda
+          bind binder-name, binder-name
+          bind domain-id, next-dom
+          bind body-id, next-body
+          bind binder-quantity, binder-quantity
+
+      back intern-node(arena, rebuilt)
+    case pi
+      firm next-dom, lift-term(arena, domain-id, cutoff, amount)
+      firm next-body, lift-term(arena, body-id, add(cutoff, 1), amount)
+
+      fork test
+        and
+          is-equal(next-dom, domain-id)
+          is-equal(next-body, body-id)
+        hold back term-id
+
+      firm rebuilt
+        make pi
+          bind binder-name, binder-name
+          bind domain-id, next-dom
+          bind body-id, next-body
+          bind binder-quantity, binder-quantity
+
+      back intern-node(arena, rebuilt)
+    case let-bind
+      firm next-type, lift-term(arena, type-id, cutoff, amount)
+      firm next-val, lift-term(arena, value-id, cutoff, amount)
+      firm next-body, lift-term(arena, body-id, add(cutoff, 1), amount)
+
+      fork test
+        and
+          is-equal(next-type, type-id)
+          is-equal(next-val, value-id)
+          is-equal(next-body, body-id)
+        hold back term-id
+
+      firm rebuilt
+        make let-bind
+          bind binder-name, binder-name
+          bind type-id, next-type
+          bind value-id, next-val
+          bind body-id, next-body
+
+      back intern-node(arena, rebuilt)
+    case projection
+      firm next-struct, lift-term(arena, structure-id, cutoff, amount)
+
+      fork test, is-equal(next-struct, structure-id)
+        hold back term-id
+
+      firm rebuilt
+        make projection
+          bind form-name, form-name
+          bind field-index, field-index
+          bind structure-id, next-struct
+
+      back intern-node(arena, rebuilt)
+    miss
+      back term-id
+
+task instantiate-term, mark roam
+  take arena, like kernel-arena
+  take term-id, like number
+  take depth, like number
+  take replacement-id, like number
+  like number
+
+  firm meta, get-metadata(arena, term-id)
+
+  # O(1) short-circuit when no loose bound variable reaches `depth`.
+  fork test, is-maximum(meta.loose-bound-limit, depth)
+    hold
+      save arena.instantiate-short-circuits
+        add(arena.instantiate-short-circuits, 1)
+      back term-id
+
+  sift get-node(arena, term-id)
+    case bound
+      fork test, is-equal(index, depth)
+        hold back lift-term(arena, replacement-id, 0, depth)
+
+      fork test, is-above(index, depth)
+        hold back make-bound-node(arena, subtract(index, 1))
+
+      back term-id
+    case application
+      firm next-fun, instantiate-term(arena, function-id, depth, replacement-id)
+      firm next-arg, instantiate-term(arena, argument-id, depth, replacement-id)
+
+      fork test
+        and
+          is-equal(next-fun, function-id)
+          is-equal(next-arg, argument-id)
+        hold back term-id
+
+      back make-application-node(arena, next-fun, next-arg)
+    case lambda
+      firm next-dom, instantiate-term(arena, domain-id, depth, replacement-id)
+      firm next-body
+        instantiate-term(arena, body-id, add(depth, 1), replacement-id)
+
+      fork test
+        and
+          is-equal(next-dom, domain-id)
+          is-equal(next-body, body-id)
+        hold back term-id
+
+      firm rebuilt
+        make lambda
+          bind binder-name, binder-name
+          bind domain-id, next-dom
+          bind body-id, next-body
+          bind binder-quantity, binder-quantity
+
+      back intern-node(arena, rebuilt)
+    case pi
+      firm next-dom, instantiate-term(arena, domain-id, depth, replacement-id)
+      firm next-body
+        instantiate-term(arena, body-id, add(depth, 1), replacement-id)
+
+      fork test
+        and
+          is-equal(next-dom, domain-id)
+          is-equal(next-body, body-id)
+        hold back term-id
+
+      firm rebuilt
+        make pi
+          bind binder-name, binder-name
+          bind domain-id, next-dom
+          bind body-id, next-body
+          bind binder-quantity, binder-quantity
+
+      back intern-node(arena, rebuilt)
+    case let-bind
+      firm next-type, instantiate-term(arena, type-id, depth, replacement-id)
+      firm next-val, instantiate-term(arena, value-id, depth, replacement-id)
+      firm next-body
+        instantiate-term(arena, body-id, add(depth, 1), replacement-id)
+
+      fork test
+        and
+          is-equal(next-type, type-id)
+          is-equal(next-val, value-id)
+          is-equal(next-body, body-id)
+        hold back term-id
+
+      firm rebuilt
+        make let-bind
+          bind binder-name, binder-name
+          bind type-id, next-type
+          bind value-id, next-val
+          bind body-id, next-body
+
+      back intern-node(arena, rebuilt)
+    case projection
+      firm next-struct
+        instantiate-term(arena, structure-id, depth, replacement-id)
+
+      fork test, is-equal(next-struct, structure-id)
+        hold back term-id
+
+      firm rebuilt
+        make projection
+          bind form-name, form-name
+          bind field-index, field-index
+          bind structure-id, next-struct
+
+      back intern-node(arena, rebuilt)
+    miss
+      back term-id
+
+task instantiate
+  take arena, like kernel-arena
+  take body-id, like number
+  take replacement-id, like number
+  like number
+
+  back instantiate-term(arena, body-id, 0, replacement-id)
+
+task abstract-free-variable, mark roam
+  take arena, like kernel-arena
+  take term-id, like number
+  take target-free-id, like number
+  take depth, like number
+  like number
+
+  fork test, not(has-free-variable(arena, term-id))
+    hold back term-id
+
+  sift get-node(arena, term-id)
+    case free
+      fork test, is-equal(free-id, target-free-id)
+        hold back make-bound-node(arena, depth)
+
+      back term-id
+    case application
+      firm next-fun
+        abstract-free-variable(arena, function-id, target-free-id, depth)
+      firm next-arg
+        abstract-free-variable(arena, argument-id, target-free-id, depth)
+
+      fork test
+        and
+          is-equal(next-fun, function-id)
+          is-equal(next-arg, argument-id)
+        hold back term-id
+
+      back make-application-node(arena, next-fun, next-arg)
+    case lambda
+      firm next-dom
+        abstract-free-variable(arena, domain-id, target-free-id, depth)
+      firm next-body
+        abstract-free-variable
+          bind arena, arena
+          bind term-id, body-id
+          bind target-free-id, target-free-id
+          bind depth, add(depth, 1)
+
+      firm rebuilt
+        make lambda
+          bind binder-name, binder-name
+          bind domain-id, next-dom
+          bind body-id, next-body
+          bind binder-quantity, binder-quantity
+
+      back intern-node(arena, rebuilt)
+    case pi
+      firm next-dom
+        abstract-free-variable(arena, domain-id, target-free-id, depth)
+      firm next-body
+        abstract-free-variable
+          bind arena, arena
+          bind term-id, body-id
+          bind target-free-id, target-free-id
+          bind depth, add(depth, 1)
+
+      firm rebuilt
+        make pi
+          bind binder-name, binder-name
+          bind domain-id, next-dom
+          bind body-id, next-body
+          bind binder-quantity, binder-quantity
+
+      back intern-node(arena, rebuilt)
+    case let-bind
+      firm next-type
+        abstract-free-variable(arena, type-id, target-free-id, depth)
+      firm next-val
+        abstract-free-variable(arena, value-id, target-free-id, depth)
+      firm next-body
+        abstract-free-variable
+          bind arena, arena
+          bind term-id, body-id
+          bind target-free-id, target-free-id
+          bind depth, add(depth, 1)
+
+      firm rebuilt
+        make let-bind
+          bind binder-name, binder-name
+          bind type-id, next-type
+          bind value-id, next-val
+          bind body-id, next-body
+
+      back intern-node(arena, rebuilt)
+    case projection
+      firm next-struct
+        abstract-free-variable(arena, structure-id, target-free-id, depth)
+
+      firm rebuilt
+        make projection
+          bind form-name, form-name
+          bind field-index, field-index
+          bind structure-id, next-struct
+
+      back intern-node(arena, rebuilt)
+    miss
+      back term-id
+
+# ---- environment declarations and definition-height calculation ----
+
+form constant-collector, mark shared
+  link seen
+    like hash
+      like text
+      like boolean
+  link collected, like list, like text
+
+task make-constant-collector, mark private
+  like constant-collector
+
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+  flex collected, like list, like text
+    make list
+
+  back
+    make constant-collector
+      bind seen, seen
+      bind collected, collected
+
+task collect-referenced-constants, mark roam
+  take arena, like kernel-arena
+  take term-id, like number
+  take collector, like constant-collector
+  like void
+
+  sift get-node(arena, term-id)
+    case constant
+      firm constant-name, get-string(arena, name-id)
+
+      fork test, not(collector.seen.has(constant-name))
+        hold
+          collector.seen.set constant-name, true
+          collector.collected.push constant-name
+    case application
+      collect-referenced-constants arena, function-id, collector
+      collect-referenced-constants arena, argument-id, collector
+    case lambda
+      collect-referenced-constants arena, domain-id, collector
+      collect-referenced-constants arena, body-id, collector
+    case pi
+      collect-referenced-constants arena, domain-id, collector
+      collect-referenced-constants arena, body-id, collector
+    case let-bind
+      collect-referenced-constants arena, type-id, collector
+      collect-referenced-constants arena, value-id, collector
+      collect-referenced-constants arena, body-id, collector
+    case projection
+      collect-referenced-constants arena, structure-id, collector
+    miss
+      save arena.next-free-id, arena.next-free-id
+
+task environment-get-declaration
+  take environment, like kernel-environment
+  take declaration-name, like text
+  like maybe, head kernel-declaration
+
+  fork test, environment.declarations.has(declaration-name)
+    hold
+      back make some, bind value, environment.declarations.get(declaration-name)
+
+  back make none
+
+task environment-compute-height
+  take environment, like kernel-environment
+  take arena, like kernel-arena
+  take value-id, like maybe, head number
+  like number
+
+  sift value-id
+    case none
+      back 0
+    case some
+      firm collector, make-constant-collector()
+      collect-referenced-constants arena, value, collector
+
+      flex highest, 0
+      flex idx, 0
+      firm count, collector.collected.length
+
+      walk test
+        hook test, is-below(idx, count)
+        hook hold
+          firm ref-name, collector.collected.get(idx)
+
+          sift environment-get-declaration(environment, ref-name)
+            case some
+              link value, name decl
+
+              fork test, is-above(decl.definition-height, highest)
+                hold
+                  save highest, decl.definition-height
+            case none
+              firm missing-ref, 0
+
+          save idx, add(idx, 1)
+
+      back add(highest, 1)
+
+task environment-add-declaration
+  take environment, like kernel-environment
+  take arena, like kernel-arena
+  take declaration, like kernel-declaration
+  like kernel-declaration
+
+  flex computed-height, declaration.definition-height
+
+  fork test, is-equal(computed-height, 0)
+    hold
+      sift declaration.kind
+        case definition-declaration
+          save computed-height
+            environment-compute-height(environment, arena, declaration.value-id)
+        miss
+          save computed-height, 0
+
+  firm finalized
+    make kernel-declaration
+      bind name, declaration.name
+      bind kind, declaration.kind
+      bind type-id, declaration.type-id
+      bind value-id, declaration.value-id
+      bind universe-parameters, declaration.universe-parameters
+      bind definition-height, computed-height
+      bind transparency, declaration.transparency
+      bind axiom-bitmask, declaration.axiom-bitmask
+      bind proof-erased, declaration.proof-erased
+
+  fork test, not(environment.declarations.has(finalized.name))
+    hold
+      environment.declaration-order.push finalized.name
+
+  environment.declarations.set finalized.name, finalized
+
+  arena.whnf-cache.clear()
+  arena.defeq-cache.clear()
+  back finalized
+
+task environment-record-axiom
+  take environment, like kernel-environment
+  take axiom-name, like text
+  like void
+
+  flex idx, 0
+  firm count, environment.axiom-ledger.length
+
+  walk test
+    hook test, is-below(idx, count)
+    hook hold
+      fork test, is-equal(environment.axiom-ledger.get(idx), axiom-name)
+        hold back
+
+      save idx, add(idx, 1)
+
+  environment.axiom-ledger.push axiom-name
+
+# ---- transparency and lazy delta unfolding ----
+
+task can-unfold-declaration, mark private
+  take declaration, like kernel-declaration
+  take mode, like transparency-mode
+  like boolean
+
+  fork test, declaration.proof-erased
+    hold back false
+
+  sift declaration.value-id
+    case none
+      back false
+    case some
+      sift mode
+        case all
+          back true
+        case reducible
+          sift declaration.transparency
+            case reducible
+              back true
+            miss
+              back false
+        case semireducible
+          sift declaration.transparency
+            case reducible
+              back true
+            case semireducible
+              back true
+            miss
+              back false
+        case irreducible
+          back false
+
+task unfold-head-once, mark private
+  take environment, like kernel-environment
+  take arena, like kernel-arena
+  take term-id, like number
+  take mode, like transparency-mode
+  like maybe, head number
+
+  firm spine, decompose-application-spine(arena, term-id)
+
+  sift get-node(arena, spine.head-id)
+    case constant
+      firm constant-name, get-string(arena, name-id)
+
+      sift environment-get-declaration(environment, constant-name)
+        case some
+          link value, name decl
+
+          fork test, can-unfold-declaration(decl, mode)
+            hold
+              sift decl.value-id
+                case some
+                  link value, name unfolded-head
+                  save arena.delta-unfolds, add(arena.delta-unfolds, 1)
+                  firm applied
+                    make-application-spine
+                      bind arena, arena
+                      bind head-id, unfolded-head
+                      bind arguments, spine.arguments
+                  back make some, bind value, applied
+                case none
+                  back make none
+        case none
+          back make none
+    miss
+      back make none
+
+  back make none
+
+task head-definition-height, mark private
+  take environment, like kernel-environment
+  take arena, like kernel-arena
+  take term-id, like number
+  take mode, like transparency-mode
+  like number
+
+  firm spine, decompose-application-spine(arena, term-id)
+
+  sift get-node(arena, spine.head-id)
+    case constant
+      firm constant-name, get-string(arena, name-id)
+
+      sift environment-get-declaration(environment, constant-name)
+        case some
+          link value, name decl
+
+          fork test, can-unfold-declaration(decl, mode)
+            hold back decl.definition-height
+        case none
+          back 0
+    miss
+      back 0
+
+  back 0
+
+# ---- weak head normal form with whnf-cache ----
+
+task weak-head-normal-form-core, mark roam
+  take environment, like kernel-environment
+  take arena, like kernel-arena
+  take term-id, like number
+  take mode, like transparency-mode
+  take unfold-delta, like boolean
+  take fuel, like number
+  like number
+
+  fork test, is-maximum(fuel, 0)
+    hold back term-id
+
+  firm cache-key
+    '{term-id}:{transparency-tag(mode)}:{unfold-delta}'
+
+  fork test, arena.whnf-cache.has(cache-key)
+    hold back arena.whnf-cache.get-or(cache-key, term-id)
+
+  flex result-id, term-id
+  firm next-fuel, subtract(fuel, 1)
+
+  sift get-node(arena, term-id)
+    case let-bind
+      firm substituted, instantiate(arena, body-id, value-id)
+      save result-id
+        weak-head-normal-form-core
+          bind environment, environment
+          bind arena, arena
+          bind term-id, substituted
+          bind mode, mode
+          bind unfold-delta, unfold-delta
+          bind fuel, next-fuel
+    case application
+      firm reduced-fun
+        weak-head-normal-form-core
+          bind environment, environment
+          bind arena, arena
+          bind term-id, function-id
+          bind mode, mode
+          bind unfold-delta, unfold-delta
+          bind fuel, next-fuel
+
+      sift get-node(arena, reduced-fun)
+        case lambda
+          firm beta-reduced, instantiate(arena, body-id, argument-id)
+          save result-id
+            weak-head-normal-form-core
+              bind environment, environment
+              bind arena, arena
+              bind term-id, beta-reduced
+              bind mode, mode
+              bind unfold-delta, unfold-delta
+              bind fuel, next-fuel
+        miss
+          firm rebuilt, make-application-node(arena, reduced-fun, argument-id)
+
+          fork test, unfold-delta
+            hold
+              sift unfold-head-once(environment, arena, rebuilt, mode)
+                case some
+                  save result-id
+                    weak-head-normal-form-core
+                      bind environment, environment
+                      bind arena, arena
+                      bind term-id, value
+                      bind mode, mode
+                      bind unfold-delta, unfold-delta
+                      bind fuel, next-fuel
+                case none
+                  save result-id, rebuilt
+            miss
+              save result-id, rebuilt
+    case projection
+      firm reduced-struct
+        weak-head-normal-form-core
+          bind environment, environment
+          bind arena, arena
+          bind term-id, structure-id
+          bind mode, mode
+          bind unfold-delta, true
+          bind fuel, next-fuel
+      firm struct-spine, decompose-application-spine(arena, reduced-struct)
+
+      sift get-node(arena, struct-spine.head-id)
+        case constant
+          firm ctor-name, get-string(arena, name-id)
+
+          sift environment-get-declaration(environment, ctor-name)
+            case some
+              link value, name decl
+
+              sift decl.kind
+                case constructor-declaration
+                  fork test
+                    and
+                      is-minimum(field-index, 0)
+                      is-below(field-index, struct-spine.arguments.length)
+                    hold
+                      save result-id
+                        weak-head-normal-form-core
+                          bind environment, environment
+                          bind arena, arena
+                          bind term-id, struct-spine.arguments.get(field-index)
+                          bind mode, mode
+                          bind unfold-delta, unfold-delta
+                          bind fuel, next-fuel
+                miss
+                  save result-id, term-id
+            case none
+              save result-id, term-id
+        miss
+          save result-id, term-id
+    case constant
+      fork test, unfold-delta
+        hold
+          sift unfold-head-once(environment, arena, term-id, mode)
+            case some
+              save result-id
+                weak-head-normal-form-core
+                  bind environment, environment
+                  bind arena, arena
+                  bind term-id, value
+                  bind mode, mode
+                  bind unfold-delta, unfold-delta
+                  bind fuel, next-fuel
+            case none
+              save result-id, term-id
+    miss
+      save result-id, term-id
+
+  arena.whnf-cache.set cache-key, result-id
+  back result-id
+
+task weak-head-normal-form
+  take environment, like kernel-environment
+  take arena, like kernel-arena
+  take term-id, like number
+  take mode, like transparency-mode, fall make semireducible
+  take fuel, like number, fall 4096
+  like number
+
+  back
+    weak-head-normal-form-core
+      bind environment, environment
+      bind arena, arena
+      bind term-id, term-id
+      bind mode, mode
+      bind unfold-delta, true
+      bind fuel, fuel
+
+# ---- definitional equality with O(1) ID hit, defeq-cache, and height-ordered delta ----
+
+task defeq-pair-key, mark private
+  take left-id, like number
+  take right-id, like number
+  take mode, like transparency-mode
+  like text
+
+  fork test, is-maximum(left-id, right-id)
+    hold back '{left-id}:{right-id}:{transparency-tag(mode)}'
+
+  back '{right-id}:{left-id}:{transparency-tag(mode)}'
+
+task is-definitionally-equal, mark roam
+  take environment, like kernel-environment
+  take arena, like kernel-arena
+  take left-id, like number
+  take right-id, like number
+  take mode, like transparency-mode, fall make semireducible
+  take fuel, like number, fall 4096
+  like boolean
+
+  # 1. O(1) structural pointer/ID equality short-circuit.
+  fork test, is-equal(left-id, right-id)
+    hold
+      save arena.defeq-id-hits, add(arena.defeq-id-hits, 1)
+      back true
+
+  fork test, is-maximum(fuel, 0)
+    hold back false
+
+  # 2. Check bounded defeq-cache.
+  firm cache-key, defeq-pair-key(left-id, right-id, mode)
+
+  fork test, arena.defeq-cache.has(cache-key)
+    hold
+      save arena.defeq-cache-hits, add(arena.defeq-cache-hits, 1)
+      back arena.defeq-cache.get-or(cache-key, false)
+
+  firm next-fuel, subtract(fuel, 1)
+
+  # 3. Reduce beta/zeta/proj first WITHOUT eager delta unfolding so
+  #    identical head applications and height-ordered delta work cleanly.
+  firm left-core
+    weak-head-normal-form-core
+      bind environment, environment
+      bind arena, arena
+      bind term-id, left-id
+      bind mode, mode
+      bind unfold-delta, false
+      bind fuel, next-fuel
+  firm right-core
+    weak-head-normal-form-core
+      bind environment, environment
+      bind arena, arena
+      bind term-id, right-id
+      bind mode, mode
+      bind unfold-delta, false
+      bind fuel, next-fuel
+
+  fork test, is-equal(left-core, right-core)
+    hold
+      arena.defeq-cache.set cache-key, true
+      back true
+
+  # 4. Try head-spine structural match before unfolding any definitions.
+  firm left-spine, decompose-application-spine(arena, left-core)
+  firm right-spine, decompose-application-spine(arena, right-core)
+
+  fork test
+    and
+      is-equal(left-spine.head-id, right-spine.head-id)
+      is-equal(left-spine.arguments.length, right-spine.arguments.length)
+      is-above(left-spine.arguments.length, 0)
+    hold
+      flex all-args-equal, true
+      flex idx, 0
+      firm count, left-spine.arguments.length
+
+      walk test
+        hook test, and(all-args-equal, is-below(idx, count))
+        hook hold
+          firm arg-ok
+            is-definitionally-equal
+              bind environment, environment
+              bind arena, arena
+              bind left-id, left-spine.arguments.get(idx)
+              bind right-id, right-spine.arguments.get(idx)
+              bind mode, mode
+              bind fuel, next-fuel
+
+          fork test, not(arg-ok)
+            hold
+              save all-args-equal, false
+
+          save idx, add(idx, 1)
+
+      fork test, all-args-equal
+        hold
+          arena.defeq-cache.set cache-key, true
+          back true
+
+  # 5. Definition-height lazy delta unfolding: unfold the higher-height head first!
+  firm left-height, head-definition-height(environment, arena, left-core, mode)
+  firm right-height, head-definition-height(environment, arena, right-core, mode)
+
+  fork test, or(is-above(left-height, 0), is-above(right-height, 0))
+    hold
+      fork test, is-above(left-height, right-height)
+        hold
+          sift unfold-head-once(environment, arena, left-core, mode)
+            case some
+              firm verdict
+                is-definitionally-equal
+                  bind environment, environment
+                  bind arena, arena
+                  bind left-id, value
+                  bind right-id, right-core
+                  bind mode, mode
+                  bind fuel, next-fuel
+              arena.defeq-cache.set cache-key, verdict
+              back verdict
+            case none
+              firm no-left-unfold, 0
+      fork test, is-above(right-height, left-height)
+        hold
+          sift unfold-head-once(environment, arena, right-core, mode)
+            case some
+              firm verdict
+                is-definitionally-equal
+                  bind environment, environment
+                  bind arena, arena
+                  bind left-id, left-core
+                  bind right-id, value
+                  bind mode, mode
+                  bind fuel, next-fuel
+              arena.defeq-cache.set cache-key, verdict
+              back verdict
+            case none
+              firm no-right-unfold, 0
+
+      firm left-step, unfold-head-once(environment, arena, left-core, mode)
+      firm right-step, unfold-head-once(environment, arena, right-core, mode)
+      flex next-left, left-core
+      flex next-right, right-core
+
+      sift left-step
+        case some
+          save next-left, value
+        case none
+          save next-left, left-core
+
+      sift right-step
+        case some
+          save next-right, value
+        case none
+          save next-right, right-core
+
+      fork test
+        or
+          is-unequal(next-left, left-core)
+          is-unequal(next-right, right-core)
+        hold
+          firm verdict
+            is-definitionally-equal
+              bind environment, environment
+              bind arena, arena
+              bind left-id, next-left
+              bind right-id, next-right
+              bind mode, mode
+              bind fuel, next-fuel
+          arena.defeq-cache.set cache-key, verdict
+          back verdict
+
+  # 6. Structural comparison on WHNF heads (binders open with fresh free variable).
+  flex structural-verdict, false
+  firm left-node, get-node(arena, left-core)
+  firm right-node, get-node(arena, right-core)
+
+  sift left-node
+    case sort
+      link level-id, name left-level
+
+      sift right-node
+        case sort
+          save structural-verdict, levels-equal(arena, left-level, level-id)
+        miss
+          save structural-verdict, false
+    case bound
+      link index, name left-index
+
+      sift right-node
+        case bound
+          save structural-verdict, is-equal(left-index, index)
+        miss
+          save structural-verdict, false
+    case free
+      link free-id, name left-free
+
+      sift right-node
+        case free
+          save structural-verdict, is-equal(left-free, free-id)
+        miss
+          save structural-verdict, false
+    case literal-number
+      link value, name left-val
+
+      sift right-node
+        case literal-number
+          save structural-verdict, is-equal(left-val, value)
+        miss
+          save structural-verdict, false
+    case literal-text
+      link text-id, name left-txt
+
+      sift right-node
+        case literal-text
+          save structural-verdict, is-equal(left-txt, text-id)
+        miss
+          save structural-verdict, false
+    case constant
+      link name-id, name left-name
+      link levels, name left-levels
+
+      sift right-node
+        case constant
+          fork test
+            and
+              is-equal(left-name, name-id)
+              is-equal(left-levels.length, levels.length)
+            hold
+              flex levels-ok, true
+              flex idx, 0
+              firm count, left-levels.length
+
+              walk test
+                hook test, and(levels-ok, is-below(idx, count))
+                hook hold
+                  fork test
+                    not(levels-equal(arena, left-levels.get(idx), levels.get(idx)))
+                    hold
+                      save levels-ok, false
+
+                  save idx, add(idx, 1)
+
+              save structural-verdict, levels-ok
+        miss
+          save structural-verdict, false
+    case lambda
+      link domain-id, name left-dom
+      link body-id, name left-body
+
+      sift right-node
+        case lambda
+          firm dom-ok
+            is-definitionally-equal
+              bind environment, environment
+              bind arena, arena
+              bind left-id, left-dom
+              bind right-id, domain-id
+              bind mode, mode
+              bind fuel, next-fuel
+
+          fork test, dom-ok
+            hold
+              firm fresh-var, make-free-node(arena, fresh-free-variable-id(arena))
+              firm opened-left, instantiate(arena, left-body, fresh-var)
+              firm opened-right, instantiate(arena, body-id, fresh-var)
+              save structural-verdict
+                is-definitionally-equal
+                  bind environment, environment
+                  bind arena, arena
+                  bind left-id, opened-left
+                  bind right-id, opened-right
+                  bind mode, mode
+                  bind fuel, next-fuel
+        miss
+          firm fresh-var, make-free-node(arena, fresh-free-variable-id(arena))
+          firm opened-left, instantiate(arena, left-body, fresh-var)
+          firm applied-right, make-application-node(arena, right-core, fresh-var)
+          save structural-verdict
+            is-definitionally-equal
+              bind environment, environment
+              bind arena, arena
+              bind left-id, opened-left
+              bind right-id, applied-right
+              bind mode, mode
+              bind fuel, next-fuel
+    case pi
+      link domain-id, name left-dom
+      link body-id, name left-body
+
+      sift right-node
+        case pi
+          firm dom-ok
+            is-definitionally-equal
+              bind environment, environment
+              bind arena, arena
+              bind left-id, left-dom
+              bind right-id, domain-id
+              bind mode, mode
+              bind fuel, next-fuel
+
+          fork test, dom-ok
+            hold
+              firm fresh-var, make-free-node(arena, fresh-free-variable-id(arena))
+              firm opened-left, instantiate(arena, left-body, fresh-var)
+              firm opened-right, instantiate(arena, body-id, fresh-var)
+              save structural-verdict
+                is-definitionally-equal
+                  bind environment, environment
+                  bind arena, arena
+                  bind left-id, opened-left
+                  bind right-id, opened-right
+                  bind mode, mode
+                  bind fuel, next-fuel
+        miss
+          save structural-verdict, false
+    case projection
+      link form-name, name left-form
+      link field-index, name left-field
+      link structure-id, name left-struct
+
+      sift right-node
+        case projection
+          fork test
+            and
+              is-equal(left-form, form-name)
+              is-equal(left-field, field-index)
+            hold
+              save structural-verdict
+                is-definitionally-equal
+                  bind environment, environment
+                  bind arena, arena
+                  bind left-id, left-struct
+                  bind right-id, structure-id
+                  bind mode, mode
+                  bind fuel, next-fuel
+        miss
+          save structural-verdict, false
+    miss
+      sift right-node
+        case lambda
+          firm fresh-var, make-free-node(arena, fresh-free-variable-id(arena))
+          firm applied-left, make-application-node(arena, left-core, fresh-var)
+          firm opened-right, instantiate(arena, body-id, fresh-var)
+          save structural-verdict
+            is-definitionally-equal
+              bind environment, environment
+              bind arena, arena
+              bind left-id, applied-left
+              bind right-id, opened-right
+              bind mode, mode
+              bind fuel, next-fuel
+        miss
+          save structural-verdict, false
+
+  arena.defeq-cache.set cache-key, structural-verdict
+  back structural-verdict
+
+# ---- bidirectional kernel type inference and sealed kernel-verify ----
+
+task make-kernel-err, mark private
+  take code, like text
+  take message, like text
+  take node-id, like number
+  like kernel-error
+
+  back
+    make kernel-error
+      bind code, code
+      bind message, message
+      bind node-id, node-id
+
+task infer-sort-level, mark private
+  take environment, like kernel-environment
+  take arena, like kernel-arena
+  take local-types
+    like hash
+      like number
+      like number
+  take term-id, like number
+  take fuel, like number
+  like result
+    head number
+    head kernel-error
+
+  sift infer-kernel-type(environment, arena, local-types, term-id, fuel)
+    case error
+      back make error, bind value, value
+    case okay
+      firm reduced
+        weak-head-normal-form
+          bind environment, environment
+          bind arena, arena
+          bind term-id, value
+          bind mode, make all
+          bind fuel, fuel
+
+      sift get-node(arena, reduced)
+        case sort
+          back make okay, bind value, level-id
+        miss
+          back
+            make error
+              bind value
+                make-kernel-err
+                  bind code, 'expected-sort'
+                  bind message, 'Expected a universe sort for type expression'
+                  bind node-id, term-id
+
+task infer-kernel-type, mark roam
+  take environment, like kernel-environment
+  take arena, like kernel-arena
+  take local-types
+    like hash
+      like number
+      like number
+  take term-id, like number
+  take fuel, like number
+  like result
+    head number
+    head kernel-error
+
+  fork test, is-maximum(fuel, 0)
+    hold
+      back
+        make error
+          bind value
+            make-kernel-err
+              bind code, 'fuel-exhausted'
+              bind message, 'Kernel type inference exceeded reduction budget'
+              bind node-id, term-id
+
+  firm next-fuel, subtract(fuel, 1)
+
+  sift get-node(arena, term-id)
+    case metavariable
+      back
+        make error
+          bind value
+            make-kernel-err
+              bind code, 'open-metavariable'
+              bind message, 'Kernel rejected unsolved metavariable in proof term'
+              bind node-id, term-id
+    case sort
+      firm next-level, level-successor-id(arena, level-id)
+      back make okay, bind value, make-sort-node(arena, next-level)
+    case bound
+      back
+        make error
+          bind value
+            make-kernel-err
+              bind code, 'loose-bound-variable'
+              bind message, 'Kernel rejected loose de Bruijn bound variable'
+              bind node-id, term-id
+    case free
+      fork test, local-types.has(free-id)
+        hold back make okay, bind value, local-types.get-or(free-id, 0)
+
+      back
+        make error
+          bind value
+            make-kernel-err
+              bind code, 'unknown-free-variable'
+              bind message, 'Kernel encountered undeclared free variable'
+              bind node-id, term-id
+    case constant
+      firm constant-name, get-string(arena, name-id)
+
+      sift environment-get-declaration(environment, constant-name)
+        case some
+          back make okay, bind value, value.type-id
+        case none
+          back
+            make error
+              bind value
+                make-kernel-err
+                  bind code, 'unknown-constant'
+                  bind message, 'Unknown constant: {constant-name}'
+                  bind node-id, term-id
+    case literal-number
+      back make okay, bind value, make-simple-constant(arena, 'Nat')
+    case literal-text
+      back make okay, bind value, make-simple-constant(arena, 'Text')
+    case application
+      sift infer-kernel-type(environment, arena, local-types, function-id, next-fuel)
+        case error
+          back make error, bind value, value
+        case okay
+          link value, name fun-type
+          firm reduced-fun-type
+            weak-head-normal-form
+              bind environment, environment
+              bind arena, arena
+              bind term-id, fun-type
+              bind mode, make all
+              bind fuel, next-fuel
+
+          sift get-node(arena, reduced-fun-type)
+            case pi
+              sift infer-kernel-type(environment, arena, local-types, argument-id, next-fuel)
+                case error
+                  back make error, bind value, value
+                case okay
+                  link value, name arg-type
+                  firm matches
+                    is-definitionally-equal
+                      bind environment, environment
+                      bind arena, arena
+                      bind left-id, arg-type
+                      bind right-id, domain-id
+                      bind mode, make semireducible
+                      bind fuel, next-fuel
+
+                  fork test, not(matches)
+                    hold
+                      back
+                        make error
+                          bind value
+                            make-kernel-err
+                              bind code, 'application-type-mismatch'
+                              bind message
+                                'Argument type is not definitionally equal to pi domain'
+                              bind node-id, term-id
+
+                  back
+                    make okay
+                      bind value, instantiate(arena, body-id, argument-id)
+            miss
+              back
+                make error
+                  bind value
+                    make-kernel-err
+                      bind code, 'expected-function'
+                      bind message, 'Applied term does not have a function type'
+                      bind node-id, term-id
+    case pi
+      sift infer-sort-level(environment, arena, local-types, domain-id, next-fuel)
+        case error
+          back make error, bind value, value
+        case okay
+          link value, name dom-level
+          firm fresh-id, fresh-free-variable-id(arena)
+          firm fresh-var, make-free-node(arena, fresh-id)
+          local-types.set fresh-id, domain-id
+          firm opened-body, instantiate(arena, body-id, fresh-var)
+          firm body-res
+            infer-sort-level(environment, arena, local-types, opened-body, next-fuel)
+          local-types.remove fresh-id
+
+          sift body-res
+            case error
+              back make error, bind value, value
+            case okay
+              link value, name body-level
+              firm combined-level, level-imax-id(arena, dom-level, body-level)
+              back make okay, bind value, make-sort-node(arena, combined-level)
+    case lambda
+      sift infer-sort-level(environment, arena, local-types, domain-id, next-fuel)
+        case error
+          back make error, bind value, value
+        case okay
+          firm fresh-id, fresh-free-variable-id(arena)
+          firm fresh-var, make-free-node(arena, fresh-id)
+          local-types.set fresh-id, domain-id
+          firm opened-body, instantiate(arena, body-id, fresh-var)
+          firm body-res
+            infer-kernel-type(environment, arena, local-types, opened-body, next-fuel)
+          local-types.remove fresh-id
+
+          sift body-res
+            case error
+              back make error, bind value, value
+            case okay
+              link value, name body-type
+              firm abstracted-body
+                abstract-free-variable(arena, body-type, fresh-id, 0)
+              firm pi-node
+                make pi
+                  bind binder-name, binder-name
+                  bind domain-id, domain-id
+                  bind body-id, abstracted-body
+                  bind binder-quantity, binder-quantity
+              firm pi-type, intern-node(arena, pi-node)
+              back make okay, bind value, pi-type
+    case let-bind
+      sift infer-sort-level(environment, arena, local-types, type-id, next-fuel)
+        case error
+          back make error, bind value, value
+        case okay
+          sift infer-kernel-type(environment, arena, local-types, value-id, next-fuel)
+            case error
+              back make error, bind value, value
+            case okay
+              link value, name inferred-val-type
+              firm ok-val
+                is-definitionally-equal
+                  bind environment, environment
+                  bind arena, arena
+                  bind left-id, inferred-val-type
+                  bind right-id, type-id
+                  bind mode, make semireducible
+                  bind fuel, next-fuel
+
+              fork test, not(ok-val)
+                hold
+                  back
+                    make error
+                      bind value
+                        make-kernel-err
+                          bind code, 'let-value-type-mismatch'
+                          bind message
+                            'Let value type does not match declared type'
+                          bind node-id, term-id
+
+              firm substituted, instantiate(arena, body-id, value-id)
+              back
+                infer-kernel-type
+                  bind environment, environment
+                  bind arena, arena
+                  bind local-types, local-types
+                  bind term-id, substituted
+                  bind fuel, next-fuel
+    case projection
+      sift infer-kernel-type(environment, arena, local-types, structure-id, next-fuel)
+        case error
+          back make error, bind value, value
+        case okay
+          back make okay, bind value, value
+
+task collect-transitive-axioms, mark private
+  take environment, like kernel-environment
+  take arena, like kernel-arena
+  take root-id, like number
+  like list, like text
+
+  firm collector, make-constant-collector()
+  collect-referenced-constants arena, root-id, collector
+
+  flex axiom-seen
+    like hash
+      like text
+      like boolean
+    make hash
+  flex axiom-names, like list, like text
+    make list
+  flex cursor, 0
+
+  walk test
+    hook test, is-below(cursor, collector.collected.length)
+    hook hold
+      firm current-name, collector.collected.get(cursor)
+      save cursor, add(cursor, 1)
+
+      sift environment-get-declaration(environment, current-name)
+        case some
+          link value, name decl
+
+          sift decl.kind
+            case axiom-declaration
+              fork test, not(axiom-seen.has(decl.name))
+                hold
+                  axiom-seen.set decl.name, true
+                  axiom-names.push decl.name
+            miss
+              sift decl.value-id
+                case some
+                  link value, name body-id
+                  collect-referenced-constants arena, body-id, collector
+                case none
+                  save cursor, cursor
+        case none
+          save cursor, cursor
+
+  back axiom-names
+
+task compute-axiom-bitmask, mark private
+  take environment, like kernel-environment
+  take axiom-names, like list, like text
+  like number
+
+  flex mask, 0
+  flex idx, 0
+  firm count, axiom-names.length
+
+  walk test
+    hook test, is-below(idx, count)
+    hook hold
+      firm name, axiom-names.get(idx)
+
+      sift name
+        case 'prop-ext'
+          save mask, bitwise-or(mask, axiom-bit-prop-ext())
+        case 'quotient-sound'
+          save mask, bitwise-or(mask, axiom-bit-quotient-sound())
+        case 'choice'
+          save mask, bitwise-or(mask, axiom-bit-classical-choice())
+        case 'native-decide'
+          save mask, bitwise-or(mask, axiom-bit-native-decide())
+        miss
+          sift environment-get-declaration(environment, name)
+            case some
+              save mask, bitwise-or(mask, value.axiom-bitmask)
+            case none
+              save mask, mask
+
+      save idx, add(idx, 1)
+
+  back mask
+
+# Sealed LCF kernel verification boundary. Rejects open metavariables,
+# verifies sort well-formedness, checks definitional equality between
+# inferred and expected types, enforces pure-kernel axiom policy, and
+# mints a `verified-theorem`.
+task kernel-verify
+  take environment, like kernel-environment
+  take arena, like kernel-arena
+  take theorem-name, like text
+  take proof-id, like number
+  take expected-type-id, like number
+  like result
+    head verified-theorem
+    head kernel-error
+
+  fork test, has-metavariable(arena, proof-id)
+    hold
+      back
+        make error
+          bind value
+            make-kernel-err
+              bind code, 'open-metavariable-in-proof'
+              bind message
+                'Kernel rejected proof containing unsolved metavariables'
+              bind node-id, proof-id
+
+  fork test, has-metavariable(arena, expected-type-id)
+    hold
+      back
+        make error
+          bind value
+            make-kernel-err
+              bind code, 'open-metavariable-in-type'
+              bind message
+                'Kernel rejected statement containing unsolved metavariables'
+              bind node-id, expected-type-id
+
+  flex empty-locals
+    like hash
+      like number
+      like number
+    make hash
+
+  sift infer-sort-level(environment, arena, empty-locals, expected-type-id, 4096)
+    case error
+      back make error, bind value, value
+    case okay
+      firm statement-sort-ok, value
+
+      sift infer-kernel-type(environment, arena, empty-locals, proof-id, 4096)
+        case error
+          back make error, bind value, value
+        case okay
+          link value, name inferred-type-id
+          firm type-matches
+            is-definitionally-equal
+              bind environment, environment
+              bind arena, arena
+              bind left-id, inferred-type-id
+              bind right-id, expected-type-id
+              bind mode, make semireducible
+              bind fuel, 4096
+
+          fork test, not(type-matches)
+            hold
+              back
+                make error
+                  bind value
+                    make-kernel-err
+                      bind code, 'proof-type-mismatch'
+                      bind message
+                        'Inferred proof type is not definitionally equal to expected statement'
+                      bind node-id, proof-id
+
+          firm axiom-names, collect-transitive-axioms(environment, arena, proof-id)
+          firm axiom-bitmask, compute-axiom-bitmask(environment, axiom-names)
+
+          fork test
+            and
+              environment.pure-kernel-only
+              is-unequal(bitwise-and(axiom-bitmask, axiom-bit-native-decide()), 0)
+            hold
+              back
+                make error
+                  bind value
+                    make-kernel-err
+                      bind code, 'pure-kernel-rejects-native-decide'
+                      bind message
+                        'Pure-kernel mode rejects theorems depending on axiom native-decide'
+                      bind node-id, proof-id
+
+          firm type-meta, get-metadata(arena, expected-type-id)
+          firm sig-step-one, hash-text-64(19, theorem-name)
+          firm sig-step-two, hash-mix-64(sig-step-one, type-meta.hash-64)
+          firm signature-hash
+            hash-mix-64(hash-mix-64(sig-step-two, axiom-bitmask), statement-sort-ok)
+
+          firm verified
+            make verified-theorem
+              bind name, theorem-name
+              bind statement-id, expected-type-id
+              bind proof-id, proof-id
+              bind axiom-bitmask, axiom-bitmask
+              bind axiom-names, axiom-names
+              bind signature-hash, signature-hash
+
+          back make okay, bind value, verified
