@@ -1,0 +1,354 @@
+# Zero-copy binary streaming sink for Term's `lace` DSL
+# (`mark bytes`). Writes raw octets, UTF-8 text, fixed-width
+# little-endian and big-endian integers, unsigned LEB128
+# varints, and automatic length-prefixed spans while tracking
+# the exact byte offset written so far.
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-or
+  find unsigned-shift-right
+
+load @term/base/bytes
+  find bytes
+  find byte-at-or
+  find from-byte-list
+  find from-text
+  find length, name bytes-length
+
+load @term/base/list
+  find list
+
+# Shared mutable binary streaming sink passed by reference
+# across nested `lace` invocations.
+form byte-sink, mark shared
+  link octets, like list, like number
+  link offset, like number
+  link span-starts, like list, like number
+
+# Create an empty `byte-sink`.
+task make-byte-sink
+  like byte-sink
+
+  flex octets, make list
+  flex span-starts, make list
+
+  back
+    make byte-sink
+      bind octets, octets
+      bind offset, 0
+      bind span-starts, span-starts
+
+# Write one unsigned 8-bit integer (low 8 bits).
+task write-u8
+  take sink, like byte-sink
+  take value, like number
+  like byte-sink
+
+  sink.octets.push(bitwise-and(value, 255))
+  save sink.offset, add(sink.offset, 1)
+
+  back sink
+
+# Write all bytes from a `bytes` buffer into `sink`.
+task write-bytes
+  take sink, like byte-sink
+  take value, like bytes
+  like byte-sink
+
+  firm total, bytes-length(value)
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook step
+      sink.octets.push(byte-at-or(value, index, 0))
+      save index, add(index, 1)
+
+  save sink.offset, add(sink.offset, total)
+
+  back sink
+
+# Write a list of octet numbers (masked to 0..255) into `sink`.
+task write-octet-list
+  take sink, like byte-sink
+  take values, like list, like number
+  like byte-sink
+
+  walk values
+    take raw-octet
+
+    sink.octets.push(bitwise-and(raw-octet, 255))
+
+  save sink.offset, add(sink.offset, values.length)
+
+  back sink
+
+# Encode `value` as UTF-8 and write its bytes directly into
+# `sink`.
+task write-utf8
+  take sink, like byte-sink
+  take value, like text
+  like byte-sink
+
+  fork test, is-equal(value, '')
+    hold back sink
+
+  back write-bytes(sink, from-text(value))
+
+# Write an unsigned 16-bit integer in little-endian byte order.
+task write-u16-le
+  take sink, like byte-sink
+  take value, like number
+  like byte-sink
+
+  write-u8(sink, value)
+  write-u8(sink, unsigned-shift-right(value, 8))
+
+  back sink
+
+# Write an unsigned 16-bit integer in big-endian byte order.
+task write-u16-be
+  take sink, like byte-sink
+  take value, like number
+  like byte-sink
+
+  write-u8(sink, unsigned-shift-right(value, 8))
+  write-u8(sink, value)
+
+  back sink
+
+# Write an unsigned 32-bit integer in little-endian byte order.
+task write-u32-le
+  take sink, like byte-sink
+  take value, like number
+  like byte-sink
+
+  write-u8(sink, value)
+  write-u8(sink, unsigned-shift-right(value, 8))
+  write-u8(sink, unsigned-shift-right(value, 16))
+  write-u8(sink, unsigned-shift-right(value, 24))
+
+  back sink
+
+# Write an unsigned 32-bit integer in big-endian byte order.
+task write-u32-be
+  take sink, like byte-sink
+  take value, like number
+  like byte-sink
+
+  write-u8(sink, unsigned-shift-right(value, 24))
+  write-u8(sink, unsigned-shift-right(value, 16))
+  write-u8(sink, unsigned-shift-right(value, 8))
+  write-u8(sink, value)
+
+  back sink
+
+# Write an unsigned 64-bit integer in little-endian byte order.
+task write-u64-le
+  take sink, like byte-sink
+  take value, like number
+  like byte-sink
+
+  write-u8(sink, value)
+  write-u8(sink, unsigned-shift-right(value, 8))
+  write-u8(sink, unsigned-shift-right(value, 16))
+  write-u8(sink, unsigned-shift-right(value, 24))
+  write-u8(sink, unsigned-shift-right(value, 32))
+  write-u8(sink, unsigned-shift-right(value, 40))
+  write-u8(sink, unsigned-shift-right(value, 48))
+  write-u8(sink, unsigned-shift-right(value, 56))
+
+  back sink
+
+# Write an unsigned 64-bit integer in big-endian byte order.
+task write-u64-be
+  take sink, like byte-sink
+  take value, like number
+  like byte-sink
+
+  write-u8(sink, unsigned-shift-right(value, 56))
+  write-u8(sink, unsigned-shift-right(value, 48))
+  write-u8(sink, unsigned-shift-right(value, 40))
+  write-u8(sink, unsigned-shift-right(value, 32))
+  write-u8(sink, unsigned-shift-right(value, 24))
+  write-u8(sink, unsigned-shift-right(value, 16))
+  write-u8(sink, unsigned-shift-right(value, 8))
+  write-u8(sink, value)
+
+  back sink
+
+# Encode an unsigned integer as LEB128 varint octets.
+task encode-varint-octets, mark private
+  take value, like number
+  like list, like number
+
+  flex encoded, make list
+  flex remaining, value
+
+  fork test, is-below(remaining, 0)
+    hold save remaining, 0
+
+  flex group-index, 0
+
+  walk test
+    hook test, is-below(group-index, 10)
+    hook step
+      fork test, is-below(remaining, 128)
+        hold
+          encoded.push(bitwise-and(remaining, 127))
+          back encoded
+
+      firm chunk, bitwise-or(bitwise-and(remaining, 127), 128)
+      encoded.push(chunk)
+      save remaining, unsigned-shift-right(remaining, 7)
+      save group-index, add(group-index, 1)
+
+  encoded.push(bitwise-and(remaining, 127))
+
+  back encoded
+
+# Write an unsigned LEB128 variable-length integer into `sink`.
+task write-varint
+  take sink, like byte-sink
+  take value, like number
+  like byte-sink
+
+  firm encoded, encode-varint-octets(value)
+
+  back write-octet-list(sink, encoded)
+
+# Insert `prefix` bytes into `sink.octets` at `position` and
+# advance `sink.offset` accordingly.
+task insert-header-at, mark private
+  take sink, like byte-sink
+  take position, like number
+  take prefix, like list, like number
+  like byte-sink
+
+  flex rebuilt, make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, position)
+    hook step
+      rebuilt.push(sink.octets.get(index))
+      save index, add(index, 1)
+
+  flex prefix-index, 0
+
+  walk test
+    hook test, is-below(prefix-index, prefix.length)
+    hook step
+      rebuilt.push(prefix.get(prefix-index))
+      save prefix-index, add(prefix-index, 1)
+
+  walk test
+    hook test, is-below(index, sink.octets.length)
+    hook step
+      rebuilt.push(sink.octets.get(index))
+      save index, add(index, 1)
+
+  save sink.octets, rebuilt
+  save sink.offset, rebuilt.length
+
+  back sink
+
+# Open a length-prefixed sub-block starting at the current byte
+# offset. Pair with `end-span-u32-le`, `end-span-u32-be`, or
+# `end-span-varint`.
+task begin-span
+  take sink, like byte-sink
+  like byte-sink
+
+  sink.span-starts.push(sink.offset)
+  back sink
+
+# Close the most recent span and prepend its payload byte length
+# as a 32-bit little-endian unsigned integer.
+task end-span-u32-le
+  take sink, like byte-sink
+  like byte-sink
+
+  fork test, is-equal(sink.span-starts.length, 0)
+    hold back sink
+
+  firm start, sink.span-starts.pop()
+  firm payload-length, subtract(sink.offset, start)
+  flex header, make list
+
+  header.push(bitwise-and(payload-length, 255))
+  header.push(bitwise-and(unsigned-shift-right(payload-length, 8), 255))
+  header.push(bitwise-and(unsigned-shift-right(payload-length, 16), 255))
+  header.push(bitwise-and(unsigned-shift-right(payload-length, 24), 255))
+
+  back
+    insert-header-at
+      bind sink, sink
+      bind position, start
+      bind prefix, header
+
+# Close the most recent span and prepend its payload byte length
+# as a 32-bit big-endian unsigned integer.
+task end-span-u32-be
+  take sink, like byte-sink
+  like byte-sink
+
+  fork test, is-equal(sink.span-starts.length, 0)
+    hold back sink
+
+  firm start, sink.span-starts.pop()
+  firm payload-length, subtract(sink.offset, start)
+  flex header, make list
+
+  header.push(bitwise-and(unsigned-shift-right(payload-length, 24), 255))
+  header.push(bitwise-and(unsigned-shift-right(payload-length, 16), 255))
+  header.push(bitwise-and(unsigned-shift-right(payload-length, 8), 255))
+  header.push(bitwise-and(payload-length, 255))
+
+  back
+    insert-header-at
+      bind sink, sink
+      bind position, start
+      bind prefix, header
+
+# Close the most recent span and prepend its payload byte length
+# as an unsigned LEB128 varint.
+task end-span-varint
+  take sink, like byte-sink
+  like byte-sink
+
+  fork test, is-equal(sink.span-starts.length, 0)
+    hold back sink
+
+  firm start, sink.span-starts.pop()
+  firm payload-length, subtract(sink.offset, start)
+  firm header, encode-varint-octets(payload-length)
+
+  back
+    insert-header-at
+      bind sink, sink
+      bind position, start
+      bind prefix, header
+
+# Return the exact byte offset written into `sink` so far.
+task byte-sink-offset
+  take sink, like byte-sink
+  like number
+
+  back sink.offset
+
+# Materialize all written octets as a native `bytes` buffer.
+task finish-bytes
+  take sink, like byte-sink
+  like bytes
+
+  back from-byte-list(sink.octets)
+
+# Return an independent copy of the written octet list.
+task finish-octet-list
+  take sink, like byte-sink
+  like list, like number
+
+  back sink.octets.copy()

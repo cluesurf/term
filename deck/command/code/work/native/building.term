@@ -424,10 +424,13 @@ task install-binary-atomic
         hold
           sign-binary-darwin(dest)
 
-# Resolve the Rust build profile (`dev`, `standard`, or
-# `release`): explicit ask takes precedence over
-# `TERM_RUST_PROFILE`, defaulting to `release` for shipping
-# builds.
+# Resolve the Rust build profile (`dev`, `standard`, `release`,
+# or `distro`): explicit ask takes precedence over
+# `TERM_RUST_PROFILE` and `TERM_RUST_DISTRO`, defaulting to
+# `release` (`opt-level = 3`, `codegen-units = 16`,
+# `lto = "thin"`) for fast shipping builds while reserving
+# size-optimized `opt-level = "s"` + `codegen-units = 1` for
+# `distro`.
 task resolve-rust-profile
   take requested, like text
     fall ''
@@ -439,8 +442,14 @@ task resolve-rust-profile
     hold back 'dev'
   fork test, is-equal(req, 'standard')
     hold back 'standard'
+  fork test, is-equal(req, 'distro')
+    hold back 'distro'
   fork test, is-equal(req, 'release')
-    hold back 'release'
+    hold
+      fork test, cargo-flag-enabled('TERM_RUST_DISTRO')
+        hold back 'distro'
+
+      back 'release'
 
   firm env-profile, trim(variable-or('TERM_RUST_PROFILE', ''))
 
@@ -451,8 +460,17 @@ task resolve-rust-profile
     hold back 'dev'
   fork test, is-equal(env-profile, 'standard')
     hold back 'standard'
+  fork test, is-equal(env-profile, 'distro')
+    hold back 'distro'
   fork test, is-equal(env-profile, 'release')
-    hold back 'release'
+    hold
+      fork test, cargo-flag-enabled('TERM_RUST_DISTRO')
+        hold back 'distro'
+
+      back 'release'
+
+  fork test, cargo-flag-enabled('TERM_RUST_DISTRO')
+    hold back 'distro'
 
   back 'release'
 
@@ -721,11 +739,12 @@ task cargo-target-triple, mark private
   back trim(variable-or('TERM_CARGO_TARGET', ''))
 
 # Cargo.toml manifest for a generated Rust project. Release
-# builds optimize for binary size (`opt-level = "s"`,
-# `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`,
-# `strip = "symbols"`) now that jobs and defects propagate
-# cooperatively via typed `Result` without `catch_unwind`. Dev
-# builds optimize for fast incremental compilation
+# builds optimize for fast execution and parallel LLVM codegen
+# (`opt-level = 3`, `lto = "thin"`, `codegen-units = 16`,
+# `panic = "abort"`, `strip = "symbols"`). Distro builds
+# (`profile = "distro"` or `TERM_RUST_DISTRO=1`) optimize for
+# compact binary size (`opt-level = "s"`, `codegen-units = 1`).
+# Dev builds optimize for fast incremental compilation
 # (`opt-level = 0`, `lto = false`, `incremental = true`,
 # `codegen-units = 16`, `debug = 0`). Callers may still pass
 # `panic-mode = "unwind"` explicitly, LLVM IR emission passes
@@ -769,8 +788,11 @@ task cargo-manifest-text
   fork test, is-equal(profile, 'standard')
     hold
       back '{workspace-section}[package]\nname = "{binary}"\nversion = "0.1.0"\nedition = "2021"\n{lib-section}\n[dependencies]\n{listed}\n\n[profile.standard]\ninherits = "dev"\nopt-level = 1\nlto = false\nincremental = true\ncodegen-units = 16\ndebug = 0\npanic = "{panic-mode}"\n'
+  fork test, or(is-equal(profile, 'distro'), cargo-flag-enabled('TERM_RUST_DISTRO'))
+    hold
+      back '{workspace-section}[package]\nname = "{binary}"\nversion = "0.1.0"\nedition = "2021"\n{lib-section}\n[dependencies]\n{listed}\n\n[profile.release]\nopt-level = "s"\nlto = {lto-value}\ncodegen-units = 1\npanic = "{panic-mode}"\nstrip = "symbols"\n'
 
-  back '{workspace-section}[package]\nname = "{binary}"\nversion = "0.1.0"\nedition = "2021"\n{lib-section}\n[dependencies]\n{listed}\n\n[profile.release]\nopt-level = "s"\nlto = {lto-value}\ncodegen-units = 1\npanic = "{panic-mode}"\nstrip = "symbols"\n'
+  back '{workspace-section}[package]\nname = "{binary}"\nversion = "0.1.0"\nedition = "2021"\n{lib-section}\n[dependencies]\n{listed}\n\n[profile.release]\nopt-level = 3\nlto = {lto-value}\ncodegen-units = 16\npanic = "{panic-mode}"\nstrip = "symbols"\n'
 
 # select the Rust WebAssembly target triple for `--emit wasm`:
 #
@@ -1507,54 +1529,455 @@ task marked-source-from-units
 
   back '{shared}\n\n{join(sections, '\n\n')}\n'
 
-# Return true when `shared-body` (already stripped of
-# `term_runtime` and the entry `fn main`) defines extra
-# top-level functions, structs, enums, or statics that unit
-# crates might reference cyclically.
-task shared-body-has-non-runtime-code, mark private
-  take shared-body, like text
+# Result of partitioning `shared-body` into extractable docked
+# `@term/base` Rust shims / compiler runtime helpers (for the
+# shared `term_shims` crate) versus remaining `main.rs` lines
+# and any non-runtime top-level user definitions.
+form shared-shim-split
+  link has-shims, like boolean
+  link has-blocking-code, like boolean
+  link has-worker-dispatch, like boolean
+  link shims-source, like text
+  link main-body, like text
+
+# Count net `{` minus `}` on one Rust source line outside `//`
+# comments and double-quoted string literals.
+task rust-line-brace-delta, mark private
+  take line, like text
+  like number
+
+  firm total, rune-count(line)
+  flex index, 0
+  flex delta, 0
+  flex in-string, false
+  flex escaped, false
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm code, rune-code-at(line, index)
+
+      fork test, in-string
+        hold
+          fork test, escaped
+            hold
+              save escaped, false
+            miss
+              fork test, is-equal(code, 92)
+                hold
+                  save escaped, true
+                miss
+                  fork test, is-equal(code, 34)
+                    hold
+                      save in-string, false
+
+          save index, add(index, 1)
+          turn next
+
+      fork test
+        and
+          is-equal(code, 47)
+          is-below(add(index, 1), total)
+          is-equal(rune-code-at(line, add(index, 1)), 47)
+        hold back delta
+
+      fork test, is-equal(code, 34)
+        hold
+          save in-string, true
+          save index, add(index, 1)
+          turn next
+
+      fork test, is-equal(code, 123)
+        hold
+          save delta, add(delta, 1)
+        miss
+          fork test, is-equal(code, 125)
+            hold
+              save delta, subtract(delta, 1)
+
+      save index, add(index, 1)
+
+  back delta
+
+task is-compiler-runtime-item-line, mark private
+  take trimmed, like text
   like boolean
+
+  back
+    or
+      starts-with(trimmed, 'fn __term_')
+      starts-with(trimmed, 'pub fn __term_')
+      starts-with(trimmed, 'async fn __term_')
+      starts-with(trimmed, 'pub async fn __term_')
+      starts-with(trimmed, 'struct __Term')
+      starts-with(trimmed, 'pub struct __Term')
+      starts-with(trimmed, 'enum __Term')
+      starts-with(trimmed, 'pub enum __Term')
+      starts-with(trimmed, 'static __TERM_')
+      starts-with(trimmed, 'pub static __TERM_')
+      starts-with(trimmed, 'const __TERM_')
+      starts-with(trimmed, 'pub const __TERM_')
+      and(starts-with(trimmed, 'thread_local!'), text-holds(trimmed, '__TERM_'))
+      and(starts-with(trimmed, 'impl '), text-holds(trimmed, '__Term'))
+
+task is-top-level-code-item-line, mark private
+  take trimmed, like text
+  like boolean
+
+  back
+    or
+      starts-with(trimmed, 'fn ')
+      starts-with(trimmed, 'pub fn ')
+      starts-with(trimmed, 'async fn ')
+      starts-with(trimmed, 'pub async fn ')
+      starts-with(trimmed, 'struct ')
+      starts-with(trimmed, 'pub struct ')
+      starts-with(trimmed, 'enum ')
+      starts-with(trimmed, 'pub enum ')
+      starts-with(trimmed, 'static ')
+      starts-with(trimmed, 'pub static ')
+      starts-with(trimmed, 'const ')
+      starts-with(trimmed, 'pub const ')
+      starts-with(trimmed, 'thread_local!')
+
+task promote-rust-visibility, mark private
+  take line, like text
+  like text
+
+  firm trimmed, trim(line)
+
+  fork test, starts-with(trimmed, 'mod ')
+    hold back replace-all(line, 'mod ', 'pub mod ')
+  fork test, starts-with(trimmed, 'fn ')
+    hold back replace-all(line, 'fn ', 'pub fn ')
+  fork test, starts-with(trimmed, 'async fn ')
+    hold back replace-all(line, 'async fn ', 'pub async fn ')
+  fork test, starts-with(trimmed, 'struct ')
+    hold back replace-all(line, 'struct ', 'pub struct ')
+  fork test, starts-with(trimmed, 'enum ')
+    hold back replace-all(line, 'enum ', 'pub enum ')
+  fork test, starts-with(trimmed, 'static ')
+    hold back replace-all(line, 'static ', 'pub static ')
+  fork test, starts-with(trimmed, 'const ')
+    hold back replace-all(line, 'const ', 'pub const ')
+  fork test
+    and(starts-with(trimmed, 'thread_local!'), text-holds(line, 'static __TERM_'))
+    hold back replace-all(line, 'static __TERM_', 'pub static __TERM_')
+
+  back line
+
+task shim-block-depends-on-user-types, mark private
+  take block-text, like text
+  like boolean
+
+  back
+    or
+      text-holds(block-text, 'use super::*;')
+      text-holds(block-text, 'use super::Datagram;')
+
+task worker-dispatch-shim-bridge, mark private
+  like text
+
+  back
+    role rust
+      #[allow(dead_code)]
+      static __TERM_WORKER_DISPATCH_FN: std::sync::OnceLock<fn(&str) -> String> = std::sync::OnceLock::new();
+      #[allow(dead_code)]
+      pub fn __term_register_worker_dispatch(dispatch: fn(&str) -> String) {
+          let _ = __TERM_WORKER_DISPATCH_FN.set(dispatch);
+      }
+      #[allow(dead_code)]
+      pub fn __term_worker_run(entry: &str) -> String {
+          match __TERM_WORKER_DISPATCH_FN.get() {
+              Some(dispatch) => dispatch(entry),
+              None => "defect".to_string(),
+          }
+      }
+
+# Partition `shared-body` (already stripped of `term_runtime`
+# and unit `include!` lines) into extractable docked `@term/base`
+# Rust shims + compiler runtime helpers for `term_shims`, versus
+# remaining `main.rs` lines and any blocking non-runtime user
+# definitions.
+task split-shared-body-shims
+  take shared-body, like text
+  like shared-shim-split
+
+  flex shim-blocks, make list
+  flex main-lines, make list
+  flex pending-attributes, make list
+  flex current-block, make list
+  flex capture-mode, ''
+  flex brace-depth, 0
+  flex has-blocking-code, false
+  flex has-worker-dispatch, false
 
   walk split(shared-body, '\n')
     take line, like text
     firm trimmed, trim(line)
-    fork test
-      or
-        is-equal(trimmed, '')
-        starts-with(trimmed, '//')
-        starts-with(trimmed, '#![')
-        starts-with(trimmed, '#[')
-        starts-with(trimmed, 'use ')
-        starts-with(trimmed, 'pub use ')
-      hold turn next
-    fork test
-      or
-        starts-with(trimmed, 'fn ')
-        starts-with(trimmed, 'pub fn ')
-        starts-with(trimmed, 'async fn ')
-        starts-with(trimmed, 'pub async fn ')
-        starts-with(trimmed, 'struct ')
-        starts-with(trimmed, 'pub struct ')
-        starts-with(trimmed, 'enum ')
-        starts-with(trimmed, 'pub enum ')
-        starts-with(trimmed, 'static ')
-        starts-with(trimmed, 'pub static ')
-        starts-with(trimmed, 'const ')
-        starts-with(trimmed, 'pub const ')
-        starts-with(trimmed, 'thread_local!')
-      hold back true
+    firm delta, rust-line-brace-delta(line)
 
-  back false
+    fork test, is-unequal(capture-mode, '')
+      hold
+        current-block.push(line)
+        save brace-depth, add(brace-depth, delta)
+
+        fork test, is-maximum(brace-depth, 0)
+          hold
+            save brace-depth, 0
+            firm block-text, join(current-block, '\n')
+
+            fork test, is-equal(capture-mode, 'mod')
+              hold
+                fork test, shim-block-depends-on-user-types(block-text)
+                  hold
+                    save has-blocking-code, true
+                    main-lines.push(block-text)
+                  miss
+                    shim-blocks.push(block-text)
+              miss
+                fork test, is-equal(capture-mode, 'worker-dispatch')
+                  hold
+                    save has-worker-dispatch, true
+                    main-lines.push(replace-all(block-text, 'fn __term_worker_run(', 'fn __term_worker_run_impl('))
+                  miss
+                    shim-blocks.push(block-text)
+
+            save current-block, make list
+            save capture-mode, ''
+
+        turn next
+
+    fork test, is-equal(brace-depth, 0)
+      hold
+        fork test, starts-with(trimmed, '#[')
+          hold
+            pending-attributes.push(line)
+            turn next
+
+        fork test
+          or
+            starts-with(trimmed, 'mod ')
+            starts-with(trimmed, 'pub mod ')
+          hold
+            walk pending-attributes
+              take attr, like text
+              current-block.push(attr)
+
+            save pending-attributes, make list
+            current-block.push(promote-rust-visibility(line))
+            save brace-depth, add(brace-depth, delta)
+
+            fork test, is-above(brace-depth, 0)
+              hold
+                save capture-mode, 'mod'
+              miss
+                firm block-text, join(current-block, '\n')
+
+                fork test, shim-block-depends-on-user-types(block-text)
+                  hold
+                    save has-blocking-code, true
+                    main-lines.push(block-text)
+                  miss
+                    shim-blocks.push(block-text)
+
+                save current-block, make list
+
+            turn next
+
+        fork test, is-compiler-runtime-item-line(trimmed)
+          hold
+            firm is-worker-dispatch, text-holds(trimmed, 'fn __term_worker_run(')
+
+            walk pending-attributes
+              take attr, like text
+              current-block.push(attr)
+
+            save pending-attributes, make list
+
+            fork test, is-worker-dispatch
+              hold
+                current-block.push(line)
+              miss
+                current-block.push(promote-rust-visibility(line))
+
+            save brace-depth, add(brace-depth, delta)
+
+            fork test, is-above(brace-depth, 0)
+              hold
+                fork test, is-worker-dispatch
+                  hold
+                    save capture-mode, 'worker-dispatch'
+                  miss
+                    save capture-mode, 'runtime'
+              miss
+                firm block-text, join(current-block, '\n')
+
+                fork test, is-worker-dispatch
+                  hold
+                    save has-worker-dispatch, true
+                    main-lines.push(replace-all(block-text, 'fn __term_worker_run(', 'fn __term_worker_run_impl('))
+                  miss
+                    shim-blocks.push(block-text)
+
+                save current-block, make list
+
+            turn next
+
+        walk pending-attributes
+          take attr, like text
+          main-lines.push(attr)
+
+        save pending-attributes, make list
+
+        fork test, is-top-level-code-item-line(trimmed)
+          hold
+            save has-blocking-code, true
+
+        main-lines.push(line)
+        save brace-depth, add(brace-depth, delta)
+
+        fork test, is-below(brace-depth, 0)
+          hold
+            save brace-depth, 0
+      miss
+        main-lines.push(line)
+        save brace-depth, add(brace-depth, delta)
+
+        fork test, is-below(brace-depth, 0)
+          hold
+            save brace-depth, 0
+
+  walk pending-attributes
+    take attr, like text
+    main-lines.push(attr)
+
+  fork test, is-above(current-block.length, 0)
+    hold
+      main-lines.push(join(current-block, '\n'))
+
+  fork test, has-worker-dispatch
+    hold
+      shim-blocks.push(worker-dispatch-shim-bridge())
+
+  back
+    make shared-shim-split
+      bind has-shims, is-above(shim-blocks.length, 0)
+      bind has-blocking-code, has-blocking-code
+      bind has-worker-dispatch, has-worker-dispatch
+      bind shims-source, join(shim-blocks, '\n\n')
+      bind main-body, join(main-lines, '\n')
+
+# Insert `import-block` immediately after any leading `#![...]`
+# inner attributes in a Rust crate source.
+task insert-crate-import, mark private
+  take source, like text
+  take import-block, like text
+  like text
+
+  flex lines, split(source, '\n')
+  flex out, make list
+  flex inserted, false
+
+  walk lines
+    take line, like text
+    firm trimmed, trim(line)
+
+    fork test
+      and
+        not(inserted)
+        not(starts-with(trimmed, '#!['))
+        is-unequal(trimmed, '')
+      hold
+        out.push(import-block)
+        save inserted, true
+
+    out.push(line)
+
+  fork test, not(inserted)
+    hold
+      out.push(import-block)
+
+  back join(out, '\n')
+
+# Render the shared `term_shims` library crate manifest and
+# source so docked `@term/base` shims (`regex`, `json`,
+# `octets`, `tcp`, `termworker`, etc.) compile once and are
+# shared across all Tarjan-SCC member crates.
+task rust-shims-crate-manifest, mark private
+  take uses-runtime, like boolean
+  take runtime-path, like text
+  take external-crates, like list, like text
+  like text
+
+  flex lines, make list
+
+  lines.push('[package]')
+  lines.push('name = "term_shims"')
+  lines.push('version = "0.1.0"')
+  lines.push('edition = "2021"')
+  lines.push('')
+  lines.push('[lib]')
+  lines.push('path = "src/lib.rs"')
+
+  fork test, or(uses-runtime, is-above(external-crates.length, 0))
+    hold
+      lines.push('')
+      lines.push('[dependencies]')
+
+      fork test, uses-runtime
+        hold
+          lines.push('term_runtime = \{ path = "{runtime-path}" \}')
+
+      walk external-crates
+        take crate-line, like text
+        lines.push(crate-line)
+
+  back '{join(lines, '\n')}\n'
+
+task rust-shims-crate-source, mark private
+  take uses-runtime, like boolean
+  take shims-source, like text
+  like text
+
+  flex parts, make list
+
+  parts.push('#![allow(dead_code, unused_imports, unused_variables, clippy::all)]')
+
+  fork test, uses-runtime
+    hold
+      parts.push('#[allow(unused_imports)]\npub use term_runtime::*;')
+
+  parts.push(shims-source)
+  back '{join(parts, '\n\n')}\n'
+
+# Return true when `shared-body` (already stripped of
+# `term_runtime` and the entry `fn main`) defines extra
+# top-level non-shim user functions, structs, enums, or statics
+# that unit crates might reference cyclically. Docked
+# `@term/base` Rust shim modules (`mod regex`, `mod json`,
+# `mod octets`, `mod tcp`, `mod termworker`, etc.) are extracted
+# cleanly into `term_shims` and do NOT block multi-crate
+# splitting.
+task shared-body-has-non-runtime-code, mark private
+  take shared-body, like text
+  like boolean
+
+  back split-shared-body-shims(shared-body).has-blocking-code
 
 # Render a member SCC crate's `Cargo.toml` with the active
-# `term_runtime` path, upstream SCC path dependencies, and any
-# external Cargo crates referenced by that component's Rust
-# code.
+# `term_runtime` path, optional `term_shims` path, upstream SCC
+# path dependencies, and any external Cargo crates referenced by
+# that component's Rust code.
 task multi-crate-member-manifest
   take component, like rust-scc-crate
   take uses-runtime, like boolean
   take runtime-path, like text
   take external-crates, like list, like text
+  take uses-shims, like boolean
+    fall false
+  take shims-path, like text
+    fall '../../term_shims'
   like text
 
   flex lines, make list
@@ -1570,6 +1993,7 @@ task multi-crate-member-manifest
   firm has-dependencies
     or
       uses-runtime
+      uses-shims
       is-above(component.dependencies.length, 0)
       is-above(external-crates.length, 0)
 
@@ -1582,6 +2006,10 @@ task multi-crate-member-manifest
         hold
           lines.push('term_runtime = \{ path = "{runtime-path}" \}')
 
+      fork test, uses-shims
+        hold
+          lines.push('term_shims = \{ path = "{shims-path}" \}')
+
       walk component.dependencies
         take dependency, like text
         lines.push('{dependency} = \{ path = "../{dependency}" \}')
@@ -1593,11 +2021,14 @@ task multi-crate-member-manifest
   back '{join(lines, '\n')}\n'
 
 # Render the root `[workspace]` header listing `term_runtime`
-# (when local) and every Tarjan-SCC member crate.
+# (when local), `term_shims` (when present), and every
+# Tarjan-SCC member crate.
 task multi-crate-workspace-section
   take uses-runtime, like boolean
   take local-runtime, like boolean
   take components, like list, like rust-scc-crate
+  take uses-shims, like boolean
+    fall false
   like text
 
   flex lines, make list
@@ -1608,6 +2039,10 @@ task multi-crate-workspace-section
   fork test, and(uses-runtime, local-runtime)
     hold
       lines.push('  "term_runtime",')
+
+  fork test, uses-shims
+    hold
+      lines.push('  "term_shims",')
 
   walk components
     take component, like rust-scc-crate
@@ -2169,6 +2604,7 @@ task build-native-typed
                         hold
                           save emitted-multi-crate, true
                           flex runtime-relative-path, '../../term_runtime'
+                          flex shims-runtime-path, '../term_runtime'
                           firm local-runtime, not(use-external-runtime)
 
                           fork test, multi-layout.uses-runtime-crate
@@ -2184,6 +2620,7 @@ task build-native-typed
                                     true
 
                                   save runtime-relative-path, toml-path(runtime-dir)
+                                  save shims-runtime-path, toml-path(runtime-dir)
 
                                   dep-lines.push 'term_runtime = \{ path = "{runtime-relative-path}" \}'
                                 miss
@@ -2194,6 +2631,30 @@ task build-native-typed
                                     multi-layout.runtime-lib
                                     false
                                   dep-lines.push 'term_runtime = \{ path = "term_runtime" \}'
+
+                          firm shared-only, shared-unit-body-for-check(typed-units)
+                          firm shim-split, split-shared-body-shims(shared-only)
+                          firm uses-shims, shim-split.has-shims
+
+                          fork test, uses-shims
+                            hold
+                              firm shims-dir, path-join(project, 'term_shims')
+                              firm shims-external
+                                lean-crates
+                                  crates-named(shim-split.shims-source, stdlib-cargo-toml)
+                              firm shims-manifest
+                                rust-shims-crate-manifest multi-layout.uses-runtime-crate
+                                  shims-runtime-path
+                                  shims-external
+                              firm shims-lib
+                                rust-shims-crate-source multi-layout.uses-runtime-crate
+                                  shim-split.shims-source
+
+                              write-rust-runtime-crate shims-dir
+                                shims-manifest
+                                shims-lib
+                                false
+                              dep-lines.push 'term_shims = \{ path = "term_shims" \}'
 
                           walk multi-layout.crates
                             take component, like rust-scc-crate
@@ -2211,22 +2672,61 @@ task build-native-typed
                                 multi-layout.uses-runtime-crate
                                 runtime-relative-path
                                 component-external
+                                uses-shims
+                                '../../term_shims'
+                            flex component-lib-source, component.source
+
+                            fork test, uses-shims
+                              hold
+                                save component-lib-source
+                                  insert-crate-import component-lib-source
+                                    '#[allow(unused_imports)]\npub use term_shims::*;'
 
                             write-text-if-changed
                               path-join(crate-directory, 'Cargo.toml')
                               member-manifest
                             write-text-if-changed
                               path-join(crate-source-directory, 'lib.rs')
-                              component.source
+                              component-lib-source
                             dep-lines.push '{component.name} = \{ path = "{component.path}" \}'
 
                           save workspace-section
                             multi-crate-workspace-section multi-layout.uses-runtime-crate
                               local-runtime
                               multi-layout.crates
+                              uses-shims
+
+                          flex final-main-source, multi-layout.main-source
+
+                          fork test, uses-shims
+                            hold
+                              flex main-rebuilt, make list
+
+                              fork test, is-unequal(trim(shim-split.main-body), '')
+                                hold
+                                  main-rebuilt.push(shim-split.main-body)
+
+                              main-rebuilt.push('#[allow(unused_imports)]\npub use term_shims::*;')
+                              main-rebuilt.push('#[allow(unused_imports)]')
+
+                              walk multi-layout.crates
+                                take component, like rust-scc-crate
+                                main-rebuilt.push('use {component.name}::*;')
+
+                              flex main-entry-code, main
+
+                              fork test, shim-split.has-worker-dispatch
+                                hold
+                                  save main-entry-code
+                                    replace-all main-entry-code
+                                      'fn main() \{'
+                                      'fn main() \{\n    __term_register_worker_dispatch(__term_worker_run_impl);'
+
+                              main-rebuilt.push(main-entry-code)
+                              save final-main-source, '{join(main-rebuilt, '\n\n')}\n'
 
                           write-text-if-changed path-join(source-dir, 'main.rs')
-                            multi-layout.main-source
+                            final-main-source
 
               fork test, not(emitted-multi-crate)
                 hold

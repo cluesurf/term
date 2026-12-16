@@ -68,6 +68,9 @@ load ../../compile/import-scope
 
 load ../scheme
   find scheme
+  find env-undo-entry
+  find scoped-env-set
+  find restore-env-undo
   find free-type-vars
   find set-shared-forms
   find restore-shared-forms
@@ -151,6 +154,10 @@ task infer-program
       profile
       overload-groups
       scopes
+  # Activate Rémy lexical scope levels from the start of inference
+  # so `generalize` runs O(|type|) level filtering instead of
+  # scanning the entire module environment.
+  save st.sub.level-used, true
   firm previous-shared-forms, set-shared-forms(st.program)
 
   fill-tables(st)
@@ -853,7 +860,14 @@ task check-function-with-claims, mark private
 
       save st.current-bounds, bounds
       save st.current-generic-names, signature.generic-names
-      firm env, copy-env-of(st.module-env)
+
+      # Check `fall` defaults against the unshadowed module
+      # environment before pushing this task's own parameters onto
+      # `st.module-env` via the O(delta) LIFO undo log.
+      check-fallbacks(st, task-params, signature.params)
+
+      flex parameter-undo, like list, like env-undo-entry
+        make list
 
       # a same-arity redefinition keeps the first signature, but
       # a merged program can still hand this body more params
@@ -872,14 +886,18 @@ task check-function-with-claims, mark private
             save param-type, seed-maybe-type(st, param.type, no-generics)
 
         flex no-vars, make list
-        save env.{param.name}, bound-scheme(st, no-vars, param-type)
-        save at, add(at, 1)
 
-      check-fallbacks(st, task-params, signature.params)
+        scoped-env-set st.module-env
+          parameter-undo
+          param.name
+          bound-scheme(st, no-vars, param-type)
+        save at, add(at, 1)
 
       firm prev-defer, st.sub.defer-symbolic-indices
       save st.sub.defer-symbolic-indices, is-kernel-proof
-      save node.body, check-body(st, task-body, env, signature.result)
+      save node.body, check-body(st, task-body, st.module-env, signature.result)
+
+      restore-env-undo(st.module-env, parameter-undo)
       save st.sub.defer-symbolic-indices, prev-defer
       save st.current-bounds, make list
       save st.current-generic-names, make hash
@@ -930,7 +948,7 @@ task check-fallbacks, mark private
             firm found
               infer-expression st
                 copy-expression(fallback)
-                copy-env-of(st.module-env)
+                st.module-env
 
             expect st
               found.type
@@ -987,25 +1005,6 @@ task rigidify-free-vars, mark private
           bind result, rigidify-free-vars(st, result)
     miss back resolved
 
-# a copy of an environment, its entries (and their binding
-# numbers) kept, as `new Map(env)` copied it
-task copy-env-of, mark private
-  take env
-    like hash
-      like text
-      like scheme
-  like hash
-    like text
-    like scheme
-
-  flex out, make hash
-
-  walk env.keys()
-    take key
-    save out.{key}, env.get(key)
-
-  back out
-
 # ---- a zone ----
 # A ZONE'S VIEW CHECKED: each embedded expression inferred with
 # the zone's params in scope, its `save` bindings threaded
@@ -1026,13 +1025,17 @@ task check-zone
       link body
       firm zone-params, params
       firm zone-body, body
-      firm env, copy-env-of(st.module-env)
+      flex zone-undo, like list, like env-undo-entry
+        make list
       flex empty-generics, make hash
 
       walk zone-params
         take param
         flex no-vars, make list
-        save env.{param.name}
+
+        scoped-env-set st.module-env
+          zone-undo
+          param.name
           bound-scheme(st, no-vars, seed-maybe-type(st, param.type, empty-generics))
 
       flex refs, make list
@@ -1043,9 +1046,16 @@ task check-zone
         take ref
         firm view-type, make type.named, bind name, 'view'
         flex no-vars, make list
-        save env.{ref}, bound-scheme(st, no-vars, view-type)
 
-      save node.body, check-zone-nodes(st, zone-body, env)
+        scoped-env-set st.module-env
+          zone-undo
+          ref
+          bound-scheme(st, no-vars, view-type)
+
+      save node.body
+        check-zone-nodes-scoped(st, zone-body, st.module-env, zone-undo)
+
+      restore-env-undo(st.module-env, zone-undo)
       back node
 
     miss back node
@@ -1104,19 +1114,34 @@ task check-zone-nodes
       like scheme
   like list, like view-node
 
+  flex local-undo, like list, like env-undo-entry
+    make list
+
+  back check-zone-nodes-scoped(st, nodes, env, local-undo)
+
+task check-zone-nodes-scoped, mark private
+  take st, like infer-state
+  take nodes, like list, like view-node
+  take env
+    like hash
+      like text
+      like scheme
+  take undo-log, like list, like env-undo-entry
+  like list, like view-node
+
   flex out, make list
   walk nodes
     take one
-    push(out, check-zone-node(st, one, env))
+    push(out, check-zone-node(st, one, env, undo-log))
 
   back out
 
 # ONE VIEW NODE CHECKED: an element's attributes, props and
 # children; a read's value; a save's value, bound for the nodes
 # after it; a setup call, typed for its effect; a fork's
-# conditions, each branch in a copy of the scope; a walk's item,
-# the element of the list it walks (or a fresh variable), in a
-# copy
+# conditions, each branch isolated with O(delta) undo rollback;
+# a walk's item, the element of the list it walks (or a fresh
+# variable), isolated with O(delta) undo rollback
 task check-zone-node, mark private
   take st, like infer-state
   take node, like view-node
@@ -1124,6 +1149,7 @@ task check-zone-node, mark private
     like hash
       like text
       like scheme
+  take undo-log, like list, like env-undo-entry
   like view-node
 
   sift node
@@ -1151,7 +1177,7 @@ task check-zone-node, mark private
         push(props-out, prop)
 
       save node.props, props-out
-      save node.children, check-zone-nodes(st, children, env)
+      save node.children, check-zone-nodes-scoped(st, children, env, undo-log)
 
       back node
 
@@ -1168,7 +1194,11 @@ task check-zone-node, mark private
       firm save-found, infer-expression(st, save-value, env)
       save node.value, save-found.node
       flex no-vars, make list
-      save env.{save-name}, bound-scheme(st, no-vars, save-found.type)
+
+      scoped-env-set env
+        undo-log
+        save-name
+        bound-scheme(st, no-vars, save-found.type)
 
       back node
 
@@ -1188,8 +1218,11 @@ task check-zone-node, mark private
         take branch
         firm cond-found, infer-expression(st, branch.cond, env)
         save branch.cond, cond-found.node
-        save branch.body, check-zone-nodes(st, branch.body, copy-env-of(env))
+        flex branch-undo, like list, like env-undo-entry
+          make list
+        save branch.body, check-zone-nodes-scoped(st, branch.body, env, branch-undo)
 
+        restore-env-undo(env, branch-undo)
         push(branches-out, branch)
 
       save node.branches, branches-out
@@ -1203,7 +1236,11 @@ task check-zone-node, mark private
 
       fork test, is-above(others.length, 0)
         hold
-          save node.otherwise, check-zone-nodes(st, others, copy-env-of(env))
+          flex otherwise-undo, like list, like env-undo-entry
+            make list
+          save node.otherwise, check-zone-nodes-scoped(st, others, env, otherwise-undo)
+
+          restore-env-undo(env, otherwise-undo)
 
       back node
 
@@ -1222,11 +1259,17 @@ task check-zone-node, mark private
           save item-type, iterable-element
         miss save item-type, fresh-variable(st)
 
-      firm inner, copy-env-of(env)
+      flex loop-undo, like list, like env-undo-entry
+        make list
       flex no-vars, make list
-      save inner.{walk-item}, bound-scheme(st, no-vars, item-type)
-      save node.body, check-zone-nodes(st, walk-body, inner)
 
+      scoped-env-set env
+        loop-undo
+        walk-item
+        bound-scheme(st, no-vars, item-type)
+      save node.body, check-zone-nodes-scoped(st, walk-body, env, loop-undo)
+
+      restore-env-undo(env, loop-undo)
       back node
 
     miss back node

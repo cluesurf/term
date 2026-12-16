@@ -1266,6 +1266,7 @@ task rust-module
     or
       any-prefix-bounded(scanned, 'term_cursor')
       any-bounded(scanned, 'term_width')
+  firm needs-text-fast, any-prefix-bounded(scanned, 'term_str_')
   firm needs-any-text, any-bounded(scanned, 'term_any_text')
   firm needs-int-float
     or
@@ -1294,6 +1295,7 @@ task rust-module
       needs-hash
       needs-shared
       needs-cursor
+      needs-text-fast
       needs-number
       needs-any-text
       needs-int-float
@@ -1324,6 +1326,10 @@ task rust-module
   fork test, needs-cursor
     hold
       push(ordered, term-cursor-text())
+
+  fork test, needs-text-fast
+    hold
+      push(ordered, term-text-fast-text())
 
   fork test, needs-number
     hold
@@ -1429,15 +1435,17 @@ task budget-text, mark private
       }
 
 # the Term `hash` on this backend: an insertion-ordered map
-# backed by SipHash `RandomState` for Hash-DoS resistance, plus
-# a process-seeded `FxHasher` for compatibility
+# backed by a per-process seeded `BuildHasherDefault<FxHasher>`
+# for zero per-map entropy syscalls and fast deterministic
+# hashing on every AST/symbol map
 task term-map-text, mark private
   like text
 
   back
     role rust
-      // Per-process randomized seed derived from OS entropy via RandomState
+      // Per-process randomized seed derived once from OS entropy via RandomState
       #[allow(dead_code)]
+      #[inline(always)]
       fn __term_hash_seed() -> u64 {
           static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
           *SEED.get_or_init(|| {
@@ -1448,50 +1456,45 @@ task term-map-text, mark private
           })
       }
       #[allow(dead_code)]
-      fn __term_map_key_state() -> &'static std::collections::hash_map::RandomState {
-          static STATE: std::sync::OnceLock<std::collections::hash_map::RandomState> = std::sync::OnceLock::new();
-          STATE.get_or_init(std::collections::hash_map::RandomState::new)
-      }
-      #[allow(dead_code)]
       #[derive(Clone, Copy)]
       pub struct FxHasher { hash: u64 }
       impl Default for FxHasher {
-          #[inline]
+          #[inline(always)]
           fn default() -> Self { FxHasher { hash: __term_hash_seed() } }
       }
       #[allow(dead_code)]
       impl FxHasher {
           const K: u64 = 0x517cc1b727220a95;
-          #[inline]
+          #[inline(always)]
           pub fn with_seed(seed: u64) -> Self { FxHasher { hash: seed } }
-          #[inline]
+          #[inline(always)]
           fn add(&mut self, word: u64) { self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K); }
       }
       impl std::hash::Hasher for FxHasher {
-          #[inline]
+          #[inline(always)]
           fn write(&mut self, mut bytes: &[u8]) {
               while bytes.len() >= 8 { let word = u64::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]); self.add(word); bytes = &bytes[8..]; }
               if bytes.len() >= 4 { let word = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64; self.add(word); bytes = &bytes[4..]; }
               if bytes.len() >= 2 { let word = u16::from_ne_bytes([bytes[0], bytes[1]]) as u64; self.add(word); bytes = &bytes[2..]; }
               if let Some(&b) = bytes.first() { self.add(b as u64); }
           }
-          #[inline]
+          #[inline(always)]
           fn write_u8(&mut self, i: u8) { self.add(i as u64); }
-          #[inline]
+          #[inline(always)]
           fn write_u16(&mut self, i: u16) { self.add(i as u64); }
-          #[inline]
+          #[inline(always)]
           fn write_u32(&mut self, i: u32) { self.add(i as u64); }
-          #[inline]
+          #[inline(always)]
           fn write_u64(&mut self, i: u64) { self.add(i); }
-          #[inline]
+          #[inline(always)]
           fn write_usize(&mut self, i: usize) { self.add(i as u64); }
-          #[inline]
+          #[inline(always)]
           fn finish(&self) -> u64 { self.hash ^ (self.hash >> 32) }
       }
       // Insertion-ordered hash map implementing Term `hash` semantics
       #[allow(dead_code)]
       #[derive(Clone)]
-      pub struct TermMap<K, V> { table: Vec<u32>, entry: Vec<Option<(u64, K, V)>>, live: usize, tombs: usize, dead: usize, state: std::collections::hash_map::RandomState }
+      pub struct TermMap<K, V> { table: Vec<u32>, entry: Vec<Option<(u64, K, V)>>, live: usize, tombs: usize, dead: usize, state: std::hash::BuildHasherDefault<FxHasher> }
       #[allow(dead_code)]
       impl<K: TermHash + Clone, V> TermMap<K, V> {
           // each key is held once, in its entry: the table holds entry indexes (EMPTY, or TOMB where one was removed), probed
@@ -1499,11 +1502,13 @@ task term-map-text, mark private
           // what a walk visits
           const EMPTY: u32 = u32::MAX;
           const TOMB: u32 = u32::MAX - 1;
-          pub fn new() -> Self { TermMap { table: Vec::new(), entry: Vec::new(), live: 0, tombs: 0, dead: 0, state: std::collections::hash_map::RandomState::new() } }
+          #[inline(always)]
+          pub fn new() -> Self { TermMap { table: Vec::new(), entry: Vec::new(), live: 0, tombs: 0, dead: 0, state: std::hash::BuildHasherDefault::default() } }
           pub fn len(&self) -> usize { self.live }
           pub fn is_empty(&self) -> bool { self.live == 0 }
           // a key hashed and compared AS A KEY (TermHash), never by value equality: a NaN key is one key and `-0.0` is
           // `0.0`, as on every backend
+          #[inline(always)]
           fn hash<Q: TermHash + ?Sized>(&self, key: &Q) -> u64 { let mut h = std::hash::BuildHasher::build_hasher(&self.state); key.term_hash(&mut h); std::hash::Hasher::finish(&h) }
           // the table slot holding the key, if it is present
           fn find<Q: TermHash + ?Sized>(&self, h: u64, key: &Q) -> Option<usize> where K: std::borrow::Borrow<Q> {
@@ -1638,10 +1643,9 @@ task term-map-text, mark private
       // a map as a key: by its entries in any order, so the hash is the sum of each entry's own hash
       impl<K: TermHash + Clone, V: TermHash> TermHash for TermMap<K, V> {
           fn term_hash<H: std::hash::Hasher>(&self, h: &mut H) {
-              let key_state = __term_map_key_state();
               let mut sum: u64 = 0;
               for (k, v) in self.iter() {
-                  let mut one = std::hash::BuildHasher::build_hasher(key_state);
+                  let mut one = FxHasher::default();
                   k.term_hash(&mut one);
                   v.term_hash(&mut one);
                   sum = sum.wrapping_add(std::hash::Hasher::finish(&one));
@@ -1826,20 +1830,32 @@ task term-cursor-text, mark private
       }
       // the UTF-8 width of a code point from its first byte
       #[allow(dead_code)]
-      #[inline]
+      #[inline(always)]
       pub fn term_width(x: u8) -> usize { if x < 0x80 { 1 } else if x < 0xE0 { 2 } else if x < 0xF0 { 3 } else { 4 } }
       #[allow(dead_code)]
+      #[inline(always)]
       pub fn term_cursor(h: &str, i: i64, c: &mut (usize, usize)) -> Option<char> {
           if i < 0 { return None; }
-          let o = term_cursor_to(h, i as usize, c);
+          let idx = i as usize;
+          if h.is_ascii() {
+              return h.as_bytes().get(idx).map(|&b| b as char);
+          }
+          let o = term_cursor_to(h, idx, c);
           h[o..].chars().next()
       }
       // the code points from a to e through the cursor, both clamped to the text and swapped when reversed (the Term
       // meaning): the cursor moves to the start, and the end is counted on from it
       #[allow(dead_code)]
+      #[inline(always)]
       pub fn term_cursor_slice(h: &str, a: i64, e: i64, c: &mut (usize, usize)) -> String {
           let (x, y) = if a <= e { (a, e) } else { (e, a) };
           let (x, y) = (x.max(0) as usize, y.max(0) as usize);
+          if h.is_ascii() {
+              let len = h.len();
+              let from = x.min(len);
+              let to = y.min(len);
+              return h[from..to].to_string();
+          }
           let b = h.as_bytes();
           let from = term_cursor_to(h, x, c);
           let delta = y - x;
@@ -1854,6 +1870,79 @@ task term-cursor-text, mark private
               k += 1;
           }
           h[from..to].to_string()
+      }
+
+# O(1) ASCII fast-path string helpers with exact UTF-8 scalar
+# fallback for multi-byte emojis and CJK scripts
+task term-text-fast-text, mark private
+  like text
+
+  back
+    role rust
+      #[allow(dead_code)]
+      #[inline(always)]
+      pub fn term_str_length(s: &str) -> i64 {
+          if s.is_ascii() { s.len() as i64 } else { s.chars().count() as i64 }
+      }
+      #[allow(dead_code)]
+      #[inline(always)]
+      pub fn term_str_rune_at(s: &str, i: i64) -> String {
+          if i < 0 { return String::new(); }
+          let idx = i as usize;
+          if s.is_ascii() {
+              return s.as_bytes().get(idx).map(|&b| (b as char).to_string()).unwrap_or_default();
+          }
+          s.chars().nth(idx).map(|c| c.to_string()).unwrap_or_default()
+      }
+      #[allow(dead_code)]
+      #[inline(always)]
+      pub fn term_str_rune_code_at(s: &str, i: i64) -> i64 {
+          if i < 0 { return -1; }
+          let idx = i as usize;
+          if s.is_ascii() {
+              return s.as_bytes().get(idx).map(|&b| b as i64).unwrap_or(-1);
+          }
+          s.chars().nth(idx).map(|c| c as i64).unwrap_or(-1)
+      }
+      #[allow(dead_code)]
+      #[inline(always)]
+      pub fn term_str_substring(s: &str, a: i64, e: i64) -> String {
+          if s.is_ascii() {
+              let n = s.len() as i64;
+              let x = a.max(0).min(n);
+              let y = e.max(0).min(n);
+              let (from, to) = if x <= y { (x as usize, y as usize) } else { (y as usize, x as usize) };
+              return s[from..to].to_string();
+          }
+          let n = s.chars().count() as i64;
+          let x = a.max(0).min(n);
+          let y = e.max(0).min(n);
+          let (from, to) = if x <= y { (x as usize, y as usize) } else { (y as usize, x as usize) };
+          s.chars().skip(from).take(to - from).collect::<String>()
+      }
+      #[allow(dead_code)]
+      #[inline(always)]
+      pub fn term_str_slice(s: &str, a: i64, e: i64) -> String {
+          term_str_substring(s, a, e)
+      }
+      #[allow(dead_code)]
+      #[inline(always)]
+      pub fn term_str_index_of(s: &str, needle: &str, from: i64) -> i64 {
+          let start_cp = from.max(0) as usize;
+          if s.is_ascii() {
+              if start_cp > s.len() { return -1; }
+              return match s[start_cp..].find(needle) { Some(b) => (start_cp + b) as i64, None => -1 };
+          }
+          let start = s.char_indices().nth(start_cp).map(|(b, _)| b).unwrap_or(s.len());
+          match s[start..].find(needle) { Some(b) => s[..start + b].chars().count() as i64, None => -1 }
+      }
+      #[allow(dead_code)]
+      #[inline(always)]
+      pub fn term_str_last_index_of(s: &str, needle: &str) -> i64 {
+          if s.is_ascii() {
+              return match s.rfind(needle) { Some(b) => b as i64, None => -1 };
+          }
+          match s.rfind(needle) { Some(b) => s[..b].chars().count() as i64, None => -1 }
       }
 
 # a float as text, ECMAScript's layout over the shortest
@@ -2156,6 +2245,7 @@ task rust-runtime-crate-source
   push(parts, term-hash-text())
   push(parts, term-shared-text(true))
   push(parts, term-cursor-text())
+  push(parts, term-text-fast-text())
   push(parts, term-number-text())
   push(parts, term-any-text-text())
   push(parts, term-int-float-text())

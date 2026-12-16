@@ -69,6 +69,9 @@ load @term/base/list
 load @term/base/maybe
   find maybe
 
+load @term/base/hash
+  find hash
+
 load @term/base/text
   find split
   find ends-with
@@ -92,6 +95,12 @@ load @term/base/file/create
 
 load @term/base/file/remove
   find remove-all
+
+load @term/base/environment
+  find has-variable
+  find variable
+  find set-variable
+  find remove-variable
 
 load @term/base/environment/path
   find known-directory
@@ -192,6 +201,17 @@ load @term/compiler/compile/program/emit
   find typescript-options
   find emit-typescript-with-map
 
+load @term/compiler/compile/query-engine
+  find query-database
+  find make-query-database
+  find advance-revision
+  find set-query-input
+  find read-query-input
+  find query-memo
+
+load @term/compiler/term/hash
+  find hash-text
+
 # the native build: the native lane's port of native-build.ts
 # (work/native/building.tree), where it was docked until
 # term-cli-in-term-0069
@@ -235,6 +255,7 @@ load @term/compiler/parser/diagnostic
 
 load @term/compiler/compile/node
   find statement
+  find statement-span
 
 load @term/compiler/check/binds
   find check-bind-targets
@@ -328,6 +349,7 @@ form program-emit
   link units, like boolean, fall false
   link source-map, like boolean, fall false
   link output-file, like text, fall ''
+  link skip-format, like boolean, fall false
 
 # an option's text, the empty text when the line did not name it
 task given, mark private
@@ -433,6 +455,19 @@ task emit-rust-one, mark private
       bind wake, no-wake()
       bind units, false
       bind fail, fail-emit
+      bind format-output, true
+
+task emit-rust-one-raw, mark private
+  take program, like list, like statement
+  like text
+
+  back
+    emit-rust
+      bind handed, program
+      bind wake, no-wake()
+      bind units, false
+      bind fail, fail-emit
+      bind format-output, false
 
 task emit-rust-units, mark private
   take program, like list, like statement
@@ -444,6 +479,74 @@ task emit-rust-units, mark private
       bind wake, no-wake()
       bind units, true
       bind fail, fail-emit
+      bind format-output, true
+
+task emit-rust-units-raw, mark private
+  take program, like list, like statement
+  like text
+
+  back
+    emit-rust
+      bind handed, program
+      bind wake, no-wake()
+      bind units, true
+      bind fail, fail-emit
+      bind format-output, false
+
+# Process-scoped Red-Green Salsa query database for memoizing
+# `--emit <target> --units` results across repeated invocations
+# with automatic backdating when emitted unit content is
+# unchanged.
+form emission-salsa-holder, mark shared
+  link database, like query-database
+
+firm emission-salsa-state
+  make emission-salsa-holder
+    bind database, make-query-database()
+
+form emission-query-metrics
+  link computes, like number
+  link reuses, like number
+  link backdates, like number
+
+task reset-emission-query-database
+  like void
+
+  save emission-salsa-state.database, make-query-database()
+
+task emission-query-stats
+  like emission-query-metrics
+
+  firm db, emission-salsa-state.database
+  back
+    make emission-query-metrics
+      bind computes, db.total-computes
+      bind reuses, db.total-reuses
+      bind backdates, db.total-backdates
+
+task as-units-emitted, mark private
+  take value, like dynamic
+  like units-emitted
+
+  back value
+
+task hash-units-emitted, mark private
+  take value, like dynamic
+  like text
+
+  firm units, as-units-emitted(value)
+  flex parts, make list
+
+  push(parts, units.main)
+
+  walk units.files
+    take pair, like list, like text
+
+    fork test, is-above(pair.length, 1)
+      hold
+        push(parts, '{get(pair, 0)}:{hash-text(get(pair, 1))}')
+
+  back hash-text(join(parts, '\n'))
 
 task emit-swift-one, mark private
   take program, like list, like statement
@@ -679,7 +782,24 @@ task compile-entry, mark private
     hold
       save request.cache, make none
 
-  back compile-text(request)
+  flex had-emit-flag, has-variable('TERM_EMIT_BUILD')
+  flex previous-emit-flag, ''
+
+  fork test, had-emit-flag
+    hold
+      save previous-emit-flag, variable('TERM_EMIT_BUILD')
+
+  set-variable('TERM_EMIT_BUILD', '1')
+
+  firm compiled, compile-text(request)
+
+  fork test, had-emit-flag
+    hold
+      set-variable('TERM_EMIT_BUILD', previous-emit-flag)
+    miss
+      remove-variable('TERM_EMIT_BUILD')
+
+  back compiled
 
 # the main file's text of a program cut by module, or the empty
 # text
@@ -730,6 +850,49 @@ task shift-source-map-lines, mark private
 
   back json-stringify(updated)
 
+# Compute a deterministic digest over the entry file and every
+# module file contributing statements to `program` so Salsa
+# `--units` reuse invalidates whenever either the entry or any
+# imported file changes.
+task program-closure-digest, mark private
+  take entry-file, like text
+  take entry-text, like text
+  take program, like list, like statement
+  like text
+
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+  flex parts, make list
+
+  seen.set(entry-file, true)
+  push(parts, '{entry-file}={hash-text(entry-text)}')
+
+  walk program
+    take item, like statement
+    firm module-file, statement-span(item).file
+
+    fork test, and(is-unequal(module-file, ''), not(seen.has(module-file)))
+      hold
+        seen.set(module-file, true)
+
+        fork test, path-exists(module-file)
+          hold
+            fork
+              mark unsafe
+              push(parts, '{module-file}={hash-text(read-whole(module-file))}')
+
+            halt take
+              take problem
+              push(parts, '{module-file}=unreadable')
+          miss
+            push(parts, '{module-file}=virtual')
+
+  push(parts, '#count:{program.length}')
+  back hash-text(join(parts, '\n'))
+
 # the source text, or every diagnostic rendered. `problems`
 # carries the same diagnostics whole, with the text their spans
 # point into, for the command to draw as Problem items
@@ -772,16 +935,49 @@ task emit-program
 
   fork test, and(input.units, is-unequal(env, 'node'))
     hold
-      firm written
-        emit-target-units
-          bind program, program
-          bind target, native-target-of(env)
-          bind prelude-of, prelude-for-units
-          bind emit-rust, emit-rust-units
-          bind emit-swift, emit-swift-units
-          bind emit-kotlin, emit-kotlin-units
-          bind hoist-imports, hoist-kotlin-imports
-      firm units, units-from-files(written)
+      firm database, emission-salsa-state.database
+      flex format-tag, 'formatted'
+
+      fork test, input.skip-format
+        hold
+          save format-tag, 'raw'
+
+      firm input-key, 'emit-units-input:{env}:{format-tag}:{file}'
+      firm query-key, 'emit-units-output:{env}:{format-tag}:{file}'
+      firm source-digest, program-closure-digest(file, text, program)
+
+      advance-revision(database)
+      set-query-input(database, input-key, source-digest, source-digest)
+
+      firm rust-unit-emitter, emit-rust-units
+
+      flex chosen-rust-units, rust-unit-emitter
+
+      fork test, input.skip-format
+        hold
+          save chosen-rust-units, emit-rust-units-raw
+
+      firm compute-units
+        task
+          take state, like query-database
+          like dynamic
+
+          read-query-input(state, input-key)
+
+          firm written
+            emit-target-units
+              bind program, program
+              bind target, native-target-of(env)
+              bind prelude-of, prelude-for-units
+              bind emit-rust, chosen-rust-units
+              bind emit-swift, emit-swift-units
+              bind emit-kotlin, emit-kotlin-units
+              bind hoist-imports, hoist-kotlin-imports
+
+          back units-from-files(written)
+      firm outcome
+        query-memo(database, query-key, compute-units, hash-units-emitted)
+      firm units, as-units-emitted(outcome.value)
 
       back
         make emitted
@@ -823,6 +1019,12 @@ task emit-program
         miss
           save ts-source, emit-typescript(result)
 
+  flex chosen-rust-one, emit-rust-one
+
+  fork test, input.skip-format
+    hold
+      save chosen-rust-one, emit-rust-one-raw
+
   flex source
     emit-target
       bind program, program
@@ -830,7 +1032,7 @@ task emit-program
       bind target, emit-target-of(env)
       bind prelude-of, prelude-for-target
       bind join-prelude, join-type-script-prelude
-      bind emit-rust, emit-rust-one
+      bind emit-rust, chosen-rust-one
       bind emit-swift, emit-swift-one
       bind emit-kotlin, emit-kotlin-one
       bind hoist-imports, hoist-kotlin-imports
@@ -1532,6 +1734,7 @@ task call-through-rust, mark private
         bind root, input.root
         bind file, given(input.file)
         bind target, 'rust'
+        bind skip-format, true
 
   fork test, not(emitted.ok)
     hold
@@ -1774,6 +1977,7 @@ task call-native, mark private
         bind units, input.units
         bind source-map, input.source-map
         bind output-file, given(input.out)
+        bind skip-format, wants-build
 
   # a check error refuses: every problem drawn, nothing written,
   # exit 1

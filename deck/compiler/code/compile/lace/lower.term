@@ -1,0 +1,1668 @@
+# Lowering passes and pure-Term reference interpreter for Term's
+# `lace` DSL:
+#
+# - Zero-copy template decomposition (splitting interpolated
+#   strings into direct sequential sink writes with zero
+#   intermediate string allocation)
+# - Compile-time adjacent literal and raw-byte coalescing
+# - Type-aware auto-emission verification (allowing bare text
+#   or bytes expressions while letting void calls execute
+#   without emitting)
+# - Direct pure-Term execution (`run-lace-text`,
+#   `run-lace-mixed-bytes`, `run-lace-bytes`) over `@term/base/lace`
+mark stable
+
+load @term/base/bytes
+  find bytes
+  find from-byte-list
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text/unicode
+  find to-runes
+
+load @term/base/text
+  find contains
+  find replace-all
+  find split
+  find starts-with
+  find ends-with
+  find trim
+  find substring
+
+load @term/base/lace/sink
+  find text-sink
+  find make-text-sink
+  find write-text
+  find write-line
+  find write-pad
+  find write-raw-bytes
+  find push-indent
+  find pop-indent
+  find finish-text
+  find finish-mixed-bytes
+
+load @term/base/lace/layout
+  find layout-document
+  find layout-empty
+  find layout-text
+  find layout-line
+  find layout-soft
+  find layout-sequence
+  find layout-indent
+  find layout-group
+  find layout-pad
+  find render-layout-into
+
+load @term/base/lace/bytes
+  find byte-sink
+  find make-byte-sink
+  find write-u8
+  find write-u16-le
+  find write-u16-be
+  find write-u32-le
+  find write-u32-be
+  find write-u64-le
+  find write-u64-be
+  find write-varint
+  find write-octet-list
+  find write-utf8
+  find begin-span
+  find end-span-u32-le
+  find end-span-u32-be
+  find end-span-varint
+  find finish-bytes
+
+load ./form
+  find lace-mode
+  find lace-value-type
+  find lace-parameter
+  find lace-integer-kind
+  find lace-span-kind
+  find lace-expression
+  find lace-template-part
+  find lace-match-arm
+  find lace-step
+  find lace-declaration
+  find lace-diagnostic
+  find lace-lower-result
+  find expression-value-type
+
+# ---- Runtime values for direct `lace` evaluation ----
+
+form lace-value
+  case text-value
+    link content, like text
+  case number-value
+    link value, like number
+  case boolean-value
+    link value, like boolean
+  case bytes-value
+    link octets, like list, like number
+  case list-value
+    link items, like list, like lace-value
+  case record-value
+    link tag, like text
+    link fields, like hash text, lace-value
+  case void-value
+
+task make-text-value
+  take content, like text
+  like lace-value
+
+  back make lace-value.text-value, bind content, content
+
+task make-number-value
+  take value, like number
+  like lace-value
+
+  back make lace-value.number-value, bind value, value
+
+task make-boolean-value
+  take value, like boolean
+  like lace-value
+
+  back make lace-value.boolean-value, bind value, value
+
+task make-bytes-value
+  take octets, like list, like number
+  like lace-value
+
+  back make lace-value.bytes-value, bind octets, octets
+
+task make-list-value
+  take items, like list, like lace-value
+  like lace-value
+
+  back make lace-value.list-value, bind items, items
+
+task make-record-value
+  take tag, like text
+  take fields, like hash text, lace-value
+  like lace-value
+
+  back
+    make lace-value.record-value
+      bind tag, tag
+      bind fields, fields
+
+task make-void-value
+  like lace-value
+
+  back make lace-value.void-value
+
+task text-scalar-count, mark private
+  take value, like text
+  like number
+
+  firm scalars, to-runes(value)
+  back scalars.length
+
+# ---- Template string parsing & zero-copy decomposition ----
+
+# Parse an unsigned base-10 integer string into a number,
+# returning -1 when `raw` is not a non-empty decimal integer.
+task parse-decimal-number, mark private
+  take raw, like text
+  like number
+
+  fork test, is-equal(raw, '')
+    hold back -1
+
+  firm characters, split(raw, '')
+  flex total, 0
+
+  walk characters
+    take digit
+
+    flex digit-value, -1
+
+    sift digit
+      case '0'
+        save digit-value, 0
+      case '1'
+        save digit-value, 1
+      case '2'
+        save digit-value, 2
+      case '3'
+        save digit-value, 3
+      case '4'
+        save digit-value, 4
+      case '5'
+        save digit-value, 5
+      case '6'
+        save digit-value, 6
+      case '7'
+        save digit-value, 7
+      case '8'
+        save digit-value, 8
+      case '9'
+        save digit-value, 9
+      miss
+        back -1
+
+    save total, add(multiply(total, 10), digit-value)
+
+  back total
+
+# Split a comma-separated argument list respecting nested
+# parentheses and single-quoted strings.
+task split-call-arguments, mark private
+  take raw, like text
+  like list, like text
+
+  firm trimmed, trim(raw)
+
+  fork test, is-equal(trimmed, '')
+    hold back make list
+
+  firm characters, split(trimmed, '')
+  flex results, make list
+  flex current, make list
+  flex depth, 0
+  flex in-quote, false
+
+  walk characters
+    take character
+
+    fork test, in-quote
+      hold
+        current.push(character)
+        fork test, is-equal(character, '\'')
+          hold save in-quote, false
+      miss
+        sift character
+          case '\''
+            save in-quote, true
+            current.push(character)
+          case '('
+            save depth, add(depth, 1)
+            current.push(character)
+          case ')'
+            fork test, is-above(depth, 0)
+              hold save depth, subtract(depth, 1)
+            current.push(character)
+          case ','
+            fork test, is-equal(depth, 0)
+              hold
+                results.push(trim(current.join('')))
+                save current, make list
+              miss
+                current.push(character)
+          miss
+            current.push(character)
+
+  fork test, is-above(current.length, 0)
+    hold results.push(trim(current.join('')))
+
+  back results
+
+# Parse a template interpolation expression string (such as
+# `item.name`, `escape-html(attribute.value)`, `sink.offset`,
+# or `add(offsets.length, 1)`) into a `lace-expression`.
+task parse-interpolation-expression, mark roam
+  take source, like text
+  like lace-expression
+
+  firm trimmed, trim(source)
+
+  fork test, is-equal(trimmed, 'sink.offset')
+    hold back make lace-expression.sink-offset
+
+  fork test, is-equal(trimmed, 'true')
+    hold back make lace-expression.boolean-literal, bind value, true
+
+  fork test, is-equal(trimmed, 'false')
+    hold back make lace-expression.boolean-literal, bind value, false
+
+  firm total-runes, text-scalar-count(trimmed)
+
+  fork test
+    hook test
+      and
+        is-minimum(total-runes, 2)
+        starts-with(trimmed, '\'')
+        ends-with(trimmed, '\'')
+    hold
+      firm inner, substring(trimmed, 1, subtract(total-runes, 1))
+      back make lace-expression.text-literal, bind content, inner
+
+  firm parsed-number, parse-decimal-number(trimmed)
+
+  fork test, is-minimum(parsed-number, 0)
+    hold back make lace-expression.number-literal, bind value, parsed-number
+
+  fork test, and(contains(trimmed, '('), ends-with(trimmed, ')'))
+    hold
+      firm pieces, split(trimmed, '(')
+      firm callee, trim(pieces.get(0))
+      firm open-length, add(text-scalar-count(callee), 1)
+      firm argument-source, substring(trimmed, open-length, subtract(total-runes, 1))
+      firm raw-arguments, split-call-arguments(argument-source)
+      flex arguments, make list
+
+      walk raw-arguments
+        take raw-argument
+        arguments.push(parse-interpolation-expression(raw-argument))
+
+      firm return-type
+        fork test
+          hook test
+            or
+              is-equal(callee, 'add')
+              is-equal(callee, 'subtract')
+              is-equal(callee, 'multiply')
+              is-equal(callee, 'length')
+          hold make lace-value-type.number-type
+          miss make lace-value-type.text-type
+
+      back
+        make lace-expression.call-expression
+          bind callee, callee
+          bind arguments, arguments
+          bind value-type, return-type
+
+  fork test, contains(trimmed, '.')
+    hold
+      firm segments, split(trimmed, '.')
+      firm owner, segments.get(0)
+      flex path, make list
+      flex index, 1
+      firm segment-count, segments.length
+
+      walk test
+        hook test, is-below(index, segment-count)
+        hook step
+          path.push(segments.get(index))
+          save index, add(index, 1)
+
+      firm last-field, segments.get(subtract(segment-count, 1))
+      firm inferred-type
+        fork test, is-equal(last-field, 'length')
+          hold make lace-value-type.number-type
+          miss make lace-value-type.text-type
+
+      back
+        make lace-expression.field-read
+          bind owner, owner
+          bind path, path
+          bind value-type, inferred-type
+
+  back
+    make lace-expression.variable-read
+      bind name, trimmed
+      bind value-type, make lace-value-type.text-type
+
+# Parse a raw interpolated string template into alternating
+# `literal-part` and `expression-part` segments in O(N) time.
+task parse-template-parts, mark roam
+  take template, like text
+  like list, like lace-template-part
+
+  firm characters, split(template, '')
+  flex parts, make list
+  flex literal-buffer, make list
+  flex expression-buffer, make list
+  flex brace-depth, 0
+  flex escaped, false
+
+  walk characters
+    take character
+
+    fork test, escaped
+      hold
+        fork test, is-equal(brace-depth, 0)
+          hold literal-buffer.push(character)
+          miss expression-buffer.push(character)
+        save escaped, false
+      miss
+        fork test, is-equal(character, '\\')
+          hold save escaped, true
+          miss
+            fork test, is-equal(brace-depth, 0)
+              hold
+                fork test, is-equal(character, '{')
+                  hold
+                    fork test, is-above(literal-buffer.length, 0)
+                      hold
+                        parts.push
+                          make lace-template-part.literal-part
+                            bind content, literal-buffer.join('')
+                        save literal-buffer, make list
+                    save brace-depth, 1
+                  miss
+                    literal-buffer.push(character)
+              miss
+                sift character
+                  case '{'
+                    save brace-depth, add(brace-depth, 1)
+                    expression-buffer.push(character)
+                  case '}'
+                    save brace-depth, subtract(brace-depth, 1)
+                    fork test, is-equal(brace-depth, 0)
+                      hold
+                        firm raw-expression, expression-buffer.join('')
+                        save expression-buffer, make list
+                        parts.push
+                          make lace-template-part.expression-part
+                            bind value, parse-interpolation-expression(raw-expression)
+                      miss
+                        expression-buffer.push(character)
+                  miss
+                    expression-buffer.push(character)
+
+  fork test, is-above(literal-buffer.length, 0)
+    hold
+      parts.push
+        make lace-template-part.literal-part
+          bind content, literal-buffer.join('')
+
+  back parts
+
+# Build an `emit-template` step directly from a raw interpolated
+# template string.
+task make-template-step, mark roam
+  take template, like text
+  like lace-step
+
+  back make lace-step.emit-template, bind parts, parse-template-parts(template)
+
+# Wrap a non-text expression in a `to-text` call so decomposed
+# template emissions always produce typed `text-type` writes.
+task ensure-text-expression, mark private
+  take expression, like lace-expression
+  like lace-expression
+
+  firm value-type, expression-value-type(expression)
+
+  sift value-type
+    case text-type
+      back expression
+    miss
+      flex arguments, make list
+      arguments.push(expression)
+
+      back
+        make lace-expression.call-expression
+          bind callee, 'to-text'
+          bind arguments, arguments
+          bind value-type, make lace-value-type.text-type
+
+# Decompose `emit-template` into direct sequential sink writes
+# (zero intermediate string allocation).
+task decompose-steps
+  mark private
+  mark roam
+  take steps, like list, like lace-step
+  like list, like lace-step
+
+  flex lowered, make list
+
+  walk steps
+    take step
+
+    sift step
+      case emit-template
+        link parts, name template-parts
+        walk template-parts
+          take part
+          sift part
+            case literal-part
+              link content, name piece
+              fork test, is-unequal(piece, '')
+                hold lowered.push(make lace-step.emit-literal, bind content, piece)
+            case expression-part
+              link value, name inner-expression
+              sift inner-expression
+                case text-literal
+                  link content, name static-text
+                  fork test, is-unequal(static-text, '')
+                    hold lowered.push(make lace-step.emit-literal, bind content, static-text)
+                miss
+                  lowered.push
+                    make lace-step.emit-expression
+                      bind value, ensure-text-expression(inner-expression)
+      case emit-indent
+        link body, name nested-body
+        lowered.push(make lace-step.emit-indent, bind body, decompose-steps(nested-body))
+      case emit-group
+        link body, name group-body
+        lowered.push(make lace-step.emit-group, bind body, decompose-steps(group-body))
+      case emit-span
+        link kind, name span-kind
+        link body, name span-body
+        lowered.push
+          make lace-step.emit-span
+            bind kind, span-kind
+            bind body, decompose-steps(span-body)
+      case walk-step
+        link collection, name walk-collection
+        link item-name, name walk-item
+        link separator, name walk-separator
+        link body, name walk-body
+        lowered.push
+          make lace-step.walk-step
+            bind collection, walk-collection
+            bind item-name, walk-item
+            bind separator, walk-separator
+            bind body, decompose-steps(walk-body)
+      case fork-step
+        link condition, name fork-condition
+        link hold-body, name hold-steps
+        link miss-body, name miss-steps
+        lowered.push
+          make lace-step.fork-step
+            bind condition, fork-condition
+            bind hold-body, decompose-steps(hold-steps)
+            bind miss-body, decompose-steps(miss-steps)
+      case sift-step
+        link subject, name sift-subject
+        link arms, name sift-arms
+        link fallback, name sift-fallback
+        flex lowered-arms, make list
+
+        walk sift-arms
+          take arm
+          lowered-arms.push
+            make lace-match-arm
+              bind tag, arm.tag
+              bind binding, arm.binding
+              bind body, decompose-steps(arm.body)
+
+        lowered.push
+          make lace-step.sift-step
+            bind subject, sift-subject
+            bind arms, lowered-arms
+            bind fallback, decompose-steps(sift-fallback)
+      case meet-step
+        link condition, name meet-condition
+        link body, name meet-body
+        lowered.push
+          make lace-step.meet-step
+            bind condition, meet-condition
+            bind body, decompose-steps(meet-body)
+      miss
+        lowered.push(step)
+
+  back lowered
+
+# ---- Compile-time adjacent literal & raw-byte coalescing ----
+
+# Merge consecutive `emit-literal` steps into one single write
+# and merge consecutive `emit-bytes` steps into one single slice
+# write, recursing into every nested block.
+task coalesce-steps, mark roam
+  take steps, like list, like lace-step
+  like list, like lace-step
+
+  flex result, make list
+  flex pending-text, make list
+  flex pending-bytes, make list
+
+  walk steps
+    take step
+
+    sift step
+      case emit-literal
+        link content, name piece
+        fork test, is-above(pending-bytes.length, 0)
+          hold
+            result.push(make lace-step.emit-bytes, bind octets, pending-bytes)
+            save pending-bytes, make list
+        fork test, is-unequal(piece, '')
+          hold pending-text.push(piece)
+      case emit-bytes
+        link octets, name raw-octets
+        fork test, is-above(pending-text.length, 0)
+          hold
+            result.push(make lace-step.emit-literal, bind content, pending-text.join(''))
+            save pending-text, make list
+        walk raw-octets
+          take octet
+          pending-bytes.push(octet)
+      miss
+        fork test, is-above(pending-text.length, 0)
+          hold
+            result.push(make lace-step.emit-literal, bind content, pending-text.join(''))
+            save pending-text, make list
+        fork test, is-above(pending-bytes.length, 0)
+          hold
+            result.push(make lace-step.emit-bytes, bind octets, pending-bytes)
+            save pending-bytes, make list
+
+        sift step
+          case emit-indent
+            link body, name nested-body
+            result.push(make lace-step.emit-indent, bind body, coalesce-steps(nested-body))
+          case emit-group
+            link body, name group-body
+            result.push(make lace-step.emit-group, bind body, coalesce-steps(group-body))
+          case emit-span
+            link kind, name span-kind
+            link body, name span-body
+            result.push
+              make lace-step.emit-span
+                bind kind, span-kind
+                bind body, coalesce-steps(span-body)
+          case walk-step
+            link collection, name walk-collection
+            link item-name, name walk-item
+            link separator, name walk-separator
+            link body, name walk-body
+            result.push
+              make lace-step.walk-step
+                bind collection, walk-collection
+                bind item-name, walk-item
+                bind separator, walk-separator
+                bind body, coalesce-steps(walk-body)
+          case fork-step
+            link condition, name fork-condition
+            link hold-body, name hold-steps
+            link miss-body, name miss-steps
+            result.push
+              make lace-step.fork-step
+                bind condition, fork-condition
+                bind hold-body, coalesce-steps(hold-steps)
+                bind miss-body, coalesce-steps(miss-steps)
+          case sift-step
+            link subject, name sift-subject
+            link arms, name sift-arms
+            link fallback, name sift-fallback
+            flex merged-arms, make list
+
+            walk sift-arms
+              take arm
+              merged-arms.push
+                make lace-match-arm
+                  bind tag, arm.tag
+                  bind binding, arm.binding
+                  bind body, coalesce-steps(arm.body)
+
+            result.push
+              make lace-step.sift-step
+                bind subject, sift-subject
+                bind arms, merged-arms
+                bind fallback, coalesce-steps(sift-fallback)
+          case meet-step
+            link condition, name meet-condition
+            link body, name meet-body
+            result.push
+              make lace-step.meet-step
+                bind condition, meet-condition
+                bind body, coalesce-steps(meet-body)
+          miss
+            result.push(step)
+
+  fork test, is-above(pending-text.length, 0)
+    hold result.push(make lace-step.emit-literal, bind content, pending-text.join(''))
+
+  fork test, is-above(pending-bytes.length, 0)
+    hold result.push(make lace-step.emit-bytes, bind octets, pending-bytes)
+
+  back result
+
+# ---- Type-aware auto-emission verification ----
+
+task push-diagnostic, mark private
+  take diagnostics, like list, like lace-diagnostic
+  take code, like text
+  take message, like text
+  like list, like lace-diagnostic
+
+  diagnostics.push
+    make lace-diagnostic
+      bind code, code
+      bind message, message
+
+  back diagnostics
+
+task validate-steps
+  mark private
+  mark roam
+  take mode, like lace-mode
+  take steps, like list, like lace-step
+  take diagnostics, like list, like lace-diagnostic
+  like list, like lace-diagnostic
+
+  walk steps
+    take step
+
+    sift step
+      case emit-expression
+        link value, name emitted
+        firm emitted-type, expression-value-type(emitted)
+
+        sift mode
+          case text
+            sift emitted-type
+              case text-type
+                save diagnostics, diagnostics
+              case void-type
+                push-diagnostic
+                  bind diagnostics, diagnostics
+                  bind code, 'LACE001'
+                  bind message, 'void expression cannot be auto-emitted; use a void call statement'
+              case bytes-type
+                push-diagnostic
+                  bind diagnostics, diagnostics
+                  bind code, 'LACE002'
+                  bind message, 'bytes expression cannot be auto-emitted in text mode'
+              miss
+                push-diagnostic
+                  bind diagnostics, diagnostics
+                  bind code, 'LACE003'
+                  bind message, 'non-text expression requires interpolation or explicit formatting'
+          case bytes
+            sift emitted-type
+              case bytes-type
+                save diagnostics, diagnostics
+              case void-type
+                push-diagnostic
+                  bind diagnostics, diagnostics
+                  bind code, 'LACE001'
+                  bind message, 'void expression cannot be auto-emitted; use a void call statement'
+              case text-type
+                push-diagnostic
+                  bind diagnostics, diagnostics
+                  bind code, 'LACE004'
+                  bind message, 'text expression in bytes mode requires explicit utf8 emission'
+              miss
+                push-diagnostic
+                  bind diagnostics, diagnostics
+                  bind code, 'LACE003'
+                  bind message, 'non-bytes expression cannot be auto-emitted in bytes mode'
+      case emit-integer
+        sift mode
+          case text
+            push-diagnostic
+              bind diagnostics, diagnostics
+              bind code, 'LACE005'
+              bind message, 'fixed-width integer emission requires mark bytes mode'
+          case bytes
+            save diagnostics, diagnostics
+      case emit-span
+        link body, name span-body
+        sift mode
+          case text
+            push-diagnostic
+              bind diagnostics, diagnostics
+              bind code, 'LACE005'
+              bind message, 'length-prefixed span emission requires mark bytes mode'
+          case bytes
+            validate-steps(mode, span-body, diagnostics)
+      case emit-soft
+        sift mode
+          case bytes
+            push-diagnostic
+              bind diagnostics, diagnostics
+              bind code, 'LACE006'
+              bind message, 'soft line layout requires text mode'
+          case text
+            save diagnostics, diagnostics
+      case emit-indent
+        link body, name indent-body
+        sift mode
+          case bytes
+            push-diagnostic
+              bind diagnostics, diagnostics
+              bind code, 'LACE006'
+              bind message, 'indent layout requires text mode'
+          case text
+            validate-steps(mode, indent-body, diagnostics)
+      case emit-group
+        link body, name group-body
+        sift mode
+          case bytes
+            push-diagnostic
+              bind diagnostics, diagnostics
+              bind code, 'LACE006'
+              bind message, 'group layout requires text mode'
+          case text
+            validate-steps(mode, group-body, diagnostics)
+      case emit-pad
+        sift mode
+          case bytes
+            push-diagnostic
+              bind diagnostics, diagnostics
+              bind code, 'LACE006'
+              bind message, 'pad formatting requires text mode'
+          case text
+            save diagnostics, diagnostics
+      case walk-step
+        link body, name walk-body
+        validate-steps(mode, walk-body, diagnostics)
+      case fork-step
+        link hold-body, name hold-steps
+        link miss-body, name miss-steps
+        validate-steps(mode, hold-steps, diagnostics)
+        validate-steps(mode, miss-steps, diagnostics)
+      case sift-step
+        link arms, name sift-arms
+        link fallback, name sift-fallback
+        walk sift-arms
+          take arm
+          validate-steps(mode, arm.body, diagnostics)
+        validate-steps(mode, sift-fallback, diagnostics)
+      case meet-step
+        link body, name meet-body
+        validate-steps(mode, meet-body, diagnostics)
+      miss
+        save diagnostics, diagnostics
+
+  back diagnostics
+
+# Validate, decompose templates into direct sink writes, and
+# coalesce adjacent static literals and raw byte slices.
+task lower-lace-declaration, mark roam
+  take declaration, like lace-declaration
+  like lace-lower-result
+
+  flex diagnostics, make list
+  validate-steps(declaration.mode, declaration.body, diagnostics)
+
+  firm decomposed, decompose-steps(declaration.body)
+  firm coalesced, coalesce-steps(decomposed)
+
+  firm lowered
+    make lace-declaration
+      bind name, declaration.name
+      bind mode, declaration.mode
+      bind parameters, declaration.parameters
+      bind body, coalesced
+
+  back
+    make lace-lower-result
+      bind okay, is-equal(diagnostics.length, 0)
+      bind declaration, lowered
+      bind diagnostics, diagnostics
+
+# ---- Pure-Term Reference Interpreter ----
+
+task escape-html-text, mark private
+  take input, like text
+  like text
+
+  flex output, replace-all(input, '&', '&amp;')
+  save output, replace-all(output, '<', '&lt;')
+  save output, replace-all(output, '>', '&gt;')
+  save output, replace-all(output, '"', '&quot;')
+  save output, replace-all(output, '\'', '&#39;')
+
+  back output
+
+task value-to-text, mark private
+  take value, like lace-value
+  like text
+
+  sift value
+    case text-value
+      link content, name piece
+      back piece
+    case number-value
+      link value, name numeric
+      back '{numeric}'
+    case boolean-value
+      link value, name flag
+      fork test, flag
+        hold back 'true'
+        miss back 'false'
+    miss
+      back ''
+
+task value-to-number, mark private
+  take value, like lace-value
+  like number
+
+  sift value
+    case number-value
+      link value, name numeric
+      back numeric
+    miss
+      back 0
+
+task value-to-boolean, mark private
+  take value, like lace-value
+  like boolean
+
+  sift value
+    case boolean-value
+      link value, name flag
+      back flag
+    case number-value
+      link value, name numeric
+      back is-unequal(numeric, 0)
+    case text-value
+      link content, name piece
+      back is-unequal(piece, '')
+    case list-value
+      link items, name list-items
+      back is-above(list-items.length, 0)
+    miss
+      back false
+
+task read-field-on-value, mark private
+  take target, like lace-value
+  take field, like text
+  like lace-value
+
+  sift target
+    case list-value
+      link items, name list-items
+      fork test, is-equal(field, 'length')
+        hold back make-number-value(list-items.length)
+      back make-void-value()
+    case text-value
+      link content, name piece
+      fork test, is-equal(field, 'length')
+        hold back make-number-value(text-scalar-count(piece))
+      back make-void-value()
+    case bytes-value
+      link octets, name raw
+      fork test, is-equal(field, 'length')
+        hold back make-number-value(raw.length)
+      back make-void-value()
+    case record-value
+      link fields, name record-fields
+      fork test, record-fields.has(field)
+        hold back record-fields.get(field)
+      back make-void-value()
+    miss
+      back make-void-value()
+
+task evaluate-builtin-call, mark private
+  take callee, like text
+  take evaluated, like list, like lace-value
+  like lace-value
+
+  sift callee
+    case 'escape-html'
+      fork test, is-above(evaluated.length, 0)
+        hold back make-text-value(escape-html-text(value-to-text(evaluated.get(0))))
+      back make-text-value('')
+    case 'to-text'
+      fork test, is-above(evaluated.length, 0)
+        hold back make-text-value(value-to-text(evaluated.get(0)))
+      back make-text-value('')
+    case 'add'
+      firm left, value-to-number(evaluated.get(0))
+      firm right, value-to-number(evaluated.get(1))
+      back make-number-value(add(left, right))
+    case 'subtract'
+      firm left, value-to-number(evaluated.get(0))
+      firm right, value-to-number(evaluated.get(1))
+      back make-number-value(subtract(left, right))
+    case 'multiply'
+      firm left, value-to-number(evaluated.get(0))
+      firm right, value-to-number(evaluated.get(1))
+      back make-number-value(multiply(left, right))
+    case 'is-equal'
+      firm left, evaluated.get(0)
+      firm right, evaluated.get(1)
+      back make-boolean-value(is-equal(value-to-text(left), value-to-text(right)))
+    case 'is-above'
+      firm left, value-to-number(evaluated.get(0))
+      firm right, value-to-number(evaluated.get(1))
+      back make-boolean-value(is-above(left, right))
+    case 'is-below'
+      firm left, value-to-number(evaluated.get(0))
+      firm right, value-to-number(evaluated.get(1))
+      back make-boolean-value(is-below(left, right))
+    case 'length'
+      back read-field-on-value(evaluated.get(0), 'length')
+    case 'push'
+      firm target, evaluated.get(0)
+      firm item, evaluated.get(1)
+
+      sift target
+        case list-value
+          link items, name target-items
+          target-items.push(item)
+          back make-void-value()
+        miss
+          back make-void-value()
+    case 'make-list'
+      flex fresh, make list
+      back make-list-value(fresh)
+    miss
+      back make-void-value()
+
+task evaluate-expression
+  mark private
+  mark roam
+  take expression, like lace-expression
+  take scope, like hash text, lace-value
+  take current-offset, like number
+  like lace-value
+
+  sift expression
+    case text-literal
+      link content, name piece
+      back make-text-value(piece)
+    case number-literal
+      link value, name numeric
+      back make-number-value(numeric)
+    case boolean-literal
+      link value, name flag
+      back make-boolean-value(flag)
+    case sink-offset
+      back make-number-value(current-offset)
+    case variable-read
+      link name, name variable-name
+      fork test, scope.has(variable-name)
+        hold back scope.get(variable-name)
+      back make-void-value()
+    case field-read
+      link owner, name owner-name
+      link path, name field-path
+      fork test, not(scope.has(owner-name))
+        hold back make-void-value()
+
+      flex cursor, scope.get(owner-name)
+
+      walk field-path
+        take field-name
+        save cursor, read-field-on-value(cursor, field-name)
+
+      back cursor
+    case call-expression
+      link callee, name function-name
+      link arguments, name argument-nodes
+      flex evaluated, make list
+
+      walk argument-nodes
+        take argument-node
+        evaluated.push(evaluate-expression(argument-node, scope, current-offset))
+
+      back evaluate-builtin-call(function-name, evaluated)
+    case binary-expression
+      link operator, name binary-operator
+      link operands, name operand-nodes
+      flex evaluated, make list
+
+      walk operand-nodes
+        take operand-node
+        evaluated.push(evaluate-expression(operand-node, scope, current-offset))
+
+      back evaluate-builtin-call(binary-operator, evaluated)
+
+task find-declaration, mark private
+  take declarations, like list, like lace-declaration
+  take name, like text
+  like maybe, head lace-declaration
+
+  walk declarations
+    take declaration
+    fork test, is-equal(declaration.name, name)
+      hold back make some, bind value, declaration
+
+  back make none
+
+task bind-call-scope
+  mark private
+  mark roam
+  take declaration, like lace-declaration
+  take arguments, like list, like lace-expression
+  take caller-scope, like hash text, lace-value
+  take current-offset, like number
+  like hash text, lace-value
+
+  flex child-scope, make hash
+  flex index, 0
+  firm parameter-count, declaration.parameters.length
+
+  walk test
+    hook test, is-below(index, parameter-count)
+    hook step
+      firm parameter, declaration.parameters.get(index)
+
+      fork test, is-below(index, arguments.length)
+        hold
+          firm argument-value
+            evaluate-expression(arguments.get(index), caller-scope, current-offset)
+          child-scope.set(parameter.name, argument-value)
+        miss
+          child-scope.set(parameter.name, make-void-value())
+
+      save index, add(index, 1)
+
+  back child-scope
+
+# Build a Wadler-Lindig `layout-document` for steps inside an
+# `emit-group` block so `soft`, `indent`, `line`, `walk` with
+# `join`, and nested `group` blocks format atomically.
+task build-group-layout
+  mark private
+  mark roam
+  take declarations, like list, like lace-declaration
+  take steps, like list, like lace-step
+  take scope, like hash text, lace-value
+  take current-offset, like number
+  like layout-document
+
+  flex parts, make list
+
+  walk steps
+    take step
+
+    sift step
+      case emit-literal
+        link content, name piece
+        parts.push(layout-text(piece))
+      case emit-expression
+        link value, name emitted
+        firm evaluated, evaluate-expression(emitted, scope, current-offset)
+        parts.push(layout-text(value-to-text(evaluated)))
+      case emit-line
+        parts.push(layout-line())
+      case emit-soft
+        parts.push(layout-soft())
+      case emit-indent
+        link body, name indent-body
+        parts.push(layout-indent(build-group-layout(declarations, indent-body, scope, current-offset)))
+      case emit-group
+        link body, name nested-group
+        parts.push(layout-group(build-group-layout(declarations, nested-group, scope, current-offset)))
+      case emit-pad
+        link fill, name pad-fill
+        link width, name pad-width
+        link value, name pad-expression
+        firm evaluated, evaluate-expression(pad-expression, scope, current-offset)
+        parts.push(layout-pad(pad-fill, pad-width, value-to-text(evaluated)))
+      case emit-call
+        link target, name target-name
+        link arguments, name call-arguments
+        firm found, find-declaration(declarations, target-name)
+
+        sift found
+          case some
+            link value, name callee-declaration
+            firm lowered, lower-lace-declaration(callee-declaration)
+            firm child-scope
+              bind-call-scope(lowered.declaration, call-arguments, scope, current-offset)
+            parts.push(build-group-layout(declarations, lowered.declaration.body, child-scope, current-offset))
+          case none
+            save parts, parts
+      case walk-step
+        link collection, name walk-collection
+        link item-name, name walk-item
+        link separator, name walk-separator
+        link body, name walk-body
+        firm evaluated, evaluate-expression(walk-collection, scope, current-offset)
+
+        sift evaluated
+          case list-value
+            link items, name list-items
+            flex item-index, 0
+
+            walk list-items
+              take element
+              fork test, is-above(item-index, 0)
+                hold
+                  sift walk-separator
+                    case some
+                      link value, name separator-text
+                      parts.push(layout-text(separator-text))
+                    case none
+                      save parts, parts
+
+              scope.set(walk-item, element)
+              parts.push(build-group-layout(declarations, walk-body, scope, current-offset))
+              save item-index, add(item-index, 1)
+          miss
+            save parts, parts
+      case fork-step
+        link condition, name fork-condition
+        link hold-body, name hold-steps
+        link miss-body, name miss-steps
+        firm truth, value-to-boolean(evaluate-expression(fork-condition, scope, current-offset))
+
+        fork test, truth
+          hold parts.push(build-group-layout(declarations, hold-steps, scope, current-offset))
+          miss parts.push(build-group-layout(declarations, miss-steps, scope, current-offset))
+      miss
+        save parts, parts
+
+  back layout-sequence(parts)
+
+# Execute text-mode `lace-step` statements directly into `sink`.
+task execute-text-steps
+  mark private
+  mark roam
+  take declarations, like list, like lace-declaration
+  take steps, like list, like lace-step
+  take scope, like hash text, lace-value
+  take sink, like text-sink
+  take target-width, like number
+  like text-sink
+
+  walk steps
+    take step
+
+    sift step
+      case emit-literal
+        link content, name piece
+        write-text(sink, piece)
+      case emit-expression
+        link value, name emitted
+        firm evaluated, evaluate-expression(emitted, scope, sink.offset)
+        write-text(sink, value-to-text(evaluated))
+      case emit-line
+        write-line(sink)
+      case emit-soft
+        write-text(sink, ' ')
+      case emit-indent
+        link body, name indent-body
+        push-indent(sink)
+        execute-text-steps(declarations, indent-body, scope, sink, target-width)
+        pop-indent(sink)
+      case emit-group
+        link body, name group-body
+        firm inner-layout, build-group-layout(declarations, group-body, scope, sink.offset)
+        render-layout-into
+          bind sink, sink
+          bind target, layout-group(inner-layout)
+          bind target-width, target-width
+      case emit-pad
+        link fill, name pad-fill
+        link width, name pad-width
+        link value, name pad-expression
+        firm evaluated, evaluate-expression(pad-expression, scope, sink.offset)
+        write-pad
+          bind sink, sink
+          bind fill, pad-fill
+          bind width, pad-width
+          bind value, value-to-text(evaluated)
+      case emit-bytes
+        link octets, name raw-octets
+        write-raw-bytes(sink, raw-octets)
+      case emit-bytes-expression
+        link value, name byte-expression
+        firm evaluated, evaluate-expression(byte-expression, scope, sink.offset)
+
+        sift evaluated
+          case bytes-value
+            link octets, name raw-octets
+            write-raw-bytes(sink, raw-octets)
+          miss
+            save sink, sink
+      case emit-utf8
+        link value, name utf8-expression
+        firm evaluated, evaluate-expression(utf8-expression, scope, sink.offset)
+        write-text(sink, value-to-text(evaluated))
+      case emit-call
+        link target, name target-name
+        link arguments, name call-arguments
+        firm found, find-declaration(declarations, target-name)
+
+        sift found
+          case some
+            link value, name callee-declaration
+            firm lowered, lower-lace-declaration(callee-declaration)
+            firm child-scope
+              bind-call-scope(lowered.declaration, call-arguments, scope, sink.offset)
+            execute-text-steps(declarations, lowered.declaration.body, child-scope, sink, target-width)
+          case none
+            save sink, sink
+      case walk-step
+        link collection, name walk-collection
+        link item-name, name walk-item
+        link separator, name walk-separator
+        link body, name walk-body
+        firm evaluated, evaluate-expression(walk-collection, scope, sink.offset)
+
+        sift evaluated
+          case list-value
+            link items, name list-items
+            flex item-index, 0
+
+            walk list-items
+              take element
+              fork test, is-above(item-index, 0)
+                hold
+                  sift walk-separator
+                    case some
+                      link value, name separator-text
+                      write-text(sink, separator-text)
+                    case none
+                      save sink, sink
+
+              scope.set(walk-item, element)
+              execute-text-steps(declarations, walk-body, scope, sink, target-width)
+              save item-index, add(item-index, 1)
+          miss
+            save sink, sink
+      case fork-step
+        link condition, name fork-condition
+        link hold-body, name hold-steps
+        link miss-body, name miss-steps
+        firm truth, value-to-boolean(evaluate-expression(fork-condition, scope, sink.offset))
+
+        fork test, truth
+          hold execute-text-steps(declarations, hold-steps, scope, sink, target-width)
+          miss execute-text-steps(declarations, miss-steps, scope, sink, target-width)
+      case sift-step
+        link subject, name sift-subject
+        link arms, name sift-arms
+        link fallback, name sift-fallback
+        firm evaluated, evaluate-expression(sift-subject, scope, sink.offset)
+        flex matched, false
+
+        sift evaluated
+          case record-value
+            link tag, name record-tag
+            link fields, name record-fields
+
+            walk sift-arms
+              take arm
+              fork test, and(not(matched), is-equal(arm.tag, record-tag))
+                hold
+                  save matched, true
+                  fork test, is-unequal(arm.binding, '')
+                    hold
+                      fork test, record-fields.has('value')
+                        hold scope.set(arm.binding, record-fields.get('value'))
+                        miss scope.set(arm.binding, evaluated)
+                  execute-text-steps(declarations, arm.body, scope, sink, target-width)
+          case text-value
+            link content, name subject-text
+
+            walk sift-arms
+              take arm
+              fork test, and(not(matched), is-equal(arm.tag, subject-text))
+                hold
+                  save matched, true
+                  execute-text-steps(declarations, arm.body, scope, sink, target-width)
+          miss
+            save matched, false
+
+        fork test, not(matched)
+          hold execute-text-steps(declarations, sift-fallback, scope, sink, target-width)
+      case meet-step
+        link condition, name meet-condition
+        link body, name meet-body
+
+        walk test
+          hook test, value-to-boolean(evaluate-expression(meet-condition, scope, sink.offset))
+          hook step
+            execute-text-steps(declarations, meet-body, scope, sink, target-width)
+      case bind-local
+        link name, name local-name
+        link value, name local-expression
+        scope.set(local-name, evaluate-expression(local-expression, scope, sink.offset))
+      case save-local
+        link name, name local-name
+        link value, name local-expression
+        scope.set(local-name, evaluate-expression(local-expression, scope, sink.offset))
+      case call-void
+        link callee, name function-name
+        link arguments, name argument-nodes
+        flex evaluated, make list
+
+        walk argument-nodes
+          take argument-node
+          evaluated.push(evaluate-expression(argument-node, scope, sink.offset))
+
+        evaluate-builtin-call(function-name, evaluated)
+      case capture-offset
+        link name, name offset-name
+        link push-into, name target-list
+        firm captured, make-number-value(sink.offset)
+
+        fork test, is-unequal(offset-name, '')
+          hold scope.set(offset-name, captured)
+
+        sift target-list
+          case some
+            link value, name list-name
+            fork test, scope.has(list-name)
+              hold
+                firm target-value, scope.get(list-name)
+
+                sift target-value
+                  case list-value
+                    link items, name target-items
+                    target-items.push(captured)
+                  miss
+                    save sink, sink
+          case none
+            save sink, sink
+      miss
+        save sink, sink
+
+  back sink
+
+# Execute binary-mode (`mark bytes`) `lace-step` statements
+# directly into `sink`.
+task execute-byte-steps
+  mark private
+  mark roam
+  take declarations, like list, like lace-declaration
+  take steps, like list, like lace-step
+  take scope, like hash text, lace-value
+  take sink, like byte-sink
+  like byte-sink
+
+  walk steps
+    take step
+
+    sift step
+      case emit-bytes
+        link octets, name raw-octets
+        write-octet-list(sink, raw-octets)
+      case emit-bytes-expression
+        link value, name byte-expression
+        firm evaluated, evaluate-expression(byte-expression, scope, sink.offset)
+
+        sift evaluated
+          case bytes-value
+            link octets, name raw-octets
+            write-octet-list(sink, raw-octets)
+          case text-value
+            link content, name piece
+            write-utf8(sink, piece)
+          miss
+            save sink, sink
+      case emit-expression
+        link value, name emitted
+        firm evaluated, evaluate-expression(emitted, scope, sink.offset)
+
+        sift evaluated
+          case bytes-value
+            link octets, name raw-octets
+            write-octet-list(sink, raw-octets)
+          miss
+            save sink, sink
+      case emit-utf8
+        link value, name utf8-expression
+        firm evaluated, evaluate-expression(utf8-expression, scope, sink.offset)
+        write-utf8(sink, value-to-text(evaluated))
+      case emit-literal
+        link content, name piece
+        write-utf8(sink, piece)
+      case emit-integer
+        link kind, name integer-kind
+        link value, name integer-expression
+        firm numeric, value-to-number(evaluate-expression(integer-expression, scope, sink.offset))
+
+        sift integer-kind
+          case unsigned-8
+            write-u8(sink, numeric)
+          case unsigned-16-little
+            write-u16-le(sink, numeric)
+          case unsigned-16-big
+            write-u16-be(sink, numeric)
+          case unsigned-32-little
+            write-u32-le(sink, numeric)
+          case unsigned-32-big
+            write-u32-be(sink, numeric)
+          case unsigned-64-little
+            write-u64-le(sink, numeric)
+          case unsigned-64-big
+            write-u64-be(sink, numeric)
+          case variable-integer
+            write-varint(sink, numeric)
+      case emit-span
+        link kind, name span-kind
+        link body, name span-body
+        begin-span(sink)
+        execute-byte-steps(declarations, span-body, scope, sink)
+
+        sift span-kind
+          case unsigned-32-little
+            end-span-u32-le(sink)
+          case unsigned-32-big
+            end-span-u32-be(sink)
+          case variable-integer
+            end-span-varint(sink)
+      case emit-call
+        link target, name target-name
+        link arguments, name call-arguments
+        firm found, find-declaration(declarations, target-name)
+
+        sift found
+          case some
+            link value, name callee-declaration
+            firm lowered, lower-lace-declaration(callee-declaration)
+            firm child-scope
+              bind-call-scope(lowered.declaration, call-arguments, scope, sink.offset)
+            execute-byte-steps(declarations, lowered.declaration.body, child-scope, sink)
+          case none
+            save sink, sink
+      case walk-step
+        link collection, name walk-collection
+        link item-name, name walk-item
+        link body, name walk-body
+        firm evaluated, evaluate-expression(walk-collection, scope, sink.offset)
+
+        sift evaluated
+          case list-value
+            link items, name list-items
+            walk list-items
+              take element
+              scope.set(walk-item, element)
+              execute-byte-steps(declarations, walk-body, scope, sink)
+          miss
+            save sink, sink
+      case fork-step
+        link condition, name fork-condition
+        link hold-body, name hold-steps
+        link miss-body, name miss-steps
+        firm truth, value-to-boolean(evaluate-expression(fork-condition, scope, sink.offset))
+
+        fork test, truth
+          hold execute-byte-steps(declarations, hold-steps, scope, sink)
+          miss execute-byte-steps(declarations, miss-steps, scope, sink)
+      case sift-step
+        link subject, name sift-subject
+        link arms, name sift-arms
+        link fallback, name sift-fallback
+        firm evaluated, evaluate-expression(sift-subject, scope, sink.offset)
+        flex matched, false
+
+        sift evaluated
+          case record-value
+            link tag, name record-tag
+            link fields, name record-fields
+
+            walk sift-arms
+              take arm
+              fork test, and(not(matched), is-equal(arm.tag, record-tag))
+                hold
+                  save matched, true
+                  fork test, is-unequal(arm.binding, '')
+                    hold
+                      fork test, record-fields.has('value')
+                        hold scope.set(arm.binding, record-fields.get('value'))
+                        miss scope.set(arm.binding, evaluated)
+                  execute-byte-steps(declarations, arm.body, scope, sink)
+          miss
+            save matched, false
+
+        fork test, not(matched)
+          hold execute-byte-steps(declarations, sift-fallback, scope, sink)
+      case meet-step
+        link condition, name meet-condition
+        link body, name meet-body
+
+        walk test
+          hook test, value-to-boolean(evaluate-expression(meet-condition, scope, sink.offset))
+          hook step
+            execute-byte-steps(declarations, meet-body, scope, sink)
+      case bind-local
+        link name, name local-name
+        link value, name local-expression
+        scope.set(local-name, evaluate-expression(local-expression, scope, sink.offset))
+      case save-local
+        link name, name local-name
+        link value, name local-expression
+        scope.set(local-name, evaluate-expression(local-expression, scope, sink.offset))
+      case call-void
+        link callee, name function-name
+        link arguments, name argument-nodes
+        flex evaluated, make list
+
+        walk argument-nodes
+          take argument-node
+          evaluated.push(evaluate-expression(argument-node, scope, sink.offset))
+
+        evaluate-builtin-call(function-name, evaluated)
+      case capture-offset
+        link name, name offset-name
+        link push-into, name target-list
+        firm captured, make-number-value(sink.offset)
+
+        fork test, is-unequal(offset-name, '')
+          hold scope.set(offset-name, captured)
+
+        sift target-list
+          case some
+            link value, name list-name
+            fork test, scope.has(list-name)
+              hold
+                firm target-value, scope.get(list-name)
+
+                sift target-value
+                  case list-value
+                    link items, name target-items
+                    target-items.push(captured)
+                  miss
+                    save sink, sink
+          case none
+            save sink, sink
+      miss
+        save sink, sink
+
+  back sink
+
+# Evaluate a text-mode `lace` declaration entry point into text.
+task run-lace-text, mark roam
+  take declarations, like list, like lace-declaration
+  take entry-name, like text
+  take bindings, like hash text, lace-value
+  take target-width, like number, fall 80
+  like text
+
+  firm found, find-declaration(declarations, entry-name)
+
+  sift found
+    case none
+      back ''
+    case some
+      link value, name entry-declaration
+      firm lowered, lower-lace-declaration(entry-declaration)
+      firm sink, make-text-sink()
+
+      execute-text-steps(declarations, lowered.declaration.body, bindings, sink, target-width)
+      back finish-text(sink)
+
+# Evaluate a mixed text-and-raw-byte `lace` declaration (such as
+# PDF 1.7) into exact raw `bytes`.
+task run-lace-mixed-bytes, mark roam
+  take declarations, like list, like lace-declaration
+  take entry-name, like text
+  take bindings, like hash text, lace-value
+  take target-width, like number, fall 80
+  like bytes
+
+  firm found, find-declaration(declarations, entry-name)
+
+  sift found
+    case none
+      flex empty, make list
+      back from-byte-list(empty)
+    case some
+      link value, name entry-declaration
+      firm lowered, lower-lace-declaration(entry-declaration)
+      firm sink, make-text-sink()
+
+      execute-text-steps(declarations, lowered.declaration.body, bindings, sink, target-width)
+      back finish-mixed-bytes(sink)
+
+# Evaluate a binary-mode (`mark bytes`) `lace` declaration into
+# exact raw `bytes`.
+task run-lace-bytes, mark roam
+  take declarations, like list, like lace-declaration
+  take entry-name, like text
+  take bindings, like hash text, lace-value
+  like bytes
+
+  firm found, find-declaration(declarations, entry-name)
+
+  sift found
+    case none
+      flex empty, make list
+      back from-byte-list(empty)
+    case some
+      link value, name entry-declaration
+      firm lowered, lower-lace-declaration(entry-declaration)
+      firm sink, make-byte-sink()
+
+      execute-byte-steps(declarations, lowered.declaration.body, bindings, sink)
+      back finish-bytes(sink)

@@ -65,6 +65,8 @@ load @term/base/path
 load @term/base/environment
   find variable
   find has-variable
+  find set-variable
+  find remove-variable
 
 load @term/base/file/blocking
   find exists
@@ -113,6 +115,14 @@ load @term/compiler/compile/rust/program
 
 load @term/compiler/compile/kotlin/program
   find emit-kotlin
+  find hoist-kotlin-imports
+
+load @term/compiler/compile/target-source
+  find emit-target-units
+  find emit-target-name
+  find native-target-name
+  find unit-files
+  find file-text
 
 load @term/compiler/compile/program/warnings
   find wake-group
@@ -255,6 +265,29 @@ task native-test-rust-profile
         hold back 'release'
 
   back 'dev'
+
+# Whether native test builds for `env` split emitted modules into
+# per-unit incremental crates sharing `CARGO_TARGET_DIR` (true
+# for `rust` unless `TERM_RUST_SINGLE_CRATE` is explicitly set).
+task native-test-uses-units
+  take env, like text
+  like boolean
+
+  fork test, is-unequal(env, 'rust')
+    hold back false
+
+  fork test, has-variable('TERM_RUST_SINGLE_CRATE')
+    hold
+      firm raw, trim(variable('TERM_RUST_SINGLE_CRATE'))
+
+      fork test
+        and
+          is-unequal(raw, '')
+          is-unequal(raw, '0')
+          is-unequal(raw, 'false')
+        hold back false
+
+  back true
 
 # what `term test` (test-command.tree) hands a file's native run
 form native-ask
@@ -908,6 +941,15 @@ task run-native-test-file, mark async
 
   native-report-written(report-file, asked-report)
 
+  flex had-emit-flag, has-variable('TERM_EMIT_BUILD')
+  flex previous-emit-flag, ''
+
+  fork test, had-emit-flag
+    hold
+      save previous-emit-flag, variable('TERM_EMIT_BUILD')
+
+  set-variable('TERM_EMIT_BUILD', '1')
+
   firm result
     compile-native-report report-file
       asked-report
@@ -919,6 +961,12 @@ task run-native-test-file, mark async
       input.role-of
       input.lean-of
       input.deck-of
+
+  fork test, had-emit-flag
+    hold
+      set-variable('TERM_EMIT_BUILD', previous-emit-flag)
+    miss
+      remove-variable('TERM_EMIT_BUILD')
 
   fork test, not(result.ok)
     hold
@@ -932,10 +980,70 @@ task run-native-test-file, mark async
       back failed('did not compile for {env}', result.diagnostics)
 
   flex emitted, ''
+  flex rust-unit-pairs, like list, like list, like text
+    make list
+  flex rust-unit-main, ''
+  flex full-source, ''
 
   fork test, is-equal(env, 'rust')
     hold
-      save emitted, emit-rust(result.program, wake-of(result.wake), false, emit-refused)
+      fork test, native-test-uses-units(env)
+        hold
+          firm rust-wake, wake-of(result.wake)
+          firm rust-emit-units
+            task
+              take program, like list, like statement
+              like text
+
+              back emit-rust(program, rust-wake, true, emit-refused, false)
+          firm swift-noop
+            task
+              take program, like list, like statement
+              like text
+
+              back ''
+          firm kotlin-noop
+            task
+              take program, like list, like statement
+              like text
+
+              back ''
+          firm rust-prelude-units
+            task
+              take program, like list, like statement
+              take target, like emit-target-name
+              take emitted-text, like text
+              like text
+
+              back native-prelude-for(program, 'rust', emitted-text)
+          firm split
+            emit-target-units
+              bind program, result.program
+              bind target, make native-target-name.rust
+              bind prelude-of, rust-prelude-units
+              bind emit-rust, rust-emit-units
+              bind emit-swift, swift-noop
+              bind emit-kotlin, kotlin-noop
+              bind hoist-imports, hoist-kotlin-imports
+
+          save rust-unit-main, split.main
+
+          walk split.files
+            take unit-file, like file-text
+            flex pair, make list
+
+            pair.push(unit-file.name)
+            pair.push(unit-file.text)
+            rust-unit-pairs.push(pair)
+
+            fork test, is-equal(unit-file.name, split.main)
+              hold
+                save full-source, unit-file.text
+        miss
+          save emitted
+            emit-rust(result.program, wake-of(result.wake), false, emit-refused, false)
+          firm prelude, native-prelude-for(result.program, env, emitted)
+          save full-source, '{prelude}\n{emitted}'
     miss
       fork test, is-equal(env, 'swift')
         hold
@@ -944,7 +1052,8 @@ task run-native-test-file, mark async
           save emitted
             emit-kotlin(result.program, wake-of(result.wake), false, emit-refused)
 
-  firm prelude, native-prelude-for(result.program, env, emitted)
+      firm prelude, native-prelude-for(result.program, env, emitted)
+      save full-source, '{prelude}\n{emitted}'
 
   # compiled: the run pool's next file may build, and this one
   # waits for a run slot (item 0158). The toolchain builds into
@@ -964,8 +1073,9 @@ task run-native-test-file, mark async
   # a program runs on, under the same driver for an async or
   # raising entry. Rust tests default to the fast incremental
   # dev profile sharing one Cargo target dir across slots, with
-  # one exclusive crate/binary name per leased slot so parallel
-  # `-j` workers never collide.
+  # per-module unit splitting so unchanged stdlib crates stay
+  # cached across edits, and one exclusive crate/binary name per
+  # leased slot so parallel `-j` workers never collide.
   flex target-dir, ''
   flex binary-name, 'term-test'
 
@@ -981,13 +1091,15 @@ task run-native-test-file, mark async
   firm built
     build-native-typed
       make native-build-ask
-        bind source, '{prelude}\n{emitted}'
+        bind source, full-source
         bind target, env
         bind folder, folder
         bind name, binary-name
         bind entry, report-name()
         bind profile, native-test-rust-profile()
         bind target-dir, target-dir
+        bind unit-files, rust-unit-pairs
+        bind unit-main, rust-unit-main
 
   fork test, not(built.ok)
     hold
