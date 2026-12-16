@@ -1,0 +1,983 @@
+# Reduced Ordered Binary Decision Diagram (ROBDD) engine.
+#
+# Implements a canonical, hash-consed ROBDD manager with:
+#
+# - Terminal nodes 0 (false) and 1 (true)
+# - Unique table deduplicating (variable, low, high) triples
+# - Reduction eliminating redundant nodes where low == high
+# - Memoized boolean connectives (not, and, or, xor, implies, iff)
+# - Memoized if-then-else (ite), cofactor restriction, existential
+#   and universal quantification, and variable renaming
+# - Satisfying assignment extraction, evaluation, and O(1)
+#   canonical equivalence checks
+
+load @term/base/list
+  find list
+  find get
+
+# ---- data structures ----
+
+form bdd-manager, mark shared
+  link node-variables, like list, like number
+  link node-low-branches, like list, like number
+  link node-high-branches, like list, like number
+  link unique-table
+    like hash
+      like text
+      like number
+  link apply-cache
+    like hash
+      like text
+      like number
+  link ite-cache
+    like hash
+      like text
+      like number
+  link restrict-cache
+    like hash
+      like text
+      like number
+  link quantify-cache
+    like hash
+      like text
+      like number
+  link variable-count, like number
+
+form bdd-assignment-result
+  link satisfiable, like boolean
+  link assignment
+    like hash
+      like number
+      like boolean
+
+# ---- manager construction and inspection ----
+
+task make-bdd-manager
+  like bdd-manager
+
+  flex node-variables, like list, like number
+    make list
+  flex node-low-branches, like list, like number
+    make list
+  flex node-high-branches, like list, like number
+    make list
+
+  # Terminal 0 = false, terminal 1 = true (variable index 0).
+  node-variables.push(0)
+  node-low-branches.push(0)
+  node-high-branches.push(0)
+  node-variables.push(0)
+  node-low-branches.push(1)
+  node-high-branches.push(1)
+
+  back
+    make bdd-manager
+      bind node-variables, node-variables
+      bind node-low-branches, node-low-branches
+      bind node-high-branches, node-high-branches
+      bind unique-table, make hash
+      bind apply-cache, make hash
+      bind ite-cache, make hash
+      bind restrict-cache, make hash
+      bind quantify-cache, make hash
+      bind variable-count, 0
+
+task bdd-false
+  like number
+
+  back 0
+
+task bdd-true
+  like number
+
+  back 1
+
+task bdd-is-terminal
+  take node-identifier, like number
+  like boolean
+
+  back
+    or
+      is-equal(node-identifier, 0)
+      is-equal(node-identifier, 1)
+
+task bdd-is-equivalent
+  take left-node, like number
+  take right-node, like number
+  like boolean
+
+  back is-equal(left-node, right-node)
+
+task bdd-node-variable
+  take manager, like bdd-manager
+  take node-identifier, like number
+  like number
+
+  back get(manager.node-variables, node-identifier)
+
+task bdd-node-low
+  take manager, like bdd-manager
+  take node-identifier, like number
+  like number
+
+  back get(manager.node-low-branches, node-identifier)
+
+task bdd-node-high
+  take manager, like bdd-manager
+  take node-identifier, like number
+  like number
+
+  back get(manager.node-high-branches, node-identifier)
+
+task bdd-total-nodes
+  take manager, like bdd-manager
+  like number
+
+  back manager.node-variables.length
+
+# ---- canonical node creation (unique table + reduction) ----
+
+task bdd-make-node
+  take manager, like bdd-manager
+  take variable-index, like number
+  take low-branch, like number
+  take high-branch, like number
+  like number
+
+  fork test, is-equal(low-branch, high-branch)
+    hold back low-branch
+
+  firm key, '{variable-index}:{low-branch}:{high-branch}'
+
+  fork test, manager.unique-table.has(key)
+    hold back manager.unique-table.get(key)
+
+  firm next-identifier, manager.node-variables.length
+
+  manager.node-variables.push(variable-index)
+  manager.node-low-branches.push(low-branch)
+  manager.node-high-branches.push(high-branch)
+  manager.unique-table.set(key, next-identifier)
+
+  fork test, is-above(variable-index, manager.variable-count)
+    hold
+      save manager.variable-count, variable-index
+
+  back next-identifier
+
+task bdd-variable
+  take manager, like bdd-manager
+  take variable-index, like number
+  like number
+
+  back
+    bdd-make-node
+      bind manager, manager
+      bind variable-index, variable-index
+      bind low-branch, 0
+      bind high-branch, 1
+
+# ---- negation ----
+
+task bdd-not
+  take manager, like bdd-manager
+  take node-identifier, like number
+  like number
+
+  fork test, is-equal(node-identifier, 0)
+    hold back 1
+  fork test, is-equal(node-identifier, 1)
+    hold back 0
+
+  firm key, 'not:{node-identifier}:0'
+
+  fork test, manager.apply-cache.has(key)
+    hold back manager.apply-cache.get(key)
+
+  firm variable-index, bdd-node-variable(manager, node-identifier)
+  firm low-negated, bdd-not(manager, bdd-node-low(manager, node-identifier))
+  firm high-negated, bdd-not(manager, bdd-node-high(manager, node-identifier))
+  firm result
+    bdd-make-node
+      bind manager, manager
+      bind variable-index, variable-index
+      bind low-branch, low-negated
+      bind high-branch, high-negated
+
+  manager.apply-cache.set(key, result)
+  back result
+
+# ---- binary apply ----
+
+task terminal-apply-result, mark private
+  take operation, like text
+  take left-node, like number
+  take right-node, like number
+  like number
+
+  sift operation
+    case 'and'
+      fork test
+        and
+          is-equal(left-node, 1)
+          is-equal(right-node, 1)
+        hold back 1
+
+      back 0
+
+    case 'or'
+      fork test
+        or
+          is-equal(left-node, 1)
+          is-equal(right-node, 1)
+        hold back 1
+
+      back 0
+
+    case 'xor'
+      fork test, is-unequal(left-node, right-node)
+        hold back 1
+
+      back 0
+
+    case 'implies'
+      fork test
+        or
+          is-equal(left-node, 0)
+          is-equal(right-node, 1)
+        hold back 1
+
+      back 0
+
+    case 'iff'
+      fork test, is-equal(left-node, right-node)
+        hold back 1
+
+      back 0
+    miss back 0
+
+task bdd-apply
+  take manager, like bdd-manager
+  take operation, like text
+  take left-node, like number
+  take right-node, like number
+  like number
+
+  fork test
+    and
+      bdd-is-terminal(left-node)
+      bdd-is-terminal(right-node)
+    hold
+      back
+        terminal-apply-result
+          bind operation, operation
+          bind left-node, left-node
+          bind right-node, right-node
+
+  sift operation
+    case 'and'
+      fork test
+        or
+          is-equal(left-node, 0)
+          is-equal(right-node, 0)
+        hold back 0
+      fork test, is-equal(left-node, 1)
+        hold back right-node
+      fork test, is-equal(right-node, 1)
+        hold back left-node
+      fork test, is-equal(left-node, right-node)
+        hold back left-node
+
+    case 'or'
+      fork test
+        or
+          is-equal(left-node, 1)
+          is-equal(right-node, 1)
+        hold back 1
+      fork test, is-equal(left-node, 0)
+        hold back right-node
+      fork test, is-equal(right-node, 0)
+        hold back left-node
+      fork test, is-equal(left-node, right-node)
+        hold back left-node
+
+    case 'xor'
+      fork test, is-equal(left-node, 0)
+        hold back right-node
+      fork test, is-equal(right-node, 0)
+        hold back left-node
+      fork test, is-equal(left-node, 1)
+        hold back bdd-not(manager, right-node)
+      fork test, is-equal(right-node, 1)
+        hold back bdd-not(manager, left-node)
+      fork test, is-equal(left-node, right-node)
+        hold back 0
+
+    case 'implies'
+      fork test, is-equal(left-node, 0)
+        hold back 1
+      fork test, is-equal(right-node, 1)
+        hold back 1
+      fork test, is-equal(left-node, 1)
+        hold back right-node
+      fork test, is-equal(right-node, 0)
+        hold back bdd-not(manager, left-node)
+      fork test, is-equal(left-node, right-node)
+        hold back 1
+
+    case 'iff'
+      fork test, is-equal(left-node, 1)
+        hold back right-node
+      fork test, is-equal(right-node, 1)
+        hold back left-node
+      fork test, is-equal(left-node, 0)
+        hold back bdd-not(manager, right-node)
+      fork test, is-equal(right-node, 0)
+        hold back bdd-not(manager, left-node)
+      fork test, is-equal(left-node, right-node)
+        hold back 1
+
+    miss back 0
+
+  firm key, '{operation}:{left-node}:{right-node}'
+
+  fork test, manager.apply-cache.has(key)
+    hold back manager.apply-cache.get(key)
+
+  firm left-variable, bdd-node-variable(manager, left-node)
+  firm right-variable, bdd-node-variable(manager, right-node)
+  flex top-variable, left-variable
+
+  fork test, is-equal(left-variable, 0)
+    hold
+      save top-variable, right-variable
+    miss
+      fork test
+        and
+          is-above(right-variable, 0)
+          is-below(right-variable, left-variable)
+        hold
+          save top-variable, right-variable
+
+  flex left-low, left-node
+  flex left-high, left-node
+
+  fork test, is-equal(left-variable, top-variable)
+    hold
+      save left-low, bdd-node-low(manager, left-node)
+      save left-high, bdd-node-high(manager, left-node)
+
+  flex right-low, right-node
+  flex right-high, right-node
+
+  fork test, is-equal(right-variable, top-variable)
+    hold
+      save right-low, bdd-node-low(manager, right-node)
+      save right-high, bdd-node-high(manager, right-node)
+
+  firm merged-low
+    bdd-apply
+      bind manager, manager
+      bind operation, operation
+      bind left-node, left-low
+      bind right-node, right-low
+  firm merged-high
+    bdd-apply
+      bind manager, manager
+      bind operation, operation
+      bind left-node, left-high
+      bind right-node, right-high
+  firm result
+    bdd-make-node
+      bind manager, manager
+      bind variable-index, top-variable
+      bind low-branch, merged-low
+      bind high-branch, merged-high
+
+  manager.apply-cache.set(key, result)
+  back result
+
+task bdd-and
+  take manager, like bdd-manager
+  take left-node, like number
+  take right-node, like number
+  like number
+
+  back
+    bdd-apply
+      bind manager, manager
+      bind operation, 'and'
+      bind left-node, left-node
+      bind right-node, right-node
+
+task bdd-or
+  take manager, like bdd-manager
+  take left-node, like number
+  take right-node, like number
+  like number
+
+  back
+    bdd-apply
+      bind manager, manager
+      bind operation, 'or'
+      bind left-node, left-node
+      bind right-node, right-node
+
+task bdd-xor
+  take manager, like bdd-manager
+  take left-node, like number
+  take right-node, like number
+  like number
+
+  back
+    bdd-apply
+      bind manager, manager
+      bind operation, 'xor'
+      bind left-node, left-node
+      bind right-node, right-node
+
+task bdd-implies
+  take manager, like bdd-manager
+  take left-node, like number
+  take right-node, like number
+  like number
+
+  back
+    bdd-apply
+      bind manager, manager
+      bind operation, 'implies'
+      bind left-node, left-node
+      bind right-node, right-node
+
+task bdd-iff
+  take manager, like bdd-manager
+  take left-node, like number
+  take right-node, like number
+  like number
+
+  back
+    bdd-apply
+      bind manager, manager
+      bind operation, 'iff'
+      bind left-node, left-node
+      bind right-node, right-node
+
+# ---- if-then-else (ite) ----
+
+task smallest-positive-variable, mark private
+  take first-variable, like number
+  take second-variable, like number
+  take third-variable, like number
+  like number
+
+  flex minimum-variable, 0
+
+  fork test, is-above(first-variable, 0)
+    hold
+      save minimum-variable, first-variable
+
+  fork test, is-above(second-variable, 0)
+    hold
+      fork test
+        or
+          is-equal(minimum-variable, 0)
+          is-below(second-variable, minimum-variable)
+        hold
+          save minimum-variable, second-variable
+
+  fork test, is-above(third-variable, 0)
+    hold
+      fork test
+        or
+          is-equal(minimum-variable, 0)
+          is-below(third-variable, minimum-variable)
+        hold
+          save minimum-variable, third-variable
+
+  back minimum-variable
+
+task bdd-ite
+  take manager, like bdd-manager
+  take condition-node, like number
+  take then-node, like number
+  take else-node, like number
+  like number
+
+  fork test, is-equal(condition-node, 1)
+    hold back then-node
+  fork test, is-equal(condition-node, 0)
+    hold back else-node
+  fork test, is-equal(then-node, else-node)
+    hold back then-node
+  fork test
+    and
+      is-equal(then-node, 1)
+      is-equal(else-node, 0)
+    hold back condition-node
+  fork test
+    and
+      is-equal(then-node, 0)
+      is-equal(else-node, 1)
+    hold back bdd-not(manager, condition-node)
+
+  firm key, '{condition-node}:{then-node}:{else-node}'
+
+  fork test, manager.ite-cache.has(key)
+    hold back manager.ite-cache.get(key)
+
+  firm condition-variable, bdd-node-variable(manager, condition-node)
+  firm then-variable, bdd-node-variable(manager, then-node)
+  firm else-variable, bdd-node-variable(manager, else-node)
+  firm top-variable
+    smallest-positive-variable
+      bind first-variable, condition-variable
+      bind second-variable, then-variable
+      bind third-variable, else-variable
+
+  flex condition-low, condition-node
+  flex condition-high, condition-node
+
+  fork test, is-equal(condition-variable, top-variable)
+    hold
+      save condition-low, bdd-node-low(manager, condition-node)
+      save condition-high, bdd-node-high(manager, condition-node)
+
+  flex then-low, then-node
+  flex then-high, then-node
+
+  fork test, is-equal(then-variable, top-variable)
+    hold
+      save then-low, bdd-node-low(manager, then-node)
+      save then-high, bdd-node-high(manager, then-node)
+
+  flex else-low, else-node
+  flex else-high, else-node
+
+  fork test, is-equal(else-variable, top-variable)
+    hold
+      save else-low, bdd-node-low(manager, else-node)
+      save else-high, bdd-node-high(manager, else-node)
+
+  firm low-result
+    bdd-ite
+      bind manager, manager
+      bind condition-node, condition-low
+      bind then-node, then-low
+      bind else-node, else-low
+  firm high-result
+    bdd-ite
+      bind manager, manager
+      bind condition-node, condition-high
+      bind then-node, then-high
+      bind else-node, else-high
+  firm result
+    bdd-make-node
+      bind manager, manager
+      bind variable-index, top-variable
+      bind low-branch, low-result
+      bind high-branch, high-result
+
+  manager.ite-cache.set(key, result)
+  back result
+
+# ---- cofactor restriction and quantification ----
+
+task bdd-restrict
+  take manager, like bdd-manager
+  take node-identifier, like number
+  take variable-index, like number
+  take truth-value, like boolean
+  like number
+
+  fork test, bdd-is-terminal(node-identifier)
+    hold back node-identifier
+
+  firm current-variable, bdd-node-variable(manager, node-identifier)
+
+  fork test, is-above(current-variable, variable-index)
+    hold back node-identifier
+
+  fork test, is-equal(current-variable, variable-index)
+    hold
+      fork test, truth-value
+        hold back bdd-node-high(manager, node-identifier)
+        miss back bdd-node-low(manager, node-identifier)
+
+  flex value-bit, 0
+
+  fork test, truth-value
+    hold
+      save value-bit, 1
+
+  firm key, '{node-identifier}:{variable-index}:{value-bit}'
+
+  fork test, manager.restrict-cache.has(key)
+    hold back manager.restrict-cache.get(key)
+
+  firm restricted-low
+    bdd-restrict
+      bind manager, manager
+      bind node-identifier, bdd-node-low(manager, node-identifier)
+      bind variable-index, variable-index
+      bind truth-value, truth-value
+  firm restricted-high
+    bdd-restrict
+      bind manager, manager
+      bind node-identifier, bdd-node-high(manager, node-identifier)
+      bind variable-index, variable-index
+      bind truth-value, truth-value
+  firm result
+    bdd-make-node
+      bind manager, manager
+      bind variable-index, current-variable
+      bind low-branch, restricted-low
+      bind high-branch, restricted-high
+
+  manager.restrict-cache.set(key, result)
+  back result
+
+task bdd-exists
+  take manager, like bdd-manager
+  take node-identifier, like number
+  take variable-index, like number
+  like number
+
+  fork test, bdd-is-terminal(node-identifier)
+    hold back node-identifier
+
+  firm current-variable, bdd-node-variable(manager, node-identifier)
+
+  fork test, is-above(current-variable, variable-index)
+    hold back node-identifier
+
+  firm key, 'exists:{node-identifier}:{variable-index}'
+
+  fork test, manager.quantify-cache.has(key)
+    hold back manager.quantify-cache.get(key)
+
+  flex result, 0
+
+  fork test, is-equal(current-variable, variable-index)
+    hold
+      save result
+        bdd-or
+          bind manager, manager
+          bind left-node, bdd-node-low(manager, node-identifier)
+          bind right-node, bdd-node-high(manager, node-identifier)
+    miss
+      firm quantified-low
+        bdd-exists
+          bind manager, manager
+          bind node-identifier, bdd-node-low(manager, node-identifier)
+          bind variable-index, variable-index
+      firm quantified-high
+        bdd-exists
+          bind manager, manager
+          bind node-identifier, bdd-node-high(manager, node-identifier)
+          bind variable-index, variable-index
+      save result
+        bdd-make-node
+          bind manager, manager
+          bind variable-index, current-variable
+          bind low-branch, quantified-low
+          bind high-branch, quantified-high
+
+  manager.quantify-cache.set(key, result)
+  back result
+
+task bdd-exists-many
+  take manager, like bdd-manager
+  take node-identifier, like number
+  take variable-indices, like list, like number
+  like number
+
+  flex current-node, node-identifier
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, variable-indices.length)
+    hook hold
+      save current-node
+        bdd-exists
+          bind manager, manager
+          bind node-identifier, current-node
+          bind variable-index, get(variable-indices, index)
+      save index, add(index, 1)
+
+  back current-node
+
+task bdd-forall
+  take manager, like bdd-manager
+  take node-identifier, like number
+  take variable-index, like number
+  like number
+
+  fork test, bdd-is-terminal(node-identifier)
+    hold back node-identifier
+
+  firm current-variable, bdd-node-variable(manager, node-identifier)
+
+  fork test, is-above(current-variable, variable-index)
+    hold back node-identifier
+
+  firm key, 'forall:{node-identifier}:{variable-index}'
+
+  fork test, manager.quantify-cache.has(key)
+    hold back manager.quantify-cache.get(key)
+
+  flex result, 0
+
+  fork test, is-equal(current-variable, variable-index)
+    hold
+      save result
+        bdd-and
+          bind manager, manager
+          bind left-node, bdd-node-low(manager, node-identifier)
+          bind right-node, bdd-node-high(manager, node-identifier)
+    miss
+      firm quantified-low
+        bdd-forall
+          bind manager, manager
+          bind node-identifier, bdd-node-low(manager, node-identifier)
+          bind variable-index, variable-index
+      firm quantified-high
+        bdd-forall
+          bind manager, manager
+          bind node-identifier, bdd-node-high(manager, node-identifier)
+          bind variable-index, variable-index
+      save result
+        bdd-make-node
+          bind manager, manager
+          bind variable-index, current-variable
+          bind low-branch, quantified-low
+          bind high-branch, quantified-high
+
+  manager.quantify-cache.set(key, result)
+  back result
+
+task bdd-forall-many
+  take manager, like bdd-manager
+  take node-identifier, like number
+  take variable-indices, like list, like number
+  like number
+
+  flex current-node, node-identifier
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, variable-indices.length)
+    hook hold
+      save current-node
+        bdd-forall
+          bind manager, manager
+          bind node-identifier, current-node
+          bind variable-index, get(variable-indices, index)
+      save index, add(index, 1)
+
+  back current-node
+
+# ---- variable renaming (for relational image computation) ----
+
+task rename-with-memo, mark private
+  take manager, like bdd-manager
+  take node-identifier, like number
+  take variable-mapping
+    like hash
+      like number
+      like number
+  take memo
+    like hash
+      like number
+      like number
+  like number
+
+  fork test, bdd-is-terminal(node-identifier)
+    hold back node-identifier
+  fork test, memo.has(node-identifier)
+    hold back memo.get(node-identifier)
+
+  firm original-variable, bdd-node-variable(manager, node-identifier)
+  flex mapped-variable, original-variable
+
+  fork test, variable-mapping.has(original-variable)
+    hold
+      save mapped-variable, variable-mapping.get(original-variable)
+
+  firm renamed-low
+    rename-with-memo
+      bind manager, manager
+      bind node-identifier, bdd-node-low(manager, node-identifier)
+      bind variable-mapping, variable-mapping
+      bind memo, memo
+  firm renamed-high
+    rename-with-memo
+      bind manager, manager
+      bind node-identifier, bdd-node-high(manager, node-identifier)
+      bind variable-mapping, variable-mapping
+      bind memo, memo
+  firm condition-node, bdd-variable(manager, mapped-variable)
+  firm result
+    bdd-ite
+      bind manager, manager
+      bind condition-node, condition-node
+      bind then-node, renamed-high
+      bind else-node, renamed-low
+
+  memo.set(node-identifier, result)
+  back result
+
+task bdd-rename
+  take manager, like bdd-manager
+  take node-identifier, like number
+  take variable-mapping
+    like hash
+      like number
+      like number
+  like number
+
+  flex memo
+    like hash
+      like number
+      like number
+    make hash
+
+  back
+    rename-with-memo
+      bind manager, manager
+      bind node-identifier, node-identifier
+      bind variable-mapping, variable-mapping
+      bind memo, memo
+
+# ---- model extraction, evaluation, and DAG node counting ----
+
+task bdd-sat-one
+  take manager, like bdd-manager
+  take node-identifier, like number
+  like bdd-assignment-result
+
+  flex assignment
+    like hash
+      like number
+      like boolean
+    make hash
+
+  fork test, is-equal(node-identifier, 0)
+    hold
+      back
+        make bdd-assignment-result
+          bind satisfiable, false
+          bind assignment, assignment
+
+  flex current-node, node-identifier
+  firm step-limit, add(manager.node-variables.length, 1)
+  flex step-count, 0
+
+  walk test
+    hook test
+      and
+        not(bdd-is-terminal(current-node))
+        is-below(step-count, step-limit)
+    hook hold
+      firm variable-index, bdd-node-variable(manager, current-node)
+      firm low-branch, bdd-node-low(manager, current-node)
+      firm high-branch, bdd-node-high(manager, current-node)
+
+      fork test, is-unequal(low-branch, 0)
+        hold
+          assignment.set(variable-index, false)
+
+          save current-node, low-branch
+        miss
+          assignment.set(variable-index, true)
+
+          save current-node, high-branch
+
+      save step-count, add(step-count, 1)
+
+  back
+    make bdd-assignment-result
+      bind satisfiable, is-equal(current-node, 1)
+      bind assignment, assignment
+
+task bdd-evaluate
+  take manager, like bdd-manager
+  take node-identifier, like number
+  take assignment
+    like hash
+      like number
+      like boolean
+  like boolean
+
+  flex current-node, node-identifier
+  firm step-limit, add(manager.node-variables.length, 1)
+  flex step-count, 0
+
+  walk test
+    hook test
+      and
+        not(bdd-is-terminal(current-node))
+        is-below(step-count, step-limit)
+    hook hold
+      firm variable-index, bdd-node-variable(manager, current-node)
+      flex assigned-true, false
+
+      fork test, assignment.has(variable-index)
+        hold
+          save assigned-true, assignment.get(variable-index)
+
+      fork test, assigned-true
+        hold
+          save current-node, bdd-node-high(manager, current-node)
+        miss
+          save current-node, bdd-node-low(manager, current-node)
+
+      save step-count, add(step-count, 1)
+
+  back is-equal(current-node, 1)
+
+task collect-reachable-nodes, mark private
+  take manager, like bdd-manager
+  take node-identifier, like number
+  take visited
+    like hash
+      like number
+      like boolean
+  like number
+
+  fork test
+    or
+      bdd-is-terminal(node-identifier)
+      visited.has(node-identifier)
+    hold back 0
+
+  visited.set(node-identifier, true)
+
+  firm low-count
+    collect-reachable-nodes
+      bind manager, manager
+      bind node-identifier, bdd-node-low(manager, node-identifier)
+      bind visited, visited
+  firm high-count
+    collect-reachable-nodes
+      bind manager, manager
+      bind node-identifier, bdd-node-high(manager, node-identifier)
+      bind visited, visited
+
+  back add(1, add(low-count, high-count))
+
+task bdd-node-count
+  take manager, like bdd-manager
+  take node-identifier, like number
+  like number
+
+  flex visited
+    like hash
+      like number
+      like boolean
+    make hash
+
+  back
+    collect-reachable-nodes
+      bind manager, manager
+      bind node-identifier, node-identifier
+      bind visited, visited
