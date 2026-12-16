@@ -1,36 +1,237 @@
-# Key agreement (X25519 ECDH). The generic interface; each
-# public verb delegates to the per-backend native
-# implementation, which lives in its own file
-# (`native/<env>/cryptography/key-agreement`). Input and output
-# stay in the currency types.
+# Key agreement (X25519 RFC 7748 and NIST P-256 / P-384 ECDH).
+# Validates key lengths and rejects all-zero low-order shared
+# secrets fail-closed per RFC 7748 Section 6.1 across all
+# backends.
 mark stable
 
 load @term/base/native/{platform}/cryptography/key-agreement
   find make-key-pair-bytes
   find compute-shared-secret
 
+load @term/base/native/{platform}/cryptography/primitives
+  find derive-x25519-public-key
+  find ecdh-generate-private-pem
+  find ecdh-derive-public-pem
+  find ecdh-compute-shared-secret
+
 load @term/base/bytes
+  find bytes
   find slice
+  find byte-at-or
+  find length, name bytes-length
+
+load @term/base/exception
+  find refusal
+
+load @term/base/result
+  find result
 
 form exchange-pair
   link private-key, like bytes
   link public-key, like bytes
 
-# generate a matched private / public key pair
+form ecdh-curve
+  case p256
+  case p384
+
+form ecdh-keypair
+  link curve, like ecdh-curve
+  link private-key-pem, like text
+  link public-key-pem, like text
+
+form key-agreement-error
+  case invalid-key
+    link message, like text
+  case low-order-point
+    link message, like text
+  case agreement-failed
+    link message, like text
+
+# Constant-time check for an all-zero shared secret (RFC 7748
+# Section 6.1): inspects every byte without early exit.
+task is-all-zero-secret, mark private
+  take secret, like bytes
+  like boolean
+
+  firm total, bytes-length(secret)
+
+  fork test
+    hook test, is-equal(total, 0)
+    hold back true
+
+  flex accumulator, 0
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm octet, byte-at-or(secret, index, 0)
+
+      fork test
+        hook test, is-unequal(octet, 0)
+        hold
+          save accumulator, add(accumulator, 1)
+
+      save index, add(index, 1)
+
+  back is-equal(accumulator, 0)
+
+# Generate a fresh X25519 key pair (32-byte private key +
+# 32-byte public key).
 task make-key-pair, mark async
   like exchange-pair
 
-  firm raw, call make-key-pair-bytes, wait true
+  firm raw, make-key-pair-bytes(wait true)
 
   back
     make exchange-pair
       bind private-key, slice(raw, 0, 32)
       bind public-key, slice(raw, 32, 64)
 
-# derive the shared secret (your private key, their public key)
+# Derive the 32-byte X25519 public key from a 32-byte private
+# scalar.
+task x25519-public-key-from-private
+  take private-key, like bytes
+  like result, head bytes, head key-agreement-error
+
+  fork test
+    hook test, is-unequal(bytes-length(private-key), 32)
+    hold
+      back
+        make error
+          bind value
+            make invalid-key, bind message, 'X25519 private key must be 32 bytes'
+
+  fork
+    mark unsafe
+    back make okay, bind value, derive-x25519-public-key(private-key)
+
+  halt take
+    take problem
+    back make error, bind value, make agreement-failed, bind message, problem.note
+
+# Derive an X25519 shared secret with typed errors, validating
+# 32-byte key lengths and rejecting all-zero low-order outputs
+# per RFC 7748.
+task derive-x25519-shared-secret, mark async
+  take private-key, like bytes
+  take public-key, like bytes
+  like result, head bytes, head key-agreement-error
+
+  fork test
+    hook test, is-unequal(bytes-length(private-key), 32)
+    hold
+      back
+        make error
+          bind value
+            make invalid-key, bind message, 'X25519 private key must be 32 bytes'
+  fork test
+    hook test, is-unequal(bytes-length(public-key), 32)
+    hold
+      back
+        make error
+          bind value
+            make invalid-key, bind message, 'X25519 public key must be 32 bytes'
+
+  fork
+    mark unsafe
+    firm secret, compute-shared-secret(private-key, public-key, wait true)
+    fork test
+      hook test, is-all-zero-secret(secret)
+      hold
+        back
+          make error
+            bind value
+              make low-order-point
+                bind message, 'X25519 produced an all-zero low-order shared secret'
+    back make okay, bind value, secret
+
+  halt take
+    take problem
+    back make error, bind value, make low-order-point, bind message, problem.note
+
+# Derive the 32-byte X25519 shared secret, refusing invalid key
+# lengths or low-order all-zero shared secrets fail-closed.
 task shared-secret, mark async
   take private-key, like bytes
   take public-key, like bytes
   like bytes
 
-  back compute-shared-secret(private-key, public-key, wait true)
+  sift derive-x25519-shared-secret(private-key, public-key)
+    case okay
+      link value, name secret
+      back secret
+
+    case error
+      link value, name reason
+
+      sift reason
+        case invalid-key
+          link message
+
+          halt refusal
+            bind thing, 'key'
+            bind reason, message
+        case low-order-point
+          link message
+
+          halt refusal
+            bind thing, 'public-key'
+            bind reason, message
+        case agreement-failed
+          link message
+
+          halt refusal
+            bind thing, 'shared-secret'
+            bind reason, message
+
+task ecdh-curve-name, mark private
+  take curve, like ecdh-curve
+  like text
+
+  sift curve
+    case p256
+      back 'p256'
+    case p384
+      back 'p384'
+
+# Generate a fresh ECDH keypair on NIST P-256 (default) or NIST
+# P-384.
+task generate-ecdh-keypair
+  take curve, like ecdh-curve, fall make p256
+  like ecdh-keypair
+
+  firm curve-name, ecdh-curve-name(curve)
+  firm private-key-pem, ecdh-generate-private-pem(curve-name)
+  firm public-key-pem, ecdh-derive-public-pem(private-key-pem)
+
+  back
+    make ecdh-keypair
+      bind curve, curve
+      bind private-key-pem, private-key-pem
+      bind public-key-pem, public-key-pem
+
+# Derive an ECDH shared secret (P-256 or P-384) from a PKCS#8
+# private PEM and peer SPKI public PEM, rejecting all-zero
+# secrets fail-closed.
+task ecdh-shared-secret
+  take private-key-pem, like text
+  take peer-public-key-pem, like text
+  like result, head bytes, head key-agreement-error
+
+  fork
+    mark unsafe
+    firm secret, ecdh-compute-shared-secret(private-key-pem, peer-public-key-pem)
+    fork test
+      hook test, is-all-zero-secret(secret)
+      hold
+        back
+          make error
+            bind value
+              make low-order-point
+                bind message, 'ECDH produced an all-zero shared secret'
+    back make okay, bind value, secret
+
+  halt take
+    take problem
+    back make error, bind value, make agreement-failed, bind message, problem.note

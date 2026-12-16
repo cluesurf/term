@@ -1,19 +1,23 @@
-# Keys from secrets, and passwords stored so they can be checked
-# and not read back. PBKDF2 (RFC 8018) and HKDF (RFC 5869), both
-# over HMAC-SHA256, the same bytes on every backend: Rust, Swift
-# and Kotlin write them out over each platform's HMAC, node and
-# the browser use the platform's own.
+# Key derivation and password hashing:
 #
-# A stored password is
-# `pbkdf2-sha256$<iterations>$<salt>$<hash>`, salt and hash in
-# base64: everything `verify-password` needs travels with it, so
-# the iteration count can rise later without breaking hashes
-# already stored.
+# - HKDF (RFC 5869) over HMAC-SHA256, HMAC-SHA384, and HMAC-SHA512
+#   enforcing the RFC maximum output `255 * hash-length`.
+# - PBKDF2 (RFC 2898 / RFC 8018) over HMAC-SHA256 and HMAC-SHA512,
+#   refusing weak iteration counts (< 1000) in safe APIs while keeping
+#   low-level `pbkdf2` for RFC KAT and protocol interop.
+# - scrypt (RFC 7914) with strict `N/r/p` parameter validation.
+# - `hash-password` / `verify-password` with self-describing PHC format
+#   (`$pbkdf2-sha256$i=<rounds>$<salt>$<hash>`) and constant-time checks.
 mark stable
 
 load @term/base/native/{platform}/cryptography/derive
   find pbkdf2-sha256
   find hkdf-sha256
+
+load @term/base/native/{platform}/cryptography/primitives
+  find hkdf-by-name-sync
+  find pbkdf2-by-name-sync
+  find scrypt-derive-sync
 
 load @term/base/native/{platform}/cryptography/random
   find random-bytes
@@ -21,21 +25,24 @@ load @term/base/native/{platform}/cryptography/random
 load @term/base/cryptography/hmac
   find is-equal-secret
 
+load @term/base/exception
+  find refusal
+
 load @term/base/bytes
+  find bytes
   find from-text
   find to-base64
-  find from-base64
-  # bytes' own `length`, named apart from a list's, which this
-  # file also reads
+  find parse-base64
   find length, name byte-length
 
 load @term/base/text
   find split
+  find starts-with
+  find substring
+  find rune-count
 
 load @term/base/list
   find list
-  find length
-  find get
 
 load @term/base/text/number
   find read-number
@@ -46,23 +53,39 @@ load @term/base/maybe
 load @term/base/float
   find to-number
 
-load ../bytes
-  find bytes
-
-load ../result
+load @term/base/result
   find result
 
-# Upper bound on PBKDF2 iterations accepted when verifying untrusted
-# stored password hashes (prevents CPU DoS via forged `$999999999$` strings).
+# Minimum PBKDF2 iteration count enforced in default safe
+# password APIs.
+firm minimum-pbkdf2-iterations, 1000
+
+# Upper bound on PBKDF2 iterations accepted when verifying
+# untrusted stored password hashes (prevents CPU DoS via forged
+# iteration counts).
 firm maximum-pbkdf2-iterations, 10000000
+
+# Maximum memory budget for scrypt (256 MiB = 268435456 bytes).
+firm maximum-scrypt-memory-bytes, 268435456
+
+form hkdf-algorithm
+  case sha-256
+  case sha-384
+  case sha-512
 
 form hkdf-options
   link salt, like bytes
   link context, like bytes
   link length, like number, fall 32
+  link algorithm, like hkdf-algorithm, fall make sha-256
+
+form pbkdf2-algorithm
+  case sha-256
+  case sha-512
 
 form password-algorithm
   case pbkdf2-sha256
+  case pbkdf2-sha512
   case scrypt
   case argon2id
 
@@ -70,46 +93,51 @@ form password-options
   link algorithm, like password-algorithm, fall make pbkdf2-sha256
   link memory-kilobytes, like number, fall 65536
   link iterations, like number, fall 600000
+  link block-size, like number, fall 8
   link parallelism, like number, fall 1
   link length, like number, fall 32
 
-bind scrypt-derive-host
-  mark private
-  take password, like bytes
-  take salt, like bytes
-  take length, like number
-  take cost, like number
-  like bytes
+task hkdf-maximum-length, mark private
+  take algorithm, like hkdf-algorithm
+  like number
 
-  case node
-    role typescript
-      new Uint8Array(process.getBuiltinModule("node:crypto").scryptSync({password}, {salt}, {length}, { N: Math.max(1024, Math.min(65536, {cost})), r: 8, p: 1 }))
-  case browser
-    role typescript
-      ((_p: Uint8Array, _s: Uint8Array, _l: number, _c: number): Uint8Array => {
-        throw new Error("scrypt is not available in WebCrypto");
-      })({password}, {salt}, {length}, {cost})
-  case rust
-    role rust
-      {
-        let _ = (&{password}, &{salt}, {length}, {cost});
-        panic!("scrypt requires native bridge")
-      }
-  case swift
-    role swift
-      ({ () -> Data in
-        let _ = ({password}, {salt}, {length}, {cost})
-        return Data()
-      })()
-  case kotlin
-    role kotlin
-      kotlin.run {
-        val _p = {password}; val _s = {salt}; val _l = {length}; val _c = {cost}
-        ByteArray(0)
-      }
+  sift algorithm
+    case sha-256
+      back 8160
+    case sha-384
+      back 12240
+    case sha-512
+      back 16320
 
-# `length` bytes from a password and a salt, `iterations` rounds
-# of HMAC-SHA256 each
+task is-power-of-two-integer, mark private
+  take value, like number
+  like boolean
+
+  fork test
+    hook test, is-below(value, 2)
+    hold back false
+
+  flex current, value
+  flex guard, 0
+
+  walk test
+    hook test, is-below(guard, 64)
+    hook hold
+      fork test
+        hook test, is-equal(current, 1)
+        hold back true
+      fork test
+        hook test, is-unequal(modulo(current, 2), 0)
+        hold back false
+
+      save current, divide(current, 2)
+      save guard, add(guard, 1)
+
+  back is-equal(current, 1)
+
+# Low-level PBKDF2-HMAC-SHA256 interop surface (allows small
+# iteration counts for RFC 6070 / RFC 8018 test vectors and
+# legacy protocols).
 task pbkdf2, mark async
   take password, like bytes
   take salt, like bytes
@@ -119,9 +147,65 @@ task pbkdf2, mark async
 
   back pbkdf2-sha256(password, salt, iterations, length, wait true)
 
-# `length` bytes of key from a secret that already has enough
-# entropy (a shared secret, a master key), bound to `info`, so
-# one secret yields independent keys for independent uses
+# Low-level PBKDF2 interop supporting SHA-256 and SHA-512.
+task pbkdf2-with-algorithm
+  take password, like bytes
+  take salt, like bytes
+  take iterations, like number
+  take length, like number
+  take algorithm, like pbkdf2-algorithm, fall make sha-256
+  like result, head bytes, head text
+
+  fork test
+    hook test
+      or
+        is-below(iterations, 1)
+        is-above(iterations, maximum-pbkdf2-iterations)
+    hold
+      back make error, bind value, 'PBKDF2 iterations must be between 1 and 10000000'
+  fork test
+    hook test, or(is-below(length, 1), is-above(length, 1024))
+    hold
+      back
+        make error, bind value, 'PBKDF2 output length must be between 1 and 1024 bytes'
+
+  flex algorithm-name, 'sha256'
+
+  sift algorithm
+    case sha-256
+      save algorithm-name, 'sha256'
+    case sha-512
+      save algorithm-name, 'sha512'
+
+  back
+    make okay
+      bind value
+        pbkdf2-by-name-sync(algorithm-name, password, salt, iterations, length)
+
+# Safe PBKDF2 API enforcing minimum iteration count (>= 1000).
+task pbkdf2-safe
+  take password, like bytes
+  take salt, like bytes
+  take iterations, like number
+  take length, like number
+  take algorithm, like pbkdf2-algorithm, fall make sha-256
+  like result, head bytes, head text
+
+  fork test
+    hook test, is-below(iterations, minimum-pbkdf2-iterations)
+    hold
+      back make error, bind value, 'PBKDF2 iterations must be at least 1000'
+
+  back
+    pbkdf2-with-algorithm
+      bind password, password
+      bind salt, salt
+      bind iterations, iterations
+      bind length, length
+      bind algorithm, algorithm
+
+# Derive `length` bytes from a high-entropy secret using
+# HKDF-SHA256.
 task hkdf, mark async
   take secret, like bytes
   take salt, like bytes
@@ -131,27 +215,205 @@ task hkdf, mark async
 
   back hkdf-sha256(secret, salt, info, length, wait true)
 
-# a password stored for checking: a fresh 16-byte salt and,
-# unless told otherwise, 600,000 rounds (OWASP's figure for
-# PBKDF2-HMAC-SHA256 as of 2023). `verify-password` reads the
-# rounds back from the stored text, so raising the default later
-# leaves older hashes checkable.
-task hash-password, mark async
+# Options-based RFC 5869 HKDF supporting SHA-256, SHA-384, and
+# SHA-512. Enforces `1 <= length <= 255 * hash-length`
+# fail-closed.
+task derive-hkdf, mark async
+  take secret, like bytes
+  take options, like hkdf-options
+  like result, head bytes, head text
+
+  firm maximum-length, hkdf-maximum-length(options.algorithm)
+
+  fork test
+    hook test
+      or
+        is-below(options.length, 1)
+        is-above(options.length, maximum-length)
+    hold
+      back
+        make error
+          bind value, 'HKDF output length must be between 1 and {maximum-length} bytes'
+
+  sift options.algorithm
+    case sha-256
+      firm derived
+        hkdf-sha256(secret, options.salt, options.context, options.length, wait true)
+
+      back make okay, bind value, derived
+
+    case sha-384
+      firm derived
+        hkdf-by-name-sync 'sha384'
+          secret
+          options.salt
+          options.context
+          options.length
+
+      back make okay, bind value, derived
+
+    case sha-512
+      firm derived
+        hkdf-by-name-sync 'sha512'
+          secret
+          options.salt
+          options.context
+          options.length
+
+      back make okay, bind value, derived
+
+# Validated RFC 7914 scrypt key derivation with explicit
+# `(N, r, p)` parameter validation and zero silent clamping.
+task derive-scrypt
+  take password, like bytes
+  take salt, like bytes
+  take cost, like number
+  take block-size, like number
+  take parallelism, like number
+  take length, like number
+  like result, head bytes, head text
+
+  fork test
+    hook test, not(is-power-of-two-integer(cost))
+    hold
+      back make error, bind value, 'scrypt cost N must be a power of two >= 2'
+  fork test
+    hook test, is-above(cost, 1048576)
+    hold
+      back make error, bind value, 'scrypt cost N exceeds safe upper bound'
+  fork test
+    hook test
+      or
+        is-below(block-size, 1)
+        is-above(block-size, 64)
+    hold
+      back make error, bind value, 'scrypt block size r must be between 1 and 64'
+  fork test
+    hook test
+      or
+        is-below(parallelism, 1)
+        is-above(parallelism, 16)
+    hold
+      back make error, bind value, 'scrypt parallelism p must be between 1 and 16'
+  fork test
+    hook test, or(is-below(length, 1), is-above(length, 1024))
+    hold
+      back
+        make error, bind value, 'scrypt output length must be between 1 and 1024 bytes'
+
+  firm estimated-memory, multiply(multiply(128, cost), block-size)
+
+  fork test
+    hook test, is-above(estimated-memory, maximum-scrypt-memory-bytes)
+    hold
+      back make error, bind value, 'scrypt memory requirement exceeds 256 MiB limit'
+
+  fork
+    mark unsafe
+    firm derived
+      scrypt-derive-sync(password, salt, cost, block-size, parallelism, length)
+    back make okay, bind value, derived
+
+  halt take
+    take problem
+    back make error, bind value, problem.note
+
+# Safe password hash generating self-describing PHC format:
+# `$pbkdf2-sha256$i=<rounds>$<salt-base64>$<hash-base64>`.
+# Refuses weak iteration counts (< 1000) and excessive counts (>
+# 10000000).
+task hash-password-safe, mark async
   take password, like text
-  take rounds, like number
-    fall 600000
-  like text
+  take rounds, like number, fall 600000
+  like result, head text, head text
+
+  fork test
+    hook test
+      or
+        is-below(rounds, minimum-pbkdf2-iterations)
+        is-above(rounds, maximum-pbkdf2-iterations)
+    hold
+      back make error, bind value, 'password rounds must be between 1000 and 10000000'
 
   firm salt, random-bytes(16)
   firm hash, pbkdf2-sha256(from-text(password), salt, rounds, 32, wait true)
   firm salt-text, to-base64(salt)
   firm hash-text, to-base64(hash)
 
-  back 'pbkdf2-sha256${rounds}${salt-text}${hash-text}'
+  back make okay, bind value, '$pbkdf2-sha256$i={rounds}${salt-text}${hash-text}'
 
-# whether `password` is the one `stored` was made from, compared
-# in constant time; false for a stored text that is not one
-# `hash-password` writes
+# Hash a password into a self-describing PHC string using
+# PBKDF2-HMAC-SHA256. Defaults to 600,000 rounds (OWASP
+# recommendation) and refuses < 1000 rounds.
+task hash-password, mark async
+  take password, like text
+  take rounds, like number
+    fall 600000
+  like text
+
+  sift hash-password-safe(password, rounds)
+    case okay
+      link value, name encoded
+      back encoded
+    case error
+      link value, name reason
+
+      halt refusal
+        bind thing, 'rounds'
+        bind reason, reason
+
+task verify-pbkdf2-parts
+  mark private
+  mark async
+  take password, like text
+  take rounds-text, like text
+  take salt-text, like text
+  take hash-text, like text
+  like boolean
+
+  firm iterations, to-number(unwrap-or(read-number(rounds-text), 0.0))
+
+  fork test
+    hook test
+      or
+        is-below(iterations, 1)
+        is-above(iterations, maximum-pbkdf2-iterations)
+    hold back false
+
+  sift parse-base64(salt-text)
+    case some
+      link value, name salt-bytes
+
+      sift parse-base64(hash-text)
+        case some
+          link value, name expected-bytes
+          firm expected-length, byte-length(expected-bytes)
+
+          fork test
+            hook test
+              or
+                is-equal(byte-length(salt-bytes), 0)
+                is-equal(expected-length, 0)
+            hold back false
+
+          firm actual
+            pbkdf2-sha256 from-text(password)
+              salt-bytes
+              iterations
+              expected-length
+              wait true
+
+          back is-equal-secret(actual, expected-bytes)
+
+        case none
+          back false
+
+    case none
+      back false
+
+# Constant-time password verification supporting both standard
+# PHC format (`$pbkdf2-sha256$i=<rounds>$<salt>$<hash>`) and
+# legacy format (`pbkdf2-sha256$<rounds>$<salt>$<hash>`).
 task verify-password, mark async
   take password, like text
   take stored, like text
@@ -159,39 +421,45 @@ task verify-password, mark async
 
   firm parts, split(stored, '$')
 
+  # Standard PHC format: ['', 'pbkdf2-sha256', 'i=<rounds>',
+  # '<salt>', '<hash>']
   fork test
     hook test
-      or(is-unequal(length(parts), 4), is-unequal(get(parts, 0), 'pbkdf2-sha256'))
-    hold back false
+      and
+        is-equal(parts.length, 5)
+        is-equal(parts.get(0), '')
+        is-equal(parts.get(1), 'pbkdf2-sha256')
+        starts-with(parts.get(2), 'i=')
+    hold
+      firm param-text, parts.get(2)
+      firm rounds-text, substring(param-text, 2, rune-count(param-text))
 
-  firm iterations, to-number(unwrap-or(read-number(get(parts, 1)), 0.0))
+      back
+        verify-pbkdf2-parts
+          bind password, password
+          bind rounds-text, rounds-text
+          bind salt-text, parts.get(3)
+          bind hash-text, parts.get(4)
 
+  # Legacy format: ['pbkdf2-sha256', '<rounds>', '<salt>',
+  # '<hash>']
   fork test
-    hook test, or(is-below(iterations, 1), is-above(iterations, maximum-pbkdf2-iterations))
-    hold back false
+    hook test
+      and
+        is-equal(parts.length, 4)
+        is-equal(parts.get(0), 'pbkdf2-sha256')
+    hold
+      back
+        verify-pbkdf2-parts
+          bind password, password
+          bind rounds-text, parts.get(1)
+          bind salt-text, parts.get(2)
+          bind hash-text, parts.get(3)
 
-  firm expected, from-base64(get(parts, 3))
-  firm actual
-    pbkdf2-sha256 from-text(password)
-      from-base64(get(parts, 2))
-      iterations
-      byte-length(expected)
-      wait true
+  back false
 
-  back is-equal-secret(actual, expected)
-
-# Canonical 3.10+ options-based key derivation (zero abbreviated `info`)
-task derive-hkdf, mark async
-  take secret, like bytes
-  take options, like hkdf-options
-  like result, head bytes, head text
-
-  fork test
-    hook test, or(is-below(options.length, 1), is-above(options.length, 8160))
-    hold back make error, bind value, 'hkdf output length must be between 1 and 8160 bytes'
-
-  back make okay, bind value, hkdf-sha256(secret, options.salt, options.context, options.length, wait true)
-
+# Options-based password key derivation enforcing safe parameter
+# bounds.
 task derive-password, mark async
   take password, like bytes
   take salt, like bytes
@@ -199,22 +467,60 @@ task derive-password, mark async
   like result, head bytes, head text
 
   fork test
-    hook test, or(is-below(options.length, 1), is-above(options.length, 1024))
-    hold back make error, bind value, 'derived key length must be between 1 and 1024 bytes'
-
-  fork test
-    hook test, or(is-below(options.iterations, 1), is-above(options.iterations, maximum-pbkdf2-iterations))
-    hold back make error, bind value, 'iterations out of safe bounds'
+    hook test
+      or
+        is-below(options.length, 1)
+        is-above(options.length, 1024)
+    hold
+      back make error, bind value, 'derived key length must be between 1 and 1024 bytes'
 
   sift options.algorithm
     case pbkdf2-sha256
-      back make okay, bind value, pbkdf2-sha256(password, salt, options.iterations, options.length, wait true)
+      fork test
+        hook test
+          or
+            is-below(options.iterations, minimum-pbkdf2-iterations)
+            is-above(options.iterations, maximum-pbkdf2-iterations)
+        hold
+          back
+            make error
+              bind value, 'PBKDF2 iterations must be between 1000 and 10000000'
+
+      firm derived
+        pbkdf2-sha256(password, salt, options.iterations, options.length, wait true)
+
+      back make okay, bind value, derived
+
+    case pbkdf2-sha512
+      fork test
+        hook test
+          or
+            is-below(options.iterations, minimum-pbkdf2-iterations)
+            is-above(options.iterations, maximum-pbkdf2-iterations)
+        hold
+          back
+            make error
+              bind value, 'PBKDF2 iterations must be between 1000 and 10000000'
+
+      firm derived
+        pbkdf2-by-name-sync 'sha512', password, salt, options.iterations, options.length
+
+      back make okay, bind value, derived
+
     case scrypt
-      fork
-        mark unsafe
-        back make okay, bind value, scrypt-derive-host(password, salt, options.length, 16384)
-      halt take
-        take problem
-        back make error, bind value, problem.note
+      fork test
+        hook test, is-below(options.iterations, 1024)
+        hold
+          back make error, bind value, 'scrypt cost N must be a power of two >= 1024'
+
+      back
+        derive-scrypt
+          bind password, password
+          bind salt, salt
+          bind cost, options.iterations
+          bind block-size, options.block-size
+          bind parallelism, options.parallelism
+          bind length, options.length
+
     case argon2id
       back make error, bind value, 'argon2id requires native argon2 bridge'
